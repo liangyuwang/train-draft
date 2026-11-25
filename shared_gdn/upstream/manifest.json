@@ -1,0 +1,86 @@
+{
+  "nvlabs_commit": "b53d6d3a161267432a79c1c04af69fa52bddc921",
+  "fla_commit": "326184c45f42380063fb10bdda31d394b0c8c1b7",
+  "scope": "GDN attention mixer with external pre-RMSNorm and unscaled residual; no MLP or language-model head",
+  "default_path": {
+    "qk_norm": "l2",
+    "use_mamba_gate": true,
+    "use_residual": false,
+    "use_input_gate": false,
+    "gate_fn": "swish",
+    "fuse_norm": true,
+    "conv_bias": false,
+    "num_kv_heads": "num_heads"
+  },
+  "notes": [
+    "Provenance metadata only: original source text is not distributed in this branch.",
+    "Numeric fixture was created in the prior standard-library research environment; it is not a native PyTorch/FLA execution result.",
+    "Primary GPU validation imports the actually installed official FLA implementation, whose provenance is recorded separately in each runtime report."
+  ],
+  "files": [
+    {
+      "local_file": "nvlabs_chunk.py.txt",
+      "repository": "NVlabs/GatedDeltaNet",
+      "commit": "b53d6d3a161267432a79c1c04af69fa52bddc921",
+      "path": "lit_gpt/gated_delta_rule_ops/chunk.py",
+      "url": "https://github.com/NVlabs/GatedDeltaNet/blob/b53d6d3a161267432a79c1c04af69fa52bddc921/lit_gpt/gated_delta_rule_ops/chunk.py",
+      "sha256": "0f82bff1a637f9072f927e608539d28f0a7129a62fa5d48450afecad6b3390d8",
+      "bytes": 28438
+    },
+    {
+      "local_file": "nvlabs_gated_delta_net.py.txt",
+      "repository": "NVlabs/GatedDeltaNet",
+      "commit": "b53d6d3a161267432a79c1c04af69fa52bddc921",
+      "path": "lit_gpt/gated_delta_net.py",
+      "url": "https://github.com/NVlabs/GatedDeltaNet/blob/b53d6d3a161267432a79c1c04af69fa52bddc921/lit_gpt/gated_delta_net.py",
+      "sha256": "bbe2d0fd67856b0c097fe528e0c29e206b776a28ef64de19ba58ae34dfdde28b",
+      "bytes": 9515
+    },
+    {
+      "local_file": "nvlabs_model.py.txt",
+      "repository": "NVlabs/GatedDeltaNet",
+      "commit": "b53d6d3a161267432a79c1c04af69fa52bddc921",
+      "path": "lit_gpt/model.py",
+      "url": "https://github.com/NVlabs/GatedDeltaNet/blob/b53d6d3a161267432a79c1c04af69fa52bddc921/lit_gpt/model.py",
+      "sha256": "bd0e5cd90ffb2734c82f116670521847978b4204a27a0a0b293e9cb295832e9f",
+      "bytes": 24342
+    },
+    {
+      "local_file": "nvlabs_Dockerfile.txt",
+      "repository": "NVlabs/GatedDeltaNet",
+      "commit": "b53d6d3a161267432a79c1c04af69fa52bddc921",
+      "path": "Dockerfile",
+      "url": "https://github.com/NVlabs/GatedDeltaNet/blob/b53d6d3a161267432a79c1c04af69fa52bddc921/Dockerfile",
+      "sha256": "5cb9ef18f544ab318049e932c8fa0dfc3e051a7b6a20c47a257128465307c974",
+      "bytes": 1407
+    },
+    {
+      "local_file": "fla_l2norm.py.txt",
+      "repository": "fla-org/flash-linear-attention",
+      "commit": "326184c45f42380063fb10bdda31d394b0c8c1b7",
+      "path": "fla/modules/l2norm.py",
+      "url": "https://github.com/fla-org/flash-linear-attention/blob/326184c45f42380063fb10bdda31d394b0c8c1b7/fla/modules/l2norm.py",
+      "sha256": "c2857a8d31474faf5868a53951c407e7500ac398b29a8568f436527fe05dd5c4",
+      "bytes": 5940
+    },
+    {
+      "local_file": "fla_convolution.py.txt",
+      "repository": "fla-org/flash-linear-attention",
+      "commit": "326184c45f42380063fb10bdda31d394b0c8c1b7",
+      "path": "fla/modules/convolution.py",
+      "url": "https://github.com/fla-org/flash-linear-attention/blob/326184c45f42380063fb10bdda31d394b0c8c1b7/fla/modules/convolution.py",
+      "sha256": "f796b65f03496ef1b3df76d924c7db1162d93d3a8b6b4899e55c768a42507fbe",
+      "bytes": 11392
+    },
+    {
+      "local_file": "fla_fused_norm_gate.py.txt",
+      "repository": "fla-org/flash-linear-attention",
+      "commit": "326184c45f42380063fb10bdda31d394b0c8c1b7",
+      "path": "fla/modules/fused_norm_gate.py",
+      "url": "https://github.com/fla-org/flash-linear-attention/blob/326184c45f42380063fb10bdda31d394b0c8c1b7/fla/modules/fused_norm_gate.py",
+      "sha256": "a3c0390ba07370e8c30fede2a1e224d85c8a815c9434b355e6d49eb825768290",
+      "bytes": 27006
+    }
+  ],
+  "source_snapshots_vendored": false
+}

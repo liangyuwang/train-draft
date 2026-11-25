@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+*.so
+*.dylib
+*.o
+*.dSYM/
+build/
+dist/
+*.egg-info/
+reports/*
+!reports/local_validation.json

@@ -1,0 +1,339 @@
+"""Official FLA operators inside the unchanged NVlabs attention shell.
+
+This is not a scalar/PyTorch recurrence masquerading as FLA. Token mixing calls
+fla.ops.gated_delta_rule's real chunk/fused_recurrent CUDA operators. The shell
+uses PyTorch projections, depthwise shortconv, norms, gates and residual so its
+parameter contract is identical to our pinned NVlabs model (including beta
+bias, which current fla.layers.GatedDeltaNet does not register).
+
+No dependencies are installed or fetched. Imports are lazy for --help/probes on
+machines without PyTorch/FLA. Primary comparisons intentionally use FP32; FLA's
+internal Triton dot precision is not controlled by torch.allow_tf32 alone.
+"""
+from __future__ import annotations
+
+from functools import lru_cache
+import hashlib
+import importlib
+import importlib.metadata
+import inspect
+import math
+import os
+from pathlib import Path
+import subprocess
+
+
+REVIEWED_UPSTREAM_COMMIT = "7e68f3d9ae3a511884eb82b29d5b4f15ef632e10"
+UPSTREAM = "https://github.com/fla-org/flash-linear-attention"
+BASELINE_LABEL = "official FLA GDN operators + identical NVlabs attention shell"
+
+
+def parameter_shapes(cfg):
+    """Canonical native layout; matrices are output-major, conv taps oldest first."""
+    d, h, k, v, c = cfg.dim, cfg.heads, cfg.key_dim, cfg.value_dim, cfg.conv_size
+    qn, vn = h*k, h*v
+    return {
+        "in_norm": (d,), "out_norm": (v,), "q": (qn, d), "k": (qn, d),
+        "v": (vn, d), "gate": (vn, d), "out": (d, vn),
+        "dt_proj": (h, d), "beta": (h, d), "beta_bias": (h,),
+        "A_log": (h,), "D": (h,), "dt_bias": (h,),
+        "conv_q": (qn, c), "conv_k": (qn, c), "conv_v": (vn, c),
+    }
+
+
+def parameter_count(cfg):
+    count = 0
+    for shape in parameter_shapes(cfg).values():
+        size = 1
+        for dimension in shape:
+            size *= dimension
+        count += size
+    return count
+
+
+def state_size(cfg):
+    return cfg.heads*cfg.key_dim*cfg.value_dim + (cfg.conv_size-1)*cfg.heads*(2*cfg.key_dim+cfg.value_dim)
+
+
+def unpack_parameters(params, cfg):
+    if params.ndim != 1 or params.numel() != parameter_count(cfg):
+        raise ValueError("flat parameter tensor does not match Config")
+    result, start = {}, 0
+    for name, shape in parameter_shapes(cfg).items():
+        count = 1
+        for dimension in shape:
+            count *= dimension
+        result[name] = params[start:start+count].view(shape)
+        start += count
+    return result
+
+
+@lru_cache(maxsize=1)
+def _dependencies():
+    try:
+        torch = importlib.import_module("torch")
+        functional = importlib.import_module("torch.nn.functional")
+        fla = importlib.import_module("fla")
+        chunk_module = importlib.import_module("fla.ops.gated_delta_rule.chunk")
+        recurrent_module = importlib.import_module("fla.ops.gated_delta_rule.fused_recurrent")
+    except (ImportError, ModuleNotFoundError) as error:
+        raise RuntimeError(
+            "Official FLA comparison needs an existing PyTorch CUDA + flash-linear-attention "
+            "installation. No dependency is installed automatically. Missing import: " + str(error)
+        ) from error
+    chunk = chunk_module.chunk_gated_delta_rule
+    recurrent = recurrent_module.fused_recurrent_gated_delta_rule
+    for name, function in (("chunk_gated_delta_rule", chunk), ("fused_recurrent_gated_delta_rule", recurrent)):
+        signature = inspect.signature(function)
+        required = {"q", "k", "v", "g", "beta", "scale", "initial_state", "output_final_state",
+                    "use_qk_l2norm_in_kernel"}
+        missing = required.difference(signature.parameters)
+        if missing:
+            raise RuntimeError("Installed official FLA %s has unsupported signature; missing %s. "
+                               "No substitute recurrence will be used." % (name, sorted(missing)))
+    return torch, functional, fla, chunk_module, recurrent_module, chunk, recurrent
+
+
+def _source_details(module):
+    location = getattr(module, "__file__", None)
+    path = Path(location).resolve() if location else None
+    return {"module": module.__name__, "path": str(path) if path else None,
+            "sha256": hashlib.sha256(path.read_bytes()).hexdigest() if path and path.is_file() else None}
+
+
+def _git_details(source):
+    """Only report a checkout SHA when this installed source is tracked by it."""
+    if not source:
+        return None
+    path = Path(source).resolve()
+    try:
+        root = Path(subprocess.check_output(
+            ["git", "-C", str(path.parent), "rev-parse", "--show-toplevel"],
+            text=True, stderr=subprocess.DEVNULL, timeout=5).strip()).resolve()
+        relative = str(path.relative_to(root))
+        subprocess.check_output(["git", "-C", str(root), "ls-files", "--error-unmatch", relative],
+                                text=True, stderr=subprocess.DEVNULL, timeout=5)
+        sha = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"],
+                                      text=True, stderr=subprocess.DEVNULL, timeout=5).strip()
+        dirty = bool(subprocess.check_output(["git", "-C", str(root), "status", "--porcelain"],
+                                            text=True, stderr=subprocess.DEVNULL, timeout=5).strip())
+        try:
+            remote = subprocess.check_output(["git", "-C", str(root), "remote", "get-url", "origin"],
+                                             text=True, stderr=subprocess.DEVNULL, timeout=5).strip()
+        except subprocess.SubprocessError:
+            remote = None
+        return {"checkout": str(root), "sha": sha, "dirty": dirty, "origin": remote}
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def fla_metadata():
+    """JSON-serializable provenance of the actually imported FLA installation."""
+    torch, _, fla, cm, rm, chunk, recurrent = _dependencies()
+    versions = {}
+    for name in ("flash-linear-attention", "fla-core", "fla", "triton"):
+        try:
+            versions[name] = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            pass
+    sources = [_source_details(cm), _source_details(rm)]
+    # Include kernels behind chunk dispatch so the wrapper's hash alone does
+    # not conceal a locally edited implementation used by the comparison.
+    for name in ("fla.ops.gated_delta_rule.chunk_fwd", "fla.ops.gated_delta_rule.wy_fast",
+                 "fla.ops.common.chunk_delta_h", "fla.ops.common.chunk_o"):
+        try:
+            sources.append(_source_details(importlib.import_module(name)))
+        except ImportError:
+            sources.append({"module": name, "path": None, "sha256": None})
+    return {
+        "baseline": BASELINE_LABEL,
+        "upstream": UPSTREAM,
+        "installed_versions": versions,
+        "fla_module_version": getattr(fla, "__version__", None),
+        "fla_module_path": getattr(fla, "__file__", None),
+        "installed_git": _git_details(sources[0]["path"]),
+        "source_files": sources,
+        "operator_signatures": {"chunk": str(inspect.signature(chunk)),
+                                "fused_recurrent": str(inspect.signature(recurrent))},
+        "reviewed_upstream_commit_not_installed_version": REVIEWED_UPSTREAM_COMMIT,
+        "torch_version": str(torch.__version__),
+        "comparison_dtype": "float32",
+        "torch_matmul_allow_tf32": bool(torch.backends.cuda.matmul.allow_tf32),
+        "torch_cudnn_allow_tf32": bool(torch.backends.cudnn.allow_tf32),
+        "torch_float32_matmul_precision": torch.get_float32_matmul_precision(),
+        "shell": "PyTorch RMSNorm/projections/causal depthwise conv/SiLU/gates/residual; unchanged NVlabs contract",
+        "decode_backward": "not supported by the reviewed official fused_recurrent; decode here is inference only",
+        "precision_note": "FLA Triton kernels choose internal dot/solve precision (including TF32 in reviewed source); "
+                          "torch.backends.cuda.matmul.allow_tf32 does not control every Triton tl.dot",
+        "selected_environment": {key: os.environ[key] for key in
+                                 ("FLA_BACKEND", "FLA_GDN_BACKEND", "FLA_INTRACARD_CP", "TRITON_F32_DEFAULT")
+                                 if key in os.environ},
+    }
+
+
+def _state_parts(row, cfg):
+    h, k, v, history = cfg.heads, cfg.key_dim, cfg.value_dim, cfg.conv_size-1
+    recurrent_size = h*k*v
+    start = recurrent_size
+    histories = []
+    for width in (h*k, h*k, h*v):
+        histories.append(row[start:start+history*width].view(history, width))
+        start += history*width
+    return row[:recurrent_size].view(1, h, k, v), histories
+
+
+def _shortconv(torch, functional, raw, history, weights):
+    past = history.shape[0]
+    complete = torch.cat((history, raw), dim=0)
+    # conv1d is cross-correlation: the last tap multiplies the current token.
+    convolved = functional.conv1d(complete.transpose(0, 1).unsqueeze(0),
+                                  weights.unsqueeze(1), groups=raw.shape[1])
+    activated = functional.silu(convolved.squeeze(0).transpose(0, 1)).contiguous()
+    following = complete[-past:] if past else complete[:0]
+    return activated, following
+
+
+@lru_cache(maxsize=8)
+def _operator_flags(function, chunk_size, decode):
+    # Resolve compatibility once, outside steady-state per-token timing.
+    # The cached dictionary contains only flags, never tensors or autograd graphs.
+    signature = inspect.signature(function)
+    kwargs = {"output_final_state": True, "use_qk_l2norm_in_kernel": False}
+    for flag in ("use_beta_sigmoid_in_kernel", "allow_neg_eigval", "use_gate_in_kernel"):
+        if flag in signature.parameters:
+            kwargs[flag] = False
+    if "head_first" in signature.parameters:
+        kwargs["head_first"] = False
+    if "state_v_first" in signature.parameters:
+        kwargs["state_v_first"] = False
+    if not decode:
+        if "chunk_size" in signature.parameters:
+            kwargs["chunk_size"] = chunk_size
+        else:
+            try:
+                body = inspect.getsource(inspect.unwrap(function))
+            except (OSError, TypeError):
+                body = ""
+            if "kwargs.pop('chunk_size'" in body or 'kwargs.pop("chunk_size"' in body:
+                kwargs["chunk_size"] = chunk_size
+            elif chunk_size != 64:
+                raise RuntimeError("Installed FLA does not expose verified chunk_size control; use its default 64")
+    return kwargs
+
+
+def _operator_call(function, q, k, v, g, beta, state, cfg, chunk_size, decode, scale=None):
+    actual_scale = cfg.key_dim**-0.5 if scale is None else float(scale)
+    result = function(q=q, k=k, v=v, g=g, beta=beta, scale=actual_scale,
+                      initial_state=state.contiguous(),
+                      **_operator_flags(function, chunk_size, decode))
+    if not isinstance(result, (tuple, list)) or len(result) != 2 or result[1] is None:
+        raise RuntimeError("Official FLA operator did not return (output, final_state); unsupported installed API")
+    if tuple(result[0].shape) != tuple(v.shape) or tuple(result[1].shape) != tuple(state.shape):
+        raise RuntimeError("Official FLA output/state layout does not match [B,T,H,V] and [B,H,K,V]")
+    if result[0].dtype != q.dtype or result[1].dtype != q.dtype:
+        raise RuntimeError("Official FLA returned an unexpected dtype for the FP32 comparison")
+    return result
+
+
+def _loop(torch, functional, function, x, weights, cfg, initial, chunk_size, decode):
+    n, h, k, v = x.shape[0], cfg.heads, cfg.key_dim, cfg.value_dim
+    final = []
+    for loop in range(cfg.loops):
+        recurrent, histories = _state_parts(initial[loop], cfg)
+        normalized = x * torch.rsqrt(x.square().mean(-1, keepdim=True)+cfg.norm_epsilon) * weights["in_norm"]
+        raw = [functional.linear(normalized, weights[name]) for name in ("q", "k", "v")]
+        projected, next_history = [], []
+        for values, history, name in zip(raw, histories, ("conv_q", "conv_k", "conv_v")):
+            convolved, following = _shortconv(torch, functional, values, history, weights[name])
+            projected.append(convolved)
+            next_history.append(following)
+        q, key, value = [values.view(1, n, h, dim) for values, dim in zip(projected, (k, k, v))]
+        q = (q * torch.rsqrt(q.square().sum(-1, keepdim=True)+1e-6)).contiguous()
+        key = (key * torch.rsqrt(key.square().sum(-1, keepdim=True)+1e-6)).contiguous()
+        log_decay = -weights["A_log"].exp() * functional.softplus(
+            functional.linear(normalized, weights["dt_proj"])+weights["dt_bias"], beta=1, threshold=20)
+        beta = (functional.linear(normalized, weights["beta"])+weights["beta_bias"]).sigmoid()
+        readout, last = _operator_call(function, q, key, value.contiguous(),
+                                       log_decay.unsqueeze(0).contiguous(), beta.unsqueeze(0).contiguous(),
+                                       recurrent, cfg, chunk_size, decode)
+        readout = readout.view(n, h, v)
+        scaled = readout * torch.rsqrt(readout.square().mean(-1, keepdim=True)+cfg.norm_epsilon) * weights["out_norm"]
+        gate = functional.silu(functional.linear(normalized, weights["gate"])).view(n, h, v)
+        x = x + functional.linear((scaled*gate).reshape(n, h*v), weights["out"])
+        final.append(torch.cat([last.reshape(-1)]+[history.reshape(-1) for history in next_history]))
+    return x, torch.stack(final)
+
+
+def fla_loop(x, params, cfg, initial=None, mode="chunk", chunk_size=64):
+    """FP32 CUDA [N,D]/[P]/[loops,S] -> (outputs, final cache).
+
+    ``chunk`` executes each logical loop through the official FLA chunk op.
+    ``decode`` executes one token at a time with its official fused recurrent
+    op, under no_grad/inference_mode; gradients are deliberately not emulated.
+    Both preserve all loop-specific matrix and raw-shortconv history states.
+    """
+    torch, functional, _, _, _, chunk, recurrent = _dependencies()
+    if mode not in ("chunk", "decode"):
+        raise ValueError("FLA mode must be 'chunk' or 'decode'")
+    if chunk_size not in (16, 32, 64):
+        raise ValueError("official FLA chunk_size must be 16, 32 or 64")
+    if x.ndim != 2 or x.shape[1] != cfg.dim:
+        raise ValueError("input must have shape [tokens, cfg.dim]")
+    if not x.is_cuda or not params.is_cuda or x.device != params.device:
+        raise ValueError("official FLA comparison requires input/parameters on the same CUDA device")
+    if x.dtype != torch.float32 or params.dtype != torch.float32:
+        raise ValueError("official FLA comparison is FP32; no implicit dtype conversion is performed")
+    if initial is None:
+        initial = x.new_zeros((cfg.loops, state_size(cfg)))
+    if tuple(initial.shape) != (cfg.loops, state_size(cfg)) or initial.device != x.device or initial.dtype != x.dtype:
+        raise ValueError("initial cache must be FP32 [loops,S] on the input CUDA device")
+    if mode == "decode" and torch.is_grad_enabled():
+        raise RuntimeError("official FLA fused recurrent decode is inference only; use torch.no_grad()")
+    weights = unpack_parameters(params, cfg)
+    if not x.shape[0]:
+        # There are no operator calls or token writes for an empty sequence.
+        return x + params.sum()*0, initial
+    if mode == "chunk":
+        return _loop(torch, functional, chunk, x, weights, cfg, initial, chunk_size, False)
+    outputs, cache = [], initial
+    for token in x.split(1, dim=0):
+        y, cache = _loop(torch, functional, recurrent, token, weights, cfg, cache, chunk_size, True)
+        outputs.append(y)
+    return torch.cat(outputs, dim=0), cache
+
+
+def official_rule(q, k, v, g, beta, initial=None, scale=None, mode="chunk", chunk_size=64):
+    """Direct official FLA GDN rule, without projections/norms/gates/residual.
+
+    q/k: [B,T,H,K], v: [B,T,H,V], g/beta: [B,T,H], state: [B,H,K,V].
+    ``g`` is already log decay and ``beta`` is already the actual write gate.
+    No Q/K normalization, sigmoid, or decay preprocessing is performed here.
+    FLA's fused recurrent path (mode='decode') has no backward implementation;
+    use the official chunk path for training and no_grad for decode benchmarks.
+    """
+    torch, _, _, _, _, chunk, recurrent = _dependencies()
+    if mode not in ("chunk", "decode", "fused_recurrent"):
+        raise ValueError("official_rule mode must be 'chunk' or 'decode'/'fused_recurrent'")
+    if chunk_size not in (16, 32, 64):
+        raise ValueError("official FLA chunk_size must be 16, 32 or 64")
+    if q.ndim != 4 or k.shape != q.shape or v.ndim != 4 or v.shape[:3] != q.shape[:3]:
+        raise ValueError("direct FLA rule expects q/k [B,T,H,K], v [B,T,H,V] with equal head counts")
+    if tuple(g.shape) != tuple(q.shape[:3]) or tuple(beta.shape) != tuple(q.shape[:3]):
+        raise ValueError("g and beta must have shape [B,T,H]")
+    if any(dimension < 1 for dimension in (*q.shape, v.shape[-1])):
+        raise ValueError("direct official FLA comparison requires positive B,T,H,K,V dimensions")
+    tensors = (q, k, v, g, beta)
+    if any(tensor.dtype != torch.float32 or not tensor.is_cuda or tensor.device != q.device for tensor in tensors):
+        raise ValueError("direct official FLA comparison requires FP32 tensors on one CUDA device")
+    state_shape = (q.shape[0], q.shape[2], q.shape[3], v.shape[3])
+    if initial is None:
+        initial = q.new_zeros(state_shape)
+    if tuple(initial.shape) != state_shape or initial.device != q.device or initial.dtype != torch.float32:
+        raise ValueError("initial must be FP32 [B,H,K,V] on the same CUDA device")
+    actual_scale = q.shape[-1]**-0.5 if scale is None else float(scale)
+    if not math.isfinite(actual_scale):
+        raise ValueError("scale must be finite")
+    decode = mode != "chunk"
+    return _operator_call(recurrent if decode else chunk,
+                          *(tensor.contiguous() for tensor in tensors), initial,
+                          None, chunk_size, decode, scale=actual_scale)
