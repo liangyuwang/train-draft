@@ -15,7 +15,7 @@ def main():
     if not compiler or not shutil.which(compiler[0]):
         raise SystemExit('An existing C++ compiler is required; nothing installed.')
     source=(root/'shared_gdn_cuda/include/gdn_wy_boundary_tensor.cuh').read_text()
-    body=source[source.index('template<int Warps> struct'):source.index('inline std::size_t shared_bytes')]
+    body=source[source.index('template<int Warps,bool Direct=false> struct'):source.index('inline std::size_t shared_bytes')]
     # One host thread emulates all lanes of one logical warp.
     body=body.replace('for(unsigned at=threadIdx.x;at<256;at+=32*Warps)',
                       'for(unsigned at=threadIdx.x/32;at<256;at+=Warps)')
@@ -24,8 +24,9 @@ def main():
                       'at=threadIdx.x/32;at<s.k*value_width;at+=Warps')
     body=body.replace('at=threadIdx.x;at<s.length(b)*value_width;at+=32*Warps',
                       'at=threadIdx.x/32;at<s.length(b)*value_width;at+=Warps')
-    body=body.replace('__shared__ Packed<Warps> packed;', 'static Packed<Warps> packed;')
+    body=body.replace('__shared__ Packed<Warps,Direct> packed;', 'static Packed<Warps,Direct> packed;')
     body=body.replace('extern __shared__ double storage[];', 'extern double storage[];')
+    body+=source[source.index('inline std::size_t shared_bytes'):source.index('template<bool Backward,int Warps,bool Direct=false> inline void launch')]
     adapter=(root/'tests/fixtures/wy_boundary_tensor_adapter.cpp').read_text()
     with tempfile.TemporaryDirectory(prefix='gdn-boundary-wmma-host-') as temp:
         src=Path(temp)/'test.cpp';exe=Path(temp)/'test'

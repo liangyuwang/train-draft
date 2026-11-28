@@ -31,7 +31,7 @@ _BACKEND_DEFAULTS = dict(
     overlap=False, cache_weights=False, prewarm_weights=False, stage_weights=False,
     gemm="cublas", parallel_recurrence=True, allow_tf32=False, matmul_precision="auto",
     recurrence="auto", wy_chunk_size=32, wy_min_tokens=256,
-    wy_precision="fp32", parallel_param_grads=True, parallel_shell=False,
+    wy_precision="fp32", wy_core_precision="bf16x6", parallel_param_grads=True, parallel_shell=False,
     wy_tensor_backward=False, wy_tensor_boundary=False, wy_parallel_solve=False,
     wy_value_tile=0, wy_tensor_warps=1, param_grad_rows=256,
     l2_fraction=0.5, l2_window_bytes=0, l2_offset_bytes=0,
@@ -84,7 +84,7 @@ def load_extension():
             "python -m shared_gdn_cuda.torch.build with existing PyTorch/CUDA/setuptools. "
             "No dependency is downloaded automatically."
         ) from exc
-    if getattr(extension, "binding_api_version", lambda: 0)() != 9:
+    if getattr(extension, "binding_api_version", lambda: 0)() != 10:
         raise RuntimeError(
             "The installed native GDN extension is stale. Rebuild with "
             "python -m shared_gdn_cuda.torch.build using existing dependencies."
@@ -116,8 +116,10 @@ def _backend_options(values, base=None):
         raise ValueError("allow_tf32 conflicts with matmul_precision")
     if options["gemm"] != "cublas" and options["matmul_precision"] not in ("auto", "fp32"):
         raise ValueError("reduced matmul precision requires gemm='cublas'")
-    if options["wy_precision"] not in ("fp32", "bf16x6"):
-        raise ValueError("wy_precision must be fp32 or bf16x6")
+    if options["wy_precision"] not in ("fp32", "bf16x6", "bf16"):
+        raise ValueError("wy_precision must be fp32, bf16x6 or bf16")
+    if options["wy_core_precision"] not in ("bf16x6", "bf16"):
+        raise ValueError("wy_core_precision must be bf16x6 or bf16")
     if options["recurrence"] not in ("auto", "recurrent", "wy"):
         raise ValueError("recurrence must be auto, recurrent or wy")
     for key in ("wy_chunk_size", "wy_min_tokens"):
@@ -291,7 +293,7 @@ def native_forward(x, params, cfg, initial=None, *, chunk_size=64, window_size=0
                    stage_weights=None, gemm=None, parallel_recurrence=None,
                    allow_tf32=None, matmul_precision=None, l2_fraction=None, l2_window_bytes=None,
                    l2_offset_bytes=None, recurrence=None, wy_chunk_size=None,
-                   wy_min_tokens=None, wy_precision=None, parallel_param_grads=None, parallel_shell=None,
+                   wy_min_tokens=None, wy_precision=None, wy_core_precision=None, parallel_param_grads=None, parallel_shell=None,
                    wy_value_tile=None, wy_tensor_warps=None, param_grad_rows=None,
                    wy_tensor_backward=None, wy_tensor_boundary=None, wy_parallel_solve=None,
                    session=None, batch_tile=0):
@@ -322,8 +324,12 @@ def native_forward(x, params, cfg, initial=None, *, chunk_size=64, window_size=0
     wy_precision=bf16x6 opts selected WY local matrix products into six BF16
     Tensor Core products of FP32 residual components; state contractions,
     boundary propagation, triangular solves and accumulation stay FP32 by default.
-    wy_tensor_backward enables compensated Tensor Core state/local gradient products;
-    wy_tensor_boundary enables fused compensated boundary products with a fixed
+    wy_precision=bf16 instead rounds each local dot operand once to BF16 and
+    uses one MMA per tile, with different rounding from the compensated policy.
+    wy_core_precision=bf16x6|bf16 independently selects compensated or direct
+    dot arithmetic for the following two stages. It never changes state storage.
+    wy_tensor_backward enables Tensor Core state/local gradient products;
+    wy_tensor_boundary enables fused boundary products with a fixed
     16-column value tile independent of wy_value_tile. State/adjoints and accumulated
     dW remain FP32. wy_parallel_solve enables cooperative FP32 triangular solves.
     These options are explicit and are not claims of GPU speed or equal rounding.
@@ -353,7 +359,7 @@ def native_forward(x, params, cfg, initial=None, *, chunk_size=64, window_size=0
         stage_weights=stage_weights, gemm=gemm, parallel_recurrence=parallel_recurrence,
         allow_tf32=allow_tf32, matmul_precision=matmul_precision, l2_fraction=l2_fraction, l2_window_bytes=l2_window_bytes,
         l2_offset_bytes=l2_offset_bytes, recurrence=recurrence, wy_chunk_size=wy_chunk_size,
-        wy_min_tokens=wy_min_tokens, wy_precision=wy_precision,
+        wy_min_tokens=wy_min_tokens, wy_precision=wy_precision, wy_core_precision=wy_core_precision,
         wy_tensor_backward=wy_tensor_backward, wy_tensor_boundary=wy_tensor_boundary, wy_parallel_solve=wy_parallel_solve,
         parallel_param_grads=parallel_param_grads, parallel_shell=parallel_shell, wy_value_tile=wy_value_tile,
         wy_tensor_warps=wy_tensor_warps, param_grad_rows=param_grad_rows), None if session is None else session.options)
@@ -406,7 +412,7 @@ class SharedGDN(torch.nn.Module):
                  prewarm_weights=True, stage_weights=False, gemm="cublas",
                  parallel_recurrence=True, allow_tf32=False, matmul_precision="auto", l2_fraction=0.5,
                  l2_window_bytes=0, l2_offset_bytes=0, recurrence="auto",
-                 wy_chunk_size=32, wy_min_tokens=256, wy_precision="fp32",
+                 wy_chunk_size=32, wy_min_tokens=256, wy_precision="fp32", wy_core_precision="bf16x6",
                  parallel_param_grads=True, parallel_shell=False, wy_value_tile=0, wy_tensor_warps=1,
                  param_grad_rows=256, batch_tile=0, wy_tensor_backward=False,
                  wy_tensor_boundary=False, wy_parallel_solve=False):
@@ -419,7 +425,7 @@ class SharedGDN(torch.nn.Module):
             stage_weights=stage_weights, gemm=gemm, parallel_recurrence=parallel_recurrence,
             allow_tf32=allow_tf32, matmul_precision=matmul_precision, l2_fraction=l2_fraction, l2_window_bytes=l2_window_bytes,
             l2_offset_bytes=l2_offset_bytes, recurrence=recurrence, wy_chunk_size=wy_chunk_size,
-            wy_min_tokens=wy_min_tokens, wy_precision=wy_precision,
+            wy_min_tokens=wy_min_tokens, wy_precision=wy_precision, wy_core_precision=wy_core_precision,
             wy_tensor_backward=wy_tensor_backward, wy_tensor_boundary=wy_tensor_boundary, wy_parallel_solve=wy_parallel_solve,
             parallel_param_grads=parallel_param_grads, parallel_shell=parallel_shell, wy_value_tile=wy_value_tile,
             wy_tensor_warps=wy_tensor_warps, param_grad_rows=param_grad_rows)))

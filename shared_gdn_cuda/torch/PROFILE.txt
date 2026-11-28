@@ -270,3 +270,24 @@ recompute, while the FLA wrapper can retain different intermediates. Larger
 4096/8192 windows are memory-gated tuning candidates; no speedup is assumed.
 Original precision failures stay failures; relaxed atol diagnostic runs cannot
 qualify a candidate. No new CUDA/GPU profile was produced on this Mac.
+
+ABI 10 direct-BF16 profiling
+--------------------------
+Keep dtype, projection policy, shape, window, shell and reduction options fixed
+while changing --wy-core-precision bf16x6 to bf16. Use --wy-tensor-backward
+and/or --wy-tensor-boundary explicitly. --wy-precision independently accepts
+fp32, bf16x6 and bf16 for local products. The shared packs and accumulator
+fragments are compile-time specializations, not only a requested numeric flag.
+
+Example after an accuracy-qualified benchmark on the same GPU:
+  python -m shared_gdn_cuda.torch.profile_cache --phase backward \
+    --dtype bfloat16 --matmul-precision bf16 --batch-size 8 --length 8192 \
+    --parallel-shell --wy-tensor-backward --wy-core-precision bf16 \
+    --wy-value-tile 4 --wy-tensor-warps 4 --report reports/direct_profile.json
+
+Compare useful MMA cycles, packing, barriers, active CTAs and register spills.
+Boundary still advances chunks causally with a fixed value tile16: removing
+compensation does not guarantee enough parallelism, especially B=1. All direct
+statistics count selected dispatches, not profiler-confirmed MMA instruction
+execution or exceptional per-tile FP32 fallbacks. Autotune remains free to use
+SIMT or compensated stages if faster among qualified candidates.

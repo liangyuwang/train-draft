@@ -5,6 +5,12 @@
 #include "gdn_wy_tensor_math.hpp"
 namespace gdn { namespace wy_boundary_tensor {
 constexpr std::size_t value_width=16;
+// Direct mode avoids decomposition, but keeps out-of-range tiles on the FP32
+// path. Share the dense kernels' guard for BF16 subnormals and for
+// separately accumulated products overflowing FP32 before cancellation.
+GDN_HD inline bool direct_safe(float value) {
+    return wy_tensor::operand_parts<true>(value).safe;
+}
 template<int Product> GDN_HD inline std::size_t reduction(const wy::Shape& s,std::size_t b) {
     return Product==0 || Product==2?s.k:s.length(b);
 }

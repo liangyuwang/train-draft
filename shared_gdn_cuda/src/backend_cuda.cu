@@ -235,8 +235,11 @@ template <class T,class Storage> class CudaBackend final : public Backend<T,Stor
             options_.gemm!=GemmMode::Scalar && n>1;
     }
     bool use_tensor_wy() const {
-        return std::is_same<T,float>::value && options_.wy_precision==WYPrecision::BF16x6;
+        return std::is_same<T,float>::value && options_.wy_precision!=WYPrecision::FP32;
     }
+
+    bool direct_local() const { return options_.wy_precision==WYPrecision::BF16; }
+    bool direct_core() const { return options_.wy_core_precision==WYCorePrecision::BF16; }
 
     bool use_tensor_gradients() const {
         return std::is_same<T,float>::value && options_.wy_tensor_backward;
@@ -436,7 +439,7 @@ public:
             checked(cudaGetDevice(&device_),"query active CUDA device");
             checked(cudaGetDeviceProperties(&properties_,device_),"query CUDA device properties");
             if (properties_.major<8 && (precision_==MatmulPrecision::BF16 || precision_==MatmulPrecision::TF32 || use_tensor_wy() || use_tensor_gradients() || use_tensor_boundary()))
-                throw std::runtime_error("BF16/TF32 GEMM or bf16x6 WY requires compute capability 8.0 or newer");
+                throw std::runtime_error("BF16/TF32 GEMM or WY Tensor Core arithmetic requires compute capability 8.0 or newer");
             if (borrow_compute_) compute_=reinterpret_cast<cudaStream_t>(stream);
             else checked(cudaStreamCreateWithFlags(&compute_,cudaStreamNonBlocking),"create compute stream");
             compute_initialized_=true;
@@ -596,10 +599,16 @@ public:
             if (phase==4 && wc) {
                 wy_cuda::forward(compute_,cfg,std::size_t(tokens),wc,workspace+w.q,workspace+w.k,
                     workspace+w.v,workspace+w.alpha,workspace+w.beta,initial_state,
-                    workspace+w.total,workspace+w.readout,final_state,save_intermediates,smem,batches,use_tensor_wy(),options_.wy_value_tile,options_.wy_tensor_warps,use_tensor_boundary());
+                    workspace+w.total,workspace+w.readout,final_state,save_intermediates,smem,batches,use_tensor_wy(),options_.wy_value_tile,options_.wy_tensor_warps,use_tensor_boundary(),direct_local(),direct_core());
                 ++stats_.wy_forward_calls;
-                if (use_tensor_wy()) ++stats_.wy_tensor_forward_calls;
-                if (use_tensor_boundary()) ++stats_.wy_tensor_boundary_forward_calls;
+                if (use_tensor_wy()) {
+                    ++stats_.wy_tensor_forward_calls;
+                    if (direct_local()) ++stats_.wy_direct_forward_calls;
+                }
+                if (use_tensor_boundary()) {
+                    ++stats_.wy_tensor_boundary_forward_calls;
+                    if (direct_core()) ++stats_.wy_direct_boundary_forward_calls;
+                }
                 stats_.wy_chunks+=batches*((std::size_t(tokens)+std::size_t(wc)-1)/std::size_t(wc));
                 continue;
             }
@@ -671,11 +680,20 @@ public:
                     workspace+w.v,workspace+w.alpha,workspace+w.beta,workspace+w.total,
                     workspace+w.d_readout,final_state_grad,workspace+w.d_q,workspace+w.d_k,
                     workspace+w.d_v,workspace+w.d_alpha,workspace+w.d_beta,initial_state_grad,smem,batches,use_tensor_wy(),options_.wy_value_tile,options_.wy_tensor_warps,
-                    use_tensor_gradients(),use_tensor_boundary(),use_parallel_solve());
+                    use_tensor_gradients(),use_tensor_boundary(),use_parallel_solve(),direct_local(),direct_core());
                 ++stats_.wy_backward_calls;
-                if (use_tensor_wy()) ++stats_.wy_tensor_backward_calls;
-                if (use_tensor_gradients()) ++stats_.wy_tensor_gradient_calls;
-                if (use_tensor_boundary()) ++stats_.wy_tensor_boundary_backward_calls;
+                if (use_tensor_wy()) {
+                    ++stats_.wy_tensor_backward_calls;
+                    if (direct_local()) ++stats_.wy_direct_backward_calls;
+                }
+                if (use_tensor_gradients()) {
+                    ++stats_.wy_tensor_gradient_calls;
+                    if (direct_core()) ++stats_.wy_direct_gradient_calls;
+                }
+                if (use_tensor_boundary()) {
+                    ++stats_.wy_tensor_boundary_backward_calls;
+                    if (direct_core()) ++stats_.wy_direct_boundary_backward_calls;
+                }
                 if (use_parallel_solve() && !use_tensor_boundary()) ++stats_.wy_parallel_solve_calls;
                 continue;
             }

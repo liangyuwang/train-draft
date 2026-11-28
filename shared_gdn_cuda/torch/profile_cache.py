@@ -55,7 +55,8 @@ def main(argv=None):
     parser.add_argument("--recurrence", choices=("auto", "recurrent", "wy"), default="auto")
     parser.add_argument("--wy-chunk-size", type=int, choices=(16, 32, 64), default=32)
     parser.add_argument("--wy-min-tokens", type=int, default=256)
-    parser.add_argument("--wy-precision", choices=("fp32", "bf16x6"), default="fp32")
+    parser.add_argument("--wy-precision", choices=("fp32", "bf16x6", "bf16"), default="fp32")
+    parser.add_argument("--wy-core-precision", choices=("bf16x6", "bf16"), default="bf16x6")
     parser.add_argument("--parallel-param-grads", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--parallel-shell", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--wy-tensor-backward", action=argparse.BooleanOptionalAction, default=False)
@@ -107,7 +108,7 @@ def main(argv=None):
                   "policy": "independent of GEMM, recurrence, staging and overlap; residency not guaranteed",
                   "backward": "fresh forward graph + synchronization outside each backward-only steady range",
                   "decode": "same prefilled prefix per repeat; token steps update the returned per-loop cache",
-                  "precision": "BF16/FP32/FP64 storage; BF16 retains FP32 state/cache/solve and accumulated dW; matmul_precision controls projections, wy_precision selects strict FP32 or bf16x6 matrix stages",
+                  "precision": "BF16/FP32/FP64 storage; BF16 retains FP32 state/cache/solve and accumulated dW; matmul_precision controls projections, wy_precision and wy_core_precision independently select SIMT/compensated/direct matrix products",
                   "timing": "instrumentation may perturb timings; use unprofiled benchmark.py for speed conclusions",
                   "memory": "HBM tape plus chunk recompute; no zero-HBM claim"}}
     try:
@@ -156,7 +157,7 @@ def main(argv=None):
         decode_tokens = torch.randn(dshape, device=device, dtype=dtype, generator=rng)*.3
         token_axis = 0 if args.batch_size == 1 else 1
         options = dict(recurrence=args.recurrence, wy_chunk_size=args.wy_chunk_size,
-                       wy_precision=args.wy_precision, parallel_param_grads=args.parallel_param_grads,
+                       wy_precision=args.wy_precision, wy_core_precision=args.wy_core_precision, parallel_param_grads=args.parallel_param_grads,
                        parallel_shell=args.parallel_shell,
                        wy_tensor_backward=args.wy_tensor_backward, wy_tensor_boundary=args.wy_tensor_boundary,
                        wy_parallel_solve=args.wy_parallel_solve,

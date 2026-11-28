@@ -38,13 +38,13 @@ def main():
     if any(arg != '--with-boundary' for arg in sys.argv[1:]):
         raise SystemExit('usage: check_wy_backward_tensor_schedule.py [--with-boundary]')
     source = (root/'shared_gdn_cuda/include/gdn_wy_backward_tensor.cuh').read_text()
-    body = kernel(source, 'template<bool Local,int Warps> __global__ void fused_products(')
+    body = kernel(source, 'template<bool Local,int Warps,bool Direct=false> __global__ void fused_products(')
     body = body.replace('for (unsigned at=threadIdx.x;at<256;at+=32*Warps)',
                         'for (unsigned at=warp;at<256;at+=Warps)')
-    body = body.replace('const wy_tensor::Expansion parts[3]=',
-                        'host_count_a(); const wy_tensor::Expansion parts[3]=')
-    body = body.replace('const wy_tensor::Expansion parts[2]=',
-                        'host_count_b(); const wy_tensor::Expansion parts[2]=')
+    body = body.replace('const wy_tensor::OperandParts<Direct> parts[3]=',
+                        'host_count_a(); const wy_tensor::OperandParts<Direct> parts[3]=')
+    body = body.replace('const wy_tensor::OperandParts<Direct> parts[2]=',
+                        'host_count_b(); const wy_tensor::OperandParts<Direct> parts[2]=')
     body = body.replace('__shared__ __align__(32)', 'alignas(32) static').replace('at+=32', '++at')
     start = source.index('namespace wm = nvcuda::wmma;')
     helpers = source[start:source.index('#endif', start)]
@@ -61,7 +61,7 @@ def main():
     boundary_unit = ''
     if with_boundary:
         boundary_source = (root/'shared_gdn_cuda/include/gdn_wy_boundary_tensor.cuh').read_text()
-        boundary_body = boundary_source[boundary_source.index('template<int Warps> struct'):
+        boundary_body = boundary_source[boundary_source.index('template<int Warps,bool Direct=false> struct'):
                                         boundary_source.index('inline std::size_t shared_bytes')]
         boundary_body = boundary_body.replace('for(unsigned at=threadIdx.x;at<256;at+=32*Warps)',
             'for(unsigned at=threadIdx.x/32;at<256;at+=Warps)').replace('at+=32)', '++at)')
@@ -69,13 +69,13 @@ def main():
             'at=threadIdx.x/32;at<s.k*value_width;at+=Warps')
         boundary_body = boundary_body.replace('at=threadIdx.x;at<s.length(b)*value_width;at+=32*Warps',
             'at=threadIdx.x/32;at<s.length(b)*value_width;at+=Warps')
-        boundary_body = boundary_body.replace('__shared__ Packed<Warps> packed;', 'static Packed<Warps> packed;')
+        boundary_body = boundary_body.replace('__shared__ Packed<Warps,Direct> packed;', 'static Packed<Warps,Direct> packed;')
         boundary_body = boundary_body.replace('extern __shared__ double storage[];', 'extern double storage[];')
         boundary_fixture = (root/'tests/fixtures/wy_boundary_tensor_adapter.cpp').read_text()
         begin = boundary_fixture.index('namespace gdn { namespace wy_cooperative {')
         end = boundary_fixture.index('std::size_t cases=0,checks=0;', begin)
         boundary_unit = boundary_fixture[begin:end].replace('// @BOUNDARY_KERNELS@', boundary_body)
-        boundary_unit += boundary_fixture[boundary_fixture.index('template<bool Backward> void boundary('):
+        boundary_unit += boundary_fixture[boundary_fixture.index('template<bool Backward,bool Direct=false> void boundary('):
                                           boundary_fixture.index('struct Data {')]
         prelude = '#define GDN_HOST_COMBINED_BOUNDARY 1\n#include "gdn_wy_boundary_tensor_math.hpp"\n'+prelude
     unit = prelude+boundary_unit+'\nnamespace gdn { namespace wy_backward_tensor {\n'+helpers+body+scalar+'\n} }\n'+fixture

@@ -1320,5 +1320,336 @@
     "gpu_timing_run": false,
     "gpu_compute_sanitizer_run": false,
     "remaining_validation": "Rebuild ABI9 with installed CUDA/PyTorch, run test_wy_core and official FLA mixed/WY suites without changing budgets, then fixed independent variants and native_window_autotuned. No GPU speedup claimed."
+  },
+  "direct_bf16_v10": {
+    "validated_at": "2026-11-28T11:28:30.537153-08:00",
+    "base_revision": "88439a6176f1583d2c4acd7a51d4aded57a2331d",
+    "binding_abi": 10,
+    "autotune_schema": 4,
+    "autotune_default_candidate_limit": 56,
+    "source_sha256_changed_files": {
+      "README.md": "1483ea6f98a142863d0eb61863960f6263474a0718e21c45ee34db72be930449",
+      "shared_gdn_cuda/README.txt": "e0a4a13a9d1102dba74cec0419bf49e5eb90312290349f6e28af5e6f85083ba9",
+      "shared_gdn_cuda/include/gdn_backend.hpp": "6dab4ea83e86c1d09778e118edd7a927714f2ad537686876e3f1a5e6a99df6ed",
+      "shared_gdn_cuda/include/gdn_wy_backward_tensor.cuh": "fa389a9bd4b2d896a02e0bb607c523139ffaf8df935a44770e2e7cebdec7f868",
+      "shared_gdn_cuda/include/gdn_wy_boundary_tensor.cuh": "7d3fa88fc4ecc9df2edb5c57ea5952769c3c8b8a51f1dbb84827c360823cb21e",
+      "shared_gdn_cuda/include/gdn_wy_boundary_tensor_math.hpp": "d7753f0f22b29771ed5032887c9e122b7764fc7b703a9af1db96cf6f1fc59d2f",
+      "shared_gdn_cuda/include/gdn_wy_cuda.cuh": "7f95358f1fb150e42d95b9b968dbae994d95dcaae03d8a365ab2b96f286b0712",
+      "shared_gdn_cuda/include/gdn_wy_tensor.cuh": "ba6081674fa6012bd0a458350812559ff9a51855f87f384a7b8299be2113df84",
+      "shared_gdn_cuda/include/gdn_wy_tensor_math.hpp": "bfb0a7025f5d617a67083cdd2ba08b68d502f2bacf925c76f1dbcba65ee68629",
+      "shared_gdn_cuda/src/backend_cuda.cu": "f063da89d6ec9ca1f984fb1cd73412c2b37e23edf70b34c1b2d5f1fbb9bfb84b",
+      "shared_gdn_cuda/src/main.cpp": "958afd3c02b910c13c5bbefc8e4fe96006319c8c8e0493e846596fb33bf5f3a0",
+      "shared_gdn_cuda/torch/PRECISION_POLICY.md": "4e1c962dd25ac7014b84243203335d998644ee66f957089b4919fff0c865be5c",
+      "shared_gdn_cuda/torch/PROFILE.txt": "ab793f66bf564956805b7be32bcb6010ac1d58665d620ee785f2393ae9a3f381",
+      "shared_gdn_cuda/torch/accuracy_metrics.py": "340baf7887fab4cbd4dd8b4543524f75d80c36d4dbd54afb80034bb29e77076f",
+      "shared_gdn_cuda/torch/autotune.py": "e00f2834581a986cadd510498eefb7968a36f8a8c775761f84d00168ca41cbfb",
+      "shared_gdn_cuda/torch/benchmark.py": "72f2829ab611057e2212048d52f5234f9f67c280bd59ae8e164940b67070fc12",
+      "shared_gdn_cuda/torch/binding.cpp": "2282ad87d26b75d9d55b0339333b1959ce22b1840e53e303fafa8a2417856765",
+      "shared_gdn_cuda/torch/module.py": "6f3e9af8e31a90008256afc65faf3f4db22cb990c97748ffea1bdcac3577b11f",
+      "shared_gdn_cuda/torch/profile_cache.py": "e2918f37c77a8bc3f1c9d4907f2a04eea5b800266de888beffb17a74d550f0ab",
+      "shared_gdn_cuda/torch/test_mixed_precision.py": "f64460aeabc69da1d1f739db7d5b74874bebf29a1bb07b8e510ed754a2c7716a",
+      "shared_gdn_cuda/torch/test_wy.py": "a43dcf87525367c5bc0de36380d89beaab7239d82ce2f534ac6bf5b184007839",
+      "shared_gdn_cuda/torch/test_wy_core.py": "1b50b6ac2df025c5546d3f5434adf6bde91c0429ff61c010f48606dd0525e006",
+      "tests/README.md": "6be95a1a8e4b3cf9ac4dd2fba2301d8f1b8ccb00f08e44c3f8e4ec1f78fb416c",
+      "tests/check_accuracy_metrics.py": "686af44e652006c66aa4759311b0df9112a64925f2d82b44c45c460595c6ef25",
+      "tests/check_autotune.py": "bf5231d3831e0c203a919b9348d889b42fbebad89df48cf44886e569ab8a6148",
+      "tests/check_benchmark_accuracy.py": "489c1697a6cf06d234305a7464862125f8ec9031b44c9de37230def5da193a13",
+      "tests/check_binding_schedule.py": "cf6c9f4d4d2899e9fee30be5b00dee765f8abf1cb3cbeec2dcc940d2b1bc3fac",
+      "tests/check_decode_vjp_contract.py": "d7304f838a7dd5dd59bd5832824ed258af828726a4b724522fe1780e6de23037",
+      "tests/check_optimization_dispatch.py": "69ded723a77b639e4d5642e21347d02b29942c12d3e35560ee4b9b01ca317d79",
+      "tests/check_wy_backward_tensor_schedule.py": "f351eb5ef53f3e22ef4369c7f9f2a557e5e053cb174c3a0986408a9b54cff765",
+      "tests/check_wy_boundary_tensor.py": "4bba27af85556c7a9d4eb0181aa532831d2aa261aafb4502695c610d2ba9d428",
+      "tests/check_wy_precision_dispatch.py": "4ad088b624dc9ecd18c4e8c17127ed788c251c0ce59d7f90318f675d3777347a",
+      "tests/check_wy_tensor_schedule.py": "b09b4a8d45207f39c86676f20edc25047719615c09bceb3c0c102b71adefb6a1",
+      "tests/fixtures/optimization_dispatch_adapter.cpp": "1f5d0aaa97779156312fb26907a04f51869c69248875c7de01a9768ad7470537",
+      "tests/fixtures/wy_backward_tensor_schedule_adapter.cpp": "8015d196f565d4a9ce93d30f768b76d3f4c9cd713c239964a8332c985798e90e",
+      "tests/fixtures/wy_boundary_tensor_adapter.cpp": "579878175df77987c79eba81c5a3bed715f6d3bda57a55b6135c4395dce8fc53",
+      "tests/fixtures/wy_precision_dispatch_adapter.cpp": "05b09b8cced56f3d576ba0abfc41ad1850a240e226969036ce450aa4046a0b23",
+      "tests/fixtures/wy_tensor_schedule_adapter.cpp": "bd61dbeb1ad4f65307ec6ee027799f9050de37cfe404e7a204fa4c1450bcb53d"
+    },
+    "precision": {
+      "model_equations_changed": false,
+      "state_dstate_solve_dW": "FP32",
+      "direct_dot": "single BF16 operand component, one MMA per contraction tile, FP32 accumulation; different rounding from BF16x6/FP32",
+      "default_core_dot": "bf16x6",
+      "strict_budgets_changed": false,
+      "explicit_policy": "fla_comparable v1: corresponding-element max(original strict floor,1.10*FLA error), plus per-tensor and named parameter-gradient RMSE; actual FLA and same FP64 oracle required",
+      "policy_is_strict_pass": false
+    },
+    "checks": [
+      {
+        "command": "bash shared_gdn_cuda/build.sh cpu",
+        "passed": true
+      },
+      {
+        "command": "python3 tests/check_binding_schedule.py",
+        "passed": true,
+        "cases": 5425,
+        "values": 4892944,
+        "metadata_checks": 203,
+        "python_option_checks": 91,
+        "python_api_checks": 30
+      },
+      {
+        "command": "python3 tests/check_optimization_dispatch.py",
+        "passed": true,
+        "cases": 7209,
+        "launch_spies": 324,
+        "guard_checks": 129600,
+        "dtype_dispatch_checks": 114
+      },
+      {
+        "command": "python3 tests/check_mixed_binding_schedule.py",
+        "passed": true,
+        "cases": 98,
+        "values": 490808,
+        "dtype_checks": 1274
+      },
+      {
+        "command": "python3 tests/check_wy_tensor_schedule.py",
+        "passed": true,
+        "cases": 102,
+        "checks": 3729732
+      },
+      {
+        "command": "python3 tests/check_wy_boundary_tensor.py",
+        "passed": true,
+        "cases": 51,
+        "checks": 2211421,
+        "direct_cases": 27,
+        "direct_max_vs_quantized_reference": 0
+      },
+      {
+        "command": "python3 tests/check_wy_backward_tensor_schedule.py --with-boundary",
+        "passed": true,
+        "cases": 96,
+        "checks": 6401124,
+        "compensated_max_scaled_error": 0.00367989638156
+      },
+      {
+        "command": "python3 tests/check_wy_precision_dispatch.py",
+        "passed": true,
+        "cases": 409,
+        "checks": 11473
+      },
+      {
+        "command": "python3 tests/check_wy_cuda_schedule.py",
+        "passed": true,
+        "wy_exact_cases": 64,
+        "wy_values": 356586,
+        "cooperative_solve_cases": 16,
+        "recurrent_cases": 72,
+        "recurrent_values": 424080
+      },
+      {
+        "command": "python3 tests/check_accuracy_metrics.py",
+        "passed": true,
+        "tests": 41
+      },
+      {
+        "command": "python3 tests/check_autotune.py",
+        "passed": true,
+        "tests": 47
+      },
+      {
+        "command": "python3 tests/check_benchmark_accuracy.py",
+        "passed": true,
+        "tests": 34
+      },
+      {
+        "command": "python3 tests/check_decode_vjp_contract.py",
+        "passed": true,
+        "tests": 3
+      },
+      {
+        "command": "python3 tests/check_fla_precision_contract.py",
+        "passed": true,
+        "tests": 9
+      },
+      {
+        "command": "AST parse shared_gdn_cuda/torch/*.py and tests/check_*.py",
+        "passed": true,
+        "files": 35
+      },
+      {
+        "command": "git diff --check",
+        "passed": true
+      }
+    ],
+    "host_scope": "Actual kernel bodies run under logical-warp WMMA/CTA adapters with ASAN/UBSAN. Direct dot matches independent BF16-rounded operand reference. This does not validate NVCC, GPU reductions/races/resources/streams or performance.",
+    "available_packages": {
+      "torch": false,
+      "fla": false,
+      "numpy": false,
+      "triton": false
+    },
+    "nvcc": null,
+    "packages_installed": [],
+    "unavailable_probes": [
+      {
+        "entrypoint": "gpu",
+        "exit_code": 2,
+        "status": "unavailable",
+        "gpu_executed": false,
+        "arguments": {
+          "device": "cuda:0",
+          "dtype": "bfloat16",
+          "precision": "direct",
+          "accuracy_policy": "fla_comparable",
+          "long_length": 8193,
+          "report": "/tmp/gdn_direct_bf16_gpu_unavailable.json"
+        },
+        "reason": "PyTorch is not installed; nothing installed"
+      },
+      {
+        "entrypoint": "benchmark",
+        "exit_code": 2,
+        "status": "unavailable",
+        "gpu_executed": false,
+        "arguments": {
+          "report": "/tmp/gdn_direct_bf16_benchmark_unavailable.json",
+          "lengths": [
+            2048,
+            8192
+          ],
+          "batch_sizes": [
+            1,
+            8
+          ],
+          "batch_tile": 0,
+          "dim": 128,
+          "heads": 2,
+          "key_dim": 64,
+          "value_dim": 96,
+          "loops": 4,
+          "conv_size": 4,
+          "chunk_size": 64,
+          "window_size": 2048,
+          "wy_chunk_size": 32,
+          "wy_min_tokens": 256,
+          "wy_precision": "fp32",
+          "wy_core_precision": "bf16x6",
+          "parallel_param_grads": true,
+          "parallel_shell": false,
+          "wy_tensor_backward": false,
+          "wy_tensor_boundary": false,
+          "wy_parallel_solve": false,
+          "wy_value_tile": 0,
+          "wy_tensor_warps": 1,
+          "param_grad_rows": 256,
+          "autotune_budget_mib": null,
+          "autotune_max_candidates": 56,
+          "autotune_cache": null,
+          "autotune_warmup": 1,
+          "autotune_repeats": 3,
+          "autotune_tensor_core": true,
+          "state_stride": 2,
+          "fla_chunk_size": 64,
+          "warmup": 3,
+          "repeats": 10,
+          "decode_steps": 16,
+          "phases": [
+            "prefill",
+            "backward",
+            "forward_backward",
+            "decode"
+          ],
+          "variants": [
+            "native_window_autotuned"
+          ],
+          "dtype": "bfloat16",
+          "matmul_precision": "bf16",
+          "allow_tf32": false,
+          "l2_fraction": 0.5,
+          "l2_window_bytes": 0,
+          "l2_offset_bytes": 0,
+          "seed": 2027,
+          "device": "cuda:0",
+          "accuracy_policy": "fla_comparable",
+          "accuracy_gate": "fp64",
+          "atol": 0.0005,
+          "rtol": 0.003,
+          "grad_atol": 0.002,
+          "grad_rtol": 0.005,
+          "fp64_atol": 0.0005,
+          "fp64_rtol": 0.003,
+          "fp64_grad_atol": 0.002,
+          "fp64_grad_rtol": 0.005,
+          "bf16_atol": 0.02,
+          "bf16_rtol": 0.05,
+          "bf16_grad_atol": 0.03,
+          "bf16_grad_rtol": 0.1,
+          "bf16_fp64_atol": 0.02,
+          "bf16_fp64_rtol": 0.05,
+          "bf16_fp64_grad_atol": 0.03,
+          "bf16_fp64_grad_rtol": 0.1
+        },
+        "reason": null
+      },
+      {
+        "entrypoint": "profile",
+        "exit_code": 2,
+        "status": "unavailable",
+        "gpu_executed": false,
+        "arguments": {
+          "phase": "backward",
+          "length": 8192,
+          "decode_steps": 8,
+          "batch_size": 8,
+          "batch_tile": 0,
+          "dim": 128,
+          "heads": 2,
+          "key_dim": 64,
+          "value_dim": 96,
+          "loops": 4,
+          "conv_size": 4,
+          "chunk_size": 64,
+          "window_size": 2048,
+          "recurrence": "auto",
+          "wy_chunk_size": 32,
+          "wy_min_tokens": 256,
+          "wy_precision": "fp32",
+          "wy_core_precision": "bf16",
+          "parallel_param_grads": true,
+          "parallel_shell": true,
+          "wy_tensor_backward": true,
+          "wy_tensor_boundary": false,
+          "wy_parallel_solve": false,
+          "wy_value_tile": 4,
+          "wy_tensor_warps": 4,
+          "param_grad_rows": 256,
+          "state_stride": 2,
+          "dtype": "bfloat16",
+          "warmup": 3,
+          "repeats": 1,
+          "gemm": "cublas",
+          "serial_recurrence": false,
+          "matmul_precision": "bf16",
+          "allow_tf32": false,
+          "cache_weights": false,
+          "prewarm_weights": false,
+          "stage_weights": false,
+          "overlap": false,
+          "l2_fraction": 0.5,
+          "l2_window_bytes": 0,
+          "l2_offset_bytes": 0,
+          "profile_setup": false,
+          "seed": 2027,
+          "device": "cuda:0",
+          "report": "/tmp/gdn_direct_bf16_profile_unavailable.json"
+        },
+        "reason": "Required local packages/extension missing. Nothing installed or built."
+      }
+    ],
+    "cuda_compilation_run": false,
+    "gpu_accuracy_run": false,
+    "official_fla_run": false,
+    "gpu_timing_run": false,
+    "gpu_compute_sanitizer_run": false,
+    "gpu_core_cases_prepared": {
+      "compensated_both_dtypes": 54,
+      "direct_both_dtypes": 60
+    },
+    "remaining_validation": "Rebuild ABI10 using installed CUDA/PyTorch; run direct test_wy_core with explicit fla_comparable policy and benchmark native_window_autotuned for BF16 B1/B8 N2048/N8192. Inspect strict and policy reports separately; no tolerance override or GPU speedup claim."
   }
 }

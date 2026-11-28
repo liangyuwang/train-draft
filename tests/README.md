@@ -179,10 +179,43 @@ using lane shuffles and per-warp barriers, under its original roundoff budget.
 These checks test indexing, equations and host synchronization; they do not
 compile CUDA or emulate hardware MMA rounding, GPU races, occupancy or speed.
 
-GPU: rebuild ABI 9, then run `python -m shared_gdn_cuda.torch.test_wy_core`.
+GPU: rebuild ABI 10, then run `python -m shared_gdn_cuda.torch.test_wy_core`.
 It separately validates independent/combined routes against same-input FP64
 recurrence and strict WY, including full VJP, prefill, decode exclusion, batch,
 odd tails and N=8193 windows. Original accuracy budgets are used, with no CLI
 tolerance override. Official FLA comparisons remain in `test_wy`,
 `test_mixed_precision` and `benchmark`; add the independent core flags or use
 the explicit benchmark variants documented in the root README.
+
+## Direct BF16 throughput and explicit FLA-relative policy (ABI 10)
+
+The original strict thresholds remain unchanged. Direct operand rounding is a
+separate mode; host tests compare it against independent BF16-rounded dot
+arithmetic while keeping FP32 state and reductions. These adapters are not
+NVCC compilation or a model of hardware Tensor Core reduction order.
+
+```bash
+python3 tests/check_wy_precision_dispatch.py
+python3 tests/check_wy_tensor_schedule.py
+python3 tests/check_wy_boundary_tensor.py
+python3 tests/check_wy_backward_tensor_schedule.py --with-boundary
+python3 tests/check_accuracy_metrics.py
+python3 tests/check_autotune.py
+python3 tests/check_benchmark_accuracy.py
+python3 tests/check_decode_vjp_contract.py
+```
+
+On the GPU rebuild ABI 10 and run:
+
+```bash
+python -m shared_gdn_cuda.torch.test_wy_core --dtype bfloat16 \
+  --precision direct --accuracy-policy fla_comparable \
+  --report reports/wy_direct_bf16_accuracy.json
+```
+
+This exercises independent stages and combinations, 1/2/4 warps, odd/tail
+shapes, batch, long windows, output/cache/full VJP, and prefill→decode. Official
+FLA fused recurrent decode is inference only; FLA training VJPs use chunk.
+Strict diagnostics remain in the new-policy report. Per-element FLA envelopes
+and per-parameter RMSE prevent a global relative-L2 score hiding local errors.
+Failure is not converted to a pass or an increased tolerance.

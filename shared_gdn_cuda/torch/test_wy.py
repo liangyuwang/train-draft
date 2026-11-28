@@ -23,7 +23,8 @@ def main(argv=None):
     parser.add_argument("--report", type=Path, default=Path("reports/wy_accuracy.json"))
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--seed", type=int, default=2143)
-    parser.add_argument("--wy-precision", choices=("fp32", "bf16x6"), default="fp32")
+    parser.add_argument("--wy-precision", choices=("fp32", "bf16x6", "bf16"), default="fp32")
+    parser.add_argument("--wy-core-precision", choices=("bf16x6", "bf16"), default="bf16x6")
     parser.add_argument("--parallel-param-grads", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--parallel-shell", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--wy-tensor-backward", action=argparse.BooleanOptionalAction, default=False)
@@ -124,6 +125,7 @@ def main(argv=None):
         options = dict(gemm="cublas", allow_tf32=False, parallel_recurrence=True,
                        recurrence=policy if kind in ("wy", "strict_wy") else "recurrent",
                        wy_precision=args.wy_precision if kind == "wy" else "fp32",
+                       wy_core_precision=args.wy_core_precision if kind == "wy" else "bf16x6",
                        parallel_param_grads=args.parallel_param_grads if kind == "wy" else False,
                        parallel_shell=args.parallel_shell if kind == "wy" else False,
                        wy_tensor_backward=args.wy_tensor_backward if kind == "wy" else False,
@@ -210,7 +212,7 @@ def main(argv=None):
                "recurrence": policy, "overlap": overlap, "gate_case": gate_case,
                "batch_size": batch, "wy_tensor_backward": args.wy_tensor_backward,
                "wy_tensor_boundary": args.wy_tensor_boundary, "wy_parallel_solve": args.wy_parallel_solve,
-               "parallel_shell": args.parallel_shell, "wy_precision": args.wy_precision, "parallel_param_grads": args.parallel_param_grads,
+               "parallel_shell": args.parallel_shell, "wy_precision": args.wy_precision, "wy_core_precision": args.wy_core_precision, "parallel_param_grads": args.parallel_param_grads,
                "wy_value_tile": args.wy_value_tile, "wy_tensor_warps": args.wy_tensor_warps,
                "param_grad_rows": args.param_grad_rows,
                "split": split, "decode_prefix": decode_prefix,
@@ -236,7 +238,7 @@ def main(argv=None):
             if name == "auto_wy_window_recurrent_tail":
                 assert row["wy_stats"]["parallel_forward_launches"] > 0, row["wy_stats"]
             tensor_calls = row["wy_stats"]["wy_tensor_forward_calls"]
-            if args.wy_precision == "bf16x6" and row["wy_stats"]["wy_forward_calls"]:
+            if args.wy_precision != "fp32" and row["wy_stats"]["wy_forward_calls"]:
                 assert tensor_calls > 0, row["wy_stats"]
                 if train:
                     assert row["wy_stats"]["wy_tensor_backward_calls"] > 0, row["wy_stats"]

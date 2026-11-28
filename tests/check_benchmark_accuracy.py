@@ -222,12 +222,24 @@ class Runtime:
         if self.scenario=="peer_gradient" and peer and label.endswith("dparams"): passed=False
         if self.scenario=="peer_decode" and peer and actual.decoded: passed=False
         if self.scenario=="native_bad" and native_oracle and label.endswith("dinitial"): passed=False
+        if self.scenario=="policy_ok_strict_bad" and (native_oracle or baseline_oracle): passed=False
         if self.scenario=="baseline_bad" and baseline_oracle: passed=False
         if self.scenario=="invalid_native" and native_oracle: valid=passed=False
         if self.scenario=="invalid_fla" and (baseline_oracle or peer): valid=passed=False
         return dict(valid=valid,passed=passed,atol=atol,rtol=rtol,
                     elements_outside_tolerance=int(not passed),max_scaled_error=0. if passed else 1.25,
                     label=label,host_adapter=True)
+
+    def policy_metrics(self,torch,actual,baseline,oracle,budgets,**kwargs):
+        # Arithmetic is exercised independently in check_accuracy_metrics.py;
+        # these markers test the real benchmark decision and lifetime flow.
+        assert actual.keys()==baseline.keys()==oracle.keys()
+        assert all(v.owner=='oracle' for v in oracle.values())
+        assert all(v.owner=='fla' for v in baseline.values())
+        assert kwargs['parameter_slices']==[('all',0,8)]
+        passed=self.scenario!='policy_bad'
+        return {key:dict(valid=True,passed=passed,policy='fla_comparable',host_adapter=True)
+                for key in actual}
 
     def execute(self, extra=()):
         with tempfile.TemporaryDirectory(prefix="gdn-benchmark-host-") as tmp:
@@ -239,6 +251,8 @@ class Runtime:
                      "shared_gdn_cuda.torch.module":self.module,"shared_gdn_cuda.torch.fla_reference":self.fla_reference,
                      "shared_gdn_cuda.torch.autotune":self.autotune_module}
             with patch.dict(sys.modules,modules), patch.object(benchmark,"tensor_metrics",self.metric), \
+                    patch.object(benchmark,"fla_comparable_results",self.policy_metrics), \
+                    patch.object(benchmark,"parameter_gradient_slices",lambda cfg:[("all",0,8)]), \
                     redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                 code=benchmark.main(args)
             return code,json.loads(path.read_text())
@@ -723,6 +737,9 @@ class BenchmarkAccuracyTest(unittest.TestCase):
                          ('native_window_wy_solve','wy_parallel_solve')):
             opts=benchmark.VARIANTS[name]
             self.assertEqual({k for k in opts if opts[k]!=base[k]}, {key})
+        for name in ('native_window_wy_core_reference','native_window_wy_grad_tensor',
+                     'native_window_wy_boundary_tensor','native_window_wy_core_tensor'):
+            self.assertEqual(benchmark.VARIANTS[name]['wy_core_precision'],'bf16x6')
         combined=benchmark.VARIANTS['native_window_wy_core_tensor']
         self.assertTrue(combined['wy_tensor_backward'] and combined['wy_tensor_boundary'])
         self.assertFalse(combined['wy_parallel_solve'])
@@ -748,6 +765,62 @@ class BenchmarkAccuracyTest(unittest.TestCase):
         data=benchmark.native_execution_metadata('bfloat16',options,dict(wy_tensor_gradient_calls=2,wy_tensor_boundary_backward_calls=1,wy_parallel_solve_calls=1))
         self.assertTrue(data['wy_tensor_gradient_observed_session'] and data['wy_tensor_boundary_observed_session'] and data['wy_parallel_solve_observed_session'])
         self.assertEqual(data['tensor_core_usage'],'not_profiled')
+
+    def test_fla_policy_labels_pass_without_relabelling_strict_results(self):
+        runtime=Runtime('policy_ok_strict_bad')
+        code,report=runtime.execute(['--dtype','bfloat16','--accuracy-policy','fla_comparable'])
+        self.assertEqual(code,0,report)
+        self.assertEqual(report['status'],'fla_comparable_passed')
+        self.assertFalse(report['native_accuracy_passed'])
+        self.assertFalse(report['baseline_accuracy_passed'])
+        self.assertTrue(report['policy_accuracy_passed'])
+        native=report['accuracy_preflight'][1]
+        self.assertTrue(native['timing_allowed'])
+        self.assertFalse(native['strict_gate_passed'])
+        self.assertIn('fla_comparable',native['decode'])
+        for row in report['results']:
+            self.assertIsNone(row['speedup_vs_fla'])
+            if row['variant']!='fla':
+                self.assertTrue(row['policy_speedup_qualified'])
+                self.assertGreater(row['policy_speedup_vs_fla'],0)
+                self.assertEqual(row['timing_classification'],'fla_comparable_qualified')
+        self.assertFalse(any(runtime.float64_live_at_timing))
+
+    def test_fla_policy_rejection_invalid_data_and_optional_agreement_gate(self):
+        for scenario,extra in (('policy_bad',()),('invalid_fla',()),('invalid_native',()),
+                               ('peer_gradient',('--accuracy-gate','both'))):
+            runtime=Runtime(scenario)
+            code,report=runtime.execute(['--accuracy-policy','fla_comparable',*extra])
+            self.assertEqual(code,1,report)
+            self.assertEqual(runtime.events,0)
+        with redirect_stderr(io.StringIO()),self.assertRaises(SystemExit):
+            benchmark.parse_args(['--accuracy-policy','loose'])
+
+    def test_policy_and_fla_chunk_are_forwarded_to_autotune(self):
+        runtime=Runtime('pass')
+        code,report=runtime.execute(['--accuracy-policy','fla_comparable','--variants','native_window_autotuned',
+                                     '--fla-chunk-size','32'])
+        self.assertEqual(code,0,report)
+        self.assertEqual(runtime.tune_calls[0]['accuracy_policy'],'fla_comparable')
+        self.assertEqual(runtime.tune_calls[0]['fla_chunk_size'],32)
+        self.assertEqual(runtime.tune_calls[0]['max_candidates'],56)
+
+    def test_direct_dot_variants_expose_effective_arithmetic_independently(self):
+        runtime=Runtime('pass')
+        names=['native_window_wy_grad_bf16','native_window_wy_boundary_bf16',
+               'native_window_wy_core_bf16','native_window_wy_local_bf16','native_window_wy_all_bf16']
+        code,report=runtime.execute(['--dtype','bfloat16','--variants',*names,'--phases','backward'])
+        self.assertEqual(code,0,report)
+        for row in report['results']:
+            if row['variant']=='fla': continue
+            self.assertEqual(row['native_execution']['wy_core_precision_requested'],
+                'bf16x6' if row['variant']=='native_window_wy_local_bf16' else 'bf16')
+            self.assertEqual(row['native_execution']['tensor_core_usage'],'not_profiled')
+        meta=benchmark.native_execution_metadata('bfloat16',dict(wy_precision='bf16',wy_core_precision='bf16'),
+            dict(wy_direct_forward_calls=1,wy_direct_gradient_calls=1,wy_direct_boundary_backward_calls=1))
+        self.assertTrue(meta['wy_direct_local_observed_session'])
+        self.assertTrue(meta['wy_direct_gradient_observed_session'])
+        self.assertTrue(meta['wy_direct_boundary_observed_session'])
 
     def test_fp64_same_values_and_cotangents_and_not_timed(self):
         runtime=Runtime("pass"); code,report=runtime.execute(["--allow-tf32"])

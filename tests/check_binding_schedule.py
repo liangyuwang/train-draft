@@ -69,7 +69,11 @@ def check_python_options(repo):
     assert options({"wy_precision":"bf16x6", "parallel_param_grads":False})["wy_precision"] == "bf16x6"
     assert options({"parallel_param_grads":False})["parallel_param_grads"] is False
     assert options({"wy_precision":"bf16x6"}, options({"gemm":"scalar"}))["gemm"] == "scalar"
-    cases = 19
+    assert options({"wy_precision":"bf16"})["wy_precision"] == "bf16"
+    assert options({})["wy_core_precision"] == "bf16x6"
+    assert options({"wy_core_precision":"bf16"})["wy_core_precision"] == "bf16"
+    assert options({"wy_core_precision":None}, options({"wy_core_precision":"bf16"}))["wy_core_precision"] == "bf16"
+    cases = 23
     for key in ("wy_tensor_backward", "wy_tensor_boundary", "wy_parallel_solve"):
         assert options({})[key] is False
         assert options({key: True})[key] is True
@@ -93,7 +97,7 @@ def check_python_options(repo):
                 cases += 1
             else:
                 raise AssertionError("invalid tuning knob accepted: " + repr((key, value)))
-    for invalid in ({"wy_precision":"bf16"}, {"matmul_precision":"fp16"}, {"allow_tf32":True,"matmul_precision":"bf16"}, {"gemm":"scalar","matmul_precision":"tf32"}, {"recurrence": "scan"}, {"wy_chunk_size": 0}, {"wy_chunk_size": 128},
+    for invalid in ({"wy_precision":"fp16"}, {"wy_core_precision":"fp32"}, {"matmul_precision":"fp16"}, {"allow_tf32":True,"matmul_precision":"bf16"}, {"gemm":"scalar","matmul_precision":"tf32"}, {"recurrence": "scan"}, {"wy_chunk_size": 0}, {"wy_chunk_size": 128},
                     {"wy_chunk_size": 16.5}, {"wy_min_tokens": 0}, {"wy_min_tokens": 2**31}):
         try:
             options(invalid)
@@ -179,7 +183,7 @@ def check_python_session_and_autotune(repo):
         except expected: checks += 1
         else: raise AssertionError("API accepted an invalid call")
     rejects(lambda: namespace["_session_handle"](object(), params, session.options), TypeError)
-    for key, value in (("wy_value_tile", 8), ("wy_tensor_warps", 2), ("param_grad_rows", 128), ("parallel_shell", True),
+    for key, value in (("wy_core_precision", "bf16"), ("wy_precision", "bf16"), ("wy_value_tile", 8), ("wy_tensor_warps", 2), ("param_grad_rows", 128), ("parallel_shell", True),
                        ("wy_tensor_backward", True), ("wy_tensor_boundary", True), ("wy_parallel_solve", True)):
         rejects(lambda: session._native_handle(params, session.options | {key: value}), ValueError)
     for key, value in (("device", "cuda:1"), ("dtype", "fp32"), ("numel", lambda: 90), ("data_ptr", lambda: 1001)):

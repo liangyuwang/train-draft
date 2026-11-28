@@ -17,7 +17,8 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from shared_gdn_cuda.torch.accuracy_metrics import (classify_accuracy, exact_tensor_metrics, tensor_metrics,
-                                                   validate_tolerances)
+                                                   validate_tolerances, fla_comparable_metrics, fla_comparable_results,
+                                                   accuracy_policy_metadata)
 
 
 class Tensor:
@@ -100,6 +101,9 @@ class Tensor:
         return self._new(self.values, (len(self.values),) if shape == (-1,) else shape)
 
     def __getitem__(self, item):
+        if isinstance(item,slice):
+            values=self.values[item]
+            return self._new(values,(len(values),))
         return self._new([self.values[item]], ())
 
     def item(self):
@@ -109,6 +113,7 @@ class Tensor:
 
 
 TORCH = types.SimpleNamespace(
+    maximum=lambda a, b: a._binary(b,max),
     equal=lambda a, b: a.shape == b.shape and a.values == b.values,
     isfinite=lambda tensor: tensor._new(math.isfinite(x) for x in tensor.values),
     linalg=types.SimpleNamespace(vector_norm=lambda tensor: tensor._new([math.hypot(*tensor.values)], ())))
@@ -120,6 +125,73 @@ def measure(actual, reference, atol=.125, rtol=0., **kwargs):
     result = tensor_metrics(TORCH, a, b, atol, rtol, **kwargs)
     json.dumps(result, allow_nan=False)
     return result
+
+
+class FLAComparableTests(unittest.TestCase):
+    def compare(self,actual,baseline,reference=None,atol=.01,rtol=0.):
+        reference=[0.]*len(actual) if reference is None else reference
+        values=[v if isinstance(v,Tensor) else Tensor(v) for v in (actual,baseline,reference)]
+        result=fla_comparable_metrics(TORCH,*values,atol,rtol)
+        json.dumps(result,allow_nan=False)
+        return result
+
+    def test_policy_is_explicit_versioned_and_unknown_rejected(self):
+        self.assertEqual(accuracy_policy_metadata()['name'],'strict')
+        self.assertEqual(accuracy_policy_metadata('fla_comparable')['fla_error_factor'],1.10)
+        with self.assertRaises(ValueError): accuracy_policy_metadata('loose')
+
+    def test_comparable_error_does_not_relabel_strict_failure(self):
+        result=self.compare([1.09,0.],[1.,0.])
+        self.assertTrue(result['passed'])
+        self.assertFalse(result['strict_native_passed'])
+        self.assertFalse(result['strict_fla_passed'])
+        self.assertFalse(self.compare([1.11,0.],[1.,0.])['passed'])
+
+    def test_fla_outlier_cannot_raise_another_elements_allowance(self):
+        result=self.compare([0.,.02],[100.,0.])
+        self.assertFalse(result['passed'])
+        self.assertEqual(result['elements_outside_envelope'],1)
+        self.assertEqual(result['worst_scaled']['flat_index'],1)
+        self.assertEqual(result['worst_scaled']['allowed_abs_error'],.01)
+
+    def test_fla_cancellation_uses_existing_absolute_floor(self):
+        self.assertTrue(self.compare([.009],[0.])['passed'])
+        self.assertFalse(self.compare([.011],[0.])['passed'])
+
+    def test_rms_gate_is_independent_of_pointwise_envelope(self):
+        result=self.compare([1.1,.5],[1.,0.],atol=.5)
+        self.assertTrue(result['elementwise_passed'])
+        self.assertFalse(result['rmse_passed'])
+        self.assertFalse(result['passed'])
+
+    def test_named_parameter_groups_cannot_hide_behind_large_matrices(self):
+        actual={'dparams':Tensor([0.,0.,.55,.5])}
+        baseline={'dparams':Tensor([100.,100.,.5,0.])}
+        oracle={'dparams':Tensor([0.,0.,0.,0.])}
+        budgets={'forward':dict(atol=.5,rtol=0.),'gradient':dict(atol=.5,rtol=0.)}
+        result=fla_comparable_results(TORCH,actual,baseline,oracle,budgets,
+            parameter_slices=[('matrix',0,2),('gate',2,4)])
+        self.assertTrue(result['dparams']['passed'])
+        self.assertFalse(result['dparams.gate']['passed'])
+        bad=fla_comparable_results(TORCH,actual,baseline,oracle,budgets,
+            parameter_slices=[('missing_prefix',1,4)])
+        self.assertFalse(bad['invalid_parameter_slices']['valid'])
+
+    def test_missing_shape_nonfinite_and_overflow_fail_closed(self):
+        for bad in ([float('nan')],[float('inf')]):
+            self.assertFalse(self.compare([0.],bad)['valid'])
+            self.assertFalse(self.compare(bad,[0.])['valid'])
+        self.assertFalse(self.compare([0.],[0.,1.])['valid'])
+        self.assertFalse(self.compare([0.],[1.7e308])['valid'])
+        result=fla_comparable_results(TORCH,{}, {}, {}, {})
+        self.assertFalse(result['invalid_results']['passed'])
+
+    def test_fp64_not_rounded_to_bf16_and_empty_is_defined(self):
+        ref=[1.+2**-20]
+        result=self.compare([1.],[1.],reference=ref,atol=1e-9)
+        self.assertGreater(result['native_vs_fp64']['max_abs'],0)
+        self.assertTrue(result['passed'])
+        self.assertTrue(self.compare([],[])['passed'])
 
 
 class ExactMetricTests(unittest.TestCase):

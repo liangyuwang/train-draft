@@ -184,3 +184,14 @@ columns, 1/2/4 warps, FP32 live state/adjoints and cooperative triangular solve.
 All are opt-in; CPU/FP64 references reject Tensor Core options. Decode remains
 recurrent. No new full-sequence packed workspace. See root README for ABI 9
 rebuild, unchanged accuracy gates, official FLA comparisons and GPU limitations.
+
+ABI 10 direct BF16 throughput path
+---------------------------------
+--wy-precision fp32|bf16x6|bf16 selects local products.
+--wy-core-precision bf16x6|bf16 selects enabled --wy-tensor-backward and
+--wy-tensor-boundary products independently of local products. Direct BF16 uses
+one MMA/operand pair tile, FP32 accumulation and no residual decomposition.
+State/dstate/checkpoints/solve/shared dW remain FP32. CPU/FP64 rejects active
+Tensor Core modes. No whole-sequence packed copy is introduced.
+Official FLA-comparable accuracy policy and startup tuning live in the PyTorch
+module/benchmark, documented in the root README. GPU validation is outstanding.

@@ -89,7 +89,9 @@ def collector(runtime, name):
     namespace={"torch":runtime,"WeightCacheSession":Session,"native_forward":runtime.native,
                "fla_loop":runtime.fla,"nullcontext":nullcontext,"gradient_keys":("dx","dparams","dinitial"),
                "args":SimpleNamespace(wy_precision="bf16x6",parallel_param_grads=True,parallel_shell=True,
-                                      wy_value_tile=8,wy_tensor_warps=4,param_grad_rows=128)}
+                                      wy_value_tile=8,wy_tensor_warps=4,param_grad_rows=128,
+                                      wy_tensor_backward=True,wy_tensor_boundary=True,wy_parallel_solve=False,
+                                      wy_core_precision="bf16x6")}
     exec(compile(ast.Module(body=[function],type_ignores=[]),filename,"exec"),namespace)
     return namespace[name]
 

@@ -21,6 +21,25 @@ GDN_HD inline Expansion split(float value) {
     return {hi,mid,lo,safe};
 }
 
+// Direct BF16 keeps the FP32 destinations/state, but deliberately rounds each
+// dense-product operand once. Its smaller register/shared footprint is a real
+// arithmetic variant, not the precision-preserving six-product expansion.
+template<bool Direct> struct OperandParts { float value[Direct?1:3]; bool safe; };
+template<bool Direct> GDN_HD inline OperandParts<Direct> operand_parts(float value) {
+    if constexpr (Direct) {
+        const float magnitude=value<0?-value:value;
+        // Avoid BF16 subnormal flushing and a separately accumulated product
+        // overflow. The upper bound covers int32-bounded reduction widths.
+        return {{value},value==0 || (magnitude>=0x1p-126f && magnitude<=0x1p+46f)};
+    } else {
+        const auto e=split(value);
+        return {{e.hi,e.mid,e.lo},e.safe};
+    }
+}
+template<bool Direct,class Fragment> struct ProductAccumulator;
+template<class Fragment> struct ProductAccumulator<true,Fragment> { Fragment main; };
+template<class Fragment> struct ProductAccumulator<false,Fragment> { Fragment main,cross,residual; };
+
 // Stage 0: KK^T and QK^T; stage 2: masked (D*QK)*U;
 // stage 3: dO*U^T and R*U^T. All arrays, products and destinations remain FP32.
 template<int Stage> GDN_HD inline std::size_t columns(const wy::Shape& s) {

@@ -1,10 +1,13 @@
-"""GPU regression for the independent compensated Tensor Core WY routes.
+"""GPU regression for the independent Tensor Core WY routes.
 
-No installation/JIT occurs. Existing compiled ABI 9, torch and a BF16-capable
+No installation/JIT occurs. Existing compiled ABI 10, torch and a BF16-capable
 CUDA device are required. The original autotune/benchmark accuracy budgets are
 used unchanged, against both strict same-dtype WY and a promoted-input FP64
 recurrent oracle. Official FLA comparisons remain in test_wy, test_mixed_precision
-and benchmark. This suite isolates the new kernels from FLA's accuracy tails.
+and benchmark. The default compensated/strict suite isolates the new kernels from FLA tails.
+Explicit --precision direct --accuracy-policy fla_comparable instead checks
+each tensor and parameter slice against the installed FLA's error envelope,
+keeping strict diagnostics without silently increasing their tolerances.
 """
 from __future__ import annotations
 
@@ -16,15 +19,18 @@ from pathlib import Path
 import sys
 import traceback
 
-from .accuracy_metrics import tensor_metrics
+from .accuracy_metrics import (tensor_metrics, fla_comparable_results, parameter_gradient_slices,
+                               accuracy_policy_metadata)
 from .autotune import _budgets
 
 COUNTERS = ('wy_tensor_gradient_calls', 'wy_tensor_boundary_forward_calls',
-            'wy_tensor_boundary_backward_calls', 'wy_parallel_solve_calls')
+            'wy_tensor_boundary_backward_calls', 'wy_parallel_solve_calls',
+            'wy_direct_forward_calls', 'wy_direct_backward_calls', 'wy_direct_gradient_calls',
+            'wy_direct_boundary_forward_calls', 'wy_direct_boundary_backward_calls')
 FLAGS = ('wy_tensor_backward', 'wy_tensor_boundary', 'wy_parallel_solve')
 
 
-def route_cases():
+def route_cases(direct=False):
     # Each switch and meaningful combination is independently exercised. The
     # final case also combines the old local products with every new product.
     for name, gradient, boundary, solve, warps in (
@@ -38,13 +44,19 @@ def route_cases():
         ('core_combined', True, True, False, 2),
         ('all_matrix_products', True, True, True, 4)):
         yield name, dict(zip(FLAGS, (gradient, boundary, solve))) | dict(
-            wy_tensor_warps=warps, wy_precision='bf16x6' if name=='all_matrix_products' else 'fp32')
+            wy_tensor_warps=warps, wy_core_precision='bf16' if direct else 'bf16x6',
+            wy_precision=('bf16' if direct else 'bf16x6') if name=='all_matrix_products' else 'fp32')
+    if direct:
+        yield 'local_only', dict(wy_tensor_backward=False,wy_tensor_boundary=False,wy_parallel_solve=False,
+                                wy_tensor_warps=2,wy_precision='bf16',wy_core_precision='bf16x6')
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--device', default='cuda:0')
     parser.add_argument('--dtype', choices=('float32', 'bfloat16', 'both'), default='both')
+    parser.add_argument('--precision', choices=('compensated','direct'), default='compensated')
+    parser.add_argument('--accuracy-policy', choices=('strict','fla_comparable'), default='strict')
     parser.add_argument('--long-length', type=int, default=8193,
                         help='additional multi-window VJP case; zero explicitly skips it')
     parser.add_argument('--report', type=Path, default=Path('reports/wy_core_accuracy.json'))
@@ -52,7 +64,8 @@ def main(argv=None):
     if args.long_length < 0:
         parser.error('long-length must be nonnegative')
     report = dict(status='starting', gpu_executed=False, packages_installed=[], cases=[],
-                  contract='original dtype budgets vs FP64 recurrence and strict WY, identical stored inputs and cotangents; no tolerance override',
+                  contract=accuracy_policy_metadata(args.accuracy_policy),
+                  dot_precision=args.precision,
                   arguments={k:str(v) if isinstance(v,Path) else v for k,v in vars(args).items()})
     def save():
         args.report.parent.mkdir(parents=True, exist_ok=True)
@@ -70,6 +83,11 @@ def main(argv=None):
         if not torch.cuda.is_bf16_supported():
             raise RuntimeError('BF16 Tensor Cores unavailable on selected device')
         load_extension()
+        if args.accuracy_policy=='fla_comparable':
+            from .fla_reference import fla_loop, fla_metadata
+            # Require the actual installed FLA before executing candidate kernels.
+            report['fla']={kind:fla_metadata(dtype=kind) for kind in
+                           (('float32','bfloat16') if args.dtype=='both' else (args.dtype,))}
         torch.set_float32_matmul_precision('highest')
         torch.backends.cuda.matmul.allow_tf32=False
         report['environment']=dict(torch=torch.__version__,cuda=torch.version.cuda,
@@ -132,19 +150,47 @@ def main(argv=None):
                     assert y.dtype==kind and cache.dtype==ii.dtype
                     return values,session.stats()
 
+            def collect_fla(training=True, decode=False):
+                xx=x.detach().clone().requires_grad_(training)
+                pp=p.detach().clone().requires_grad_(training)
+                ii=state.detach().clone().requires_grad_(training)
+                with torch.set_grad_enabled(training):
+                    if decode:
+                        assert not training  # official fused recurrent is inference-only
+                        prefix=min(33,n-1)
+                        y,cache=fla_loop(xx[:,:prefix].contiguous(),pp,cfg,ii,chunk_size=64)
+                        parts=[y]
+                        for token in xx[:,prefix:].split(1,dim=1):
+                            y,cache=fla_loop(token.contiguous(),pp,cfg,cache,mode='decode')
+                            parts.append(y)
+                        y=torch.cat(parts,dim=1)
+                    else:
+                        y,cache=fla_loop(xx,pp,cfg,ii,chunk_size=64)
+                    result={'outputs':y.detach(),'cache':cache.detach()}
+                    if training:
+                        gradients=torch.autograd.grad((y,cache),(xx,pp,ii),(dy,ds))
+                        result.update(zip(('dx','dparams','dinitial'),(g.detach() for g in gradients)))
+                    return result
+
+            def qualified(actual,baseline,oracle_values):
+                return fla_comparable_results(torch,actual,baseline,oracle_values,budgets,
+                    parameter_slices=parameter_gradient_slices(cfg))
+
             def compare(actual,reference):
                 return {key:tensor_metrics(torch,value,reference[key],**budgets['gradient' if key.startswith('d') else 'forward'],label=key)
                         for key,value in actual.items()}
             try:
                 oracle,_=collect(base_options,oracle=True)
                 strict,strict_stats=collect(base_options)
+                baseline=collect_fla() if args.accuracy_policy=='fla_comparable' else None
+                baseline_decode=collect_fla(training=False,decode=True) if baseline is not None and label=='odd_tail' else None
                 reference_metrics=compare(strict,oracle)
                 reference_ok=all(v['valid'] and v['passed'] for v in reference_metrics.values())
                 assert all(strict_stats[k]==0 for k in COUNTERS),strict_stats
             except Exception as error:
                 report['cases'].append(dict(dtype=str(dtype),name=label+'_reference',passed=False,error=str(error),traceback=traceback.format_exc()));save()
                 continue
-            for name,patch in route_cases():
+            for name,patch in route_cases(args.precision=='direct'):
                 row=dict(dtype=str(dtype),name=label+'_'+name,configuration=asdict(cfg),batch=batch,length=n,
                          options=base_options|patch,schedule=common,reference_passed=reference_ok,
                          reference_vs_fp64=reference_metrics)
@@ -155,13 +201,30 @@ def main(argv=None):
                     assert (stats['wy_tensor_boundary_forward_calls']>0)==patch['wy_tensor_boundary'],stats
                     assert (stats['wy_tensor_boundary_backward_calls']>0)==patch['wy_tensor_boundary'],stats
                     assert (stats['wy_parallel_solve_calls']>0)==(patch['wy_parallel_solve'] and not patch['wy_tensor_boundary']),stats
+                    direct=args.precision=='direct'
+                    expected_direct={'wy_direct_forward_calls':patch['wy_precision']=='bf16',
+                        'wy_direct_backward_calls':patch['wy_precision']=='bf16',
+                        'wy_direct_gradient_calls':direct and patch['wy_tensor_backward'],
+                        'wy_direct_boundary_forward_calls':direct and patch['wy_tensor_boundary'],
+                        'wy_direct_boundary_backward_calls':direct and patch['wy_tensor_boundary']}
+                    for counter,expected in expected_direct.items():
+                        assert (stats[counter]>0)==expected, (counter,expected,stats)
                     prefill,_=collect(row['options'],training=False)
                     row['prefill_vs_training_forward']=compare(prefill,actual)
                     if label=='odd_tail' and name=='core_combined':
                         decoded,_=collect(row['options'],training=False,decode=True)
                         row['decode_vs_full']=compare(decoded,actual)
+                        if baseline is not None:
+                            row['decode_fla_comparable']=qualified(decoded,baseline_decode,{k:oracle[k] for k in decoded})
                     groups=('vs_fp64','vs_strict','prefill_vs_training_forward','decode_vs_full')
-                    row['passed']=reference_ok and all(m['valid'] and m['passed'] for group in groups for m in row.get(group,{}).values())
+                    row['strict_passed']=reference_ok and all(m['valid'] and m['passed'] for group in groups for m in row.get(group,{}).values())
+                    row['passed']=row['strict_passed']
+                    if baseline is not None:
+                        row['fla_vs_fp64']=compare(baseline,oracle)
+                        row['fla_comparable']=qualified(actual,baseline,oracle)
+                        row['prefill_fla_comparable']=qualified(prefill,{k:baseline[k] for k in prefill},{k:oracle[k] for k in prefill})
+                        row['passed']=all(m['valid'] and m['passed'] for group in
+                            ('fla_comparable','prefill_fla_comparable','decode_fla_comparable') for m in row.get(group,{}).values())
                 except Exception as error:
                     row.update(passed=False,error=str(error),traceback=traceback.format_exc())
                 report['cases'].append(row);save()

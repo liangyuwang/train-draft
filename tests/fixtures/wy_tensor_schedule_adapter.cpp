@@ -12,6 +12,11 @@
 #include <stdexcept>
 #include <vector>
 
+// Compile-time footprint check: the direct specialization owns no residual
+// components/accumulators, even before any CUDA register-allocation decisions.
+static_assert(sizeof(gdn::wy_tensor::ProductAccumulator<true,float>)==sizeof(float));
+static_assert(sizeof(gdn::wy_tensor::ProductAccumulator<false,float>)==3*sizeof(float));
+static_assert(sizeof(gdn::wy_tensor::OperandParts<true>)<sizeof(gdn::wy_tensor::OperandParts<false>));
 using __nv_bfloat16=gdn::BFloat16;
 inline __nv_bfloat16 __float2bfloat16_rn(float x) { return gdn::BFloat16(x); }
 inline void __syncwarp() {}
@@ -39,6 +44,14 @@ static std::atomic<std::size_t> a_loads{0},b_loads{0};
 inline void host_count_a() { ++a_loads; }
 inline void host_count_b() { ++b_loads; }
 static int active_warps=1;
+static bool host_direct=false,host_reference=false,host_expect_dense_mma=false;
+static std::atomic<std::size_t> mma_calls{0};
+// Independent round-to-nearest-even BF16 oracle; no production pack/split code.
+inline float host_bf16(float value) {
+    std::uint32_t bits;std::memcpy(&bits,&value,sizeof(bits));
+    bits=(bits+0x7fffU+((bits>>16)&1U))&0xffff0000U;
+    float result;std::memcpy(&result,&bits,sizeof(result));return result;
+}
 inline bool __any_sync(unsigned,bool x) { return x; }
 #define __CUDA_ARCH__ 800
 #define __global__
@@ -63,6 +76,7 @@ void load_matrix_sync(fragment<U,M,N,K,T,Layout>& f,const T* src,int stride) {
         f.x[i*16+j]=float(src[std::is_same<Layout,row_major>::value?i*stride+j:j*stride+i]);
 }
 template<class C,class A,class B> void mma_sync(C& dst,const A& a,const B& b,const C& old) {
+    ++mma_calls;
     for (int i=0;i<16;++i) for (int j=0;j<16;++j) {
         float sum=old.x[i*16+j];
         for (int p=0;p<16;++p) sum=std::fma(a.x[i*16+p],b.x[p*16+j],sum);
@@ -83,23 +97,23 @@ std::size_t checks=0,cases=0;
 double max_output=0,max_state=0,max_gradient=0,max_vs_strict=0;
 void require(bool test,const char* message) { ++checks; if(!test) throw std::runtime_error(message); }
 
-template<int Stage,int Product> void product(const gdn::wy::Shape& s,
+template<int Stage,int Product,bool Direct=false> void product_impl(const gdn::wy::Shape& s,
     const gdn::wy::Inputs<float>& in,float* work,float* output,const float* dout,
     std::size_t batches,std::size_t stride) {
     // Exercise nontrivial grid-stride iteration as well as multiple CTA ids.
-    const auto before_a=a_loads.load(),before_b=b_loads.load();
+    const auto before_a=a_loads.load(),before_b=b_loads.load(),before_mma=mma_calls.load();
     gridDim.x=3;
     for(blockIdx.x=0;blockIdx.x<gridDim.x;++blockIdx.x) {
         if (active_warps==1) {
-            gdn::wy_tensor::product_kernel<Stage,Product>(s,in,work,output,dout,batches,stride);
+            gdn::wy_tensor::product_kernel<Stage,Product,Direct>(s,in,work,output,dout,batches,stride);
         } else {
             CtaBarrier barrier(active_warps); current_barrier=&barrier;
             std::vector<std::thread> warps;
             for(int warp=0;warp<active_warps;++warp) warps.emplace_back([&,warp]{
                 threadIdx.x=unsigned(warp)*32;
                 if (active_warps==2)
-                    gdn::wy_tensor::multi_product_kernel<Stage,Product,2>(s,in,work,output,dout,batches,stride);
-                else gdn::wy_tensor::multi_product_kernel<Stage,Product,4>(s,in,work,output,dout,batches,stride);
+                    gdn::wy_tensor::multi_product_kernel<Stage,Product,2,Direct>(s,in,work,output,dout,batches,stride);
+                else gdn::wy_tensor::multi_product_kernel<Stage,Product,4,Direct>(s,in,work,output,dout,batches,stride);
             });
             for(auto& warp:warps) warp.join();
             current_barrier=nullptr;
@@ -112,6 +126,31 @@ template<int Stage,int Product> void product(const gdn::wy::Shape& s,
             "A decomposition must occur once per CTA tile, not once per warp");
     require(b_loads.load()-before_b==tiles*reduction_tiles*256*active_warps,
             "B decomposition must cover each independent column warp");
+    if(host_expect_dense_mma)require(mma_calls.load()-before_mma==tiles*reduction_tiles*active_warps*(Direct?1:6),
+        "direct products must issue one MMA, compensated products six, per tile");
+}
+template<int Stage,int Product> void product(const gdn::wy::Shape& s,
+    const gdn::wy::Inputs<float>& all,float* work,float* output,const float* dout,
+    std::size_t batches,std::size_t stride) {
+    if(host_reference) {
+        const auto rows=s.n*s.h;
+        for(std::size_t sample=0;sample<batches;++sample) {
+            const gdn::wy::Inputs<float> in{all.q+sample*rows*s.k,all.k+sample*rows*s.k,
+                all.v+sample*rows*s.v,all.alpha+sample*rows,all.beta+sample*rows};
+            float* w=work+sample*stride;
+            const float* dy=dout?dout+sample*rows*s.v:nullptr;
+            float* y=output?output+sample*rows*s.v:nullptr;
+            for(std::size_t b=0;b<s.blocks();++b)for(std::size_t h=0;h<s.h;++h)
+                for(std::size_t i=0;i<s.length(b);++i)for(std::size_t j=0;j<gdn::wy_tensor::columns<Stage>(s);++j) {
+                    float sum=0;
+                    for(std::size_t p=0;p<gdn::wy_tensor::reduction<Stage>(s);++p)
+                        sum=std::fma(host_bf16(gdn::wy_tensor::left<Stage,Product>(s,in,w,dy,b,h,i,p)),
+                            host_bf16(gdn::wy_tensor::right<Stage>(s,in,w,b,h,p,j)),sum);
+                    gdn::wy_tensor::store<Stage,Product>(sum,s,in,w,y,b,h,i,j);
+                }
+        }
+    } else if(host_direct)product_impl<Stage,Product,true>(s,all,work,output,dout,batches,stride);
+    else product_impl<Stage,Product>(s,all,work,output,dout,batches,stride);
 }
 
 struct Data {
@@ -215,6 +254,18 @@ void check(const Data& d) {
     for(std::size_t i=0;i<tensor.output.size();++i) max_vs_strict=std::max(max_vs_strict,double(std::abs(tensor.output[i]-strict.output[i])));
     ++cases;
 }
+void check_direct(const Data& d) {
+    host_direct=true;host_reference=true;
+    const auto expected=run<float>(d,true);
+    host_reference=false;host_expect_dense_mma=true;
+    const auto actual=run<float>(d,true);
+    host_expect_dense_mma=false;
+    const std::vector<float>* av[]={&actual.output,&actual.state,&actual.dq,&actual.dk,&actual.dv,&actual.da,&actual.db,&actual.ds};
+    const std::vector<float>* ev[]={&expected.output,&expected.state,&expected.dq,&expected.dk,&expected.dv,&expected.da,&expected.db,&expected.ds};
+    for(int k=0;k<8;++k)for(std::size_t i=0;i<av[k]->size();++i)
+        require(std::isfinite((*av[k])[i])&&(*av[k])[i]==(*ev[k])[i],"direct actual-body path disagrees with independently rounded dot oracle");
+    host_direct=false;++cases;
+}
 void cancellation_check() {
     using namespace gdn;
     Data d(17,1,65,5,16,2,false);
@@ -293,7 +344,7 @@ void guard_checks() {
     }
     // Force actual extracted-kernel tile fallback while all reference products
     // remain finite. A tiny operand must not silently disappear in BF16 packing.
-    for(float scale:{0x1p-110f,0x1p+124f}) {
+    for(float scale:{host_direct?0x1p-130f:0x1p-110f,0x1p+124f}) {
         Data d(17,1,3,5,16,2,false);
         for(auto& x:d.q) x*=scale;
         const wy::Layout a(d.s,true);
@@ -315,6 +366,10 @@ void guard_checks() {
 int main() {
   for (int warps:{1,2,4}) {
     active_warps=warps;
+    for(auto n:{1U,17U,65U})for(auto c:{16U,32U,64U})check_direct(Data(n,2,17,19,c,2,false));
+    check_direct(Data(257,1,33,35,32,8,false));
+    check_direct(Data(2049,1,5,7,64,1,true));
+    host_direct=true;guard_checks();warp_guard_isolation();host_direct=false;
     guard_checks();
     warp_guard_isolation();
     cancellation_check();
@@ -334,6 +389,6 @@ int main() {
     check(Data(8193,1,3,5,32,1,true));
   }
     std::cout<<std::setprecision(12)<<"HOST ONLY WY WMMA body/index/arithmetic checks: "<<cases<<" cases, "<<checks
-        <<" checks; max output="<<max_output<<", state="<<max_state<<", gradient="<<max_gradient
-        <<", output vs strict="<<max_vs_strict<<"\nLogical-warp threads and CTA barriers exercised for 1/2/4 warps. No CUDA compilation, hardware WMMA or speed validation.\n";
+        <<" checks; compensated max output="<<max_output<<", state="<<max_state<<", gradient="<<max_gradient
+        <<", output vs strict="<<max_vs_strict<<"\nDirect BF16 independently rounded-dot equality + one-MMA count checked; compensated gates unchanged. Logical-warp threads and CTA barriers exercised for 1/2/4 warps. No CUDA compilation, hardware WMMA or speed validation.\n";
 }

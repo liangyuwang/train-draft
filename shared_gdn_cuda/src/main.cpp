@@ -25,8 +25,8 @@ Options parse(int argc,char** argv) {
                        "           [--gemm scalar|tiled|cublas] [--allow-tf32] [--serial-recurrence]\n"
                        "           [--recurrence auto|recurrent|wy] [--wy-chunk-size 16|32|64]\n"
                        "           [--wy-min-tokens 256] [--window-size 0]\n"
-                       "           [--wy-precision fp32|bf16x6] [--serial-param-grads] [--parallel-shell]\n"
-                       "           [--wy-tensor-backward] [--wy-tensor-boundary] [--wy-parallel-solve]\n"
+                       "           [--wy-precision fp32|bf16x6|bf16] [--serial-param-grads] [--parallel-shell]\n"
+                       "           [--wy-tensor-backward] [--wy-tensor-boundary] [--wy-parallel-solve] [--wy-core-precision bf16x6|bf16]\n"
                        "           [--wy-value-tile 0|1|2|4|8|16|32] [--wy-tensor-warps 1|2|4] [--param-grad-rows 128|256|512]\n";
             std::exit(0);
         }
@@ -52,7 +52,13 @@ Options parse(int argc,char** argv) {
         else if (arg=="--wy-precision") {
             if (value=="fp32") o.compute.wy_precision=gdn::WYPrecision::FP32;
             else if (value=="bf16x6") o.compute.wy_precision=gdn::WYPrecision::BF16x6;
-            else throw std::invalid_argument("wy-precision must be fp32 or bf16x6");
+            else if (value=="bf16") o.compute.wy_precision=gdn::WYPrecision::BF16;
+            else throw std::invalid_argument("wy-precision must be fp32, bf16x6 or bf16");
+        }
+        else if (arg=="--wy-core-precision") {
+            if (value=="bf16x6") o.compute.wy_core_precision=gdn::WYCorePrecision::BF16x6;
+            else if (value=="bf16") o.compute.wy_core_precision=gdn::WYCorePrecision::BF16;
+            else throw std::invalid_argument("wy-core-precision must be bf16x6 or bf16");
         }
         else if (arg=="--wy-value-tile") o.compute.wy_value_tile=std::stoi(value);
         else if (arg=="--wy-tensor-warps") o.compute.wy_tensor_warps=std::stoi(value);
@@ -197,6 +203,11 @@ template <class T> int execute(const Options& o) {
        <<",\"wy_tensor_boundary_forward_calls\":"<<cache.wy_tensor_boundary_forward_calls
        <<",\"wy_tensor_boundary_backward_calls\":"<<cache.wy_tensor_boundary_backward_calls
        <<",\"wy_parallel_solve_calls\":"<<cache.wy_parallel_solve_calls
+       <<",\"wy_direct_forward_calls\":"<<cache.wy_direct_forward_calls
+       <<",\"wy_direct_backward_calls\":"<<cache.wy_direct_backward_calls
+       <<",\"wy_direct_gradient_calls\":"<<cache.wy_direct_gradient_calls
+       <<",\"wy_direct_boundary_forward_calls\":"<<cache.wy_direct_boundary_forward_calls
+       <<",\"wy_direct_boundary_backward_calls\":"<<cache.wy_direct_boundary_backward_calls
        <<",\"policy_active\":"<<(cache.policy_active?"true":"false")<<"},";
     out<<"\"outputs\":"; array(out,result.outputs);
     out<<",\"cache\":"; array(out,result.cache);

@@ -18,7 +18,8 @@ import sys
 import time
 import traceback
 
-from .accuracy_metrics import classify_accuracy, tensor_metrics, validate_tolerances
+from .accuracy_metrics import (classify_accuracy, tensor_metrics, validate_tolerances,
+    accuracy_policy_metadata, fla_comparable_results, parameter_gradient_slices)
 
 VARIANTS = {
     "native_cublas": {},
@@ -38,11 +39,11 @@ VARIANTS = {
     "native_window_wy_tensor": {"recurrence": "wy", "wy_precision": "bf16x6", "parallel_param_grads": False, "parallel_shell": False},
     "native_window_wy_optimized": {"recurrence": "wy", "wy_precision": "bf16x6", "parallel_param_grads": True, "parallel_shell": False},
     "native_window_wy_shell": {"recurrence": "wy", "wy_precision": "fp32", "parallel_param_grads": True, "parallel_shell": True},
-    "native_window_wy_core_reference": {"recurrence": "wy", "wy_precision": "fp32", "parallel_param_grads": True, "parallel_shell": True, "wy_tensor_backward": False, "wy_tensor_boundary": False, "wy_parallel_solve": False},
-    "native_window_wy_grad_tensor": {"recurrence": "wy", "wy_precision": "fp32", "parallel_param_grads": True, "parallel_shell": True, "wy_tensor_backward": True, "wy_tensor_boundary": False, "wy_parallel_solve": False},
-    "native_window_wy_boundary_tensor": {"recurrence": "wy", "wy_precision": "fp32", "parallel_param_grads": True, "parallel_shell": True, "wy_tensor_backward": False, "wy_tensor_boundary": True, "wy_parallel_solve": False},
-    "native_window_wy_core_tensor": {"recurrence": "wy", "wy_precision": "fp32", "parallel_param_grads": True, "parallel_shell": True, "wy_tensor_backward": True, "wy_tensor_boundary": True, "wy_parallel_solve": False},
-    "native_window_wy_solve": {"recurrence": "wy", "wy_precision": "fp32", "parallel_param_grads": True, "parallel_shell": True, "wy_tensor_backward": False, "wy_tensor_boundary": False, "wy_parallel_solve": True},
+    "native_window_wy_core_reference": {"recurrence": "wy", "wy_precision": "fp32", "wy_core_precision": "bf16x6", "parallel_param_grads": True, "parallel_shell": True, "wy_tensor_backward": False, "wy_tensor_boundary": False, "wy_parallel_solve": False},
+    "native_window_wy_grad_tensor": {"recurrence": "wy", "wy_precision": "fp32", "wy_core_precision": "bf16x6", "parallel_param_grads": True, "parallel_shell": True, "wy_tensor_backward": True, "wy_tensor_boundary": False, "wy_parallel_solve": False},
+    "native_window_wy_boundary_tensor": {"recurrence": "wy", "wy_precision": "fp32", "wy_core_precision": "bf16x6", "parallel_param_grads": True, "parallel_shell": True, "wy_tensor_backward": False, "wy_tensor_boundary": True, "wy_parallel_solve": False},
+    "native_window_wy_core_tensor": {"recurrence": "wy", "wy_precision": "fp32", "wy_core_precision": "bf16x6", "parallel_param_grads": True, "parallel_shell": True, "wy_tensor_backward": True, "wy_tensor_boundary": True, "wy_parallel_solve": False},
+    "native_window_wy_solve": {"recurrence": "wy", "wy_precision": "fp32", "wy_core_precision": "bf16x6", "parallel_param_grads": True, "parallel_shell": True, "wy_tensor_backward": False, "wy_tensor_boundary": False, "wy_parallel_solve": True},
     "native_window_autotuned": {"recurrence": "auto"},
     "native_window_auto": {"recurrence": "auto"},
     "native_window_auto_policy": {"recurrence": "auto", "cache_weights": True},
@@ -50,6 +51,13 @@ VARIANTS = {
     "native_window_auto_cache": {"recurrence": "auto", "cache_weights": True, "prewarm_weights": True},
     "native_window_auto_overlap": {"recurrence": "auto", "cache_weights": True, "prewarm_weights": True, "overlap": True},
 }
+# Direct paths differ only in the named dot precision; compensated controls stay available.
+for _name, _control in (('native_window_wy_grad_bf16','native_window_wy_grad_tensor'),
+                        ('native_window_wy_boundary_bf16','native_window_wy_boundary_tensor'),
+                        ('native_window_wy_core_bf16','native_window_wy_core_tensor')):
+    VARIANTS[_name] = dict(VARIANTS[_control], wy_core_precision='bf16')
+VARIANTS['native_window_wy_local_bf16'] = dict(VARIANTS['native_window_wy_core_reference'], wy_precision='bf16')
+VARIANTS['native_window_wy_all_bf16'] = dict(VARIANTS['native_window_wy_core_bf16'], wy_precision='bf16')
 DEFAULT_VARIANTS = ["native_cublas", "native_window_recurrent", "native_window_wy",
                     "native_window_auto", "native_window_auto_cache", "native_window_auto_overlap"]
 
@@ -80,8 +88,10 @@ def parse_args(argv=None):
     parser.add_argument("--window-size", type=int, default=2048, help="outer capacity for native_window_* variants")
     parser.add_argument("--wy-chunk-size", type=int, choices=[16, 32, 64], default=32)
     parser.add_argument("--wy-min-tokens", type=int, default=256)
-    parser.add_argument("--wy-precision", choices=("fp32", "bf16x6"), default="fp32",
-                        help="WY matrix stages: strict FP32 or three-component BF16 six-product Tensor Core; state/solve stay FP32")
+    parser.add_argument("--wy-precision", choices=("fp32", "bf16x6", "bf16"), default="fp32",
+                        help="WY local products: strict FP32, compensated BF16x6, or direct BF16 MMA; state/solve stay FP32")
+    parser.add_argument("--wy-core-precision", choices=("bf16x6","bf16"), default="bf16x6",
+                        help="arithmetic for enabled boundary/backward Tensor Core paths; FP32 state and accumulator")
     parser.add_argument("--parallel-param-grads", action=argparse.BooleanOptionalAction, default=True,
                         help="parallel deterministic FP32 nonmatrix dW reduction for eligible long windows")
     parser.add_argument("--parallel-shell", action=argparse.BooleanOptionalAction, default=False,
@@ -100,13 +110,13 @@ def parse_args(argv=None):
                         help="deterministic FP32 nonmatrix gradient partial-reduction row tile")
     parser.add_argument("--autotune-budget-mib", type=float, default=None,
                         help="candidate incremental allocation budget; omitted uses 70%% of currently free GPU memory")
-    parser.add_argument("--autotune-max-candidates", type=int, default=40)
+    parser.add_argument("--autotune-max-candidates", type=int, default=56)
     parser.add_argument("--autotune-cache", type=Path, default=None,
                         help="optional persistent tuning cache; cached winners are revalidated on current data")
     parser.add_argument("--autotune-warmup", type=int, default=1)
     parser.add_argument("--autotune-repeats", type=int, default=3)
     parser.add_argument("--autotune-tensor-core", action=argparse.BooleanOptionalAction, default=True,
-                        help="include guarded BF16x6 WY candidates; never changes projection precision")
+                        help="include guarded direct BF16 and compensated BF16x6 WY candidates; never changes projection precision")
     parser.add_argument("--state-stride", type=int, default=2)
     parser.add_argument("--fla-chunk-size", type=int, choices=[16, 32, 64], default=64)
     parser.add_argument("--warmup", type=int, default=5)
@@ -123,6 +133,8 @@ def parse_args(argv=None):
     parser.add_argument("--l2-offset-bytes", type=int, default=0)
     parser.add_argument("--seed", type=int, default=2027)
     parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--accuracy-policy", choices=("strict","fla_comparable"), default="strict",
+                        help="strict keeps existing gates; fla_comparable explicitly compares errors to actual FLA using a versioned per-element and per-parameter envelope")
     parser.add_argument("--accuracy-gate", choices=("fp64", "both"), default="fp64",
                         help="fp64: native accuracy required, FLA disagreement reported; both additionally requires FLA agreement")
     for prefix, label in (("", "FP32 native vs official FLA agreement"), ("fp64-", "FP32 accuracy vs recurrent FP64 oracle"),
@@ -190,10 +202,12 @@ def native_execution_metadata(dtype, options, session_stats):
         "recurrence_requested": options.get("recurrence", "auto"),
         "recurrence_observed_session": observed,
         "wy_precision_requested": options.get("wy_precision", "fp32"),
+        "wy_core_precision_requested": options.get("wy_core_precision", "bf16x6"),
         "wy_value_tile_requested": options.get("wy_value_tile", 0),
         "wy_tensor_warps_requested": options.get("wy_tensor_warps", 1),
         "param_grad_rows_requested": options.get("param_grad_rows", 256),
-        "wy_core_when_selected": ("bf16x6_wmma_selected_matrix_stages_fp32_state_solve"
+        "wy_core_when_selected": ("direct_bf16_wmma_selected_matrix_stages_fp32_state_solve"
+                                  if options.get("wy_precision") == "bf16" else "bf16x6_wmma_selected_matrix_stages_fp32_state_solve"
                                   if options.get("wy_precision", "fp32") == "bf16x6" else "fp32_simt_with_optional_core_tensor_paths"
                                   if options.get("wy_tensor_backward") or options.get("wy_tensor_boundary") else "strict_fp32_simt"),
         "wy_tensor_dispatch_observed_session": any(stats.get(key, 0) > 0 for key in
@@ -211,6 +225,9 @@ def native_execution_metadata(dtype, options, session_stats):
             ("parallel_shell_forward_launches", "parallel_shell_backward_launches")),
         "parallel_param_grads_requested": options.get("parallel_param_grads", True),
         "param_reduction_observed_session": (stats["param_reduction_calls"] > 0 if "param_reduction_calls" in stats else None),
+        "wy_direct_local_observed_session": any(stats.get(k,0)>0 for k in ("wy_direct_forward_calls","wy_direct_backward_calls")),
+        "wy_direct_gradient_observed_session": stats.get("wy_direct_gradient_calls",0)>0,
+        "wy_direct_boundary_observed_session": any(stats.get(k,0)>0 for k in ("wy_direct_boundary_forward_calls","wy_direct_boundary_backward_calls")),
         "tensor_core_usage": "not_profiled",
     }
 
@@ -223,8 +240,8 @@ def execution_label(row):
     options, schedule = row.get("native_options") or {}, row.get("native_schedule") or {}
     precision = (row.get("native_execution") or {}).get("projection_precision_effective", "unknown")
     reduction = "parallel/%s" % options.get("param_grad_rows", 256) if options.get("parallel_param_grads", True) else "serial"
-    return ("%s; projection=%s; recurrence=%s; core=%s; warps=%s; value_tile=%s; gradient_tensor=%s; boundary_tensor=%s; cooperative_solve=%s; dw_policy=%s; shell_requested=%s; batch_tile=%s; window=%s; stride=%s" %
-            (row["dtype"], precision, options.get("recurrence", "auto"), options.get("wy_precision", "fp32"),
+    return ("%s; projection=%s; recurrence=%s; core=%s; core_dot=%s; warps=%s; value_tile=%s; gradient_tensor=%s; boundary_tensor=%s; cooperative_solve=%s; dw_policy=%s; shell_requested=%s; batch_tile=%s; window=%s; stride=%s" %
+            (row["dtype"], precision, options.get("recurrence", "auto"), options.get("wy_precision", "fp32"), options.get("wy_core_precision", "bf16x6"),
              options.get("wy_tensor_warps", 1), options.get("wy_value_tile", 0),
              options.get("wy_tensor_backward", False), options.get("wy_tensor_boundary", False), options.get("wy_parallel_solve", False),
              reduction, "cooperative" if options.get("parallel_shell", False) else "scalar",
@@ -259,6 +276,10 @@ def update_comparisons(report):
         qualified = baseline is not None and row["baseline_accuracy_passed"] and row["native_accuracy_passed"] is not False
         row.update(raw_speed_ratio_vs_fla=ratio, speedup_accuracy_qualified=qualified,
                    speedup_vs_fla=ratio if qualified else None, configuration_label=execution_label(row))
+        policy_qualified = (baseline is not None and row.get('accuracy_policy') == 'fla_comparable'
+                            and row.get('policy_accuracy_passed') is True and row.get('baseline_valid') is True)
+        row.update(policy_speedup_qualified=policy_qualified,
+                   policy_speedup_vs_fla=ratio if policy_qualified else None)
     pairs = (("native_window_wy_reference", "native_window_wy_parallel", "parallel_param_grads"),
              ("native_window_wy_reference", "native_window_wy_tensor", "wy_precision"),
              ("native_window_wy_parallel", "native_window_wy_optimized", "wy_precision"),
@@ -268,7 +289,12 @@ def update_comparisons(report):
              ("native_window_wy_core_reference", "native_window_wy_boundary_tensor", "wy_tensor_boundary"),
              ("native_window_wy_core_reference", "native_window_wy_solve", "wy_parallel_solve"),
              ("native_window_wy_grad_tensor", "native_window_wy_core_tensor", "wy_tensor_boundary"),
-             ("native_window_wy_boundary_tensor", "native_window_wy_core_tensor", "wy_tensor_backward"))
+             ("native_window_wy_boundary_tensor", "native_window_wy_core_tensor", "wy_tensor_backward"),
+             ("native_window_wy_core_reference", "native_window_wy_local_bf16", "wy_precision"),
+             ("native_window_wy_grad_tensor", "native_window_wy_grad_bf16", "wy_core_precision"),
+             ("native_window_wy_boundary_tensor", "native_window_wy_boundary_bf16", "wy_core_precision"),
+             ("native_window_wy_core_tensor", "native_window_wy_core_bf16", "wy_core_precision"),
+             ("native_window_wy_core_bf16", "native_window_wy_all_bf16", "wy_precision"))
     ablations, scaling = [], []
     for row in rows:
         for control_name, candidate_name, changed in pairs:
@@ -306,7 +332,7 @@ def main(argv=None):
               "dtype": args.dtype, "arguments": {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
               "results": [], "accuracy_preflight": [], "oracle_checks": [], "autotuning": [], "python": platform.python_version(),
               "accuracy_contract": {
-                  "gate": args.accuracy_gate,
+                  "gate": args.accuracy_gate, "policy": accuracy_policy_metadata(args.accuracy_policy),
                   "fp64_oracle": "native original per-sample recurrent module, same storage-rounded inputs/weights and FP32 caches/cotangents promoted to FP64; not FLA FP64 or independent model proof",
                   "fla": "real installed official FLA; agreement is separately reported, never assumed exact truth",
                   "budgets": {kind: {name: dict(zip(("atol","rtol"), tolerances(args,grad,oracle)))
@@ -331,7 +357,7 @@ def main(argv=None):
                   "batch_cache": "canonical flat [L,B,S]; FLA state packing is included, not hidden from timing",
                   "cache": "policy/prewarm do not change GEMM or recurrence; no guaranteed L2 residency",
                   "window": "legacy variants use chunk_size; native_window_* use window_size; compare window_recurrent to window_wy to isolate WY",
-                  "wy": "wy_precision controls selected WY matrix stages: fp32 SIMT or bf16x6 WMMA; independent wy_tensor_backward/wy_tensor_boundary extend compensated products; state/solve/accumulation remain FP32; singleton decode always recurrent",
+                  "wy": "wy_precision selects fp32 SIMT, compensated bf16x6, or direct bf16 local products; wy_core_precision selects compensated/direct arithmetic for enabled wy_tensor_backward/wy_tensor_boundary; state/solve/accumulation remain FP32; singleton decode always recurrent",
                   "bf16": "BF16 x/weights/loop output/tape; FP32 native projection outputs/core/state/cache/dW accumulation; BF16 leaf dW cast once per backward call",
                   "autotuning": "native_window_autotuned calibrates once per (B,N) before preflight/timing, then reuses one fixed backend/schedule across phases; objective training when any backward phase is requested, otherwise prefill or singleton decode; decode-only prompt uses the base finite window and is excluded from steady timing; calibration never chooses reduced projection precision; training calibration uses the same dy/ds cotangents as preflight and timed backward",
                   "matmul_precision": args.matmul_precision,
@@ -388,7 +414,7 @@ def main(argv=None):
             result = dict(gemm="cublas", parallel_recurrence=True, cache_weights=False,
                         prewarm_weights=False, stage_weights=False, overlap=False,
                         allow_tf32=args.allow_tf32, matmul_precision=args.matmul_precision, recurrence="recurrent", wy_chunk_size=args.wy_chunk_size,
-                        wy_precision=args.wy_precision, parallel_param_grads=args.parallel_param_grads,
+                        wy_precision=args.wy_precision, wy_core_precision=args.wy_core_precision, parallel_param_grads=args.parallel_param_grads,
                         parallel_shell=args.parallel_shell,
                         wy_tensor_backward=args.wy_tensor_backward, wy_tensor_boundary=args.wy_tensor_boundary,
                         wy_parallel_solve=args.wy_parallel_solve,
@@ -398,7 +424,7 @@ def main(argv=None):
                         l2_window_bytes=args.l2_window_bytes, l2_offset_bytes=args.l2_offset_bytes) | VARIANTS.get(name, {})
             result.update({key: value for key, value in selected_plans.get(name, {}).items() if key not in schedule_keys})
             if name == "oracle":
-                result.update(allow_tf32=False, matmul_precision="fp32", recurrence="recurrent", wy_precision="fp32",
+                result.update(allow_tf32=False, matmul_precision="fp32", recurrence="recurrent", wy_precision="fp32", wy_core_precision="bf16x6",
                               parallel_param_grads=False, parallel_shell=False, wy_tensor_backward=False,
                               wy_tensor_boundary=False, wy_parallel_solve=False, wy_value_tile=0, wy_tensor_warps=1, param_grad_rows=256)
             return result
@@ -476,6 +502,12 @@ def main(argv=None):
                                  key in ("dx", "dparams", "dinitial"), fp64)
                     for key, value in actual.items()}
 
+        def policy_comparisons(actual, baseline, oracle):
+            return fla_comparable_results(torch, actual, baseline, oracle,
+                {kind:dict(zip(('atol','rtol'),tolerances(args,gradient,True)))
+                 for kind,gradient in (('forward',False),('gradient',True))},
+                parameter_slices=parameter_gradient_slices(cfg))
+
         for batch_size in args.batch_sizes:
             for length in args.lengths:
                 xshape = (length,cfg.dim) if batch_size == 1 else (batch_size,length,cfg.dim)
@@ -513,7 +545,8 @@ def main(argv=None):
                                         budget_bytes=None if args.autotune_budget_mib is None else int(args.autotune_budget_mib*2**20),
                                         max_candidates=args.autotune_max_candidates, warmup=args.autotune_warmup,
                                         repeats=args.autotune_repeats, cache_path=args.autotune_cache,
-                                        allow_tensor_core=args.autotune_tensor_core)
+                                        allow_tensor_core=args.autotune_tensor_core, accuracy_policy=args.accuracy_policy,
+                                        fla_chunk_size=args.fla_chunk_size)
                         selected_plans["native_window_autotuned"] = plan.options
                         tuning.update(status="selected", selected_options=plan.options, calibration=plan.report,
                                       calibration_tokens=tune_x.shape[-2], prompt_prefill_window=args.window_size if tuning_objective == "decode" else None)
@@ -555,6 +588,10 @@ def main(argv=None):
                     if train_check:
                         accuracy["gradients"] = {key: peer[key] for key in ("dx", "dparams", "dinitial")}
                     flat_peer, flat_precise = dict(peer), dict(precise)
+                    policy_metrics = (policy_comparisons(checked, reference, oracle)
+                                      if args.accuracy_policy == 'fla_comparable' and name != 'fla' else {})
+                    flat_policy = dict(policy_metrics)
+                    if policy_metrics: accuracy['fla_comparable'] = policy_metrics
                     if oracle_decode is not None:
                         decoded = reference_decode if name == "fla" else collect_decode(name, checked["cache"], decode_x)
                         decode_peer = comparisons(decoded, reference_decode, name, decode=True)
@@ -563,6 +600,10 @@ def main(argv=None):
                         accuracy["decode_checked_tokens"] = args.decode_steps
                         flat_peer.update({"decode_"+key: value for key,value in decode_peer.items()})
                         flat_precise.update({"decode_"+key: value for key,value in decode_precise.items()})
+                        if args.accuracy_policy == 'fla_comparable' and name != 'fla':
+                            decode_policy = policy_comparisons(decoded, reference_decode, oracle_decode)
+                            accuracy['decode']['fla_comparable'] = decode_policy
+                            flat_policy.update({'decode_'+key:value for key,value in decode_policy.items()})
                         del decoded
                     del checked
                     if name == "fla":
@@ -573,6 +614,14 @@ def main(argv=None):
                     else:
                         accuracy.update(classify_accuracy(flat_precise, flat_peer, gate=args.accuracy_gate))
                         accuracy["timing_allowed"] = accuracy["passed"]
+                        if args.accuracy_policy == 'fla_comparable':
+                            qualified = (accuracy['valid'] and bool(flat_policy) and
+                                all(m['valid'] and m['passed'] for m in flat_policy.values()) and
+                                (args.accuracy_gate != 'both' or accuracy['fla_agreement_passed']))
+                            accuracy.update(strict_gate_passed=accuracy['passed'],
+                                passed=qualified, timing_allowed=qualified, policy_accuracy_passed=qualified,
+                                status='fla_comparable_passed' if qualified else 'fla_comparable_failed')
+                    accuracy['accuracy_policy'] = args.accuracy_policy
                     accuracy_rows[name] = accuracy
                     report["accuracy_preflight"].append(accuracy)
                     write_report(args.report, report)
@@ -589,7 +638,7 @@ def main(argv=None):
                 for name in names:
                     accuracy = accuracy_rows[name]
                     if not accuracy["fla_agreement_passed"]:
-                        print("FLA_MISMATCH %s B=%d N=%d: FP64 gate passed; FLA agreement remains failed in report." % (name,batch_size,length), flush=True)
+                        print("FLA_MISMATCH %s B=%d N=%d: selected policy passed; FLA agreement remains failed in report." % (name,batch_size,length), flush=True)
                     if name == "fla" and not baseline_passed:
                         print("DIAGNOSTIC FLA B=%d N=%d: baseline failed FP64 budget; no accuracy-qualified speedup will be reported." % (batch_size,length), flush=True)
                     for phase in args.phases:
@@ -662,11 +711,14 @@ def main(argv=None):
                                "native_schedule": schedule(name, phase == "decode") if name != "fla" else None,
                                "autotuning_objective": tuning_objective if name == "native_window_autotuned" else None,
                                "native_execution": native_execution_metadata(args.dtype, options(name), stats) if name != "fla" else None,
-                               "accuracy_gate": args.accuracy_gate,
+                               "accuracy_gate": args.accuracy_gate, "accuracy_policy": args.accuracy_policy,
+                               "policy_accuracy_passed": accuracy.get("policy_accuracy_passed"),
+                               "baseline_valid": baseline_valid,
                                "native_accuracy_passed": accuracy["native_accuracy_passed"],
                                "fla_agreement_passed": accuracy["fla_agreement_passed"],
                                "baseline_accuracy_passed": baseline_passed,
-                               "timing_classification": "accuracy_qualified" if baseline_passed else "diagnostic_baseline_accuracy_failed",
+                               "timing_classification": ("fla_comparable_qualified" if accuracy.get("policy_accuracy_passed") else
+                                   "accuracy_qualified" if baseline_passed else "diagnostic_baseline_accuracy_failed"),
                                "effective_window": None if name == "fla" else (outer_window(name,phase == "decode") or schedule(name,phase == "decode")["chunk_size"]),
                                "fla_chunk_size": args.fla_chunk_size if name == "fla" and phase != "decode" else None,
                                "wy_chunk_size": options(name)["wy_chunk_size"] if name.startswith("native_window_") else None}
@@ -680,6 +732,9 @@ def main(argv=None):
         report["fla_agreement_passed"] = all(r["fla_agreement_passed"] for r in report["accuracy_preflight"])
         report["baseline_accuracy_passed"] = all(r["baseline_accuracy_passed"] for r in report["oracle_checks"])
         report["status"] = ("passed_with_fla_mismatch" if not report["fla_agreement_passed"] or not report["baseline_accuracy_passed"] else "passed")
+        if args.accuracy_policy == 'fla_comparable':
+            report['policy_accuracy_passed'] = all(r.get('policy_accuracy_passed',True) for r in report['accuracy_preflight'])
+            report['status'] = 'fla_comparable_passed'
         write_report(args.report, report)
         return 0
     except Exception as exc:

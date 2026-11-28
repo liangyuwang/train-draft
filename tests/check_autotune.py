@@ -17,7 +17,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from shared_gdn_cuda.torch import autotune as tuning
 
 BASE = dict(chunk_size=64, window_size=2048, state_stride=1, batch_tile=0,
-            recurrence='auto', wy_precision='fp32', wy_chunk_size=32, wy_value_tile=0,
+            recurrence='auto', wy_precision='fp32', wy_core_precision='bf16x6', wy_chunk_size=32, wy_value_tile=0,
             wy_tensor_warps=1, parallel_param_grads=True, param_grad_rows=256,
             gemm='cublas',matmul_precision='fp32',cache_weights=True,allow_tf32=False,parallel_shell=False,
             wy_tensor_backward=False, wy_tensor_boundary=False, wy_parallel_solve=False)
@@ -50,10 +50,10 @@ class Runner:
         return row
 
 
-def search(runner=None, *, base=None, spec=None, key=None, path=None, cap=1000, count=40, tc=True):
+def search(runner=None, *, base=None, spec=None, key=None, path=None, cap=1000, count=56, tc=True, policy='strict'):
     return tuning._search(runner or Runner(),BASE if base is None else base,SPEC if spec is None else spec,
         {'unique':object.__repr__(runner)} if key is None else key,budget_bytes=cap,max_candidates=count,
-        warmup=1,repeats=3,cache_path=path,allow_tensor_core=tc)
+        warmup=1,repeats=3,cache_path=path,allow_tensor_core=tc,accuracy_policy=policy)
 
 
 class SearchContracts(unittest.TestCase):
@@ -67,7 +67,7 @@ class SearchContracts(unittest.TestCase):
         self.assertEqual((plan.options['wy_precision'],plan.options['wy_chunk_size'],plan.options['wy_tensor_warps']),('bf16x6',64,4))
         self.assertTrue(any(o['wy_precision']=='bf16x6' and o['wy_chunk_size']==32 for o,*_ in runner.calls))
         self.assertTrue(any(o['batch_tile']==8 for o,*_ in runner.calls[:5]))
-        self.assertLessEqual(len(plan.report['candidates']),40)
+        self.assertLessEqual(len(plan.report['candidates']),56)
     def test_batch_boundary_interaction_does_not_freeze_old_serial_winner(self):
         def score(o):
             batch=o['batch_tile'] or 8
@@ -77,7 +77,7 @@ class SearchContracts(unittest.TestCase):
         plan=search(Runner(score=score))
         self.assertEqual((plan.options['batch_tile'],plan.options['wy_value_tile']),(8,4))
         self.assertTrue(any(r['search_stage']=='joint_batch_boundary' for r in plan.report['candidates']))
-        self.assertLessEqual(len(plan.report['candidates']),40)
+        self.assertLessEqual(len(plan.report['candidates']),56)
     def test_batch_revisited_after_shell_and_window_change(self):
         def score(o):
             batch=o['batch_tile'] or 8
@@ -94,7 +94,7 @@ class SearchContracts(unittest.TestCase):
         self.assertEqual((plan.options['batch_tile'],plan.options['window_size'],plan.options['parallel_shell']), (8,512,True))
         final=[r for r in plan.report['candidates'] if r['search_stage']=='batch_revisit']
         self.assertTrue(any(r['options']['parallel_shell'] and r['options']['window_size']==512 and r['options']['batch_tile']==8 for r in final))
-        self.assertLessEqual(len(plan.report['candidates']),40)
+        self.assertLessEqual(len(plan.report['candidates']),56)
     def test_training_stride_one_removes_replay_when_capacity_allows(self):
         runner=Runner(score=lambda o:10. if o['state_stride']==1 else 100.)
         plan=search(runner,base=BASE|dict(state_stride=2),spec=SPEC|dict(shape=[8,8192,64]))
@@ -104,7 +104,7 @@ class SearchContracts(unittest.TestCase):
         self.assertTrue(any(r['options']['window_size']==512 and r['options']['state_stride']==1 for r in windows))
         self.assertTrue(any(r['search_stage']=='batch_revisit' and r['options']['state_stride']==1
                             for r in plan.report['candidates']))
-        self.assertLessEqual(len(plan.report['candidates']),40)
+        self.assertLessEqual(len(plan.report['candidates']),56)
     def test_stride_one_rejected_when_checkpoint_tape_exceeds_budget(self):
         runner=Runner(score=lambda o:1. if o['state_stride']==1 else 100.,
                       estimate=lambda o:2000 if o['state_stride']==1 else 10)
@@ -183,7 +183,7 @@ class SearchContracts(unittest.TestCase):
             self.assertTrue(any(o['wy_tensor_boundary'] and not o['wy_tensor_backward'] and o['wy_tensor_warps']==w for o in candidates))
             self.assertTrue(any(o['wy_tensor_backward'] and o['wy_tensor_boundary'] and o['wy_tensor_warps']==w for o in candidates))
         self.assertTrue(any(o['wy_parallel_solve'] for o in candidates))
-        self.assertLessEqual(len(plan.report['candidates']),40)
+        self.assertLessEqual(len(plan.report['candidates']),56)
         for flags in ('wy_tensor_backward','wy_tensor_boundary','wy_parallel_solve'):
             self.assertFalse(runner.reference_calls[0][flags])
     def test_boundary_only_prefill_warps_and_large_windows_fit_budget(self):
@@ -191,7 +191,7 @@ class SearchContracts(unittest.TestCase):
         plan=search(runner,spec=SPEC|dict(phase='prefill',shape=[8,8192,64]))
         self.assertTrue(plan.options['wy_tensor_boundary'])
         self.assertEqual((plan.options['wy_tensor_warps'],plan.options['window_size']),(4,8192))
-        self.assertLessEqual(len(plan.report['candidates']),40)
+        self.assertLessEqual(len(plan.report['candidates']),56)
         self.assertTrue(all(not o['wy_tensor_backward'] and not o['wy_parallel_solve'] for o,*_ in runner.calls))
         signatures=[tuning._json(r['options']) for r in plan.report['candidates']]
         self.assertEqual(len(signatures),len(set(signatures)))
@@ -239,6 +239,44 @@ class SearchContracts(unittest.TestCase):
             plan=search(Runner(),count=count)
             self.assertLessEqual(len(plan.report['candidates']),count)
 
+    def test_direct_candidates_are_separate_and_available_inside_budget(self):
+        runner=Runner(score=lambda o:1. if o['wy_core_precision']=='bf16' and o['wy_tensor_backward'] else 100.)
+        plan=search(runner)
+        self.assertEqual(plan.options['wy_core_precision'],'bf16')
+        self.assertTrue(plan.options['wy_tensor_backward'])
+        self.assertTrue(any(o['wy_precision']=='bf16' for o,*_ in runner.calls))
+        self.assertTrue(any(o['wy_core_precision']=='bf16x6' and o['wy_tensor_backward'] for o,*_ in runner.calls))
+        self.assertLessEqual(len(plan.report['candidates']),56)
+
+    def test_fla_policy_retains_strict_failure_but_evaluates_candidates(self):
+        class FLAReady(Runner):
+            def prepare_references(self,options):
+                return {'passed':False,'policy_reference_valid':True,'vs_fp64':{'dparams':dict(valid=True,passed=False)}}
+        runner=FLAReady(score=lambda o:1. if o['wy_precision']=='bf16' else 100.)
+        plan=search(runner,policy='fla_comparable')
+        self.assertTrue(runner.calls)
+        self.assertFalse(plan.report['reference_validation']['passed'])
+        self.assertEqual(plan.options['wy_precision'],'bf16')
+        self.assertEqual(plan.report['accuracy_budgets'],tuning._budgets('torch.float32'))
+        self.assertEqual(plan.report['accuracy_policy']['name'],'fla_comparable')
+        with self.assertRaises(tuning.AutotuneError): search(FLAReady())
+
+    def test_fla_policy_invalid_reference_still_stops_before_timing(self):
+        runner=Runner(reference=True)
+        with self.assertRaises(tuning.AutotuneError): search(runner,policy='fla_comparable')
+        self.assertFalse(runner.calls)
+
+    def test_policy_and_fla_identity_separate_cache(self):
+        class Ready(Runner):
+            def prepare_references(self,options):
+                return {'passed':True,'policy_reference_valid':True,'vs_fp64':{}}
+        key={'case':'policy','official_fla':{'source_hash':'a'}}
+        strict=search(Ready(),key=key)
+        relative=search(Ready(),key=key,policy='fla_comparable')
+        changed=search(Ready(),key=dict(key,official_fla={'source_hash':'b'}),policy='fla_comparable')
+        self.assertEqual(len({strict.key,relative.key,changed.key}),3)
+        self.assertFalse(relative.report['cache_hit'])
+
     def test_frozen_copy_contract(self):
         plan=search(Runner());old=plan.options
         plan.options['window_size']=1;plan.report['candidates'].clear()
@@ -259,7 +297,7 @@ class SearchContracts(unittest.TestCase):
         self.assertFalse(retuned.report['cache_hit']);self.assertTrue(any(c[1] for c in runner.calls))
         self.assertNotEqual(retuned.options['wy_value_tile'],8)
     def test_cache_does_not_lower_projection_precision(self):
-        key={'case':3};digest=tuning._digest(key)
+        key={'case':3};digest=tuning._digest(dict(key,accuracy_policy=tuning.accuracy_policy_metadata('strict')))
         tuning._MEMORY_CACHE[digest]={'options':BASE|dict(matmul_precision='bf16')}
         plan=search(Runner(),key=key)
         self.assertFalse(plan.report['cache_hit']);self.assertEqual(plan.options['matmul_precision'],'fp32')
@@ -342,6 +380,105 @@ class ProbeRuntime:
 
 
 class RuntimeContracts(unittest.TestCase):
+    def test_strict_runner_does_not_load_official_fla(self):
+        module=SimpleNamespace(WeightCacheSession=object,native_forward=None)
+        fla=SimpleNamespace(fla_metadata=lambda **kw: (_ for _ in ()).throw(AssertionError('unexpected FLA load')))
+        with patch.dict(sys.modules,{'shared_gdn_cuda.torch.module':module,
+                                     'shared_gdn_cuda.torch.fla_reference':fla}):
+            runner=tuning._TorchRunner(SimpleNamespace(),SimpleNamespace(dtype='torch.bfloat16',device='cuda:0'),
+                None,None,None,'prefill','torch.bfloat16',100,100)
+        self.assertEqual(runner.accuracy_policy,'strict')
+        self.assertIsNone(runner.fla_identity)
+
+    def test_actual_reference_preparation_distinguishes_tail_from_invalid(self):
+        for strict_valid in (True,False):
+            runner=tuning._TorchRunner.__new__(tuning._TorchRunner)
+            runner.x=SimpleNamespace(ndim=2);runner.torch=SimpleNamespace(float64='float64')
+            runner.accuracy_dtype='torch.bfloat16';runner.budgets=tuning._budgets('bf16')
+            runner.validation_budget_bytes=100;runner.reference_capacity=[]
+            runner.accuracy_policy='fla_comparable';runner.fla_identity={'source_hash':'real-source-marker'}
+            runner._collect=lambda options,dtype=None,**kw: {'origin':'oracle' if dtype else 'strict'}
+            runner._collect_fla=lambda: {'origin':'fla'}
+            runner._metrics=lambda actual,ref: {'dparams':dict(valid=strict_valid if actual['origin']=='strict' else True,passed=False)}
+            runner._policy_metrics=lambda actual:{'dparams':dict(valid=True,passed=True)}
+            result=runner.prepare_references(BASE)
+            self.assertFalse(result['passed'])
+            self.assertFalse(result['fla_vs_fp64']['dparams']['passed'])
+            self.assertEqual(result['policy_reference_valid'],strict_valid)
+            self.assertEqual(runner.oracle,{'origin':'oracle'})
+            self.assertEqual(runner.fla,{'origin':'fla'})
+
+    def test_actual_fla_collection_preserves_batch_cotangents_and_phase(self):
+        class Value:
+            def __init__(self,shape): self.shape=shape;self.ndim=len(shape)
+            def numel(self): return math.prod(self.shape)
+            def detach(self): return self
+            def cpu(self): return self
+        class Runtime:
+            def __init__(self):
+                self.enabled=True;self.grads=[]
+                self.cuda=SimpleNamespace(synchronize=lambda *a:None,memory_allocated=lambda *a:0,
+                    reset_peak_memory_stats=lambda *a:None,max_memory_allocated=lambda *a:12)
+                self.autograd=SimpleNamespace(grad=self.grad)
+            @contextmanager
+            def set_grad_enabled(self,enabled):
+                previous=self.enabled;self.enabled=enabled
+                try: yield
+                finally: self.enabled=previous
+            def grad(self,outputs,leaves,seeds):
+                self.grads.append((outputs,leaves,seeds,self.enabled))
+                return leaves
+        for phase in ('training','prefill','decode'):
+            runtime=Runtime();runner=tuning._TorchRunner.__new__(tuning._TorchRunner)
+            runner.torch=runtime;runner.phase=phase;runner.device='cuda:0';runner.owned_cache_bytes=0
+            runner.x=Value((8,1 if phase=='decode' else 32,4));runner.params=Value((8,));runner.initial=Value((2,8,4))
+            runner.cfg=SimpleNamespace(dim=4,heads=1,key_dim=2,value_dim=2,loops=2)
+            runner.validation_budget_bytes=10**9;runner.reference_capacity=[];runner.fla_chunk_size=32
+            seeds=(Value(runner.x.shape),Value(runner.initial.shape))
+            clones=(runner.x,runner.params,runner.initial)
+            runner._clones=lambda:clones;runner._cotangents=lambda *args:seeds
+            calls=[]
+            def official(x,params,cfg,**kw):
+                calls.append((x,params,kw,runtime.enabled))
+                return x,kw['initial']
+            runner.fla_forward=official
+            result=runner._collect_fla()
+            self.assertEqual(calls[0][0].shape[0],8)
+            self.assertEqual(calls[0][2]['mode'],'decode' if phase=='decode' else 'chunk')
+            self.assertEqual(calls[0][2]['chunk_size'],32)
+            self.assertEqual(calls[0][3],phase=='training')
+            self.assertEqual(bool(runtime.grads),phase=='training')
+            if runtime.grads: self.assertIs(runtime.grads[0][2],seeds)
+            self.assertEqual(set(result),{'outputs','cache','dx','dparams','dinitial'} if phase=='training' else {'outputs','cache'})
+            self.assertTrue(runtime.enabled,'ambient mode must be restored')
+            self.assertTrue(runner.reference_capacity[0]['passed'])
+            runner.validation_budget_bytes=1;calls.clear()
+            with self.assertRaisesRegex(RuntimeError,'before allocation'): runner._collect_fla()
+            self.assertFalse(calls)
+
+    def test_actual_candidate_policy_does_not_erase_strict_failure(self):
+        class Session:
+            def __init__(self,*args,**kw): pass
+            def __enter__(self): return self
+            def __exit__(self,*args): pass
+            def stats(self): return {}
+        for allowed in (True,False):
+            runner=tuning._TorchRunner.__new__(tuning._TorchRunner)
+            runner.torch=SimpleNamespace(cuda=SimpleNamespace(synchronize=lambda *a:None,
+                memory_allocated=lambda *a:0,reset_peak_memory_stats=lambda *a:None,max_memory_allocated=lambda *a:1))
+            runner.device='cuda:0';runner.owned_cache_bytes=0;runner.budget_bytes=100
+            runner.session_class=Session;runner.accuracy_policy='fla_comparable'
+            runner.oracle=runner.reference={}
+            runner._clones=lambda:(None,None,None);runner._cotangents=lambda *a:None
+            runner._one=lambda *a,**kw:{}
+            runner._metrics=lambda *a:{'dparams':dict(valid=True,passed=False)}
+            runner._policy_metrics=lambda *a:{'dparams':dict(valid=True,passed=allowed)}
+            row=runner.evaluate(BASE,measure=False,warmup=0,repeats=1)
+            self.assertEqual(row['accepted'],allowed)
+            self.assertFalse(row['strict_accuracy_passed'])
+            self.assertFalse(row['vs_fp64']['dparams']['passed'])
+            self.assertNotIn('host_ms_median',row)
+
     def test_actual_runner_supplied_cotangents_are_exact_isolated_and_not_seeded(self):
         runtime=ProbeRuntime();x=ProbeTensor([0.,0.],'torch.bfloat16');state=ProbeTensor([0.,0.])
         dy=ProbeTensor([.125,-.75],'torch.bfloat16');ds=ProbeTensor([.03125,-.25])

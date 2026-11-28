@@ -4,6 +4,49 @@
 
 本机只有 Apple Silicon C++/Python 环境。CPU 数学、状态布局和容量规划已验证；CUDA 编译、PyTorch/FLA 集成、GPU 精度和速度尚未验证。实际检查记录见 `reports/local_validation.json`。构建和测试不自动安装任何依赖。
 
+## BF16 吞吐路径与 FLA 相近精度策略（ABI 10）
+
+当前目标是**在与官方 FLA 相近的精度下选择最快方案**，额外精度不再是所有候选必须承担的成本。GDN 数学和模型结构不变；直接 BF16 路径改变矩阵乘积的舍入行为，不保证与 FP32 或 FLA 逐位相同。
+
+| 选项 | 用途 |
+|---|---|
+| `wy_precision="fp32" / "bf16x6" / "bf16"` | 局部 KK/QK、输出和反向 pair dots：SIMT、六乘积补偿、单乘积直接 BF16 |
+| `wy_core_precision="bf16x6" / "bf16"` | 独立控制启用的 backward/boundary Tensor Core 点积 |
+| `wy_tensor_backward=True` | state/local gradient 的批量乘积 |
+| `wy_tensor_boundary=True` | 因果 chunk 边界乘积；固定 16 个 value 列，仍需实机调优 |
+
+直接路径每个 contraction tile 使用一份 BF16 操作数和一次 MMA，累加为 FP32；不执行三分量拆分或六次 MMA。它与补偿路径是不同的编译期特化。live state/dstate、state checkpoint、三角求解、衰减和同次 backward 的共享 dW 累计仍为 FP32。没有新增全序列 BF16 打包副本；打包仅占有界 shared memory。异常操作数范围保留 FP32 fallback。所有 TC 选项关闭时，原严格路径保持原样；单 token decode 仍走递推。
+
+`accuracy_policy="strict"` 保留原精度门。显式指定 `"fla_comparable"` 后，autotune 在同权重、同输入、同上游梯度下调用**实际安装的官方 FLA**和原 FP64 递推参考。逐元素使用：
+
+```text
+native_error <= max(original_atol + original_rtol * abs(FP64_reference),
+                    1.10 * abs(FLA - FP64_reference))
+```
+
+同时检查每个输出/cache/梯度张量、以及每个参数梯度切片的 RMSE；一处 FLA 大误差不能扩大其它位置的预算。这是固定版本的工程比较策略，10% 是显式比较余量，不是理论误差保证。原 strict native/FLA 检查及失败位置均保留在报告里；通过新策略不会被标成原严格门通过。非有限/缺失参考直接拒绝。完整模型的 BF16 量化边界仍与 FLA 有差别，必须用这些实测结果评估精度。
+
+调优默认最多 56 个候选，包含直接、补偿和 SIMT 路径，分别优化 prefill、训练和 decode。选择通过相应精度及容量门的最快候选；保留原配置作为候选，不强制启用任何 TC 路径。Schema 4 的缓存包含精度策略及 FLA 源码/运行环境信息，命中后仍重新校验当前输入。单次校准不代表所有训练数据均通过。
+
+```bash
+# GPU 上重建；5090 用 12.0，B200 用 10.0，H100/H200 用 9.0
+python -m shared_gdn_cuda.torch.build --arch 12.0 --force
+
+# 独立检查各直接 BF16 核心路径、batch/tail/长上下文/VJP/decode
+python -m shared_gdn_cuda.torch.test_wy_core \
+  --dtype bfloat16 --precision direct --accuracy-policy fla_comparable \
+  --report reports/wy_direct_bf16_accuracy.json
+
+# 推荐主测速：不手动放宽 atol；按 FLA 相近精度筛选后调优
+python -m shared_gdn_cuda.torch.benchmark \
+  --dtype bfloat16 --matmul-precision bf16 --accuracy-policy fla_comparable \
+  --lengths 2048 8192 --batch-sizes 1 8 \
+  --variants native_window_autotuned --warmup 3 --repeats 10 \
+  --report reports/bf16_throughput.json
+```
+
+报告分别提供原 strict 资格与 `policy_speedup_vs_fla`，并记录实际选路计数；计数说明软件选路，实际 MMA 指令与瓶颈须由 profiler 确认。若某个固定候选未通过新策略，测试会如实失败；调优会拒绝该候选。本机已做 host kernel-body/量化参考、调度及 policy 检查，**没有 CUDA 编译、GPU FLA 精度或速度验证**，不承诺直接 BF16 一定胜过补偿/SIMT/FLA。
+
 ## 数学合同与官方基线
 
 核心对齐 `fla.ops.gated_delta_rule`：Q/K `[B,T,H,K]`、V `[B,T,H,V]`、已激活的 beta 与 log-decay g `[B,T,H]`、key-major 状态 `[B,H,K,V]`。Q/K 原样传入算子，`use_qk_l2norm_in_kernel=False`，无 input gate、负特征值 gate、GVA 或 packed sequences：
@@ -23,7 +66,7 @@ o_t = scale * q_t^T S_t
 
 ## GPU 构建与验收
 
-使用已安装的 CUDA Toolkit、兼容的 CUDA PyTorch、setuptools 和官方 [FLA](https://github.com/fla-org/flash-linear-attention)。RTX 5090 需要支持 SM120 的工具链（CUDA 12.8 起）；不执行 pip，不需要 ninja。旧扩展需要重编译，本版 binding ABI 为 9。构建追踪头文件依赖，`--force` 可显式强制重编译。
+使用已安装的 CUDA Toolkit、兼容的 CUDA PyTorch、setuptools 和官方 [FLA](https://github.com/fla-org/flash-linear-attention)。RTX 5090 需要支持 SM120 的工具链（CUDA 12.8 起）；不执行 pip，不需要 ninja。旧扩展需要重编译，本版 binding ABI 为 10。构建追踪头文件依赖，`--force` 可显式强制重编译。
 
 ```bash
 python -m shared_gdn_cuda.torch.build --arch 12.0 --force
@@ -77,7 +120,7 @@ with model.weight_cache():
 FLA BF16 基线实际调用 BF16 linear、BF16 Q/K/V GDN 算子，并保留 FP32 scalar/norm/conv/cache；其 projection output 和 readout 也会按 BF16 舍入。native 的这些内部数组保留 FP32，因此两者是相同模型数学、相同存储值下的不同舍入策略，不是相同内部精度。报告明确记录这一点；PyTorch TF32 开关不能控制 FLA Triton 内部每个 dot/solve。
 
 ```bash
-# 主 BF16 测试与端到端速度；必须先用现有依赖重编译 ABI 9
+# 主 BF16 测试与端到端速度；必须先用现有依赖重编译 ABI 10
 python -m shared_gdn_cuda.torch.test_mixed_precision
 python -m shared_gdn_cuda.torch.benchmark --dtype bfloat16 --matmul-precision bf16 \
     --batch-sizes 1 16 --lengths 128 2048 8192 --report reports/bf16_speed.json
@@ -267,7 +310,7 @@ Cache 开关不改变结果的回归使用独立的精确相等检查（相同 d
 
 新增 `SharedGDN.autotune(...)` 与 `torch.autotune.autotune(...)`。它在现有预编译 CUDA C++ 变体中测量选参，不需要 Triton、JIT 编译或安装包，也不会在每个 forward 内隐式试跑。显式调优后返回不可变 `TunedPlan`，model 方法同时安装该计划；`plan.run(...)` 额外检查 shape、dtype、配置和训练/推理阶段是否匹配。换 workload 时应重新调优。调优输入、参数及 cache 须 contiguous，以保证隔离副本与正式执行的布局一致。
 
-候选覆盖 strict SIMT/guarded BF16x6、WY 微块 16/32/64、Tensor Core 的 1/2/4-warp CTA、boundary value tile、非矩阵梯度 128/256/512 行分块、有限外层窗口、训练 checkpoint stride 及 batch 分组。先联合探测 boundary tile 与 batch，变更 kernel/window/checkpoint 后预留名额重测 batch，避免把旧配置下的 batch_tile=1 固定到新配置上。训练会在容量允许时探测 state_stride=1，减少稀疏 checkpoint 引起的窗口重放。这是有上限的组合/坐标搜索，不穷举所有组合，也不保证超过 FLA。允许选回旧 FP32 路径。投影 `matmul_precision`、模型权重、方程、state 精度、累计梯度精度及精度预算均不由调优修改；`allow_tensor_core=False` 排除 BF16x6 候选。
+候选覆盖 strict SIMT/guarded BF16x6/direct BF16、WY 微块 16/32/64、Tensor Core 的 1/2/4-warp CTA、boundary value tile、非矩阵梯度 128/256/512 行分块、有限外层窗口、训练 checkpoint stride 及 batch 分组。先联合探测 boundary tile 与 batch，变更 kernel/window/checkpoint 后预留名额重测 batch，避免把旧配置下的 batch_tile=1 固定到新配置上。训练会在容量允许时探测 state_stride=1，减少稀疏 checkpoint 引起的窗口重放。这是有上限的组合/坐标搜索，不穷举所有组合，也不保证超过 FLA。允许选回旧 FP32 路径。投影 `matmul_precision`、模型权重、方程、state 精度、累计梯度精度及精度预算均不由调优修改；`allow_tensor_core=False` 排除所有 WY Tensor Core 候选；原严格精度策略仍为默认，新 FLA 相近精度策略需显式选择。
 
 ```python
 # x: [T,D] 或 [B,T,D]，initial: 各 loop 的 recurrent/conv cache
@@ -318,7 +361,7 @@ BF16 调优失败不能仅凭旧版通用错误文字判断为“用了 FP32 容
 
 测速结果新增 `configuration_label`、`native_ablations` 和 `batch_scaling`。只有其余设置一致时，才将 native 配对比值归因于某个开关；batch 延迟和总吞吐分别统计，并标注执行计划是否变化。FLA 未通过其 FP64 门槛时，原始测速比值保留为 diagnostic，`speedup_vs_fla` 继续为 null。B 从 1 增到 8、耗时增约 2 倍对应约 4 倍总吞吐，单凭该比值不能断言 batch 未并行或只有 Tensor Core 才能改善。
 
-先构建 ABI 9，然后用固定配置隔离 shell 收益，再比较调优结果：
+先构建 ABI 10，然后用固定配置隔离 shell 收益，再比较调优结果：
 
 ```bash
 python -m shared_gdn_cuda.torch.build --arch 10.0 --force
@@ -350,7 +393,7 @@ BF16 的投影原已通过 cuBLAS 接收 BF16 操作数和 FP32 累加；本版�
 
 梯度乘积的 grid 跨 batch/head/chunk，1/2/4 warp 由 `wy_tensor_warps` 选择。Tensor Core 边界固定每 CTA 16 个 value 列，1/2/4 warp 协作处理行方向并共享 B 操作数；`wy_value_tile` 仅控制原 SIMT 边界。动态与静态 shared memory 总量在启动前检查。新路径没有全序列分解副本，也没有新增 global scratch；有限窗口、hidden/checkpoint tape 和 backward 重算规则保持原有合同。prefill/重算采用相同计划；单 token decode 不进入 WY，继续原递推路径。
 
-Autotune cache schema 升至 3，默认最多 40 个候选。除了分别探测梯度 TC、边界 TC、组合和协作求解，也在容量门下探测 4096/8192 窗口及 checkpoint 策略。可以显式减小候选数，但搜索不再保证覆盖全部组合。`allow_tensor_core=False` 禁止所有 WY TC 候选，不改变用户指定的投影精度。
+当前 Autotune cache schema 为 4，默认最多 56 个候选（ABI 9 引入的补偿路径继续保留）。除了分别探测梯度 TC、边界 TC、组合和协作求解，也在容量门下探测 4096/8192 窗口及 checkpoint 策略。可以显式减小候选数，但搜索不再保证覆盖全部组合。`allow_tensor_core=False` 禁止所有 WY TC 候选，不改变用户指定的投影精度。
 
 真实 GPU 验证请先重编扩展（下例 SM100；RTX 5090 改为 `--arch 12.0`，Hopper 改为 `9.0`）：
 

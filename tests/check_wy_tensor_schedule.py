@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host-only check of actual WY WMMA operand/index/store code and six-product arithmetic.
+"""Host-only check of actual WY WMMA operand/index/store code and direct/compensated arithmetic.
 
 Extracts the real kernels and emulates each warp with a scalar matrix adapter.
 Multiwarp CTAs use host threads with actual reusable CTA barriers and disjoint
@@ -17,8 +17,8 @@ import tempfile
 
 
 def kernel(source, multi=False):
-    marker = ('template<int Stage,int Product,int Warps> __global__ void multi_product_kernel(' if multi else
-              'template<int Stage,int Product> __global__ void product_kernel(')
+    marker = ('template<int Stage,int Product,int Warps,bool Direct=false> __global__ void multi_product_kernel(' if multi else
+              'template<int Stage,int Product,bool Direct=false> __global__ void product_kernel(')
     start = source.index(marker)
     opening = source.index('{',start)
     depth=0
@@ -36,8 +36,8 @@ def kernel(source, multi=False):
                     body=body.replace('for (unsigned at=threadIdx.x;at<256;at+=32*Warps)',
                                       'for (unsigned at=warp;at<256;at+=Warps)')
                     body=body.replace('__shared__ __align__(32)', 'alignas(32) static')
-                body=body.replace('const auto aa=split(', 'host_count_a(); const auto aa=split(')
-                body=body.replace('const auto bb=split(', 'host_count_b(); const auto bb=split(')
+                body=body.replace('const auto aa=operand_parts<Direct>(', 'host_count_a(); const auto aa=operand_parts<Direct>(')
+                body=body.replace('const auto bb=operand_parts<Direct>(', 'host_count_b(); const auto bb=operand_parts<Direct>(')
                 return body.replace('at+=32','++at')
     raise RuntimeError('kernel extraction failed')
 

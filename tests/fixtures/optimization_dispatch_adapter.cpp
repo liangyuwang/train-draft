@@ -175,6 +175,15 @@ void large_plan() {
         require(f.use_parallel_solve()==solve && b.use_parallel_solve()==solve && !d.use_parallel_solve(),"cooperative solve dtype policy");
         shell_dispatch_checks+=3;
     }
+    for (auto local:{gdn::WYPrecision::FP32,gdn::WYPrecision::BF16x6,gdn::WYPrecision::BF16})
+      for (auto core:{gdn::WYCorePrecision::BF16x6,gdn::WYCorePrecision::BF16}) {
+        options.wy_precision=local;options.wy_core_precision=core;
+        Probe<float,float> f(options);Probe<float,gdn::BFloat16> b(options);Probe<double,double> d(options);
+        require(f.use_tensor_wy()==(local!=gdn::WYPrecision::FP32) && b.use_tensor_wy()==f.use_tensor_wy() && !d.use_tensor_wy(),"direct/local TC dtype policy");
+        require(f.direct_local()==(local==gdn::WYPrecision::BF16),"direct local precision dispatch");
+        require(f.direct_core()==(core==gdn::WYCorePrecision::BF16),"independent direct core precision dispatch");
+        shell_dispatch_checks+=3;
+      }
     Probe<float,float> tc(options);Probe<double,double> reference(options);
     require(tc.use_tensor_wy() && !reference.use_tensor_wy(),"Tensor Core dispatch dtype selection");
 }

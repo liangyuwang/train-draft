@@ -2,8 +2,9 @@
 
 No JIT compilation or package installation. Existing CUDA variants are measured
 on isolated tensors; training selects one immutable forward/recompute/backward
-plan. Fixed accuracy budgets are the existing benchmark defaults, not adjusted
-from measured errors. All CUDA imports are lazy so policy tests run on the host.
+plan. Strict accuracy budgets are the existing benchmark defaults. Explicit
+FLA-comparable policy compares errors to actual official FLA at the same elements;
+it does not relabel strict failures or adjust a global tolerance. All CUDA imports are lazy so policy tests run on the host.
 """
 from __future__ import annotations
 
@@ -18,14 +19,15 @@ import statistics
 import tempfile
 import time
 
-from .accuracy_metrics import tensor_metrics
+from .accuracy_metrics import (tensor_metrics, accuracy_policy_metadata, fla_comparable_results,
+                               parameter_gradient_slices)
 
-SCHEMA = 3
+SCHEMA = 4
 SCHEDULE_DEFAULTS = dict(chunk_size=64, window_size=2048, state_stride=1, batch_tile=0)
 TUNABLE = frozenset(('recurrence', 'wy_precision', 'wy_chunk_size', 'wy_value_tile',
                      'wy_tensor_warps', 'parallel_param_grads', 'param_grad_rows',
                      'window_size', 'batch_tile', 'parallel_shell', 'state_stride',
-                     'wy_tensor_backward', 'wy_tensor_boundary', 'wy_parallel_solve'))
+                     'wy_tensor_backward', 'wy_tensor_boundary', 'wy_parallel_solve', 'wy_core_precision'))
 _MEMORY_CACHE = {}
 
 
@@ -108,6 +110,7 @@ def _budgets(dtype):
 
 def _canonical(options, phase, tokens):
     result = dict(options)
+    result.setdefault('wy_core_precision', 'bf16x6')
     if phase == 'decode' or tokens == 1:
         result.update(recurrence='recurrent', wy_precision='fp32', wy_tensor_warps=1,
                       wy_value_tile=0, wy_chunk_size=32, window_size=1, parallel_param_grads=False,
@@ -123,6 +126,8 @@ def _canonical(options, phase, tokens):
         result['wy_value_tile'] = 0  # unused SIMT tile must not consume duplicate trials
     if result['wy_precision'] == 'fp32' and not (result.get('wy_tensor_backward', False) or result.get('wy_tensor_boundary', False)):
         result['wy_tensor_warps'] = 1
+    if not (result.get('wy_tensor_backward') or result.get('wy_tensor_boundary')):
+        result['wy_core_precision'] = 'bf16x6'
     if not result['parallel_param_grads']:
         result['param_grad_rows'] = 256
     return result
@@ -148,9 +153,25 @@ def _groups(base, phase, tokens, batch, allow_tensor_core):
         yield 'decode_batch', [dict(batch_tile=t) for t in batches], 0
         return
     # Original options/strict control are measured separately. These probes do
-    # not replace defaults or alter parameters; candidates must pass both gates.
+    # not replace defaults or alter parameters; candidates must pass the selected policy.
     yield 'joint_batch_boundary', [dict(recurrence='wy', wy_precision='fp32',
         wy_tensor_warps=1, wy_value_tile=4, batch_tile=t) for t in batches], final_reserve
+    if allow_tensor_core:
+        # Direct low-precision candidates are distinct from compensated dots.
+        # Probe them early, with complete current-input accuracy validation.
+        direct = [dict(recurrence='wy', wy_precision='bf16', wy_chunk_size=c,
+                       wy_tensor_warps=w, wy_tensor_backward=False,
+                       wy_tensor_boundary=False) for c in (32,64) for w in (1,2,4)]
+        direct += [dict(recurrence='wy', wy_precision='fp32', wy_core_precision='bf16',
+                        wy_tensor_backward=False, wy_tensor_boundary=True,
+                        wy_tensor_warps=w) for w in (1,2,4)]
+        if phase == 'training':
+            direct += [dict(recurrence='wy', wy_precision='fp32', wy_core_precision='bf16',
+                            wy_tensor_backward=True, wy_tensor_boundary=boundary,
+                            wy_tensor_warps=w) for boundary in (False,True) for w in (1,2,4)]
+        direct.append(dict(recurrence='wy', wy_precision='bf16', wy_core_precision='bf16',
+                           wy_tensor_backward=phase=='training', wy_tensor_boundary=True, wy_tensor_warps=2))
+        yield 'direct_bf16_products', direct, final_reserve+30
     modes = [dict(recurrence='wy', wy_precision='fp32', wy_chunk_size=c,
                   wy_tensor_warps=1) for c in (16,32,64)]
     modes += [dict(recurrence='recurrent', wy_precision='fp32')]
@@ -158,20 +179,20 @@ def _groups(base, phase, tokens, batch, allow_tensor_core):
         modes += [dict(recurrence='wy', wy_precision='bf16x6', wy_chunk_size=c,
                        wy_tensor_warps=w) for c in (32,64) for w in (1,2,4)]
     # Reserve the independent core routes, reductions and finite-window probes.
-    # The 40-trial default covers new core combinations and C64 local products.
+    # The 56-trial default also reserves direct-dot probes without dropping late schedule refinements.
     yield 'mode_chunk_warps', modes, final_reserve+12+(3 if phase=='training' else 0)
     core = ([dict(recurrence='wy', wy_tensor_boundary=False, wy_parallel_solve=True)]
             if phase == 'training' else [])
     if allow_tensor_core:
         core += [dict(recurrence='wy', wy_precision='fp32', wy_tensor_backward=False,
-                      wy_tensor_boundary=True, wy_tensor_warps=w) for w in (1,2,4)]
+                      wy_tensor_boundary=True, wy_core_precision='bf16x6', wy_tensor_warps=w) for w in (1,2,4)]
         if phase == 'training':
             core += [dict(recurrence='wy', wy_precision='fp32', wy_tensor_backward=True,
-                          wy_tensor_boundary=False, wy_tensor_warps=w) for w in (1,2,4)]
+                          wy_tensor_boundary=False, wy_core_precision='bf16x6', wy_tensor_warps=w) for w in (1,2,4)]
             core += [dict(recurrence='wy', wy_precision='fp32', wy_tensor_backward=True,
-                          wy_tensor_boundary=True, wy_tensor_warps=w) for w in (1,2,4)]
+                          wy_tensor_boundary=True, wy_core_precision='bf16x6', wy_tensor_warps=w) for w in (1,2,4)]
             core += [dict(recurrence='wy', wy_precision='bf16x6', wy_tensor_backward=True,
-                          wy_tensor_boundary=True, wy_tensor_warps=4)]
+                          wy_tensor_boundary=True, wy_core_precision='bf16x6', wy_tensor_warps=4)]
     yield 'independent_tensor_core', core, final_reserve+6+(3 if phase=='training' else 0)
     if phase == 'training':
         yield 'gradient_rows', [dict(parallel_param_grads=False)] + [
@@ -262,8 +283,9 @@ def _cached_options(entry, base, phase, tokens, allow_tensor_core):
     if not allow_tensor_core and (candidate['wy_precision'] != 'fp32' or
                                   candidate['wy_tensor_backward'] or candidate['wy_tensor_boundary']):
         return None
-    if candidate.get('wy_precision') not in ('fp32', 'bf16x6') or candidate.get('recurrence') not in ('auto', 'wy', 'recurrent'):
+    if candidate.get('wy_precision') not in ('fp32', 'bf16x6', 'bf16') or candidate.get('recurrence') not in ('auto', 'wy', 'recurrent'):
         return None
+    if candidate.get('wy_core_precision', 'bf16x6') not in ('bf16x6', 'bf16'): return None
     allowed = {'wy_chunk_size': (16, 32, 64), 'wy_value_tile': (0, 1, 2, 4, 8, 16, 32),
                'wy_tensor_warps': (1, 2, 4), 'param_grad_rows': (128, 256, 512)}
     if any(candidate[k] not in values for k, values in allowed.items()): return None
@@ -279,22 +301,26 @@ def _cached_options(entry, base, phase, tokens, allow_tensor_core):
 
 
 def _search(runner, base, spec, key_material, *, budget_bytes, max_candidates,
-            warmup, repeats, cache_path, allow_tensor_core):
+            warmup, repeats, cache_path, allow_tensor_core, accuracy_policy='strict'):
     started = time.perf_counter()
     if not allow_tensor_core:
         base = dict(base, wy_precision='fp32', wy_tensor_backward=False, wy_tensor_boundary=False)
+    policy = accuracy_policy_metadata(accuracy_policy)
+    key_material = dict(key_material, accuracy_policy=policy)
     key = _digest(key_material)
     report = {'schema': SCHEMA, 'key': key, 'key_material': key_material, 'status': 'starting',
               'phase': spec['phase'], 'objective': 'forward_backward' if spec['phase']=='training' else spec['phase'],
               'budget_bytes': budget_bytes, 'max_candidates': max_candidates, 'warmup': warmup,
               'repeats': repeats, 'cache_hit': False, 'candidates': [], 'packages_installed': [],
-              'accuracy_dtype': _dtype_name(spec['dtype']), 'accuracy_budgets': _budgets(spec['dtype']),
+              'accuracy_policy': policy, 'accuracy_dtype': _dtype_name(spec['dtype']), 'accuracy_budgets': _budgets(spec['dtype']),
               'search_stages': [], 'cotangents':getattr(runner,'cotangent_metadata',{'source':'unspecified_test_adapter'}),
               'accuracy_contract': 'fixed existing benchmark budgets vs same-valued FP64 recurrent oracle AND same-projection strict WY/serial-reduction control; no adaptive relaxation; current-input probe is not proof for all data',
               'memory_contract': 'incremental candidate torch allocated bytes above caller residency; includes isolated clones, cotangents, outputs, tape, scratch and returned gradients; excludes CUDA library internals, calibration references and CPU reference tensors; conservative preflight plus measured rejection, not a CUDA allocation quota',
               'timing_contract': 'synchronized host time selects winner; CUDA event intervals also reported; fresh full forward+backward for training; clone/setup/validation/cache persistence excluded from steady samples',
               'state_contract': 'isolated detached clones; autograd.grad never writes user .grad; exact supplied cotangents or independent private unit probes; selected options fixed through forward/recompute/backward',
               'search': 'bounded joint batch/boundary probes, mode/chunk/warp, independent core Tensor Core/solve and memory-gated window/checkpoint search, reserved final batch revisit; original candidate retained; not exhaustive or a performance guarantee'}
+    if accuracy_policy == 'fla_comparable':
+        report['accuracy_contract'] = policy
     phase, tokens = spec['phase'], spec['shape'][-2]
     batch = spec['shape'][0] if len(spec['shape']) == 3 else 1
     reference = _canonical(dict(base, wy_precision='fp32', parallel_param_grads=False,
@@ -302,10 +328,13 @@ def _search(runner, base, spec, key_material, *, budget_bytes, max_candidates,
                                 wy_tensor_backward=False, wy_tensor_boundary=False, wy_parallel_solve=False), phase, tokens)
     try:
         report['reference_validation'] = runner.prepare_references(reference)
-        if not report['reference_validation']['passed']:
+        reference_ready = (report['reference_validation']['passed'] if accuracy_policy == 'strict'
+                           else report['reference_validation'].get('policy_reference_valid', False))
+        if not reference_ready:
             report.update(status='reference_failed', reference_failures=_reference_failures(report['reference_validation']),
                           tuning_wall_ms=(time.perf_counter()-started)*1000)
-            raise AutotuneError(_reference_error(spec['dtype'], report['reference_validation'], report['cotangents']), report)
+            raise AutotuneError(_reference_error(spec['dtype'], report['reference_validation'], report['cotangents'])
+                if accuracy_policy == 'strict' else 'official FLA/FP64 policy references are invalid; no candidate was timed', report)
     except AutotuneError:
         raise
     except Exception as exc:
@@ -374,7 +403,7 @@ def _search(runner, base, spec, key_material, *, budget_bytes, max_candidates,
                 'selected_batch_tile':winner['options']['batch_tile'] if winner else None})
     if winner is None:
         report.update(status='no_valid_candidate', tuning_wall_ms=(time.perf_counter()-started)*1000)
-        raise AutotuneError('no candidate met the unchanged accuracy and capacity budgets', report)
+        raise AutotuneError('no candidate met the selected accuracy policy and capacity budgets', report)
     report.update(status='passed', selected_options=winner['options'],
                   selected_host_ms_median=winner.get('host_ms_median'),
                   tuning_wall_ms=(time.perf_counter()-started)*1000)
@@ -402,7 +431,7 @@ def _build_identity(extension):
         result['sha256'] = _file_digest(str(path), stat.st_size, stat.st_mtime_ns)
     package = Path(__file__).resolve().parent
     result['python_sources'] = {name: hashlib.sha256((package/name).read_bytes()).hexdigest()
-                                for name in ('autotune.py','module.py','accuracy_metrics.py')}
+                                for name in ('autotune.py','module.py','accuracy_metrics.py','fla_reference.py')}
     return result
 
 
@@ -447,7 +476,7 @@ def _explicit_cotangents(torch, x, initial, phase, cotangents):
 
 
 class _TorchRunner:
-    def __init__(self, torch, x, params, cfg, initial, phase, dtype, budget_bytes, validation_budget_bytes, owned_cache_bytes=0, cotangents=None):
+    def __init__(self, torch, x, params, cfg, initial, phase, dtype, budget_bytes, validation_budget_bytes, owned_cache_bytes=0, cotangents=None, accuracy_policy='strict', fla_chunk_size=64):
         from .module import WeightCacheSession, native_forward
         self.torch, self.x, self.params, self.cfg, self.initial = torch, x, params, cfg, initial
         self.phase, self.dtype = phase, dtype
@@ -456,6 +485,13 @@ class _TorchRunner:
         self.budget_bytes, self.owned_cache_bytes = budget_bytes, owned_cache_bytes
         self.validation_budget_bytes = validation_budget_bytes
         self.reference_capacity = []
+        self.accuracy_policy = accuracy_policy_metadata(accuracy_policy)['name']
+        self.fla_chunk_size, self.fla, self.fla_identity = fla_chunk_size, None, None
+        self.parameter_slices = parameter_gradient_slices(cfg) if accuracy_policy == 'fla_comparable' else None
+        if accuracy_policy == 'fla_comparable':
+            from .fla_reference import fla_loop, fla_metadata
+            self.fla_forward = fla_loop
+            self.fla_identity = fla_metadata(dtype=str(dtype).removeprefix('torch.'))
         self.accuracy_dtype = _dtype_name(x.dtype)
         if _dtype_name(dtype) != self.accuracy_dtype:
             raise ValueError('runner dtype differs from activation storage dtype')
@@ -531,6 +567,46 @@ class _TorchRunner:
             raise RuntimeError(label+' exceeds measured calibration memory budget')
         return result
 
+    def _collect_fla(self):
+        # Actual full-B official execution preserves BF16 leaf-gradient rounding.
+        # A per-sample cast/sum here would change the baseline numerical contract.
+        torch = self.torch
+        b = self.x.shape[0] if self.x.ndim == 3 else 1
+        n, cfg = self.x.shape[-2], self.cfg
+        width = cfg.dim + cfg.heads*(2*cfg.key_dim+cfg.value_dim)
+        estimate = (64*cfg.loops*b*n*width + 12*self.params.numel() +
+                    16*self.initial.numel() + 4*self.x.numel())
+        record = {'reference':'official_fla', 'estimated_incremental_bytes':estimate,
+                  'budget_bytes':self.validation_budget_bytes,
+                  'workspace_query':'conservative full-module tape estimate, not a bound on installed FLA/CUDA-library internals'}
+        self.reference_capacity.append(record)
+        if estimate > self.validation_budget_bytes:
+            record.update(passed=False, reason='estimated_capacity')
+            raise RuntimeError('official FLA exceeds calibration memory estimate budget before allocation')
+        torch.cuda.synchronize(self.device)
+        baseline = torch.cuda.memory_allocated(self.device)-self.owned_cache_bytes
+        torch.cuda.reset_peak_memory_stats(self.device)
+        xx, pp, ii = self._clones()
+        cotangents = self._cotangents(xx, ii)
+        with torch.set_grad_enabled(self.phase == 'training'):
+            y, state = self.fla_forward(xx, pp, cfg, initial=ii,
+                mode='decode' if self.phase == 'decode' else 'chunk', chunk_size=self.fla_chunk_size)
+            values = {'outputs':y, 'cache':state}
+            if self.phase == 'training':
+                values.update(zip(('dx','dparams','dinitial'),
+                    torch.autograd.grad((y,state),(xx,pp,ii),cotangents)))
+            result = {key:value.detach().cpu() for key,value in values.items()}
+        record['peak_incremental_bytes'] = max(0,torch.cuda.max_memory_allocated(self.device)-baseline)
+        record['passed'] = record['peak_incremental_bytes'] <= self.validation_budget_bytes
+        if not record['passed']:
+            record['reason'] = 'measured_capacity'
+            raise RuntimeError('official FLA exceeds measured calibration memory budget')
+        return result
+
+    def _policy_metrics(self, actual):
+        return fla_comparable_results(self.torch,actual,self.fla,self.oracle,self.budgets,
+            parameter_slices=self.parameter_slices,require_cuda=False)
+
     def _metrics(self, actual, reference):
         return {key: tensor_metrics(self.torch, value, reference[key],
                     **self.budgets['gradient' if key in ('dx','dparams','dinitial') else 'forward'],
@@ -562,11 +638,20 @@ class _TorchRunner:
         else:
             self.oracle = self._collect(oracle_options,self.torch.float64,label='fp64')
         metrics = self._metrics(self.reference, self.oracle)
-        return {'passed': all(v['valid'] and v['passed'] for v in metrics.values()), 'vs_fp64': metrics,
+        result = {'passed': all(v['valid'] and v['passed'] for v in metrics.values()), 'vs_fp64': metrics,
                 'accuracy_dtype':self.accuracy_dtype, 'accuracy_budgets':self.budgets,
                 'capacity': self.reference_capacity,
                 'validation_budget_bytes': self.validation_budget_bytes,
                 'oracle': 'same stored values promoted to native recurrent FP64, per-sample/window64; full VJPs, CPU FP64 dparams sum; not independent official FLA'}
+        if self.accuracy_policy == 'fla_comparable':
+            self.fla = self._collect_fla()
+            fla_metrics = self._metrics(self.fla,self.oracle)
+            # A fixed-budget FLA tail is recorded, not relabelled a strict pass.
+            result.update(fla_vs_fp64=fla_metrics, fla_metadata=self.fla_identity,
+                policy_reference_valid=bool(fla_metrics) and bool(metrics) and
+                    all(v['valid'] for v in (*fla_metrics.values(),*metrics.values())))
+            result['strict_control_fla_comparable'] = self._policy_metrics(self.reference)
+        return result
 
     def estimate(self, options, *, dtype=None, x=None, initial=None):
         x = self.x if x is None else x
@@ -613,6 +698,12 @@ class _TorchRunner:
                 precise, control = self._metrics(values,self.oracle), self._metrics(values,self.reference)
                 accepted = all(v['valid'] and v['passed'] for v in (*precise.values(),*control.values()))
                 row = {'accepted': accepted, 'vs_fp64': precise, 'vs_strict': control}
+                if self.accuracy_policy == 'fla_comparable':
+                    policy_metrics = self._policy_metrics(values)
+                    accepted = bool(policy_metrics) and all(v['valid'] and v['passed'] for v in policy_metrics.values())
+                    row.update(accepted=accepted, fla_comparable=policy_metrics,
+                               strict_accuracy_passed=row['accepted'],
+                               accuracy_qualification='fla_comparable')
                 if not accepted: row['reason'] = 'accuracy'
                 if torch.cuda.max_memory_allocated(self.device)-baseline > self.budget_bytes:
                     accepted = False
@@ -639,8 +730,9 @@ class _TorchRunner:
 
 
 def autotune(x, params, cfg, initial=None, *, phase='prefill', base_options=None,
-             budget_bytes=None, validation_budget_bytes=None, max_candidates=40, warmup=1, repeats=3,
-             cache_path=None, allow_tensor_core=True, cotangents=None):
+             budget_bytes=None, validation_budget_bytes=None, max_candidates=56, warmup=1, repeats=3,
+             cache_path=None, allow_tensor_core=True, cotangents=None,
+             accuracy_policy='strict', fla_chunk_size=64):
     """Calibrate before opening a weight-cache scope; return a frozen plan.
 
     budget_bytes bounds incremental allocated candidate memory, not physical L2
@@ -652,8 +744,14 @@ def autotune(x, params, cfg, initial=None, *, phase='prefill', base_options=None
     For training, optional cotangents=(dy, ds) validates the exact caller VJP;
     they must match output/cache shape, storage dtype and device and be finite.
     No rescaling is applied. None retains independent seeded unit-scale probes.
+    accuracy_policy="fla_comparable" explicitly permits FLA-level roundoff under
+    a versioned per-element and per-parameter error envelope; requires installed
+    official FLA, retains strict diagnostics, and never silently relaxes strict mode.
     """
     started = time.perf_counter()
+    policy = accuracy_policy_metadata(accuracy_policy)
+    if fla_chunk_size not in (16,32,64):
+        raise ValueError('fla_chunk_size must be 16, 32 or 64')
     if phase not in ('prefill','training','decode'):
         raise ValueError('phase must be prefill, training or decode')
     if cotangents is not None and phase!='training':
@@ -665,6 +763,8 @@ def autotune(x, params, cfg, initial=None, *, phase='prefill', base_options=None
     from .module import _backend_options, cache_dtype, cache_shape, load_extension, parameter_count
     if not x.is_cuda or x.dtype not in (torch.float32,torch.bfloat16,torch.float64):
         raise ValueError('autotune requires existing CUDA FP32/BF16/FP64 tensors')
+    if accuracy_policy == 'fla_comparable' and x.dtype == torch.float64:
+        raise ValueError('official FLA-comparable policy requires FP32 or BF16 storage')
     if x.ndim not in (2,3) or x.shape[-1] != cfg.dim or x.shape[-2] < 1 or (x.ndim==3 and x.shape[0]<1):
         raise ValueError('autotune requires nonempty [T,D] or [B,T,D]')
     if not x.is_contiguous() or not params.is_contiguous():
@@ -710,13 +810,17 @@ def autotune(x, params, cfg, initial=None, *, phase='prefill', base_options=None
                               'sms':properties.multi_processor_count,'total_memory':properties.total_memory,
                               'uuid':str(getattr(properties,'uuid','unknown'))},
                     'torch':str(torch.__version__),'cuda':torch.version.cuda,'build':_build_identity(extension),
-                    'budgets':_budgets(str(x.dtype))}
+                    'budgets':_budgets(str(x.dtype)), 'accuracy_policy':policy,
+                    'fla_chunk_size':fla_chunk_size if accuracy_policy == 'fla_comparable' else None}
         runner = _TorchRunner(torch,x,params,cfg,initial,phase,x.dtype,budget_bytes,validation_budget_bytes,
-                              initial.numel()*initial.element_size() if owned_cache else 0,cotangents=cotangents)
+                              initial.numel()*initial.element_size() if owned_cache else 0,cotangents=cotangents,
+                              accuracy_policy=accuracy_policy,fla_chunk_size=fla_chunk_size)
+        if runner.fla_identity is not None: material['official_fla'] = runner.fla_identity
         material['cotangents'] = runner.cotangent_key  # source/layout only; values are revalidated on every call
         try:
             plan = _search(runner,base,spec,material,budget_bytes=budget_bytes,max_candidates=max_candidates,
-                           warmup=warmup,repeats=repeats,cache_path=cache_path,allow_tensor_core=allow_tensor_core)
+                           warmup=warmup,repeats=repeats,cache_path=cache_path,allow_tensor_core=allow_tensor_core,
+                           accuracy_policy=accuracy_policy)
         except AutotuneError as exc:
             exc.report.update(tuning_wall_ms=(time.perf_counter()-started)*1000)
             raise

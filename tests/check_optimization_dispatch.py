@@ -31,7 +31,7 @@ def main():
     source = (ROOT/'shared_gdn_cuda/src/backend_cuda.cu').read_text()
     methods = '\n'.join(method(source, signature) for signature in (
         'bool use_param_reduction(', 'bool use_parallel_shell(', 'bool use_tensor_wy(',
-        'bool use_tensor_gradients(', 'bool use_tensor_boundary(', 'bool use_parallel_solve(', 'std::size_t workspace_size('))
+        'bool direct_local(', 'bool direct_core(', 'bool use_tensor_gradients(', 'bool use_tensor_boundary(', 'bool use_parallel_solve(', 'std::size_t workspace_size('))
     start = source.index('            bool reduced=false;')
     stop = source.index('            if (!reduced)', start)
     dispatch = source[start:stop]
