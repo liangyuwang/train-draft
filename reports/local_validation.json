@@ -20,7 +20,7 @@
     "nsys": null
   },
   "packages_installed": [],
-  "python_ast_files": 31,
+  "python_ast_files": 34,
   "cli_help_checks_passed": 10,
   "cpu_native_build": true,
   "cpu_reference_cases_passed": 56,
@@ -275,11 +275,11 @@
       "output": "Missing torch; build not performed and nothing was installed.\n"
     }
   ],
-  "limits": "Host math, typed storage, workspace/planning, actual extracted binding schedules and CUDA-body/GEMM-helper simulations only. CUDA/cuBLAS/PyTorch compilation, GPU rounding and async allocator/stream correctness, official FLA accuracy, physical cache residency, DRAM traffic and speed remain unverified locally. WY remains strict FP32/FP64 SIMT; BF16/TF32 policies apply to projection GEMMs.",
+  "limits": "Host math, actual extracted binding/CUDA-kernel/backend methods and a logical-WMMA matrix adapter only. CUDA/cuBLAS/PyTorch compilation, real WMMA accumulation/warp behavior, stream/allocator correctness, official FLA accuracy, physical cache residency, DRAM traffic and speed remain unverified locally. Default WY stays strict FP32/FP64 SIMT; optional BF16x6 WMMA covers selected local matrix products, with FP32 state/solve/gradient accumulation.",
   "source_sha256": {
     "shared_gdn_cuda/__init__.py": "d290cb0416da7ebcbbab0e6f54082dc3c4a73f1410b00b24d9cccf225c0b3f60",
     "shared_gdn_cuda/build.sh": "3fb31d7401a2f37e651388b8630938d1864b1ec35c9947917e719e71cf69748d",
-    "shared_gdn_cuda/include/gdn_backend.hpp": "3ed9e75d19a73cb08d56f14970f3cfe5e3bc6c47f18317d4981e2ce37337d037",
+    "shared_gdn_cuda/include/gdn_backend.hpp": "336be15eaa6b3f22c079edb086a24e3d3337ea6523f23737a1b38d14a287a194",
     "shared_gdn_cuda/include/gdn_bfloat16.hpp": "42850f47b69d9ae3e66117088f0a90ead0063034201ec6f17141e1f8625aca4f",
     "shared_gdn_cuda/include/gdn_cache_plan.hpp": "904971e987b9472cb6f417f64f685ee09b53edef6be40bc20d47c7489937e351",
     "shared_gdn_cuda/include/gdn_cuda_compute.cuh": "80cfead8ced6e5db681240f319bc409a7636f0b3bea19fb54ea55822e20931d4",
@@ -288,12 +288,12 @@
     "shared_gdn_cuda/include/gdn_runtime.hpp": "ec00e8106636b20a59bfc7dbf43e4e8ab6151747ef580dfc681ee211c03fdfeb",
     "shared_gdn_cuda/include/gdn_types.hpp": "085d0bd1c9a7291f34e32f29452e1c007798e8f0dfc9245f8ad588582f5db071",
     "shared_gdn_cuda/include/gdn_workspace.hpp": "3ead8ef59d0ad5f3148bb303cf99a4d3b62ccafe3b6a9efafd6a614144136141",
-    "shared_gdn_cuda/include/gdn_wy_cuda.cuh": "5925b5a324458d5850890392c3389c510ec95db747b63e7bab0a5faebed42e83",
+    "shared_gdn_cuda/include/gdn_wy_cuda.cuh": "ce32bf64735c6782c809cf89777157c60ee6cc4215338e70feb206bb6a612dc5",
     "shared_gdn_cuda/include/gdn_wy_math.hpp": "5265d7ca5ad0eb9f6b80167b29294f19aa401af2e84dce1f769cc3db1972de5a",
     "shared_gdn_cuda/make_case.py": "aa9d4d2a64c2affe805483dccb27a793cd28dbeaf3f0d009479828044ec07920",
-    "shared_gdn_cuda/src/backend_cpu.cpp": "afec263e2b6cdb3ca44584b148fc9deff50cac0d8bab055abba5be3180721c56",
-    "shared_gdn_cuda/src/backend_cuda.cu": "76716a0f390b29881db3bf37bb9a37cb847cfd9edb1e81a4d67d951ea4a77411",
-    "shared_gdn_cuda/src/main.cpp": "9a64feb5e84737e66e800befa6a203b60e13b57c11d470d109de5a3236bf45a3",
+    "shared_gdn_cuda/src/backend_cpu.cpp": "e893ea0eb8e06714c13f88844cc2f99d472e70842a75e43c5cf80e4a1083f676",
+    "shared_gdn_cuda/src/backend_cuda.cu": "99059163ba001de4e2cbdb5150f866e60c602412cd4e589264fc732991faec5c",
+    "shared_gdn_cuda/src/main.cpp": "34fc409d63a4d45d9eba276178385920e6ef21f608d7a23aed5ed4da472ef7c9",
     "shared_gdn_cuda/tests/batch_math_check.cpp": "e696dc19915d3f09b90aa74194bb4bab11d55339fbedcc3932f42644ff29f4ae",
     "shared_gdn_cuda/tests/cache_plan_test.cpp": "83a13a565f64bbb53a4d8ae395fc1837ea1316918ae2f03de37a431a5e84649a",
     "shared_gdn_cuda/tests/compact_forward_check.cpp": "51a7909b2086382d890dda4ae2dfa182d2e998d34d84326d6e629e3ab7701e40",
@@ -304,26 +304,26 @@
     "shared_gdn_cuda/tests/wy_gradcheck.cpp": "1114b4c4ac83ec0210c43c136ab19b1536e2897be37f0fba7885d35608a1d058",
     "shared_gdn_cuda/torch/__init__.py": "6ba291f89edb0aa031ee7a3b6bb85bd863aafad9ebe7e12096764538cff96a5f",
     "shared_gdn_cuda/torch/accuracy_metrics.py": "1b292aac3465e0df8d230246631189e0f14ac74db7310ad43171355eef44a630",
-    "shared_gdn_cuda/torch/benchmark.py": "94750f129bc0c9ea41c5d49b503bcf8e1d157a7058d66f839486e4f2e256bce7",
+    "shared_gdn_cuda/torch/benchmark.py": "7e4b04e57cfd892bd5f9190d95a8b0847050fa90a8ec0f2419b2e2f1e603f8b3",
     "shared_gdn_cuda/torch/benchmark_rule.py": "b116188bd026b15ebc51c3f168ae467c63ec9f35a59a1f76f2c635047c74ade6",
-    "shared_gdn_cuda/torch/binding.cpp": "f83bb435e2cdec57eaf4cbdc8d512b68568ca578bda491fefb05aff395be850c",
+    "shared_gdn_cuda/torch/binding.cpp": "9f8e4062ee38b9dff8d8ed9d639fe65173a32b209bed564bc83c31ddec24e6cd",
     "shared_gdn_cuda/torch/build.py": "022e5e49a444fe8b52e5ece5e38bbf77a22814f8c4ea6a7e65b3d006b4bdf199",
     "shared_gdn_cuda/torch/fla_reference.py": "76d9a2311e9126231396ce4144a2b4d5ffa319a6c5f80fef6b4fb2f6f2e79c7f",
-    "shared_gdn_cuda/torch/module.py": "3b71a0b04881f18bf5b4b744d8865ad77a0a66a96fe36be989fc78e928a5eda3",
-    "shared_gdn_cuda/torch/profile_cache.py": "6ca66c72c022e70f095476c9caf96969bb3864e63f7ec151cc4b4b3b80ca1703",
+    "shared_gdn_cuda/torch/module.py": "d307507689a8f9dc2f01495bbc45c899fde06744a08aeacca7f5972c2329d20d",
+    "shared_gdn_cuda/torch/profile_cache.py": "8b6c4ebf575537df747962f5a1211252eb0f63272b33866235da1a435d71acf2",
     "shared_gdn_cuda/torch/rule.py": "2044189408ee442cb032555e839af0819a27bee2880bed7b305e480e4fad2a37",
     "shared_gdn_cuda/torch/rule_cuda.cu": "55292e9301cc57d974a7617c29958d03402849ca07c310a609b6b556439c793a",
     "shared_gdn_cuda/torch/test_accuracy.py": "47013d1bb2a24e3c4ee045ce14723027c3e9132ef76475ddc7a9c13bcaf761e0",
     "shared_gdn_cuda/torch/test_batch.py": "5114e5d6a4b644bfe8fdb8917702b44fa14e870879a78e42639cbaa2343cf3e3",
-    "shared_gdn_cuda/torch/test_mixed_precision.py": "325f5b6a2cd7d5f0289502f7fa5aa4ce10f4190468ab00ed1a79322ac8ef5bd6",
+    "shared_gdn_cuda/torch/test_mixed_precision.py": "2b27e15b62f7a59a0abe027bfd9bc70926ebfe6e465ca868dd107c897ba8f442",
     "shared_gdn_cuda/torch/test_rule.py": "d41ca8610da1e0f6404c52fa03396bcdc919b8ec6befe313c6257769beb92dc8",
     "shared_gdn_cuda/torch/test_weight_cache.py": "b3ad9321b7385479baba2cf1a1dc0117d134c2beffd0d0d1abaa16a432fd355c",
-    "shared_gdn_cuda/torch/test_wy.py": "aea08b04fe558a79fb83578244a15fe04e9f65f9b6eb27186a9a062f6bd1eab1",
+    "shared_gdn_cuda/torch/test_wy.py": "7dca3d88b772b1e0088db80f9fcb75447d5182bd70ff8cecd4ed1acd8c06c909",
     "shared_gdn_cuda/verify.py": "1d82134fcb9b696220bce4a994799e26730cae6ef7d51aab2d37ffa01f5039ea",
     "tests/check_accuracy_metrics.py": "1258b876f0d33b9c57a0854f430d9b8a35b0d0001907b8b6c92f2fc5935797b8",
     "tests/check_batch_binding_schedule.py": "0593e900a41ff9a5860b9b27f2c49c22c4fb7a6032eb69400fc6ecbd32b58cf3",
-    "tests/check_benchmark_accuracy.py": "b1f63cc7c780abe4dcd0d4550ff7179922a707fe8fe70032f40590ce58a7c6d8",
-    "tests/check_binding_schedule.py": "7a851301d0d6f84b7d5782b12c8db5a98df944d8d194a712495b675d01beeca5",
+    "tests/check_benchmark_accuracy.py": "24b2c69f7f02e87c57d34f2f43f1f54b267560cc89ea9638fe3df23cc25ce89a",
+    "tests/check_binding_schedule.py": "c32354ff460218d4629a4ae2263309d7bf7370612dcb6eab8ed71cd26aeaaa16",
     "tests/check_fla_precision_contract.py": "24d7042469ada27297df171df5432bd4329e7441513b3154461386607daf5a18",
     "tests/check_mixed_binding_schedule.py": "fe861f6677a524a6506e02a6eb46ced0cd0233b773923e3baa34321aa07ceed0",
     "tests/check_mixed_gemm_schedule.py": "256819eec46542c97dd0aaffe43d204c6d6272331ba5ccd2aaeed92ee33b9dc0",
@@ -332,9 +332,19 @@
     "tests/fixtures/binding_schedule_adapter.cpp": "7b4688747b28286d4978d20807af2fe2796b00dd67762a0ca9a2082db8af2f69",
     "tests/fixtures/mixed_binding_schedule_adapter.cpp": "89a9e1a3917b79f606b35adc34fcee72e058fae768314372335ed26982ccc6b5",
     "tests/fixtures/mixed_gemm_adapter.cpp": "68eaf7668c5e79315bb5a130778e7ef7d9cf3c98f435372a347612b55daf0364",
-    "tests/fixtures/wy_cuda_schedule_adapter.cpp": "943c744ea641b74b9fefd533efd077b7a3c8b82f14c123a9039b5905b28f6c93"
+    "tests/fixtures/wy_cuda_schedule_adapter.cpp": "943c744ea641b74b9fefd533efd077b7a3c8b82f14c123a9039b5905b28f6c93",
+    "shared_gdn_cuda/include/gdn_parameter_reduce.cuh": "70f2d4828bb8fbef975d8e89b34ef26e969503ca0fd3e877803aaffcf917bb94",
+    "shared_gdn_cuda/include/gdn_parameter_reduce.hpp": "6c4fe2f347a81491be27eae0af70e00c8aeafc28083974bfe268eb11f66604a6",
+    "shared_gdn_cuda/include/gdn_wy_tensor.cuh": "044236337e087ed17435749eaeca6eddac25bf9ef1cd6ff2d1e0b6ba0f993ef0",
+    "shared_gdn_cuda/include/gdn_wy_tensor_math.hpp": "a55fbde92885874e7f7658f8775a506461983ad2230a69e3f8a5e569244537cf",
+    "shared_gdn_cuda/tests/parameter_reduce_test.cpp": "79c855c19afc566fff4986ba34cc410f2b1ecb012f902848d93a3b040eb3d95f",
+    "tests/check_optimization_dispatch.py": "6f42a7f31fe9cfd8329560e930995caaabe079198f757fdec476ade71f5406a8",
+    "tests/check_parameter_reduce.py": "add0eb64eda6fb7786a33a48df70dbcdf22506d94da285f2d2a2138c9d7ca852",
+    "tests/check_wy_tensor_schedule.py": "8bbf8b7099fab90c14fdf42e591411637e5441f57c6d42fc141e8f51a5716917",
+    "tests/fixtures/optimization_dispatch_adapter.cpp": "b88086d7cec5876a3241957a5efe07cadd3b940e0c81555e0305a8f4de0085da",
+    "tests/fixtures/wy_tensor_schedule_adapter.cpp": "06f6a4b55a3ff6c3d1d833a15c4c491b744cc0d0a2e910c0dca4fe9df0586121"
   },
-  "validated_at_utc": "2026-11-28T15:35:33.637223+00:00",
+  "validated_at_utc": "2026-11-28T15:51:15.864497+00:00",
   "invalid_option_probes_passed": 7,
   "compact_workspace_check": {
     "asan_ubsan_passed": true,
@@ -802,5 +812,101 @@
     },
     "packages_installed": [],
     "performance_limit": "Reported BF16/batch timings are user measurements, not locally reproduced. WY remains strict FP32 SIMT; projection cuBLAS supports real BF16 operands. Nonmatrix dW reduction still loops over B*T per parameter. No new performance claim."
+  },
+  "wy_tensor_parallel_reduction": {
+    "validated_at_utc": "2026-11-28T15:51:15.864497+00:00",
+    "base_revision": "e777da788c56cd73110c4d1e61d429c9c5ec5ada",
+    "binding_abi": 6,
+    "packages_installed": [],
+    "gdn_model_equations_changed": false,
+    "existing_accuracy_budgets_changed": false,
+    "wy_mode": "Explicit wy_precision=bf16x6; 3 BF16 residual components, 6 real WMMA products with separate FP32 main/cross/residual accumulators; strict FP32 remains default",
+    "wy_coverage": [
+      "KK/QK local products",
+      "local forward output product",
+      "backward dO/U and R/U pair products"
+    ],
+    "preserved_fp32": [
+      "boundary state and state adjoint",
+      "state contractions",
+      "triangular solve",
+      "decay and gate arithmetic",
+      "shared parameter gradient accumulator"
+    ],
+    "exceptional_operands": "Zero or nonzero magnitudes in [2^-100,2^46] eligible; output tile uses strict FP32 fallback otherwise",
+    "reduction": "Default parallel_param_grads=True; float compute, cuBLAS/tiled, T>1 and active_B*T>=512; row tile256 followed by deterministic final sum, no atomics; FP64/decode stay legacy",
+    "scratch": "max(mixed projection scratch, nonmatrix partials), not sum; after core/WY storage; same-stream reuse after cuBLAS GEMM",
+    "host_wy_tensor": {
+      "command": "python3 tests/check_wy_tensor_schedule.py",
+      "asan_ubsan_passed": true,
+      "cases": 23,
+      "checks": 773368,
+      "max_abs_vs_fp64": {
+        "output": 6.9298580907e-07,
+        "state": 8.49476095632e-07,
+        "gradients": 6.11664924399e-06
+      },
+      "max_output_abs_vs_strict_fp32": 7.15255737305e-07,
+      "coverage": "C16/32/64, odd dimensions, B3, tails, long N2049/8193, weak/strong/zero gates, cancellation, exact decompositions, tiny and near-overflow fallback",
+      "limit": "Actual extracted WMMA kernel loaders/packing/epilogues with one logical warp and scalar matrix fragment adapter; not real hardware WMMA rounding or warp/race validation"
+    },
+    "host_parameter_reduction": {
+      "command": "python3 tests/check_parameter_reduce.py",
+      "asan_ubsan_passed": true,
+      "cases": 186,
+      "close_checks": 58395,
+      "exact_checks": 161316,
+      "guard_checks": 744,
+      "max_abs_vs_serial": 0.025390625,
+      "max_abs_vs_fp64": 0.001530010514,
+      "limit": "Actual extracted partial/finalize CUDA bodies on host; synthetic large-gradient aggregates, not measured full GPU module errors"
+    },
+    "host_backend_integration": {
+      "command": "python3 tests/check_optimization_dispatch.py",
+      "asan_ubsan_passed": true,
+      "workspace_checks": 2400,
+      "launch_spy_calls": 108,
+      "guard_checks": 43200,
+      "limit": "Actual methods/dispatch block extracted with launch spy; checks selection and scratch bounds, not CUDA stream execution"
+    },
+    "existing_strict_cuda_body_adapter": {
+      "passed": true,
+      "wy_cases": 40,
+      "wy_exact_values": 320622,
+      "recurrent_cases": 72,
+      "recurrent_values": 424080,
+      "row_copy_cases": 32
+    },
+    "existing_binding_schedule": {
+      "passed": true,
+      "cases": 5425,
+      "compared_doubles": 4892944,
+      "pure_python_options_checks": 43
+    },
+    "benchmark_host_tests_passed": 17,
+    "accuracy_metric_tests_passed": 26,
+    "python_ast_files": 34,
+    "git_diff_check_passed": true,
+    "gpu_suite_default_cases": {
+      "test_wy": 25,
+      "test_mixed_precision": 35
+    },
+    "unavailable_gpu_probes": [
+      {
+        "command": "python -m shared_gdn_cuda.torch.test_wy --wy-precision bf16x6",
+        "exit_code": 2,
+        "reason": "missing torch, fla"
+      },
+      {
+        "command": "python -m shared_gdn_cuda.torch.test_mixed_precision --wy-precision bf16x6",
+        "exit_code": 2,
+        "reason": "missing torch, fla"
+      }
+    ],
+    "cuda_compilation_run": false,
+    "gpu_accuracy_run": false,
+    "official_fla_run": false,
+    "gpu_timing_run": false,
+    "remaining_validation": "Build ABI6 on SM100/SM120 (SM80+ compiled target); unchanged FP64/strict/FLA gates, compute-sanitizer memory/races, actual tensor instructions, latency/memory profiling for four independent variants. No speedup claimed."
   }
 }

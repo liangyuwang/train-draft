@@ -24,7 +24,8 @@ Options parse(int argc,char** argv) {
                        "           [--precision float|double] [--overlap] [--cache-weights] [--prewarm-weights]\n"
                        "           [--gemm scalar|tiled|cublas] [--allow-tf32] [--serial-recurrence]\n"
                        "           [--recurrence auto|recurrent|wy] [--wy-chunk-size 16|32|64]\n"
-                       "           [--wy-min-tokens 256] [--window-size 0]\n";
+                       "           [--wy-min-tokens 256] [--window-size 0]\n"
+                       "           [--wy-precision fp32|bf16x6] [--serial-param-grads]\n";
             std::exit(0);
         }
         if (arg=="--overlap") { o.compute.overlap=true; continue; }
@@ -32,6 +33,7 @@ Options parse(int argc,char** argv) {
         if (arg=="--prewarm-weights") { o.compute.prewarm_weights=true; continue; }
         if (arg=="--stage-weights") { o.compute.stage_weights=true; continue; }
         if (arg=="--allow-tf32") { o.compute.allow_tf32=true; continue; }
+        if (arg=="--serial-param-grads") { o.compute.parallel_param_grads=false; continue; }
         if (arg=="--serial-recurrence") { o.compute.parallel_recurrence=false; continue; }
         if (i+1==argc) throw std::invalid_argument("missing option value: "+arg);
         const std::string value=argv[++i];
@@ -41,6 +43,11 @@ Options parse(int argc,char** argv) {
         else if (arg=="--precision") o.precision=value;
         else if (arg=="--gemm") o.gemm=value;
         else if (arg=="--recurrence") o.recurrence=value;
+        else if (arg=="--wy-precision") {
+            if (value=="fp32") o.compute.wy_precision=gdn::WYPrecision::FP32;
+            else if (value=="bf16x6") o.compute.wy_precision=gdn::WYPrecision::BF16x6;
+            else throw std::invalid_argument("wy-precision must be fp32 or bf16x6");
+        }
         else if (arg=="--wy-chunk-size") o.compute.wy_chunk_size=std::stoi(value);
         else if (arg=="--wy-min-tokens") o.compute.wy_min_tokens=std::stoi(value);
         else if (arg=="--window-size") o.window_size=std::stoull(value);

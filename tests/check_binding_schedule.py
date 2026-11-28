@@ -56,8 +56,13 @@ def check_python_options(repo):
     assert options({})["matmul_precision"] == "auto"
     for precision in ("auto", "fp32", "tf32", "bf16"):
         assert options({"matmul_precision":precision})["matmul_precision"] == precision
-    cases = 11
-    for invalid in ({"matmul_precision":"fp16"}, {"allow_tf32":True,"matmul_precision":"bf16"}, {"gemm":"scalar","matmul_precision":"tf32"}, {"recurrence": "scan"}, {"wy_chunk_size": 0}, {"wy_chunk_size": 128},
+    assert options({})["wy_precision"] == "fp32"
+    assert options({})["parallel_param_grads"] is True
+    assert options({"wy_precision":"bf16x6", "parallel_param_grads":False})["wy_precision"] == "bf16x6"
+    assert options({"parallel_param_grads":False})["parallel_param_grads"] is False
+    assert options({"wy_precision":"bf16x6"}, options({"gemm":"scalar"}))["gemm"] == "scalar"
+    cases = 16
+    for invalid in ({"wy_precision":"bf16"}, {"matmul_precision":"fp16"}, {"allow_tf32":True,"matmul_precision":"bf16"}, {"gemm":"scalar","matmul_precision":"tf32"}, {"recurrence": "scan"}, {"wy_chunk_size": 0}, {"wy_chunk_size": 128},
                     {"wy_chunk_size": 16.5}, {"wy_min_tokens": 0}, {"wy_min_tokens": 2**31}):
         try:
             options(invalid)

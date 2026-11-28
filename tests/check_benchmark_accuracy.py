@@ -148,6 +148,7 @@ class Runtime:
             assert initial.owner == owner, ("decode must use its own prefill cache",owner,initial.owner)
         if owner == "oracle":
             assert options["recurrence"] == "recurrent" and options["allow_tf32"] is False
+            assert options["wy_precision"] == "fp32" and options["parallel_param_grads"] is False
         self.calls.append(dict(owner=owner, dtype=x.dtype, tokens=x.shape[-2], batch=x.shape[0] if x.ndim == 3 else 1, x=x.signature,
                                p=p.signature, initial=initial.signature, initial_dtype=initial.dtype, initial_owner=initial.owner,
                                options=options.copy()))
@@ -281,6 +282,60 @@ class BenchmarkAccuracyTest(unittest.TestCase):
         self.assertEqual(data["projection_precision_effective"], "bf16")
         self.assertFalse(data["cublas_observed_session"])
         self.assertEqual(data["recurrence_observed_session"], [])
+
+    def test_wy_and_gradient_reduction_ablation_options_do_not_change_accuracy_budgets(self):
+        variants = ("native_window_wy_reference", "native_window_wy_parallel",
+                    "native_window_wy_tensor", "native_window_wy_optimized")
+        expected = (("fp32", False), ("fp32", True), ("bf16x6", False), ("bf16x6", True))
+        for dtype in ("float32", "bfloat16"):
+            runtime = Runtime("pass")
+            code, report = runtime.execute(["--dtype", dtype, "--variants", *variants,
+                                           "--wy-precision", "bf16x6", "--no-parallel-param-grads"])
+            self.assertEqual(code, 0, report)
+            by_name = {row["variant"]: row for row in report["results"]}
+            for name, (precision, parallel) in zip(variants, expected):
+                options = by_name[name]["native_options"]
+                self.assertEqual((options["wy_precision"], options["parallel_param_grads"]), (precision, parallel))
+                metadata = by_name[name]["native_execution"]
+                self.assertEqual(metadata["wy_precision_requested"], precision)
+                self.assertEqual(metadata["parallel_param_grads_requested"], parallel)
+                self.assertIn("bf16x6_wmma" if precision == "bf16x6" else "strict_fp32", metadata["wy_core_when_selected"])
+            reference = benchmark.parse_args(["--dtype", dtype])
+            for group, oracle in (("vs_fla", False), ("vs_fp64", True)):
+                for kind, gradient in (("forward", False), ("gradient", True)):
+                    atol, rtol = benchmark.tolerances(reference, gradient, oracle)
+                    self.assertEqual(report["accuracy_contract"]["budgets"][group][kind], {"atol": atol, "rtol": rtol})
+        failed = Runtime("native_bad")
+        code, report = failed.execute(["--variants", "native_window_wy_optimized"])
+        self.assertEqual(code, 1, report)
+        self.assertFalse(report["results"], "Tensor Core variant must not bypass the accuracy gate")
+
+    def test_optimization_dispatch_counters_are_distinct_from_hardware_metrics(self):
+        data = benchmark.native_execution_metadata("bfloat16",
+            {"wy_precision": "bf16x6", "parallel_param_grads": True},
+            {"wy_tensor_forward_calls": 4, "wy_tensor_backward_calls": 1, "param_reduction_calls": 2})
+        self.assertTrue(data["wy_tensor_dispatch_observed_session"])
+        self.assertTrue(data["param_reduction_observed_session"])
+        self.assertEqual(data["tensor_core_usage"], "not_profiled")
+
+    def test_optimization_entry_points_do_not_install_missing_dependencies(self):
+        from shared_gdn_cuda.torch import profile_cache, test_wy, test_mixed_precision
+        for entry in (profile_cache, test_wy, test_mixed_precision):
+            with tempfile.TemporaryDirectory(prefix="gdn-options-host-") as tmp:
+                report = Path(tmp)/"unavailable.json"
+                extra = [] if entry is profile_cache else ["--long-length", "0", "--backward-length", "0"]
+                with patch.object(entry.importlib.util, "find_spec", return_value=None), \
+                        redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                    code = entry.main(["--wy-precision", "bf16x6", "--no-parallel-param-grads",
+                                       "--report", str(report), *extra])
+                data = json.loads(report.read_text())
+                self.assertEqual(code, 2, data)
+                self.assertEqual(data["status"], "unavailable")
+                self.assertEqual(data["arguments"]["wy_precision"], "bf16x6")
+                self.assertFalse(data["arguments"]["parallel_param_grads"])
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+            profile_cache.main(["--dtype", "float64", "--wy-precision", "bf16x6"])
+        self.assertEqual(error.exception.code, 2)
 
     def test_independent_budgets_reach_every_metric_at_2048(self):
         runtime=Runtime("pass")

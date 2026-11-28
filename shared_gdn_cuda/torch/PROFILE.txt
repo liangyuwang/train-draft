@@ -132,7 +132,8 @@ Mixed precision profiling
 Use --dtype bfloat16 --matmul-precision bf16 for real BF16 weights/activations
 and projection operands with FP32 C/accumulation. --dtype float32 with
 --matmul-precision tf32 or bf16 keeps storage FP32 and changes only projection
-compute. Native WY/state/solve remains FP32 in every FP32/BF16 mode.
+compute. Native WY storage/state/solve remains FP32; wy_precision controls only selected
+local matrix products independently of projection matmul_precision.
 The explicit BF16-storage fp32/tf32 modes add bounded promote/round scratch;
 include their cast kernels and scratch bytes in the profile. No full persistent
 FP32 weight shadow exists. BF16 tape reduces checkpoint bytes, but QKV/core
@@ -148,15 +149,18 @@ cannot establish which recurrence or matrix path ran.
 
 The cuBLAS BF16 projection path uses real BF16 A/B with FP32 output/accumulation.
 The scalar bf16_round helper is a fallback/reference, not evidence that every
-BF16 GEMM runs scalar FMA. WY local dot products and state kernels currently
-remain FP32 SIMT. Identify cuBLAS projection, pack/cast, WY local_stage,
+BF16 GEMM runs scalar FMA. WY local dot products use FP32 SIMT by default; --wy-precision bf16x6
+selects WMMA for Gram/QK, local output and backward pair dots. State kernels
+and state contractions remain FP32 SIMT. Identify cuBLAS projection, pack/cast, WY local_stage,
 forward_state_kernel/backward_state_kernel, and remaining backward_kernel
 launches separately. Check Tensor Core activity in projection kernels, not
 only in WY. Do not infer it just from the dtype or a cuBLAS call.
 
 For B=1 versus B=8, keep all dimensions, loops, window, batch_tile and precision
-identical. The phase-7 nonmatrix dW kernel currently assigns one thread per
-parameter and loops over B*T: a source-visible scaling bottleneck candidate.
+identical. The legacy phase-7 nonmatrix dW kernel assigns one thread per parameter and
+loops over B*T. --parallel-param-grads (default for eligible long windows)
+uses row-tiled partial_kernel/finalize_kernel instead; --no-parallel-param-grads
+selects the legacy comparison.
 WY boundary kernels also have a limited grid. Measure each contribution before
 attributing the whole backward gap to either one. Native backward includes
 checkpoint reconstruction; ordinary FLA autograd retains its activations.
@@ -171,3 +175,30 @@ Example native B=8 backward capture (use --batch-size 1 for the matching run):
 Filter analysis to gdn_steady; setup and fresh-forward kernels are outside it.
 Use unprofiled benchmark.py for latency comparisons. Profiler traces are for
 attribution and can perturb timing. These commands require existing tools.
+
+ABI 6 optimization ablation
+---------------------------
+Rebuild with the existing CUDA toolchain. Use --wy-precision bf16x6 to profile
+product_kernel<Stage,Product>: stage0 Gram/QK, stage2 local output, stage3
+backward pair dots. Each CTA is one warp; inspect registers, occupancy, shared
+loads, actual tensor instructions and total time. This is six MMA products per
+logical dot to preserve more FP32 precision, not single-BF16 throughput.
+wy_tensor_* counters count selected invocations, including numerical fallback
+tiles; they do not prove hardware instruction counts. Boundary state kernels
+remain sequential across chunks and are still potential bottlenecks.
+
+Use --no-parallel-param-grads to isolate the old nonmatrix dW reduction.
+param_reduction_calls/tiles identify the new two-kernel deterministic reduction.
+Its scratch aliases dead GEMM scratch, but global partial writes/reads and two
+launches still cost time. Decode has neither optimization active.
+
+Unprofiled four-way ablation, same weights/inputs and original accuracy gates:
+  python -m shared_gdn_cuda.torch.benchmark --dtype bfloat16 \
+      --matmul-precision bf16 --lengths 2048 8192 --batch-sizes 1 8 \
+      --variants native_window_wy_reference native_window_wy_parallel \
+                 native_window_wy_tensor native_window_wy_optimized \
+      --report reports/wy_tensor_batch_speed.json
+
+For a Tensor Core profile, add --wy-precision bf16x6 to profile_cache examples.
+Keep host/event timings and memory peaks. Do not raise atol/rtol to force a
+speed run through the accuracy gate; investigate reported failing tensors.

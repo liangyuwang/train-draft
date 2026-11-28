@@ -66,7 +66,7 @@ All WY inputs, intermediate products, solves, boundary states and gradients use 
 
 ## Validation and real-GPU commands
 
-Build the ABI 5 extension explicitly with existing dependencies:
+Build the ABI 6 extension explicitly with existing dependencies:
 
 ```bash
 python -m shared_gdn_cuda.torch.build --arch 12.0 --force
@@ -125,3 +125,11 @@ state contractions and adjoints. BF16 is used for module weights/loop hidden
 storage and optionally the projection GEMM operands; it does not select a
 BF16 WY solve or state dot. BF16 projection outputs remain FP32 before the
 core. See root README for exact rounding boundaries and FLA baseline differences.
+
+
+The optional ABI 6 `wy_precision=bf16x6` path implements real WMMA for local
+Gram/QK, output products and backward pair dots. It retains the equations above,
+with three-component BF16 operands and six products accumulated in FP32.
+State/adjoint propagation, state contractions and triangular solves stay on the
+strict path. See README for precise coverage, independent reduction options,
+unchanged accuracy gates, GPU commands and current validation limitations.

@@ -9,7 +9,11 @@ template <class T,class Storage> class CpuBackend final : public Backend<T,Stora
     WeightCacheStats stats_;
     BackendOptions options_;
 public:
-    explicit CpuBackend(const BackendOptions& options):options_(options) { selected_wy_chunk(options_,0); resolved_matmul_precision<T,Storage>(options_); }
+    explicit CpuBackend(const BackendOptions& options):options_(options) {
+        selected_wy_chunk(options_,0); resolved_matmul_precision<T,Storage>(options_);
+        if (options_.wy_precision!=WYPrecision::FP32)
+            throw std::invalid_argument("bf16x6 WY requires a CUDA backend; CPU reference stays full precision");
+    }
     std::size_t workspace_size(const Config& c,std::size_t n,bool training,std::size_t batches=1) const override {
         const int chunk=selected_wy_chunk(options_,n);
         return planned_workspace_size(c,n,training,chunk,batches);

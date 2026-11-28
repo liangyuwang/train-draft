@@ -6,6 +6,7 @@
 #include "gdn_cache_plan.hpp"
 #include "gdn_cuda_compute.cuh"
 #include "gdn_wy_cuda.cuh"
+#include "gdn_parameter_reduce.cuh"
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
 
@@ -222,6 +223,16 @@ template <class T,class Storage> class CudaBackend final : public Backend<T,Stor
     bool checkpoint_active_[2]{}, prefetch_active_[2]{};
     std::unordered_set<T*> allocations_;
 
+    bool use_param_reduction(std::size_t n,std::size_t batches) const {
+        if constexpr (std::is_same<T,float>::value)
+            return options_.parallel_param_grads && options_.gemm!=GemmMode::Scalar &&
+                parameter_reduce::eligible(n,batches);
+        return false; // FP64 reference retains its original reduction order.
+    }
+    bool use_tensor_wy() const {
+        return std::is_same<T,float>::value && options_.wy_precision==WYPrecision::BF16x6;
+    }
+
     static void check_slot(int slot) {
         if (slot < 0 || slot >= 2)
             throw std::invalid_argument("transfer slot must be 0 or 1");
@@ -395,6 +406,10 @@ public:
     explicit CudaBackend(const BackendOptions& options,void* stream,bool borrow)
         : options_(options),borrow_compute_(borrow) {
         precision_=resolved_matmul_precision<T,Storage>(options_);
+        if constexpr (!std::is_same<T,float>::value) {
+            if (options_.wy_precision!=WYPrecision::FP32)
+                throw std::invalid_argument("FP64 tensors require wy_precision=fp32 (FP64 arithmetic)");
+        }
         if constexpr (!std::is_same<T,Storage>::value) {
             if (options_.gemm==GemmMode::Tiled) throw std::invalid_argument("BF16 storage supports cuBLAS or scalar GEMM, not tiled");
         }
@@ -404,8 +419,8 @@ public:
             plan_weight_cache(0,0,0,0,options_.l2_fraction,options_.l2_window_bytes,0,false);
             checked(cudaGetDevice(&device_),"query active CUDA device");
             checked(cudaGetDeviceProperties(&properties_,device_),"query CUDA device properties");
-            if (properties_.major<8 && (precision_==MatmulPrecision::BF16 || precision_==MatmulPrecision::TF32))
-                throw std::runtime_error("BF16/TF32 GEMM requires compute capability 8.0 or newer");
+            if (properties_.major<8 && (precision_==MatmulPrecision::BF16 || precision_==MatmulPrecision::TF32 || use_tensor_wy()))
+                throw std::runtime_error("BF16/TF32 GEMM or bf16x6 WY requires compute capability 8.0 or newer");
             if (borrow_compute_) compute_=reinterpret_cast<cudaStream_t>(stream);
             else checked(cudaStreamCreateWithFlags(&compute_,cudaStreamNonBlocking),"create compute stream");
             compute_initialized_=true;
@@ -434,15 +449,18 @@ public:
 
     std::size_t workspace_size(const Config& cfg,std::size_t n,bool training,std::size_t batches=1) const override {
         const auto base=planned_workspace_size(cfg,n,training,selected_wy_chunk(options_,n),batches);
+        std::size_t extra=0;
         if constexpr (!std::is_same<T,Storage>::value) {
-            if (options_.gemm==GemmMode::Cublas) {
-                const auto extra=MixedGemmLayout(cfg,n,batches,precision_!=MatmulPrecision::BF16).total;
-                if (extra>std::numeric_limits<std::size_t>::max()/sizeof(T)-base)
-                    throw std::overflow_error("mixed workspace size overflow");
-                return base+extra;
-            }
+            if (options_.gemm==GemmMode::Cublas)
+                extra=MixedGemmLayout(cfg,n,batches,precision_!=MatmulPrecision::BF16).total;
         }
-        return base;
+        // Nonmatrix dW runs after the phase-7 cuBLAS GEMMs on the same stream. Their
+        // temporary operands are dead, so the two scratch regions can overlap.
+        if (training && use_param_reduction(n,batches))
+            extra=std::max(extra,parameter_reduce::Plan(cfg,n,batches).elements);
+        if (extra>std::numeric_limits<std::size_t>::max()/sizeof(T)-base)
+            throw std::overflow_error("CUDA workspace size overflow");
+        return base+extra;
     }
 
     T* allocate(std::size_t count) override {
@@ -555,8 +573,9 @@ public:
             if (phase==4 && wc) {
                 wy_cuda::forward(compute_,cfg,std::size_t(tokens),wc,workspace+w.q,workspace+w.k,
                     workspace+w.v,workspace+w.alpha,workspace+w.beta,initial_state,
-                    workspace+w.total,workspace+w.readout,final_state,save_intermediates,smem,batches);
+                    workspace+w.total,workspace+w.readout,final_state,save_intermediates,smem,batches,use_tensor_wy());
                 ++stats_.wy_forward_calls;
+                if (use_tensor_wy()) ++stats_.wy_tensor_forward_calls;
                 stats_.wy_chunks+=batches*((std::size_t(tokens)+std::size_t(wc)-1)/std::size_t(wc));
                 continue;
             }
@@ -620,8 +639,9 @@ public:
                 wy_cuda::backward(compute_,cfg,std::size_t(tokens),wc,workspace+w.q,workspace+w.k,
                     workspace+w.v,workspace+w.alpha,workspace+w.beta,workspace+w.total,
                     workspace+w.d_readout,final_state_grad,workspace+w.d_q,workspace+w.d_k,
-                    workspace+w.d_v,workspace+w.d_alpha,workspace+w.d_beta,initial_state_grad,smem,batches);
+                    workspace+w.d_v,workspace+w.d_alpha,workspace+w.d_beta,initial_state_grad,smem,batches,use_tensor_wy());
                 ++stats_.wy_backward_calls;
+                if (use_tensor_wy()) ++stats_.wy_tensor_backward_calls;
                 continue;
             }
             if (phase==2 && options_.parallel_recurrence) {
@@ -636,11 +656,25 @@ public:
                 ? a.q+(a.total-a.beta_bias)
                 : backward_jobs(phase,cfg,std::size_t(tokens),batches);
             if (!jobs) continue;
-            backward_kernel<T,Storage><<<blocks(jobs),threads_,byte_count<Storage>(staged),compute_>>>(
-                phase,jobs,cfg,std::size_t(tokens),parameters,input,initial_state,workspace,
-                output_grad,final_state_grad,input_grad,initial_state_grad,parameter_grad,
-                staged,skip_matrices,wc,batches,precision_==MatmulPrecision::BF16);
-            checked(cudaGetLastError(),"launch GDN backward phase");
+            bool reduced=false;
+            if constexpr (std::is_same<T,float>::value) {
+                if (skip_matrices && parameter_grad && use_param_reduction(std::size_t(tokens),batches)) {
+                    const auto base=planned_workspace_size(cfg,std::size_t(tokens),true,wc,batches);
+                    const parameter_reduce::Plan plan(cfg,std::size_t(tokens),batches);
+                    parameter_reduce_cuda::launch<T,Storage>(compute_,cfg,std::size_t(tokens),batches,wc,
+                        input,initial_state,workspace,parameter_grad,workspace+base);
+                    ++stats_.param_reduction_calls;
+                    stats_.param_reduction_tiles+=plan.tiles;
+                    reduced=true;
+                }
+            }
+            if (!reduced) {
+                backward_kernel<T,Storage><<<blocks(jobs),threads_,byte_count<Storage>(staged),compute_>>>(
+                    phase,jobs,cfg,std::size_t(tokens),parameters,input,initial_state,workspace,
+                    output_grad,final_state_grad,input_grad,initial_state_grad,parameter_grad,
+                    staged,skip_matrices,wc,batches,precision_==MatmulPrecision::BF16);
+                checked(cudaGetLastError(),"launch GDN backward phase");
+            }
             if constexpr (std::is_same<T,Storage>::value) {
             if (tiled && phase==7 && parameter_grad) {
                 const T* z=workspace+w.z;

@@ -24,6 +24,8 @@ def parse_args(argv=None):
     parser.add_argument('--report', type=Path, default=Path('reports/mixed_precision_accuracy.json'))
     parser.add_argument('--device', default='cuda:0')
     parser.add_argument('--seed', type=int, default=5129)
+    parser.add_argument('--wy-precision', choices=('fp32', 'bf16x6'), default='fp32')
+    parser.add_argument('--parallel-param-grads', action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument('--long-length', type=int, default=32768)
     parser.add_argument('--backward-length', type=int, default=2049)
     parser.add_argument('--accuracy-gate', choices=('fp64', 'both'), default='fp64')
@@ -51,7 +53,7 @@ def main(argv=None):
         'cases': [], 'packages_installed': [],
         'contract': {
             'storage': 'BF16 x/weights/loop hidden tape/output; FP32 recurrent+conv cache and dinitial',
-            'accumulation': 'FP32 state/WY/adjoints and shared dW; BF16 dx/dweight returned to BF16 autograd leaves',
+            'accumulation': 'FP32 state/solve/adjoints and shared dW; selected WY dot mode explicit; BF16 dx/dweight returned to BF16 autograd leaves',
             'oracle': 'original independent per-sample native FP64 recurrence on identical stored values promoted to FP64; no hidden BF16 loop rounding in oracle',
             'baseline': 'real official FLA BF16 QKV/operators with BF16 shell projections and FP32 scalar work/cache',
             'oracle_limit': 'measures mixed-precision total drift, not an exact mixed-rounding oracle or independent proof of model structure',
@@ -113,7 +115,8 @@ def main(argv=None):
 
     def evaluate(kind, data, cc, *, precision='auto', recurrence='wy', tile=2,
                  window=32, stride=2, training=True, split=None, decode_prefix=None,
-                 loss='both', overlap=False, cache_weights=False, prewarm_weights=False):
+                 loss='both', overlap=False, cache_weights=False, prewarm_weights=False,
+                 wy_precision=None, parallel_param_grads=None):
         x, p, state, dy, ds = data
         oracle = kind == 'oracle'
         dtype = torch.float64 if oracle else x.dtype
@@ -123,6 +126,8 @@ def main(argv=None):
         options = dict(matmul_precision='auto' if oracle else precision,
                        recurrence=recurrence if kind == 'native' else 'recurrent',
                        wy_chunk_size=16, gemm='cublas', allow_tf32=False,
+                       wy_precision=(args.wy_precision if wy_precision is None else wy_precision) if kind == 'native' else 'fp32',
+                       parallel_param_grads=(args.parallel_param_grads if parallel_param_grads is None else parallel_param_grads) if kind == 'native' else False,
                        cache_weights=cache_weights, prewarm_weights=prewarm_weights,
                        overlap=overlap if kind == 'native' else False)
         context = nullcontext(None) if kind == 'fla' else WeightCacheSession(pp, **options)
@@ -194,6 +199,7 @@ def main(argv=None):
                'storage_dtype': str(dtype), 'matmul_precision': precision, 'recurrence': recurrence,
                'batch_tile': tile, 'window_size': window, 'state_stride': stride,
                'training': training, 'loss': loss, 'overlap': overlap,
+               'wy_precision': args.wy_precision, 'parallel_param_grads': args.parallel_param_grads,
                'fla_precision_contract': fla_precision_contract(dtype)}
         report['gpu_execution_attempted'] = True
         start = time.perf_counter()
@@ -206,6 +212,10 @@ def main(argv=None):
                     split=split, decode_prefix=decode_prefix, loss=loss, overlap=overlap)
                 if stats is not None:
                     row[kind+'_stats'] = stats
+            strict, row['strict_wy_serial_reduction_stats'] = evaluate('native', data, cc,
+                precision=precision, recurrence=recurrence, tile=tile, window=window, stride=stride,
+                training=training, split=split, decode_prefix=decode_prefix, loss=loss, overlap=overlap,
+                wy_precision='fp32', parallel_param_grads=False)
             report['gpu_executed'] = True
             native64 = measure(values['native'], values['oracle'], 'bf16')
             fla64 = measure(values['fla'], values['oracle'], 'bf16')
@@ -214,7 +224,25 @@ def main(argv=None):
             row.update(classify_accuracy(native64, peer, gate=args.accuracy_gate),
                        vs_fp64=native64, fla_vs_fp64=fla64, vs_official_fla=peer, vs_serial=serial)
             row['schedule_passed'] = all(value['valid'] and value['passed'] for value in serial.values())
-            row['passed'] = row['passed'] and row['schedule_passed']
+            control = measure(values['native'], strict, 'schedule')
+            row['vs_strict_wy_serial_reduction'] = control
+            row['strict_control_passed'] = all(value['valid'] and value['passed'] for value in control.values())
+            row['passed'] = row['passed'] and row['schedule_passed'] and row['strict_control_passed']
+            actual_stats = row['native_stats']
+            assert row['strict_wy_serial_reduction_stats']['wy_tensor_forward_calls'] == 0
+            assert row['strict_wy_serial_reduction_stats']['param_reduction_calls'] == 0
+            if args.wy_precision == 'bf16x6' and actual_stats['wy_forward_calls']:
+                assert actual_stats['wy_tensor_forward_calls'] > 0, actual_stats
+                if training:
+                    assert actual_stats['wy_tensor_backward_calls'] > 0, actual_stats
+            else:
+                assert actual_stats['wy_tensor_forward_calls'] == 0, actual_stats
+            active_batch = min(batch, tile) if tile else batch
+            if (training and args.parallel_param_grads and split is None and
+                    min(length, window) > 1 and active_batch*min(length, window) >= 512):
+                assert actual_stats['param_reduction_calls'] > 0, actual_stats
+            if not args.parallel_param_grads:
+                assert actual_stats['param_reduction_calls'] == 0, actual_stats
             row['observed_native_error_over_fla'] = {}
             for key in native64:
                 numerator = native64[key].get('max_abs')
@@ -308,6 +336,9 @@ def main(argv=None):
     run('auto_wy_and_recurrent_tail', 3, 545, recurrence='auto', window=512, stride=3)
     run('unaligned_parameter_offsets', 3, 35,
         cc=Config(dim=33, heads=2, key_dim=16, value_dim=24, loops=2, conv_size=3), precision='bf16')
+    run('bf16_odd_features_batch8_parallel_vjp', 8, 257, tile=0, window=256,
+        cc=Config(dim=33, heads=2, key_dim=17, value_dim=25, loops=2, conv_size=3))
+    run('bf16_batch8_prefill_decode_vjp', 8, 265, tile=0, window=256, decode_prefix=257)
     long_cfg = Config(dim=16, heads=1, key_dim=16, value_dim=16, loops=2, conv_size=4)
     if args.long_length:
         run('long_bf16_prefill', 2, args.long_length, cc=long_cfg, training=False,

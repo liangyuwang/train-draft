@@ -23,6 +23,8 @@ def main(argv=None):
     parser.add_argument("--report", type=Path, default=Path("reports/wy_accuracy.json"))
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--seed", type=int, default=2143)
+    parser.add_argument("--wy-precision", choices=("fp32", "bf16x6"), default="fp32")
+    parser.add_argument("--parallel-param-grads", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--long-length", type=int, default=32768, help="0 explicitly disables long prefill")
     parser.add_argument("--backward-length", type=int, default=2049, help="0 explicitly disables long full VJP")
     parser.add_argument("--forward-floor", type=float, default=2e-6)
@@ -41,7 +43,7 @@ def main(argv=None):
               "arguments": {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
               "oracle": "native recurrent FP64, identical FP32 values converted to FP64; not official FLA FP64",
               "official_baseline": "installed official FLA GDN FP32 operators + identical full attention shell",
-              "precision": "strict FP32 native projection and WY; PyTorch TF32 disabled; FLA internal precision separately owned by FLA",
+              "precision": "strict FP32 projections; selected WY matrix precision recorded per case; state/solve/dW FP32; strict WY serial-reduction control and recurrent FP64 oracle; FLA owns internal precision",
               "fp64_budget": "max(floor * max(1,max_abs(reference)), multiplier * recurrent_fp32_max_abs_error), independently per tensor",
               "budget_status": "engineering regression threshold, not a theoretical error guarantee; CLI values always recorded",
               "fla_tolerances": {"forward": {"atol": 5e-4, "rtol": 3e-3},
@@ -82,7 +84,7 @@ def main(argv=None):
     cfg = Config(dim=32, heads=2, key_dim=16, value_dim=32, loops=2, conv_size=4)
     serial = 0
 
-    def inputs(cc, n, gate_case=None):
+    def inputs(cc, n, gate_case=None, batch=1):
         nonlocal serial
         serial += 1
         pp = make_flat_parameters(cc, device=device, dtype=torch.float32, seed=args.seed+serial)
@@ -97,8 +99,10 @@ def main(argv=None):
                     weights["beta_bias"].fill_(-14)
                 if gate_case == "beta_near_one":
                     weights["beta_bias"].fill_(14)
-        xx = torch.randn((n, cc.dim), device=device, generator=gen)*.3
-        ss = torch.randn(cache_shape(cc), device=device, generator=gen)*.025
+        xshape = (n, cc.dim) if batch == 1 else (batch, n, cc.dim)
+        sshape = cache_shape(cc) if batch == 1 else cache_shape(cc, batch)
+        xx = torch.randn(xshape, device=device, generator=gen)*.3
+        ss = torch.randn(sshape, device=device, generator=gen)*.025
         dy = torch.randn(xx.shape, device=device, generator=gen)*.02
         ds = torch.randn(ss.shape, device=device, generator=gen)*.01
         return xx, pp, ss, dy, ds
@@ -110,35 +114,49 @@ def main(argv=None):
         xx, pp, ss = (value.to(dtype).detach().clone().requires_grad_(train) for value in (x, p, initial))
         native = kind != "fla"
         options = dict(gemm="cublas", allow_tf32=False, parallel_recurrence=True,
-                       recurrence=policy if kind == "wy" else "recurrent",
+                       recurrence=policy if kind in ("wy", "strict_wy") else "recurrent",
+                       wy_precision=args.wy_precision if kind == "wy" else "fp32",
+                       parallel_param_grads=args.parallel_param_grads if kind == "wy" else False,
                        wy_chunk_size=micro, wy_min_tokens=256, overlap=overlap,
                        cache_weights=False, prewarm_weights=False)
         stats = None
         with (WeightCacheSession(pp, **options) if native else nullcontext(None)) as scope:
             def call(tokens, state, decode=False):
+                if kind == "oracle" and tokens.ndim == 3:
+                    ys, states = [], []
+                    for sample in range(tokens.shape[0]):
+                        y, final = native_forward(tokens[sample].contiguous(), pp, cc,
+                            initial=state[:, sample].contiguous(), chunk_size=64,
+                            window_size=1 if decode else window, state_stride=stride,
+                            session=scope, **options)
+                        ys.append(y); states.append(final)
+                    return torch.stack(ys), torch.stack(states, dim=1)
                 if native:
                     return native_forward(tokens, pp, cc, initial=state, chunk_size=64,
                                           window_size=1 if decode else window, state_stride=stride,
                                           session=scope, **options)
                 return fla_loop(tokens, pp, cc, initial=state, mode="decode" if decode else "chunk")
+            token_axis = 0 if xx.ndim == 2 else 1
+            def interval(start, end=None):
+                return (xx[start:end] if token_axis == 0 else xx[:, start:end]).contiguous()
             with torch.set_grad_enabled(train):
                 if decode_prefix is not None:
                     rows = []
-                    y, state = call(xx[:decode_prefix].contiguous(), ss)
+                    y, state = call(interval(0, decode_prefix), ss)
                     rows.append(y)
                     before = scope.stats() if native else None
-                    for token in xx[decode_prefix:].split(1):
+                    for token in interval(decode_prefix).split(1, dim=token_axis):
                         y, state = call(token.contiguous(), state, True)
                         rows.append(y)
-                    y = torch.cat(rows)
+                    y = torch.cat(rows, dim=token_axis)
                     if native:
                         after = scope.stats()
                         assert after["wy_forward_calls"] == before["wy_forward_calls"], after
                         assert after["wy_backward_calls"] == before["wy_backward_calls"], after
                 elif split is not None and native and kind != "oracle":
-                    y0, carry = call(xx[:split].contiguous(), ss)
-                    y1, state = call(xx[split:].contiguous(), carry)
-                    y = torch.cat((y0, y1))
+                    y0, carry = call(interval(0, split), ss)
+                    y1, state = call(interval(split), carry)
+                    y = torch.cat((y0, y1), dim=token_axis)
                 else:
                     y, state = call(xx, ss)
                 values = {"output": y.detach(), "cache": state.detach()}
@@ -147,7 +165,7 @@ def main(argv=None):
                     values.update(zip(("dx", "dweight", "dinitial"), (g.detach() for g in grads)))
             if native:
                 stats = scope.stats()
-                if kind != "wy":
+                if kind not in ("wy", "strict_wy"):
                     assert stats["wy_forward_calls"] == 0 and stats["wy_backward_calls"] == 0, stats
             torch.cuda.synchronize()
         return values, stats
@@ -162,18 +180,19 @@ def main(argv=None):
                 "reference_max_abs": b.abs().max().item() if b.numel() else 0.}
 
     def case(name, n, *, cc=cfg, window=512, micro=32, stride=1, train=True,
-             policy="wy", overlap=False, gate_case=None, split=None, decode_prefix=None):
+             policy="wy", overlap=False, gate_case=None, split=None, decode_prefix=None, batch=1):
         started = time.perf_counter()
         row = {"name": name, "length": n, "configuration": asdict(cc), "window_size": window,
                "wy_chunk_size": micro, "state_stride": stride, "training": train,
                "recurrence": policy, "overlap": overlap, "gate_case": gate_case,
+               "batch_size": batch, "wy_precision": args.wy_precision, "parallel_param_grads": args.parallel_param_grads,
                "split": split, "decode_prefix": decode_prefix}
         try:
             # Set before GPU allocation/launch so partial failures remain visible.
             report["gpu_attempted"] = True
-            data = inputs(cc, n, gate_case)
+            data = inputs(cc, n, gate_case, batch)
             actual = {}
-            for kind in ("oracle", "recurrent", "wy", "fla"):
+            for kind in ("oracle", "recurrent", "strict_wy", "wy", "fla"):
                 actual[kind], stats = collect(kind, cc, data, window=window, micro=micro, stride=stride,
                                               train=train, policy=policy, overlap=overlap,
                                               split=split, decode_prefix=decode_prefix)
@@ -188,25 +207,41 @@ def main(argv=None):
                     assert row["wy_stats"]["wy_backward_calls"] > 0, row["wy_stats"]
             if name == "auto_wy_window_recurrent_tail":
                 assert row["wy_stats"]["parallel_forward_launches"] > 0, row["wy_stats"]
+            tensor_calls = row["wy_stats"]["wy_tensor_forward_calls"]
+            if args.wy_precision == "bf16x6" and row["wy_stats"]["wy_forward_calls"]:
+                assert tensor_calls > 0, row["wy_stats"]
+                if train:
+                    assert row["wy_stats"]["wy_tensor_backward_calls"] > 0, row["wy_stats"]
+            else:
+                assert tensor_calls == 0 and row["wy_stats"]["wy_tensor_backward_calls"] == 0, row["wy_stats"]
+            assert row["strict_wy_stats"]["wy_tensor_forward_calls"] == 0, row["strict_wy_stats"]
+            assert row["strict_wy_stats"]["param_reduction_calls"] == 0, row["strict_wy_stats"]
+            if train and args.parallel_param_grads and min(n, window) > 1 and batch*min(n, window) >= 512 and split is None:
+                assert row["wy_stats"]["param_reduction_calls"] > 0, row["wy_stats"]
+            if not args.parallel_param_grads:
+                assert row["wy_stats"]["param_reduction_calls"] == 0, row["wy_stats"]
             metrics = {}
             passed = True
             for key, oracle in actual["oracle"].items():
                 gradient = key in ("dx", "dweight", "dinitial")
-                comparisons = {kind: errors(actual[kind][key], oracle) for kind in ("recurrent", "wy", "fla")}
+                comparisons = {kind: errors(actual[kind][key], oracle) for kind in ("recurrent", "strict_wy", "wy", "fla")}
                 floor = args.gradient_floor if gradient else args.forward_floor
                 multiplier = args.gradient_multiplier if gradient else args.forward_multiplier
                 scale = max(1., comparisons["wy"]["reference_max_abs"])
                 budget = max(floor*scale, multiplier*comparisons["recurrent"]["max_abs"])
                 budget_ok = comparisons["wy"]["max_abs"] <= budget
+                strict_delta = errors(actual["wy"][key], actual["strict_wy"][key])
+                strict_ok = strict_delta["max_abs"] <= budget
                 atol, rtol = (2e-3, 5e-3) if gradient else (5e-4, 3e-3)
                 a, b = actual["wy"][key].double(), actual["fla"][key].double()
                 violations = int(((a-b).abs() > atol+rtol*b.abs()).sum().item())
                 metrics[key] = {"vs_fp64": comparisons, "wy_error_budget": budget,
                                 "wy_budget_passed": budget_ok,
+                                "vs_strict_wy_serial_reduction": {**strict_delta, "max_abs_budget": budget, "passed": strict_ok},
                                 "vs_official_fla": {**errors(a, b), "atol": atol, "rtol": rtol,
                                                     "elements_outside_tolerance": violations,
                                                     "passed": violations == 0}}
-                passed = passed and budget_ok and violations == 0
+                passed = passed and budget_ok and strict_ok and violations == 0
             row.update(passed=passed, metrics=metrics)
         except Exception as exc:
             row.update(passed=False, error=str(exc), traceback=traceback.format_exc())
@@ -221,6 +256,14 @@ def main(argv=None):
             for window in (128, 512, 2048):
                 case("wy_micro_%d_window_%d" % (micro, window), window+17,
                      window=window, micro=micro, stride=2, overlap=window == 512)
+        odd_cfg = Config(dim=33, heads=2, key_dim=17, value_dim=25, loops=2, conv_size=3)
+        for batch, micro in ((1, 16), (3, 32), (8, 64)):
+            case("odd_features_batch_%d_micro_%d" % (batch, micro), 1025 if batch == 1 else 257,
+                 cc=odd_cfg, batch=batch, window=512 if batch == 1 else 256, micro=micro)
+        case("batched_cross_call_cache_vjp", 1031, cc=odd_cfg, batch=3, window=256,
+             micro=16, stride=2, split=517, overlap=True)
+        case("batched_prefill_decode_vjp", 265, cc=odd_cfg, batch=8, window=256,
+             micro=32, decode_prefix=257)
         for n in (0, 1):
             case("empty_identity_vjp" if not n else "singleton_forced_wy_dispatches_recurrent", n)
         case("auto_wy_window_recurrent_tail", 545, window=512, policy="auto", overlap=True)

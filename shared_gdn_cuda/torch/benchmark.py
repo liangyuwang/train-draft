@@ -32,6 +32,10 @@ VARIANTS = {
     "native_stage": {"stage_weights": True},
     "native_window_recurrent": {"recurrence": "recurrent"},
     "native_window_wy": {"recurrence": "wy"},
+    "native_window_wy_reference": {"recurrence": "wy", "wy_precision": "fp32", "parallel_param_grads": False},
+    "native_window_wy_parallel": {"recurrence": "wy", "wy_precision": "fp32", "parallel_param_grads": True},
+    "native_window_wy_tensor": {"recurrence": "wy", "wy_precision": "bf16x6", "parallel_param_grads": False},
+    "native_window_wy_optimized": {"recurrence": "wy", "wy_precision": "bf16x6", "parallel_param_grads": True},
     "native_window_auto": {"recurrence": "auto"},
     "native_window_auto_policy": {"recurrence": "auto", "cache_weights": True},
     "native_window_auto_prewarm": {"recurrence": "auto", "prewarm_weights": True},
@@ -68,6 +72,10 @@ def parse_args(argv=None):
     parser.add_argument("--window-size", type=int, default=2048, help="outer capacity for native_window_* variants")
     parser.add_argument("--wy-chunk-size", type=int, choices=[16, 32, 64], default=32)
     parser.add_argument("--wy-min-tokens", type=int, default=256)
+    parser.add_argument("--wy-precision", choices=("fp32", "bf16x6"), default="fp32",
+                        help="WY matrix stages: strict FP32 or three-component BF16 six-product Tensor Core; state/solve stay FP32")
+    parser.add_argument("--parallel-param-grads", action=argparse.BooleanOptionalAction, default=True,
+                        help="parallel deterministic FP32 nonmatrix dW reduction for eligible long windows")
     parser.add_argument("--state-stride", type=int, default=2)
     parser.add_argument("--fla-chunk-size", type=int, choices=[16, 32, 64], default=64)
     parser.add_argument("--warmup", type=int, default=5)
@@ -146,7 +154,13 @@ def native_execution_metadata(dtype, options, session_stats):
         "cublas_observed_session": (stats["cublas_phase_calls"] > 0 if "cublas_phase_calls" in stats else None),
         "recurrence_requested": options.get("recurrence", "auto"),
         "recurrence_observed_session": observed,
-        "wy_core_when_selected": "strict_fp32_simt",
+        "wy_precision_requested": options.get("wy_precision", "fp32"),
+        "wy_core_when_selected": ("bf16x6_wmma_selected_matrix_stages_fp32_state_solve"
+                                  if options.get("wy_precision", "fp32") == "bf16x6" else "strict_fp32_simt"),
+        "wy_tensor_dispatch_observed_session": any(stats.get(key, 0) > 0 for key in
+            ("wy_tensor_forward_calls", "wy_tensor_backward_calls")),
+        "parallel_param_grads_requested": options.get("parallel_param_grads", True),
+        "param_reduction_observed_session": (stats["param_reduction_calls"] > 0 if "param_reduction_calls" in stats else None),
         "tensor_core_usage": "not_profiled",
     }
 
@@ -183,11 +197,12 @@ def main(argv=None):
                   "batch_cache": "canonical flat [L,B,S]; FLA state packing is included, not hidden from timing",
                   "cache": "policy/prewarm do not change GEMM or recurrence; no guaranteed L2 residency",
                   "window": "legacy variants use chunk_size; native_window_* use window_size; compare window_recurrent to window_wy to isolate WY",
-                  "wy": "strict FP32 core; allow_tf32 affects shell GEMMs only; singleton decode always recurrent",
+                  "wy": "wy_precision controls selected WY matrix stages: fp32 SIMT or bf16x6 WMMA; boundaries/solve/state remain FP32; singleton decode always recurrent",
                   "bf16": "BF16 x/weights/loop output/tape; FP32 native projection outputs/core/state/cache/dW accumulation; BF16 leaf dW cast once per backward call",
                   "matmul_precision": args.matmul_precision,
                   "native_execution": "effective projection policy is resolved from dtype/options; observed paths use cumulative session dispatch counters including setup, decode prompt and untimed forward/recompute; an empty recurrence list is unknown; cuBLAS does not prove Tensor Core use, which requires profiling",
-                  "state_compute": "strict FP32 regardless of projection policy, including WY boundaries, state contractions and solve",
+                  "state_compute": "FP32 state, adjoints, boundary contractions and solve; bf16x6 changes selected local WY matrix products only",
+                  "parameter_reduction": "eligible nonmatrix shared dW uses deterministic FP32 row-tile partials and final accumulation; no floating atomic reduction",
                   "fla_bf16_rounding": "official BF16 QKV/readout plus BF16 linear outputs; native retains these internal arrays FP32, so internal rounding policies differ"}}
     try:
         missing = [name for name in ("torch", "fla") if importlib.util.find_spec(name) is None]
@@ -233,10 +248,11 @@ def main(argv=None):
             result = dict(gemm="cublas", parallel_recurrence=True, cache_weights=False,
                         prewarm_weights=False, stage_weights=False, overlap=False,
                         allow_tf32=args.allow_tf32, matmul_precision=args.matmul_precision, recurrence="recurrent", wy_chunk_size=args.wy_chunk_size,
+                        wy_precision=args.wy_precision, parallel_param_grads=args.parallel_param_grads,
                         wy_min_tokens=args.wy_min_tokens, l2_fraction=args.l2_fraction,
                         l2_window_bytes=args.l2_window_bytes, l2_offset_bytes=args.l2_offset_bytes) | VARIANTS.get(name, {})
             if name == "oracle":
-                result.update(allow_tf32=False, matmul_precision="fp32", recurrence="recurrent")
+                result.update(allow_tf32=False, matmul_precision="fp32", recurrence="recurrent", wy_precision="fp32", parallel_param_grads=False)
             return result
 
         def scope(name, p):

@@ -55,6 +55,8 @@ def main(argv=None):
     parser.add_argument("--recurrence", choices=("auto", "recurrent", "wy"), default="auto")
     parser.add_argument("--wy-chunk-size", type=int, choices=(16, 32, 64), default=32)
     parser.add_argument("--wy-min-tokens", type=int, default=256)
+    parser.add_argument("--wy-precision", choices=("fp32", "bf16x6"), default="fp32")
+    parser.add_argument("--parallel-param-grads", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--state-stride", type=int, default=2)
     parser.add_argument("--dtype", choices=("float32", "float64", "bfloat16"), default="float32")
     parser.add_argument("--warmup", type=int, default=3)
@@ -85,7 +87,7 @@ def main(argv=None):
         parser.error("invalid L2 fraction/window/offset; offset must be 4-byte aligned")
     if args.allow_tf32 and (args.dtype=="bfloat16" or args.matmul_precision not in ("auto","tf32")):
         parser.error("allow-tf32 conflicts with storage dtype or matmul-precision")
-    if args.dtype=="float64" and args.matmul_precision not in ("auto","fp32"):
+    if args.dtype=="float64" and (args.matmul_precision not in ("auto","fp32") or args.wy_precision != "fp32"):
         parser.error("FP64 storage always uses FP64 arithmetic")
     if args.matmul_precision in ("tf32","bf16") and args.gemm!="cublas":
         parser.error("reduced matmul precision requires cuBLAS")
@@ -98,7 +100,7 @@ def main(argv=None):
                   "policy": "independent of GEMM, recurrence, staging and overlap; residency not guaranteed",
                   "backward": "fresh forward graph + synchronization outside each backward-only steady range",
                   "decode": "same prefilled prefix per repeat; token steps update the returned per-loop cache",
-                  "precision": "BF16/FP32/FP64 storage; BF16 retains FP32 state/cache/WY and accumulated dW; matmul_precision controls projection GEMMs only",
+                  "precision": "BF16/FP32/FP64 storage; BF16 retains FP32 state/cache/solve and accumulated dW; matmul_precision controls projections, wy_precision selects strict FP32 or bf16x6 matrix stages",
                   "timing": "instrumentation may perturb timings; use unprofiled benchmark.py for speed conclusions",
                   "memory": "HBM tape plus chunk recompute; no zero-HBM claim"}}
     try:
@@ -147,6 +149,7 @@ def main(argv=None):
         decode_tokens = torch.randn(dshape, device=device, dtype=dtype, generator=rng)*.3
         token_axis = 0 if args.batch_size == 1 else 1
         options = dict(recurrence=args.recurrence, wy_chunk_size=args.wy_chunk_size,
+                       wy_precision=args.wy_precision, parallel_param_grads=args.parallel_param_grads,
                        wy_min_tokens=args.wy_min_tokens, gemm=args.gemm, parallel_recurrence=not args.serial_recurrence,
                        allow_tf32=args.allow_tf32, matmul_precision=args.matmul_precision, cache_weights=args.cache_weights,
                        prewarm_weights=args.prewarm_weights, stage_weights=args.stage_weights,

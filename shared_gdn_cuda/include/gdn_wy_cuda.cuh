@@ -1,11 +1,12 @@
 #pragma once
 
-// Strict FP32/FP64 chunk-WY dispatch. These kernels never request TF32, cast
-// intermediates to a reduced dtype, invert a full triangular matrix, or retain
-// the per-token KxV states. The dense matrix phases run across all ready chunks;
-// only the bounded state/adjoint pass is sequential across chunk boundaries.
+// Chunk-WY dispatch: strict FP32/FP64 by default, optional BF16x6 WMMA
+// local products for FP32 compute. State/adjoints/solve/decay remain FP32 (or
+// FP64 reference); no inverse or per-token KxV state history is introduced.
+// Only the bounded state/adjoint pass is sequential across chunk boundaries.
 #include "gdn_wy_math.hpp"
 #include "gdn_cuda_compute.cuh"
+#include "gdn_wy_tensor.cuh"
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
@@ -220,13 +221,16 @@ inline int value_tile(const wy::Shape& s,std::size_t max_shared,std::size_t scal
 
 template<class T> inline void forward(cudaStream_t stream,const Config& c,std::size_t n,int microchunk,
     const T* q,const T* k,const T* v,const T* alpha,const T* beta,const T* initial,
-    T* work,T* output,T* final_state,bool training,std::size_t max_shared,std::size_t batches=1) {
+    T* work,T* output,T* final_state,bool training,std::size_t max_shared,std::size_t batches=1,bool tensor_core=false) {
     if (!batches) return;
     const auto s=shape(c,n,microchunk);
     const std::size_t work_stride=wy::Layout(s,training).total,state_stride=StateLayout(c).total;
     const wy::Inputs<T> in{q,k,v,alpha,beta};
     const std::size_t pairs=wy::matrix_jobs(s);
-    local<0>(stream,pairs,s,in,work,batches,work_stride);
+    if constexpr (std::is_same<T,float>::value) {
+        if (tensor_core) wy_tensor::local<0>(stream,s,in,work,batches,work_stride);
+        else local<0>(stream,pairs,s,in,work,batches,work_stride);
+    } else local<0>(stream,pairs,s,in,work,batches,work_stride);
     local<1>(stream,wy::solve_jobs(s),s,in,work,batches,work_stride);
     const int tile=value_tile(s,max_shared,sizeof(T));
     const std::size_t bytes=(s.k+s.c)*std::size_t(tile)*sizeof(T);
@@ -236,12 +240,15 @@ template<class T> inline void forward(cudaStream_t stream,const Config& c,std::s
     const unsigned grid=unsigned(std::min<std::size_t>(65535,batches*s.h*((s.v+tile-1)/tile)));
     forward_state_kernel<T><<<grid,128,bytes,stream>>>(s,in,work,initial,final_state,tile,batches,work_stride,state_stride);
     cuda_compute::cuda_check(cudaGetLastError(),"launch GDN WY boundary forward");
-    local<2>(stream,wy::output_jobs(s),s,in,work,batches,work_stride,output);
+    if constexpr (std::is_same<T,float>::value) {
+        if (tensor_core) wy_tensor::local<2>(stream,s,in,work,batches,work_stride,output);
+        else local<2>(stream,wy::output_jobs(s),s,in,work,batches,work_stride,output);
+    } else local<2>(stream,wy::output_jobs(s),s,in,work,batches,work_stride,output);
 }
 
 template<class T> inline void backward(cudaStream_t stream,const Config& c,std::size_t n,int microchunk,
     const T* q,const T* k,const T* v,const T* alpha,const T* beta,T* work,const T* dout,
-    const T* dfinal,T* dq,T* dk,T* dv,T* dalpha,T* dbeta,T* dinitial,std::size_t max_shared,std::size_t batches=1) {
+    const T* dfinal,T* dq,T* dk,T* dv,T* dalpha,T* dbeta,T* dinitial,std::size_t max_shared,std::size_t batches=1,bool tensor_core=false) {
     if (!batches) return;
     const auto s=shape(c,n,microchunk);
     const std::size_t work_stride=wy::Layout(s,true).total,state_stride=StateLayout(c).total;
@@ -256,7 +263,10 @@ template<class T> inline void backward(cudaStream_t stream,const Config& c,std::
     backward_state_kernel<T><<<grid,128,bytes,stream>>>(s,in,work,dout,dfinal,dinitial,tile,batches,work_stride,state_stride);
     cuda_compute::cuda_check(cudaGetLastError(),"launch GDN WY boundary backward");
     const std::size_t pairs=wy::matrix_jobs(s);
-    local<3>(stream,pairs,s,in,work,batches,work_stride,static_cast<T*>(nullptr),dout,grads);
+    if constexpr (std::is_same<T,float>::value) {
+        if (tensor_core) wy_tensor::local<3>(stream,s,in,work,batches,work_stride,nullptr,dout);
+        else local<3>(stream,pairs,s,in,work,batches,work_stride,static_cast<T*>(nullptr),dout,grads);
+    } else local<3>(stream,pairs,s,in,work,batches,work_stride,static_cast<T*>(nullptr),dout,grads);
     local<4>(stream,wy::state_product_jobs(s),s,in,work,batches,work_stride,static_cast<T*>(nullptr),dout,grads);
     local<5>(stream,pairs,s,in,work,batches,work_stride,static_cast<T*>(nullptr),dout,grads);
     local<6>(stream,wy::local_gradient_jobs(s),s,in,work,batches,work_stride,static_cast<T*>(nullptr),dout,grads);
