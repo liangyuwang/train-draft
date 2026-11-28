@@ -51,8 +51,10 @@ cache存raw projection。softplus线性阈值20，q/k与RMSNorm的epsilon独立�
   bash shared_gdn_cuda/build.sh cache-plan
   bash shared_gdn_cuda/build.sh wy-gradcheck
   bash shared_gdn_cuda/build.sh workspace-check
+  bash shared_gdn_cuda/build.sh batch-check
   python3 tests/check_binding_schedule.py
-  python3 tests/check_wy_cuda_schedule.py
+  python3 tests/check_batch_binding_schedule.py
+    python3 tests/check_wy_cuda_schedule.py
 
 默认CPU对照包含FP32/FP64、同权重fixture、chunk/stride、非零初末状态梯度、
 短卷积、空序列、512-token完整BPTT和32768-token prefill/decode。
@@ -129,7 +131,9 @@ PyTorch session复用workspace/handles/events。前向直接读输入块，cache
 代替逐层复制；反向直接读dy和tape（overlap=False）、直接写loop0的dx。各次
 调用的tape、输出和state不作为可覆写的session scratch。正常会话调用只join
 transfer events，不host synchronize；close时同步恢复策略。完整生命周期见README。
-独立CLI保留较保守的缓冲/host同步，适合数值验收，不是最佳调度性能入口。
+完整PyTorch模块支持dense [B,T,D] / cache [L,B,S]，batch_tile限制活跃样本工作区，
+投影合并B*N行、卷积/递推保留独立历史，矩阵梯度向同一dW求和；详见根README。
+独立CLI文件格式仍为单序列（批量数学通过batch-check验证），保留较保守的缓冲/host同步，适合数值验收，不是最佳调度性能入口。
 
 cuBLAS投影、O、dx与矩阵dW独立于缓存开关；dW以beta=1累计到共享allocation。
 非矩阵参数仍做解析归约。shared/register中的局部和不跨kernel永久保存，未实现

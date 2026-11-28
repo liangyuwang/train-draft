@@ -211,6 +211,7 @@ public:
         FIELD(persisting_bytes); FIELD(prewarmed_bytes); FIELD(prewarm_launches); FIELD(prepare_calls); FIELD(version);
         FIELD(parallel_forward_launches); FIELD(parallel_backward_launches); FIELD(recurrence_fallbacks); FIELD(cublas_phase_calls);
         FIELD(wy_forward_calls); FIELD(wy_backward_calls); FIELD(wy_chunks);
+        FIELD(batched_forward_calls); FIELD(batched_backward_calls);
         FIELD(policy_supported); FIELD(policy_active); FIELD(full_coverage); FIELD(prewarm_enabled); FIELD(reason);
 #undef FIELD
         Size bytes=0;
@@ -292,20 +293,200 @@ template<class T> std::vector<Tensor> forward_typed(
     return {y,(chunks-1)%2?state1:state0,tape,state_tape};
 }
 
+// Batch windows are packed only at strided tape/input boundaries. Every backend
+// call processes the complete group at once; no per-sample module launches.
+template<class T> std::vector<Tensor> forward_batched_typed(
+    const Tensor& x,const Tensor& p,const Tensor& initial,const gdn::Config& c,
+    Size chunk_size,Size stride,Size batch_tile,bool training,int64_t version,WeightSession& session) {
+    const Size B=x.size(0),N=x.size(1),D=c.dim,L=c.loops,S=gdn::StateLayout(c).total;
+    const Size ND=mul(N,D),BND=mul(B,ND),C=std::min(chunk_size,N);
+    const Size BT=batch_tile?std::min(batch_tile,B):B,BCD=mul(mul(BT,C),D),BLS=mul(mul(BT,L),S);
+    const Size chunks=N?1+(N-1)/C:0,checks=chunks?1+(chunks-1)/stride:0;
+    const auto options=x.options().requires_grad(false);
+    auto tape=training?torch::empty({dim(L+1),dim(B),dim(N),dim(D)},options):torch::empty({0},options);
+    auto state_tape=training?torch::empty({dim(L),dim(checks),dim(B),dim(S)},options):torch::empty({0},options);
+    if (!B || !N) return {x.clone(),initial.clone(),tape,state_tape};
+    auto y=training?tape.select(0,c.loops):torch::empty_like(x,options);
+    auto final=torch::empty_like(initial,options);
+    auto& b=session.backend<T>();
+    const Size tail=N-(chunks-1)*C;
+    const Size work_count=std::max(b.workspace_size(c,C,false,BT),b.workspace_size(c,tail,false,BT));
+    auto work=session.scratch("batch_workspace",work_count);
+    auto h0=session.scratch("batch_hidden_0",BCD),h1=session.scratch("batch_hidden_1",BCD);
+    auto input_pack=session.scratch("batch_input",BT>1 && C<N?BCD:0);
+    auto state0=session.scratch("batch_state_0",chunks>1?BLS:0),state1=session.scratch("batch_state_1",chunks>2?BLS:0);
+    CallGuard guard(session);
+    const T* weights=p.data_ptr<T>();
+    T* hidden[2]={h0.data_ptr<T>(),h1.data_ptr<T>()};
+    T* states[2]={chunks>1?state0.data_ptr<T>():nullptr,chunks>2?state1.data_ptr<T>():nullptr};
+    T* saved=training?tape.data_ptr<T>():nullptr;
+    T* saved_state=training?state_tape.data_ptr<T>():nullptr;
+    if (training) b.copy(saved,x.data_ptr<T>(),BND);
+    session.prepare<T>(p,version);
+    for (Size first=0;first<B;first+=BT) {
+        const Size batch=std::min(BT,B-first),BS=mul(batch,S);
+        const T* entrance=initial.data_ptr<T>()+first*S;
+        Size entrance_stride=B*S;
+        for (Size block=0;block<chunks;++block) {
+            const Size start=block*C,n=std::min(C,N-start),width=n*D;
+            // Final caches already have the destination layout. Decode needs
+            // no intermediate cache allocation or cache-copy kernel.
+            T* exit_state=block+1==chunks?final.data_ptr<T>()+first*S:states[block%2];
+            const Size exit_stride=block+1==chunks?B*S:BS;
+            const bool packed=batch>1 && n<N;
+            const T* input=x.data_ptr<T>()+first*ND+start*D;
+            if (packed) {
+                b.copy_rows(input_pack.data_ptr<T>(),width,input,ND,width,batch);
+                input=input_pack.data_ptr<T>();
+            }
+            for (Size loop=0;loop<L;++loop) {
+                if (training && block%stride==0)
+                    b.copy(saved_state+((loop*checks+block/stride)*B+first)*S,
+                           entrance+loop*entrance_stride,BS);
+                const int slot=int(loop%2);
+                T* output=(!training && loop+1==L && !packed)?y.data_ptr<T>()+first*ND+start*D:hidden[slot];
+                b.wait_checkpoint(slot);
+                b.forward(c,int(n),weights,input,entrance+loop*entrance_stride,work.data_ptr<T>(),
+                          output,exit_state+loop*exit_stride,false,batch);
+                if (training)
+                    b.checkpoint_rows(saved+(loop+1)*BND+first*ND+start*D,ND,output,width,width,batch,slot);
+                else if (loop+1==L && packed)
+                    b.copy_rows(y.data_ptr<T>()+first*ND+start*D,ND,output,width,width,batch);
+                input=output;
+            }
+            entrance=exit_state; entrance_stride=exit_stride;
+        }
+    }
+    session.count_forward(); guard.finish();
+    return {y,final,tape,state_tape};
+}
+
+// All groups accumulate into ONE dweight buffer. State adjoints stay separate
+// by sample and loop; changing batch_tile never detaches or averages gradients.
+template<class T> std::vector<Tensor> backward_batched_typed(
+    const Tensor& p,const Tensor& tape,const Tensor& state_tape,const Tensor& dy,const Tensor& dfinal,
+    const gdn::Config& c,Size chunk_size,Size stride,Size batch_tile,int64_t version,
+    const gdn::BackendOptions& opts,WeightSession& session) {
+    const Size B=dy.size(0),N=dy.size(1),D=c.dim,L=c.loops,S=gdn::StateLayout(c).total;
+    const Size C=std::min(chunk_size,N),ND=mul(N,D),BND=mul(B,ND);
+    const Size BT=batch_tile?std::min(batch_tile,B):B,BCD=mul(mul(BT,C),D),BLS=mul(mul(BT,L),S);
+    const Size chunks=N?1+(N-1)/C:0,checks=chunks?1+(chunks-1)/stride:0;
+    const auto options=p.options().requires_grad(false);
+    if (!B || !N) return {torch::empty_like(dy,options),torch::zeros_like(p,options),dfinal.clone()};
+    auto dx=torch::empty_like(dy,options),dp=torch::empty_like(p,options),dinitial=torch::empty_like(dfinal,options);
+    auto& b=session.backend<T>();
+    const Size tail=N-(chunks-1)*C;
+    const Size work_count=std::max({b.workspace_size(c,C,true,BT),b.workspace_size(c,tail,true,BT),
+                                   b.workspace_size(c,C,false,BT),b.workspace_size(c,tail,false,BT)});
+    auto work=session.scratch("batch_workspace",work_count);
+    auto g0=session.scratch("batch_gradient_0",BCD),g1=session.scratch("batch_gradient_1",BCD);
+    auto dstate0=session.scratch("batch_dstate_0",chunks>1?BLS:0),dstate1=session.scratch("batch_dstate_1",chunks>2?BLS:0);
+    auto replay0=session.scratch("batch_replay_state_0",BT*S),replay1=session.scratch("batch_replay_state_1",BT*S);
+    auto replay_output=session.scratch("batch_replay_output",BCD);
+    auto replay_input=session.scratch("batch_replay_input",BT>1 && C<N?BCD:0);
+    auto dy_pack=session.scratch("batch_dy",BT>1 && C<N?BCD:0);
+    auto input_pack=session.scratch("batch_input",!opts.overlap && BT>1 && C<N?BCD:0);
+    Tensor stage0,stage1;
+    if (opts.overlap) { stage0=session.scratch("batch_prefetch_0",BCD); stage1=session.scratch("batch_prefetch_1",BCD); }
+    CallGuard guard(session);
+    const T* weights=p.data_ptr<T>();
+    const T* saved=tape.data_ptr<T>();
+    const T* saved_state=state_tape.data_ptr<T>();
+    T* gradients[2]={g0.data_ptr<T>(),g1.data_ptr<T>()};
+    T* states[2]={chunks>1?dstate0.data_ptr<T>():nullptr,chunks>2?dstate1.data_ptr<T>():nullptr};
+    T* replay[2]={replay0.data_ptr<T>(),replay1.data_ptr<T>()};
+    T* staging[2]={opts.overlap?stage0.data_ptr<T>():nullptr,opts.overlap?stage1.data_ptr<T>():nullptr};
+    b.zero(dp.data_ptr<T>(),p.numel());
+    session.prepare<T>(p,version);
+    for (Size first=0;first<B;first+=BT) {
+        const Size batch=std::min(BT,B-first),BS=mul(batch,S);
+        const T* outgoing=dfinal.data_ptr<T>()+first*S;
+        Size outgoing_stride=B*S,task=0;
+        if (opts.overlap) {
+            const Size n=std::min(C,N-(chunks-1)*C),width=n*D;
+            b.prefetch_rows(staging[0],width,saved+(L-1)*BND+first*ND+(chunks-1)*C*D,ND,width,batch,0);
+        }
+        for (Size reverse=chunks;reverse>0;--reverse) {
+            const Size block=reverse-1,start=block*C,n=std::min(C,N-start),width=n*D;
+            const bool packed=batch>1 && n<N;
+            T* incoming=block==0?dinitial.data_ptr<T>()+first*S:states[(chunks-reverse)%2];
+            const Size incoming_stride=block==0?B*S:BS;
+            const T* upstream=dy.data_ptr<T>()+first*ND+start*D;
+            if (packed) {
+                b.copy_rows(dy_pack.data_ptr<T>(),width,upstream,ND,width,batch);
+                upstream=dy_pack.data_ptr<T>();
+            }
+            for (Size reverse_loop=L;reverse_loop>0;--reverse_loop,++task) {
+                const Size loop=reverse_loop-1;
+                const int slot=int(task%2);
+                const T* input=saved+loop*BND+first*ND+start*D;
+                if (opts.overlap) {
+                    b.wait_prefetch(slot); input=staging[slot];
+                    if (loop>0 || block>0) {
+                        const Size nc=loop>0?block:block-1,nl=loop>0?loop-1:L-1;
+                        const Size next_width=std::min(C,N-nc*C)*D;
+                        b.prefetch_rows(staging[1-slot],next_width,saved+nl*BND+first*ND+nc*C*D,
+                                        ND,next_width,batch,1-slot);
+                    }
+                } else if (packed) {
+                    b.copy_rows(input_pack.data_ptr<T>(),width,input,ND,width,batch);
+                    input=input_pack.data_ptr<T>();
+                }
+                const Size checkpoint=block/stride;
+                const T* entrance=saved_state+((loop*checks+checkpoint)*B+first)*S;
+                for (Size r=checkpoint*stride;r<block;++r) {
+                    const Size rn=std::min(C,N-r*C),rw=rn*D;
+                    const T* replay_x=saved+loop*BND+first*ND+r*C*D;
+                    if (batch>1 && rn<N) {
+                        b.copy_rows(replay_input.data_ptr<T>(),rw,replay_x,ND,rw,batch);
+                        replay_x=replay_input.data_ptr<T>();
+                    }
+                    T* next=replay[(r-checkpoint*stride)%2];
+                    b.forward(c,int(rn),weights,replay_x,entrance,work.data_ptr<T>(),
+                              replay_output.data_ptr<T>(),next,false,batch);
+                    entrance=next;
+                }
+                b.forward(c,int(n),weights,input,entrance,work.data_ptr<T>(),replay_output.data_ptr<T>(),nullptr,true,batch);
+                T* dx_chunk=loop==0 && !packed?dx.data_ptr<T>()+first*ND+start*D:gradients[(L-reverse_loop)%2];
+                b.backward(c,int(n),weights,input,entrance,work.data_ptr<T>(),upstream,outgoing+loop*outgoing_stride,
+                           dx_chunk,incoming+loop*incoming_stride,dp.data_ptr<T>(),batch);
+                if (loop==0 && packed)
+                    b.copy_rows(dx.data_ptr<T>()+first*ND+start*D,ND,dx_chunk,width,width,batch);
+                upstream=dx_chunk;
+            }
+            outgoing=incoming; outgoing_stride=incoming_stride;
+        }
+    }
+    session.count_backward(); guard.finish();
+    return {dx,dp,dinitial};
+}
+
 std::vector<Tensor> forward(
     const Tensor& x,const Tensor& p,const Tensor& initial,const std::vector<int64_t>& values,
     double epsilon,int64_t chunk_size,int64_t state_stride,bool training,const py::dict& options,
-    int64_t weight_version,std::shared_ptr<WeightSession> session) {
+    int64_t weight_version,std::shared_ptr<WeightSession> session,int64_t batch_tile) {
     const auto c=configuration(values,epsilon);
     parameter_check(p,c); tensor_check(x,p,"input"); tensor_check(initial,p,"initial cache");
-    TORCH_CHECK(x.dim()==2 && x.size(1)==c.dim,"input must be [tokens,dim]");
-    TORCH_CHECK(initial.dim()==2 && initial.size(0)==c.loops && initial.size(1)==dim(gdn::StateLayout(c).total),
-                "initial cache must be [loops,state_size]");
-    schedule_check(chunk_size,state_stride); work_check(c,x.size(0),chunk_size);
+    TORCH_CHECK((x.dim()==2 || x.dim()==3) && x.size(x.dim()-1)==c.dim,"input must be [tokens,dim] or [batch,tokens,dim]");
+    TORCH_CHECK(batch_tile>=0 && batch_tile<=std::numeric_limits<int>::max(),"batch_tile must be a nonnegative int32");
+    const bool batched=x.dim()==3;
+    const Size B=batched?Size(x.size(0)):1,N=Size(x.size(batched?1:0));
+    const Size S=gdn::StateLayout(c).total;
+    TORCH_CHECK(B<=Size(std::numeric_limits<int>::max()),"batch size exceeds int32");
+    TORCH_CHECK(initial.dim()==(batched?3:2) && initial.size(0)==c.loops &&
+                initial.size(initial.dim()-1)==dim(S) && (!batched || initial.size(1)==dim(B)),
+                "initial cache must be [loops,state_size] or [loops,batch,state_size]");
+    schedule_check(chunk_size,state_stride); work_check(c,N,chunk_size);
+    mul(mul(B,N),c.dim); mul(mul(Size(c.loops)+1,B),mul(N,c.dim)); mul(mul(c.loops,B),S);
     const c10::cuda::CUDAGuard device_guard(x.device());
     const auto opts=options_from_dict(options);
     if (!session) session=std::make_shared<WeightSession>(p,options);
     session->check(p,opts);
+    if (batched) {
+        if (p.scalar_type()==torch::kFloat32)
+            return forward_batched_typed<float>(x,p,initial,c,chunk_size,state_stride,batch_tile,training,weight_version,*session);
+        return forward_batched_typed<double>(x,p,initial,c,chunk_size,state_stride,batch_tile,training,weight_version,*session);
+    }
     if (p.scalar_type()==torch::kFloat32)
         return forward_typed<float>(x,p,initial,c,chunk_size,state_stride,training,weight_version,*session);
     return forward_typed<double>(x,p,initial,c,chunk_size,state_stride,training,weight_version,*session);
@@ -391,24 +572,36 @@ template<class T> std::vector<Tensor> backward_typed(
 std::vector<Tensor> backward(
     const Tensor& p,const Tensor& tape,const Tensor& state_tape,const Tensor& dy,const Tensor& dfinal,
     const std::vector<int64_t>& values,double epsilon,int64_t chunk_size,int64_t state_stride,
-    const py::dict& options,int64_t weight_version,std::shared_ptr<WeightSession> session) {
+    const py::dict& options,int64_t weight_version,std::shared_ptr<WeightSession> session,int64_t batch_tile) {
     const auto c=configuration(values,epsilon); parameter_check(p,c);
     for (const auto& entry:std::vector<std::pair<const Tensor*,const char*>>{{&tape,"hidden tape"},{&state_tape,"state tape"},
          {&dy,"output gradient"},{&dfinal,"final cache gradient"}}) tensor_check(*entry.first,p,entry.second);
     schedule_check(chunk_size,state_stride);
-    TORCH_CHECK(dy.dim()==2 && dy.size(1)==c.dim,"output gradient must be [tokens,dim]");
-    const Size N=dy.size(0),C=std::min(Size(chunk_size),N),chunks=N?1+(N-1)/C:0;
+    TORCH_CHECK((dy.dim()==2 || dy.dim()==3) && dy.size(dy.dim()-1)==c.dim,"output gradient must be [tokens,dim] or [batch,tokens,dim]");
+    TORCH_CHECK(batch_tile>=0 && batch_tile<=std::numeric_limits<int>::max(),"batch_tile must be a nonnegative int32");
+    const bool batched=dy.dim()==3;
+    const Size B=batched?Size(dy.size(0)):1,N=Size(dy.size(batched?1:0));
+    const Size C=std::min(Size(chunk_size),N),chunks=N?1+(N-1)/C:0;
     const Size checks=chunks?1+(chunks-1)/Size(state_stride):0,S=gdn::StateLayout(c).total;
-    TORCH_CHECK(tape.dim()==3 && tape.size(0)==int64_t(c.loops)+1 && tape.size(1)==dy.size(0) && tape.size(2)==c.dim,
+    TORCH_CHECK(B<=Size(std::numeric_limits<int>::max()),"batch size exceeds int32");
+    TORCH_CHECK(tape.dim()==(batched?4:3) && tape.size(0)==int64_t(c.loops)+1 &&
+                tape.size(tape.dim()-2)==dim(N) && tape.size(tape.dim()-1)==c.dim && (!batched || tape.size(1)==dim(B)),
                 "hidden tape does not match training forward");
-    TORCH_CHECK(state_tape.dim()==3 && state_tape.size(0)==c.loops && state_tape.size(1)==dim(checks) && state_tape.size(2)==dim(S),
+    TORCH_CHECK(state_tape.dim()==(batched?4:3) && state_tape.size(0)==c.loops && state_tape.size(1)==dim(checks) &&
+                state_tape.size(state_tape.dim()-1)==dim(S) && (!batched || state_tape.size(2)==dim(B)),
                 "state tape does not match schedule");
-    TORCH_CHECK(dfinal.dim()==2 && dfinal.size(0)==c.loops && dfinal.size(1)==dim(S),"final cache gradient must be [loops,state_size]");
-    work_check(c,N,chunk_size);
+    TORCH_CHECK(dfinal.dim()==(batched?3:2) && dfinal.size(0)==c.loops && dfinal.size(dfinal.dim()-1)==dim(S) &&
+                (!batched || dfinal.size(1)==dim(B)),"final cache gradient shape differs from batch/loop state");
+    work_check(c,N,chunk_size); mul(mul(B,N),c.dim); mul(mul(Size(c.loops)+1,B),mul(N,c.dim)); mul(mul(c.loops,B),S);
     const c10::cuda::CUDAGuard guard(p.device());
     const auto opts=options_from_dict(options);
     if (!session) session=std::make_shared<WeightSession>(p,options);
     session->check(p,opts);
+    if (batched) {
+        if (p.scalar_type()==torch::kFloat32)
+            return backward_batched_typed<float>(p,tape,state_tape,dy,dfinal,c,chunk_size,state_stride,batch_tile,weight_version,opts,*session);
+        return backward_batched_typed<double>(p,tape,state_tape,dy,dfinal,c,chunk_size,state_stride,batch_tile,weight_version,opts,*session);
+    }
     if (p.scalar_type()==torch::kFloat32)
         return backward_typed<float>(p,tape,state_tape,dy,dfinal,c,chunk_size,state_stride,weight_version,opts,*session);
     return backward_typed<double>(p,tape,state_tape,dy,dfinal,c,chunk_size,state_stride,weight_version,opts,*session);
@@ -417,7 +610,7 @@ std::vector<Tensor> backward(
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME,m) {
     m.doc()="CUDA GDN with finite-window scheduling, WY/recurrent dispatch and weight-cache sessions";
-    m.def("binding_api_version",[](){ return 3; });
+    m.def("binding_api_version",[](){ return 4; });
     m.def("rule_forward",&gdn_torch::rule_forward,"Official-FLA-compatible GDN operator forward");
     m.def("rule_backward",&gdn_torch::rule_backward,"Full GDN operator VJP with sparse checkpoints");
     py::class_<WeightSession,std::shared_ptr<WeightSession>>(m,"WeightSession")
@@ -426,9 +619,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME,m) {
     m.def("forward",&forward,"Full GDN forward on a borrowed PyTorch stream",
         py::arg("x"),py::arg("parameters"),py::arg("initial"),py::arg("config"),py::arg("epsilon"),
         py::arg("chunk_size"),py::arg("state_stride"),py::arg("training"),py::arg("options"),
-        py::arg("weight_version"),py::arg("session")=nullptr);
+        py::arg("weight_version"),py::arg("session")=nullptr,py::arg("batch_tile")=0);
     m.def("backward",&backward,"Full GDN VJP with compact replay workspaces",
         py::arg("parameters"),py::arg("hidden_tape"),py::arg("state_tape"),py::arg("dy"),py::arg("dfinal"),
         py::arg("config"),py::arg("epsilon"),py::arg("chunk_size"),py::arg("state_stride"),py::arg("options"),
-        py::arg("weight_version"),py::arg("session")=nullptr);
+        py::arg("weight_version"),py::arg("session")=nullptr,py::arg("batch_tile")=0);
 }

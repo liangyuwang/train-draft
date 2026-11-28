@@ -39,7 +39,7 @@ template <class T> __global__ void forward_kernel(
     int phase, std::size_t jobs, Config cfg, std::size_t tokens,
     const T* parameters, const T* input, const T* initial_state,
     T* workspace, T* output, T* final_state, std::size_t staged_parameters,
-    bool save_intermediates,int wy_chunk) {
+    bool save_intermediates,int wy_chunk,std::size_t batches) {
     extern __shared__ double shared_storage[];
     T* shared_parameters = reinterpret_cast<T*>(shared_storage);
     const T* weights = parameters;
@@ -52,7 +52,7 @@ template <class T> __global__ void forward_kernel(
     for (std::size_t job = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
          job < jobs; job += std::size_t(blockDim.x) * gridDim.x)
         forward_job<T>(phase, job, cfg, tokens, weights, input, initial_state,
-                       workspace, output, final_state, save_intermediates,wy_chunk);
+                       workspace, output, final_state, save_intermediates,wy_chunk,batches);
 }
 
 template <class T> __global__ void backward_kernel(
@@ -60,7 +60,7 @@ template <class T> __global__ void backward_kernel(
     const T* parameters, const T* input, const T* initial_state,
     T* workspace, const T* output_grad, const T* final_state_grad,
     T* input_grad, T* initial_state_grad, T* parameter_grad,
-    std::size_t staged_parameters, bool skip_matrix_gradients,int wy_chunk) {
+    std::size_t staged_parameters, bool skip_matrix_gradients,int wy_chunk,std::size_t batches) {
     extern __shared__ double shared_storage[];
     T* shared_parameters = reinterpret_cast<T*>(shared_storage);
     const T* weights = parameters;
@@ -80,7 +80,20 @@ template <class T> __global__ void backward_kernel(
             ? local_job+(layout.beta_bias-layout.q) : local_job;
         backward_job<T>(phase, job, cfg, tokens, weights, input, initial_state,
                         workspace, output_grad, final_state_grad, input_grad,
-                        initial_state_grad, parameter_grad,wy_chunk);
+                        initial_state_grad, parameter_grad,wy_chunk,batches);
+    }
+}
+
+// cudaMemcpy2DAsync rejects pitches above the device limit. Extremely long
+// context views can exceed that limit while their gathered window remains
+// small; this single grid-stride copy handles such views on the same stream.
+template<class T> __global__ void copy_rows_kernel(
+    T* dst,std::size_t dst_stride,const T* src,std::size_t src_stride,
+    std::size_t row_elements,std::size_t rows) {
+    for (std::size_t job=std::size_t(blockIdx.x)*blockDim.x+threadIdx.x;
+         job<rows*row_elements;job+=std::size_t(blockDim.x)*gridDim.x) {
+        const std::size_t row=job/row_elements,column=job%row_elements;
+        dst[row*dst_stride+column]=src[row*src_stride+column];
     }
 }
 
@@ -340,6 +353,22 @@ template <class T> class CudaBackend final : public Backend<T> {
         checked(cudaGetLastError(), "launch tiled GDN weight gradient");
     }
 
+    void copy_rows_on_stream(cudaStream_t stream,T* dst,std::size_t dst_stride,
+                             const T* src,std::size_t src_stride,std::size_t row_elements,std::size_t rows) {
+        const auto dst_bytes=byte_count<T>(dst_stride),src_bytes=byte_count<T>(src_stride);
+        const auto width_bytes=byte_count<T>(row_elements);
+        if (dst_bytes<=properties_.memPitch && src_bytes<=properties_.memPitch) {
+            checked(cudaMemcpy2DAsync(dst,dst_bytes,src,src_bytes,width_bytes,rows,
+                        cudaMemcpyDeviceToDevice,stream),"pitched D2D copy");
+        } else {
+            if (rows>std::numeric_limits<std::size_t>::max()/row_elements)
+                throw std::overflow_error("pitched copy element count overflows size_t");
+            copy_rows_kernel<T><<<blocks(rows*row_elements),threads_,0,stream>>>(
+                dst,dst_stride,src,src_stride,row_elements,rows);
+            checked(cudaGetLastError(),"launch oversized-pitch row copy");
+        }
+    }
+
     void destroy() noexcept {
         int prior=-1;
         if (device_>=0 && cudaGetDevice(&prior)==cudaSuccess && prior!=device_) cudaSetDevice(device_);
@@ -396,8 +425,8 @@ public:
     ~CudaBackend() override { destroy(); }
     const char* name() const override { return "cuda"; }
 
-    std::size_t workspace_size(const Config& cfg,std::size_t n,bool training) const override {
-        return planned_workspace_size(cfg,n,training,selected_wy_chunk(options_,n));
+    std::size_t workspace_size(const Config& cfg,std::size_t n,bool training,std::size_t batches=1) const override {
+        return planned_workspace_size(cfg,n,training,selected_wy_chunk(options_,n),batches);
     }
 
     T* allocate(std::size_t count) override {
@@ -441,6 +470,15 @@ public:
                                 compute_), "compute-stream copy");
     }
 
+    void copy_rows(T* dst,std::size_t dst_stride,const T* src,std::size_t src_stride,
+                   std::size_t row_elements,std::size_t rows) override {
+        if (!rows || !row_elements || (dst==src && dst_stride==src_stride)) return;
+        if (row_elements>dst_stride || row_elements>src_stride)
+            throw std::invalid_argument("copy row width exceeds pitch");
+        if (rows==1) { copy(dst,src,row_elements); return; }
+        copy_rows_on_stream(compute_,dst,dst_stride,src,src_stride,row_elements,rows);
+    }
+
     void zero(T* dst, std::size_t count) override {
         if (!count) return;
         checked(cudaMemsetAsync(dst, 0, byte_count<T>(count), compute_), "zero");
@@ -448,54 +486,58 @@ public:
 
     void forward(const Config& cfg,int tokens,const T* parameters,
                  const T* input,const T* initial_state,T* workspace,
-                 T* output,T* final_state,bool save_intermediates=true) override {
+                 T* output,T* final_state,bool save_intermediates=true,std::size_t batches=1) override {
         if (tokens<0) throw std::invalid_argument("negative token count");
+        if (!batches) return;
+        const std::size_t rows=std::size_t(tokens)*batches;
         const std::size_t staged=staged_count(cfg);
         const bool tiled=use_tiled_matrices(cfg,tokens);
         const ParamLayout a(cfg);
         const int wc=selected_wy_chunk(options_,std::size_t(tokens));
-        const WorkspaceLayout w(cfg,std::size_t(tokens),save_intermediates,wc);
+        planned_workspace_size(cfg,std::size_t(tokens),save_intermediates,wc,batches);
+        if (batches>1) ++stats_.batched_forward_calls;
+        const WorkspaceLayout w(cfg,std::size_t(tokens),save_intermediates,wc,batches);
         const std::size_t smem=std::max(properties_.sharedMemPerBlock,properties_.sharedMemPerBlockOptin);
         for (int phase=0;phase<forward_phases();++phase) {
             if (options_.gemm==GemmMode::Cublas &&
                 cuda_compute::forward_gemm(cublas_,compute_,options_.allow_tf32,phase,cfg,
-                    std::size_t(tokens),parameters,input,workspace,output,save_intermediates,wc)) {
+                    std::size_t(tokens),parameters,input,workspace,output,save_intermediates,wc,batches)) {
                 ++stats_.cublas_phase_calls; continue;
             }
             if (phase==4 && wc) {
                 wy_cuda::forward(compute_,cfg,std::size_t(tokens),wc,workspace+w.q,workspace+w.k,
                     workspace+w.v,workspace+w.alpha,workspace+w.beta,initial_state,
-                    workspace+w.total,workspace+w.readout,final_state,save_intermediates,smem);
+                    workspace+w.total,workspace+w.readout,final_state,save_intermediates,smem,batches);
                 ++stats_.wy_forward_calls;
-                stats_.wy_chunks+=(std::size_t(tokens)+std::size_t(wc)-1)/std::size_t(wc);
+                stats_.wy_chunks+=batches*((std::size_t(tokens)+std::size_t(wc)-1)/std::size_t(wc));
                 continue;
             }
             if (phase==4 && options_.parallel_recurrence) {
                 if (cuda_compute::parallel_forward(compute_,cfg,std::size_t(tokens),initial_state,
-                                                   workspace,final_state,save_intermediates,smem)) {
+                                                   workspace,final_state,save_intermediates,smem,batches)) {
                     ++stats_.parallel_forward_launches; continue;
                 }
                 ++stats_.recurrence_fallbacks;
             }
             if (tiled && phase==1) {
                 const T* z=workspace+w.z;
-                projection(tokens,cfg.dim,cfg.q_width(),z,parameters+a.q,workspace+w.raw_q);
-                projection(tokens,cfg.dim,cfg.q_width(),z,parameters+a.k,workspace+w.raw_k);
-                projection(tokens,cfg.dim,cfg.v_width(),z,parameters+a.v,workspace+w.raw_v);
-                projection(tokens,cfg.dim,cfg.v_width(),z,parameters+a.gate,workspace+w.gate);
-                projection(tokens,cfg.dim,cfg.heads,z,parameters+a.dt_proj,workspace+w.dt);
-                projection(tokens,cfg.dim,cfg.heads,z,parameters+a.beta,workspace+w.beta_logit);
+                projection(rows,cfg.dim,cfg.q_width(),z,parameters+a.q,workspace+w.raw_q);
+                projection(rows,cfg.dim,cfg.q_width(),z,parameters+a.k,workspace+w.raw_k);
+                projection(rows,cfg.dim,cfg.v_width(),z,parameters+a.v,workspace+w.raw_v);
+                projection(rows,cfg.dim,cfg.v_width(),z,parameters+a.gate,workspace+w.gate);
+                projection(rows,cfg.dim,cfg.heads,z,parameters+a.dt_proj,workspace+w.dt);
+                projection(rows,cfg.dim,cfg.heads,z,parameters+a.beta,workspace+w.beta_logit);
                 continue;
             }
             if (tiled && phase==6) {
-                projection(tokens,cfg.v_width(),cfg.dim,workspace+w.mixed,parameters+a.out,output,input);
+                projection(rows,cfg.v_width(),cfg.dim,workspace+w.mixed,parameters+a.out,output,input);
                 continue;
             }
-            const std::size_t jobs=forward_jobs(phase,cfg,std::size_t(tokens));
+            const std::size_t jobs=forward_jobs(phase,cfg,std::size_t(tokens),batches);
             if (!jobs) continue;
             forward_kernel<T><<<blocks(jobs),threads_,byte_count<T>(staged),compute_>>>(
                 phase,jobs,cfg,std::size_t(tokens),parameters,input,initial_state,
-                workspace,output,final_state,staged,save_intermediates,wc);
+                workspace,output,final_state,staged,save_intermediates,wc,batches);
             checked(cudaGetLastError(),"launch GDN forward phase");
         }
     }
@@ -503,19 +545,23 @@ public:
     void backward(const Config& cfg,int tokens,const T* parameters,
                   const T* input,const T* initial_state,T* workspace,
                   const T* output_grad,const T* final_state_grad,
-                  T* input_grad,T* initial_state_grad,T* parameter_grad) override {
+                  T* input_grad,T* initial_state_grad,T* parameter_grad,std::size_t batches=1) override {
         if (tokens<0) throw std::invalid_argument("negative token count");
+        if (!batches) return;
+        const std::size_t rows=std::size_t(tokens)*batches;
         const std::size_t staged=staged_count(cfg);
         const bool tiled=use_tiled_matrices(cfg,tokens);
         const ParamLayout a(cfg);
         const int wc=selected_wy_chunk(options_,std::size_t(tokens));
-        const WorkspaceLayout w(cfg,std::size_t(tokens),true,wc);
+        planned_workspace_size(cfg,std::size_t(tokens),true,wc,batches);
+        if (batches>1) ++stats_.batched_backward_calls;
+        const WorkspaceLayout w(cfg,std::size_t(tokens),true,wc,batches);
         const std::size_t smem=std::max(properties_.sharedMemPerBlock,properties_.sharedMemPerBlockOptin);
         for (int phase=0;phase<backward_phases();++phase) {
             bool cublas_done=false;
             if (options_.gemm==GemmMode::Cublas)
                 cublas_done=cuda_compute::backward_gemm(cublas_,compute_,options_.allow_tf32,
-                    phase,cfg,std::size_t(tokens),parameters,workspace,output_grad,parameter_grad,wc);
+                    phase,cfg,std::size_t(tokens),parameters,workspace,output_grad,parameter_grad,wc,batches);
             if (cublas_done) {
                 ++stats_.cublas_phase_calls;
                 if (phase!=7) continue;
@@ -524,13 +570,13 @@ public:
                 wy_cuda::backward(compute_,cfg,std::size_t(tokens),wc,workspace+w.q,workspace+w.k,
                     workspace+w.v,workspace+w.alpha,workspace+w.beta,workspace+w.total,
                     workspace+w.d_readout,final_state_grad,workspace+w.d_q,workspace+w.d_k,
-                    workspace+w.d_v,workspace+w.d_alpha,workspace+w.d_beta,initial_state_grad,smem);
+                    workspace+w.d_v,workspace+w.d_alpha,workspace+w.d_beta,initial_state_grad,smem,batches);
                 ++stats_.wy_backward_calls;
                 continue;
             }
             if (phase==2 && options_.parallel_recurrence) {
                 if (cuda_compute::parallel_backward(compute_,cfg,std::size_t(tokens),workspace,
-                                                    final_state_grad,initial_state_grad,smem)) {
+                                                    final_state_grad,initial_state_grad,smem,batches)) {
                     ++stats_.parallel_backward_launches; continue;
                 }
                 ++stats_.recurrence_fallbacks;
@@ -538,22 +584,22 @@ public:
             const bool skip_matrices=phase==7 && (tiled || cublas_done);
             const std::size_t jobs=skip_matrices
                 ? a.q+(a.total-a.beta_bias)
-                : backward_jobs(phase,cfg,std::size_t(tokens));
+                : backward_jobs(phase,cfg,std::size_t(tokens),batches);
             if (!jobs) continue;
             backward_kernel<T><<<blocks(jobs),threads_,byte_count<T>(staged),compute_>>>(
                 phase,jobs,cfg,std::size_t(tokens),parameters,input,initial_state,workspace,
                 output_grad,final_state_grad,input_grad,initial_state_grad,parameter_grad,
-                staged,skip_matrices,wc);
+                staged,skip_matrices,wc,batches);
             checked(cudaGetLastError(),"launch GDN backward phase");
             if (tiled && phase==7 && parameter_grad) {
                 const T* z=workspace+w.z;
-                weight_gradient(tokens,cfg.dim,cfg.q_width(),z,workspace+w.d_raw_q,parameter_grad+a.q);
-                weight_gradient(tokens,cfg.dim,cfg.q_width(),z,workspace+w.d_raw_k,parameter_grad+a.k);
-                weight_gradient(tokens,cfg.dim,cfg.v_width(),z,workspace+w.d_raw_v,parameter_grad+a.v);
-                weight_gradient(tokens,cfg.dim,cfg.v_width(),z,workspace+w.d_gate,parameter_grad+a.gate);
-                weight_gradient(tokens,cfg.v_width(),cfg.dim,workspace+w.mixed,output_grad,parameter_grad+a.out);
-                weight_gradient(tokens,cfg.dim,cfg.heads,z,workspace+w.d_dt,parameter_grad+a.dt_proj);
-                weight_gradient(tokens,cfg.dim,cfg.heads,z,workspace+w.d_beta_logit,parameter_grad+a.beta);
+                weight_gradient(rows,cfg.dim,cfg.q_width(),z,workspace+w.d_raw_q,parameter_grad+a.q);
+                weight_gradient(rows,cfg.dim,cfg.q_width(),z,workspace+w.d_raw_k,parameter_grad+a.k);
+                weight_gradient(rows,cfg.dim,cfg.v_width(),z,workspace+w.d_raw_v,parameter_grad+a.v);
+                weight_gradient(rows,cfg.dim,cfg.v_width(),z,workspace+w.d_gate,parameter_grad+a.gate);
+                weight_gradient(rows,cfg.v_width(),cfg.dim,workspace+w.mixed,output_grad,parameter_grad+a.out);
+                weight_gradient(rows,cfg.dim,cfg.heads,z,workspace+w.d_dt,parameter_grad+a.dt_proj);
+                weight_gradient(rows,cfg.dim,cfg.heads,z,workspace+w.d_beta_logit,parameter_grad+a.beta);
             }
         }
     }
@@ -572,6 +618,24 @@ public:
                                     transfer_), "checkpoint D2D copy");
         checked(cudaEventRecord(checkpoint_done_[slot], transfer_), "record checkpoint done");
         checkpoint_active_[slot] = true;
+    }
+
+    void checkpoint_rows(T* dst,std::size_t dst_stride,const T* src,std::size_t src_stride,
+                         std::size_t row_elements,std::size_t rows,int slot) override {
+        check_slot(slot);
+        if (!rows || !row_elements) return;
+        if (!options_.overlap) { copy_rows(dst,dst_stride,src,src_stride,row_elements,rows); return; }
+        if (row_elements>dst_stride || row_elements>src_stride)
+            throw std::invalid_argument("checkpoint row width exceeds pitch");
+        if (rows==1) { checkpoint(dst,src,row_elements,slot); return; }
+        if (checkpoint_active_[slot])
+            checked(cudaStreamWaitEvent(compute_,checkpoint_done_[slot],0),"checkpoint row slot reuse");
+        checked(cudaEventRecord(checkpoint_ready_[slot],compute_),"record checkpoint rows ready");
+        checked(cudaStreamWaitEvent(transfer_,checkpoint_ready_[slot],0),"checkpoint rows wait for producer");
+        if (rows && row_elements && (dst!=src || dst_stride!=src_stride))
+            copy_rows_on_stream(transfer_,dst,dst_stride,src,src_stride,row_elements,rows);
+        checked(cudaEventRecord(checkpoint_done_[slot],transfer_),"record checkpoint rows done");
+        checkpoint_active_[slot]=true;
     }
 
     void wait_checkpoint(int slot) override {
@@ -595,6 +659,24 @@ public:
                                     transfer_), "prefetch D2D copy");
         checked(cudaEventRecord(prefetch_done_[slot], transfer_), "record prefetch done");
         prefetch_active_[slot] = true;
+    }
+
+    void prefetch_rows(T* dst,std::size_t dst_stride,const T* src,std::size_t src_stride,
+                       std::size_t row_elements,std::size_t rows,int slot) override {
+        check_slot(slot);
+        if (!rows || !row_elements) return;
+        if (!options_.overlap) { copy_rows(dst,dst_stride,src,src_stride,row_elements,rows); return; }
+        if (row_elements>dst_stride || row_elements>src_stride)
+            throw std::invalid_argument("prefetch row width exceeds pitch");
+        if (rows==1) { prefetch(dst,src,row_elements,slot); return; }
+        // Protect every row in the staging tile with the same producer/reader
+        // ordering as the contiguous transfer path, using one pitched copy.
+        checked(cudaEventRecord(prefetch_ready_[slot],compute_),"record prefetch rows ready");
+        checked(cudaStreamWaitEvent(transfer_,prefetch_ready_[slot],0),"prefetch rows wait for readers");
+        if (rows && row_elements && (dst!=src || dst_stride!=src_stride))
+            copy_rows_on_stream(transfer_,dst,dst_stride,src,src_stride,row_elements,rows);
+        checked(cudaEventRecord(prefetch_done_[slot],transfer_),"record prefetch rows done");
+        prefetch_active_[slot]=true;
     }
 
     void wait_prefetch(int slot) override {

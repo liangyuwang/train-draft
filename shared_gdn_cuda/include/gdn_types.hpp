@@ -49,8 +49,10 @@ struct StateLayout {
   }
 };
 
-// One bounded sequence chunk. Forward tape and analytic-adjoint scratch share
-// this allocation; every field is initialized by its owning phase/job.
+// One bounded sequence window for B independent samples. Tokenwise fields are
+// SoA over packed [B,n,...] rows so projections can use a single B*n-row GEMM.
+// Recurrent tapes are [B,n+1,H,K,V] (or [B,2,H,K,V] for inference); adjoints
+// are [B,H,K,V]. Every field is initialized by its owning phase/job.
 // Forward-only mode keeps two state slots and omits all adjoint allocations.
 // Full token-state tape is needed only by the recurrent backward. WY appends
 // its own chunk-boundary storage and omits both token states and token errors.
@@ -61,29 +63,29 @@ struct WorkspaceLayout {
   std::size_t d_mixed, d_readout, d_gate, d_q, d_k, d_v, d_alpha, d_beta;
   std::size_t d_dt, d_beta_logit, d_A_log, d_pre_q, d_pre_k, d_pre_v;
   std::size_t d_raw_q, d_raw_k, d_raw_v, d_z, d_state, d_error, total;
-  GDN_HD WorkspaceLayout(const Config& c, std::size_t n, bool save_intermediates=true, int wy_chunk=0) {
-    const std::size_t qn=c.q_width(), vn=c.v_width(), hn=n*c.heads;
+  GDN_HD WorkspaceLayout(const Config& c, std::size_t n, bool save_intermediates=true, int wy_chunk=0, std::size_t batches=1) {
+    const std::size_t qn=c.q_width(), vn=c.v_width(), rows=n*batches, hn=rows*c.heads;
     const std::size_t sn=qn*c.value_dim;
     std::size_t o=0;
 #define GDN_FIELD(name, count) name=o; o+=(count)
-    GDN_FIELD(z,n*c.dim); GDN_FIELD(raw_q,n*qn); GDN_FIELD(raw_k,n*qn);
-    GDN_FIELD(raw_v,n*vn); GDN_FIELD(gate,n*vn); GDN_FIELD(dt,hn);
-    GDN_FIELD(beta_logit,hn); GDN_FIELD(pre_q,n*qn); GDN_FIELD(pre_k,n*qn);
-    GDN_FIELD(pre_v,n*vn); GDN_FIELD(q,n*qn); GDN_FIELD(k,n*qn);
-    GDN_FIELD(v,n*vn); GDN_FIELD(alpha,hn); GDN_FIELD(beta,hn);
-    GDN_FIELD(states,wy_chunk?0:(save_intermediates?n+1:2)*sn);
-    GDN_FIELD(error,save_intermediates && !wy_chunk?n*vn:0);
-    GDN_FIELD(readout,n*vn); GDN_FIELD(mixed,n*vn);
-    GDN_FIELD(inv_x,n); GDN_FIELD(inv_q,hn); GDN_FIELD(inv_k,hn); GDN_FIELD(inv_r,hn);
+    GDN_FIELD(z,rows*c.dim); GDN_FIELD(raw_q,rows*qn); GDN_FIELD(raw_k,rows*qn);
+    GDN_FIELD(raw_v,rows*vn); GDN_FIELD(gate,rows*vn); GDN_FIELD(dt,hn);
+    GDN_FIELD(beta_logit,hn); GDN_FIELD(pre_q,rows*qn); GDN_FIELD(pre_k,rows*qn);
+    GDN_FIELD(pre_v,rows*vn); GDN_FIELD(q,rows*qn); GDN_FIELD(k,rows*qn);
+    GDN_FIELD(v,rows*vn); GDN_FIELD(alpha,hn); GDN_FIELD(beta,hn);
+    GDN_FIELD(states,wy_chunk?0:batches*(save_intermediates?n+1:2)*sn);
+    GDN_FIELD(error,save_intermediates && !wy_chunk?rows*vn:0);
+    GDN_FIELD(readout,rows*vn); GDN_FIELD(mixed,rows*vn);
+    GDN_FIELD(inv_x,rows); GDN_FIELD(inv_q,hn); GDN_FIELD(inv_k,hn); GDN_FIELD(inv_r,hn);
 #undef GDN_FIELD
 #define GDN_FIELD(name, count) name=o; o+=(save_intermediates?(count):0)
-    GDN_FIELD(d_mixed,n*vn); GDN_FIELD(d_readout,n*vn); GDN_FIELD(d_gate,n*vn);
-    GDN_FIELD(d_q,n*qn); GDN_FIELD(d_k,n*qn); GDN_FIELD(d_v,n*vn);
+    GDN_FIELD(d_mixed,rows*vn); GDN_FIELD(d_readout,rows*vn); GDN_FIELD(d_gate,rows*vn);
+    GDN_FIELD(d_q,rows*qn); GDN_FIELD(d_k,rows*qn); GDN_FIELD(d_v,rows*vn);
     GDN_FIELD(d_alpha,hn); GDN_FIELD(d_beta,hn); GDN_FIELD(d_dt,hn);
     GDN_FIELD(d_beta_logit,hn); GDN_FIELD(d_A_log,hn);
-    GDN_FIELD(d_pre_q,n*qn); GDN_FIELD(d_pre_k,n*qn); GDN_FIELD(d_pre_v,n*vn);
-    GDN_FIELD(d_raw_q,n*qn); GDN_FIELD(d_raw_k,n*qn); GDN_FIELD(d_raw_v,n*vn);
-    GDN_FIELD(d_z,n*c.dim); GDN_FIELD(d_state,sn); GDN_FIELD(d_error,vn);
+    GDN_FIELD(d_pre_q,rows*qn); GDN_FIELD(d_pre_k,rows*qn); GDN_FIELD(d_pre_v,rows*vn);
+    GDN_FIELD(d_raw_q,rows*qn); GDN_FIELD(d_raw_k,rows*qn); GDN_FIELD(d_raw_v,rows*vn);
+    GDN_FIELD(d_z,rows*c.dim); GDN_FIELD(d_state,batches*sn); GDN_FIELD(d_error,batches*vn);
 #undef GDN_FIELD
     total=o;
   }
@@ -92,30 +94,31 @@ struct WorkspaceLayout {
 GDN_HD inline int forward_phases() { return 8; }
 GDN_HD inline int backward_phases() { return 8; }
 
-GDN_HD inline std::size_t forward_jobs(int phase, const Config& c, std::size_t n) {
-  const std::size_t qn=c.q_width(), vn=c.v_width();
+GDN_HD inline std::size_t forward_jobs(int phase, const Config& c, std::size_t n, std::size_t batches=1) {
+  const std::size_t qn=c.q_width(), vn=c.v_width(), rows=n*batches;
   switch (phase) {
-    case 0: return n;
-    case 1: return n*(2*qn+2*vn+2*c.heads);
-    case 2: return n*(2*qn+vn);
-    case 3: return n*c.heads;
-    case 4: return c.heads;
-    case 5: return n*c.heads;
-    case 6: return n*c.dim;
-    case 7: return std::size_t(c.conv_size-1)*(2*qn+vn);
+    case 0: return rows;
+    case 1: return rows*(2*qn+2*vn+2*c.heads);
+    case 2: return rows*(2*qn+vn);
+    case 3: return rows*c.heads;
+    case 4: return batches*c.heads;
+    case 5: return rows*c.heads;
+    case 6: return rows*c.dim;
+    case 7: return batches*std::size_t(c.conv_size-1)*(2*qn+vn);
     default: return 0;
   }
 }
 
-GDN_HD inline std::size_t backward_jobs(int phase, const Config& c, std::size_t n) {
+GDN_HD inline std::size_t backward_jobs(int phase, const Config& c, std::size_t n, std::size_t batches=1) {
+  const std::size_t rows=n*batches;
   switch (phase) {
-    case 0: return n*c.v_width();
-    case 1: return n*c.heads;
-    case 2: return c.heads;
-    case 3: return n*c.heads;
-    case 4: return (n+c.conv_size-1)*(2*c.q_width()+c.v_width());
-    case 5: return n*c.dim;
-    case 6: return n;
+    case 0: return rows*c.v_width();
+    case 1: return rows*c.heads;
+    case 2: return batches*c.heads;
+    case 3: return rows*c.heads;
+    case 4: return batches*(n+c.conv_size-1)*(2*c.q_width()+c.v_width());
+    case 5: return rows*c.dim;
+    case 6: return rows;
     case 7: return ParamLayout(c).total;
     default: return 0;
   }

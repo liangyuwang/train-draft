@@ -35,9 +35,16 @@ _BACKEND_DEFAULTS = dict(
 )
 
 
-def cache_shape(cfg):
-    return (cfg.loops, cfg.heads*cfg.key_dim*cfg.value_dim +
-            (cfg.conv_size-1)*cfg.heads*(2*cfg.key_dim+cfg.value_dim))
+def cache_shape(cfg, batch_size=None):
+    """Flat per-loop state, with an explicit batch axis only when requested."""
+    state = (cfg.heads*cfg.key_dim*cfg.value_dim +
+             (cfg.conv_size-1)*cfg.heads*(2*cfg.key_dim+cfg.value_dim))
+    if batch_size is None:
+        return (cfg.loops, state)
+    batch_size = operator.index(batch_size)
+    if not 0 <= batch_size <= 2**31-1:
+        raise ValueError("batch_size must be a nonnegative int32")
+    return (cfg.loops, batch_size, state)
 
 
 def parameter_count(cfg):
@@ -69,7 +76,7 @@ def load_extension():
             "python -m shared_gdn_cuda.torch.build with existing PyTorch/CUDA/setuptools. "
             "No dependency is downloaded automatically."
         ) from exc
-    if getattr(extension, "binding_api_version", lambda: 0)() != 3:
+    if getattr(extension, "binding_api_version", lambda: 0)() != 4:
         raise RuntimeError(
             "The installed native GDN extension is stale. Rebuild with "
             "python -m shared_gdn_cuda.torch.build using existing dependencies."
@@ -123,6 +130,13 @@ def _window_schedule(chunk_size, window_size, state_stride):
     if not 0 <= window_size <= 2**31-1:
         raise ValueError("window_size must be a nonnegative int32 (0 uses chunk_size)")
     return window_size or chunk_size, state_stride
+
+
+def _batch_schedule(batch_tile):
+    batch_tile = operator.index(batch_tile)
+    if not 0 <= batch_tile <= 2**31-1:
+        raise ValueError("batch_tile must be a nonnegative int32 (0 processes all samples)")
+    return batch_tile
 
 
 def _parameter_version(params):
@@ -202,15 +216,15 @@ def _session_handle(session, params, options):
 
 class _NativeGDN(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, params, initial, cfg, chunk_size, state_stride, options, session):
+    def forward(ctx, x, params, initial, cfg, chunk_size, state_stride, options, session, batch_tile):
         handle = _session_handle(session, params, options)
         y, final, hidden, checkpoints = load_extension().forward(
             x, params, initial, _config(cfg), cfg.norm_epsilon,
-            chunk_size, state_stride, True, options, _parameter_version(params), handle)
+            chunk_size, state_stride, True, options, _parameter_version(params), handle, batch_tile)
         # Version checks cover original inputs even when values were taped. The
         # retained session lets forward/backward share weights, handles and pools.
         ctx.save_for_backward(x, params, initial, hidden, checkpoints)
-        ctx.options = (cfg, chunk_size, state_stride, options, session)
+        ctx.options = (cfg, chunk_size, state_stride, options, session, batch_tile)
         ctx.set_materialize_grads(False)
         return y, final
 
@@ -218,7 +232,7 @@ class _NativeGDN(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, dy, dfinal):
         x, params, initial, hidden, checkpoints = ctx.saved_tensors
-        cfg, chunk_size, state_stride, options, session = ctx.options
+        cfg, chunk_size, state_stride, options, session, batch_tile = ctx.options
         if dy is None:
             dy = torch.zeros_like(x)
         if dfinal is None:
@@ -226,11 +240,11 @@ class _NativeGDN(torch.autograd.Function):
         dx, dp, di = load_extension().backward(
             params, hidden, checkpoints, dy.contiguous(), dfinal.contiguous(),
             _config(cfg), cfg.norm_epsilon, chunk_size, state_stride,
-            options, _parameter_version(params), _session_handle(session, params, options))
+            options, _parameter_version(params), _session_handle(session, params, options), batch_tile)
         return (dx if ctx.needs_input_grad[0] else None,
                 dp if ctx.needs_input_grad[1] else None,
                 di if ctx.needs_input_grad[2] else None,
-                None, None, None, None, None)
+                None, None, None, None, None, None)
 
 
 def native_forward(x, params, cfg, initial=None, *, chunk_size=64, window_size=0, state_stride=1,
@@ -238,8 +252,15 @@ def native_forward(x, params, cfg, initial=None, *, chunk_size=64, window_size=0
                    stage_weights=None, gemm=None, parallel_recurrence=None,
                    allow_tf32=None, l2_fraction=None, l2_window_bytes=None,
                    l2_offset_bytes=None, recurrence=None, wy_chunk_size=None,
-                   wy_min_tokens=None, session=None):
-    """Return output[N,D] and per-loop cache[L,S], with gradients through both.
+                   wy_min_tokens=None, session=None, batch_tile=0):
+    """Return output shaped like x and per-loop caches, with gradients through both.
+
+    Inputs may be [T,D] with cache [L,S], or [B,T,D] with cache [L,B,S].
+    Samples have independent recurrent/convolution states and share parameters;
+    parameter gradients sum over all samples. Explicit B=1 uses the legacy path.
+    batch_tile=0 computes all samples together; a positive value bounds the
+    active group and its scratch space. Groups are dense and have equal length;
+    padding tokens are real tokens, not an implicit mask.
 
     window_size>0 selects a finite outer window, processed through every loop
     before advancing to the next window; 0 uses legacy chunk_size. WY microchunks
@@ -253,8 +274,11 @@ def native_forward(x, params, cfg, initial=None, *, chunk_size=64, window_size=0
     no_grad()/inference_mode() avoids a tape. WY uses full FP32/FP64 arithmetic
     for its input dtype even if allow_tf32 enables TF32 projection GEMMs.
     """
-    if x.ndim != 2 or x.shape[1] != cfg.dim:
-        raise ValueError("x must have shape [tokens, hidden_dim]")
+    if x.ndim not in (2, 3) or x.shape[-1] != cfg.dim:
+        raise ValueError("x must have shape [tokens, hidden_dim] or [batch, tokens, hidden_dim]")
+    batched = x.ndim == 3
+    expected_cache = cache_shape(cfg, x.shape[0] if batched else None)
+    batch_tile = _batch_schedule(batch_tile)
     if not x.is_cuda or x.dtype not in (torch.float32, torch.float64):
         raise ValueError("native GDN needs CUDA FP32/FP64 tensors (BF16 is not implemented)")
     if params.ndim != 1 or params.numel() != parameter_count(cfg):
@@ -271,17 +295,24 @@ def native_forward(x, params, cfg, initial=None, *, chunk_size=64, window_size=0
         l2_offset_bytes=l2_offset_bytes, recurrence=recurrence, wy_chunk_size=wy_chunk_size,
         wy_min_tokens=wy_min_tokens), None if session is None else session.options)
     if initial is None:
-        initial = torch.zeros(cache_shape(cfg), device=x.device, dtype=x.dtype)
-    if tuple(initial.shape) != cache_shape(cfg) or initial.device != x.device or initial.dtype != x.dtype:
-        raise ValueError("initial cache must match [loops, state_size], device and dtype")
+        initial = torch.zeros(expected_cache, device=x.device, dtype=x.dtype)
+    if tuple(initial.shape) != expected_cache or initial.device != x.device or initial.dtype != x.dtype:
+        raise ValueError("initial cache must match " + str(expected_cache) + ", device and dtype")
+    # Preserve the established singleton launch/scratch path without copying;
+    # autograd propagates through these views back to the explicit batch axes.
+    singleton = batched and x.shape[0] == 1
+    if singleton:
+        x, initial = x.squeeze(0), initial.squeeze(1)
     x, params, initial = x.contiguous(), params.contiguous(), initial.contiguous()
     handle = _session_handle(session, params, options)
     if torch.is_grad_enabled() and any(t.requires_grad for t in (x, params, initial)):
-        return _NativeGDN.apply(x, params, initial, cfg, effective_window, state_stride, options, session)
-    y, cache, _, _ = load_extension().forward(
-        x, params, initial, _config(cfg), cfg.norm_epsilon,
-        effective_window, state_stride, False, options, _parameter_version(params), handle)
-    return y, cache
+        y, cache = _NativeGDN.apply(x, params, initial, cfg, effective_window,
+                                   state_stride, options, session, batch_tile)
+    else:
+        y, cache, _, _ = load_extension().forward(
+            x, params, initial, _config(cfg), cfg.norm_epsilon,
+            effective_window, state_stride, False, options, _parameter_version(params), handle, batch_tile)
+    return (y.unsqueeze(0), cache.unsqueeze(1)) if singleton else (y, cache)
 
 
 class SharedGDN(torch.nn.Module):
@@ -299,11 +330,12 @@ class SharedGDN(torch.nn.Module):
                  prewarm_weights=True, stage_weights=False, gemm="cublas",
                  parallel_recurrence=True, allow_tf32=False, l2_fraction=0.5,
                  l2_window_bytes=0, l2_offset_bytes=0, recurrence="auto",
-                 wy_chunk_size=32, wy_min_tokens=256):
+                 wy_chunk_size=32, wy_min_tokens=256, batch_tile=0):
         super().__init__()
         self.cfg = cfg or Config()
         self.weight = torch.nn.Parameter(make_flat_parameters(self.cfg, device, dtype, seed))
-        self.options = dict(chunk_size=chunk_size, window_size=window_size, state_stride=state_stride, **_backend_options(dict(
+        self.options = dict(chunk_size=chunk_size, window_size=window_size, state_stride=state_stride,
+                            batch_tile=_batch_schedule(batch_tile), **_backend_options(dict(
             overlap=overlap, cache_weights=cache_weights, prewarm_weights=prewarm_weights,
             stage_weights=stage_weights, gemm=gemm, parallel_recurrence=parallel_recurrence,
             allow_tf32=allow_tf32, l2_fraction=l2_fraction, l2_window_bytes=l2_window_bytes,
@@ -335,6 +367,6 @@ class SharedGDN(torch.nn.Module):
             scope.close()
 
     def decode(self, x, cache=None, **options):
-        if x.shape[0] != 1:
-            raise ValueError("decode expects exactly one token; batch requests are not implemented")
+        if x.ndim not in (2, 3) or x.shape[-2] != 1:
+            raise ValueError("decode expects [1, hidden_dim] or [batch, 1, hidden_dim]")
         return self.forward(x, cache, **(options | {"chunk_size": 1, "window_size": 1}))

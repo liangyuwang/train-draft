@@ -42,6 +42,8 @@ def main(argv=None):
     parser.add_argument("--phase", choices=("prefill", "backward", "forward_backward", "decode"), default="prefill")
     parser.add_argument("--length", type=int, default=2048, help="prefill/training length; decode prompt length")
     parser.add_argument("--decode-steps", type=int, default=8)
+    parser.add_argument("--batch-size", type=int, default=1)
+    parser.add_argument("--batch-tile", type=int, default=0)
     parser.add_argument("--dim", type=int, default=128)
     parser.add_argument("--heads", type=int, default=2)
     parser.add_argument("--key-dim", type=int, default=64)
@@ -72,10 +74,10 @@ def main(argv=None):
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--report", type=Path)
     args = parser.parse_args(argv)
-    positive = (args.length, args.decode_steps, args.dim, args.heads, args.key_dim,
+    positive = (args.batch_size, args.length, args.decode_steps, args.dim, args.heads, args.key_dim,
                 args.value_dim, args.loops, args.conv_size, args.chunk_size,
                 args.state_stride, args.repeats, args.wy_min_tokens)
-    if min(positive) < 1 or args.warmup < 0 or args.window_size < 0:
+    if min(positive) < 1 or args.warmup < 0 or args.window_size < 0 or args.batch_tile < 0:
         parser.error("dimensions, lengths, chunks, stride and repeats must be positive; warmup nonnegative")
     if (not math.isfinite(args.l2_fraction) or not 0 < args.l2_fraction <= 1 or
             min(args.l2_window_bytes, args.l2_offset_bytes) < 0 or args.l2_offset_bytes % 4):
@@ -126,11 +128,15 @@ def main(argv=None):
         training = args.phase in ("backward", "forward_backward")
         rng = torch.Generator(device=device).manual_seed(args.seed)
         params = make_flat_parameters(cfg, device=device, dtype=dtype, seed=args.seed).requires_grad_(training)
-        x = (torch.randn((args.length, cfg.dim), device=device, dtype=dtype, generator=rng)*.3).requires_grad_(training)
-        initial = torch.zeros(cache_shape(cfg), device=device, dtype=dtype, requires_grad=training)
+        xshape = (args.length,cfg.dim) if args.batch_size == 1 else (args.batch_size,args.length,cfg.dim)
+        cshape = cache_shape(cfg) if args.batch_size == 1 else cache_shape(cfg,args.batch_size)
+        x = (torch.randn(xshape, device=device, dtype=dtype, generator=rng)*.3).requires_grad_(training)
+        initial = torch.zeros(cshape, device=device, dtype=dtype, requires_grad=training)
         dy = torch.randn(x.shape, device=device, dtype=dtype, generator=rng)*.1
         ds = torch.randn(initial.shape, device=device, dtype=dtype, generator=rng)*.05
-        decode_tokens = torch.randn((args.decode_steps, cfg.dim), device=device, dtype=dtype, generator=rng)*.3
+        dshape = (args.decode_steps,cfg.dim) if args.batch_size == 1 else (args.batch_size,args.decode_steps,cfg.dim)
+        decode_tokens = torch.randn(dshape, device=device, dtype=dtype, generator=rng)*.3
+        token_axis = 0 if args.batch_size == 1 else 1
         options = dict(recurrence=args.recurrence, wy_chunk_size=args.wy_chunk_size,
                        wy_min_tokens=args.wy_min_tokens, gemm=args.gemm, parallel_recurrence=not args.serial_recurrence,
                        allow_tf32=args.allow_tf32, cache_weights=args.cache_weights,
@@ -149,7 +155,7 @@ def main(argv=None):
                 return native_forward(input_, params, cfg, initial=state,
                                       chunk_size=1 if decode else args.chunk_size,
                                       window_size=1 if decode else args.window_size,
-                                      state_stride=args.state_stride, session=session, **options)
+                                      batch_tile=args.batch_tile, state_stride=args.state_stride, session=session, **options)
 
             def prepare():
                 if args.phase == "backward":
@@ -165,7 +171,7 @@ def main(argv=None):
                         if args.phase == "prefill":
                             return run(x, initial)
                         state = prompt_cache
-                        for token in decode_tokens.split(1):
+                        for token in decode_tokens.split(1,dim=token_axis):
                             y, state = run(token, state, True)
                         return y, state
                 return inference
@@ -174,7 +180,8 @@ def main(argv=None):
                 session = WeightCacheSession(params, **options)
                 if args.phase == "decode":
                     with torch.no_grad():
-                        _, prompt_cache = run(x, initial)
+                        prompt_output, prompt_cache = run(x, initial)
+                        del prompt_output
                 call = prepare()
                 outputs = call()
                 torch.cuda.synchronize(device)

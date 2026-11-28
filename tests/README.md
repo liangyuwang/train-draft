@@ -54,3 +54,26 @@ accuracy/FLA agreement gates, CLI validation and benchmark control flow. They
 include a 2048-element tolerance tail, near-zero references, independent forward
 and gradient budgets, invalid values, and true native failures. The adapters
 exercise report/branch behavior only; they do not validate GPU accuracy or speed.
+
+## Native batch and CUDA recurrent indexing
+
+```sh
+bash shared_gdn_cuda/build.sh batch-check
+python3 tests/check_batch_binding_schedule.py
+```
+
+The batch math suite compares one native batch call to independent single-sample
+calls, including nonzero recurrent/conv histories, full VJP, summed shared dW,
+WY/recurrent dispatch, pitched row transfers and finite differences. The batch
+binding test extracts the actual batched forward/backward scheduling functions;
+it covers empty/singleton inputs, B=16/33 decode, batch groups, window tails,
+sparse replay and overlap branches with independent CPU samples as reference.
+The combined CUDA body test (`check_wy_cuda_schedule.py`) extracts actual
+recurrent/WY forward/backward kernels and the pitched-copy fallback; it simulates
+threads/barriers on the host and covers batched grids.
+These remain host indexing/arithmetic tests, not CUDA execution or stream tests.
+
+The benchmark control-flow adapter now checks multi-B sweeps, actual batched
+FLA/native calls versus the explicitly serial control, per-sample FP64 oracle,
+non-retained FP64 tensors and correct aggregate token/step timing units. No
+GPU speed or accuracy is inferred from synthetic control-flow outputs.

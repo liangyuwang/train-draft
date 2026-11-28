@@ -37,6 +37,21 @@ class Tensor:
         self.requires_grad = False
         self.live.add(self)
 
+    @property
+    def ndim(self):
+        return len(self.shape)
+
+    def contiguous(self):
+        return self
+
+    def __getitem__(self, indices):
+        if not isinstance(indices, tuple): indices = (indices,)
+        shape = tuple(size for i, size in enumerate(self.shape)
+                      if i >= len(indices) or not isinstance(indices[i], int))
+        key = tuple(('slice', value.start, value.stop, value.step) if isinstance(value, slice) else value
+                    for value in indices)
+        return Tensor(shape, ('slice', self.signature, key), self.dtype, self.owner, self.decoded)
+
     def copy(self, dtype=None):
         return Tensor(self.shape, self.signature, dtype or self.dtype, self.owner, self.decoded)
 
@@ -56,10 +71,11 @@ class Tensor:
     def __mul__(self, scalar):
         return Tensor(self.shape, ("scaled", self.signature, scalar), self.dtype)
 
-    def split(self, size):
+    def split(self, size, dim=0):
         assert size == 1
-        return [Tensor((1,)+self.shape[1:], ("token", self.signature, index), self.dtype)
-                for index in range(self.shape[0])]
+        shape = list(self.shape); shape[dim] = 1
+        return [Tensor(shape, ("token", self.signature, index), self.dtype)
+                for index in range(self.shape[dim])]
 
 
 class Runtime:
@@ -91,7 +107,7 @@ class Runtime:
         self.module = types.ModuleType("shared_gdn_cuda.torch.module")
         self.module.native_forward = self.native
         self.module.make_flat_parameters = lambda cfg, **kw: Tensor((8,), ("parameters",kw["seed"]), kw["dtype"])
-        self.module.cache_shape = lambda cfg: (cfg.loops, 2)
+        self.module.cache_shape = lambda cfg, batch_size=None: (cfg.loops, 2) if batch_size is None else (cfg.loops, batch_size, 2)
         self.module.load_extension = lambda: None
         self.module.WeightCacheSession = self.session
         self.fla_reference = types.ModuleType("shared_gdn_cuda.torch.fla_reference")
@@ -109,25 +125,27 @@ class Runtime:
         return Tensor(shape, ("zeros", tuple(shape)), kwargs.get("dtype","float32"))
 
     @staticmethod
-    def cat(values):
-        return Tensor((sum(t.shape[0] for t in values),)+values[0].shape[1:],
-                      ("cat",tuple(t.signature for t in values)), values[0].dtype, values[0].owner, True)
+    def cat(values, dim=0):
+        shape = list(values[0].shape); shape[dim] = sum(t.shape[dim] for t in values)
+        return Tensor(shape, ("cat",tuple(t.signature for t in values)),
+                      values[0].dtype, values[0].owner, True)
 
     @staticmethod
-    def stack(values):
-        return Tensor((len(values),)+values[0].shape, ("stack",tuple(t.signature for t in values)),
-                      values[0].dtype, values[0].owner, True)
+    def stack(values, dim=0):
+        shape = list(values[0].shape); shape.insert(dim,len(values))
+        return Tensor(shape, ("stack",tuple(t.signature for t in values)),
+                      values[0].dtype, values[0].owner, any(t.decoded for t in values))
 
     def session(self, params, **options):
         return Session(options)
 
     def operation(self, owner, x, p, cfg, initial, options):
         assert x.dtype == p.dtype == initial.dtype
-        if x.shape[0] == 1:
+        if x.shape[-2] == 1:
             assert initial.owner == owner, ("decode must use its own prefill cache",owner,initial.owner)
         if owner == "oracle":
             assert options["recurrence"] == "recurrent" and options["allow_tf32"] is False
-        self.calls.append(dict(owner=owner, dtype=x.dtype, tokens=x.shape[0], x=x.signature,
+        self.calls.append(dict(owner=owner, dtype=x.dtype, tokens=x.shape[-2], batch=x.shape[0] if x.ndim == 3 else 1, x=x.signature,
                                p=p.signature, initial=initial.signature, initial_owner=initial.owner,
                                options=options.copy()))
         signature = (owner, x.signature, initial.signature)
@@ -268,6 +286,38 @@ class BenchmarkAccuracyTest(unittest.TestCase):
             self.assertIsNone(row["speedup_vs_fla"])
             self.assertFalse(row["speedup_accuracy_qualified"])
             self.assertGreater(row["raw_speed_ratio_vs_fla"],0)
+
+    def test_batch_sweep_uses_real_batch_and_untimed_serial_oracle(self):
+        runtime=Runtime("pass")
+        code,report=runtime.execute(["--batch-sizes","1","16","--batch-tile","5"])
+        self.assertEqual(code,0,report)
+        self.assertEqual({r['batch_size'] for r in report['accuracy_preflight']},{1,16})
+        self.assertEqual(len(report['results']),16)
+        batched=[r for r in runtime.calls if r['batch']==16]
+        self.assertEqual({r['owner'] for r in batched},{'native','fla'})
+        self.assertTrue(all(r['options']['batch_tile']==5 for r in batched if r['owner']=='native'))
+        oracle=[r for r in runtime.calls if r['owner']=='oracle']
+        self.assertTrue(all(r['batch']==1 for r in oracle))
+        self.assertEqual(sum(r['tokens']==2048 for r in oracle),17)
+        self.assertEqual(sum(r['tokens']==1 for r in oracle),34)
+        for row in report['results']:
+            expected=row['batch_size']*(2 if row['phase']=='decode' else 2048)
+            self.assertEqual(row['total_tokens'],expected)
+            self.assertAlmostEqual(row['tokens_per_second'],expected*1000/row['host_ms_median'])
+            if row['phase']=='decode': self.assertEqual(row['decode_step_ms'],row['host_ms_median']/2)
+        self.assertFalse(any(runtime.float64_live_at_timing))
+
+    def test_serial_batch_control_and_invalid_batch_options(self):
+        runtime=Runtime("pass")
+        code,report=runtime.execute(["--batch-size","3","--variants","native_batch_serial"])
+        self.assertEqual(code,0,report)
+        self.assertTrue(any(r['owner']=='fla' and r['batch']==3 for r in runtime.calls))
+        self.assertTrue(all(r['batch']==1 for r in runtime.calls if r['owner']=='native'))
+        self.assertTrue(all(r['options']['window_size']==2048 for r in runtime.calls if r['owner']=='native' and r['tokens']==2048))
+        for option in (["--batch-sizes","0"],["--batch-sizes","-1"],["--batch-tile","-1"]):
+            with redirect_stderr(io.StringIO()),self.assertRaises(SystemExit) as raised:
+                benchmark.parse_args(option)
+            self.assertEqual(raised.exception.code,2)
 
     def test_fp64_same_values_and_cotangents_and_not_timed(self):
         runtime=Runtime("pass"); code,report=runtime.execute(["--allow-tf32"])

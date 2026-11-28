@@ -113,3 +113,16 @@ with head/value-tile CTAs. Track each group separately before considering scan.
 wy_forward_calls/wy_backward_calls/wy_chunks in session stats confirm dispatch.
 --recurrence auto uses the configurable --wy-min-tokens cutoff, not a GPU-tuned
 performance model. One-token decode always uses the recurrent path.
+
+Dense batch profiling
+---------------------
+profile_cache accepts --batch-size B and --batch-tile BT (0 = all B).
+For example, retain identical dimensions/recurrence/cache flags and compare:
+  python -m shared_gdn_cuda.torch.profile_cache --batch-size 16 --batch-tile 0 \
+    --phase decode --length 2048 --report reports/profile_batch_decode.json
+  python -m shared_gdn_cuda.torch.profile_cache --batch-size 16 --batch-tile 4 \
+    --phase forward_backward --length 2048 --report reports/profile_batch_train.json
+Use benchmark --batch-sizes 1 16 32 for unprofiled timing. Decode step latency is
+batch-wide, while tokens/s counts B tokens per step. Batch tiling bounds local
+scratch, not the full output/activation tape. FLA comparisons use its actual B
+axis, not a Python serial loop. All GPU batch behavior remains unverified locally.

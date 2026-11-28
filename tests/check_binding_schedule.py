@@ -17,6 +17,7 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+from types import SimpleNamespace
 
 
 def extract_function(source, name):
@@ -40,7 +41,7 @@ def check_python_options(repo):
     """Execute the actual pure option/schedule helpers without importing torch."""
     tree = ast.parse((repo/"shared_gdn_cuda/torch/module.py").read_text())
     nodes = [node for node in tree.body if
-             (isinstance(node, ast.FunctionDef) and node.name in ("_backend_options", "_window_schedule")) or
+             (isinstance(node, ast.FunctionDef) and node.name in ("_backend_options", "_window_schedule", "_batch_schedule", "cache_shape")) or
              (isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "_BACKEND_DEFAULTS" for t in node.targets))]
     namespace = {"math": math, "operator": operator}
     exec(compile(ast.Module(body=nodes, type_ignores=[]), "module.py option helpers", "exec"), namespace)
@@ -67,7 +68,23 @@ def check_python_options(repo):
             cases += 1
         else:
             raise AssertionError("invalid window schedule accepted: " + str(invalid))
-    print("Pure Python window/backend option checks: " + str(cases), flush=True)
+    batch = namespace["_batch_schedule"]
+    cache = namespace["cache_shape"]
+    cfg = SimpleNamespace(loops=3, heads=2, key_dim=4, value_dim=5, conv_size=3)
+    assert cache(cfg) == (3, 92)
+    assert cache(cfg, 0) == (3, 0, 92)
+    assert cache(cfg, 16) == (3, 16, 92)
+    assert batch(0) == 0 and batch(1) == 1 and batch(16) == 16
+    cases += 6
+    for invalid in (-1, 2**31, 1.5):
+        for helper in (batch, lambda value: cache(cfg, value)):
+            try:
+                helper(invalid)
+            except (TypeError, ValueError):
+                cases += 1
+            else:
+                raise AssertionError("invalid batch size/capacity accepted: " + str(invalid))
+    print("Pure Python window/batch/backend option checks: " + str(cases), flush=True)
 
 
 def main(argv=None):

@@ -66,7 +66,7 @@ All WY inputs, intermediate products, solves, boundary states and gradients use 
 
 ## Validation and real-GPU commands
 
-Build the new ABI 3 extension explicitly with existing dependencies:
+Build the ABI 4 extension explicitly with existing dependencies:
 
 ```bash
 python -m shared_gdn_cuda.torch.build --arch 12.0 --force
@@ -112,3 +112,10 @@ are promoted from the exact same FP32 fixture values; FP64 is never a timed
 competitor. Oracle results are released before timing. The oracle is native
 recurrence, so FLA disagreement still needs semantic review. This benchmark fix
 does not change `test_wy` or the strict FLA accuracy suites' acceptance rules.
+
+Batch execution preserves this WY math. The full-module API accepts [B,T,D]
+and cache [L,B,S]; each active batch group has an independent WY scratch
+partition per sample, with B folded only into the projection GEMM rows and
+CUDA task grids. batch_tile bounds active samples; window_size still bounds
+each sample's token window. Parameter gradients sum into the shared buffer.
+For batch tests, timing units and remaining GPU validation, see the root README.

@@ -23,10 +23,23 @@ inline unsigned blocks(std::size_t jobs,unsigned threads=128) {
 // Each stage has independent deterministic owners. Kernel boundaries provide
 // the global dependencies; no global spin barrier or atomic gradient reduction.
 template<int Stage,class T> __global__ void local_stage(
-    std::size_t jobs,wy::Shape s,wy::Inputs<T> in,T* work,
-    T* output,const T* dout,wy::Gradients<T> grads) {
-    for (std::size_t job=std::size_t(blockIdx.x)*blockDim.x+threadIdx.x;
-         job<jobs;job+=std::size_t(blockDim.x)*gridDim.x) {
+    std::size_t jobs,wy::Shape s,wy::Inputs<T> all_in,T* all_work,
+    T* all_output,const T* all_dout,wy::Gradients<T> all_grads,
+    std::size_t batches,std::size_t work_stride) {
+    const std::size_t rows=s.n*s.h;
+    for (std::size_t global=std::size_t(blockIdx.x)*blockDim.x+threadIdx.x;
+         global<jobs*batches;global+=std::size_t(blockDim.x)*gridDim.x) {
+        const std::size_t sample=batches==1?0:global/jobs,job=batches==1?global:global%jobs;
+        const std::size_t qoff=sample*rows*s.k,voff=sample*rows*s.v,hoff=sample*rows;
+        const wy::Inputs<T> in{all_in.q?all_in.q+qoff:nullptr,all_in.k?all_in.k+qoff:nullptr,
+            all_in.v?all_in.v+voff:nullptr,all_in.alpha?all_in.alpha+hoff:nullptr,
+            all_in.beta?all_in.beta+hoff:nullptr};
+        T* work=all_work+sample*work_stride;
+        T* output=all_output?all_output+voff:nullptr;
+        const T* dout=all_dout?all_dout+voff:nullptr;
+        const wy::Gradients<T> grads{all_grads.dq?all_grads.dq+qoff:nullptr,
+            all_grads.dk?all_grads.dk+qoff:nullptr,all_grads.dv?all_grads.dv+voff:nullptr,
+            all_grads.dalpha?all_grads.dalpha+hoff:nullptr,all_grads.dbeta?all_grads.dbeta+hoff:nullptr};
         if constexpr (Stage==0) wy::prepare_matrix_job(job,s,in,work,false);
         else if constexpr (Stage==1) wy::solve_feature_job(job,s,in,work,false);
         else if constexpr (Stage==2) wy::output_job(job,s,in,work,output,false);
@@ -40,25 +53,33 @@ template<int Stage,class T> __global__ void local_stage(
 }
 
 template<int Stage,class T> inline void local(cudaStream_t stream,std::size_t jobs,
-    const wy::Shape& s,const wy::Inputs<T>& in,T* work,T* output=nullptr,
-    const T* dout=nullptr,const wy::Gradients<T>& grads={}) {
-    if (!jobs) return;
-    local_stage<Stage,T><<<blocks(jobs),128,0,stream>>>(jobs,s,in,work,output,dout,grads);
+    const wy::Shape& s,const wy::Inputs<T>& in,T* work,std::size_t batches,std::size_t work_stride,
+    T* output=nullptr,const T* dout=nullptr,const wy::Gradients<T>& grads={}) {
+    if (!jobs || !batches) return;
+    local_stage<Stage,T><<<blocks(jobs*batches),128,0,stream>>>(jobs,s,in,work,output,dout,grads,batches,work_stride);
     cuda_compute::cuda_check(cudaGetLastError(),"launch GDN WY local stage");
 }
 
-// One CTA per head/value tile advances chunk boundaries, not individual token
+// One CTA per sample/head/value tile advances chunk boundaries, not individual token
 // recurrences. CxV U and KxV S operations are cooperatively distributed over
 // all threads; both the live state and the current U tile stay in shared memory.
 template<class T> __global__ void forward_state_kernel(wy::Shape s,
-    wy::Inputs<T> in,T* work,const T* initial,T* final_state,int tile) {
+    wy::Inputs<T> all_in,T* all_work,const T* all_initial,T* all_final,int tile,
+    std::size_t batches,std::size_t work_stride,std::size_t state_stride) {
     extern __shared__ double storage[];
     T* live=reinterpret_cast<T*>(storage);
     T* residual=live+s.k*std::size_t(tile);
     const wy::Layout a(s,false);
     const std::size_t nv=(s.v+std::size_t(tile)-1)/std::size_t(tile);
-    for (std::size_t part=blockIdx.x;part<s.h*nv;part+=gridDim.x) {
-        const std::size_t h=part/nv,vstart=(part%nv)*std::size_t(tile);
+    const std::size_t rows=s.n*s.h;
+    for (std::size_t part=blockIdx.x;part<batches*s.h*nv;part+=gridDim.x) {
+        const std::size_t sample=part/(s.h*nv),h=(part/nv)%s.h,vstart=(part%nv)*std::size_t(tile);
+        const wy::Inputs<T> in{all_in.q?all_in.q+sample*rows*s.k:nullptr,
+            all_in.k?all_in.k+sample*rows*s.k:nullptr,all_in.v?all_in.v+sample*rows*s.v:nullptr,
+            all_in.alpha?all_in.alpha+sample*rows:nullptr,all_in.beta?all_in.beta+sample*rows:nullptr};
+        T* work=all_work+sample*work_stride;
+        const T* initial=all_initial?all_initial+sample*state_stride:nullptr;
+        T* final_state=all_final?all_final+sample*state_stride:nullptr;
         for (std::size_t at=threadIdx.x;at<s.k*std::size_t(tile);at+=blockDim.x) {
             const std::size_t ki=at/std::size_t(tile),vj=vstart+at%std::size_t(tile);
             const T value=vj<s.v && initial?initial[s.state(0,h,ki,vj)]:T(0);
@@ -108,14 +129,23 @@ template<class T> __global__ void forward_state_kernel(wy::Shape s,
 // Only boundary dS is saved. Every value column has an independent solve; its
 // result R is subsequently used by parallel, local analytic q/k/v/gate VJPs.
 template<class T> __global__ void backward_state_kernel(wy::Shape s,
-    wy::Inputs<T> in,T* work,const T* dout,const T* dfinal,T* dinitial,int tile) {
+    wy::Inputs<T> all_in,T* all_work,const T* all_dout,const T* all_dfinal,T* all_dinitial,int tile,
+    std::size_t batches,std::size_t work_stride,std::size_t state_stride) {
     extern __shared__ double storage[];
     T* live=reinterpret_cast<T*>(storage);
     T* rhs=live+s.k*std::size_t(tile);
     const wy::Layout a(s,true);
     const std::size_t nv=(s.v+std::size_t(tile)-1)/std::size_t(tile);
-    for (std::size_t part=blockIdx.x;part<s.h*nv;part+=gridDim.x) {
-        const std::size_t h=part/nv,vstart=(part%nv)*std::size_t(tile);
+    const std::size_t rows=s.n*s.h;
+    for (std::size_t part=blockIdx.x;part<batches*s.h*nv;part+=gridDim.x) {
+        const std::size_t sample=part/(s.h*nv),h=(part/nv)%s.h,vstart=(part%nv)*std::size_t(tile);
+        const wy::Inputs<T> in{all_in.q?all_in.q+sample*rows*s.k:nullptr,
+            all_in.k?all_in.k+sample*rows*s.k:nullptr,all_in.v?all_in.v+sample*rows*s.v:nullptr,
+            all_in.alpha?all_in.alpha+sample*rows:nullptr,all_in.beta?all_in.beta+sample*rows:nullptr};
+        T* work=all_work+sample*work_stride;
+        const T* dout=all_dout?all_dout+sample*rows*s.v:nullptr;
+        const T* dfinal=all_dfinal?all_dfinal+sample*state_stride:nullptr;
+        T* dinitial=all_dinitial?all_dinitial+sample*state_stride:nullptr;
         for (std::size_t at=threadIdx.x;at<s.k*std::size_t(tile);at+=blockDim.x) {
             const std::size_t ki=at/std::size_t(tile),vj=vstart+at%std::size_t(tile);
             const T value=vj<s.v && dfinal?dfinal[s.state(0,h,ki,vj)]:T(0);
@@ -190,28 +220,31 @@ inline int value_tile(const wy::Shape& s,std::size_t max_shared,std::size_t scal
 
 template<class T> inline void forward(cudaStream_t stream,const Config& c,std::size_t n,int microchunk,
     const T* q,const T* k,const T* v,const T* alpha,const T* beta,const T* initial,
-    T* work,T* output,T* final_state,bool training,std::size_t max_shared) {
-    (void)training; // common WY offsets do not change between forward/training
+    T* work,T* output,T* final_state,bool training,std::size_t max_shared,std::size_t batches=1) {
+    if (!batches) return;
     const auto s=shape(c,n,microchunk);
+    const std::size_t work_stride=wy::Layout(s,training).total,state_stride=StateLayout(c).total;
     const wy::Inputs<T> in{q,k,v,alpha,beta};
     const std::size_t pairs=wy::matrix_jobs(s);
-    local<0>(stream,pairs,s,in,work);
-    local<1>(stream,wy::solve_jobs(s),s,in,work);
+    local<0>(stream,pairs,s,in,work,batches,work_stride);
+    local<1>(stream,wy::solve_jobs(s),s,in,work,batches,work_stride);
     const int tile=value_tile(s,max_shared,sizeof(T));
     const std::size_t bytes=(s.k+s.c)*std::size_t(tile)*sizeof(T);
     if (bytes>48*1024)
         cuda_compute::cuda_check(cudaFuncSetAttribute(forward_state_kernel<T>,
             cudaFuncAttributeMaxDynamicSharedMemorySize,int(bytes)),"opt in WY forward shared memory");
-    const unsigned grid=unsigned(std::min<std::size_t>(65535,s.h*((s.v+tile-1)/tile)));
-    forward_state_kernel<T><<<grid,128,bytes,stream>>>(s,in,work,initial,final_state,tile);
+    const unsigned grid=unsigned(std::min<std::size_t>(65535,batches*s.h*((s.v+tile-1)/tile)));
+    forward_state_kernel<T><<<grid,128,bytes,stream>>>(s,in,work,initial,final_state,tile,batches,work_stride,state_stride);
     cuda_compute::cuda_check(cudaGetLastError(),"launch GDN WY boundary forward");
-    local<2>(stream,wy::output_jobs(s),s,in,work,output);
+    local<2>(stream,wy::output_jobs(s),s,in,work,batches,work_stride,output);
 }
 
 template<class T> inline void backward(cudaStream_t stream,const Config& c,std::size_t n,int microchunk,
     const T* q,const T* k,const T* v,const T* alpha,const T* beta,T* work,const T* dout,
-    const T* dfinal,T* dq,T* dk,T* dv,T* dalpha,T* dbeta,T* dinitial,std::size_t max_shared) {
+    const T* dfinal,T* dq,T* dk,T* dv,T* dalpha,T* dbeta,T* dinitial,std::size_t max_shared,std::size_t batches=1) {
+    if (!batches) return;
     const auto s=shape(c,n,microchunk);
+    const std::size_t work_stride=wy::Layout(s,true).total,state_stride=StateLayout(c).total;
     const wy::Inputs<T> in{q,k,v,alpha,beta};
     const wy::Gradients<T> grads{dq,dk,dv,dalpha,dbeta};
     const int tile=value_tile(s,max_shared,sizeof(T));
@@ -219,16 +252,16 @@ template<class T> inline void backward(cudaStream_t stream,const Config& c,std::
     if (bytes>48*1024)
         cuda_compute::cuda_check(cudaFuncSetAttribute(backward_state_kernel<T>,
             cudaFuncAttributeMaxDynamicSharedMemorySize,int(bytes)),"opt in WY backward shared memory");
-    const unsigned grid=unsigned(std::min<std::size_t>(65535,s.h*((s.v+tile-1)/tile)));
-    backward_state_kernel<T><<<grid,128,bytes,stream>>>(s,in,work,dout,dfinal,dinitial,tile);
+    const unsigned grid=unsigned(std::min<std::size_t>(65535,batches*s.h*((s.v+tile-1)/tile)));
+    backward_state_kernel<T><<<grid,128,bytes,stream>>>(s,in,work,dout,dfinal,dinitial,tile,batches,work_stride,state_stride);
     cuda_compute::cuda_check(cudaGetLastError(),"launch GDN WY boundary backward");
     const std::size_t pairs=wy::matrix_jobs(s);
-    local<3>(stream,pairs,s,in,work,static_cast<T*>(nullptr),dout,grads);
-    local<4>(stream,wy::state_product_jobs(s),s,in,work,static_cast<T*>(nullptr),dout,grads);
-    local<5>(stream,pairs,s,in,work,static_cast<T*>(nullptr),dout,grads);
-    local<6>(stream,wy::local_gradient_jobs(s),s,in,work,static_cast<T*>(nullptr),dout,grads);
-    local<7>(stream,wy::product_vjp_jobs(s),s,in,work,static_cast<T*>(nullptr),dout,grads);
-    local<8>(stream,n*s.h,s,in,work,static_cast<T*>(nullptr),dout,grads);
+    local<3>(stream,pairs,s,in,work,batches,work_stride,static_cast<T*>(nullptr),dout,grads);
+    local<4>(stream,wy::state_product_jobs(s),s,in,work,batches,work_stride,static_cast<T*>(nullptr),dout,grads);
+    local<5>(stream,pairs,s,in,work,batches,work_stride,static_cast<T*>(nullptr),dout,grads);
+    local<6>(stream,wy::local_gradient_jobs(s),s,in,work,batches,work_stride,static_cast<T*>(nullptr),dout,grads);
+    local<7>(stream,wy::product_vjp_jobs(s),s,in,work,batches,work_stride,static_cast<T*>(nullptr),dout,grads);
+    local<8>(stream,n*s.h,s,in,work,batches,work_stride,static_cast<T*>(nullptr),dout,grads);
 }
 
 } } // namespace gdn::wy_cuda

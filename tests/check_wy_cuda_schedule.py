@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host-thread check of the actual CUDA WY local and boundary kernel bodies.
+"""Host-thread check of the actual CUDA WY and recurrent kernel bodies, including batch strides.
 
 No CUDA/PyTorch/compiler installation occurs. Tests shared-memory indexing and
 CTA barriers against the host WY math; does NOT compile CUDA, run a GPU, prove
@@ -42,6 +42,7 @@ def main(argv=None):
     if not compiler or shutil.which(compiler[0]) is None:
         parser.exit(2, "Existing C++17 compiler required; nothing installed.\n")
     source = (root/"shared_gdn_cuda/include/gdn_wy_cuda.cuh").read_text()
+    recurrent = (root/"shared_gdn_cuda/include/gdn_cuda_compute.cuh").read_text()
     adapter = (root/"tests/fixtures/wy_cuda_schedule_adapter.cpp").read_text()
     for marker, name in (("// @WY_LOCAL_KERNEL@", "local_stage"),
                          ("// @WY_FORWARD_KERNEL@", "forward_state_kernel"),
@@ -49,6 +50,13 @@ def main(argv=None):
         if adapter.count(marker) != 1:
             raise RuntimeError("invalid adapter marker " + marker)
         adapter = adapter.replace(marker, extract(source, name))
+    for marker, name in (("// @RECURRENT_FORWARD_KERNEL@", "recurrence_forward_kernel"),
+                         ("// @RECURRENT_BACKWARD_KERNEL@", "recurrence_backward_kernel")):
+        if adapter.count(marker) != 1:
+            raise RuntimeError("invalid adapter marker " + marker)
+        adapter = adapter.replace(marker, extract(recurrent, name))
+    copy_source = (root/"shared_gdn_cuda/src/backend_cuda.cu").read_text()
+    adapter = adapter.replace("// @ROW_COPY_KERNEL@", extract(copy_source, "copy_rows_kernel"))
     with tempfile.TemporaryDirectory(prefix="gdn-wy-cuda-schedule-") as directory:
         directory = Path(directory)
         unit, binary = directory/"schedule.cpp", directory/"schedule"

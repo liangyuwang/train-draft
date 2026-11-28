@@ -264,8 +264,58 @@ def _loop(torch, functional, function, x, weights, cfg, initial, chunk_size, dec
     return x, torch.stack(final)
 
 
+
+def _batch_state_parts(rows, cfg):
+    b, h, k, v = rows.shape[0], cfg.heads, cfg.key_dim, cfg.value_dim
+    past, start, histories = cfg.conv_size-1, h*k*v, []
+    for width in (h*k, h*k, h*v):
+        histories.append(rows[:, start:start+past*width].reshape(b, past, width))
+        start += past*width
+    return rows[:, :h*k*v].reshape(b, h, k, v), histories
+
+
+def _batch_shortconv(torch, functional, raw, history, weights):
+    past = history.shape[1]
+    complete = torch.cat((history, raw), dim=1)
+    convolved = functional.conv1d(complete.transpose(1, 2), weights.unsqueeze(1),
+                                  groups=raw.shape[2])
+    activated = functional.silu(convolved.transpose(1, 2)).contiguous()
+    following = complete[:, -past:] if past else complete[:, :0]
+    return activated, following
+
+
+def _batch_loop(torch, functional, function, x, weights, cfg, initial, chunk_size, decode):
+    # Native B axis in each official operator call, never a Python loop over B.
+    b, n, h, k, v = x.shape[0], x.shape[1], cfg.heads, cfg.key_dim, cfg.value_dim
+    final = []
+    for loop in range(cfg.loops):
+        recurrent, histories = _batch_state_parts(initial[loop], cfg)
+        normalized = x * torch.rsqrt(x.square().mean(-1, keepdim=True)+cfg.norm_epsilon) * weights["in_norm"]
+        raw = [functional.linear(normalized, weights[name]) for name in ("q", "k", "v")]
+        projected, next_history = [], []
+        for values, history, name in zip(raw, histories, ("conv_q", "conv_k", "conv_v")):
+            convolved, following = _batch_shortconv(torch, functional, values, history, weights[name])
+            projected.append(convolved); next_history.append(following)
+        q, key, value = [values.reshape(b, n, h, dim) for values, dim in zip(projected, (k, k, v))]
+        q = (q * torch.rsqrt(q.square().sum(-1, keepdim=True)+1e-6)).contiguous()
+        key = (key * torch.rsqrt(key.square().sum(-1, keepdim=True)+1e-6)).contiguous()
+        log_decay = -weights["A_log"].exp() * functional.softplus(
+            functional.linear(normalized, weights["dt_proj"])+weights["dt_bias"], beta=1, threshold=20)
+        beta = (functional.linear(normalized, weights["beta"])+weights["beta_bias"]).sigmoid()
+        readout, last = _operator_call(function, q, key, value.contiguous(),
+                                       log_decay.contiguous(), beta.contiguous(),
+                                       recurrent, cfg, chunk_size, decode)
+        readout = readout.reshape(b, n, h, v)
+        scaled = readout * torch.rsqrt(readout.square().mean(-1, keepdim=True)+cfg.norm_epsilon) * weights["out_norm"]
+        gate = functional.silu(functional.linear(normalized, weights["gate"])).reshape(b, n, h, v)
+        x = x + functional.linear((scaled*gate).reshape(b, n, h*v), weights["out"])
+        # Public cache remains the canonical per-loop flat record. The FLA
+        # operator's contiguous initial-state packing is included in timing.
+        final.append(torch.cat([last.reshape(b, -1)]+[history.reshape(b, -1) for history in next_history],dim=-1))
+    return x, torch.stack(final)
+
 def fla_loop(x, params, cfg, initial=None, mode="chunk", chunk_size=64):
-    """FP32 CUDA [N,D]/[P]/[loops,S] -> (outputs, final cache).
+    """FP32 full module: [T,D]/[L,S] or native batch [B,T,D]/[L,B,S].
 
     ``chunk`` executes each logical loop through the official FLA chunk op.
     ``decode`` executes one token at a time with its official fused recurrent
@@ -277,29 +327,37 @@ def fla_loop(x, params, cfg, initial=None, mode="chunk", chunk_size=64):
         raise ValueError("FLA mode must be 'chunk' or 'decode'")
     if chunk_size not in (16, 32, 64):
         raise ValueError("official FLA chunk_size must be 16, 32 or 64")
-    if x.ndim != 2 or x.shape[1] != cfg.dim:
-        raise ValueError("input must have shape [tokens, cfg.dim]")
+    if x.ndim not in (2, 3) or x.shape[-1] != cfg.dim:
+        raise ValueError("input must be [tokens, dim] or [batch, tokens, dim]")
+    batched = x.ndim == 3
+    batch, tokens = (x.shape[0], x.shape[1]) if batched else (1, x.shape[0])
+    expected_cache = (cfg.loops, batch, state_size(cfg)) if batched else (cfg.loops, state_size(cfg))
     if not x.is_cuda or not params.is_cuda or x.device != params.device:
         raise ValueError("official FLA comparison requires input/parameters on the same CUDA device")
     if x.dtype != torch.float32 or params.dtype != torch.float32:
         raise ValueError("official FLA comparison is FP32; no implicit dtype conversion is performed")
     if initial is None:
-        initial = x.new_zeros((cfg.loops, state_size(cfg)))
-    if tuple(initial.shape) != (cfg.loops, state_size(cfg)) or initial.device != x.device or initial.dtype != x.dtype:
-        raise ValueError("initial cache must be FP32 [loops,S] on the input CUDA device")
+        initial = x.new_zeros(expected_cache)
+    if tuple(initial.shape) != expected_cache or initial.device != x.device or initial.dtype != x.dtype:
+        raise ValueError("initial cache must match [loops,S] or [loops,batch,S] on the input CUDA device")
     if mode == "decode" and torch.is_grad_enabled():
         raise RuntimeError("official FLA fused recurrent decode is inference only; use torch.no_grad()")
     weights = unpack_parameters(params, cfg)
-    if not x.shape[0]:
-        # There are no operator calls or token writes for an empty sequence.
+    if not batch or not tokens:
         return x + params.sum()*0, initial
+    if batched and batch == 1:
+        # Preserve the legacy B=1 shell without introducing batch packing.
+        y, cache = fla_loop(x[0], params, cfg, initial=initial[:, 0], mode=mode, chunk_size=chunk_size)
+        return y.unsqueeze(0), cache.unsqueeze(1)
+    execute = _batch_loop if batched else _loop
     if mode == "chunk":
-        return _loop(torch, functional, chunk, x, weights, cfg, initial, chunk_size, False)
+        return execute(torch, functional, chunk, x, weights, cfg, initial, chunk_size, False)
     outputs, cache = [], initial
-    for token in x.split(1, dim=0):
-        y, cache = _loop(torch, functional, recurrent, token, weights, cfg, cache, chunk_size, True)
+    token_axis = 1 if batched else 0
+    for token in x.split(1, dim=token_axis):
+        y, cache = execute(torch, functional, recurrent, token, weights, cfg, cache, chunk_size, True)
         outputs.append(y)
-    return torch.cat(outputs, dim=0), cache
+    return torch.cat(outputs, dim=token_axis), cache
 
 
 def official_rule(q, k, v, g, beta, initial=None, scale=None, mode="chunk", chunk_size=64):

@@ -41,12 +41,12 @@ template<class T> GDN_HD inline T history_value(
 template<class T> GDN_HD inline void forward_job(
     int phase, std::size_t job, const Config& c, std::size_t n,
     const T* p, const T* x, const T* si, T* w, T* y, T* so,
-    bool save_intermediates=true, int wy_chunk=0) {
-  const ParamLayout a(c); const StateLayout s(c); const WorkspaceLayout b(c,n,save_intermediates,wy_chunk);
+    bool save_intermediates=true, int wy_chunk=0, std::size_t batches=1) {
+  const ParamLayout a(c); const StateLayout s(c); const WorkspaceLayout b(c,n,save_intermediates,wy_chunk,batches);
   const std::size_t qn=c.q_width(), vn=c.v_width(), sn=qn*c.value_dim;
   const std::size_t d=c.dim, hcount=c.heads, kd=c.key_dim, vd=c.value_dim;
   const int history=c.conv_size-1;
-  if (job >= forward_jobs(phase,c,n)) return;
+  if (job >= forward_jobs(phase,c,n,batches)) return;
   if (phase == 0) {
     const std::size_t t=job;
     T sum=0;
@@ -70,7 +70,7 @@ template<class T> GDN_HD inline void forward_job(
     for (std::size_t i=0;i<d;++i) sum+=p[po+j*d+i]*w[b.z+t*d+i];
     w[wo+t*outwidth+j]=sum;
   } else if (phase == 2) {
-    const std::size_t width=2*qn+vn, t=job/width;
+    const std::size_t width=2*qn+vn, t=job/width, sample=t/n, local=t%n;
     std::size_t j=job%width, raw, pre, kernel, hoff, cw;
     if (j<qn) { raw=b.raw_q; pre=b.pre_q; kernel=a.conv_q; hoff=s.conv_q; cw=qn; }
     else if ((j-=qn)<qn) { raw=b.raw_k; pre=b.pre_k; kernel=a.conv_k; hoff=s.conv_k; cw=qn; }
@@ -78,8 +78,9 @@ template<class T> GDN_HD inline void forward_job(
     T sum=0;
     // Reverse tap order matches the existing scalar reference's accumulation.
     for (int tap=c.conv_size-1;tap>=0;--tap) {
-      const long long token=static_cast<long long>(t)-history+tap;
-      sum+=p[kernel+j*c.conv_size+tap]*history_value(w+raw,si,hoff,cw,history,token,j);
+      const long long token=static_cast<long long>(local)-history+tap;
+      sum+=p[kernel+j*c.conv_size+tap]*history_value(w+raw+sample*n*cw,
+          si?si+sample*s.total:nullptr,hoff,cw,history,token,j);
     }
     w[pre+t*cw+j]=sum;
     if (pre==b.pre_v) w[b.v+t*vn+j]=silu(sum);
@@ -100,29 +101,32 @@ template<class T> GDN_HD inline void forward_job(
     w[b.alpha+job]=::exp(-::exp(p[a.A_log+h])*softplus(w[b.dt+job]+p[a.dt_bias+h]));
     w[b.beta+job]=sigmoid(w[b.beta_logit+job]+p[a.beta_bias+h]);
   } else if (phase == 4) {
-    const std::size_t h=job, hs=h*kd*vd;
-    for (std::size_t i=0;i<kd*vd;++i) w[b.states+hs+i]=si?si[hs+i]:T(0);
+    const std::size_t sample=job/hcount,h=job%hcount,hs=h*kd*vd;
+    const std::size_t tape=sample*(save_intermediates?n+1:2)*sn,cache=sample*s.total;
+    for (std::size_t i=0;i<kd*vd;++i) w[b.states+tape+hs+i]=si?si[cache+hs+i]:T(0);
     for (std::size_t t=0;t<n;++t) {
+      const std::size_t row=sample*n+t;
       const std::size_t previous=save_intermediates?t:t%2;
       const std::size_t next=save_intermediates?t+1:(t+1)%2;
-      const T alpha=w[b.alpha+t*hcount+h], beta=w[b.beta+t*hcount+h];
+      const T alpha=w[b.alpha+row*hcount+h], beta=w[b.beta+row*hcount+h];
       for (std::size_t j=0;j<vd;++j) {
         T pred=0;
         for (std::size_t i=0;i<kd;++i)
-          pred+=w[b.k+t*qn+h*kd+i]*w[b.states+previous*sn+hs+i*vd+j];
-        const T e=w[b.v+t*vn+h*vd+j]-alpha*pred;
-        if (save_intermediates) w[b.error+t*vn+h*vd+j]=e;
+          pred+=w[b.k+row*qn+h*kd+i]*w[b.states+tape+previous*sn+hs+i*vd+j];
+        const T e=w[b.v+row*vn+h*vd+j]-alpha*pred;
+        if (save_intermediates) w[b.error+row*vn+h*vd+j]=e;
         T r=0;
         for (std::size_t i=0;i<kd;++i) {
-          const T value=alpha*w[b.states+previous*sn+hs+i*vd+j]
-            +beta*w[b.k+t*qn+h*kd+i]*e;
-          w[b.states+next*sn+hs+i*vd+j]=value;
-          r+=w[b.q+t*qn+h*kd+i]*value;
+          const T value=alpha*w[b.states+tape+previous*sn+hs+i*vd+j]
+            +beta*w[b.k+row*qn+h*kd+i]*e;
+          w[b.states+tape+next*sn+hs+i*vd+j]=value;
+          r+=w[b.q+row*qn+h*kd+i]*value;
         }
-        w[b.readout+t*vn+h*vd+j]=r;
+        w[b.readout+row*vn+h*vd+j]=r;
       }
     }
-    if (so) for (std::size_t i=0;i<kd*vd;++i) so[hs+i]=w[b.states+(save_intermediates?n:n%2)*sn+hs+i];
+    if (so) for (std::size_t i=0;i<kd*vd;++i)
+      so[cache+hs+i]=w[b.states+tape+(save_intermediates?n:n%2)*sn+hs+i];
   } else if (phase == 5) {
     const std::size_t t=job/hcount, h=job%hcount;
     T sum=0;
@@ -139,25 +143,27 @@ template<class T> GDN_HD inline void forward_job(
     for (std::size_t i=0;i<vn;++i) sum+=p[a.out+j*vn+i]*w[b.mixed+t*vn+i];
     y[job]=x[job]+sum;
   } else if (phase == 7 && so) {
-    const std::size_t width=2*qn+vn, row=job/width;
+    const std::size_t width=2*qn+vn, packed_row=job/width;
+    const std::size_t sample=packed_row/std::size_t(history),row=packed_row%std::size_t(history);
     std::size_t j=job%width, raw, hoff, cw;
     if (j<qn) { raw=b.raw_q; hoff=s.conv_q; cw=qn; }
     else if ((j-=qn)<qn) { raw=b.raw_k; hoff=s.conv_k; cw=qn; }
     else { j-=qn; raw=b.raw_v; hoff=s.conv_v; cw=vn; }
     const long long token=static_cast<long long>(n)-history+static_cast<long long>(row);
-    so[hoff+row*cw+j]=history_value(w+raw,si,hoff,cw,history,token,j);
+    so[sample*s.total+hoff+row*cw+j]=history_value(w+raw+sample*n*cw,
+        si?si+sample*s.total:nullptr,hoff,cw,history,token,j);
   }
 }
 
 template<class T> GDN_HD inline void backward_job(
     int phase, std::size_t job, const Config& c, std::size_t n,
     const T* p, const T* x, const T* si, T* w,
-    const T* dy, const T* dso, T* dx, T* dsi, T* dp, int wy_chunk=0) {
-  const ParamLayout a(c); const StateLayout s(c); const WorkspaceLayout b(c,n,true,wy_chunk);
+    const T* dy, const T* dso, T* dx, T* dsi, T* dp, int wy_chunk=0, std::size_t batches=1) {
+  const ParamLayout a(c); const StateLayout s(c); const WorkspaceLayout b(c,n,true,wy_chunk,batches);
   const std::size_t qn=c.q_width(), vn=c.v_width(), sn=qn*c.value_dim;
   const std::size_t d=c.dim, hcount=c.heads, kd=c.key_dim, vd=c.value_dim;
   const int history=c.conv_size-1;
-  if (job >= backward_jobs(phase,c,n)) return;
+  if (job >= backward_jobs(phase,c,n,batches)) return;
   if (phase == 0) {
     const std::size_t t=job/vn, j=job%vn;
     T sum=0;
@@ -178,50 +184,50 @@ template<class T> GDN_HD inline void backward_job(
       w[b.d_gate+at]=dm*r*inv*p[a.out_norm+j]*silu_derivative(g);
     }
   } else if (phase == 2) {
-    // A head owns its full recurrent adjoint, avoiding atomics across value
-    // columns. Time is serial here; other phases parallelize token/channel.
-    const std::size_t h=job, hs=h*kd*vd;
-    for (std::size_t i=0;i<kd*vd;++i) w[b.d_state+hs+i]=dso?dso[hs+i]:T(0);
+    // One (sample,head) owns its adjoint. Different samples never share state.
+    const std::size_t sample=job/hcount,h=job%hcount,hs=h*kd*vd;
+    const std::size_t tape=sample*(n+1)*sn,adjoint=sample*sn,cache=sample*s.total;
+    for (std::size_t i=0;i<kd*vd;++i) w[b.d_state+adjoint+hs+i]=dso?dso[cache+hs+i]:T(0);
     for (std::size_t ti=n;ti>0;--ti) {
-      const std::size_t t=ti-1, hat=t*hcount+h;
+      const std::size_t t=ti-1,row=sample*n+t,hat=row*hcount+h;
       const T alpha=w[b.alpha+hat], beta=w[b.beta+hat];
       for (std::size_t i=0;i<kd;++i) {
         T dq=0;
         for (std::size_t j=0;j<vd;++j) {
-          const T dr=w[b.d_readout+t*vn+h*vd+j];
-          dq+=dr*w[b.states+(t+1)*sn+hs+i*vd+j];
-          w[b.d_state+hs+i*vd+j]+=w[b.q+t*qn+h*kd+i]*dr;
+          const T dr=w[b.d_readout+row*vn+h*vd+j];
+          dq+=dr*w[b.states+tape+(t+1)*sn+hs+i*vd+j];
+          w[b.d_state+adjoint+hs+i*vd+j]+=w[b.q+row*qn+h*kd+i]*dr;
         }
-        w[b.d_q+t*qn+h*kd+i]=dq;
+        w[b.d_q+row*qn+h*kd+i]=dq;
       }
       T dbeta=0;
       for (std::size_t j=0;j<vd;++j) {
         T dot=0;
         for (std::size_t i=0;i<kd;++i)
-          dot+=w[b.k+t*qn+h*kd+i]*w[b.d_state+hs+i*vd+j];
+          dot+=w[b.k+row*qn+h*kd+i]*w[b.d_state+adjoint+hs+i*vd+j];
         const T de=beta*dot;
-        w[b.d_error+h*vd+j]=de;
-        w[b.d_v+t*vn+h*vd+j]=de;
-        dbeta+=dot*w[b.error+t*vn+h*vd+j];
+        w[b.d_error+sample*vn+h*vd+j]=de;
+        w[b.d_v+row*vn+h*vd+j]=de;
+        dbeta+=dot*w[b.error+row*vn+h*vd+j];
       }
       T dalpha=0;
       for (std::size_t i=0;i<kd;++i) {
-        const T k=w[b.k+t*qn+h*kd+i];
+        const T k=w[b.k+row*qn+h*kd+i];
         T dk=0;
         for (std::size_t j=0;j<vd;++j) {
-          const T ds=w[b.d_state+hs+i*vd+j];
-          const T de=w[b.d_error+h*vd+j];
-          const T prev=w[b.states+t*sn+hs+i*vd+j];
-          dk+=beta*ds*w[b.error+t*vn+h*vd+j]-alpha*prev*de;
+          const T ds=w[b.d_state+adjoint+hs+i*vd+j];
+          const T de=w[b.d_error+sample*vn+h*vd+j];
+          const T prev=w[b.states+tape+t*sn+hs+i*vd+j];
+          dk+=beta*ds*w[b.error+row*vn+h*vd+j]-alpha*prev*de;
           const T ddecayed=ds-k*de;
           dalpha+=ddecayed*prev;
-          w[b.d_state+hs+i*vd+j]=alpha*ddecayed;
+          w[b.d_state+adjoint+hs+i*vd+j]=alpha*ddecayed;
         }
-        w[b.d_k+t*qn+h*kd+i]=dk;
+        w[b.d_k+row*qn+h*kd+i]=dk;
       }
       w[b.d_alpha+hat]=dalpha; w[b.d_beta+hat]=dbeta;
     }
-    if (dsi) for (std::size_t i=0;i<kd*vd;++i) dsi[hs+i]=w[b.d_state+hs+i];
+    if (dsi) for (std::size_t i=0;i<kd*vd;++i) dsi[cache+hs+i]=w[b.d_state+adjoint+hs+i];
   } else if (phase == 3) {
     const std::size_t t=job/hcount, h=job%hcount;
     const T iq=w[b.inv_q+job], ik=w[b.inv_k+job], scale=T(1)/::sqrt(T(kd));
@@ -250,7 +256,8 @@ template<class T> GDN_HD inline void backward_job(
   } else if (phase == 4) {
     // Gather the adjoints of causal-convolution consumers. Include the final
     // history's identity path, including short chunks carrying old history.
-    const std::size_t width=2*qn+vn, row=job/width;
+    const std::size_t width=2*qn+vn,packed_row=job/width;
+    const std::size_t sample=packed_row/(n+history),row=packed_row%(n+history);
     const long long pos=static_cast<long long>(row)-history;
     std::size_t j=job%width, dpre, draw, kernel, hoff, cw;
     if (j<qn) { dpre=b.d_pre_q; draw=b.d_raw_q; kernel=a.conv_q; hoff=s.conv_q; cw=qn; }
@@ -262,13 +269,13 @@ template<class T> GDN_HD inline void backward_job(
     T sum=0;
     for (long long t=begin;t<=end;++t) {
       const std::size_t tap=std::size_t(pos-t+history);
-      sum+=w[dpre+std::size_t(t)*cw+j]*p[kernel+j*c.conv_size+tap];
+      sum+=w[dpre+(sample*n+std::size_t(t))*cw+j]*p[kernel+j*c.conv_size+tap];
     }
     const long long final_row=pos-static_cast<long long>(n)+history;
     if (dso && final_row>=0 && final_row<history)
-      sum+=dso[hoff+std::size_t(final_row)*cw+j];
-    if (pos>=0) w[draw+std::size_t(pos)*cw+j]=sum;
-    else if (dsi) dsi[hoff+row*cw+j]=sum;
+      sum+=dso[sample*s.total+hoff+std::size_t(final_row)*cw+j];
+    if (pos>=0) w[draw+(sample*n+std::size_t(pos))*cw+j]=sum;
+    else if (dsi) dsi[sample*s.total+hoff+row*cw+j]=sum;
   } else if (phase == 5) {
     const std::size_t t=job/d, i=job%d;
     T sum=0;
@@ -290,14 +297,14 @@ template<class T> GDN_HD inline void backward_job(
         -x[t*d+i]*inv*inv*inv*dot/T(d);
   } else if (phase == 7 && dp) {
     // Each shared parameter has one writer. += accumulates contributions from
-    // successive chunks/loops directly into the persistent gradient buffer.
+    // all samples and successive chunks/loops directly into the persistent gradient buffer.
     T sum=0;
     if (job<a.out_norm) {
       const std::size_t i=job-a.in_norm;
-      for (std::size_t t=0;t<n;++t) sum+=w[b.d_z+t*d+i]*x[t*d+i]*w[b.inv_x+t];
+      for (std::size_t t=0;t<n*batches;++t) sum+=w[b.d_z+t*d+i]*x[t*d+i]*w[b.inv_x+t];
     } else if (job<a.q) {
       const std::size_t j=job-a.out_norm;
-      for (std::size_t t=0;t<n;++t) for (std::size_t h=0;h<hcount;++h) {
+      for (std::size_t t=0;t<n*batches;++t) for (std::size_t h=0;h<hcount;++h) {
         const std::size_t at=t*vn+h*vd+j;
         sum+=w[b.d_mixed+at]*silu(w[b.gate+at])*w[b.readout+at]*w[b.inv_r+t*hcount+h];
       }
@@ -310,26 +317,28 @@ template<class T> GDN_HD inline void backward_job(
       else if (job<a.beta) { po=a.dt_proj; go=b.d_dt; width=hcount; }
       else { po=a.beta; go=b.d_beta_logit; width=hcount; }
       const std::size_t j=(job-po)/d, i=(job-po)%d;
-      for (std::size_t t=0;t<n;++t) sum+=w[go+t*width+j]*w[b.z+t*d+i];
+      for (std::size_t t=0;t<n*batches;++t) sum+=w[go+t*width+j]*w[b.z+t*d+i];
     } else if (job<a.dt_proj) {
       const std::size_t j=(job-a.out)/vn, i=(job-a.out)%vn;
-      for (std::size_t t=0;t<n;++t) sum+=dy[t*d+j]*w[b.mixed+t*vn+i];
+      for (std::size_t t=0;t<n*batches;++t) sum+=dy[t*d+j]*w[b.mixed+t*vn+i];
     } else if (job<a.conv_q) {
       std::size_t h, go;
       if (job<a.A_log) { h=job-a.beta_bias; go=b.d_beta_logit; }
       else if (job<a.D) { h=job-a.A_log; go=b.d_A_log; }
       else if (job<a.dt_bias) { return; }  // Registered, unused official D.
       else { h=job-a.dt_bias; go=b.d_dt; }
-      for (std::size_t t=0;t<n;++t) sum+=w[go+t*hcount+h];
+      for (std::size_t t=0;t<n*batches;++t) sum+=w[go+t*hcount+h];
     } else {
       std::size_t po, raw, pre, hoff, width;
       if (job<a.conv_k) { po=a.conv_q; raw=b.raw_q; pre=b.d_pre_q; hoff=s.conv_q; width=qn; }
       else if (job<a.conv_v) { po=a.conv_k; raw=b.raw_k; pre=b.d_pre_k; hoff=s.conv_k; width=qn; }
       else { po=a.conv_v; raw=b.raw_v; pre=b.d_pre_v; hoff=s.conv_v; width=vn; }
       const std::size_t channel=(job-po)/c.conv_size, tap=(job-po)%c.conv_size;
-      for (std::size_t t=0;t<n;++t) {
-        const long long pos=static_cast<long long>(t)-history+static_cast<long long>(tap);
-        sum+=w[pre+t*width+channel]*history_value(w+raw,si,hoff,width,history,pos,channel);
+      for (std::size_t t=0;t<n*batches;++t) {
+        const std::size_t sample=t/n,local=t%n;
+        const long long pos=static_cast<long long>(local)-history+static_cast<long long>(tap);
+        sum+=w[pre+t*width+channel]*history_value(w+raw+sample*n*width,
+            si?si+sample*s.total:nullptr,hoff,width,history,pos,channel);
       }
     }
     dp[job]+=sum;

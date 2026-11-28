@@ -21,6 +21,7 @@ from .accuracy_metrics import classify_accuracy, tensor_metrics, validate_tolera
 
 VARIANTS = {
     "native_cublas": {},
+    "native_batch_serial": {},
     "native_l2": {"cache_weights": True},
     "native_prewarm": {"prewarm_weights": True},
     "native_l2_prewarm": {"cache_weights": True, "prewarm_weights": True},
@@ -55,6 +56,8 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--report", type=Path, default=Path("reports/shared_attn_speed.json"))
     parser.add_argument("--lengths", type=int, nargs="+", default=[128, 2048, 8192])
+    parser.add_argument("--batch-sizes", "--batch-size", dest="batch_sizes", type=int, nargs="+", default=[1])
+    parser.add_argument("--batch-tile", type=int, default=0, help="0 processes all batch rows together; positive bounds native scratch")
     parser.add_argument("--dim", type=int, default=128)
     parser.add_argument("--heads", type=int, default=2)
     parser.add_argument("--key-dim", type=int, default=64)
@@ -93,8 +96,8 @@ def parse_args(argv=None):
                 validate_tolerances(getattr(args,prefix+grad+"atol"),getattr(args,prefix+grad+"rtol"))
     except ValueError as exc:
         parser.error(str(exc))
-    if min(args.lengths+[args.repeats, args.decode_steps, args.chunk_size, args.state_stride, args.window_size, args.wy_min_tokens]) < 1 or args.warmup < 0:
-        parser.error("lengths/repeats/chunks/stride/decode steps must be positive; warmup nonnegative")
+    if min(args.batch_sizes+args.lengths+[args.repeats, args.decode_steps, args.chunk_size, args.state_stride, args.window_size, args.wy_min_tokens]) < 1 or args.warmup < 0 or args.batch_tile < 0:
+        parser.error("batch sizes/lengths/repeats/chunks/stride/decode steps must be positive; warmup/batch tile nonnegative")
     if not 0 < args.l2_fraction <= 1 or min(args.l2_window_bytes, args.l2_offset_bytes) < 0:
         parser.error("invalid L2 budget or window")
     if args.allow_tf32 and any(VARIANTS[n].get("gemm", "cublas") != "cublas" for n in args.variants):
@@ -115,7 +118,7 @@ def main(argv=None):
               "results": [], "accuracy_preflight": [], "oracle_checks": [], "python": platform.python_version(),
               "accuracy_contract": {
                   "gate": args.accuracy_gate,
-                  "fp64_oracle": "native original recurrent module, same FP32 inputs/weights/caches/cotangents promoted to FP64; not FLA FP64 or independent model proof",
+                  "fp64_oracle": "native original per-sample recurrent module, same FP32 inputs/weights/caches/cotangents promoted to FP64; not FLA FP64 or independent model proof",
                   "fla": "real installed official FLA; agreement is separately reported, never assumed exact truth",
                   "budgets": {kind: {name: dict(zip(("atol","rtol"), tolerances(args,grad,oracle)))
                                      for name,grad in (("forward",False),("gradient",True))}
@@ -134,6 +137,9 @@ def main(argv=None):
                   "overlap": "optional D2D checkpoint/prefetch using events, not CPU offload/TMA",
                   "memory": "validation outputs/FP64 oracle are released first; torch peaks include session scratch; scratch_bytes is a subset, not additive; CUDA library internal allocations excluded",
                   "training_policy": "native boundary checkpoints/recompute versus ordinary FLA autograd",
+                  "batch": "B=1 retains legacy 2D; B>1 uses native [B,T,D] and real batched FLA; native_batch_serial explicitly loops the legacy full module with one shared session",
+                  "decode_throughput": "tokens/sec counts B*steps; decode_step_ms is latency per batched step",
+                  "batch_cache": "canonical flat [L,B,S]; FLA state packing is included, not hidden from timing",
                   "cache": "policy/prewarm do not change GEMM or recurrence; no guaranteed L2 residency",
                   "window": "legacy variants use chunk_size; native_window_* use window_size; compare window_recurrent to window_wy to isolate WY",
                   "wy": "strict FP32 core; allow_tf32 affects shell GEMMs only; singleton decode always recurrent",
@@ -187,12 +193,27 @@ def main(argv=None):
         def scope(name, p):
             return nullcontext(None) if name == "fla" else WeightCacheSession(p, **options(name))
 
+        def outer_window(name, decode=False):
+            if decode: return 1
+            return args.window_size if name.startswith("native_window_") or name == "native_batch_serial" else 0
+
         def run(name, session, x, p, s, decode=False):
             if name == "fla":
                 return fla_loop(x, p, cfg, initial=s, mode="decode" if decode else "chunk", chunk_size=args.fla_chunk_size)
+            if x.ndim == 3 and name in ("oracle", "native_batch_serial"):
+                # Independent original full-module calls are the oracle and
+                # explicitly labelled serial-batch performance control.
+                outputs, states = [], []
+                for sample in range(x.shape[0]):
+                    y, final = native_forward(x[sample].contiguous(), p, cfg,
+                        initial=s[:, sample].contiguous(), chunk_size=1 if decode else args.chunk_size,
+                        window_size=outer_window(name,decode), state_stride=args.state_stride,
+                        session=session, **options(name))
+                    outputs.append(y); states.append(final)
+                return torch.stack(outputs), torch.stack(states,dim=1)
             return native_forward(x, p, cfg, initial=s, chunk_size=1 if decode else args.chunk_size,
-                                  window_size=1 if decode else (args.window_size if name.startswith("native_window_") else 0),
-                                  state_stride=args.state_stride, session=session, **options(name))
+                                  window_size=outer_window(name,decode),
+                                  batch_tile=args.batch_tile, state_stride=args.state_stride, session=session, **options(name))
 
         def metrics(actual, expected, label, gradient=False, fp64=False):
             atol, rtol = tolerances(args, gradient, fp64)
@@ -219,167 +240,177 @@ def main(argv=None):
                 # Continue each implementation's OWN validated prefill cache.
                 # Reuse the untimed prefix result; do not repeat the FP64 prefix.
                 rows, states = [], []
-                for token in tokens.split(1):
+                token_axis = 1 if tokens.ndim == 3 else 0
+                for token in tokens.split(1, dim=token_axis):
                     y, state = run(name, session, token, pp, state, True)
                     rows.append(y.detach().clone()); states.append(state.detach().clone())
-                return {"outputs": torch.cat(rows), "cache": torch.stack(states)}
+                return {"outputs": torch.cat(rows,dim=token_axis), "cache": torch.stack(states)}
 
         def comparisons(actual, expected, name, fp64=False, decode=False):
             return {key: metrics(value, expected[key], name+" "+("decode " if decode else "")+key,
                                  key in ("dx", "dparams", "dinitial"), fp64)
                     for key, value in actual.items()}
 
-        for length in args.lengths:
-            x = torch.randn((length, cfg.dim), device=device, generator=rng, dtype=torch.float32)*.3
-            initial = torch.zeros(cache_shape(cfg), device=device, dtype=torch.float32)
-            dy = torch.randn(x.shape, device=device, generator=rng, dtype=torch.float32)*.1
-            ds = torch.randn(initial.shape, device=device, generator=rng, dtype=torch.float32)*.05
-            decode_x = torch.randn((args.decode_steps, cfg.dim), device=device, generator=rng, dtype=torch.float32)*.3
-            train_check = any(p in args.phases for p in ("backward", "forward_backward"))
-            preflight_start = time.perf_counter()
-            report["gpu_execution_attempted"] = True
-            oracle_start = time.perf_counter()
-            oracle = collect("oracle", x, initial, dy, ds, train_check)
-            oracle_decode = collect_decode("oracle", oracle["cache"], decode_x) if "decode" in args.phases else None
-            torch.cuda.synchronize()
-            oracle_ms = (time.perf_counter()-oracle_start)*1e3
-            reference = collect("fla", x, initial, dy, ds, train_check)
-            reference_decode = collect_decode("fla", reference["cache"], decode_x) if oracle_decode is not None else None
-            fla_fp64 = comparisons(reference, oracle, "fla", True)
-            fla_decode_fp64 = comparisons(reference_decode, oracle_decode, "fla", True, True) if oracle_decode is not None else {}
-            baseline_metrics = list(fla_fp64.values())+list(fla_decode_fp64.values())
-            baseline_valid = all(m["valid"] for m in baseline_metrics)
-            baseline_passed = baseline_valid and all(m["passed"] for m in baseline_metrics)
-            report["gpu_executed"] = True
-            report["oracle_checks"].append({"length": length, "oracle_wall_ms": oracle_ms,
-                "fla_vs_fp64": fla_fp64, "fla_decode_vs_fp64": fla_decode_fp64,
-                "baseline_accuracy_passed": baseline_passed, "baseline_valid": baseline_valid})
-            accuracy_rows = {}
-            for name in names:
-                checked = reference if name == "fla" else collect(name, x, initial, dy, ds, train_check)
-                peer = comparisons(checked, reference, name)
-                precise = fla_fp64 if name == "fla" else comparisons(checked, oracle, name, True)
-                accuracy = {"variant": name, "length": length, "outputs": peer["outputs"],
-                            "cache": peer["cache"], "vs_official_fla": peer, "vs_fp64": precise,
-                            "baseline_accuracy_passed": baseline_passed}
-                if train_check:
-                    accuracy["gradients"] = {key: peer[key] for key in ("dx", "dparams", "dinitial")}
-                flat_peer, flat_precise = dict(peer), dict(precise)
-                if oracle_decode is not None:
-                    decoded = reference_decode if name == "fla" else collect_decode(name, checked["cache"], decode_x)
-                    decode_peer = comparisons(decoded, reference_decode, name, decode=True)
-                    decode_precise = fla_decode_fp64 if name == "fla" else comparisons(decoded, oracle_decode, name, True, True)
-                    accuracy["decode"] = {"vs_official_fla": decode_peer, "vs_fp64": decode_precise}
-                    accuracy["decode_checked_tokens"] = args.decode_steps
-                    flat_peer.update({"decode_"+key: value for key,value in decode_peer.items()})
-                    flat_precise.update({"decode_"+key: value for key,value in decode_precise.items()})
-                    del decoded
-                del checked
-                if name == "fla":
-                    accuracy.update(passed=baseline_passed, valid=baseline_valid,
-                                    timing_allowed=baseline_valid, native_accuracy_passed=None,
-                                    fla_agreement_passed=True,
-                                    status="baseline_passed" if baseline_passed else "baseline_accuracy_failed")
-                else:
-                    accuracy.update(classify_accuracy(flat_precise, flat_peer, gate=args.accuracy_gate))
-                    accuracy["timing_allowed"] = accuracy["passed"]
-                accuracy_rows[name] = accuracy
-                report["accuracy_preflight"].append(accuracy)
-                write_report(args.report, report)
-            # Only scalar diagnostics survive preflight. In particular the FP64
-            # output/cache/gradient tensors must not inflate any timing peak.
-            del oracle, oracle_decode, reference, reference_decode
-            torch.cuda.synchronize()
-            report["oracle_checks"][-1]["preflight_wall_ms"] = (time.perf_counter()-preflight_start)*1e3
-            failed = [name for name,row in accuracy_rows.items() if not row["timing_allowed"]]
-            if failed:
-                report["failed_preflight_variants"] = failed
-                write_report(args.report, report)
-                raise AssertionError("Accuracy gate rejected timing for N=%d: %s. Full per-tensor diagnostics are in accuracy_preflight." % (length, ", ".join(failed)))
-            for name in names:
-                accuracy = accuracy_rows[name]
-                if not accuracy["fla_agreement_passed"]:
-                    print("FLA_MISMATCH %s N=%d: FP64 gate passed; FLA agreement remains failed in report." % (name,length), flush=True)
-                if name == "fla" and not baseline_passed:
-                    print("DIAGNOSTIC FLA N=%d: baseline failed FP64 budget; no accuracy-qualified speedup will be reported." % length, flush=True)
-                for phase in args.phases:
-                    training = phase in ("backward", "forward_backward")
-                    xx = x.detach().clone().requires_grad_(training)
-                    pp = base_params.detach().clone().requires_grad_(training)
-                    ii = initial.detach().clone().requires_grad_(training)
-                    torch.cuda.synchronize()
-                    setup_start = time.perf_counter()
-                    with scope(name, pp) as session:
-                        prompt_cache = None
-                        if phase == "decode":
-                            with torch.no_grad():
-                                prompt_output, prompt_cache = run(name, session, xx, pp, ii)
-                                del prompt_output
-
-                        def prepare():
-                            if phase == "backward":
-                                y, s = run(name, session, xx, pp, ii)
-                                return lambda: torch.autograd.grad((y, s), (xx, pp, ii), (dy, ds))
-                            if phase == "forward_backward":
-                                def train():
-                                    y, s = run(name, session, xx, pp, ii)
-                                    return torch.autograd.grad((y, s), (xx, pp, ii), (dy, ds))
-                                return train
-                            def inference():
-                                with torch.no_grad():
-                                    if phase == "prefill":
-                                        return run(name, session, xx, pp, ii)
-                                    state = prompt_cache
-                                    for token in decode_x.split(1):
-                                        y, state = run(name, session, token, pp, state, True)
-                                    return y, state
-                            return inference
-
-                        call = prepare(); result = call(); torch.cuda.synchronize()
-                        setup_ms = (time.perf_counter()-setup_start)*1e3
-                        del result, call
-                        for _ in range(args.warmup):
-                            call = prepare(); result = call(); torch.cuda.synchronize(); del result, call
-                        wall, event, peaks, increments, resident = [], [], [], [], []
-                        for _ in range(args.repeats):
-                            call = prepare()
-                            torch.cuda.synchronize()
-                            allocated = torch.cuda.memory_allocated(); resident.append(allocated)
-                            torch.cuda.reset_peak_memory_stats()
-                            start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-                            began = time.perf_counter(); start.record()
-                            result = call()
-                            end.record(); torch.cuda.synchronize()
-                            wall.append((time.perf_counter()-began)*1e3); event.append(start.elapsed_time(end))
-                            peak = torch.cuda.max_memory_allocated(); peaks.append(peak); increments.append(max(0, peak-allocated))
-                            del result, call
-                        stats = session.stats() if session is not None else None
-                    median = statistics.median(wall)
-                    tokens = args.decode_steps if phase == "decode" else length
-                    row = {"variant": name, "phase": phase, "length": length,
-                           "setup_and_first_call_ms": setup_ms,
-                           "host_ms_median": median, "host_ms_p10": percentile(wall, .1),
-                           "host_ms_p90": percentile(wall, .9), "event_ms_median": statistics.median(event),
-                           "tokens_per_second": tokens*1000/median, "ms_per_token": median/tokens,
-                           "peak_torch_allocated_bytes": max(peaks), "incremental_torch_peak_bytes": max(increments),
-                           "baseline_torch_allocated_bytes": max(resident), "session_stats": stats,
-                           "samples_host_ms": wall, "samples_event_ms": event,
-                           "native_options": options(name) if name != "fla" else None,
-                           "accuracy_gate": args.accuracy_gate,
-                           "native_accuracy_passed": accuracy["native_accuracy_passed"],
-                           "fla_agreement_passed": accuracy["fla_agreement_passed"],
-                           "baseline_accuracy_passed": baseline_passed,
-                           "timing_classification": "accuracy_qualified" if baseline_passed else "diagnostic_baseline_accuracy_failed",
-                           "effective_window": None if name == "fla" else (1 if phase == "decode" else (args.window_size if name.startswith("native_window_") else args.chunk_size)),
-                           "fla_chunk_size": args.fla_chunk_size if name == "fla" and phase != "decode" else None,
-                           "wy_chunk_size": args.wy_chunk_size if name.startswith("native_window_") else None}
-                    report["results"].append(row)
-                    print("%s %s N=%d: %.4f ms" % (name, phase, length, median), flush=True)
+        for batch_size in args.batch_sizes:
+            for length in args.lengths:
+                xshape = (length,cfg.dim) if batch_size == 1 else (batch_size,length,cfg.dim)
+                cshape = cache_shape(cfg) if batch_size == 1 else cache_shape(cfg,batch_size)
+                x = torch.randn(xshape, device=device, generator=rng, dtype=torch.float32)*.3
+                initial = torch.zeros(cshape, device=device, dtype=torch.float32)
+                dy = torch.randn(x.shape, device=device, generator=rng, dtype=torch.float32)*.1
+                ds = torch.randn(initial.shape, device=device, generator=rng, dtype=torch.float32)*.05
+                decode_shape = (args.decode_steps,cfg.dim) if batch_size == 1 else (batch_size,args.decode_steps,cfg.dim)
+                decode_x = torch.randn(decode_shape, device=device, generator=rng, dtype=torch.float32)*.3
+                token_axis = 0 if batch_size == 1 else 1
+                train_check = any(p in args.phases for p in ("backward", "forward_backward"))
+                preflight_start = time.perf_counter()
+                report["gpu_execution_attempted"] = True
+                oracle_start = time.perf_counter()
+                oracle = collect("oracle", x, initial, dy, ds, train_check)
+                oracle_decode = collect_decode("oracle", oracle["cache"], decode_x) if "decode" in args.phases else None
+                torch.cuda.synchronize()
+                oracle_ms = (time.perf_counter()-oracle_start)*1e3
+                reference = collect("fla", x, initial, dy, ds, train_check)
+                reference_decode = collect_decode("fla", reference["cache"], decode_x) if oracle_decode is not None else None
+                fla_fp64 = comparisons(reference, oracle, "fla", True)
+                fla_decode_fp64 = comparisons(reference_decode, oracle_decode, "fla", True, True) if oracle_decode is not None else {}
+                baseline_metrics = list(fla_fp64.values())+list(fla_decode_fp64.values())
+                baseline_valid = all(m["valid"] for m in baseline_metrics)
+                baseline_passed = baseline_valid and all(m["passed"] for m in baseline_metrics)
+                report["gpu_executed"] = True
+                report["oracle_checks"].append({"batch_size": batch_size, "length": length, "oracle_wall_ms": oracle_ms,
+                    "fla_vs_fp64": fla_fp64, "fla_decode_vs_fp64": fla_decode_fp64,
+                    "baseline_accuracy_passed": baseline_passed, "baseline_valid": baseline_valid})
+                accuracy_rows = {}
+                for name in names:
+                    checked = reference if name == "fla" else collect(name, x, initial, dy, ds, train_check)
+                    peer = comparisons(checked, reference, name)
+                    precise = fla_fp64 if name == "fla" else comparisons(checked, oracle, name, True)
+                    accuracy = {"variant": name, "batch_size": batch_size, "length": length, "outputs": peer["outputs"],
+                                "cache": peer["cache"], "vs_official_fla": peer, "vs_fp64": precise,
+                                "baseline_accuracy_passed": baseline_passed}
+                    if train_check:
+                        accuracy["gradients"] = {key: peer[key] for key in ("dx", "dparams", "dinitial")}
+                    flat_peer, flat_precise = dict(peer), dict(precise)
+                    if oracle_decode is not None:
+                        decoded = reference_decode if name == "fla" else collect_decode(name, checked["cache"], decode_x)
+                        decode_peer = comparisons(decoded, reference_decode, name, decode=True)
+                        decode_precise = fla_decode_fp64 if name == "fla" else comparisons(decoded, oracle_decode, name, True, True)
+                        accuracy["decode"] = {"vs_official_fla": decode_peer, "vs_fp64": decode_precise}
+                        accuracy["decode_checked_tokens"] = args.decode_steps
+                        flat_peer.update({"decode_"+key: value for key,value in decode_peer.items()})
+                        flat_precise.update({"decode_"+key: value for key,value in decode_precise.items()})
+                        del decoded
+                    del checked
+                    if name == "fla":
+                        accuracy.update(passed=baseline_passed, valid=baseline_valid,
+                                        timing_allowed=baseline_valid, native_accuracy_passed=None,
+                                        fla_agreement_passed=True,
+                                        status="baseline_passed" if baseline_passed else "baseline_accuracy_failed")
+                    else:
+                        accuracy.update(classify_accuracy(flat_precise, flat_peer, gate=args.accuracy_gate))
+                        accuracy["timing_allowed"] = accuracy["passed"]
+                    accuracy_rows[name] = accuracy
+                    report["accuracy_preflight"].append(accuracy)
                     write_report(args.report, report)
-                    del xx, pp, ii, prompt_cache
-        fla_times = {(r["phase"], r["length"]): r["host_ms_median"] for r in report["results"] if r["variant"] == "fla"}
+                # Only scalar diagnostics survive preflight. In particular the FP64
+                # output/cache/gradient tensors must not inflate any timing peak.
+                del oracle, oracle_decode, reference, reference_decode
+                torch.cuda.synchronize()
+                report["oracle_checks"][-1]["preflight_wall_ms"] = (time.perf_counter()-preflight_start)*1e3
+                failed = [name for name,row in accuracy_rows.items() if not row["timing_allowed"]]
+                if failed:
+                    report["failed_preflight_variants"] = failed
+                    write_report(args.report, report)
+                    raise AssertionError("Accuracy gate rejected timing for B=%d N=%d: %s. Full per-tensor diagnostics are in accuracy_preflight." % (batch_size, length, ", ".join(failed)))
+                for name in names:
+                    accuracy = accuracy_rows[name]
+                    if not accuracy["fla_agreement_passed"]:
+                        print("FLA_MISMATCH %s B=%d N=%d: FP64 gate passed; FLA agreement remains failed in report." % (name,batch_size,length), flush=True)
+                    if name == "fla" and not baseline_passed:
+                        print("DIAGNOSTIC FLA B=%d N=%d: baseline failed FP64 budget; no accuracy-qualified speedup will be reported." % (batch_size,length), flush=True)
+                    for phase in args.phases:
+                        training = phase in ("backward", "forward_backward")
+                        xx = x.detach().clone().requires_grad_(training)
+                        pp = base_params.detach().clone().requires_grad_(training)
+                        ii = initial.detach().clone().requires_grad_(training)
+                        torch.cuda.synchronize()
+                        setup_start = time.perf_counter()
+                        with scope(name, pp) as session:
+                            prompt_cache = None
+                            if phase == "decode":
+                                with torch.no_grad():
+                                    prompt_output, prompt_cache = run(name, session, xx, pp, ii)
+                                    del prompt_output
+
+                            def prepare():
+                                if phase == "backward":
+                                    y, s = run(name, session, xx, pp, ii)
+                                    return lambda: torch.autograd.grad((y, s), (xx, pp, ii), (dy, ds))
+                                if phase == "forward_backward":
+                                    def train():
+                                        y, s = run(name, session, xx, pp, ii)
+                                        return torch.autograd.grad((y, s), (xx, pp, ii), (dy, ds))
+                                    return train
+                                def inference():
+                                    with torch.no_grad():
+                                        if phase == "prefill":
+                                            return run(name, session, xx, pp, ii)
+                                        state = prompt_cache
+                                        for token in decode_x.split(1,dim=token_axis):
+                                            y, state = run(name, session, token, pp, state, True)
+                                        return y, state
+                                return inference
+
+                            call = prepare(); result = call(); torch.cuda.synchronize()
+                            setup_ms = (time.perf_counter()-setup_start)*1e3
+                            del result, call
+                            for _ in range(args.warmup):
+                                call = prepare(); result = call(); torch.cuda.synchronize(); del result, call
+                            wall, event, peaks, increments, resident = [], [], [], [], []
+                            for _ in range(args.repeats):
+                                call = prepare()
+                                torch.cuda.synchronize()
+                                allocated = torch.cuda.memory_allocated(); resident.append(allocated)
+                                torch.cuda.reset_peak_memory_stats()
+                                start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+                                began = time.perf_counter(); start.record()
+                                result = call()
+                                end.record(); torch.cuda.synchronize()
+                                wall.append((time.perf_counter()-began)*1e3); event.append(start.elapsed_time(end))
+                                peak = torch.cuda.max_memory_allocated(); peaks.append(peak); increments.append(max(0, peak-allocated))
+                                del result, call
+                            stats = session.stats() if session is not None else None
+                        median = statistics.median(wall)
+                        tokens = batch_size*(args.decode_steps if phase == "decode" else length)
+                        row = {"variant": name, "phase": phase, "batch_size": batch_size, "length": length,
+                               "batch_tile": args.batch_tile,
+                               "effective_batch_tile": None if name == "fla" else (1 if name == "native_batch_serial" else min(batch_size,args.batch_tile or batch_size)),
+                               "total_tokens": tokens,
+                               "decode_step_ms": median/args.decode_steps if phase == "decode" else None,
+                               "setup_and_first_call_ms": setup_ms,
+                               "host_ms_median": median, "host_ms_p10": percentile(wall, .1),
+                               "host_ms_p90": percentile(wall, .9), "event_ms_median": statistics.median(event),
+                               "tokens_per_second": tokens*1000/median, "ms_per_token": median/tokens,
+                               "peak_torch_allocated_bytes": max(peaks), "incremental_torch_peak_bytes": max(increments),
+                               "baseline_torch_allocated_bytes": max(resident), "session_stats": stats,
+                               "samples_host_ms": wall, "samples_event_ms": event,
+                               "native_options": options(name) if name != "fla" else None,
+                               "accuracy_gate": args.accuracy_gate,
+                               "native_accuracy_passed": accuracy["native_accuracy_passed"],
+                               "fla_agreement_passed": accuracy["fla_agreement_passed"],
+                               "baseline_accuracy_passed": baseline_passed,
+                               "timing_classification": "accuracy_qualified" if baseline_passed else "diagnostic_baseline_accuracy_failed",
+                               "effective_window": None if name == "fla" else (outer_window(name,phase == "decode") or args.chunk_size),
+                               "fla_chunk_size": args.fla_chunk_size if name == "fla" and phase != "decode" else None,
+                               "wy_chunk_size": args.wy_chunk_size if name.startswith("native_window_") else None}
+                        report["results"].append(row)
+                        print("%s %s B=%d N=%d: %.4f ms" % (name, phase, batch_size, length, median), flush=True)
+                        write_report(args.report, report)
+                        del xx, pp, ii, prompt_cache
+        fla_times = {(r["batch_size"], r["phase"], r["length"]): r["host_ms_median"] for r in report["results"] if r["variant"] == "fla"}
         for row in report["results"]:
-            ratio = fla_times[row["phase"], row["length"]]/row["host_ms_median"]
+            ratio = fla_times[row["batch_size"], row["phase"], row["length"]]/row["host_ms_median"]
             row["raw_speed_ratio_vs_fla"] = ratio
             row["speedup_accuracy_qualified"] = row["baseline_accuracy_passed"] and row["native_accuracy_passed"] is not False
             row["speedup_vs_fla"] = ratio if row["speedup_accuracy_qualified"] else None
