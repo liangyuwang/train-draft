@@ -21,7 +21,7 @@ def main(argv=None):
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--device',default='cuda:0')
     parser.add_argument('--dtype',choices=('float32','bfloat16','both'),default='both')
-    parser.add_argument('--max-candidates',type=int,default=24)
+    parser.add_argument('--max-candidates',type=int,default=40)
     parser.add_argument('--report',type=Path,default=Path(__file__).resolve().parents[1]/'results/autotune.json')
     args=parser.parse_args(argv)
     report={'status':'starting','gpu_executed':False,'packages_installed':[],'cases':[]}

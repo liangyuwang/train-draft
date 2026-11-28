@@ -159,3 +159,30 @@ revisits, memory-gated checkpoint stride1 and detailed reference failures.
 Benchmark tests verify that provided dy/ds are the exact same VJP cotangents
 used by calibration, preflight and timed native/FLA backward. No probe is
 rescaled after failure. The generic API retains its original unit probes.
+
+## Independent WY core Tensor Core kernels (ABI 9)
+
+```sh
+bash shared_gdn_cuda/build.sh wy-backward-tensor-check
+python3 tests/check_wy_backward_tensor_schedule.py --with-boundary
+python3 tests/check_wy_boundary_tensor.py
+python3 tests/check_wy_cuda_schedule.py
+```
+
+The new backward adapter executes the actual fused three-product WMMA kernels
+with host scalar fragments and CTA barriers for 1/2/4 warps. It covers batch/grid
+strides, K/V/tail padding, provisional dk ownership, dead-W reuse, FP32 epilogues
+and exceptional-operand fallback. The boundary adapter executes actual causal
+chunk loops and six compensated contractions with shared live FP32 state.
+The existing WY CUDA-body adapter now also executes the real cooperative solve
+using lane shuffles and per-warp barriers, under its original roundoff budget.
+These checks test indexing, equations and host synchronization; they do not
+compile CUDA or emulate hardware MMA rounding, GPU races, occupancy or speed.
+
+GPU: rebuild ABI 9, then run `python -m shared_gdn_cuda.torch.test_wy_core`.
+It separately validates independent/combined routes against same-input FP64
+recurrence and strict WY, including full VJP, prefill, decode exclusion, batch,
+odd tails and N=8193 windows. Original accuracy budgets are used, with no CLI
+tolerance override. Official FLA comparisons remain in `test_wy`,
+`test_mixed_precision` and `benchmark`; add the independent core flags or use
+the explicit benchmark variants documented in the root README.

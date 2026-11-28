@@ -167,6 +167,14 @@ void large_plan() {
         require(!Probe<double,double>(options).use_parallel_shell(n),"FP64 shell must retain scalar order");
         shell_dispatch_checks+=3;
       }
+    for (bool gradients:{false,true}) for (bool boundary:{false,true}) for (bool solve:{false,true}) {
+        options.wy_tensor_backward=gradients;options.wy_tensor_boundary=boundary;options.wy_parallel_solve=solve;
+        Probe<float,float> f(options);Probe<float,gdn::BFloat16> b(options);Probe<double,double> d(options);
+        require(f.use_tensor_gradients()==gradients && b.use_tensor_gradients()==gradients && !d.use_tensor_gradients(),"gradient TC dtype policy");
+        require(f.use_tensor_boundary()==boundary && b.use_tensor_boundary()==boundary && !d.use_tensor_boundary(),"boundary TC dtype policy");
+        require(f.use_parallel_solve()==solve && b.use_parallel_solve()==solve && !d.use_parallel_solve(),"cooperative solve dtype policy");
+        shell_dispatch_checks+=3;
+    }
     Probe<float,float> tc(options);Probe<double,double> reference(options);
     require(tc.use_tensor_wy() && !reference.use_tensor_wy(),"Tensor Core dispatch dtype selection");
 }

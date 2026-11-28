@@ -716,6 +716,39 @@ class BenchmarkAccuracyTest(unittest.TestCase):
         self.assertFalse(scale["same_requested_plan"])
         self.assertIn("native_schedule.batch_tile",scale["plan_differences"])
 
+    def test_new_core_variants_are_independent_ablations(self):
+        base=benchmark.VARIANTS['native_window_wy_core_reference']
+        for name,key in (('native_window_wy_grad_tensor','wy_tensor_backward'),
+                         ('native_window_wy_boundary_tensor','wy_tensor_boundary'),
+                         ('native_window_wy_solve','wy_parallel_solve')):
+            opts=benchmark.VARIANTS[name]
+            self.assertEqual({k for k in opts if opts[k]!=base[k]}, {key})
+        combined=benchmark.VARIANTS['native_window_wy_core_tensor']
+        self.assertTrue(combined['wy_tensor_backward'] and combined['wy_tensor_boundary'])
+        self.assertFalse(combined['wy_parallel_solve'])
+    def test_new_core_flags_preserve_oracle_and_accuracy_budgets(self):
+        runtime=Runtime('pass')
+        names=['native_window_wy_core_reference','native_window_wy_grad_tensor',
+               'native_window_wy_boundary_tensor','native_window_wy_core_tensor','native_window_wy_solve']
+        code,report=runtime.execute(['--dtype','bfloat16','--wy-tensor-backward','--wy-tensor-boundary','--wy-parallel-solve','--variants']+names)
+        self.assertEqual(code,0,report)
+        for call in runtime.calls:
+            if call['owner']=='oracle':
+                self.assertFalse(any(call['options'][k] for k in ('wy_tensor_backward','wy_tensor_boundary','wy_parallel_solve')))
+        self.assertEqual(benchmark.tolerances(benchmark.parse_args(['--dtype','bfloat16']),True,True),(.03,.1))
+        for row in report['native_ablations']:
+            if row['control'].startswith('native_window_wy_core') or row['candidate']=='native_window_wy_core_tensor':
+                self.assertEqual(row['status'],'matched_configuration')
+    def test_new_core_counters_do_not_claim_hardware_measurement(self):
+        options=dict(wy_tensor_backward=True,wy_tensor_boundary=True,wy_parallel_solve=True)
+        data=benchmark.native_execution_metadata('bfloat16',options,{})
+        self.assertTrue(data['wy_tensor_backward_requested'] and data['wy_tensor_boundary_requested'])
+        self.assertEqual(data['wy_tensor_boundary_value_tile'],16)
+        self.assertFalse(data['wy_tensor_gradient_observed_session'] or data['wy_tensor_boundary_observed_session'] or data['wy_parallel_solve_observed_session'])
+        data=benchmark.native_execution_metadata('bfloat16',options,dict(wy_tensor_gradient_calls=2,wy_tensor_boundary_backward_calls=1,wy_parallel_solve_calls=1))
+        self.assertTrue(data['wy_tensor_gradient_observed_session'] and data['wy_tensor_boundary_observed_session'] and data['wy_parallel_solve_observed_session'])
+        self.assertEqual(data['tensor_core_usage'],'not_profiled')
+
     def test_fp64_same_values_and_cotangents_and_not_timed(self):
         runtime=Runtime("pass"); code,report=runtime.execute(["--allow-tf32"])
         self.assertEqual(code,0,report); self.assertEqual(report["status"],"passed")

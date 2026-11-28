@@ -174,3 +174,13 @@ FLA: https://github.com/fla-org/flash-linear-attention
 cuLA: https://github.com/inclusionAI/cuLA
 cuBLAS: https://docs.nvidia.com/cuda/cublas/index.html
 L2: https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/l2-cache-control.html
+
+ABI 9: independent core Tensor Core options
+-------------------------------------------
+--wy-tensor-backward: fused compensated state products and local dQ/dK products.
+--wy-tensor-boundary: fused compensated forward/reverse boundary, fixed 16 value
+columns, 1/2/4 warps, FP32 live state/adjoints and cooperative triangular solve.
+--wy-parallel-solve: cooperative FP32 solve in the existing SIMT boundary path.
+All are opt-in; CPU/FP64 references reject Tensor Core options. Decode remains
+recurrent. No new full-sequence packed workspace. See root README for ABI 9
+rebuild, unchanged accuracy gates, official FLA comparisons and GPU limitations.

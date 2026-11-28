@@ -32,6 +32,7 @@ _BACKEND_DEFAULTS = dict(
     gemm="cublas", parallel_recurrence=True, allow_tf32=False, matmul_precision="auto",
     recurrence="auto", wy_chunk_size=32, wy_min_tokens=256,
     wy_precision="fp32", parallel_param_grads=True, parallel_shell=False,
+    wy_tensor_backward=False, wy_tensor_boundary=False, wy_parallel_solve=False,
     wy_value_tile=0, wy_tensor_warps=1, param_grad_rows=256,
     l2_fraction=0.5, l2_window_bytes=0, l2_offset_bytes=0,
 )
@@ -83,7 +84,7 @@ def load_extension():
             "python -m shared_gdn_cuda.torch.build with existing PyTorch/CUDA/setuptools. "
             "No dependency is downloaded automatically."
         ) from exc
-    if getattr(extension, "binding_api_version", lambda: 0)() != 8:
+    if getattr(extension, "binding_api_version", lambda: 0)() != 9:
         raise RuntimeError(
             "The installed native GDN extension is stale. Rebuild with "
             "python -m shared_gdn_cuda.torch.build using existing dependencies."
@@ -102,7 +103,8 @@ def _backend_options(values, base=None):
     options = dict(_BACKEND_DEFAULTS if base is None else base)
     options.update((key, value) for key, value in values.items() if value is not None)
     for key in ("overlap", "cache_weights", "prewarm_weights", "stage_weights",
-                "parallel_recurrence", "allow_tf32", "parallel_param_grads", "parallel_shell"):
+                "parallel_recurrence", "allow_tf32", "parallel_param_grads", "parallel_shell",
+                "wy_tensor_backward", "wy_tensor_boundary", "wy_parallel_solve"):
         options[key] = bool(options[key])
     if options["gemm"] not in ("scalar", "tiled", "cublas"):
         raise ValueError("gemm must be scalar, tiled or cublas")
@@ -186,8 +188,9 @@ class WeightCacheSession:
         self.options = _backend_options(options)
         if params.dtype == torch.bfloat16 and self.options["allow_tf32"]:
             raise ValueError("BF16 storage uses matmul_precision explicitly; allow_tf32 is a legacy FP32 switch")
-        if params.dtype == torch.float64 and self.options["wy_precision"] != "fp32":
-            raise ValueError("FP64 tensors require wy_precision=fp32 (FP64 arithmetic)")
+        if params.dtype == torch.float64 and (self.options["wy_precision"] != "fp32" or
+                                              self.options["wy_tensor_backward"] or self.options["wy_tensor_boundary"]):
+            raise ValueError("FP64 tensors require wy_precision=fp32 and disabled WY Tensor Core options (FP64 arithmetic)")
         self.parameters = params  # retain allocation for the whole CUDA lifetime
         self._closed = False
         self._handle = load_extension().WeightSession(params, self.options)
@@ -290,6 +293,7 @@ def native_forward(x, params, cfg, initial=None, *, chunk_size=64, window_size=0
                    l2_offset_bytes=None, recurrence=None, wy_chunk_size=None,
                    wy_min_tokens=None, wy_precision=None, parallel_param_grads=None, parallel_shell=None,
                    wy_value_tile=None, wy_tensor_warps=None, param_grad_rows=None,
+                   wy_tensor_backward=None, wy_tensor_boundary=None, wy_parallel_solve=None,
                    session=None, batch_tile=0):
     """Return output shaped like x and per-loop caches, with gradients through both.
 
@@ -317,7 +321,12 @@ def native_forward(x, params, cfg, initial=None, *, chunk_size=64, window_size=0
     strict FP32 otherwise), fp32, tf32 or bf16. FP64 always remains FP64.
     wy_precision=bf16x6 opts selected WY local matrix products into six BF16
     Tensor Core products of FP32 residual components; state contractions,
-    boundary propagation, triangular solves and accumulation stay FP32.
+    boundary propagation, triangular solves and accumulation stay FP32 by default.
+    wy_tensor_backward enables compensated Tensor Core state/local gradient products;
+    wy_tensor_boundary enables fused compensated boundary products with a fixed
+    16-column value tile independent of wy_value_tile. State/adjoints and accumulated
+    dW remain FP32. wy_parallel_solve enables cooperative FP32 triangular solves.
+    These options are explicit and are not claims of GPU speed or equal rounding.
     parallel_shell enables FP32 warp-cooperative normalization/gating for multi-token
     FP32/BF16 execution; singleton decode and FP64 retain their existing paths.
     parallel_param_grads uses deterministic two-stage FP32 reduction for long
@@ -345,14 +354,16 @@ def native_forward(x, params, cfg, initial=None, *, chunk_size=64, window_size=0
         allow_tf32=allow_tf32, matmul_precision=matmul_precision, l2_fraction=l2_fraction, l2_window_bytes=l2_window_bytes,
         l2_offset_bytes=l2_offset_bytes, recurrence=recurrence, wy_chunk_size=wy_chunk_size,
         wy_min_tokens=wy_min_tokens, wy_precision=wy_precision,
+        wy_tensor_backward=wy_tensor_backward, wy_tensor_boundary=wy_tensor_boundary, wy_parallel_solve=wy_parallel_solve,
         parallel_param_grads=parallel_param_grads, parallel_shell=parallel_shell, wy_value_tile=wy_value_tile,
         wy_tensor_warps=wy_tensor_warps, param_grad_rows=param_grad_rows), None if session is None else session.options)
     if x.dtype == torch.bfloat16 and options["allow_tf32"]:
         raise ValueError("BF16 storage uses matmul_precision explicitly; allow_tf32 is a legacy FP32 switch")
     if x.dtype == torch.float64 and options["matmul_precision"] not in ("auto", "fp32"):
         raise ValueError("FP64 tensors require auto/fp32 policy and always use FP64 arithmetic")
-    if x.dtype == torch.float64 and options["wy_precision"] != "fp32":
-        raise ValueError("FP64 tensors require wy_precision=fp32 (FP64 arithmetic)")
+    if x.dtype == torch.float64 and (options["wy_precision"] != "fp32" or
+                                   options["wy_tensor_backward"] or options["wy_tensor_boundary"]):
+        raise ValueError("FP64 tensors require wy_precision=fp32 and disabled WY Tensor Core options (FP64 arithmetic)")
     state_dtype = cache_dtype(x.dtype)
     if initial is None:
         initial = torch.zeros(expected_cache, device=x.device, dtype=state_dtype)
@@ -397,7 +408,8 @@ class SharedGDN(torch.nn.Module):
                  l2_window_bytes=0, l2_offset_bytes=0, recurrence="auto",
                  wy_chunk_size=32, wy_min_tokens=256, wy_precision="fp32",
                  parallel_param_grads=True, parallel_shell=False, wy_value_tile=0, wy_tensor_warps=1,
-                 param_grad_rows=256, batch_tile=0):
+                 param_grad_rows=256, batch_tile=0, wy_tensor_backward=False,
+                 wy_tensor_boundary=False, wy_parallel_solve=False):
         super().__init__()
         self.cfg = cfg or Config()
         self.weight = torch.nn.Parameter(make_flat_parameters(self.cfg, device, dtype, seed))
@@ -408,6 +420,7 @@ class SharedGDN(torch.nn.Module):
             allow_tf32=allow_tf32, matmul_precision=matmul_precision, l2_fraction=l2_fraction, l2_window_bytes=l2_window_bytes,
             l2_offset_bytes=l2_offset_bytes, recurrence=recurrence, wy_chunk_size=wy_chunk_size,
             wy_min_tokens=wy_min_tokens, wy_precision=wy_precision,
+            wy_tensor_backward=wy_tensor_backward, wy_tensor_boundary=wy_tensor_boundary, wy_parallel_solve=wy_parallel_solve,
             parallel_param_grads=parallel_param_grads, parallel_shell=parallel_shell, wy_value_tile=wy_value_tile,
             wy_tensor_warps=wy_tensor_warps, param_grad_rows=param_grad_rows)))
         self._weight_session = None

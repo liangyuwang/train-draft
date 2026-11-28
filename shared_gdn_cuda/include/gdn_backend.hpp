@@ -19,6 +19,8 @@ struct BackendOptions {
     bool overlap=false, cache_weights=false, prewarm_weights=false;
     bool stage_weights=false, parallel_recurrence=true, allow_tf32=false;
     bool parallel_param_grads=true, parallel_shell=false;
+    // Independent compensated Tensor Core stages; storage and accumulators stay FP32.
+    bool wy_tensor_backward=false, wy_tensor_boundary=false, wy_parallel_solve=false;
     WYPrecision wy_precision=WYPrecision::FP32;
     MatmulPrecision matmul_precision=MatmulPrecision::Auto;
     GemmMode gemm=GemmMode::Cublas;
@@ -36,6 +38,8 @@ struct WeightCacheStats {
     std::uint64_t recurrence_fallbacks=0, cublas_phase_calls=0;
     std::uint64_t wy_forward_calls=0, wy_backward_calls=0, wy_chunks=0;
     std::uint64_t wy_tensor_forward_calls=0, wy_tensor_backward_calls=0;
+    std::uint64_t wy_tensor_gradient_calls=0, wy_tensor_boundary_forward_calls=0, wy_tensor_boundary_backward_calls=0;
+    std::uint64_t wy_parallel_solve_calls=0;
     std::uint64_t param_reduction_calls=0, param_reduction_tiles=0;
     std::uint64_t batched_forward_calls=0, batched_backward_calls=0;
     std::uint64_t parallel_shell_forward_launches=0, parallel_shell_backward_launches=0;

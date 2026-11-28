@@ -70,6 +70,11 @@ def check_python_options(repo):
     assert options({"parallel_param_grads":False})["parallel_param_grads"] is False
     assert options({"wy_precision":"bf16x6"}, options({"gemm":"scalar"}))["gemm"] == "scalar"
     cases = 19
+    for key in ("wy_tensor_backward", "wy_tensor_boundary", "wy_parallel_solve"):
+        assert options({})[key] is False
+        assert options({key: True})[key] is True
+        assert options({key: None}, options({key: True}))[key] is True
+        cases += 3
     for key, allowed, default in (("wy_value_tile", (0, 1, 2, 4, 8, 16, 32), 0),
                                   ("wy_tensor_warps", (1, 2, 4), 1),
                                   ("param_grad_rows", (128, 256, 512), 256)):
@@ -174,7 +179,8 @@ def check_python_session_and_autotune(repo):
         except expected: checks += 1
         else: raise AssertionError("API accepted an invalid call")
     rejects(lambda: namespace["_session_handle"](object(), params, session.options), TypeError)
-    for key, value in (("wy_value_tile", 8), ("wy_tensor_warps", 2), ("param_grad_rows", 128), ("parallel_shell", True)):
+    for key, value in (("wy_value_tile", 8), ("wy_tensor_warps", 2), ("param_grad_rows", 128), ("parallel_shell", True),
+                       ("wy_tensor_backward", True), ("wy_tensor_boundary", True), ("wy_parallel_solve", True)):
         rejects(lambda: session._native_handle(params, session.options | {key: value}), ValueError)
     for key, value in (("device", "cuda:1"), ("dtype", "fp32"), ("numel", lambda: 90), ("data_ptr", lambda: 1001)):
         altered = SimpleNamespace(**(vars(params) | {key: value}))

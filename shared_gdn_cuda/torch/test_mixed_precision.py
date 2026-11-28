@@ -27,6 +27,9 @@ def parse_args(argv=None):
     parser.add_argument('--wy-precision', choices=('fp32', 'bf16x6'), default='fp32')
     parser.add_argument('--parallel-param-grads', action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument('--parallel-shell', action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument('--wy-tensor-backward', action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument('--wy-tensor-boundary', action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument('--wy-parallel-solve', action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument('--wy-value-tile', type=int, choices=(0, 1, 2, 4, 8, 16, 32), default=0)
     parser.add_argument('--wy-tensor-warps', type=int, choices=(1, 2, 4), default=1)
     parser.add_argument('--param-grad-rows', type=int, choices=(128, 256, 512), default=256)
@@ -122,7 +125,8 @@ def main(argv=None):
                  window=32, stride=2, training=True, split=None, decode_prefix=None,
                  loss='both', overlap=False, cache_weights=False, prewarm_weights=False,
                  wy_precision=None, parallel_param_grads=None, wy_value_tile=None,
-                 wy_tensor_warps=None, param_grad_rows=None, parallel_shell=None):
+                 wy_tensor_warps=None, param_grad_rows=None, parallel_shell=None,
+                 wy_tensor_backward=None, wy_tensor_boundary=None, wy_parallel_solve=None):
         x, p, state, dy, ds = data
         oracle = kind == 'oracle'
         dtype = torch.float64 if oracle else x.dtype
@@ -135,6 +139,9 @@ def main(argv=None):
                        wy_precision=(args.wy_precision if wy_precision is None else wy_precision) if kind == 'native' else 'fp32',
                        parallel_param_grads=(args.parallel_param_grads if parallel_param_grads is None else parallel_param_grads) if kind == 'native' else False,
                        parallel_shell=(args.parallel_shell if parallel_shell is None else parallel_shell) if kind == 'native' else False,
+                       wy_tensor_backward=(args.wy_tensor_backward if wy_tensor_backward is None else wy_tensor_backward) if kind == 'native' else False,
+                       wy_tensor_boundary=(args.wy_tensor_boundary if wy_tensor_boundary is None else wy_tensor_boundary) if kind == 'native' else False,
+                       wy_parallel_solve=(args.wy_parallel_solve if wy_parallel_solve is None else wy_parallel_solve) if kind == 'native' else False,
                        wy_value_tile=(args.wy_value_tile if wy_value_tile is None else wy_value_tile) if kind == 'native' else 0,
                        wy_tensor_warps=(args.wy_tensor_warps if wy_tensor_warps is None else wy_tensor_warps) if kind == 'native' else 1,
                        param_grad_rows=(args.param_grad_rows if param_grad_rows is None else param_grad_rows) if kind == 'native' else 256,
@@ -215,7 +222,9 @@ def main(argv=None):
                'storage_dtype': str(dtype), 'matmul_precision': precision, 'recurrence': recurrence,
                'batch_tile': tile, 'window_size': window, 'state_stride': stride,
                'training': training, 'loss': loss, 'overlap': overlap,
-               'parallel_shell': args.parallel_shell, 'wy_precision': args.wy_precision, 'parallel_param_grads': args.parallel_param_grads,
+               'parallel_shell': args.parallel_shell, 'wy_precision': args.wy_precision,
+               'wy_tensor_backward': args.wy_tensor_backward, 'wy_tensor_boundary': args.wy_tensor_boundary,
+               'wy_parallel_solve': args.wy_parallel_solve, 'parallel_param_grads': args.parallel_param_grads,
                'wy_value_tile': args.wy_value_tile, 'wy_tensor_warps': args.wy_tensor_warps,
                'param_grad_rows': args.param_grad_rows,
                'fla_precision_contract': fla_precision_contract(dtype),
@@ -235,6 +244,7 @@ def main(argv=None):
                 precision=precision, recurrence=recurrence, tile=tile, window=window, stride=stride,
                 training=training, split=split, decode_prefix=decode_prefix, loss=loss, overlap=overlap,
                 wy_precision='fp32', parallel_param_grads=False, parallel_shell=False,
+                wy_tensor_backward=False, wy_tensor_boundary=False, wy_parallel_solve=False,
                 wy_value_tile=0, wy_tensor_warps=1, param_grad_rows=256)
             report['gpu_executed'] = True
             native64 = measure(values['native'], values['oracle'], 'bf16')
@@ -249,6 +259,14 @@ def main(argv=None):
             row['strict_control_passed'] = all(value['valid'] and value['passed'] for value in control.values())
             row['passed'] = row['passed'] and row['schedule_passed'] and row['strict_control_passed']
             actual_stats = row['native_stats']
+            for counter in ('wy_tensor_gradient_calls', 'wy_tensor_boundary_forward_calls', 'wy_tensor_boundary_backward_calls', 'wy_parallel_solve_calls'):
+                assert row['strict_wy_serial_reduction_stats'][counter] == 0
+            for flag, counter, base in (
+                (args.wy_tensor_backward, 'wy_tensor_gradient_calls', 'wy_backward_calls'),
+                (args.wy_tensor_boundary, 'wy_tensor_boundary_forward_calls', 'wy_forward_calls'),
+                (args.wy_tensor_boundary, 'wy_tensor_boundary_backward_calls', 'wy_backward_calls'),
+                (args.wy_parallel_solve and not args.wy_tensor_boundary, 'wy_parallel_solve_calls', 'wy_backward_calls')):
+                assert (actual_stats[counter] > 0) == (flag and actual_stats[base] > 0), actual_stats
             assert row['strict_wy_serial_reduction_stats']['wy_tensor_forward_calls'] == 0
             assert row['strict_wy_serial_reduction_stats']['param_reduction_calls'] == 0
             if args.wy_precision == 'bf16x6' and actual_stats['wy_forward_calls']:

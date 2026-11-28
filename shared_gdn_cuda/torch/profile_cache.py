@@ -58,6 +58,9 @@ def main(argv=None):
     parser.add_argument("--wy-precision", choices=("fp32", "bf16x6"), default="fp32")
     parser.add_argument("--parallel-param-grads", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--parallel-shell", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--wy-tensor-backward", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--wy-tensor-boundary", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--wy-parallel-solve", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--wy-value-tile", type=int, choices=(0, 1, 2, 4, 8, 16, 32), default=0)
     parser.add_argument("--wy-tensor-warps", type=int, choices=(1, 2, 4), default=1)
     parser.add_argument("--param-grad-rows", type=int, choices=(128, 256, 512), default=256)
@@ -91,7 +94,7 @@ def main(argv=None):
         parser.error("invalid L2 fraction/window/offset; offset must be 4-byte aligned")
     if args.allow_tf32 and (args.dtype=="bfloat16" or args.matmul_precision not in ("auto","tf32")):
         parser.error("allow-tf32 conflicts with storage dtype or matmul-precision")
-    if args.dtype=="float64" and (args.matmul_precision not in ("auto","fp32") or args.wy_precision != "fp32"):
+    if args.dtype=="float64" and (args.matmul_precision not in ("auto","fp32") or args.wy_precision != "fp32" or args.wy_tensor_backward or args.wy_tensor_boundary):
         parser.error("FP64 storage always uses FP64 arithmetic")
     if args.matmul_precision in ("tf32","bf16") and args.gemm!="cublas":
         parser.error("reduced matmul precision requires cuBLAS")
@@ -155,6 +158,8 @@ def main(argv=None):
         options = dict(recurrence=args.recurrence, wy_chunk_size=args.wy_chunk_size,
                        wy_precision=args.wy_precision, parallel_param_grads=args.parallel_param_grads,
                        parallel_shell=args.parallel_shell,
+                       wy_tensor_backward=args.wy_tensor_backward, wy_tensor_boundary=args.wy_tensor_boundary,
+                       wy_parallel_solve=args.wy_parallel_solve,
                        wy_value_tile=args.wy_value_tile, wy_tensor_warps=args.wy_tensor_warps,
                        param_grad_rows=args.param_grad_rows,
                        wy_min_tokens=args.wy_min_tokens, gemm=args.gemm, parallel_recurrence=not args.serial_recurrence,

@@ -19,7 +19,8 @@ from shared_gdn_cuda.torch import autotune as tuning
 BASE = dict(chunk_size=64, window_size=2048, state_stride=1, batch_tile=0,
             recurrence='auto', wy_precision='fp32', wy_chunk_size=32, wy_value_tile=0,
             wy_tensor_warps=1, parallel_param_grads=True, param_grad_rows=256,
-            gemm='cublas',matmul_precision='fp32',cache_weights=True,allow_tf32=False,parallel_shell=False)
+            gemm='cublas',matmul_precision='fp32',cache_weights=True,allow_tf32=False,parallel_shell=False,
+            wy_tensor_backward=False, wy_tensor_boundary=False, wy_parallel_solve=False)
 SPEC = dict(shape=[8,2048,64],stride=[131072,64,1],dtype='torch.float32',device='cuda:0',
             parameter_shape=[8192],parameter_stride=[1],configuration={},phase='training',
             cache_shape=[2,8,256],cache_stride=[2048,256,1],cache_dtype='torch.float32')
@@ -49,7 +50,7 @@ class Runner:
         return row
 
 
-def search(runner=None, *, base=None, spec=None, key=None, path=None, cap=1000, count=24, tc=True):
+def search(runner=None, *, base=None, spec=None, key=None, path=None, cap=1000, count=40, tc=True):
     return tuning._search(runner or Runner(),BASE if base is None else base,SPEC if spec is None else spec,
         {'unique':object.__repr__(runner)} if key is None else key,budget_bytes=cap,max_candidates=count,
         warmup=1,repeats=3,cache_path=path,allow_tensor_core=tc)
@@ -66,7 +67,7 @@ class SearchContracts(unittest.TestCase):
         self.assertEqual((plan.options['wy_precision'],plan.options['wy_chunk_size'],plan.options['wy_tensor_warps']),('bf16x6',64,4))
         self.assertTrue(any(o['wy_precision']=='bf16x6' and o['wy_chunk_size']==32 for o,*_ in runner.calls))
         self.assertTrue(any(o['batch_tile']==8 for o,*_ in runner.calls[:5]))
-        self.assertLessEqual(len(plan.report['candidates']),24)
+        self.assertLessEqual(len(plan.report['candidates']),40)
     def test_batch_boundary_interaction_does_not_freeze_old_serial_winner(self):
         def score(o):
             batch=o['batch_tile'] or 8
@@ -76,7 +77,7 @@ class SearchContracts(unittest.TestCase):
         plan=search(Runner(score=score))
         self.assertEqual((plan.options['batch_tile'],plan.options['wy_value_tile']),(8,4))
         self.assertTrue(any(r['search_stage']=='joint_batch_boundary' for r in plan.report['candidates']))
-        self.assertLessEqual(len(plan.report['candidates']),24)
+        self.assertLessEqual(len(plan.report['candidates']),40)
     def test_batch_revisited_after_shell_and_window_change(self):
         def score(o):
             batch=o['batch_tile'] or 8
@@ -93,7 +94,7 @@ class SearchContracts(unittest.TestCase):
         self.assertEqual((plan.options['batch_tile'],plan.options['window_size'],plan.options['parallel_shell']), (8,512,True))
         final=[r for r in plan.report['candidates'] if r['search_stage']=='batch_revisit']
         self.assertTrue(any(r['options']['parallel_shell'] and r['options']['window_size']==512 and r['options']['batch_tile']==8 for r in final))
-        self.assertLessEqual(len(plan.report['candidates']),24)
+        self.assertLessEqual(len(plan.report['candidates']),40)
     def test_training_stride_one_removes_replay_when_capacity_allows(self):
         runner=Runner(score=lambda o:10. if o['state_stride']==1 else 100.)
         plan=search(runner,base=BASE|dict(state_stride=2),spec=SPEC|dict(shape=[8,8192,64]))
@@ -103,7 +104,7 @@ class SearchContracts(unittest.TestCase):
         self.assertTrue(any(r['options']['window_size']==512 and r['options']['state_stride']==1 for r in windows))
         self.assertTrue(any(r['search_stage']=='batch_revisit' and r['options']['state_stride']==1
                             for r in plan.report['candidates']))
-        self.assertLessEqual(len(plan.report['candidates']),24)
+        self.assertLessEqual(len(plan.report['candidates']),40)
     def test_stride_one_rejected_when_checkpoint_tape_exceeds_budget(self):
         runner=Runner(score=lambda o:1. if o['state_stride']==1 else 100.,
                       estimate=lambda o:2000 if o['state_stride']==1 else 10)
@@ -172,6 +173,72 @@ class SearchContracts(unittest.TestCase):
     def test_explicit_no_tensor_core(self):
         runner=Runner();search(runner,tc=False)
         self.assertTrue(all(o['wy_precision']=='fp32' for o,*_ in runner.calls))
+    def test_independent_core_candidates_covered_by_default_budget(self):
+        runner=Runner();plan=search(runner)
+        candidates=[o for o,*_ in runner.calls]
+        self.assertTrue(any(o['wy_tensor_backward'] and not o['wy_tensor_boundary'] for o in candidates))
+        self.assertTrue(any(o['wy_tensor_boundary'] and not o['wy_tensor_backward'] for o in candidates))
+        self.assertTrue(any(o['wy_tensor_backward'] and o['wy_tensor_boundary'] for o in candidates))
+        for w in (1,2,4):
+            self.assertTrue(any(o['wy_tensor_boundary'] and not o['wy_tensor_backward'] and o['wy_tensor_warps']==w for o in candidates))
+            self.assertTrue(any(o['wy_tensor_backward'] and o['wy_tensor_boundary'] and o['wy_tensor_warps']==w for o in candidates))
+        self.assertTrue(any(o['wy_parallel_solve'] for o in candidates))
+        self.assertLessEqual(len(plan.report['candidates']),40)
+        for flags in ('wy_tensor_backward','wy_tensor_boundary','wy_parallel_solve'):
+            self.assertFalse(runner.reference_calls[0][flags])
+    def test_boundary_only_prefill_warps_and_large_windows_fit_budget(self):
+        runner=Runner(score=lambda o: 10000./o['window_size']/(2 if o['wy_tensor_boundary'] and o['wy_tensor_warps']==4 else 1))
+        plan=search(runner,spec=SPEC|dict(phase='prefill',shape=[8,8192,64]))
+        self.assertTrue(plan.options['wy_tensor_boundary'])
+        self.assertEqual((plan.options['wy_tensor_warps'],plan.options['window_size']),(4,8192))
+        self.assertLessEqual(len(plan.report['candidates']),40)
+        self.assertTrue(all(not o['wy_tensor_backward'] and not o['wy_parallel_solve'] for o,*_ in runner.calls))
+        signatures=[tuning._json(r['options']) for r in plan.report['candidates']]
+        self.assertEqual(len(signatures),len(set(signatures)))
+
+    def test_new_core_accuracy_rejection_keeps_strict_contract(self):
+        for flag in ('wy_tensor_backward','wy_tensor_boundary','wy_parallel_solve'):
+            runner=Runner(score=lambda o:1. if o[flag] else 100., accept=lambda o:not o[flag])
+            plan=search(runner,spec=SPEC|dict(dtype='torch.bfloat16'))
+            self.assertFalse(plan.options[flag])
+            self.assertTrue(any(r['options'][flag] and r.get('reason')=='accuracy' for r in plan.report['candidates']))
+            self.assertEqual(plan.report['accuracy_budgets']['gradient'],dict(atol=.03,rtol=.1))
+    def test_new_core_canonicalization_tracks_phase_and_fixed_boundary_solve(self):
+        enabled=BASE|dict(wy_tensor_backward=True,wy_tensor_boundary=True,wy_parallel_solve=True,wy_tensor_warps=4)
+        train=tuning._canonical(enabled,'training',2048)
+        self.assertTrue(train['wy_tensor_backward'] and train['wy_tensor_boundary'])
+        self.assertEqual(train['wy_tensor_warps'],4)
+        self.assertFalse(train['wy_parallel_solve'])
+        self.assertEqual(train['wy_value_tile'],0)
+        prefill=tuning._canonical(enabled,'prefill',2048)
+        self.assertFalse(prefill['wy_tensor_backward'] or prefill['wy_parallel_solve'])
+        self.assertTrue(prefill['wy_tensor_boundary'])
+        self.assertEqual(prefill['wy_tensor_warps'],4)
+        for phase,tokens in (('decode',1),('prefill',1),('training',1)):
+            opts=tuning._canonical(enabled,phase,tokens)
+            self.assertFalse(any(opts[k] for k in ('wy_tensor_backward','wy_tensor_boundary','wy_parallel_solve')))
+    def test_no_tensor_core_disables_new_routes_even_from_base_or_cache(self):
+        enabled=BASE|dict(wy_tensor_backward=True,wy_tensor_boundary=True,wy_precision='bf16x6')
+        runner=Runner();search(runner,base=enabled,tc=False)
+        self.assertTrue(all(o['wy_precision']=='fp32' and not o['wy_tensor_backward'] and not o['wy_tensor_boundary'] for o,*_ in runner.calls))
+        for flag in ('wy_tensor_backward','wy_tensor_boundary'):
+            self.assertIsNone(tuning._cached_options({'options':BASE|{flag:True}},BASE,'training',2048,False))
+    def test_large_finite_windows_are_measured_and_capacity_gated(self):
+        spec=SPEC|dict(shape=[8,8192,64])
+        runner=Runner(score=lambda o:10000./o['window_size'])
+        plan=search(runner,spec=spec)
+        self.assertEqual(plan.options['window_size'],8192)
+        self.assertTrue(any(o['window_size']==4096 for o,*_ in runner.calls))
+        self.assertTrue(any(o['window_size']==8192 for o,*_ in runner.calls))
+        runner=Runner(score=lambda o:10000./o['window_size'],estimate=lambda o:2000 if o['window_size']>2048 else 10)
+        plan=search(runner,spec=spec)
+        self.assertLessEqual(plan.options['window_size'],2048)
+        self.assertTrue(any(r['options']['window_size']==8192 and r.get('reason')=='estimated_capacity' for r in plan.report['candidates']))
+    def test_explicit_tiny_candidate_limit_is_still_hard_bound(self):
+        for count in (2,8,24):
+            plan=search(Runner(),count=count)
+            self.assertLessEqual(len(plan.report['candidates']),count)
+
     def test_frozen_copy_contract(self):
         plan=search(Runner());old=plan.options
         plan.options['window_size']=1;plan.report['candidates'].clear()

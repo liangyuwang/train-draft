@@ -63,11 +63,17 @@ case "$mode" in
       "$project_dir/tests/wy_gradcheck.cpp" -o "$project_dir/build/gdn_wy_gradcheck"
     "$project_dir/build/gdn_wy_gradcheck"
     ;;
+  wy-backward-tensor-check)
+    "${CXX:-c++}" -std=c++17 -O1 -g -Wall -Wextra -Werror \
+      -fsanitize=address,undefined -I"$project_dir/include" \
+      "$project_dir/tests/wy_backward_tensor_check.cpp" -o "$project_dir/build/gdn_wy_backward_tensor_check"
+    "$project_dir/build/gdn_wy_backward_tensor_check"
+    ;;
   cache-plan)
     "${CXX:-c++}" -std=c++17 -O1 -g -Wall -Wextra -Werror \
       -fsanitize=address,undefined -I"$project_dir/include" \
       "$project_dir/tests/cache_plan_test.cpp" -o "$project_dir/build/gdn_cache_plan"
     "$project_dir/build/gdn_cache_plan"
     ;;
-  *) echo "usage: bash shared_gdn_cuda/build.sh cpu|cuda|gradcheck|compact-check|batch-check|mixed-check|rule-gradcheck|wy-gradcheck|workspace-check|cache-plan" >&2; exit 2 ;;
+  *) echo "usage: bash shared_gdn_cuda/build.sh cpu|cuda|gradcheck|compact-check|batch-check|mixed-check|rule-gradcheck|wy-gradcheck|workspace-check|wy-backward-tensor-check|cache-plan" >&2; exit 2 ;;
 esac

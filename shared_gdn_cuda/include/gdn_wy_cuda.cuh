@@ -7,6 +7,9 @@
 #include "gdn_wy_math.hpp"
 #include "gdn_cuda_compute.cuh"
 #include "gdn_wy_tensor.cuh"
+#include "gdn_wy_backward_tensor.cuh"
+#include "gdn_wy_boundary_tensor.cuh"
+#include "gdn_wy_cooperative.cuh"
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
@@ -131,7 +134,7 @@ template<class T> __global__ void forward_state_kernel(wy::Shape s,
 // result R is subsequently used by parallel, local analytic q/k/v/gate VJPs.
 template<class T> __global__ void backward_state_kernel(wy::Shape s,
     wy::Inputs<T> all_in,T* all_work,const T* all_dout,const T* all_dfinal,T* all_dinitial,int tile,
-    std::size_t batches,std::size_t work_stride,std::size_t state_stride) {
+    std::size_t batches,std::size_t work_stride,std::size_t state_stride,bool parallel_solve=false) {
     extern __shared__ double storage[];
     T* live=reinterpret_cast<T*>(storage);
     T* rhs=live+s.k*std::size_t(tile);
@@ -171,17 +174,26 @@ template<class T> __global__ void backward_state_kernel(wy::Shape s,
                 rhs[at]=value;
             }
             __syncthreads();
-            // A thread owns one full triangular solve column. Distinct columns
-            // never read each other's partially solved values.
-            for (std::size_t j=threadIdx.x;j<std::size_t(tile);j+=blockDim.x) {
-                const std::size_t vj=vstart+j;
-                if (vj<s.v) for (std::size_t stop=length;stop>0;--stop) {
-                    const std::size_t i=stop-1;
-                    T value=rhs[i*std::size_t(tile)+j];
-                    for (std::size_t r=i+1;r<length;++r)
-                        value-=work[a.lower+s.matrix(b,h,r,i)]*rhs[r*std::size_t(tile)+j];
-                    rhs[i*std::size_t(tile)+j]=value;
-                    work[a.r+s.row(b,h,i)*s.v+vj]=value;
+            if (parallel_solve) {
+                wy_cooperative::backward_solve(s,work,rhs,b,h,length,tile,
+                    (s.v-vstart<std::size_t(tile)?s.v-vstart:std::size_t(tile)));
+                for (std::size_t at=threadIdx.x;at<length*std::size_t(tile);at+=blockDim.x) {
+                    const auto i=at/std::size_t(tile),j=at%std::size_t(tile),vj=vstart+j;
+                    if (vj<s.v) work[a.r+s.row(b,h,i)*s.v+vj]=rhs[at];
+                }
+            } else {
+                // A thread owns one full triangular solve column. Distinct columns
+                // never read each other's partially solved values.
+                for (std::size_t j=threadIdx.x;j<std::size_t(tile);j+=blockDim.x) {
+                    const std::size_t vj=vstart+j;
+                    if (vj<s.v) for (std::size_t stop=length;stop>0;--stop) {
+                        const std::size_t i=stop-1;
+                        T value=rhs[i*std::size_t(tile)+j];
+                        for (std::size_t r=i+1;r<length;++r)
+                            value-=work[a.lower+s.matrix(b,h,r,i)]*rhs[r*std::size_t(tile)+j];
+                        rhs[i*std::size_t(tile)+j]=value;
+                        work[a.r+s.row(b,h,i)*s.v+vj]=value;
+                    }
                 }
             }
             __syncthreads();
@@ -230,26 +242,41 @@ inline int value_tile(const wy::Shape& s,std::size_t max_shared,std::size_t scal
 template<class T> inline void forward(cudaStream_t stream,const Config& c,std::size_t n,int microchunk,
     const T* q,const T* k,const T* v,const T* alpha,const T* beta,const T* initial,
     T* work,T* output,T* final_state,bool training,std::size_t max_shared,std::size_t batches=1,bool tensor_core=false,
-    int requested_value_tile=0,int tensor_warps=1) {
+    int requested_value_tile=0,int tensor_warps=1,bool tensor_boundary=false) {
     if (!batches) return;
     const auto s=shape(c,n,microchunk);
     const std::size_t work_stride=wy::Layout(s,training).total,state_stride=StateLayout(c).total;
     const wy::Inputs<T> in{q,k,v,alpha,beta};
     const std::size_t pairs=wy::matrix_jobs(s);
-    // Reject an invalid tuning candidate before any kernels modify workspace.
-    const int tile=value_tile(s,max_shared,sizeof(T),requested_value_tile);
+    // Check the selected boundary implementation before any kernel mutates work.
+    // Its WMMA tile is fixed at 16 columns; the SIMT tile is an independent knob.
+    if constexpr (std::is_same<T,float>::value) {
+        if (tensor_boundary && wy_boundary_tensor::shared_bytes(s,tensor_warps)>max_shared)
+            throw std::invalid_argument("boundary Tensor Core tile exceeds shared-memory capacity");
+    }
+    const int tile=tensor_boundary && std::is_same<T,float>::value?16:
+        value_tile(s,max_shared,sizeof(T),requested_value_tile);
     if constexpr (std::is_same<T,float>::value) {
         if (tensor_core) wy_tensor::local<0>(stream,s,in,work,batches,work_stride,nullptr,nullptr,tensor_warps);
         else local<0>(stream,pairs,s,in,work,batches,work_stride);
     } else local<0>(stream,pairs,s,in,work,batches,work_stride);
     local<1>(stream,wy::solve_jobs(s),s,in,work,batches,work_stride);
-    const std::size_t bytes=(s.k+s.c)*std::size_t(tile)*sizeof(T);
-    if (bytes>48*1024)
-        cuda_compute::cuda_check(cudaFuncSetAttribute(forward_state_kernel<T>,
-            cudaFuncAttributeMaxDynamicSharedMemorySize,int(bytes)),"opt in WY forward shared memory");
-    const unsigned grid=unsigned(std::min<std::size_t>(65535,batches*s.h*((s.v+tile-1)/tile)));
-    forward_state_kernel<T><<<grid,128,bytes,stream>>>(s,in,work,initial,final_state,tile,batches,work_stride,state_stride);
-    cuda_compute::cuda_check(cudaGetLastError(),"launch GDN WY boundary forward");
+    bool boundary_done=false;
+    if constexpr (std::is_same<T,float>::value) {
+        if (tensor_boundary) {
+            wy_boundary_tensor::forward(stream,s,in,work,initial,final_state,batches,work_stride,state_stride,max_shared,tensor_warps);
+            boundary_done=true;
+        }
+    }
+    if (!boundary_done) {
+        const std::size_t bytes=(s.k+s.c)*std::size_t(tile)*sizeof(T);
+        if (bytes>48*1024)
+            cuda_compute::cuda_check(cudaFuncSetAttribute(forward_state_kernel<T>,
+                cudaFuncAttributeMaxDynamicSharedMemorySize,int(bytes)),"opt in WY forward shared memory");
+        const unsigned grid=unsigned(std::min<std::size_t>(65535,batches*s.h*((s.v+tile-1)/tile)));
+        forward_state_kernel<T><<<grid,128,bytes,stream>>>(s,in,work,initial,final_state,tile,batches,work_stride,state_stride);
+        cuda_compute::cuda_check(cudaGetLastError(),"launch GDN WY boundary forward");
+    }
     if constexpr (std::is_same<T,float>::value) {
         if (tensor_core) wy_tensor::local<2>(stream,s,in,work,batches,work_stride,output,nullptr,tensor_warps);
         else local<2>(stream,wy::output_jobs(s),s,in,work,batches,work_stride,output);
@@ -259,28 +286,51 @@ template<class T> inline void forward(cudaStream_t stream,const Config& c,std::s
 template<class T> inline void backward(cudaStream_t stream,const Config& c,std::size_t n,int microchunk,
     const T* q,const T* k,const T* v,const T* alpha,const T* beta,T* work,const T* dout,
     const T* dfinal,T* dq,T* dk,T* dv,T* dalpha,T* dbeta,T* dinitial,std::size_t max_shared,std::size_t batches=1,bool tensor_core=false,
-    int requested_value_tile=0,int tensor_warps=1) {
+    int requested_value_tile=0,int tensor_warps=1,bool tensor_gradients=false,
+    bool tensor_boundary=false,bool parallel_solve=false) {
     if (!batches) return;
     const auto s=shape(c,n,microchunk);
     const std::size_t work_stride=wy::Layout(s,true).total,state_stride=StateLayout(c).total;
     const wy::Inputs<T> in{q,k,v,alpha,beta};
     const wy::Gradients<T> grads{dq,dk,dv,dalpha,dbeta};
-    const int tile=value_tile(s,max_shared,sizeof(T),requested_value_tile);
-    const std::size_t bytes=(s.k+s.c)*std::size_t(tile)*sizeof(T);
-    if (bytes>48*1024)
-        cuda_compute::cuda_check(cudaFuncSetAttribute(backward_state_kernel<T>,
-            cudaFuncAttributeMaxDynamicSharedMemorySize,int(bytes)),"opt in WY backward shared memory");
-    const unsigned grid=unsigned(std::min<std::size_t>(65535,batches*s.h*((s.v+tile-1)/tile)));
-    backward_state_kernel<T><<<grid,128,bytes,stream>>>(s,in,work,dout,dfinal,dinitial,tile,batches,work_stride,state_stride);
-    cuda_compute::cuda_check(cudaGetLastError(),"launch GDN WY boundary backward");
+    // Check the selected boundary implementation before any kernel mutates work.
+    // Its WMMA tile is fixed at 16 columns; the SIMT tile is an independent knob.
+    if constexpr (std::is_same<T,float>::value) {
+        if (tensor_boundary && wy_boundary_tensor::shared_bytes(s,tensor_warps)>max_shared)
+            throw std::invalid_argument("boundary Tensor Core tile exceeds shared-memory capacity");
+    }
+    const int tile=tensor_boundary && std::is_same<T,float>::value?16:
+        value_tile(s,max_shared,sizeof(T),requested_value_tile);
+    bool boundary_done=false;
+    if constexpr (std::is_same<T,float>::value) {
+        if (tensor_boundary) {
+            wy_boundary_tensor::backward(stream,s,in,work,dout,dfinal,dinitial,batches,work_stride,state_stride,max_shared,tensor_warps);
+            boundary_done=true;
+        }
+    }
+    if (!boundary_done) {
+        const std::size_t bytes=(s.k+s.c)*std::size_t(tile)*sizeof(T);
+        if (bytes>48*1024)
+            cuda_compute::cuda_check(cudaFuncSetAttribute(backward_state_kernel<T>,
+                cudaFuncAttributeMaxDynamicSharedMemorySize,int(bytes)),"opt in WY backward shared memory");
+        const unsigned grid=unsigned(std::min<std::size_t>(65535,batches*s.h*((s.v+tile-1)/tile)));
+        backward_state_kernel<T><<<grid,128,bytes,stream>>>(s,in,work,dout,dfinal,dinitial,tile,batches,work_stride,state_stride,parallel_solve);
+        cuda_compute::cuda_check(cudaGetLastError(),"launch GDN WY boundary backward");
+    }
     const std::size_t pairs=wy::matrix_jobs(s);
     if constexpr (std::is_same<T,float>::value) {
         if (tensor_core) wy_tensor::local<3>(stream,s,in,work,batches,work_stride,nullptr,dout,tensor_warps);
         else local<3>(stream,pairs,s,in,work,batches,work_stride,static_cast<T*>(nullptr),dout,grads);
     } else local<3>(stream,pairs,s,in,work,batches,work_stride,static_cast<T*>(nullptr),dout,grads);
-    local<4>(stream,wy::state_product_jobs(s),s,in,work,batches,work_stride,static_cast<T*>(nullptr),dout,grads);
+    if constexpr (std::is_same<T,float>::value) {
+        if (tensor_gradients) wy_backward_tensor::state_products(stream,s,in,work,dout,grads,batches,work_stride,tensor_warps);
+        else local<4>(stream,wy::state_product_jobs(s),s,in,work,batches,work_stride,static_cast<T*>(nullptr),dout,grads);
+    } else local<4>(stream,wy::state_product_jobs(s),s,in,work,batches,work_stride,static_cast<T*>(nullptr),dout,grads);
     local<5>(stream,pairs,s,in,work,batches,work_stride,static_cast<T*>(nullptr),dout,grads);
-    local<6>(stream,wy::local_gradient_jobs(s),s,in,work,batches,work_stride,static_cast<T*>(nullptr),dout,grads);
+    if constexpr (std::is_same<T,float>::value) {
+        if (tensor_gradients) wy_backward_tensor::local_gradients(stream,s,in,work,dout,grads,batches,work_stride,tensor_warps);
+        else local<6>(stream,wy::local_gradient_jobs(s),s,in,work,batches,work_stride,static_cast<T*>(nullptr),dout,grads);
+    } else local<6>(stream,wy::local_gradient_jobs(s),s,in,work,batches,work_stride,static_cast<T*>(nullptr),dout,grads);
     local<7>(stream,wy::product_vjp_jobs(s),s,in,work,batches,work_stride,static_cast<T*>(nullptr),dout,grads);
     local<8>(stream,n*s.h,s,in,work,batches,work_stride,static_cast<T*>(nullptr),dout,grads);
 }

@@ -23,7 +23,7 @@ o_t = scale * q_t^T S_t
 
 ## GPU 构建与验收
 
-使用已安装的 CUDA Toolkit、兼容的 CUDA PyTorch、setuptools 和官方 [FLA](https://github.com/fla-org/flash-linear-attention)。RTX 5090 需要支持 SM120 的工具链（CUDA 12.8 起）；不执行 pip，不需要 ninja。旧扩展需要重编译，本版 binding ABI 为 5。构建追踪头文件依赖，`--force` 可显式强制重编译。
+使用已安装的 CUDA Toolkit、兼容的 CUDA PyTorch、setuptools 和官方 [FLA](https://github.com/fla-org/flash-linear-attention)。RTX 5090 需要支持 SM120 的工具链（CUDA 12.8 起）；不执行 pip，不需要 ninja。旧扩展需要重编译，本版 binding ABI 为 9。构建追踪头文件依赖，`--force` 可显式强制重编译。
 
 ```bash
 python -m shared_gdn_cuda.torch.build --arch 12.0 --force
@@ -50,7 +50,7 @@ python -m shared_gdn_cuda.torch.benchmark --allow-tf32 --report reports/attentio
 
 `SharedGDN(..., dtype=torch.bfloat16, matmul_precision="auto")` 接收 BF16 hidden state 和 BF16 共享权重，返回 BF16 输出。训练 hidden tape、loop 间 hidden 和 dx 也使用 BF16。每轮 recurrent **和卷积** cache、checkpoint、replay state/dstate 保持 FP32，`cache_shape` 不变，`cache_dtype(x.dtype)` 给出对应 cache dtype。默认初始 cache 自动创建为 FP32；传入 BF16 cache 会报错。
 
-内部 QKV 投影输出、归一化/卷积/门控、Q/K/V、WY 因子/边界/三角求解/状态点积仍保持 FP32。这里只降低 loop activation 存储与投影 dot 精度，不声称所有临时激活都缩成 BF16。FP32 recurrent state 的优势不只在最终 cache：高精度边界状态和 state contraction/replay 同样需要保留。FLA 自身已有 FP32 活跃状态及最终 cache，其 BF16 chunk 中仍有输入 dtype 的边界存储和状态点积转换；来源见 [FLA chunk state](https://github.com/fla-org/flash-linear-attention/blob/main/fla/ops/common/chunk_delta_h.py)。新的 BF16 精度优势必须重新实测，不能从旧 FP32 结果直接推断。
+默认路径中，内部 QKV 投影输出、归一化/卷积/门控、Q/K/V、WY 因子/边界/三角求解/状态点积仍保持 FP32。ABI 9 的可选 compensated Tensor Core 核心保留这些数组的 FP32 存储，仅在 shared memory 中分解矩阵操作数，见下方独立核心路径。这里只降低 loop activation 存储与投影 dot 精度，不声称所有临时激活都缩成 BF16。FP32 recurrent state 的优势不只在最终 cache：高精度边界状态和 state contraction/replay 同样需要保留。FLA 自身已有 FP32 活跃状态及最终 cache，其 BF16 chunk 中仍有输入 dtype 的边界存储和状态点积转换；来源见 [FLA chunk state](https://github.com/fla-org/flash-linear-attention/blob/main/fla/ops/common/chunk_delta_h.py)。新的 BF16 精度优势必须重新实测，不能从旧 FP32 结果直接推断。
 
 | 存储 dtype | `matmul_precision` | 投影、输入梯度和矩阵 dW 的计算 |
 | --- | --- | --- |
@@ -77,7 +77,7 @@ with model.weight_cache():
 FLA BF16 基线实际调用 BF16 linear、BF16 Q/K/V GDN 算子，并保留 FP32 scalar/norm/conv/cache；其 projection output 和 readout 也会按 BF16 舍入。native 的这些内部数组保留 FP32，因此两者是相同模型数学、相同存储值下的不同舍入策略，不是相同内部精度。报告明确记录这一点；PyTorch TF32 开关不能控制 FLA Triton 内部每个 dot/solve。
 
 ```bash
-# 主 BF16 测试与端到端速度；必须先用现有依赖重编译 ABI 8
+# 主 BF16 测试与端到端速度；必须先用现有依赖重编译 ABI 9
 python -m shared_gdn_cuda.torch.test_mixed_precision
 python -m shared_gdn_cuda.torch.benchmark --dtype bfloat16 --matmul-precision bf16 \
     --batch-sizes 1 16 --lengths 128 2048 8192 --report reports/bf16_speed.json
@@ -299,7 +299,7 @@ python -m shared_gdn_cuda.torch.benchmark \
     --dtype bfloat16 --matmul-precision bf16 \
     --batch-sizes 1 8 --lengths 2048 8192 \
     --variants native_window_wy_reference native_window_autotuned \
-    --autotune-budget-mib 2048 --autotune-max-candidates 24 \
+    --autotune-budget-mib 2048 --autotune-max-candidates 40 \
     --autotune-cache reports/gdn_tuning.json \
     --report reports/autotuned_speed.json
 ```
@@ -318,7 +318,7 @@ BF16 调优失败不能仅凭旧版通用错误文字判断为“用了 FP32 容
 
 测速结果新增 `configuration_label`、`native_ablations` 和 `batch_scaling`。只有其余设置一致时，才将 native 配对比值归因于某个开关；batch 延迟和总吞吐分别统计，并标注执行计划是否变化。FLA 未通过其 FP64 门槛时，原始测速比值保留为 diagnostic，`speedup_vs_fla` 继续为 null。B 从 1 增到 8、耗时增约 2 倍对应约 4 倍总吞吐，单凭该比值不能断言 batch 未并行或只有 Tensor Core 才能改善。
 
-先构建 ABI 8，然后用固定配置隔离 shell 收益，再比较调优结果：
+先构建 ABI 9，然后用固定配置隔离 shell 收益，再比较调优结果：
 
 ```bash
 python -m shared_gdn_cuda.torch.build --arch 10.0 --force
@@ -335,6 +335,45 @@ python -m shared_gdn_cuda.torch.benchmark \
 ```
 
 `native_window_wy_parallel` 与 `native_window_wy_shell` 的唯一后端差异是 shell 开关；其它配置与精度门相同。FP32 对照可将 dtype/投影改为 float32/fp32。本机仅有 host 检查结果，新 kernel 的 CUDA 编译、真实精度、GPU 内存安全和加速幅度仍待实机验证。
+
+## 独立 backward 与边界 Tensor Core 路径（ABI 9）
+
+BF16 的投影原已通过 cuBLAS 接收 BF16 操作数和 FP32 累加；本版补充原先主要使用 SIMT 的 GDN 核心。三个选项独立于 `wy_precision`，默认均关闭，autotune 只从通过原有精度和容量检查的候选中选取：
+
+| 选项 | 覆盖范围 |
+|---|---|
+| `wy_tensor_backward=True` | `dO*S_entryᵀ`、`R*S_entryᵀ`、`U*dS_exitᵀ` 三组乘积，以及局部 dQ/dK 的三组乘积；每组三个乘积融合为一个 WMMA launch，共享操作数分解 |
+| `wy_tensor_boundary=True` | forward/reverse chunk 边界矩阵收缩；同一 CTA 内推进 chunk、更新 FP32 live S/dS，并执行 FP32 三角求解 |
+| `wy_parallel_solve=True` | SIMT backward 边界的逐列求解改为 warp 协作 FP32 求解；Tensor Core 边界已内置协作求解，不重复启用 |
+
+两个 Tensor Core 选项都采用 BF16x6 残差分解，不是将 FP32 中间状态直接截断为一次 BF16 乘积。主项、交叉项、残差分别 FP32 累加。操作数超出安全范围时回退到 FP32 点积；GDN 方程、causal 顺序、短卷积、norm/gate、共享权重和缓存格式不变。分解/乘加顺序仍不同于 strict FP32，是否保留当前精度必须按相同权重、输入和 cotangents 实测；不承诺逐位一致，也不放宽 atol/rtol。state、dstate、工作区和跨 loop 累计 dW 始终保持 FP32。
+
+梯度乘积的 grid 跨 batch/head/chunk，1/2/4 warp 由 `wy_tensor_warps` 选择。Tensor Core 边界固定每 CTA 16 个 value 列，1/2/4 warp 协作处理行方向并共享 B 操作数；`wy_value_tile` 仅控制原 SIMT 边界。动态与静态 shared memory 总量在启动前检查。新路径没有全序列分解副本，也没有新增 global scratch；有限窗口、hidden/checkpoint tape 和 backward 重算规则保持原有合同。prefill/重算采用相同计划；单 token decode 不进入 WY，继续原递推路径。
+
+Autotune cache schema 升至 3，默认最多 40 个候选。除了分别探测梯度 TC、边界 TC、组合和协作求解，也在容量门下探测 4096/8192 窗口及 checkpoint 策略。可以显式减小候选数，但搜索不再保证覆盖全部组合。`allow_tensor_core=False` 禁止所有 WY TC 候选，不改变用户指定的投影精度。
+
+真实 GPU 验证请先重编扩展（下例 SM100；RTX 5090 改为 `--arch 12.0`，Hopper 改为 `9.0`）：
+
+```bash
+python -m shared_gdn_cuda.torch.build --arch 10.0 --force
+python -m shared_gdn_cuda.torch.test_wy_core --report reports/wy_core_accuracy.json
+python -m shared_gdn_cuda.torch.test_mixed_precision --wy-tensor-backward --wy-tensor-boundary \
+    --wy-tensor-warps 4 --report reports/wy_core_fla_accuracy.json
+python -m shared_gdn_cuda.torch.test_autotune --report reports/autotune_core_contract.json
+python -m shared_gdn_cuda.torch.benchmark \
+    --dtype bfloat16 --matmul-precision bf16 \
+    --batch-sizes 1 2 4 8 --lengths 2048 8192 \
+    --wy-value-tile 4 --wy-tensor-warps 4 --param-grad-rows 128 \
+    --variants native_window_wy_core_reference native_window_wy_grad_tensor \
+        native_window_wy_boundary_tensor native_window_wy_core_tensor \
+        native_window_wy_solve native_window_autotuned \
+    --autotune-max-candidates 40 --autotune-cache reports/gdn_tuning_v3.json \
+    --report reports/core_tensor_speed.json
+```
+
+固定五个变体保留相同投影、parallel shell/参数归约和窗口设置，分别隔离新开关；TC 边界的 16 列内部布局是该实现的一部分。autotuned 变体可改变执行计划，其速度不能归因于单个开关。`wy_tensor_gradient_calls`、`wy_tensor_boundary_forward_calls/backward_calls`、`wy_parallel_solve_calls` 记录实际调度，硬件 MMA 使用率仍需 profiler；不能把请求选项视作硬件性能证据。FP32 对照将 dtype/投影改为 float32/fp32。GPU 检查失败仍报告失败，不应将 grad-atol 提到 2.0 作为通过的依据。
+
+本机没有 torch、FLA、nvcc 或 NVIDIA GPU。新增 kernel 的 CUDA 编译、硬件数值、compute-sanitizer 和速度尚未验证；host 检查不代表这些 GPU 检查通过。现有 FP32 路径和原始误差门保留，真实 GPU 上只有精度合格且更快的候选才应进入选定计划。
 
 ## 无 GPU 的辅助检查
 
@@ -354,6 +393,9 @@ python3 tests/check_binding_schedule.py
 python3 tests/check_parameter_reduce.py
 python3 tests/check_optimization_dispatch.py
 python3 tests/check_wy_tensor_schedule.py
+python3 tests/check_wy_backward_tensor_schedule.py --with-boundary
+python3 tests/check_wy_boundary_tensor.py
+bash shared_gdn_cuda/build.sh wy-backward-tensor-check
 python3 tests/check_decode_vjp_contract.py
 python3 tests/check_batch_binding_schedule.py
 python3 tests/check_mixed_binding_schedule.py

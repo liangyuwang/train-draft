@@ -20,11 +20,12 @@ import time
 
 from .accuracy_metrics import tensor_metrics
 
-SCHEMA = 2
+SCHEMA = 3
 SCHEDULE_DEFAULTS = dict(chunk_size=64, window_size=2048, state_stride=1, batch_tile=0)
 TUNABLE = frozenset(('recurrence', 'wy_precision', 'wy_chunk_size', 'wy_value_tile',
                      'wy_tensor_warps', 'parallel_param_grads', 'param_grad_rows',
-                     'window_size', 'batch_tile', 'parallel_shell', 'state_stride'))
+                     'window_size', 'batch_tile', 'parallel_shell', 'state_stride',
+                     'wy_tensor_backward', 'wy_tensor_boundary', 'wy_parallel_solve'))
 _MEMORY_CACHE = {}
 
 
@@ -110,13 +111,18 @@ def _canonical(options, phase, tokens):
     if phase == 'decode' or tokens == 1:
         result.update(recurrence='recurrent', wy_precision='fp32', wy_tensor_warps=1,
                       wy_value_tile=0, wy_chunk_size=32, window_size=1, parallel_param_grads=False,
-                      param_grad_rows=256, parallel_shell=False)
+                      param_grad_rows=256, parallel_shell=False, wy_tensor_backward=False,
+                      wy_tensor_boundary=False, wy_parallel_solve=False)
     elif result['recurrence'] == 'recurrent':
-        result.update(wy_precision='fp32', wy_tensor_warps=1, wy_value_tile=0, wy_chunk_size=32)
-    if result['wy_precision'] == 'fp32':
-        result['wy_tensor_warps'] = 1
+        result.update(wy_precision='fp32', wy_tensor_warps=1, wy_value_tile=0, wy_chunk_size=32,
+                      wy_tensor_backward=False, wy_tensor_boundary=False, wy_parallel_solve=False)
     if phase != 'training':
-        result.update(parallel_param_grads=False, param_grad_rows=256)
+        result.update(parallel_param_grads=False, param_grad_rows=256, wy_tensor_backward=False, wy_parallel_solve=False)
+    if result.get('wy_tensor_boundary', False):
+        result['wy_parallel_solve'] = False  # fused boundary has its own cooperative solve
+        result['wy_value_tile'] = 0  # unused SIMT tile must not consume duplicate trials
+    if result['wy_precision'] == 'fp32' and not (result.get('wy_tensor_backward', False) or result.get('wy_tensor_boundary', False)):
+        result['wy_tensor_warps'] = 1
     if not result['parallel_param_grads']:
         result['param_grad_rows'] = 256
     return result
@@ -151,14 +157,27 @@ def _groups(base, phase, tokens, batch, allow_tensor_core):
     if allow_tensor_core:
         modes += [dict(recurrence='wy', wy_precision='bf16x6', wy_chunk_size=c,
                        wy_tensor_warps=w) for c in (32,64) for w in (1,2,4)]
-    # Reserve reduction, shell, two windows and the final batch revisit. The
-    # default 24-trial budget covers C64 Tensor Core even when C32 loses.
-    yield 'mode_chunk_warps', modes, final_reserve+3+(3 if phase=='training' else 0)
+    # Reserve the independent core routes, reductions and finite-window probes.
+    # The 40-trial default covers new core combinations and C64 local products.
+    yield 'mode_chunk_warps', modes, final_reserve+12+(3 if phase=='training' else 0)
+    core = ([dict(recurrence='wy', wy_tensor_boundary=False, wy_parallel_solve=True)]
+            if phase == 'training' else [])
+    if allow_tensor_core:
+        core += [dict(recurrence='wy', wy_precision='fp32', wy_tensor_backward=False,
+                      wy_tensor_boundary=True, wy_tensor_warps=w) for w in (1,2,4)]
+        if phase == 'training':
+            core += [dict(recurrence='wy', wy_precision='fp32', wy_tensor_backward=True,
+                          wy_tensor_boundary=False, wy_tensor_warps=w) for w in (1,2,4)]
+            core += [dict(recurrence='wy', wy_precision='fp32', wy_tensor_backward=True,
+                          wy_tensor_boundary=True, wy_tensor_warps=w) for w in (1,2,4)]
+            core += [dict(recurrence='wy', wy_precision='bf16x6', wy_tensor_backward=True,
+                          wy_tensor_boundary=True, wy_tensor_warps=4)]
+    yield 'independent_tensor_core', core, final_reserve+6+(3 if phase=='training' else 0)
     if phase == 'training':
         yield 'gradient_rows', [dict(parallel_param_grads=False)] + [
-            dict(parallel_param_grads=True,param_grad_rows=r) for r in (128,256,512)], final_reserve+3
-    yield 'parallel_shell', [dict(parallel_shell=True),dict(parallel_shell=False)], final_reserve+2
-    yield 'boundary_refine', [dict(wy_value_tile=t) for t in (8,16,32,0,2,1)], final_reserve+2
+            dict(parallel_param_grads=True,param_grad_rows=r) for r in (128,256,512)], final_reserve+6
+    yield 'parallel_shell', [dict(parallel_shell=True),dict(parallel_shell=False)], final_reserve+5
+    yield 'boundary_refine', [dict(wy_value_tile=t) for t in (8,16,32,0,2,1)], final_reserve+4
     windows = []
     current_window = min(tokens, base['window_size'] or base['chunk_size'])
     if phase=='training' and base['state_stride']>1 and current_window<tokens:
@@ -166,7 +185,9 @@ def _groups(base, phase, tokens, batch, allow_tensor_core):
         # replay, at the cost of more state tape. The normal estimate/peak gates
         # must approve that extra storage. Earlier groups keep window unchanged.
         windows.append(dict(state_stride=1))
-    for window in (512,1024,256,2048):
+    # Include larger finite windows before the remaining small-window probes,
+    # so long-sequence plans can amortize launch/replay without unbounded tape.
+    for window in (4096,8192,512,1024,256,2048) if tokens>2048 else (512,1024,256,2048):
         size = min(tokens,window)
         patch = dict(window_size=size)
         if phase=='training' and base['state_stride']>1 and size<tokens:
@@ -238,7 +259,8 @@ def _cached_options(entry, base, phase, tokens, allow_tensor_core):
     candidate = entry['options']
     if candidate.keys() != base.keys() or any(candidate[k] != base[k] for k in base if k not in TUNABLE):
         return None
-    if not allow_tensor_core and candidate['wy_precision'] != 'fp32':
+    if not allow_tensor_core and (candidate['wy_precision'] != 'fp32' or
+                                  candidate['wy_tensor_backward'] or candidate['wy_tensor_boundary']):
         return None
     if candidate.get('wy_precision') not in ('fp32', 'bf16x6') or candidate.get('recurrence') not in ('auto', 'wy', 'recurrent'):
         return None
@@ -251,13 +273,16 @@ def _cached_options(entry, base, phase, tokens, allow_tensor_core):
         return None
     if base['batch_tile'] and (not candidate['batch_tile'] or candidate['batch_tile'] > base['batch_tile']):
         return None
-    if any(not isinstance(candidate[k], bool) for k in ('parallel_param_grads','parallel_shell')): return None
+    if any(not isinstance(candidate[k], bool) for k in ('parallel_param_grads','parallel_shell',
+        'wy_tensor_backward','wy_tensor_boundary','wy_parallel_solve')): return None
     return _canonical(candidate, phase, tokens)
 
 
 def _search(runner, base, spec, key_material, *, budget_bytes, max_candidates,
             warmup, repeats, cache_path, allow_tensor_core):
     started = time.perf_counter()
+    if not allow_tensor_core:
+        base = dict(base, wy_precision='fp32', wy_tensor_backward=False, wy_tensor_boundary=False)
     key = _digest(key_material)
     report = {'schema': SCHEMA, 'key': key, 'key_material': key_material, 'status': 'starting',
               'phase': spec['phase'], 'objective': 'forward_backward' if spec['phase']=='training' else spec['phase'],
@@ -269,11 +294,12 @@ def _search(runner, base, spec, key_material, *, budget_bytes, max_candidates,
               'memory_contract': 'incremental candidate torch allocated bytes above caller residency; includes isolated clones, cotangents, outputs, tape, scratch and returned gradients; excludes CUDA library internals, calibration references and CPU reference tensors; conservative preflight plus measured rejection, not a CUDA allocation quota',
               'timing_contract': 'synchronized host time selects winner; CUDA event intervals also reported; fresh full forward+backward for training; clone/setup/validation/cache persistence excluded from steady samples',
               'state_contract': 'isolated detached clones; autograd.grad never writes user .grad; exact supplied cotangents or independent private unit probes; selected options fixed through forward/recompute/backward',
-              'search': 'bounded joint batch/boundary probes, mode/chunk/warp and memory-gated window/checkpoint search, reserved final batch revisit; original candidate retained; not exhaustive or a performance guarantee'}
+              'search': 'bounded joint batch/boundary probes, mode/chunk/warp, independent core Tensor Core/solve and memory-gated window/checkpoint search, reserved final batch revisit; original candidate retained; not exhaustive or a performance guarantee'}
     phase, tokens = spec['phase'], spec['shape'][-2]
     batch = spec['shape'][0] if len(spec['shape']) == 3 else 1
     reference = _canonical(dict(base, wy_precision='fp32', parallel_param_grads=False,
-                                wy_tensor_warps=1, wy_value_tile=0, param_grad_rows=256, parallel_shell=False), phase, tokens)
+                                wy_tensor_warps=1, wy_value_tile=0, param_grad_rows=256, parallel_shell=False,
+                                wy_tensor_backward=False, wy_tensor_boundary=False, wy_parallel_solve=False), phase, tokens)
     try:
         report['reference_validation'] = runner.prepare_references(reference)
         if not report['reference_validation']['passed']:
@@ -513,6 +539,7 @@ class _TorchRunner:
     def prepare_references(self, options):
         self.reference = self._collect(options, label='strict')
         oracle_options = options | dict(recurrence='recurrent', wy_precision='fp32', matmul_precision='fp32',
+            wy_tensor_backward=False, wy_tensor_boundary=False, wy_parallel_solve=False,
             allow_tf32=False, parallel_param_grads=False, cache_weights=False, prewarm_weights=False,
             chunk_size=64, window_size=64, batch_tile=1)
         # Run independent samples separately. Full-sequence FP64 outputs and
@@ -612,7 +639,7 @@ class _TorchRunner:
 
 
 def autotune(x, params, cfg, initial=None, *, phase='prefill', base_options=None,
-             budget_bytes=None, validation_budget_bytes=None, max_candidates=24, warmup=1, repeats=3,
+             budget_bytes=None, validation_budget_bytes=None, max_candidates=40, warmup=1, repeats=3,
              cache_path=None, allow_tensor_core=True, cotangents=None):
     """Calibrate before opening a weight-cache scope; return a frozen plan.
 
@@ -652,7 +679,8 @@ def autotune(x, params, cfg, initial=None, *, phase='prefill', base_options=None
         raise ValueError('invalid tuning schedule')
     base = _backend_options(supplied) | schedule
     allow_tensor_core = bool(allow_tensor_core) and x.dtype != torch.float64
-    if not allow_tensor_core: base['wy_precision']='fp32'
+    if not allow_tensor_core:
+        base.update(wy_precision='fp32', wy_tensor_backward=False, wy_tensor_boundary=False)
     shape = cache_shape(cfg, x.shape[0] if x.ndim==3 else None)
     owned_cache = initial is None
     if initial is None: initial = torch.zeros(shape,device=x.device,dtype=cache_dtype(x.dtype))

@@ -26,6 +26,7 @@ Options parse(int argc,char** argv) {
                        "           [--recurrence auto|recurrent|wy] [--wy-chunk-size 16|32|64]\n"
                        "           [--wy-min-tokens 256] [--window-size 0]\n"
                        "           [--wy-precision fp32|bf16x6] [--serial-param-grads] [--parallel-shell]\n"
+                       "           [--wy-tensor-backward] [--wy-tensor-boundary] [--wy-parallel-solve]\n"
                        "           [--wy-value-tile 0|1|2|4|8|16|32] [--wy-tensor-warps 1|2|4] [--param-grad-rows 128|256|512]\n";
             std::exit(0);
         }
@@ -34,6 +35,9 @@ Options parse(int argc,char** argv) {
         if (arg=="--prewarm-weights") { o.compute.prewarm_weights=true; continue; }
         if (arg=="--stage-weights") { o.compute.stage_weights=true; continue; }
         if (arg=="--allow-tf32") { o.compute.allow_tf32=true; continue; }
+        if (arg=="--wy-tensor-backward") { o.compute.wy_tensor_backward=true; continue; }
+        if (arg=="--wy-tensor-boundary") { o.compute.wy_tensor_boundary=true; continue; }
+        if (arg=="--wy-parallel-solve") { o.compute.wy_parallel_solve=true; continue; }
         if (arg=="--parallel-shell") { o.compute.parallel_shell=true; continue; }
         if (arg=="--serial-param-grads") { o.compute.parallel_param_grads=false; continue; }
         if (arg=="--serial-recurrence") { o.compute.parallel_recurrence=false; continue; }
@@ -189,6 +193,10 @@ template <class T> int execute(const Options& o) {
        <<",\"prewarm_launches\":"<<cache.prewarm_launches<<",\"full_coverage\":"<<(cache.full_coverage?"true":"false")
        <<",\"wy_forward_calls\":"<<cache.wy_forward_calls<<",\"wy_backward_calls\":"<<cache.wy_backward_calls
        <<",\"wy_chunks\":"<<cache.wy_chunks
+       <<",\"wy_tensor_gradient_calls\":"<<cache.wy_tensor_gradient_calls
+       <<",\"wy_tensor_boundary_forward_calls\":"<<cache.wy_tensor_boundary_forward_calls
+       <<",\"wy_tensor_boundary_backward_calls\":"<<cache.wy_tensor_boundary_backward_calls
+       <<",\"wy_parallel_solve_calls\":"<<cache.wy_parallel_solve_calls
        <<",\"policy_active\":"<<(cache.policy_active?"true":"false")<<"},";
     out<<"\"outputs\":"; array(out,result.outputs);
     out<<",\"cache\":"; array(out,result.cache);

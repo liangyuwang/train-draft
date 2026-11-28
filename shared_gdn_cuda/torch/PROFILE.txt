@@ -239,3 +239,34 @@ Training benchmark tuning now receives exactly the benchmark's dy/ds; the
 standalone tuner retains unit random probes unless cotangents are supplied.
 The report separates activation dtype from FP32 state dtype and prints failing
 FP64-gate tensors/budgets; do not increase tolerance to make a speed run pass.
+
+Independent core Tensor Core profile (ABI 9)
+--------------------------------------------
+New optional --wy-tensor-backward and --wy-tensor-boundary do not require
+--wy-precision bf16x6: the original local-product WMMA path may stay off.
+Profile each independently before both. --wy-parallel-solve changes only the
+SIMT boundary transpose solve; the tensor boundary has its own cooperative solve.
+
+Example, with all other options fixed for each A/B:
+  python -m shared_gdn_cuda.torch.profile_cache --phase backward \
+    --dtype bfloat16 --matmul-precision bf16 --batch-size 8 --length 8192 \
+    --window-size 2048 --wy-value-tile 4 --wy-tensor-warps 4 \
+    --parallel-shell --param-grad-rows 128 --wy-tensor-backward
+
+Repeat without --wy-tensor-backward, with only --wy-tensor-boundary, and with
+both. Group wy_backward_tensor::fused_products (state/local), scalar_gradients,
+wy_boundary_tensor::boundary_kernel, old local_stage, shell kernels, cuBLAS,
+packing/copies and idle gaps separately. State/boundary kernels still advance
+chunks causally; Tensor Cores do not remove that dependency. Check register
+spills, occupancy, shared memory, eligible warps, tensor instructions and DRAM
+traffic. Fusing three products can reduce packing/launches but increase registers.
+
+New counters: wy_tensor_gradient_calls, wy_tensor_boundary_forward_calls,
+wy_tensor_boundary_backward_calls, wy_parallel_solve_calls. The existing
+wy_tensor_forward_calls/backward_calls count the older local-product option.
+TC boundary has fixed16 value columns; wy_value_tile remains a SIMT parameter.
+Compare steady host AND event times, fwd+bwd and memory: native backward includes
+recompute, while the FLA wrapper can retain different intermediates. Larger
+4096/8192 windows are memory-gated tuning candidates; no speedup is assumed.
+Original precision failures stay failures; relaxed atol diagnostic runs cannot
+qualify a candidate. No new CUDA/GPU profile was produced on this Mac.

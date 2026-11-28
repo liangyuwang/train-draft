@@ -16,6 +16,7 @@
 
 namespace wy=gdn::wy;
 using gdn::Config; using gdn::WorkspaceLayout; using gdn::StateLayout;
+#define __device__
 #define __global__
 #define __shared__
 struct Index { unsigned x=0; };
@@ -23,16 +24,28 @@ thread_local Index threadIdx,blockIdx,blockDim,gridDim;
 struct Barrier {
     std::mutex mutex;
     std::condition_variable ready;
-    unsigned arrived=0,generation=0;
+    unsigned arrived=0,generation=0,width;
+    explicit Barrier(unsigned count=128):width(count) {}
     void wait() {
         std::unique_lock<std::mutex> lock(mutex);
         const auto current=generation;
-        if (++arrived==128) { arrived=0; ++generation; ready.notify_all(); }
+        if (++arrived==width) { arrived=0; ++generation; ready.notify_all(); }
         else ready.wait(lock,[&](){ return generation!=current; });
     }
 };
 thread_local Barrier* barrier=nullptr;
 void __syncthreads() { barrier->wait(); }
+thread_local Barrier* warp_barrier=nullptr;
+thread_local double* shuffle=nullptr;
+void __syncwarp() { warp_barrier->wait(); }
+template<class T> T __shfl_down_sync(unsigned,T value,unsigned delta) {
+    const auto lane=threadIdx.x%32;
+    shuffle[lane]=double(value);warp_barrier->wait();
+    const T result=T(shuffle[lane+delta<32?lane+delta:lane]);
+    warp_barrier->wait();return result;
+}
+#include "gdn_wy_cooperative.cuh"
+namespace wy_cooperative=gdn::wy_cooperative;
 alignas(64) double storage[65536];
 
 // @WY_VALUE_TILE@
@@ -52,11 +65,13 @@ alignas(64) double storage[65536];
 template<class Function> void launch(unsigned grid,Function function) {
     for (unsigned block=0;block<grid;++block) {
         std::fill_n(storage,65536,std::numeric_limits<double>::quiet_NaN());
-        Barrier sync;
+        Barrier sync,warp0(32),warp1(32),warp2(32),warp3(32);
+        Barrier* warp_sync[]={&warp0,&warp1,&warp2,&warp3};
+        double values[4][32]{};
         std::vector<std::thread> workers;
         for (unsigned thread=0;thread<128;++thread) workers.emplace_back([&,thread,block]() {
             threadIdx.x=thread; blockIdx.x=block; blockDim.x=128; gridDim.x=grid;
-            barrier=&sync; function();
+            barrier=&sync;warp_barrier=warp_sync[thread/32];shuffle=values[thread/32]; function();
         });
         for (auto& worker:workers) worker.join();
     }
@@ -100,7 +115,7 @@ template<class T> void compare_roundoff(const std::vector<T>& actual,const std::
 }
 struct Case { std::size_t n,h,k,v,c; int tile; unsigned grid; std::size_t batches=1; };
 
-template<class T> void check_wy(const Case& test,bool training) {
+template<class T> void check_wy(const Case& test,bool training,bool cooperative=false) {
     const wy::Shape s(test.n,test.h,test.k,test.v,test.c);
     const wy::Layout a(s,training);
     const auto rows=s.n*s.h,ss=s.h*s.k*s.v,batches=test.batches;
@@ -145,15 +160,16 @@ template<class T> void check_wy(const Case& test,bool training) {
             wy::backward(s,sample,reference.data()+b*work_stride,dout.data()+b*rows*s.v,ds.data()+b*cache_stride,
                          gradients,i0.data()+b*cache_stride);
         }
-        launch(test.grid,[&](){ backward_state_kernel(s,in,work,dout.data(),ds.data(),i1.data(),test.tile,batches,work_stride,cache_stride); });
+        launch(test.grid,[&](){ backward_state_kernel(s,in,work,dout.data(),ds.data(),i1.data(),test.tile,batches,work_stride,cache_stride,cooperative); });
         launch_local<3>(wy::matrix_jobs(s),s,in,work,batches,work_stride,static_cast<T*>(nullptr),dout.data(),g1);
         launch_local<4>(wy::state_product_jobs(s),s,in,work,batches,work_stride,static_cast<T*>(nullptr),dout.data(),g1);
         launch_local<5>(wy::matrix_jobs(s),s,in,work,batches,work_stride,static_cast<T*>(nullptr),dout.data(),g1);
         launch_local<6>(wy::local_gradient_jobs(s),s,in,work,batches,work_stride,static_cast<T*>(nullptr),dout.data(),g1);
         launch_local<7>(wy::product_vjp_jobs(s),s,in,work,batches,work_stride,static_cast<T*>(nullptr),dout.data(),g1);
         launch_local<8>(rows,s,in,work,batches,work_stride,static_cast<T*>(nullptr),dout.data(),g1);
-        compare(q1,q0,"WY dq"); compare(k1,k0,"WY dk"); compare(v1,v0,"WY dv");
-        compare(a1,a0,"WY dalpha"); compare(b1,b0,"WY dbeta"); compare(i1,i0,"WY dinitial plus cache padding");
+        const auto compare_gradient=cooperative?compare_roundoff<T>:compare<T>;
+        compare_gradient(q1,q0,"WY dq"); compare_gradient(k1,k0,"WY dk"); compare_gradient(v1,v0,"WY dv");
+        compare_gradient(a1,a0,"WY dalpha"); compare_gradient(b1,b0,"WY dbeta"); compare_gradient(i1,i0,"WY dinitial plus cache padding");
     }
     for (std::size_t i=0;i<16;++i) {
         if (actual[i]!=guard) throw std::runtime_error("WY leading workspace guard changed");
@@ -279,6 +295,11 @@ int main() {
     const auto wy_compared=compared;
     std::cout<<"Actual CUDA WY local/boundary bodies: "<<4*cases.size()<<" cases, "<<wy_compared
              <<" FP32/FP64 values exactly match host WY math; B=1/3/16, training/inference.\n";
+    // Real lane shuffles and per-warp barriers exercise the integrated optional
+    // solve under the same existing 64-epsilon reduction allowance.
+    for (const auto& c:cases) check_wy<float>(c,true,true);
+    std::cout<<"Integrated cooperative WY solve: "<<cases.size()<<" FP32 cases, existing 64-epsilon budget.\n";
+    const auto recurrent_start=compared;
     const std::array<Case,9> recurrent{{
         {0,2,3,5,0,0,1}, {1,2,3,5,0,0,1}, {7,2,5,11,0,0,2},
         {0,2,3,5,0,0,2,3}, {1,2,3,5,0,0,3,16}, {7,2,5,11,0,0,2,3},
@@ -288,7 +309,7 @@ int main() {
         check_recurrent<float>(c,training); check_recurrent<double>(c,training);
         check_recurrent<float>(c,training,true); check_recurrent<double>(c,training,true);
     }
-    std::cout<<"Actual CUDA recurrent bodies: "<<8*recurrent.size()<<" cases, "<<compared-wy_compared
+    std::cout<<"Actual CUDA recurrent bodies: "<<8*recurrent.size()<<" cases, "<<compared-recurrent_start
              <<" FP32/FP64 values checked (adjoints allow 64 eps*(.001+abs(ref))); B=1/3/16, null/nonzero cache.\n"
              <<"Maximum observed adjoint scaled error="<<recurrent_max_scaled_error<<" eps*(.001+abs(ref)).\n";
     for (std::size_t rows:{0,1,3,16}) for (std::size_t width:{0,1,33,2057}) {

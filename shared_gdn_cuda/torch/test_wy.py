@@ -26,6 +26,9 @@ def main(argv=None):
     parser.add_argument("--wy-precision", choices=("fp32", "bf16x6"), default="fp32")
     parser.add_argument("--parallel-param-grads", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--parallel-shell", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--wy-tensor-backward", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--wy-tensor-boundary", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--wy-parallel-solve", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--wy-value-tile", type=int, choices=(0, 1, 2, 4, 8, 16, 32), default=0)
     parser.add_argument("--wy-tensor-warps", type=int, choices=(1, 2, 4), default=1)
     parser.add_argument("--param-grad-rows", type=int, choices=(128, 256, 512), default=256)
@@ -123,6 +126,9 @@ def main(argv=None):
                        wy_precision=args.wy_precision if kind == "wy" else "fp32",
                        parallel_param_grads=args.parallel_param_grads if kind == "wy" else False,
                        parallel_shell=args.parallel_shell if kind == "wy" else False,
+                       wy_tensor_backward=args.wy_tensor_backward if kind == "wy" else False,
+                       wy_tensor_boundary=args.wy_tensor_boundary if kind == "wy" else False,
+                       wy_parallel_solve=args.wy_parallel_solve if kind == "wy" else False,
                        wy_value_tile=args.wy_value_tile if kind == "wy" else 0,
                        wy_tensor_warps=args.wy_tensor_warps if kind == "wy" else 1,
                        param_grad_rows=args.param_grad_rows if kind == "wy" else 256,
@@ -202,7 +208,9 @@ def main(argv=None):
         row = {"name": name, "length": n, "configuration": asdict(cc), "window_size": window,
                "wy_chunk_size": micro, "state_stride": stride, "training": train,
                "recurrence": policy, "overlap": overlap, "gate_case": gate_case,
-               "batch_size": batch, "parallel_shell": args.parallel_shell, "wy_precision": args.wy_precision, "parallel_param_grads": args.parallel_param_grads,
+               "batch_size": batch, "wy_tensor_backward": args.wy_tensor_backward,
+               "wy_tensor_boundary": args.wy_tensor_boundary, "wy_parallel_solve": args.wy_parallel_solve,
+               "parallel_shell": args.parallel_shell, "wy_precision": args.wy_precision, "parallel_param_grads": args.parallel_param_grads,
                "wy_value_tile": args.wy_value_tile, "wy_tensor_warps": args.wy_tensor_warps,
                "param_grad_rows": args.param_grad_rows,
                "split": split, "decode_prefix": decode_prefix,
@@ -234,6 +242,14 @@ def main(argv=None):
                     assert row["wy_stats"]["wy_tensor_backward_calls"] > 0, row["wy_stats"]
             else:
                 assert tensor_calls == 0 and row["wy_stats"]["wy_tensor_backward_calls"] == 0, row["wy_stats"]
+            for counter in ("wy_tensor_gradient_calls", "wy_tensor_boundary_forward_calls", "wy_tensor_boundary_backward_calls", "wy_parallel_solve_calls"):
+                assert row["strict_wy_stats"][counter] == 0, row["strict_wy_stats"]
+            for flag, counter, base in (
+                (args.wy_tensor_backward, "wy_tensor_gradient_calls", "wy_backward_calls"),
+                (args.wy_tensor_boundary, "wy_tensor_boundary_forward_calls", "wy_forward_calls"),
+                (args.wy_tensor_boundary, "wy_tensor_boundary_backward_calls", "wy_backward_calls"),
+                (args.wy_parallel_solve and not args.wy_tensor_boundary, "wy_parallel_solve_calls", "wy_backward_calls")):
+                assert (row["wy_stats"][counter] > 0) == (flag and row["wy_stats"][base] > 0), row["wy_stats"]
             assert row["strict_wy_stats"]["wy_tensor_forward_calls"] == 0, row["strict_wy_stats"]
             assert row["strict_wy_stats"]["param_reduction_calls"] == 0, row["strict_wy_stats"]
             if train and args.parallel_param_grads and min(n, window) > 1 and batch*min(n, window) >= 512 and split is None:
