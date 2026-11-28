@@ -254,7 +254,11 @@ python -m shared_gdn_cuda.torch.benchmark \
     --report reports/wy_tensor_batch_speed.json
 ```
 
+当前没有运行前 autotune：`recurrence="auto"` 使用固定长度阈值，boundary `value_tile` 仅按 shared-memory 容量选取；WMMA 的 CTA 布局和梯度 row tile 仍固定。现有四组测量用于比较这些具体配置，不代表它们各自已选到最优参数。
+
 四个 variant 分别强制 strict/串行归约、strict/并行归约、BF16x6/串行归约、BF16x6/并行归约，外层窗口相同；名称带来的设置会覆盖对应全局开关。精度测试同时检查相同输入/权重的 strict WY 控制组、FP64 oracle 和官方 FLA，保留原容差；失败继续记录并返回非零，不通过放宽预算获得通过。`wy_tensor_*_calls` 记录选择了新路径的调用，`param_reduction_*` 记录并行归约；它们不证明具体 Tensor Core 利用率或总加速。默认仍用 `wy_precision="fp32"`，便于保留稳定对照。
+
+Cache 开关不改变结果的回归使用独立的精确相等检查（相同 dtype/shape/device、有限值、`torch.equal`），不传零容差给有 scaled-error 约定的误差统计器。Prefill→decode 训练用例仍验证 native 的完整链式 VJP；FLA fused decode 在无梯度模式下核对输出/cache，梯度则使用同输入、初始 cache 和 cotangent 的完整序列官方 chunk 图，报告明确标注 `fla_gradient_path`。不支持的 fused-decode backward 不再作为测试调用，梯度对照和原容差均保留。
 
 本地只能运行 host 数学、真实 CUDA 源码的 host adapter、调度/工作区检查；这些不能替代 nvcc 编译、真实 WMMA 精度、CUDA 内存检查或 GPU 性能实测。所有速度结论待真实 GPU 测量；六次 MMA、分解/打包和状态串行阶段都有成本。
 
@@ -276,6 +280,7 @@ python3 tests/check_binding_schedule.py
 python3 tests/check_parameter_reduce.py
 python3 tests/check_optimization_dispatch.py
 python3 tests/check_wy_tensor_schedule.py
+python3 tests/check_decode_vjp_contract.py
 python3 tests/check_batch_binding_schedule.py
 python3 tests/check_mixed_binding_schedule.py
 python3 tests/check_mixed_gemm_schedule.py

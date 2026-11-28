@@ -26,6 +26,62 @@ def _index(flat, shape):
     return list(reversed(result))
 
 
+
+def exact_tensor_metrics(torch, actual, reference, *, label=None, require_cuda=True):
+    """Check exact finite values without using a tolerance or scaled error.
+
+    Unlike tolerant oracle comparisons, exact invariance requires identical
+    dtype as well as shape/device. torch.equal treats signed zeros as equal;
+    this is numerical equality, not a raw-bit comparison. Diagnostics are
+    JSON-safe even when subtracting two finite values would overflow FP64.
+    """
+    result = {"valid": False, "passed": False, "comparison": "exact_numeric",
+              "actual_shape": list(actual.shape), "reference_shape": list(reference.shape),
+              "actual_dtype": str(actual.dtype), "reference_dtype": str(reference.dtype),
+              "actual_device": str(actual.device), "reference_device": str(reference.device)}
+    if label is not None:
+        result["label"] = str(label)
+    if actual.shape != reference.shape:
+        result["error"] = "shape mismatch"
+        return result
+    if actual.device != reference.device:
+        result["error"] = "device mismatch"
+        return result
+    if actual.dtype != reference.dtype:
+        result["error"] = "dtype mismatch"
+        return result
+    if require_cuda and (not actual.is_cuda or not reference.is_cuda):
+        result["error"] = "GPU comparison received a non-CUDA tensor"
+        return result
+    if not actual.is_floating_point() or not reference.is_floating_point():
+        result["error"] = "comparison requires real floating-point tensors"
+        return result
+    a, b = actual.detach(), reference.detach()
+    elements = a.numel()
+    result["elements"] = elements
+    finite_a, finite_b = torch.isfinite(a), torch.isfinite(b)
+    if not bool(finite_a.all()) or not bool(finite_b.all()):
+        result.update(error="nonfinite actual or reference",
+                      nonfinite_actual_elements=elements-int(finite_a.sum().item()),
+                      nonfinite_reference_elements=elements-int(finite_b.sum().item()))
+        return result
+    passed = bool(torch.equal(a, b))
+    result.update(valid=True, passed=passed, elements_different=0,
+                  fraction_different=0., first_difference=None)
+    if not passed:
+        different = a != b
+        count = int(different.sum().item())
+        # argmax is not supported for Boolean tensors on every backend.
+        first = int(different.reshape(-1).double().argmax().item())
+        av, bv = float(a.reshape(-1)[first].item()), float(b.reshape(-1)[first].item())
+        delta = abs(av-bv)
+        result.update(elements_different=count, fraction_different=count/elements,
+                      first_difference={"flat_index": first, "index": _index(first, a.shape),
+                                        "actual": av, "reference": bv,
+                                        "abs_error": delta if math.isfinite(delta) else None})
+    return result
+
+
 def tensor_metrics(torch, actual, reference, atol, rtol, *, label=None, require_cuda=True):
     """Return diagnostics instead of raising for finite tolerance mismatches.
 

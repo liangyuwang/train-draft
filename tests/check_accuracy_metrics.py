@@ -16,7 +16,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from shared_gdn_cuda.torch.accuracy_metrics import (classify_accuracy, tensor_metrics,
+from shared_gdn_cuda.torch.accuracy_metrics import (classify_accuracy, exact_tensor_metrics, tensor_metrics,
                                                    validate_tolerances)
 
 
@@ -69,6 +69,9 @@ class Tensor:
     def __gt__(self, other):
         return self._binary(other, lambda a, b: a>b)
 
+    def __ne__(self, other):
+        return self._binary(other, lambda a, b: a != b)
+
     def abs(self):
         return self._new(abs(x) for x in self.values)
 
@@ -106,6 +109,7 @@ class Tensor:
 
 
 TORCH = types.SimpleNamespace(
+    equal=lambda a, b: a.shape == b.shape and a.values == b.values,
     isfinite=lambda tensor: tensor._new(math.isfinite(x) for x in tensor.values),
     linalg=types.SimpleNamespace(vector_norm=lambda tensor: tensor._new([math.hypot(*tensor.values)], ())))
 
@@ -116,6 +120,73 @@ def measure(actual, reference, atol=.125, rtol=0., **kwargs):
     result = tensor_metrics(TORCH, a, b, atol, rtol, **kwargs)
     json.dumps(result, allow_nan=False)
     return result
+
+
+class ExactMetricTests(unittest.TestCase):
+    def exact(self, actual, reference, **kwargs):
+        a = actual if isinstance(actual, Tensor) else Tensor(actual)
+        b = reference if isinstance(reference, Tensor) else Tensor(reference)
+        result = exact_tensor_metrics(TORCH, a, b, **kwargs)
+        json.dumps(result, allow_nan=False)
+        return result
+
+    def test_identical_bf16_is_exact_without_atol(self):
+        a = Tensor([1., .5, -2.], dtype='torch.bfloat16')
+        result = self.exact(a, Tensor(a.values, dtype='torch.bfloat16'), label='cache_invariance')
+        self.assertTrue(result['valid'] and result['passed'])
+        self.assertEqual(result['elements_different'], 0)
+        self.assertEqual(result['comparison'], 'exact_numeric')
+        self.assertNotIn('atol', result)
+        self.assertEqual(result['label'], 'cache_invariance')
+
+    def test_any_nonzero_difference_fails_without_a_floor(self):
+        result = self.exact([0., 1e-310], [0., 0.])
+        self.assertTrue(result['valid'])
+        self.assertFalse(result['passed'])
+        self.assertEqual(result['elements_different'], 1)
+        self.assertEqual(result['fraction_different'], .5)
+        self.assertEqual(result['first_difference']['flat_index'], 1)
+        self.assertEqual(result['first_difference']['abs_error'], 1e-310)
+
+    def test_dtype_shape_and_device_must_match(self):
+        for other, message in ((Tensor([1.], dtype='torch.float64'), 'dtype mismatch'),
+                               (Tensor([1.], (1, 1)), 'shape mismatch'),
+                               (Tensor([1.], device='cuda:1'), 'device mismatch')):
+            with self.subTest(message=message):
+                result = self.exact(Tensor([1.]), other)
+                self.assertFalse(result['valid'] or result['passed'])
+                self.assertEqual(result['error'], message)
+
+    def test_nonfinite_equal_inputs_are_invalid(self):
+        for bad in (math.nan, math.inf, -math.inf):
+            with self.subTest(bad=bad):
+                result = self.exact([bad], [bad])
+                self.assertFalse(result['valid'] or result['passed'])
+                self.assertEqual(result['nonfinite_actual_elements'], 1)
+                self.assertEqual(result['nonfinite_reference_elements'], 1)
+
+    def test_empty_scalar_and_signed_zero(self):
+        for a, b in ((Tensor([], (0, 3)), Tensor([], (0, 3))),
+                     (Tensor([2.], ()), Tensor([2.], ())),
+                     ([-0.], [0.])):
+            self.assertTrue(self.exact(a, b)['passed'])
+        result = self.exact(Tensor([1.], ()), Tensor([2.], ()))
+        self.assertEqual(result['first_difference']['index'], [])
+
+    def test_no_cuda_and_nonfloating_are_rejected(self):
+        a, b = Tensor([1.], device='cpu'), Tensor([1.], device='cpu')
+        self.assertFalse(self.exact(a, b)['valid'])
+        self.assertTrue(self.exact(a, b, require_cuda=False)['passed'])
+        for dtype in ('torch.int32', 'torch.complex64'):
+            a = Tensor([1.], dtype=dtype, floating=False)
+            self.assertFalse(self.exact(a, a)['valid'])
+
+    def test_extreme_finite_difference_is_json_safe(self):
+        result = self.exact([1e308], [-1e308])
+        self.assertTrue(result['valid'])
+        self.assertFalse(result['passed'])
+        self.assertEqual(result['elements_different'], 1)
+        self.assertIsNone(result['first_difference']['abs_error'])
 
 
 class MetricTests(unittest.TestCase):

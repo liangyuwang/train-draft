@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""Execute actual GPU-suite collectors with a host graph-contract adapter.
+
+No numerical/GPU simulation: checks that FLA fused decode is inference-only,
+its VJP reference uses full-sequence chunk, and native decode VJPs remain live.
+"""
+import ast
+from contextlib import contextmanager, nullcontext
+from pathlib import Path
+from types import SimpleNamespace
+import unittest
+
+
+class Tensor:
+    def __init__(self, shape, dtype="float32", graph=(), root=None):
+        self.shape, self.dtype, self.graph = tuple(shape), dtype, tuple(graph)
+        self.ndim = len(self.shape)
+        self.root = self if root is None else root
+    def detach(self): return Tensor(self.shape, self.dtype, (), self.root)
+    def clone(self): return Tensor(self.shape, self.dtype, self.graph, self.root)
+    def to(self, dtype): return Tensor(self.shape, dtype, self.graph, self.root)
+    def requires_grad_(self, enabled): return self
+    def contiguous(self): return self
+    def __getitem__(self, index):
+        index = index if isinstance(index, tuple) else (index,)
+        shape=[]
+        for size, selector in zip(self.shape, index + (slice(None),)*(self.ndim-len(index))):
+            if isinstance(selector, slice): shape.append(len(range(*selector.indices(size))))
+        return Tensor(shape, self.dtype, self.graph, self.root)
+    def split(self, size, dim=0):
+        result=[]
+        for start in range(0,self.shape[dim],size):
+            shape=list(self.shape);shape[dim]=min(size,self.shape[dim]-start)
+            result.append(Tensor(shape,self.dtype,self.graph,self.root))
+        return tuple(result)
+
+
+class Runtime:
+    float32, float64 = "float32", "float64"
+    def __init__(self):
+        self.enabled=True;self.calls=[];self.grad_calls=[]
+        self.cuda=SimpleNamespace(synchronize=lambda:None)
+        self.autograd=SimpleNamespace(grad=self.grad)
+    @contextmanager
+    def set_grad_enabled(self, enabled):
+        previous=self.enabled;self.enabled=enabled
+        try: yield
+        finally: self.enabled=previous
+    def cat(self, tensors, dim=0):
+        shape=list(tensors[0].shape);shape[dim]=sum(t.shape[dim] for t in tensors)
+        return Tensor(shape,tensors[0].dtype,sum((t.graph for t in tensors),()))
+    def stack(self, tensors, dim=0):
+        shape=list(tensors[0].shape);shape.insert(dim,len(tensors))
+        return Tensor(shape,tensors[0].dtype,sum((t.graph for t in tensors),()))
+    def fla(self,x,p,cfg,initial,mode):
+        if mode=="decode" and self.enabled:
+            raise AssertionError("FLA fused decode executed with autograd enabled")
+        self.calls.append(("fla",mode,self.enabled,x,p,initial))
+        graph=("fla_"+mode,) if self.enabled else ()
+        return Tensor(x.shape,x.dtype,graph),Tensor(initial.shape,initial.dtype,graph)
+    def native(self,x,p,cfg,initial,session,**options):
+        self.calls.append(("native","decode" if x.shape[-2]==1 else "prefill",self.enabled,x,p,initial))
+        graph=("native_decode" if x.shape[-2]==1 else "native_prefill",) if self.enabled else ()
+        return Tensor(x.shape,x.dtype,graph),Tensor(initial.shape,initial.dtype,graph)
+    def grad(self,outputs,inputs,cotangents):
+        outputs=(outputs,) if isinstance(outputs,Tensor) else outputs
+        cotangents=(cotangents,) if isinstance(cotangents,Tensor) else cotangents
+        assert self.enabled and len(outputs)==len(cotangents)
+        for value,cotangent in zip(outputs,cotangents):
+            assert value.graph and "fla_decode" not in value.graph
+            assert value.shape==cotangent.shape and value.dtype==cotangent.dtype
+        self.grad_calls.append((outputs,inputs,cotangents))
+        return tuple(Tensor(t.shape,t.dtype,("gradient",)) for t in inputs)
+
+
+class Session:
+    def __init__(self,*args,**kwargs): pass
+    def __enter__(self): return self
+    def __exit__(self,*args): pass
+    def stats(self): return {"wy_forward_calls":0,"wy_backward_calls":0}
+
+
+def collector(runtime, name):
+    root=Path(__file__).resolve().parents[1]
+    filename="test_wy.py" if name=="collect" else "test_mixed_precision.py"
+    tree=ast.parse((root/"shared_gdn_cuda/torch"/filename).read_text())
+    function=next(n for n in ast.walk(tree) if isinstance(n,ast.FunctionDef) and n.name==name)
+    namespace={"torch":runtime,"WeightCacheSession":Session,"native_forward":runtime.native,
+               "fla_loop":runtime.fla,"nullcontext":nullcontext,"gradient_keys":("dx","dparams","dinitial"),
+               "args":SimpleNamespace(wy_precision="bf16x6",parallel_param_grads=True)}
+    exec(compile(ast.Module(body=[function],type_ignores=[]),filename,"exec"),namespace)
+    return namespace[name]
+
+
+class DecodeVJPContract(unittest.TestCase):
+    def exercise(self,name,kind,batch,training,prefix,loss="both"):
+        runtime=Runtime();run=collector(runtime,name)
+        shape=(5,4) if name=="collect" and batch==1 else (batch,5,4)
+        cache=(2,7) if len(shape)==2 else (2,batch,7)
+        dtype="bfloat16" if name=="evaluate" else "float32"
+        data=(Tensor(shape,dtype),Tensor((19,),dtype),Tensor(cache),Tensor(shape,dtype),Tensor(cache))
+        options=dict(decode_prefix=prefix)
+        if name=="collect":
+            result,_=run(kind,SimpleNamespace(),data,window=32,micro=16,stride=2,train=training,**options)
+        else:
+            result,_=run(kind,data,SimpleNamespace(),training=training,loss=loss,**options)
+        grad_keys={"dx","dweight" if name=="collect" else "dparams","dinitial"}
+        self.assertEqual(grad_keys.intersection(result),grad_keys if training else set())
+        self.assertEqual(len(runtime.grad_calls),int(training))
+        fla=[c for c in runtime.calls if c[0]=="fla"]
+        if kind=="fla":
+            self.assertTrue(fla)
+            if prefix is not None:
+                self.assertEqual(sum(c[1]=="decode" for c in fla),2)
+                self.assertTrue(all(not c[2] for c in fla if c[1]=="decode"))
+                # The real decode cache/output survive in the returned results.
+                self.assertFalse(result["output" if name=="collect" else "outputs"].graph)
+                if training:
+                    full=fla[-1]
+                    self.assertEqual(full[1:3],("chunk",True))
+                    self.assertEqual(full[3].shape,shape)
+                    leaves=runtime.grad_calls[0][1]
+                    self.assertIs(full[3],leaves[0]);self.assertIs(full[4],leaves[1]);self.assertIs(full[5],leaves[2])
+                    self.assertEqual(full[3].root,data[0]);self.assertEqual(full[4].root,data[1]);self.assertEqual(full[5].root,data[2])
+                    self.assertTrue(all(v.graph==("fla_chunk",) for v in runtime.grad_calls[0][0]))
+                else: self.assertFalse(any(c[2] for c in fla))
+            else:
+                self.assertEqual(len(fla),1);self.assertEqual(fla[0][1:3],("chunk",training))
+        elif training and prefix is not None:
+            self.assertTrue(any(c[1]=="decode" and c[2] for c in runtime.calls))
+            self.assertTrue(any("native_decode" in v.graph for v in runtime.grad_calls[0][0]))
+        if training:
+            expected=("float64",)*3 if kind=="oracle" else (dtype,dtype,"float32")
+            self.assertEqual(tuple(t.dtype for t in runtime.grad_calls[0][1]),expected)
+        return runtime
+    def test_wy_collectors(self):
+        for kind in ("fla","oracle","recurrent","strict_wy","wy"):
+            for batch in (1,3):
+                for training in (False,True):
+                    for prefix in (None,3):
+                        with self.subTest(kind=kind,batch=batch,training=training,prefix=prefix):
+                            self.exercise("collect",kind,batch,training,prefix)
+    def test_mixed_collectors_and_loss_cotangents(self):
+        for kind in ("fla","oracle","serial","native"):
+            for batch in (1,3):
+                for training in (False,True):
+                    for prefix in (None,3):
+                        for loss in ("both","terminal","output"):
+                            with self.subTest(kind=kind,batch=batch,training=training,prefix=prefix,loss=loss):
+                                self.exercise("evaluate",kind,batch,training,prefix,loss)
+
+
+if __name__=="__main__":
+    print("HOST ONLY: actual collectors and graph/dtype/cotangent contracts; no torch/FLA/CUDA numeric validation.",flush=True)
+    unittest.main()

@@ -48,6 +48,7 @@ def main(argv=None):
               "budget_status": "engineering regression threshold, not a theoretical error guarantee; CLI values always recorded",
               "fla_tolerances": {"forward": {"atol": 5e-4, "rtol": 3e-3},
                                  "gradient": {"atol": 2e-3, "rtol": 5e-3}},
+              "fla_decode_vjp": "fused decode runs without autograd for output/cache; training cases use a separate full-sequence official chunk graph for dx/dweight/dinitial with identical inputs, initial cache and cotangents; native chained decode VJP remains checked",
               "packages_installed": []}
 
     def save():
@@ -135,7 +136,10 @@ def main(argv=None):
                     return native_forward(tokens, pp, cc, initial=state, chunk_size=64,
                                           window_size=1 if decode else window, state_stride=stride,
                                           session=scope, **options)
-                return fla_loop(tokens, pp, cc, initial=state, mode="decode" if decode else "chunk")
+                # Official fused_recurrent is inference-only. Keep its real
+                # decode outputs, but never construct an unsupported VJP graph.
+                with torch.set_grad_enabled(train and decode_prefix is None):
+                    return fla_loop(tokens, pp, cc, initial=state, mode="decode" if decode else "chunk")
             token_axis = 0 if xx.ndim == 2 else 1
             def interval(start, end=None):
                 return (xx[start:end] if token_axis == 0 else xx[:, start:end]).contiguous()
@@ -161,7 +165,12 @@ def main(argv=None):
                     y, state = call(xx, ss)
                 values = {"output": y.detach(), "cache": state.detach()}
                 if train:
-                    grads = torch.autograd.grad((y, state), (xx, pp, ss), (dy.to(dtype), ds.to(dtype)))
+                    grad_y, grad_state = y, state
+                    if not native and decode_prefix is not None:
+                        # Same causal module, initial state and loss; this
+                        # separate full-sequence chunk graph supports backward.
+                        grad_y, grad_state = fla_loop(xx, pp, cc, initial=ss, mode="chunk")
+                    grads = torch.autograd.grad((grad_y, grad_state), (xx, pp, ss), (dy.to(dtype), ds.to(dtype)))
                     values.update(zip(("dx", "dweight", "dinitial"), (g.detach() for g in grads)))
             if native:
                 stats = scope.stats()
@@ -186,7 +195,8 @@ def main(argv=None):
                "wy_chunk_size": micro, "state_stride": stride, "training": train,
                "recurrence": policy, "overlap": overlap, "gate_case": gate_case,
                "batch_size": batch, "wy_precision": args.wy_precision, "parallel_param_grads": args.parallel_param_grads,
-               "split": split, "decode_prefix": decode_prefix}
+               "split": split, "decode_prefix": decode_prefix,
+               "fla_gradient_path": ("chunk_full_sequence" if decode_prefix is not None else "chunk") if train else None}
         try:
             # Set before GPU allocation/launch so partial failures remain visible.
             report["gpu_attempted"] = True

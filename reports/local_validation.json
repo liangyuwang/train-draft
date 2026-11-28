@@ -303,7 +303,7 @@
     "shared_gdn_cuda/tests/workspace_plan_test.cpp": "a296301e137cf88c668e63dd47770e6923231b858c3bcf0163ca6f066010ef1b",
     "shared_gdn_cuda/tests/wy_gradcheck.cpp": "1114b4c4ac83ec0210c43c136ab19b1536e2897be37f0fba7885d35608a1d058",
     "shared_gdn_cuda/torch/__init__.py": "6ba291f89edb0aa031ee7a3b6bb85bd863aafad9ebe7e12096764538cff96a5f",
-    "shared_gdn_cuda/torch/accuracy_metrics.py": "1b292aac3465e0df8d230246631189e0f14ac74db7310ad43171355eef44a630",
+    "shared_gdn_cuda/torch/accuracy_metrics.py": "cb7231bd01e2e068103a37fea57282cd64a114da16d4190a664884123f0d5666",
     "shared_gdn_cuda/torch/benchmark.py": "7e4b04e57cfd892bd5f9190d95a8b0847050fa90a8ec0f2419b2e2f1e603f8b3",
     "shared_gdn_cuda/torch/benchmark_rule.py": "b116188bd026b15ebc51c3f168ae467c63ec9f35a59a1f76f2c635047c74ade6",
     "shared_gdn_cuda/torch/binding.cpp": "9f8e4062ee38b9dff8d8ed9d639fe65173a32b209bed564bc83c31ddec24e6cd",
@@ -315,12 +315,12 @@
     "shared_gdn_cuda/torch/rule_cuda.cu": "55292e9301cc57d974a7617c29958d03402849ca07c310a609b6b556439c793a",
     "shared_gdn_cuda/torch/test_accuracy.py": "47013d1bb2a24e3c4ee045ce14723027c3e9132ef76475ddc7a9c13bcaf761e0",
     "shared_gdn_cuda/torch/test_batch.py": "5114e5d6a4b644bfe8fdb8917702b44fa14e870879a78e42639cbaa2343cf3e3",
-    "shared_gdn_cuda/torch/test_mixed_precision.py": "2b27e15b62f7a59a0abe027bfd9bc70926ebfe6e465ca868dd107c897ba8f442",
+    "shared_gdn_cuda/torch/test_mixed_precision.py": "dbd1861a4faea42961de38db438faf85f35336b740e6d9831faa3ae477b0e0da",
     "shared_gdn_cuda/torch/test_rule.py": "d41ca8610da1e0f6404c52fa03396bcdc919b8ec6befe313c6257769beb92dc8",
     "shared_gdn_cuda/torch/test_weight_cache.py": "b3ad9321b7385479baba2cf1a1dc0117d134c2beffd0d0d1abaa16a432fd355c",
-    "shared_gdn_cuda/torch/test_wy.py": "7dca3d88b772b1e0088db80f9fcb75447d5182bd70ff8cecd4ed1acd8c06c909",
+    "shared_gdn_cuda/torch/test_wy.py": "7a197d2f1dfb47d414805887f989da90e371b392040fc0203407820947f35769",
     "shared_gdn_cuda/verify.py": "1d82134fcb9b696220bce4a994799e26730cae6ef7d51aab2d37ffa01f5039ea",
-    "tests/check_accuracy_metrics.py": "1258b876f0d33b9c57a0854f430d9b8a35b0d0001907b8b6c92f2fc5935797b8",
+    "tests/check_accuracy_metrics.py": "8d3dc6f223fa1ca610c0360050d2ef5b0749369ee87eea464c55ec7e0efa489d",
     "tests/check_batch_binding_schedule.py": "0593e900a41ff9a5860b9b27f2c49c22c4fb7a6032eb69400fc6ecbd32b58cf3",
     "tests/check_benchmark_accuracy.py": "24b2c69f7f02e87c57d34f2f43f1f54b267560cc89ea9638fe3df23cc25ce89a",
     "tests/check_binding_schedule.py": "c32354ff460218d4629a4ae2263309d7bf7370612dcb6eab8ed71cd26aeaaa16",
@@ -342,9 +342,10 @@
     "tests/check_parameter_reduce.py": "add0eb64eda6fb7786a33a48df70dbcdf22506d94da285f2d2a2138c9d7ca852",
     "tests/check_wy_tensor_schedule.py": "8bbf8b7099fab90c14fdf42e591411637e5441f57c6d42fc141e8f51a5716917",
     "tests/fixtures/optimization_dispatch_adapter.cpp": "b88086d7cec5876a3241957a5efe07cadd3b940e0c81555e0305a8f4de0085da",
-    "tests/fixtures/wy_tensor_schedule_adapter.cpp": "06f6a4b55a3ff6c3d1d833a15c4c491b744cc0d0a2e910c0dca4fe9df0586121"
+    "tests/fixtures/wy_tensor_schedule_adapter.cpp": "06f6a4b55a3ff6c3d1d833a15c4c491b744cc0d0a2e910c0dca4fe9df0586121",
+    "tests/check_decode_vjp_contract.py": "2adbd8f7b4cd99cfc27563ba42e79d67a01843005683c23c10402a52f839253d"
   },
-  "validated_at_utc": "2026-11-28T15:51:15.864497+00:00",
+  "validated_at_utc": "2026-11-28T16:19:36.882310+00:00",
   "invalid_option_probes_passed": 7,
   "compact_workspace_check": {
     "asan_ubsan_passed": true,
@@ -908,5 +909,28 @@
     "official_fla_run": false,
     "gpu_timing_run": false,
     "remaining_validation": "Build ABI6 on SM100/SM120 (SM80+ compiled target); unchanged FP64/strict/FLA gates, compute-sanitizer memory/races, actual tensor instructions, latency/memory profiling for four independent variants. No speedup claimed."
+  },
+  "gpu_suite_contract_fixes": {
+    "validated_at_utc": "2026-11-28T16:19:36.882310+00:00",
+    "base_revision": "c9489544fa156e1aabdbf6a8f698c461945d9c6c",
+    "binding_abi": 6,
+    "scope": "Test/diagnostic fixes only; no CUDA kernel, model equation, benchmark timing or tolerance changes. Autotune not implemented.",
+    "exact_cache_comparison": "Independent finite same-dtype/shape/device exact numeric equality via torch.equal; no tolerance workaround",
+    "decode_gradient_reference": "Native/FP64/strict chained prefill-decode VJP retained; real FLA fused decode output/cache under no_grad, separate full-sequence official chunk VJP on identical leaves/initial cache/cotangents; explicitly labeled in reports",
+    "accuracy_metric_tests_passed": 33,
+    "benchmark_host_tests_passed": 17,
+    "decode_vjp_contract_tests": {
+      "passed": 2,
+      "subcases": 136,
+      "command": "python3 tests/check_decode_vjp_contract.py",
+      "limit": "Actual AST-extracted collectors with host graph adapter; no tensor numerical simulation"
+    },
+    "changed_python_ast_files_passed": 5,
+    "git_diff_check_passed": true,
+    "cuda_compilation_run": false,
+    "gpu_accuracy_run": false,
+    "official_fla_run": false,
+    "gpu_timing_run": false,
+    "packages_installed": []
   }
 }

@@ -16,7 +16,7 @@ import sys
 import time
 import traceback
 
-from .accuracy_metrics import classify_accuracy, tensor_metrics, validate_tolerances
+from .accuracy_metrics import classify_accuracy, exact_tensor_metrics, tensor_metrics, validate_tolerances
 
 
 def parse_args(argv=None):
@@ -60,6 +60,7 @@ def main(argv=None):
             'precision_claim': 'error ratios are measurements; native is not assumed more accurate than FLA',
             'budgets': 'explicit initial engineering limits, independent of existing FP32 tests; no length-dependent widening',
             'finite_difference': 'not used across BF16 rounding discontinuities; VJP compared against real references',
+            'fla_decode_vjp': 'real fused decode output/cache checked under no_grad; training gradients come from a separate full-sequence official chunk graph with identical inputs/initial cache/cotangents; native chained decode VJP remains checked',
         },
         'budgets': {prefix: {'atol': getattr(args, prefix+'_atol'), 'rtol': getattr(args, prefix+'_rtol')}
                     for prefix in ('bf16', 'bf16_grad', 'fla', 'fla_grad', 'schedule', 'schedule_grad')},
@@ -134,7 +135,10 @@ def main(argv=None):
         with context as session, torch.set_grad_enabled(training):
             def call(tokens, cache, decoding=False):
                 if kind == 'fla':
-                    return fla_loop(tokens, pp, cc, initial=cache, mode='decode' if decoding else 'chunk')
+                    # fused_recurrent has no backward. Preserve its inference
+                    # outputs/cache and use a separate chunk graph below for VJP.
+                    with torch.set_grad_enabled(training and decode_prefix is None):
+                        return fla_loop(tokens, pp, cc, initial=cache, mode='decode' if decoding else 'chunk')
                 if kind in ('oracle', 'serial') and tokens.shape[0]:
                     ys, caches = [], []
                     for sample in range(tokens.shape[0]):
@@ -169,12 +173,15 @@ def main(argv=None):
             if decode_prefix is not None:
                 result['decode_cache_steps'] = torch.stack([value.detach() for value in cache_steps])
             if training:
+                grad_y, grad_final = y, final
+                if kind == 'fla' and decode_prefix is not None:
+                    grad_y, grad_final = fla_loop(xx, pp, cc, initial=initial, mode='chunk')
                 if loss == 'terminal':
-                    grads = torch.autograd.grad(final, (xx, pp, initial), ds.to(final.dtype))
+                    grads = torch.autograd.grad(grad_final, (xx, pp, initial), ds.to(grad_final.dtype))
                 elif loss == 'output':
-                    grads = torch.autograd.grad(y, (xx, pp, initial), dy.to(y.dtype))
+                    grads = torch.autograd.grad(grad_y, (xx, pp, initial), dy.to(grad_y.dtype))
                 else:
-                    grads = torch.autograd.grad((y, final), (xx, pp, initial), (dy.to(y.dtype), ds.to(final.dtype)))
+                    grads = torch.autograd.grad((grad_y, grad_final), (xx, pp, initial), (dy.to(grad_y.dtype), ds.to(grad_final.dtype)))
                 if not oracle:
                     assert grads[0].dtype == x.dtype and grads[1].dtype == p.dtype, 'leaf gradient dtype mismatch'
                     assert grads[2].dtype == torch.float32, 'state adjoint was not FP32'
@@ -200,7 +207,8 @@ def main(argv=None):
                'batch_tile': tile, 'window_size': window, 'state_stride': stride,
                'training': training, 'loss': loss, 'overlap': overlap,
                'wy_precision': args.wy_precision, 'parallel_param_grads': args.parallel_param_grads,
-               'fla_precision_contract': fla_precision_contract(dtype)}
+               'fla_precision_contract': fla_precision_contract(dtype),
+               'fla_gradient_path': ('chunk_full_sequence' if decode_prefix is not None else 'chunk') if training else None}
         report['gpu_execution_attempted'] = True
         start = time.perf_counter()
         try:
@@ -305,7 +313,7 @@ def main(argv=None):
                 if reference is None:
                     reference, reference_dispatch = actual, dispatch
                 assert dispatch == reference_dispatch, 'cache flags changed compute dispatch'
-                metrics = {key: tensor_metrics(torch, value, reference[key], 0., 0., label=key)
+                metrics = {key: exact_tensor_metrics(torch, value, reference[key], label=key)
                            for key, value in actual.items()}
                 row['variants'][name]['vs_cache_disabled'] = metrics
                 assert all(value['valid'] and value['passed'] for value in metrics.values()), metrics
