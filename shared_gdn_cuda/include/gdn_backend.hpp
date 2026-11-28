@@ -24,6 +24,7 @@ struct BackendOptions {
     GemmMode gemm=GemmMode::Cublas;
     RecurrenceMode recurrence=RecurrenceMode::Auto;
     int wy_chunk_size=32, wy_min_tokens=256;
+    int wy_value_tile=0, wy_tensor_warps=1, param_grad_rows=256;
     double l2_fraction=0.5;
     std::size_t l2_window_bytes=0, l2_offset_bytes=0;
 };
@@ -54,7 +55,18 @@ template<class T,class Storage=T> inline MatmulPrecision resolved_matmul_precisi
     return options.allow_tf32?MatmulPrecision::TF32:MatmulPrecision::FP32;
 }
 
+inline void validate_tuning_options(const BackendOptions& options) {
+    const int tile=options.wy_value_tile;
+    if (tile!=0 && tile!=1 && tile!=2 && tile!=4 && tile!=8 && tile!=16 && tile!=32)
+        throw std::invalid_argument("wy_value_tile must be 0, 1, 2, 4, 8, 16 or 32");
+    if (options.wy_tensor_warps!=1 && options.wy_tensor_warps!=2 && options.wy_tensor_warps!=4)
+        throw std::invalid_argument("wy_tensor_warps must be 1, 2 or 4");
+    if (options.param_grad_rows!=128 && options.param_grad_rows!=256 && options.param_grad_rows!=512)
+        throw std::invalid_argument("param_grad_rows must be 128, 256 or 512");
+}
+
 inline int selected_wy_chunk(const BackendOptions& options,std::size_t tokens) {
+    validate_tuning_options(options);
     if (options.wy_chunk_size!=16 && options.wy_chunk_size!=32 && options.wy_chunk_size!=64)
         throw std::invalid_argument("wy_chunk_size must be 16, 32 or 64");
     if (options.wy_min_tokens<1)

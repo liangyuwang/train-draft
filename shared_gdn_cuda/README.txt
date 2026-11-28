@@ -87,6 +87,9 @@ CLI独立选项：
   --recurrence auto|recurrent|wy 默认auto；单token总走recurrent
   --window-size 0               0使用case文件chunk_size，否则覆盖为窗口容量
   --wy-chunk-size 32            WY微块，支持16/32/64；独立于window
+  --wy-value-tile 0             boundary列宽；0容量启发式，或1/2/4/8/16/32
+  --wy-tensor-warps 1           BF16x6 CTA列warp数，支持1/2/4
+  --param-grad-rows 256         非矩阵梯度partial行宽，支持128/256/512
   --wy-min-tokens 256           auto在当前窗口达到此长度时使用WY
   --allow-tf32                  仅适用于cuBLAS；FP64不受影响
   --cache-weights               L2 access-policy preference
@@ -160,6 +163,7 @@ src/backend_cuda.cu          独立策略、真实预热、stream/event与comput
 include/gdn_runtime.hpp       独立CLI调度
  torch/binding.cpp           current-stream/session调度与autograd tape
  torch/module.py             hidden-state SharedGDN与WeightCacheSession
+ torch/autotune.py           显式启动测量、精度/容量筛选及配置缓存（GPU待验证）
 
 参考
 ----

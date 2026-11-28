@@ -83,6 +83,9 @@ class Runtime:
     def __init__(self, scenario):
         self.scenario = scenario
         self.calls, self.grad_calls, self.metrics, self.reports = [], [], [], []
+        self.tune_calls, self.sessions = [], []
+        self.active_sessions = 0
+        self.tune_error = False
         self.events = self.peak_resets = self.counter = 0
         self.float64_live_at_timing = []
         self.torch = types.ModuleType("torch")
@@ -116,6 +119,8 @@ class Runtime:
         self.fla_reference.fla_loop, self.fla_reference.fla_metadata = self.fla, lambda **kwargs: {"host_adapter": True, **kwargs}
         self.fla_package = types.ModuleType("fla")
         self.fla_package.__spec__ = importlib.machinery.ModuleSpec("fla", loader=None)
+        self.autotune_module = types.ModuleType("shared_gdn_cuda.torch.autotune")
+        self.autotune_module.autotune = self.autotune
 
     def randn(self, shape, **kwargs):
         assert kwargs.get("dtype") in ("float32","bfloat16"), "fixtures must explicitly originate in storage dtype"
@@ -139,7 +144,30 @@ class Runtime:
                       values[0].dtype, values[0].owner, any(t.decoded for t in values))
 
     def session(self, params, **options):
-        return Session(options)
+        self.sessions.append(options.copy())
+        assert not {"chunk_size", "window_size", "state_stride", "batch_tile"} & options.keys(), "schedule keys must not reach WeightCacheSession"
+        return Session(options, self)
+
+    def autotune(self, x, params, cfg, initial, **kwargs):
+        assert not self.active_sessions, "tuning must not overlap an existing weight-cache session"
+        self.tune_calls.append(dict(shape=x.shape, x=x.signature, p=params.signature,
+                                    initial=initial.signature, initial_owner=initial.owner,
+                                    dtype=x.dtype, initial_dtype=initial.dtype,
+                                    metrics_before=len(self.metrics), events_before=self.events,
+                                    calls_before=len(self.calls), **kwargs))
+        if self.tune_error:
+            error = RuntimeError("no candidate met fixed accuracy budgets")
+            error.report = {"status": "no_valid_candidate", "host_adapter": True}
+            raise error
+        selected = dict(kwargs["base_options"])
+        selected.update(recurrence="wy", wy_precision="bf16x6", wy_chunk_size=64,
+                        wy_value_tile=8, wy_tensor_warps=4, param_grad_rows=128,
+                        chunk_size=32, window_size=512, batch_tile=2, state_stride=3)
+        if kwargs["phase"] == "decode":
+            selected.update(recurrence="recurrent", wy_precision="fp32", wy_tensor_warps=1,
+                            window_size=1, wy_value_tile=0)
+        return types.SimpleNamespace(options=selected, report={"host_adapter": True, "selected_options": selected,
+                                                               "tuning_wall_ms": 10., "cache_hit": False})
 
     def operation(self, owner, x, p, cfg, initial, options):
         assert x.dtype == p.dtype
@@ -156,7 +184,10 @@ class Runtime:
         return Tensor(x.shape, ("output",signature), x.dtype, owner), Tensor(initial.shape, ("state",signature), initial.dtype, owner)
 
     def native(self, x, p, cfg, *, initial, **options):
-        options = options.copy(); options.pop("session",None)
+        options = options.copy()
+        session = options.pop("session",None)
+        if session is not None:
+            assert all(options[key] == value for key, value in session.options.items()), "session/dispatch options diverged"
         return self.operation("oracle" if p.dtype=="float64" else "native", x,p,cfg,initial,options)
 
     def fla(self,x,p,cfg,*,initial,**options):
@@ -204,7 +235,8 @@ class Runtime:
                   "--loops","2","--variants","native_window_wy","--phases","prefill","backward","forward_backward","decode",
                   "--decode-steps","2","--warmup","0","--repeats","1","--report",str(path),*extra]
             modules={"torch":self.torch,"fla":self.fla_package,
-                     "shared_gdn_cuda.torch.module":self.module,"shared_gdn_cuda.torch.fla_reference":self.fla_reference}
+                     "shared_gdn_cuda.torch.module":self.module,"shared_gdn_cuda.torch.fla_reference":self.fla_reference,
+                     "shared_gdn_cuda.torch.autotune":self.autotune_module}
             with patch.dict(sys.modules,modules), patch.object(benchmark,"tensor_metrics",self.metric), \
                     redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                 code=benchmark.main(args)
@@ -212,9 +244,13 @@ class Runtime:
 
 
 class Session:
-    def __init__(self, options): self.options=options
-    def __enter__(self): return self
-    def __exit__(self,*_): return False
+    def __init__(self, options, runtime): self.options, self.runtime = options, runtime
+    def __enter__(self):
+        self.runtime.active_sessions += 1
+        return self
+    def __exit__(self,*_):
+        self.runtime.active_sessions -= 1
+        return False
     def stats(self): return {"host_adapter":True}
 
 
@@ -230,6 +266,128 @@ class BenchmarkAccuracyTest(unittest.TestCase):
         self.assertEqual(benchmark.tolerances(custom,True),(0.3,0.4))
         self.assertEqual(benchmark.tolerances(custom,False,True),(5e-4,3e-3))
         self.assertEqual(benchmark.tolerances(custom,True,True),(2e-3,5e-3))
+
+    def test_tuning_knob_defaults_and_rejected_invalid_values(self):
+        args = benchmark.parse_args([])
+        self.assertEqual((args.wy_value_tile, args.wy_tensor_warps, args.param_grad_rows), (0, 1, 256))
+        self.assertNotIn("native_window_autotuned", args.variants)
+        self.assertIsNone(args.autotune_budget_mib)
+        self.assertIsNone(args.autotune_cache)
+        for argv in (["--wy-value-tile", "3"], ["--wy-tensor-warps", "3"], ["--param-grad-rows", "64"],
+                     ["--autotune-budget-mib", "nan"], ["--autotune-budget-mib", "inf"],
+                     ["--autotune-budget-mib", "0"], ["--autotune-budget-mib", "1e-10"],
+                     ["--autotune-max-candidates", "1"], ["--autotune-warmup", "-1"],
+                     ["--autotune-repeats", "0"]):
+            with self.subTest(argv=argv), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                benchmark.parse_args(argv)
+
+    def test_manual_tiles_reach_session_forward_report_and_keep_oracle_defaults(self):
+        runtime = Runtime("pass")
+        code, report = runtime.execute(["--wy-value-tile", "16", "--wy-tensor-warps", "2", "--param-grad-rows", "512"])
+        self.assertEqual(code, 0, report)
+        for call in runtime.calls:
+            if call["owner"] == "fla": continue
+            opts = call["options"]
+            expected = (0, 1, 256) if call["owner"] == "oracle" else (16, 2, 512)
+            self.assertEqual(tuple(opts[key] for key in ("wy_value_tile", "wy_tensor_warps", "param_grad_rows")), expected)
+        for row in report["results"]:
+            if row["variant"] == "fla": continue
+            self.assertEqual(row["native_execution"]["wy_value_tile_requested"], 16)
+            self.assertEqual(row["native_execution"]["wy_tensor_warps_requested"], 2)
+            self.assertEqual(row["native_execution"]["param_grad_rows_requested"], 512)
+        self.assertFalse(runtime.tune_calls)
+
+    def test_autotuned_training_one_fixed_plan_per_workload_before_accuracy(self):
+        runtime = Runtime("pass")
+        code, report = runtime.execute(["--variants", "native_window_autotuned", "native_window_wy",
+                                      "--batch-sizes", "1", "8", "--lengths", "2048", "8192",
+                                      "--autotune-budget-mib", "128", "--autotune-max-candidates", "7",
+                                      "--autotune-warmup", "2", "--autotune-repeats", "4",
+                                      "--autotune-cache", "/tmp/host-only-cache-not-written.json"])
+        self.assertEqual(code, 0, report)
+        self.assertEqual(len(runtime.tune_calls), 4)
+        self.assertEqual(len(report["autotuning"]), 4)
+        for call, tuning in zip(runtime.tune_calls, report["autotuning"]):
+            self.assertEqual(call["phase"], "training")
+            self.assertEqual((call["budget_bytes"], call["max_candidates"], call["warmup"], call["repeats"]), (128*2**20, 7, 2, 4))
+            self.assertEqual(call["base_options"]["matmul_precision"], "auto")
+            self.assertTrue(call["allow_tensor_core"])
+            self.assertTrue(tuning["fixed_plan_reused_across_phases"])
+            self.assertEqual(tuning["reused_for_phases"], ["prefill", "backward", "forward_backward", "decode"])
+            self.assertGreaterEqual(tuning["startup_wall_ms"], 0)
+            later = runtime.calls[call["calls_before"]:]
+            native = next(c for c in later if c["owner"] == "native" and c["tokens"] > 1)
+            self.assertEqual((call["x"], call["p"]), (native["x"], native["p"]))
+        self.assertEqual(runtime.tune_calls[0]["metrics_before"], 0)
+        self.assertEqual(runtime.tune_calls[0]["events_before"], 0)
+        for row in report["results"]:
+            if row["variant"] == "native_window_autotuned":
+                self.assertEqual(row["autotuning_objective"], "training")
+                self.assertEqual(row["native_options"]["wy_tensor_warps"], 4)
+                self.assertEqual(row["wy_chunk_size"], 64)
+                self.assertEqual(row["native_schedule"]["state_stride"], 3)
+                self.assertEqual(row["batch_tile"], 2)
+                self.assertEqual(row["effective_window"], 1 if row["phase"] == "decode" else 512)
+            elif row["variant"] == "native_window_wy":
+                self.assertEqual(row["native_options"]["wy_tensor_warps"], 1)
+                self.assertEqual(row["native_schedule"]["state_stride"], 2)
+                self.assertEqual(row["batch_tile"], 0)
+        preflight = [r for r in report["accuracy_preflight"] if r["variant"] == "native_window_autotuned"]
+        self.assertEqual(len(preflight), 4)
+        self.assertTrue(all(r["native_options"]["wy_tensor_warps"] == 4 for r in preflight))
+        self.assertTrue(all(r["native_schedule"]["window_size"] == 512 for r in preflight))
+
+    def test_autotuned_prefill_keeps_projection_policy_and_budget(self):
+        runtime = Runtime("pass")
+        code, report = runtime.execute(["--variants", "native_window_autotuned", "--phases", "prefill",
+                                      "--dtype", "bfloat16", "--matmul-precision", "fp32", "--no-autotune-tensor-core"])
+        self.assertEqual(code, 0, report)
+        call = runtime.tune_calls[0]
+        self.assertEqual(call["phase"], "prefill")
+        self.assertFalse(call["allow_tensor_core"])
+        self.assertEqual(call["base_options"]["matmul_precision"], "fp32")
+        self.assertEqual((call["dtype"], call["initial_dtype"]), ("bfloat16", "float32"))
+        self.assertIsNone(call["budget_bytes"])
+        self.assertFalse(runtime.grad_calls)
+        self.assertEqual(report["accuracy_contract"]["budgets"]["vs_fp64"]["gradient"], {"atol": .03, "rtol": .1})
+
+    def test_autotuned_decode_prefills_once_for_calibration_then_uses_finite_prompt_window(self):
+        runtime = Runtime("pass")
+        code, report = runtime.execute(["--variants", "native_window_autotuned", "--phases", "decode",
+                                      "--batch-sizes", "8", "--dtype", "bfloat16", "--window-size", "1024"])
+        self.assertEqual(code, 0, report)
+        self.assertEqual(len(runtime.tune_calls), 1)
+        call = runtime.tune_calls[0]
+        self.assertEqual((call["phase"], call["shape"], call["initial_owner"]), ("decode", (8, 1, 4), "native"))
+        self.assertEqual(call["base_options"]["window_size"], 1)
+        self.assertEqual((call["metrics_before"], call["events_before"], call["calls_before"]), (0, 0, 1))
+        native = [c for c in runtime.calls[1:] if c["owner"] == "native"]
+        self.assertTrue(native)
+        for item in native:
+            self.assertEqual(item["options"]["recurrence"], "recurrent")
+            self.assertEqual(item["options"]["window_size"], 1 if item["tokens"] == 1 else 1024)
+        tune = report["autotuning"][0]
+        self.assertEqual((tune["calibration_tokens"], tune["prompt_prefill_window"]), (1, 1024))
+        self.assertEqual(report["results"][-1]["effective_window"], 1)
+        self.assertEqual(runtime.active_sessions, 0)
+
+    def test_autotuned_failure_preserves_calibration_report_and_accuracy_gate(self):
+        runtime = Runtime("pass")
+        runtime.tune_error = True
+        code, report = runtime.execute(["--variants", "native_window_autotuned"])
+        self.assertEqual(code, 1)
+        self.assertEqual(report["autotuning"][0]["calibration"]["status"], "no_valid_candidate")
+        self.assertEqual(report["autotuning"][0]["status"], "failed")
+        self.assertFalse(report["results"])
+        self.assertFalse(runtime.metrics)
+        self.assertEqual(runtime.events, 0)
+        runtime = Runtime("native_bad")
+        code, report = runtime.execute(["--variants", "native_window_autotuned"])
+        self.assertEqual(code, 1, report)
+        self.assertEqual(len(runtime.tune_calls), 1)
+        self.assertFalse(report["results"])
+        self.assertEqual(runtime.events, 0)
+        self.assertFalse(report["accuracy_preflight"][-1]["native_accuracy_passed"])
 
     def test_report_records_loaded_binding_identity(self):
         # Deliberately not the current ABI: this stub bypasses the real loader
@@ -323,7 +481,8 @@ class BenchmarkAccuracyTest(unittest.TestCase):
         for entry in (profile_cache, test_wy, test_mixed_precision):
             with tempfile.TemporaryDirectory(prefix="gdn-options-host-") as tmp:
                 report = Path(tmp)/"unavailable.json"
-                extra = [] if entry is profile_cache else ["--long-length", "0", "--backward-length", "0"]
+                extra = (["--wy-value-tile", "16", "--wy-tensor-warps", "4", "--param-grad-rows", "128"]
+                         if entry is profile_cache else ["--long-length", "0", "--backward-length", "0"])
                 with patch.object(entry.importlib.util, "find_spec", return_value=None), \
                         redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                     code = entry.main(["--wy-precision", "bf16x6", "--no-parallel-param-grads",
@@ -333,6 +492,8 @@ class BenchmarkAccuracyTest(unittest.TestCase):
                 self.assertEqual(data["status"], "unavailable")
                 self.assertEqual(data["arguments"]["wy_precision"], "bf16x6")
                 self.assertFalse(data["arguments"]["parallel_param_grads"])
+                if entry is profile_cache:
+                    self.assertEqual(tuple(data["arguments"][k] for k in ("wy_value_tile", "wy_tensor_warps", "param_grad_rows")), (16, 4, 128))
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
             profile_cache.main(["--dtype", "float64", "--wy-precision", "bf16x6"])
         self.assertEqual(error.exception.code, 2)

@@ -932,5 +932,94 @@
     "official_fla_run": false,
     "gpu_timing_run": false,
     "packages_installed": []
+  },
+  "startup_autotune": {
+    "validated_at_utc": "2026-11-28T16:41:38.594392+00:00",
+    "base_revision": "56d5d98b2a78cfdaff478913b140d6f6add7f97a",
+    "binding_abi": 7,
+    "scope": "Explicit startup search among compiled SIMT/WY and compensated 1/2/4-warp WMMA configurations; fixed training plan; same model/state/dW precision; no tolerance changes.",
+    "source_sha256": {
+      "shared_gdn_cuda/include/gdn_wy_tensor.cuh": "6276d4ebca9658ccc80b32ba147e0f43d82346dee36c08586cfa48b7992a02e7",
+      "shared_gdn_cuda/include/gdn_wy_cuda.cuh": "5f262797debfcca20ffdeb467968533e38caaf181325db3b3b580689a15470fe",
+      "shared_gdn_cuda/include/gdn_parameter_reduce.cuh": "0519c6fc8579c5cbc7c07a8ce47e5c9e70559d443473bd8e506af7c392034648",
+      "shared_gdn_cuda/src/backend_cuda.cu": "60222346291c7d8478ccf67a270e47a2bea15f02491b41a49e47d7995963f89d",
+      "shared_gdn_cuda/torch/binding.cpp": "d7f24baede0568e0efacac6294a5ce4e8cd5a47af533bc6257a84d359eeec30f",
+      "shared_gdn_cuda/torch/module.py": "8e271100e7addb76cc25c74385351d31e8477e77d5be409873c30ab2123f2e33",
+      "shared_gdn_cuda/torch/autotune.py": "8ea11a383859de9824cc9dbaeaa7bbaf5935773aa825dcbbeefe1299522b2b61",
+      "shared_gdn_cuda/torch/benchmark.py": "40a7b160e8ecec881c915c13229139bc6fc9b7bbca0475891e94b09b4ccc3a09",
+      "shared_gdn_cuda/torch/test_autotune.py": "ea23371212f247dab3628ddbf8fc8f739f00f61c6ffbbe3e1ac836543baa4d9f"
+    },
+    "autotune_policy_tests_passed": 21,
+    "benchmark_host_tests_passed": 23,
+    "accuracy_metric_tests_passed": 33,
+    "decode_vjp_contract_tests_passed": 3,
+    "fla_precision_contract_tests_passed": 9,
+    "python_ast_files_passed": 33,
+    "cpu_native_build_passed": true,
+    "binding_schedule": {
+      "asan_ubsan": true,
+      "cases": 5425,
+      "values": 4892944,
+      "python_option_checks": 74,
+      "api_checks": 24,
+      "cpp_metadata_checks": 199
+    },
+    "batch_binding_schedule": {
+      "asan_ubsan": true,
+      "cases": 2473,
+      "values": 7487392
+    },
+    "mixed_binding_schedule": {
+      "asan_ubsan": true,
+      "cases": 98,
+      "values": 490808,
+      "dtype_checks": 1274,
+      "max_dweight_abs": 2.38418579102e-07
+    },
+    "wy_tensor_schedule": {
+      "asan_ubsan": true,
+      "cases": 69,
+      "checks": 2345406,
+      "logical_warps": [
+        1,
+        2,
+        4
+      ],
+      "max_vs_fp64": {
+        "output": 6.9298580907e-07,
+        "state": 8.49476095632e-07,
+        "gradient": 6.11664924399e-06
+      },
+      "limit": "Host adapter executes actual kernel bodies and logical-warp/CTA barriers; not GPU WMMA rounding, nvcc compilation, occupancy or speed"
+    },
+    "wy_cuda_schedule": {
+      "asan_ubsan": true,
+      "tile_capacity_checks": 18,
+      "boundary_cases": 64,
+      "boundary_values": 356586,
+      "recurrent_cases": 72,
+      "recurrent_values": 424080
+    },
+    "parameter_reduction_cases_passed": 558,
+    "optimization_dispatch": {
+      "checks": 7209,
+      "launch_spy_calls": 324,
+      "guard_checks": 129600
+    },
+    "memory_regression": "Added two active replay-state buffers to conservative estimate; conv_size=1000 counterexample covered by host test; measured allocation peaks still checked, no hard allocation-quota claim.",
+    "unavailable_gpu_probe": {
+      "status": "unavailable",
+      "gpu_executed": false,
+      "packages_installed": [],
+      "cases": [],
+      "error": "PyTorch is not installed; CUDA autotune checks were not run",
+      "wall_seconds": 3.833400000000098e-05
+    },
+    "cuda_compilation_run": false,
+    "gpu_accuracy_run": false,
+    "official_fla_run": false,
+    "gpu_timing_run": false,
+    "packages_installed": [],
+    "remaining_validation": "Rebuild ABI7 on target GPU. Run test_autotune, manual tile/warp/reduction FP64/strict/official FLA suites and native_window_autotuned benchmark; compute-sanitizer and real profile still required before performance conclusions."
   }
 }

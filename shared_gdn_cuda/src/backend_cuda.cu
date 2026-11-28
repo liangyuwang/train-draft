@@ -405,6 +405,7 @@ template <class T,class Storage> class CudaBackend final : public Backend<T,Stor
 public:
     explicit CudaBackend(const BackendOptions& options,void* stream,bool borrow)
         : options_(options),borrow_compute_(borrow) {
+        validate_tuning_options(options_);
         precision_=resolved_matmul_precision<T,Storage>(options_);
         if constexpr (!std::is_same<T,float>::value) {
             if (options_.wy_precision!=WYPrecision::FP32)
@@ -457,7 +458,7 @@ public:
         // Nonmatrix dW runs after the phase-7 cuBLAS GEMMs on the same stream. Their
         // temporary operands are dead, so the two scratch regions can overlap.
         if (training && use_param_reduction(n,batches))
-            extra=std::max(extra,parameter_reduce::Plan(cfg,n,batches).elements);
+            extra=std::max(extra,parameter_reduce::Plan(cfg,n,batches,std::size_t(options_.param_grad_rows)).elements);
         if (extra>std::numeric_limits<std::size_t>::max()/sizeof(T)-base)
             throw std::overflow_error("CUDA workspace size overflow");
         return base+extra;
@@ -573,7 +574,7 @@ public:
             if (phase==4 && wc) {
                 wy_cuda::forward(compute_,cfg,std::size_t(tokens),wc,workspace+w.q,workspace+w.k,
                     workspace+w.v,workspace+w.alpha,workspace+w.beta,initial_state,
-                    workspace+w.total,workspace+w.readout,final_state,save_intermediates,smem,batches,use_tensor_wy());
+                    workspace+w.total,workspace+w.readout,final_state,save_intermediates,smem,batches,use_tensor_wy(),options_.wy_value_tile,options_.wy_tensor_warps);
                 ++stats_.wy_forward_calls;
                 if (use_tensor_wy()) ++stats_.wy_tensor_forward_calls;
                 stats_.wy_chunks+=batches*((std::size_t(tokens)+std::size_t(wc)-1)/std::size_t(wc));
@@ -639,7 +640,7 @@ public:
                 wy_cuda::backward(compute_,cfg,std::size_t(tokens),wc,workspace+w.q,workspace+w.k,
                     workspace+w.v,workspace+w.alpha,workspace+w.beta,workspace+w.total,
                     workspace+w.d_readout,final_state_grad,workspace+w.d_q,workspace+w.d_k,
-                    workspace+w.d_v,workspace+w.d_alpha,workspace+w.d_beta,initial_state_grad,smem,batches,use_tensor_wy());
+                    workspace+w.d_v,workspace+w.d_alpha,workspace+w.d_beta,initial_state_grad,smem,batches,use_tensor_wy(),options_.wy_value_tile,options_.wy_tensor_warps);
                 ++stats_.wy_backward_calls;
                 if (use_tensor_wy()) ++stats_.wy_tensor_backward_calls;
                 continue;
@@ -660,9 +661,9 @@ public:
             if constexpr (std::is_same<T,float>::value) {
                 if (skip_matrices && parameter_grad && use_param_reduction(std::size_t(tokens),batches)) {
                     const auto base=planned_workspace_size(cfg,std::size_t(tokens),true,wc,batches);
-                    const parameter_reduce::Plan plan(cfg,std::size_t(tokens),batches);
+                    const parameter_reduce::Plan plan(cfg,std::size_t(tokens),batches,std::size_t(options_.param_grad_rows));
                     parameter_reduce_cuda::launch<T,Storage>(compute_,cfg,std::size_t(tokens),batches,wc,
-                        input,initial_state,workspace,parameter_grad,workspace+base);
+                        input,initial_state,workspace,parameter_grad,workspace+base,std::size_t(options_.param_grad_rows));
                     ++stats_.param_reduction_calls;
                     stats_.param_reduction_tiles+=plan.tiles;
                     reduced=true;

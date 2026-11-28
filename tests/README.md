@@ -102,3 +102,44 @@ FLA contract checks validate dispatch and metadata only; real official FLA
 BF16 accuracy and timing require `torch.test_mixed_precision` and `benchmark`
 on the GPU. Existing FP32 budgets remain unchanged. The new BF16 engineering
 budgets and the native/FLA internal rounding differences are explicit in reports.
+
+## Startup autotuning and explicit kernel configurations
+
+```sh
+python3 tests/check_autotune.py
+python3 tests/check_binding_schedule.py
+python3 tests/check_benchmark_accuracy.py
+python3 tests/check_wy_tensor_schedule.py
+python3 tests/check_parameter_reduce.py
+python3 tests/check_optimization_dispatch.py
+```
+
+The autotune test executes the real search/cache controller with deterministic
+host measurements. It verifies rejection of accuracy/capacity failures, strict
+SIMT fallback, joint C64/warp exploration even when C32 loses, unchanged
+precision policies, corrupt/stale cache handling and immutable plan options.
+It does not simulate GPU performance. Binding tests also execute actual option
+parsers/session comparisons/workspace queries and model plan installation.
+
+The WMMA host adapter extracts both one-warp and 2/4-warp CUDA kernel bodies,
+with logical-warp threads and real host CTA barriers. It verifies shared A
+decomposition counts, partial columns/K tails, batches and exceptional-operand
+fallback. This is not nvcc compilation, GPU racecheck or hardware MMA rounding.
+Parameter reduction/dispatch tests include all 128/256/512 row tile choices.
+
+On the real GPU, force the same tile options through existing FP64/strict/FLA
+suites without changing tolerances:
+
+```sh
+python -m shared_gdn_cuda.torch.test_autotune --report reports/autotune_contract.json
+python -m shared_gdn_cuda.torch.test_wy --wy-precision bf16x6 \
+    --wy-tensor-warps 4 --wy-value-tile 8 --param-grad-rows 128
+python -m shared_gdn_cuda.torch.test_mixed_precision --wy-precision bf16x6 \
+    --wy-tensor-warps 4 --wy-value-tile 8 --param-grad-rows 128
+```
+
+Repeat the manual configuration checks for the selected tuning winner and any
+other variant to be deployed. The oracle/strict control retain default tiles
+and serial nonmatrix reduction. Benchmark `native_window_autotuned` runs its
+selected configuration through the existing official FLA/FP64 preflight before
+steady timing; failed numeric gates remain failures.

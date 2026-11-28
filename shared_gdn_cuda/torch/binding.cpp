@@ -97,6 +97,13 @@ gdn::BackendOptions options_from_dict(const py::dict& d) {
         else if (key=="stage_weights") o.stage_weights=py::cast<bool>(value);
         else if (key=="parallel_recurrence") o.parallel_recurrence=py::cast<bool>(value);
         else if (key=="parallel_param_grads") o.parallel_param_grads=py::cast<bool>(value);
+        else if (key=="wy_value_tile" || key=="wy_tensor_warps" || key=="param_grad_rows") {
+            const auto number=py::cast<int64_t>(value);
+            TORCH_CHECK(number>=0 && number<=std::numeric_limits<int>::max(),key," must be a nonnegative int32");
+            if (key=="wy_value_tile") o.wy_value_tile=int(number);
+            else if (key=="wy_tensor_warps") o.wy_tensor_warps=int(number);
+            else o.param_grad_rows=int(number);
+        }
         else if (key=="wy_precision") {
             const auto name=py::cast<std::string>(value);
             if (name=="fp32") o.wy_precision=gdn::WYPrecision::FP32;
@@ -144,12 +151,14 @@ gdn::BackendOptions options_from_dict(const py::dict& d) {
                 o.matmul_precision==gdn::MatmulPrecision::FP32,"reduced matmul precision requires cuBLAS");
     TORCH_CHECK(o.wy_chunk_size==16 || o.wy_chunk_size==32 || o.wy_chunk_size==64,
                 "wy_chunk_size must be 16, 32 or 64");
+    gdn::validate_tuning_options(o);
     return o;
 }
 bool same_options(const gdn::BackendOptions& a,const gdn::BackendOptions& b) {
     return a.overlap==b.overlap && a.cache_weights==b.cache_weights && a.prewarm_weights==b.prewarm_weights &&
         a.stage_weights==b.stage_weights && a.parallel_recurrence==b.parallel_recurrence && a.allow_tf32==b.allow_tf32 &&
         a.parallel_param_grads==b.parallel_param_grads && a.wy_precision==b.wy_precision &&
+        a.wy_value_tile==b.wy_value_tile && a.wy_tensor_warps==b.wy_tensor_warps && a.param_grad_rows==b.param_grad_rows &&
         a.matmul_precision==b.matmul_precision && a.gemm==b.gemm && a.recurrence==b.recurrence && a.wy_chunk_size==b.wy_chunk_size &&
         a.wy_min_tokens==b.wy_min_tokens && a.l2_fraction==b.l2_fraction && a.l2_window_bytes==b.l2_window_bytes && a.l2_offset_bytes==b.l2_offset_bytes;
 }
@@ -242,6 +251,16 @@ public:
         // Destruction restores this session's L2 lease before another variant
         // obtains one. Scratch tensors are freed only after the joined streams.
         f32_.reset(); f64_.reset(); bf16_.reset(); scratch_.clear(); closed_=true;
+    }
+    Size workspace_size(const std::vector<int64_t>& values,double epsilon,int64_t tokens,bool training,int64_t batches) const {
+        TORCH_CHECK(!closed_,"weight session is closed");
+        TORCH_CHECK(tokens>=0 && tokens<=std::numeric_limits<int>::max() &&
+                    batches>=0 && batches<=std::numeric_limits<int>::max(),"workspace tokens/batches must be nonnegative int32");
+        const auto c=configuration(values,epsilon);
+        parameter_check(parameters_,c);
+        if (f32_) return f32_->workspace_size(c,Size(tokens),training,Size(batches));
+        if (f64_) return f64_->workspace_size(c,Size(tokens),training,Size(batches));
+        return bf16_->workspace_size(c,Size(tokens),training,Size(batches));
     }
     py::dict stats() const {
         const auto s=closed_?final_stats_:(f32_?f32_->cache_stats():(f64_?f64_->cache_stats():bf16_->cache_stats()));
@@ -672,11 +691,13 @@ std::vector<Tensor> backward(
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME,m) {
     m.doc()="CUDA GDN with finite-window scheduling, WY/recurrent dispatch and weight-cache sessions";
-    m.def("binding_api_version",[](){ return 6; });
+    m.def("binding_api_version",[](){ return 7; });
     m.def("rule_forward",&gdn_torch::rule_forward,"Official-FLA-compatible GDN operator forward");
     m.def("rule_backward",&gdn_torch::rule_backward,"Full GDN operator VJP with sparse checkpoints");
     py::class_<WeightSession,std::shared_ptr<WeightSession>>(m,"WeightSession")
         .def(py::init<const Tensor&,const py::dict&>(),py::arg("parameters"),py::arg("options"))
+        .def("workspace_size",&WeightSession::workspace_size,py::arg("config"),py::arg("epsilon"),
+             py::arg("tokens"),py::arg("training"),py::arg("batches")=1)
         .def("stats",&WeightSession::stats).def("synchronize",&WeightSession::synchronize).def("close",&WeightSession::close);
     m.def("forward",&forward,"Full GDN forward on a borrowed PyTorch stream",
         py::arg("x"),py::arg("parameters"),py::arg("initial"),py::arg("config"),py::arg("epsilon"),

@@ -18,7 +18,7 @@ import tempfile
 
 def extract(source, name):
     template = "template<int Stage,class T>" if name == "local_stage" else "template<class T>"
-    marker = template + " __global__ void " + name + "("
+    marker = "inline int value_tile(" if name == "value_tile" else template + " __global__ void " + name + "("
     start = source.index(marker)
     opening = source.index("{", start)
     tokens = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[{}]', re.S)
@@ -44,7 +44,8 @@ def main(argv=None):
     source = (root/"shared_gdn_cuda/include/gdn_wy_cuda.cuh").read_text()
     recurrent = (root/"shared_gdn_cuda/include/gdn_cuda_compute.cuh").read_text()
     adapter = (root/"tests/fixtures/wy_cuda_schedule_adapter.cpp").read_text()
-    for marker, name in (("// @WY_LOCAL_KERNEL@", "local_stage"),
+    for marker, name in (("// @WY_VALUE_TILE@", "value_tile"),
+                         ("// @WY_LOCAL_KERNEL@", "local_stage"),
                          ("// @WY_FORWARD_KERNEL@", "forward_state_kernel"),
                          ("// @WY_BACKWARD_KERNEL@", "backward_state_kernel")):
         if adapter.count(marker) != 1:

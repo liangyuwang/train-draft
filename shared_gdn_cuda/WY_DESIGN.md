@@ -40,7 +40,7 @@ O_i = p_i q_i^T S_entry + sum_j<=i D_ij <q_i,k_j> U_j
 
 `prepare_matrix_job` builds pairwise factors independently. `solve_feature_job` performs forward substitution for each key/value feature; it never forms T inverse. CUDA launches these jobs for all ready chunks/heads. A head/value-tile boundary kernel keeps live S and U in shared memory while walking microchunks. Readout jobs then run in parallel across microchunks and output features.
 
-These kernels currently use full-precision scalar/SIMT dot products, with deterministic owners and no gradient atomics. They implement the WY algorithm but are not a copy of FLA's Tensor Core-tuned kernels. Kernel launch count, global factor traffic, and boundary-pass occupancy still need real GPU profiling. Shell projection/dW GEMMs continue using cuBLAS; `allow_tf32` affects those GEMMs only, never the WY core.
+The default strict kernels use full-precision scalar/SIMT dot products, with deterministic owners and no gradient atomics. They implement the WY algorithm but are not a copy of FLA's Tensor Core-tuned kernels. Kernel launch count, global factor traffic, and boundary-pass occupancy still need real GPU profiling. Shell projection/dW GEMMs continue using cuBLAS; `allow_tf32` affects those GEMMs only, never the WY core.
 
 ## Analytic backward without token matrix tape
 
@@ -62,11 +62,11 @@ WY stores microchunk boundary S/dS, O(number_of_chunks*H*K*V), plus local pairwi
 
 For M=2048,H=4,K=64,V=96,C=32, the core layout alone is 15,859,712 bytes forward and 30,670,848 bytes for backward in FP32. This excludes shell workspace, hidden/state checkpoint tapes, outputs and weights. These are layout sizes, not measured device traffic. A short recurrent tail can need MORE backward workspace than a full WY window: callers allocate the maximum of full/tail and forward/backward layouts. `planned_workspace_size` rejects overflow before constructing layouts.
 
-All WY inputs, intermediate products, solves, boundary states and gradients use T (FP32 or FP64), with no lower-precision casts and no implicit TF32 dot products. The implementation uses local products rather than division by decays; products can still underflow in FP32, and changing reduction order can change rounding. Strict FP32 does not promise bitwise equivalence or a universal 1e-6 error bound. Higher precision is used as a test oracle, not silently substituted for failing GPU cases.
+The strict WY path uses T (FP32 or FP64) for inputs, products, solves, boundary states and gradients, with no lower-precision casts and no implicit TF32 dot products. The optional compensated BF16x6 local-product path is described below; it does not change state/adjoint/solve precision. The implementation uses local products rather than division by decays; products can still underflow in FP32, and changing reduction order can change rounding. Strict FP32 does not promise bitwise equivalence or a universal 1e-6 error bound. Higher precision is used as a test oracle, not silently substituted for failing GPU cases.
 
 ## Validation and real-GPU commands
 
-Build the ABI 6 extension explicitly with existing dependencies:
+Build the ABI 7 extension explicitly with existing dependencies:
 
 ```bash
 python -m shared_gdn_cuda.torch.build --arch 12.0 --force
@@ -127,9 +127,25 @@ BF16 WY solve or state dot. BF16 projection outputs remain FP32 before the
 core. See root README for exact rounding boundaries and FLA baseline differences.
 
 
-The optional ABI 6 `wy_precision=bf16x6` path implements real WMMA for local
+The optional ABI 7 `wy_precision=bf16x6` path implements real WMMA for local
 Gram/QK, output products and backward pair dots. It retains the equations above,
 with three-component BF16 operands and six products accumulated in FP32.
 State/adjoint propagation, state contractions and triangular solves stay on the
 strict path. See README for precise coverage, independent reduction options,
 unchanged accuracy gates, GPU commands and current validation limitations.
+
+## Measured startup plans
+
+ABI 7 exposes boundary `wy_value_tile` (0 or 1/2/4/8/16/32),
+`wy_tensor_warps` (1/2/4), and nonmatrix `param_grad_rows` (128/256/512).
+Explicit boundary tiles are checked against shared-memory capacity before any
+WY kernel launch. Two/four-warp Tensor Core CTAs cover 16x32/16x64 outputs and
+share the A decomposition within each K tile; different products still launch
+separately. Exceptional operands retain strict per-output-tile fallback.
+
+`torch/autotune.py` measures existing compiled variants on isolated tensors and
+freezes one plan through training forward/replay/backward. It includes strict
+SIMT candidates, never changes projection precision, and rejects accuracy or
+capacity failures under unchanged benchmark budgets. Calibration is explicit;
+`recurrence=auto` alone remains a fixed threshold. See root README for workload
+keys, cache revalidation, memory scope, commands and unverified GPU limits.

@@ -25,7 +25,8 @@ Options parse(int argc,char** argv) {
                        "           [--gemm scalar|tiled|cublas] [--allow-tf32] [--serial-recurrence]\n"
                        "           [--recurrence auto|recurrent|wy] [--wy-chunk-size 16|32|64]\n"
                        "           [--wy-min-tokens 256] [--window-size 0]\n"
-                       "           [--wy-precision fp32|bf16x6] [--serial-param-grads]\n";
+                       "           [--wy-precision fp32|bf16x6] [--serial-param-grads]\n"
+                       "           [--wy-value-tile 0|1|2|4|8|16|32] [--wy-tensor-warps 1|2|4] [--param-grad-rows 128|256|512]\n";
             std::exit(0);
         }
         if (arg=="--overlap") { o.compute.overlap=true; continue; }
@@ -48,6 +49,9 @@ Options parse(int argc,char** argv) {
             else if (value=="bf16x6") o.compute.wy_precision=gdn::WYPrecision::BF16x6;
             else throw std::invalid_argument("wy-precision must be fp32 or bf16x6");
         }
+        else if (arg=="--wy-value-tile") o.compute.wy_value_tile=std::stoi(value);
+        else if (arg=="--wy-tensor-warps") o.compute.wy_tensor_warps=std::stoi(value);
+        else if (arg=="--param-grad-rows") o.compute.param_grad_rows=std::stoi(value);
         else if (arg=="--wy-chunk-size") o.compute.wy_chunk_size=std::stoi(value);
         else if (arg=="--wy-min-tokens") o.compute.wy_min_tokens=std::stoi(value);
         else if (arg=="--window-size") o.window_size=std::stoull(value);

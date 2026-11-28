@@ -25,6 +25,9 @@ def main(argv=None):
     parser.add_argument("--seed", type=int, default=2143)
     parser.add_argument("--wy-precision", choices=("fp32", "bf16x6"), default="fp32")
     parser.add_argument("--parallel-param-grads", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--wy-value-tile", type=int, choices=(0, 1, 2, 4, 8, 16, 32), default=0)
+    parser.add_argument("--wy-tensor-warps", type=int, choices=(1, 2, 4), default=1)
+    parser.add_argument("--param-grad-rows", type=int, choices=(128, 256, 512), default=256)
     parser.add_argument("--long-length", type=int, default=32768, help="0 explicitly disables long prefill")
     parser.add_argument("--backward-length", type=int, default=2049, help="0 explicitly disables long full VJP")
     parser.add_argument("--forward-floor", type=float, default=2e-6)
@@ -118,6 +121,9 @@ def main(argv=None):
                        recurrence=policy if kind in ("wy", "strict_wy") else "recurrent",
                        wy_precision=args.wy_precision if kind == "wy" else "fp32",
                        parallel_param_grads=args.parallel_param_grads if kind == "wy" else False,
+                       wy_value_tile=args.wy_value_tile if kind == "wy" else 0,
+                       wy_tensor_warps=args.wy_tensor_warps if kind == "wy" else 1,
+                       param_grad_rows=args.param_grad_rows if kind == "wy" else 256,
                        wy_chunk_size=micro, wy_min_tokens=256, overlap=overlap,
                        cache_weights=False, prewarm_weights=False)
         stats = None
@@ -195,6 +201,8 @@ def main(argv=None):
                "wy_chunk_size": micro, "state_stride": stride, "training": train,
                "recurrence": policy, "overlap": overlap, "gate_case": gate_case,
                "batch_size": batch, "wy_precision": args.wy_precision, "parallel_param_grads": args.parallel_param_grads,
+               "wy_value_tile": args.wy_value_tile, "wy_tensor_warps": args.wy_tensor_warps,
+               "param_grad_rows": args.param_grad_rows,
                "split": split, "decode_prefix": decode_prefix,
                "fla_gradient_path": ("chunk_full_sequence" if decode_prefix is not None else "chunk") if train else None}
         try:

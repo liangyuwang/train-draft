@@ -1,5 +1,9 @@
 #include "gdn_wy_tensor_math.hpp"
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #include <cmath>
 #include <cstring>
 #include <iomanip>
@@ -11,13 +15,38 @@
 using __nv_bfloat16=gdn::BFloat16;
 inline __nv_bfloat16 __float2bfloat16_rn(float x) { return gdn::BFloat16(x); }
 inline void __syncwarp() {}
+// Each participating host thread stands for one whole logical warp. Barriers
+// implement the real cross-warp dependency instead of becoming no-ops.
+class CtaBarrier {
+    std::mutex mutex; std::condition_variable cv;
+    unsigned width,arrived=0,epoch=0; bool aggregate=false,result=false;
+public:
+    explicit CtaBarrier(unsigned n):width(n) {}
+    int wait(bool value=false) {
+        std::unique_lock<std::mutex> lock(mutex);
+        const auto previous=epoch;
+        aggregate=aggregate || value;
+        if (++arrived==width) {
+            result=aggregate; aggregate=false; arrived=0; ++epoch; cv.notify_all();
+        } else cv.wait(lock,[&]{return epoch!=previous;});
+        return result;
+    }
+};
+static CtaBarrier* current_barrier=nullptr;
+inline int __syncthreads_or(bool value) { return current_barrier->wait(value); }
+inline void __syncthreads() { current_barrier->wait(); }
+static std::atomic<std::size_t> a_loads{0},b_loads{0};
+inline void host_count_a() { ++a_loads; }
+inline void host_count_b() { ++b_loads; }
+static int active_warps=1;
 inline bool __any_sync(unsigned,bool x) { return x; }
 #define __CUDA_ARCH__ 800
 #define __global__
 #define __shared__
 #define __align__(n) alignas(n)
 struct Index { std::size_t x; };
-static Index threadIdx{0},blockIdx{0},gridDim{1};
+static thread_local Index threadIdx{0};
+static Index blockIdx{0},gridDim{1};
 namespace nvcuda { namespace wmma {
 enum use { matrix_a,matrix_b,accumulator };
 struct row_major {}; struct col_major {};
@@ -58,9 +87,31 @@ template<int Stage,int Product> void product(const gdn::wy::Shape& s,
     const gdn::wy::Inputs<float>& in,float* work,float* output,const float* dout,
     std::size_t batches,std::size_t stride) {
     // Exercise nontrivial grid-stride iteration as well as multiple CTA ids.
+    const auto before_a=a_loads.load(),before_b=b_loads.load();
     gridDim.x=3;
-    for(blockIdx.x=0;blockIdx.x<gridDim.x;++blockIdx.x)
-        gdn::wy_tensor::product_kernel<Stage,Product>(s,in,work,output,dout,batches,stride);
+    for(blockIdx.x=0;blockIdx.x<gridDim.x;++blockIdx.x) {
+        if (active_warps==1) {
+            gdn::wy_tensor::product_kernel<Stage,Product>(s,in,work,output,dout,batches,stride);
+        } else {
+            CtaBarrier barrier(active_warps); current_barrier=&barrier;
+            std::vector<std::thread> warps;
+            for(int warp=0;warp<active_warps;++warp) warps.emplace_back([&,warp]{
+                threadIdx.x=unsigned(warp)*32;
+                if (active_warps==2)
+                    gdn::wy_tensor::multi_product_kernel<Stage,Product,2>(s,in,work,output,dout,batches,stride);
+                else gdn::wy_tensor::multi_product_kernel<Stage,Product,4>(s,in,work,output,dout,batches,stride);
+            });
+            for(auto& warp:warps) warp.join();
+            current_barrier=nullptr;
+        }
+    }
+    const auto tiles=batches*s.blocks()*s.h*((s.c+15)/16)*
+        ((gdn::wy_tensor::columns<Stage>(s)+16*active_warps-1)/(16*active_warps));
+    const auto reduction_tiles=(gdn::wy_tensor::reduction<Stage>(s)+15)/16;
+    require(a_loads.load()-before_a==tiles*reduction_tiles*256,
+            "A decomposition must occur once per CTA tile, not once per warp");
+    require(b_loads.load()-before_b==tiles*reduction_tiles*256*active_warps,
+            "B decomposition must cover each independent column warp");
 }
 
 struct Data {
@@ -196,6 +247,28 @@ void cancellation_check() {
     }
 }
 
+void warp_guard_isolation() {
+    using namespace gdn;
+    // Only the second column warp sees an unsafe B value, and only after the
+    // first K tile has accumulated. It must recompute its entire tile while
+    // neighboring warps keep their independent six-product result.
+    Data d(33,1,17,19,64,2,false);
+    for(std::size_t sample=0;sample<d.batches;++sample)
+        d.k[(sample*d.s.n+20)*d.s.k+16]=0x1p+48f;
+    const wy::Layout a(d.s,true);
+    std::vector<float> single(d.batches*a.total,0),multi(single.size(),0);
+    const wy::Inputs<float> in{d.q.data(),d.k.data(),d.v.data(),d.alpha.data(),d.beta.data()};
+    const int selected=active_warps;
+    active_warps=1;
+    product<0,1>(d.s,in,single.data(),nullptr,nullptr,d.batches,a.total);
+    active_warps=selected;
+    product<0,1>(d.s,in,multi.data(),nullptr,nullptr,d.batches,a.total);
+    for(std::size_t sample=0;sample<d.batches;++sample)
+        for(std::size_t i=0;i<wy::matrix_jobs(d.s);++i)
+            require(single[sample*a.total+a.qk+i]==multi[sample*a.total+a.qk+i],
+                    "per-warp B guard changed neighboring warp or missed earlier partial sums");
+}
+
 void guard_checks() {
     using namespace gdn;
     for(float x:{0.f,1.f,-1.f,0x1p-100f,0x1p+46f}) require(wy_tensor::split(x).safe,"normal decomposition rejected");
@@ -240,7 +313,10 @@ void guard_checks() {
     }
 }
 int main() {
+  for (int warps:{1,2,4}) {
+    active_warps=warps;
     guard_checks();
+    warp_guard_isolation();
     cancellation_check();
     for(auto n:{1U,15U,16U,17U,33U,65U}) for(auto c:{16U,32U,64U})
         check(Data(n,2,17,19,c,3,false));
@@ -256,7 +332,8 @@ int main() {
     check(Data(257,1,64,96,32,1,false));
     check(Data(2049,1,5,7,16,2,true));
     check(Data(8193,1,3,5,32,1,true));
+  }
     std::cout<<std::setprecision(12)<<"HOST ONLY WY WMMA body/index/arithmetic checks: "<<cases<<" cases, "<<checks
         <<" checks; max output="<<max_output<<", state="<<max_state<<", gradient="<<max_gradient
-        <<", output vs strict="<<max_vs_strict<<"\nNo CUDA compilation, hardware WMMA or speed validation.\n";
+        <<", output vs strict="<<max_vs_strict<<"\nLogical-warp threads and CTA barriers exercised for 1/2/4 warps. No CUDA compilation, hardware WMMA or speed validation.\n";
 }

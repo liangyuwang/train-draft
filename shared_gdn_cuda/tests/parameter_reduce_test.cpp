@@ -38,8 +38,8 @@ void close(double actual,double expected,double atol,double rtol,const char* mes
 }
 
 template<class T,class Storage> void apply(const gdn::Config& c,std::size_t n,std::size_t B,
-    int wc,const Storage* x,const T* initial,const T* work,T* partials,T* dp) {
-    const gdn::parameter_reduce::Plan plan(c,n,B);
+    int wc,const Storage* x,const T* initial,const T* work,T* partials,T* dp,std::size_t tile_rows) {
+    const gdn::parameter_reduce::Plan plan(c,n,B,tile_rows);
     const gdn::ParamLayout a(c);
 #ifdef GDN_PARAMETER_REDUCE_CUDA_ADAPTER
     // A deliberately small grid exercises the kernels' grid-stride loops.
@@ -48,7 +48,7 @@ template<class T,class Storage> void apply(const gdn::Config& c,std::size_t n,st
     for (blockIdx.x=0;blockIdx.x<gridDim.x;++blockIdx.x)
         for (threadIdx.x=0;threadIdx.x<blockDim.x;++threadIdx.x)
             gdn::parameter_reduce_cuda::partial_kernel<T,Storage>(c,n,B,wc,x,initial,work,
-                                                                 partials,plan.parameters,plan.tiles);
+                                                                 partials,plan.parameters,plan.tiles,plan.rows_per_tile);
     gridDim.x=1;
     for (blockIdx.x=0;blockIdx.x<gridDim.x;++blockIdx.x)
         for (threadIdx.x=0;threadIdx.x<blockDim.x;++threadIdx.x)
@@ -57,17 +57,17 @@ template<class T,class Storage> void apply(const gdn::Config& c,std::size_t n,st
     for (std::size_t tile=0;tile<plan.tiles;++tile)
         for (std::size_t compressed=0;compressed<plan.parameters;++compressed)
             partials[tile*plan.parameters+compressed]=gdn::parameter_reduce::partial_sum<T,Storage>(
-                compressed,tile,c,n,B,wc,x,initial,work);
+                compressed,tile,c,n,B,wc,x,initial,work,plan.rows_per_tile);
     for (std::size_t compressed=0;compressed<plan.parameters;++compressed)
         gdn::parameter_reduce::finalize(compressed,a,plan.parameters,plan.tiles,partials,dp);
 #endif
 }
 
 template<class T,class Storage> void check(const gdn::Config& c,std::size_t n,std::size_t B,
-                                          int wc,bool initial_present) {
+                                          int wc,bool initial_present,std::size_t tile_rows=256) {
     const gdn::ParamLayout a(c);const gdn::StateLayout s(c);
     const gdn::WorkspaceLayout w(c,n,true,wc,B);
-    const gdn::parameter_reduce::Plan plan(c,n,B);
+    const gdn::parameter_reduce::Plan plan(c,n,B,tile_rows);
     const auto x=values<Storage>(n*B*c.dim,.1,.7),p=values<Storage>(a.total,.4);
     auto work=values<T>(w.total,.8,.5),si=values<T>(B*s.total,1.3,.8);
     // Positive inverses and sample-distinct convolution histories expose a
@@ -92,8 +92,8 @@ template<class T,class Storage> void check(const gdn::Config& c,std::size_t n,st
             static_cast<const Storage*>(nullptr),static_cast<const T*>(nullptr),
             static_cast<Storage*>(nullptr),static_cast<T*>(nullptr),serial.data(),wc,B);
     }
-    apply<T,Storage>(c,n,B,wc,x.data(),initial,work.data(),partials.data()+1,actual.data()+1);
-    apply<T,Storage>(c,n,B,wc,x.data(),initial,work.data(),partials.data()+1,repeated.data()+1);
+    apply<T,Storage>(c,n,B,wc,x.data(),initial,work.data(),partials.data()+1,actual.data()+1,tile_rows);
+    apply<T,Storage>(c,n,B,wc,x.data(),initial,work.data(),partials.data()+1,repeated.data()+1,tile_rows);
     require(std::memcmp(actual.data(),repeated.data(),actual.size()*sizeof(T))==0,
             "fixed-order reduction is nondeterministic");
     for (std::size_t i=0;i<a.total;++i) {
@@ -122,7 +122,7 @@ template<class T,class Storage> void check(const gdn::Config& c,std::size_t n,st
     // Add a second window/loop contribution to the same accumulator, without
     // an intermediate BF16 cast, allocation reset or unrelated parameter write.
     const auto first=actual;
-    apply<T,Storage>(c,n,B,wc,x.data(),initial,work.data(),partials.data()+1,actual.data()+1);
+    apply<T,Storage>(c,n,B,wc,x.data(),initial,work.data(),partials.data()+1,actual.data()+1,tile_rows);
     for (std::size_t i=0;i<a.total;++i) {
         const bool scalar=(i<a.q || i>=a.beta_bias) && gdn::parameter_reduce::used_parameter(a,i);
         if (!scalar) same(actual[1+i],initial_dp[i],"accumulation modified a GEMM/unused parameter");
@@ -141,6 +141,18 @@ void planning() {
     require(!gdn::parameter_reduce::eligible(1,2048),"decode must preserve old path");
     require(!gdn::parameter_reduce::eligible(255,2),"short reduction threshold");
     require(gdn::parameter_reduce::eligible(256,2),"batch row threshold");
+    for (std::size_t tile:{128,256,512}) {
+        const gdn::parameter_reduce::Plan tuned(c,2048,8,tile);
+        require(tuned.rows_per_tile==tile && tuned.tiles==16384/tile &&
+                tuned.elements==tuned.parameters*tuned.tiles,"tuned partial workspace estimate");
+        require(gdn::parameter_reduce::eligible(256,2),"row tile must not affect selection threshold");
+    }
+    for (std::size_t invalid:{0,64,129,1024}) {
+        bool threw=false;
+        try { const gdn::parameter_reduce::Plan bad(c,2048,8,invalid);(void)bad; }
+        catch (const std::invalid_argument&) { threw=true; }
+        require(threw,"invalid reduction row tile accepted");
+    }
     const gdn::parameter_reduce::Plan zero(c,0,8);
     require(zero.tiles==0 && zero.elements==0,"empty reduction scratch");
     for (auto pair:{std::pair<std::size_t,std::size_t>{std::numeric_limits<std::size_t>::max(),2},
@@ -154,20 +166,22 @@ void planning() {
 }
 int main() {
     planning();
+    for (std::size_t tile_rows:{128,256,512}) {
     for (int conv:{1,3,7}) for (auto n:{std::size_t(0),std::size_t(1),std::size_t(5),std::size_t(257),std::size_t(513)})
       for (auto B:{std::size_t(0),std::size_t(1),std::size_t(3)}) for (bool initial:{false,true}) {
         const gdn::Config c{7,2,3,5,2,conv,1e-5};
-        check<float,float>(c,n,B,0,initial);
-        check<float,gdn::BFloat16>(c,n,B,16,initial);
+        check<float,float>(c,n,B,0,initial,tile_rows);
+        check<float,gdn::BFloat16>(c,n,B,16,initial,tile_rows);
       }
     const gdn::Config odd{33,2,16,24,2,3,1e-5};
-    check<float,float>(odd,513,3,16,true);
-    check<float,gdn::BFloat16>(odd,513,3,16,true);
-    check<double,double>(odd,513,3,16,true);
+    check<float,float>(odd,513,3,16,true,tile_rows);
+    check<float,gdn::BFloat16>(odd,513,3,16,true,tile_rows);
+    check<double,double>(odd,513,3,16,true,tile_rows);
     const gdn::Config long_case{7,2,3,5,2,5,1e-5};
-    check<float,float>(long_case,2048,8,16,true);
-    check<float,gdn::BFloat16>(long_case,2048,8,16,true);
-    check<float,gdn::BFloat16>(long_case,32768,1,16,true);
+    check<float,float>(long_case,2048,8,16,true,tile_rows);
+    check<float,gdn::BFloat16>(long_case,2048,8,16,true,tile_rows);
+    check<float,gdn::BFloat16>(long_case,32768,1,16,true,tile_rows);
+    }
     std::cout << "parameter reduction cases=" << cases << " close=" << comparisons
               << " exact=" << exact << " guards=" << guards
               << " max_serial=" << std::setprecision(10) << max_serial

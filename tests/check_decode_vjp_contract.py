@@ -38,7 +38,7 @@ class Tensor:
 class Runtime:
     float32, float64 = "float32", "float64"
     def __init__(self):
-        self.enabled=True;self.calls=[];self.grad_calls=[]
+        self.enabled=True;self.calls=[];self.grad_calls=[];self.native_options=[]
         self.cuda=SimpleNamespace(synchronize=lambda:None)
         self.autograd=SimpleNamespace(grad=self.grad)
     @contextmanager
@@ -59,6 +59,7 @@ class Runtime:
         graph=("fla_"+mode,) if self.enabled else ()
         return Tensor(x.shape,x.dtype,graph),Tensor(initial.shape,initial.dtype,graph)
     def native(self,x,p,cfg,initial,session,**options):
+        self.native_options.append(session.options | options)
         self.calls.append(("native","decode" if x.shape[-2]==1 else "prefill",self.enabled,x,p,initial))
         graph=("native_decode" if x.shape[-2]==1 else "native_prefill",) if self.enabled else ()
         return Tensor(x.shape,x.dtype,graph),Tensor(initial.shape,initial.dtype,graph)
@@ -74,7 +75,7 @@ class Runtime:
 
 
 class Session:
-    def __init__(self,*args,**kwargs): pass
+    def __init__(self,*args,**kwargs): self.options=dict(kwargs)
     def __enter__(self): return self
     def __exit__(self,*args): pass
     def stats(self): return {"wy_forward_calls":0,"wy_backward_calls":0}
@@ -87,13 +88,14 @@ def collector(runtime, name):
     function=next(n for n in ast.walk(tree) if isinstance(n,ast.FunctionDef) and n.name==name)
     namespace={"torch":runtime,"WeightCacheSession":Session,"native_forward":runtime.native,
                "fla_loop":runtime.fla,"nullcontext":nullcontext,"gradient_keys":("dx","dparams","dinitial"),
-               "args":SimpleNamespace(wy_precision="bf16x6",parallel_param_grads=True)}
+               "args":SimpleNamespace(wy_precision="bf16x6",parallel_param_grads=True,
+                                      wy_value_tile=8,wy_tensor_warps=4,param_grad_rows=128)}
     exec(compile(ast.Module(body=[function],type_ignores=[]),filename,"exec"),namespace)
     return namespace[name]
 
 
 class DecodeVJPContract(unittest.TestCase):
-    def exercise(self,name,kind,batch,training,prefix,loss="both"):
+    def exercise(self,name,kind,batch,training,prefix,loss="both",evaluate_overrides=None):
         runtime=Runtime();run=collector(runtime,name)
         shape=(5,4) if name=="collect" and batch==1 else (batch,5,4)
         cache=(2,7) if len(shape)==2 else (2,batch,7)
@@ -103,7 +105,16 @@ class DecodeVJPContract(unittest.TestCase):
         if name=="collect":
             result,_=run(kind,SimpleNamespace(),data,window=32,micro=16,stride=2,train=training,**options)
         else:
+            options.update(evaluate_overrides or {})
             result,_=run(kind,data,SimpleNamespace(),training=training,loss=loss,**options)
+        candidate = kind == ("wy" if name == "collect" else "native")
+        expected = (dict(wy_value_tile=8,wy_tensor_warps=4,param_grad_rows=128,
+                         wy_precision="bf16x6",parallel_param_grads=True) if candidate else
+                    dict(wy_value_tile=0,wy_tensor_warps=1,param_grad_rows=256,
+                         wy_precision="fp32",parallel_param_grads=False))
+        expected.update(evaluate_overrides or {})
+        for actual in runtime.native_options:
+            for key,value in expected.items(): self.assertEqual(actual[key],value)
         grad_keys={"dx","dweight" if name=="collect" else "dparams","dinitial"}
         self.assertEqual(grad_keys.intersection(result),grad_keys if training else set())
         self.assertEqual(len(runtime.grad_calls),int(training))
@@ -140,6 +151,11 @@ class DecodeVJPContract(unittest.TestCase):
                     for prefix in (None,3):
                         with self.subTest(kind=kind,batch=batch,training=training,prefix=prefix):
                             self.exercise("collect",kind,batch,training,prefix)
+    def test_mixed_strict_control_keeps_default_knobs(self):
+        self.exercise("evaluate","native",3,True,3,evaluate_overrides=dict(
+            wy_precision="fp32",parallel_param_grads=False,
+            wy_value_tile=0,wy_tensor_warps=1,param_grad_rows=256))
+
     def test_mixed_collectors_and_loss_cotangents(self):
         for kind in ("fla","oracle","serial","native"):
             for batch in (1,3):

@@ -19,17 +19,20 @@ inline std::size_t multiply(std::size_t a,std::size_t b) {
     return a*b;
 }
 struct Plan {
-    std::size_t rows,parameters,tiles,elements;
-    Plan(const Config& c,std::size_t n,std::size_t batches) {
+    std::size_t rows,parameters,tiles,elements,rows_per_tile;
+    Plan(const Config& c,std::size_t n,std::size_t batches,std::size_t tile_rows=row_tile)
+        : rows_per_tile(tile_rows) {
+        if (rows_per_tile!=128 && rows_per_tile!=256 && rows_per_tile!=512)
+            throw std::invalid_argument("parameter gradient row tile must be 128, 256 or 512");
         const ParamLayout a(c);
         rows=multiply(n,batches);
         parameters=a.q+(a.total-a.beta_bias);
-        tiles=rows?1+(rows-1)/row_tile:0;
+        tiles=rows?1+(rows-1)/rows_per_tile:0;
         elements=multiply(parameters,tiles);
     }
 };
 inline bool eligible(std::size_t n,std::size_t batches) {
-    return n>1 && multiply(n,batches)>=2*row_tile;
+    return n>1 && multiply(n,batches)>=512; // Selection threshold is independent of tuning granularity.
 }
 GDN_HD inline std::size_t parameter_index(const ParamLayout& a,std::size_t compressed) {
     return compressed<a.q?compressed:a.beta_bias+compressed-a.q;
@@ -40,12 +43,13 @@ GDN_HD inline bool used_parameter(const ParamLayout& a,std::size_t index) {
 
 template<class T,class Storage> GDN_HD inline T partial_sum(
     std::size_t compressed,std::size_t tile,const Config& c,std::size_t n,
-    std::size_t batches,int wy_chunk,const Storage* input,const T* si,const T* w) {
+    std::size_t batches,int wy_chunk,const Storage* input,const T* si,const T* w,
+    std::size_t rows_per_tile=row_tile) {
     const ParamLayout a(c); const StateLayout s(c);
     const WorkspaceLayout b(c,n,true,wy_chunk,batches);
     const std::size_t job=parameter_index(a,compressed),rows=n*batches;
-    const std::size_t begin=tile*row_tile,remaining=rows-begin;
-    const std::size_t end=begin+(remaining<row_tile?remaining:row_tile);
+    const std::size_t begin=tile*rows_per_tile,remaining=rows-begin;
+    const std::size_t end=begin+(remaining<rows_per_tile?remaining:rows_per_tile);
     const std::size_t d=c.dim,hcount=c.heads,vd=c.value_dim,qn=c.q_width(),vn=c.v_width();
     const ReadStorage<T,Storage> x{input};
     T sum=0;

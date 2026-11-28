@@ -176,12 +176,14 @@ Filter analysis to gdn_steady; setup and fresh-forward kernels are outside it.
 Use unprofiled benchmark.py for latency comparisons. Profiler traces are for
 attribution and can perturb timing. These commands require existing tools.
 
-ABI 6 optimization ablation
+ABI 7 optimization ablation
 ---------------------------
 Rebuild with the existing CUDA toolchain. Use --wy-precision bf16x6 to profile
 product_kernel<Stage,Product>: stage0 Gram/QK, stage2 local output, stage3
-backward pair dots. Each CTA is one warp; inspect registers, occupancy, shared
-loads, actual tensor instructions and total time. This is six MMA products per
+backward pair dots. --wy-tensor-warps 1 keeps one-warp product_kernel; 2/4
+select multi_product_kernel with shared A decomposition and independent B
+column tiles. Inspect registers, occupancy, shared loads, tensor instructions
+and total time for each configuration. This is six MMA products per
 logical dot to preserve more FP32 precision, not single-BF16 throughput.
 wy_tensor_* counters count selected invocations, including numerical fallback
 tiles; they do not prove hardware instruction counts. Boundary state kernels
@@ -202,3 +204,20 @@ Unprofiled four-way ablation, same weights/inputs and original accuracy gates:
 For a Tensor Core profile, add --wy-precision bf16x6 to profile_cache examples.
 Keep host/event timings and memory peaks. Do not raise atol/rtol to force a
 speed run through the accuracy gate; investigate reported failing tensors.
+
+Startup tuning and replay
+-------------------------
+Run unprofiled benchmark with --variants native_window_autotuned and an explicit
+--autotune-budget-mib. --autotune-cache persists configuration-only winners;
+current-input accuracy/capacity revalidation still runs on cache hits. Read the
+autotuning report separately from steady host/event measurements. A sweep that
+includes backward tunes full forward+backward once per shape, then measures all
+phases with that plan. Use --phases prefill or decode for phase-specific tuning.
+
+Do not autotune under ncu/nsys and treat its winner as an unprofiled optimum.
+Replay selected native_options and window_size/state_stride/batch_tile with
+profile_cache, including --wy-value-tile, --wy-tensor-warps and --param-grad-rows.
+Keep projection precision and all cache flags identical. The tuner may select
+strict SIMT if compensated Tensor Core work is slower. No autotune implements
+a scan or removes shell/boundary costs. Verify actual kernels and tensor
+instructions on the GPU; host adapters cannot establish occupancy or speed.

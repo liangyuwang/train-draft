@@ -10,6 +10,7 @@ from contextlib import nullcontext
 from dataclasses import asdict
 import importlib.util
 import json
+import math
 from pathlib import Path
 import platform
 import statistics
@@ -36,6 +37,7 @@ VARIANTS = {
     "native_window_wy_parallel": {"recurrence": "wy", "wy_precision": "fp32", "parallel_param_grads": True},
     "native_window_wy_tensor": {"recurrence": "wy", "wy_precision": "bf16x6", "parallel_param_grads": False},
     "native_window_wy_optimized": {"recurrence": "wy", "wy_precision": "bf16x6", "parallel_param_grads": True},
+    "native_window_autotuned": {"recurrence": "auto"},
     "native_window_auto": {"recurrence": "auto"},
     "native_window_auto_policy": {"recurrence": "auto", "cache_weights": True},
     "native_window_auto_prewarm": {"recurrence": "auto", "prewarm_weights": True},
@@ -76,6 +78,21 @@ def parse_args(argv=None):
                         help="WY matrix stages: strict FP32 or three-component BF16 six-product Tensor Core; state/solve stay FP32")
     parser.add_argument("--parallel-param-grads", action=argparse.BooleanOptionalAction, default=True,
                         help="parallel deterministic FP32 nonmatrix dW reduction for eligible long windows")
+    parser.add_argument("--wy-value-tile", type=int, choices=(0, 1, 2, 4, 8, 16, 32), default=0,
+                        help="WY FP32 state/boundary value tile; 0 keeps the capacity-based default")
+    parser.add_argument("--wy-tensor-warps", type=int, choices=(1, 2, 4), default=1,
+                        help="BF16x6 WMMA column warps per CTA, sharing one A decomposition")
+    parser.add_argument("--param-grad-rows", type=int, choices=(128, 256, 512), default=256,
+                        help="deterministic FP32 nonmatrix gradient partial-reduction row tile")
+    parser.add_argument("--autotune-budget-mib", type=float, default=None,
+                        help="candidate incremental allocation budget; omitted uses 70%% of currently free GPU memory")
+    parser.add_argument("--autotune-max-candidates", type=int, default=24)
+    parser.add_argument("--autotune-cache", type=Path, default=None,
+                        help="optional persistent tuning cache; cached winners are revalidated on current data")
+    parser.add_argument("--autotune-warmup", type=int, default=1)
+    parser.add_argument("--autotune-repeats", type=int, default=3)
+    parser.add_argument("--autotune-tensor-core", action=argparse.BooleanOptionalAction, default=True,
+                        help="include guarded BF16x6 WY candidates; never changes projection precision")
     parser.add_argument("--state-stride", type=int, default=2)
     parser.add_argument("--fla-chunk-size", type=int, choices=[16, 32, 64], default=64)
     parser.add_argument("--warmup", type=int, default=5)
@@ -110,6 +127,10 @@ def parse_args(argv=None):
         parser.error(str(exc))
     if min(args.batch_sizes+args.lengths+[args.repeats, args.decode_steps, args.chunk_size, args.state_stride, args.window_size, args.wy_min_tokens]) < 1 or args.warmup < 0 or args.batch_tile < 0:
         parser.error("batch sizes/lengths/repeats/chunks/stride/decode steps must be positive; warmup/batch tile nonnegative")
+    if args.autotune_max_candidates < 2 or args.autotune_warmup < 0 or args.autotune_repeats < 1:
+        parser.error("autotune requires max-candidates>=2, warmup>=0 and repeats>=1")
+    if args.autotune_budget_mib is not None and (not math.isfinite(args.autotune_budget_mib) or args.autotune_budget_mib*2**20 < 1):
+        parser.error("autotune-budget-mib must be finite and at least one byte")
     if not 0 < args.l2_fraction <= 1 or min(args.l2_window_bytes, args.l2_offset_bytes) < 0:
         parser.error("invalid L2 budget or window")
     if args.allow_tf32 and (args.dtype=="bfloat16" or args.matmul_precision not in ("auto","tf32")):
@@ -155,6 +176,9 @@ def native_execution_metadata(dtype, options, session_stats):
         "recurrence_requested": options.get("recurrence", "auto"),
         "recurrence_observed_session": observed,
         "wy_precision_requested": options.get("wy_precision", "fp32"),
+        "wy_value_tile_requested": options.get("wy_value_tile", 0),
+        "wy_tensor_warps_requested": options.get("wy_tensor_warps", 1),
+        "param_grad_rows_requested": options.get("param_grad_rows", 256),
         "wy_core_when_selected": ("bf16x6_wmma_selected_matrix_stages_fp32_state_solve"
                                   if options.get("wy_precision", "fp32") == "bf16x6" else "strict_fp32_simt"),
         "wy_tensor_dispatch_observed_session": any(stats.get(key, 0) > 0 for key in
@@ -170,7 +194,7 @@ def main(argv=None):
     report = {"status": "starting", "gpu_execution_attempted": False, "gpu_executed": False,
               "baseline": "official FLA GDN operators + identical NVlabs attention shell",
               "dtype": args.dtype, "arguments": {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
-              "results": [], "accuracy_preflight": [], "oracle_checks": [], "python": platform.python_version(),
+              "results": [], "accuracy_preflight": [], "oracle_checks": [], "autotuning": [], "python": platform.python_version(),
               "accuracy_contract": {
                   "gate": args.accuracy_gate,
                   "fp64_oracle": "native original per-sample recurrent module, same storage-rounded inputs/weights and FP32 caches/cotangents promoted to FP64; not FLA FP64 or independent model proof",
@@ -199,6 +223,7 @@ def main(argv=None):
                   "window": "legacy variants use chunk_size; native_window_* use window_size; compare window_recurrent to window_wy to isolate WY",
                   "wy": "wy_precision controls selected WY matrix stages: fp32 SIMT or bf16x6 WMMA; boundaries/solve/state remain FP32; singleton decode always recurrent",
                   "bf16": "BF16 x/weights/loop output/tape; FP32 native projection outputs/core/state/cache/dW accumulation; BF16 leaf dW cast once per backward call",
+                  "autotuning": "native_window_autotuned calibrates once per (B,N) before preflight/timing, then reuses one fixed backend/schedule across phases; objective training when any backward phase is requested, otherwise prefill or singleton decode; decode-only prompt uses the base finite window and is excluded from steady timing; calibration never chooses reduced projection precision",
                   "matmul_precision": args.matmul_precision,
                   "native_execution": "effective projection policy is resolved from dtype/options; observed paths use cumulative session dispatch counters including setup, decode prompt and untimed forward/recompute; an empty recurrence list is unknown; cuBLAS does not prove Tensor Core use, which requires profiling",
                   "state_compute": "FP32 state, adjoints, boundary contractions and solve; bf16x6 changes selected local WY matrix products only",
@@ -243,24 +268,44 @@ def main(argv=None):
         storage_dtype = getattr(torch,args.dtype)
         base_params = make_flat_parameters(cfg, device=device, dtype=storage_dtype, seed=args.seed)
         names = ["fla"] + args.variants
+        schedule_keys = frozenset(("chunk_size", "window_size", "state_stride", "batch_tile"))
+        selected_plans = {}
+        tuning_objective = ("training" if any(p in args.phases for p in ("backward", "forward_backward"))
+                            else "prefill" if "prefill" in args.phases else "decode")
 
         def options(name):
             result = dict(gemm="cublas", parallel_recurrence=True, cache_weights=False,
                         prewarm_weights=False, stage_weights=False, overlap=False,
                         allow_tf32=args.allow_tf32, matmul_precision=args.matmul_precision, recurrence="recurrent", wy_chunk_size=args.wy_chunk_size,
                         wy_precision=args.wy_precision, parallel_param_grads=args.parallel_param_grads,
+                        wy_value_tile=args.wy_value_tile, wy_tensor_warps=args.wy_tensor_warps,
+                        param_grad_rows=args.param_grad_rows,
                         wy_min_tokens=args.wy_min_tokens, l2_fraction=args.l2_fraction,
                         l2_window_bytes=args.l2_window_bytes, l2_offset_bytes=args.l2_offset_bytes) | VARIANTS.get(name, {})
+            result.update({key: value for key, value in selected_plans.get(name, {}).items() if key not in schedule_keys})
             if name == "oracle":
-                result.update(allow_tf32=False, matmul_precision="fp32", recurrence="recurrent", wy_precision="fp32", parallel_param_grads=False)
+                result.update(allow_tf32=False, matmul_precision="fp32", recurrence="recurrent", wy_precision="fp32",
+                              parallel_param_grads=False, wy_value_tile=0, wy_tensor_warps=1, param_grad_rows=256)
             return result
 
         def scope(name, p):
             return nullcontext(None) if name == "fla" else WeightCacheSession(p, **options(name))
 
+        def schedule(name, decode=False):
+            result = dict(chunk_size=args.chunk_size, state_stride=args.state_stride, batch_tile=args.batch_tile,
+                          window_size=args.window_size if name.startswith("native_window_") or name == "native_batch_serial" else 0)
+            result.update({key: value for key, value in selected_plans.get(name, {}).items() if key in schedule_keys})
+            if name == "native_window_autotuned" and tuning_objective == "decode" and not decode:
+                # The singleton winner was not calibrated for prompt prefill.
+                # Retain a finite prompt capacity, while keeping session/backend
+                # options identical to the selected decode plan.
+                result.update(chunk_size=args.chunk_size, window_size=args.window_size, state_stride=args.state_stride)
+            if decode:
+                result.update(chunk_size=1, window_size=1)
+            return result
+
         def outer_window(name, decode=False):
-            if decode: return 1
-            return args.window_size if name.startswith("native_window_") or name == "native_batch_serial" else 0
+            return schedule(name, decode)["window_size"]
 
         def run(name, session, x, p, s, decode=False):
             if name == "fla":
@@ -276,9 +321,7 @@ def main(argv=None):
                         session=session, **options(name))
                     outputs.append(y); states.append(final)
                 return torch.stack(outputs), torch.stack(states,dim=1)
-            return native_forward(x, p, cfg, initial=s, chunk_size=1 if decode else args.chunk_size,
-                                  window_size=outer_window(name,decode),
-                                  batch_tile=args.batch_tile, state_stride=args.state_stride, session=session, **options(name))
+            return native_forward(x, p, cfg, initial=s, session=session, **schedule(name, decode), **options(name))
 
         def metrics(actual, expected, label, gradient=False, fp64=False):
             atol, rtol = tolerances(args, gradient, fp64)
@@ -330,8 +373,42 @@ def main(argv=None):
                 decode_x = torch.randn(decode_shape, device=device, generator=rng, dtype=storage_dtype)*.3
                 token_axis = 0 if batch_size == 1 else 1
                 train_check = any(p in args.phases for p in ("backward", "forward_backward"))
-                preflight_start = time.perf_counter()
+                selected_plans.clear()
                 report["gpu_execution_attempted"] = True
+                if "native_window_autotuned" in args.variants:
+                    from .autotune import autotune
+                    tune_start = time.perf_counter()
+                    tuning = {"variant": "native_window_autotuned", "batch_size": batch_size, "length": length,
+                              "objective": tuning_objective, "reused_for_phases": list(args.phases),
+                              "fixed_plan_reused_across_phases": True, "status": "starting"}
+                    report["autotuning"].append(tuning)
+                    tune_x, tune_initial = x, initial
+                    try:
+                        if tuning_objective == "decode":
+                            # Build a representative prefix before opening any
+                            # tuning session, and release its session ownership.
+                            with scope("native_window_autotuned", base_params) as session, torch.no_grad():
+                                prefix_output, tune_initial = run("native_window_autotuned", session, x, base_params, initial)
+                                del prefix_output
+                            tune_x = next(iter(decode_x.split(1, dim=token_axis))).contiguous()
+                        plan = autotune(tune_x, base_params, cfg, tune_initial, phase=tuning_objective,
+                                        base_options=options("native_window_autotuned") | schedule("native_window_autotuned", tuning_objective == "decode"),
+                                        budget_bytes=None if args.autotune_budget_mib is None else int(args.autotune_budget_mib*2**20),
+                                        max_candidates=args.autotune_max_candidates, warmup=args.autotune_warmup,
+                                        repeats=args.autotune_repeats, cache_path=args.autotune_cache,
+                                        allow_tensor_core=args.autotune_tensor_core)
+                        selected_plans["native_window_autotuned"] = plan.options
+                        tuning.update(status="selected", selected_options=plan.options, calibration=plan.report,
+                                      calibration_tokens=tune_x.shape[-2], prompt_prefill_window=args.window_size if tuning_objective == "decode" else None)
+                        del plan
+                    except Exception as exc:
+                        tuning.update(status="failed", error=str(exc), calibration=getattr(exc, "report", None))
+                        raise
+                    finally:
+                        tuning["startup_wall_ms"] = (time.perf_counter()-tune_start)*1e3
+                        del tune_x, tune_initial
+                    write_report(args.report, report)
+                preflight_start = time.perf_counter()
                 oracle_start = time.perf_counter()
                 oracle = collect("oracle", x, initial, dy, ds, train_check)
                 oracle_decode = collect_decode("oracle", oracle["cache"], decode_x) if "decode" in args.phases else None
@@ -356,6 +433,8 @@ def main(argv=None):
                     accuracy = {"variant": name, "batch_size": batch_size, "length": length, "outputs": peer["outputs"],
                                 "cache": peer["cache"], "vs_official_fla": peer, "vs_fp64": precise,
                                 "baseline_accuracy_passed": baseline_passed}
+                    if name == "native_window_autotuned":
+                        accuracy.update(native_options=options(name), native_schedule=schedule(name), tuning_objective=tuning_objective)
                     if train_check:
                         accuracy["gradients"] = {key: peer[key] for key in ("dx", "dparams", "dinitial")}
                     flat_peer, flat_precise = dict(peer), dict(precise)
@@ -451,8 +530,8 @@ def main(argv=None):
                         median = statistics.median(wall)
                         tokens = batch_size*(args.decode_steps if phase == "decode" else length)
                         row = {"variant": name, "phase": phase, "dtype": args.dtype, "state_dtype": "float32", "matmul_precision": args.matmul_precision if name!="fla" else "official", "batch_size": batch_size, "length": length,
-                               "batch_tile": args.batch_tile,
-                               "effective_batch_tile": None if name == "fla" else (1 if name == "native_batch_serial" else min(batch_size,args.batch_tile or batch_size)),
+                               "batch_tile": schedule(name, phase == "decode")["batch_tile"],
+                               "effective_batch_tile": None if name == "fla" else (1 if name == "native_batch_serial" else min(batch_size,schedule(name, phase == "decode")["batch_tile"] or batch_size)),
                                "total_tokens": tokens,
                                "decode_step_ms": median/args.decode_steps if phase == "decode" else None,
                                "setup_and_first_call_ms": setup_ms,
@@ -463,15 +542,17 @@ def main(argv=None):
                                "baseline_torch_allocated_bytes": max(resident), "session_stats": stats,
                                "samples_host_ms": wall, "samples_event_ms": event,
                                "native_options": options(name) if name != "fla" else None,
+                               "native_schedule": schedule(name, phase == "decode") if name != "fla" else None,
+                               "autotuning_objective": tuning_objective if name == "native_window_autotuned" else None,
                                "native_execution": native_execution_metadata(args.dtype, options(name), stats) if name != "fla" else None,
                                "accuracy_gate": args.accuracy_gate,
                                "native_accuracy_passed": accuracy["native_accuracy_passed"],
                                "fla_agreement_passed": accuracy["fla_agreement_passed"],
                                "baseline_accuracy_passed": baseline_passed,
                                "timing_classification": "accuracy_qualified" if baseline_passed else "diagnostic_baseline_accuracy_failed",
-                               "effective_window": None if name == "fla" else (outer_window(name,phase == "decode") or args.chunk_size),
+                               "effective_window": None if name == "fla" else (outer_window(name,phase == "decode") or schedule(name,phase == "decode")["chunk_size"]),
                                "fla_chunk_size": args.fla_chunk_size if name == "fla" and phase != "decode" else None,
-                               "wy_chunk_size": args.wy_chunk_size if name.startswith("native_window_") else None}
+                               "wy_chunk_size": options(name)["wy_chunk_size"] if name.startswith("native_window_") else None}
                         report["results"].append(row)
                         print("%s %s B=%d N=%d: %.4f ms" % (name, phase, batch_size, length, median), flush=True)
                         write_report(args.report, report)

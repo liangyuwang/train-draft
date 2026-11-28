@@ -5,12 +5,14 @@
 #include <cmath>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <type_traits>
 #include <utility>
 #include <unordered_map>
 
 using Size=std::size_t;
+#define TORCH_CHECK(condition,...) do { if (!(condition)) throw std::runtime_error("binding input rejected"); } while (false)
 Size mul(Size a,Size b) { return gdn::checked_mul(a,b); }
 int64_t dim(Size n) { return static_cast<int64_t>(n); }
 struct Options { Options requires_grad(bool) const { return {}; } };
@@ -85,6 +87,81 @@ struct CallGuard {
 
 // @BINDING_BACKWARD@
 
+// Metadata-only checks stay after the shared adapter prefix reused by batch tests.
+// @BINDING_CONFIGURATION@
+
+// @BINDING_SAME_OPTIONS@
+
+// CUDA tensor validity is covered on GPU. This metadata adapter checks the
+// configuration's parameter count and uses the actual query/routing method.
+void parameter_check(const Tensor& parameters,const gdn::Config& c) {
+    if (parameters.numel()!=gdn::ParamLayout(c).total)
+        throw std::runtime_error("incorrect parameter count");
+}
+struct WorkspaceSpy {
+    mutable Size calls=0,tokens=0,batches=0;
+    mutable bool training=false;
+    mutable gdn::Config config;
+    Size tag;
+    explicit WorkspaceSpy(Size value):tag(value) {}
+    Size workspace_size(const gdn::Config& c,Size n,bool train,Size B) const {
+        ++calls;config=c;tokens=n;training=train;batches=B;
+        return tag;
+    }
+};
+struct WorkspaceQuery {
+    bool closed_=false;
+    Tensor parameters_;
+    std::shared_ptr<WorkspaceSpy> f32_,f64_,bf16_;
+    // @BINDING_WORKSPACE_SIZE@
+};
+void check_metadata_queries() {
+    Size checks=0;
+    auto require=[&](bool value) { if (!value) throw std::runtime_error("binding metadata check failed"); ++checks; };
+    auto rejects=[&](auto function) {
+        bool threw=false;try { function(); } catch(const std::exception&) { threw=true; }
+        require(threw);
+    };
+    gdn::BackendOptions original;
+    require(same_options(original,original));
+    for (auto member:{&gdn::BackendOptions::wy_value_tile,&gdn::BackendOptions::wy_tensor_warps,
+                      &gdn::BackendOptions::param_grad_rows}) {
+        auto changed=original; changed.*member+=1;
+        require(!same_options(original,changed) && !same_options(changed,original));
+    }
+    const std::vector<int64_t> values{7,2,3,5,2,3};
+    const auto c=configuration(values,1e-5);
+    for (int kind:{0,1,2}) {
+        WorkspaceQuery query;query.parameters_=Tensor({dim(gdn::ParamLayout(c).total)});
+        auto backend=std::make_shared<WorkspaceSpy>(Size(12345+kind));
+        if (kind==0) query.f32_=backend;
+        else if (kind==1) query.f64_=backend;
+        else query.bf16_=backend;
+        for (int64_t n:{0,1,257}) for (int64_t B:{0,1,8}) for (bool train:{false,true}) {
+            require(query.workspace_size(values,1e-5,n,train,B)==backend->tag);
+            require(backend->tokens==Size(n) && backend->batches==Size(B) && backend->training==train);
+            require(backend->config.dim==7 && backend->config.heads==2 && backend->config.key_dim==3 &&
+                    backend->config.value_dim==5 && backend->config.loops==2 && backend->config.conv_size==3 &&
+                    backend->config.norm_epsilon==1e-5);
+        }
+        const auto calls=backend->calls;
+        for (int64_t invalid:{int64_t(-1),int64_t(std::numeric_limits<int>::max())+1}) {
+            rejects([&] { query.workspace_size(values,1e-5,invalid,true,1); });
+            rejects([&] { query.workspace_size(values,1e-5,1,true,invalid); });
+        }
+        rejects([&] { query.workspace_size({7,2,3},1e-5,1,true,1); });
+        rejects([&] { query.workspace_size({7,2,0,5,2,3},1e-5,1,true,1); });
+        rejects([&] { query.workspace_size(values,0,1,true,1); });
+        rejects([&] { query.workspace_size(values,std::nan(""),1,true,1); });
+        query.closed_=true;
+        rejects([&] { query.workspace_size(values,1e-5,1,true,1); });
+        query.closed_=false;query.parameters_.shape[0]-=1;
+        rejects([&] { query.workspace_size(values,1e-5,1,true,1); });
+        require(backend->calls==calls);
+    }
+    std::cout<<"Actual binding option/workspace metadata: "<<checks<<" checks (dtype dispatch spies).\n";
+}
+
 Tensor from(const std::vector<double>& values,std::vector<int64_t> shape) {
     Tensor result(std::move(shape));
     std::copy(values.begin(),values.end(),result.data_ptr<double>());
@@ -149,6 +226,7 @@ void run_case(gdn::Config c,int tokens,int window,int stride,bool overlap,
     else ++auto_cases;
 }
 int main() {
+    check_metadata_queries();
     int cases=0;
     for (int loops:{1,2,3}) for (int heads:{1,2}) for (int conv:{1,3})
     for (int tokens:{0,1,7,18,35}) for (int window:{1,3,8,32,64}) for (int stride:{1,2,5})

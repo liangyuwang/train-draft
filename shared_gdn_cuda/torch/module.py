@@ -32,6 +32,7 @@ _BACKEND_DEFAULTS = dict(
     gemm="cublas", parallel_recurrence=True, allow_tf32=False, matmul_precision="auto",
     recurrence="auto", wy_chunk_size=32, wy_min_tokens=256,
     wy_precision="fp32", parallel_param_grads=True,
+    wy_value_tile=0, wy_tensor_warps=1, param_grad_rows=256,
     l2_fraction=0.5, l2_window_bytes=0, l2_offset_bytes=0,
 )
 
@@ -82,7 +83,7 @@ def load_extension():
             "python -m shared_gdn_cuda.torch.build with existing PyTorch/CUDA/setuptools. "
             "No dependency is downloaded automatically."
         ) from exc
-    if getattr(extension, "binding_api_version", lambda: 0)() != 6:
+    if getattr(extension, "binding_api_version", lambda: 0)() != 7:
         raise RuntimeError(
             "The installed native GDN extension is stale. Rebuild with "
             "python -m shared_gdn_cuda.torch.build using existing dependencies."
@@ -123,6 +124,11 @@ def _backend_options(values, base=None):
             raise ValueError(key + " must be a positive int32")
     if options["wy_chunk_size"] not in (16, 32, 64):
         raise ValueError("wy_chunk_size must be 16, 32 or 64")
+    for key, allowed in (("wy_value_tile", (0, 1, 2, 4, 8, 16, 32)),
+                         ("wy_tensor_warps", (1, 2, 4)), ("param_grad_rows", (128, 256, 512))):
+        options[key] = operator.index(options[key])
+        if options[key] not in allowed:
+            raise ValueError(key + " must be one of " + str(allowed))
     options["l2_fraction"] = float(options["l2_fraction"])
     if not math.isfinite(options["l2_fraction"]) or not 0 < options["l2_fraction"] <= 1:
         raise ValueError("l2_fraction must be in (0, 1]")
@@ -204,6 +210,13 @@ class WeightCacheSession:
         """Host metadata only; prewarmed_bytes counts enqueued reads, not cache hits."""
         return dict(self._handle.stats())
 
+    def workspace_size(self, cfg, tokens, training, batches=1):
+        """Required local workspace ELEMENTS; no tensor allocation or kernels."""
+        if self._closed:
+            raise RuntimeError("weight session is closed")
+        return self._handle.workspace_size(_config(cfg), cfg.norm_epsilon,
+                                           operator.index(tokens), bool(training), operator.index(batches))
+
     def synchronize(self):
         if self._closed:
             raise RuntimeError("weight session is closed")
@@ -276,6 +289,7 @@ def native_forward(x, params, cfg, initial=None, *, chunk_size=64, window_size=0
                    allow_tf32=None, matmul_precision=None, l2_fraction=None, l2_window_bytes=None,
                    l2_offset_bytes=None, recurrence=None, wy_chunk_size=None,
                    wy_min_tokens=None, wy_precision=None, parallel_param_grads=None,
+                   wy_value_tile=None, wy_tensor_warps=None, param_grad_rows=None,
                    session=None, batch_tile=0):
     """Return output shaped like x and per-loop caches, with gradients through both.
 
@@ -329,7 +343,8 @@ def native_forward(x, params, cfg, initial=None, *, chunk_size=64, window_size=0
         allow_tf32=allow_tf32, matmul_precision=matmul_precision, l2_fraction=l2_fraction, l2_window_bytes=l2_window_bytes,
         l2_offset_bytes=l2_offset_bytes, recurrence=recurrence, wy_chunk_size=wy_chunk_size,
         wy_min_tokens=wy_min_tokens, wy_precision=wy_precision,
-        parallel_param_grads=parallel_param_grads), None if session is None else session.options)
+        parallel_param_grads=parallel_param_grads, wy_value_tile=wy_value_tile,
+        wy_tensor_warps=wy_tensor_warps, param_grad_rows=param_grad_rows), None if session is None else session.options)
     if x.dtype == torch.bfloat16 and options["allow_tf32"]:
         raise ValueError("BF16 storage uses matmul_precision explicitly; allow_tf32 is a legacy FP32 switch")
     if x.dtype == torch.float64 and options["matmul_precision"] not in ("auto", "fp32"):
@@ -379,7 +394,8 @@ class SharedGDN(torch.nn.Module):
                  parallel_recurrence=True, allow_tf32=False, matmul_precision="auto", l2_fraction=0.5,
                  l2_window_bytes=0, l2_offset_bytes=0, recurrence="auto",
                  wy_chunk_size=32, wy_min_tokens=256, wy_precision="fp32",
-                 parallel_param_grads=True, batch_tile=0):
+                 parallel_param_grads=True, wy_value_tile=0, wy_tensor_warps=1,
+                 param_grad_rows=256, batch_tile=0):
         super().__init__()
         self.cfg = cfg or Config()
         self.weight = torch.nn.Parameter(make_flat_parameters(self.cfg, device, dtype, seed))
@@ -390,8 +406,27 @@ class SharedGDN(torch.nn.Module):
             allow_tf32=allow_tf32, matmul_precision=matmul_precision, l2_fraction=l2_fraction, l2_window_bytes=l2_window_bytes,
             l2_offset_bytes=l2_offset_bytes, recurrence=recurrence, wy_chunk_size=wy_chunk_size,
             wy_min_tokens=wy_min_tokens, wy_precision=wy_precision,
-            parallel_param_grads=parallel_param_grads)))
+            parallel_param_grads=parallel_param_grads, wy_value_tile=wy_value_tile,
+            wy_tensor_warps=wy_tensor_warps, param_grad_rows=param_grad_rows)))
         self._weight_session = None
+
+    def autotune(self, x, initial=None, *, phase="prefill", **tuning_options):
+        """Calibrate on isolated copies before entering weight_cache().
+
+        Installs one measured plan for this model. The plan records its shape
+        and phase; recalibrate for other workloads, or use plan.run() to enforce
+        its exact shape contract. A later calibration cannot alter an existing
+        autograd graph's saved execution options. Original tensors and .grad
+        buffers are never used as tuning destinations.
+        """
+        if self._weight_session is not None:
+            raise RuntimeError("autotune before entering weight_cache(); its backend options are fixed")
+        from .autotune import autotune
+        plan = autotune(x, self.weight, self.cfg, initial, phase=phase,
+                        base_options=self.options, **tuning_options)
+        self.options = plan.options
+        self.autotune_report = plan.report
+        return plan
 
     def forward(self, x, initial=None, **options):
         options = self.options | options

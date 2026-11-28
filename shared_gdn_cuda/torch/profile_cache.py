@@ -57,6 +57,9 @@ def main(argv=None):
     parser.add_argument("--wy-min-tokens", type=int, default=256)
     parser.add_argument("--wy-precision", choices=("fp32", "bf16x6"), default="fp32")
     parser.add_argument("--parallel-param-grads", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--wy-value-tile", type=int, choices=(0, 1, 2, 4, 8, 16, 32), default=0)
+    parser.add_argument("--wy-tensor-warps", type=int, choices=(1, 2, 4), default=1)
+    parser.add_argument("--param-grad-rows", type=int, choices=(128, 256, 512), default=256)
     parser.add_argument("--state-stride", type=int, default=2)
     parser.add_argument("--dtype", choices=("float32", "float64", "bfloat16"), default="float32")
     parser.add_argument("--warmup", type=int, default=3)
@@ -150,6 +153,8 @@ def main(argv=None):
         token_axis = 0 if args.batch_size == 1 else 1
         options = dict(recurrence=args.recurrence, wy_chunk_size=args.wy_chunk_size,
                        wy_precision=args.wy_precision, parallel_param_grads=args.parallel_param_grads,
+                       wy_value_tile=args.wy_value_tile, wy_tensor_warps=args.wy_tensor_warps,
+                       param_grad_rows=args.param_grad_rows,
                        wy_min_tokens=args.wy_min_tokens, gemm=args.gemm, parallel_recurrence=not args.serial_recurrence,
                        allow_tf32=args.allow_tf32, matmul_precision=args.matmul_precision, cache_weights=args.cache_weights,
                        prewarm_weights=args.prewarm_weights, stage_weights=args.stage_weights,

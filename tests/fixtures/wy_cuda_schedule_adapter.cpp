@@ -35,6 +35,8 @@ thread_local Barrier* barrier=nullptr;
 void __syncthreads() { barrier->wait(); }
 alignas(64) double storage[65536];
 
+// @WY_VALUE_TILE@
+
 // @WY_LOCAL_KERNEL@
 
 // @WY_FORWARD_KERNEL@
@@ -226,12 +228,53 @@ template<class T> void check_rows(std::size_t rows,std::size_t width) {
     compare(dst,expected,"pitched row copy");
 }
 
+void check_tile_capacity() {
+    const wy::Shape shape(33,2,129,65,64);
+    const auto rows=shape.k+shape.c;
+    std::size_t checks=0;
+    for (std::size_t scalar_bytes:{4,8}) for (int tile:{1,2,4,8,16,32}) {
+        const auto exact=rows*scalar_bytes*std::size_t(tile);
+        if (value_tile(shape,exact,scalar_bytes,tile)!=tile ||
+            value_tile(shape,exact,scalar_bytes)!=tile)
+            throw std::runtime_error("incorrect WY tile capacity selection");
+        bool threw=false;
+        try { value_tile(shape,exact-1,scalar_bytes,tile); }
+        catch(const std::invalid_argument&) { threw=true; }
+        if (!threw) throw std::runtime_error("oversize forced WY tile accepted");
+        if (tile>1 && value_tile(shape,exact-1,scalar_bytes)!=tile/2)
+            throw std::runtime_error("automatic WY tile did not preserve capacity fallback");
+        ++checks;
+    }
+    for (int bad:{-1,3,64}) {
+        bool threw=false;
+        try { value_tile(shape,48*1024,4,bad); }
+        catch(const std::invalid_argument&) { threw=true; }
+        if (!threw) throw std::runtime_error("invalid WY tile accepted");
+        ++checks;
+    }
+    for (std::size_t bytes:{0,4}) {
+        bool threw=false;
+        try { value_tile(shape,bytes?rows*bytes-1:48*1024,bytes); }
+        catch(const std::invalid_argument&) { threw=true; }
+        if (!threw) throw std::runtime_error("invalid WY capacity accepted");
+        ++checks;
+    }
+    bool overflow=false;
+    try { value_tile(wy::Shape(0,1,std::numeric_limits<std::size_t>::max(),1,1),48*1024,4); }
+    catch(const std::overflow_error&) { overflow=true; }
+    if (!overflow) throw std::runtime_error("WY state shape overflow accepted");
+    std::cout<<"Actual CUDA WY tile selector: "<<checks+1<<" capacity/validation cases.\n";
+}
+
 int main() {
-    const std::array<Case,10> cases{{
+    check_tile_capacity();
+    std::vector<Case> cases{
         {0,2,3,5,4,8,1}, {1,2,3,5,4,8,1}, {7,2,5,11,4,8,2},
         {33,2,64,96,32,32,1}, {65,1,129,65,64,16,2}, {129,2,7,17,32,1,2},
         {0,2,3,5,4,8,2,3}, {1,2,3,5,4,8,3,16}, {7,2,5,11,4,8,2,3}, {33,2,7,17,32,8,3,3}
-    }};
+    };
+    // Every selectable boundary tile, including column tails and shared batch strides.
+    for (int tile:{1,2,4,8,16,32}) cases.push_back({7,2,5,11,4,tile,2,3});
     for (const auto& c:cases) for (bool training:{false,true}) { check_wy<float>(c,training); check_wy<double>(c,training); }
     const auto wy_compared=compared;
     std::cout<<"Actual CUDA WY local/boundary bodies: "<<4*cases.size()<<" cases, "<<wy_compared
