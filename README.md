@@ -17,13 +17,13 @@ o_t = scale * q_t^T S_t
 
 完整模块保留 pre-RMSNorm → QKV 投影 → causal shortconv+SiLU → Q/K L2 → GDN → 输出 RMSNorm/SiLU gate/O projection → residual。所有 loops 共享权重，各轮拥有独立 recurrent/conv cache。分块不重置状态，不截断 BPTT；完整历史可改变每一轮的 Q/K/门控。没有修改模型结构、添加 RoPE 或近似历史补偿。
 
-外围模型保留 NVlabs 参数合同（包括 beta bias）；当前 FLA 完整层的对应投影没有该 bias，因此完整模块的标准基线是“**官方 FLA GDN 算子 + 相同外围计算**”，不声称直接等于未经修改的 `fla.layers.GatedDeltaNet`。核心另有直接算子对照。本实现同时保留直接递推和严格 FP32 chunk-WY；实数数学相同，浮点归约次序不同。
+外围模型保留 NVlabs 参数合同（包括 beta bias）；当前 FLA 完整层的对应投影没有该 bias，因此完整模块的标准基线是“**官方 FLA GDN 算子 + 相同外围计算**”，不声称直接等于未经修改的 `fla.layers.GatedDeltaNet`。核心另有直接算子对照（独立 `rule` API 目前仍限 FP32/FP64；BF16 在完整 hidden-state 模块路径实现）。本实现同时保留直接递推和严格 FP32 chunk-WY；实数数学相同，浮点归约次序不同。
 
 报告记录实际安装的 FLA 版本、源码 hash、可获得的 Git SHA、算子签名和精度策略。`shared_gdn/` 标准库参考及冻结 fixture 只用于本机数学排错，不充当 FLA 速度基线。
 
 ## GPU 构建与验收
 
-使用已安装的 CUDA Toolkit、兼容的 CUDA PyTorch、setuptools 和官方 [FLA](https://github.com/fla-org/flash-linear-attention)。RTX 5090 需要支持 SM120 的工具链（CUDA 12.8 起）；不执行 pip，不需要 ninja。旧扩展需要重编译，本版 binding ABI 为 4。构建追踪头文件依赖，`--force` 可显式强制重编译。
+使用已安装的 CUDA Toolkit、兼容的 CUDA PyTorch、setuptools 和官方 [FLA](https://github.com/fla-org/flash-linear-attention)。RTX 5090 需要支持 SM120 的工具链（CUDA 12.8 起）；不执行 pip，不需要 ninja。旧扩展需要重编译，本版 binding ABI 为 5。构建追踪头文件依赖，`--force` 可显式强制重编译。
 
 ```bash
 python -m shared_gdn_cuda.torch.build --arch 12.0 --force
@@ -34,6 +34,7 @@ python -m shared_gdn_cuda.torch.test_accuracy --report reports/attention_accurac
 python -m shared_gdn_cuda.torch.test_weight_cache --report reports/cache_accuracy.json
 python -m shared_gdn_cuda.torch.test_wy --report reports/wy_accuracy.json
 python -m shared_gdn_cuda.torch.test_batch --report reports/batch_accuracy.json
+python -m shared_gdn_cuda.torch.test_mixed_precision --report reports/mixed_precision_accuracy.json
 python -m shared_gdn_cuda.torch.benchmark --report reports/attention_speed.json
 
 # 显式启用 TF32，并再次做精度对照；不自动放宽容差
@@ -41,9 +42,55 @@ python -m shared_gdn_cuda.torch.test_weight_cache --allow-tf32 --report reports/
 python -m shared_gdn_cuda.torch.benchmark --allow-tf32 --report reports/attention_tf32_speed.json
 ```
 
-主对比为 FP32。默认 cuBLAS 使用 `CUBLAS_COMPUTE_32F_PEDANTIC`，`allow_tf32=True` 才请求 Tensor Core 可用的 TF32 路径；实际是否选择 Tensor Core 需要 profiler 确认。TF32 对比同时设置 PyTorch 外围 GEMM 的 TF32 策略，但 FLA Triton 内部 dot/solve 精度由其实现决定。没有逐位一致承诺。原生 FP64 可作数学排错；BF16 路径尚未实现。
+主对比为 FP32。默认 cuBLAS 使用 `CUBLAS_COMPUTE_32F_PEDANTIC`，`allow_tf32=True` 才请求 Tensor Core 可用的 TF32 路径；实际是否选择 Tensor Core 需要 profiler 确认。TF32 对比同时设置 PyTorch 外围 GEMM 的 TF32 策略，但 FLA Triton 内部 dot/solve 精度由其实现决定。没有逐位一致承诺。原生 FP64 可作数学排错；BF16 使用独立的存储与计算精度策略，见下节。
 
 精度测试覆盖共享参数梯度、非零初末状态梯度、切分透明、跨调用反向、prefill/decode 续接、长上下文，以及独立缓存/计算开关、权重更新后的重新预热、会话与 stream 生命周期。缺依赖写 `unavailable` 并以 2 退出；计算/数值失败以 1 退出。不会安装包、退回 CPU、detach 状态梯度或静默放宽容差。FLA fused-recurrent 用于推理 decode，反向对照使用 chunk 算子。
+
+## BF16 存储与投影计算精度
+
+`SharedGDN(..., dtype=torch.bfloat16, matmul_precision="auto")` 接收 BF16 hidden state 和 BF16 共享权重，返回 BF16 输出。训练 hidden tape、loop 间 hidden 和 dx 也使用 BF16。每轮 recurrent **和卷积** cache、checkpoint、replay state/dstate 保持 FP32，`cache_shape` 不变，`cache_dtype(x.dtype)` 给出对应 cache dtype。默认初始 cache 自动创建为 FP32；传入 BF16 cache 会报错。
+
+内部 QKV 投影输出、归一化/卷积/门控、Q/K/V、WY 因子/边界/三角求解/状态点积仍保持 FP32。这里只降低 loop activation 存储与投影 dot 精度，不声称所有临时激活都缩成 BF16。FP32 recurrent state 的优势不只在最终 cache：高精度边界状态和 state contraction/replay 同样需要保留。FLA 自身已有 FP32 活跃状态及最终 cache，其 BF16 chunk 中仍有输入 dtype 的边界存储和状态点积转换；来源见 [FLA chunk state](https://github.com/fla-org/flash-linear-attention/blob/main/fla/ops/common/chunk_delta_h.py)。新的 BF16 精度优势必须重新实测，不能从旧 FP32 结果直接推断。
+
+| 存储 dtype | `matmul_precision` | 投影、输入梯度和矩阵 dW 的计算 |
+| --- | --- | --- |
+| FP32 | `auto` / `fp32` | cuBLAS strict FP32 |
+| FP32 | `tf32` | FP32 存储，cuBLAS FAST_TF32 |
+| FP32 | `bf16` | FP32 存储，cuBLAS FAST_16BF 自动下转换 |
+| BF16 | `auto` / `bf16` | 真正 BF16 A/B，FP32 C/累加 |
+| BF16 | `fp32` / `tf32` | 每次提升一个矩阵及窗口操作数后计算；含额外转换和工作区 |
+
+BF16 存储模式中，normalized/mixed 投影操作数先按 BF16 舍入；FP32 输出保留到 norm/conv/state 阶段，末端 residual 加法之后才写 BF16 loop 输出。BF16 dot 的投影反向会将 GEMM 上游操作数转为 BF16，FP32/TF32 模式则保留 FP32 上游。没有完整持久 FP32 权重副本；FP32/TF32 模式提升一块矩阵的额外空间必须计入容量。上述模式只控制投影 GEMM，**不会降低 WY/state 计算精度**。FP64 验证路径始终 FP64。`allow_tf32=True` 保留为旧 FP32 开关；BF16 请使用明确的 `matmul_precision`，冲突配置会拒绝。
+
+同一个 backward 调用里的所有 loops、窗口和 batch group 仍累加到一份 **FP32 dW**。返回 BF16 参数叶子时只转换一次，所以 `model.weight.grad` 是 BF16；跨多次独立 backward 的 `.grad` 累加遵循 PyTorch 叶子 dtype。这一版没有 FP32 optimizer master-weight 管理，也没有自动 autocast。
+
+```python
+model = SharedGDN(cfg, device="cuda", dtype=torch.bfloat16,
+                  matmul_precision="bf16", window_size=2048, batch_tile=0)
+x = torch.randn(16, 2048, cfg.dim, device="cuda", dtype=torch.bfloat16,
+                requires_grad=True)
+with model.weight_cache():
+    y, cache = model(x)  # y BF16；cache FP32
+    y.float().square().mean().backward()
+```
+
+FLA BF16 基线实际调用 BF16 linear、BF16 Q/K/V GDN 算子，并保留 FP32 scalar/norm/conv/cache；其 projection output 和 readout 也会按 BF16 舍入。native 的这些内部数组保留 FP32，因此两者是相同模型数学、相同存储值下的不同舍入策略，不是相同内部精度。报告明确记录这一点；PyTorch TF32 开关不能控制 FLA Triton 内部每个 dot/solve。
+
+```bash
+# 主 BF16 测试与端到端速度；必须先用现有依赖重编译 ABI 5
+python -m shared_gdn_cuda.torch.test_mixed_precision
+python -m shared_gdn_cuda.torch.benchmark --dtype bfloat16 --matmul-precision bf16 \
+    --batch-sizes 1 16 --lengths 128 2048 8192 --report reports/bf16_speed.json
+# 存储不变，仅切换投影策略，便于分开看计算与存储收益
+python -m shared_gdn_cuda.torch.benchmark --dtype float32 --matmul-precision bf16 \
+    --lengths 2048 8192 --report reports/fp32_storage_bf16_dot.json
+python -m shared_gdn_cuda.torch.benchmark --dtype float32 --matmul-precision tf32 \
+    --lengths 2048 8192 --report reports/tf32_speed.json
+```
+
+FP32 容差保持原值。benchmark 的 BF16 预算由 `--bf16-atol/--bf16-rtol`、`--bf16-grad-*` 及独立的 `--bf16-fp64-*` 控制，是显式工程阈值，不是精度保证；`test_mixed_precision --help` 列出独立的测试预算。两个入口都记录实际误差、越界尾部、FP64 oracle 和官方 FLA 对照，不能用通过宽松容差证明精度优势。新测试同时检查 cache 保留非 BF16 可表示的 FP32 位、共享梯度、跨调用 VJP、batch/decode 和长上下文。
+
+BF16 GEMM 的类型合同见 [cuBLAS GemmEx](https://docs.nvidia.com/cuda/cublas/index.html#cublasgemmex)。实际 Tensor Core 使用率、额外 packing 开销和相对 FLA 的提速仍需 GPU profiling；本地没有 CUDA 编译或 GPU 数值/性能结果。
 
 ## 完整模块与跨调用复用
 
@@ -142,7 +189,7 @@ WY backward 使用转置三角求解和解析 VJP，只保留微块边界矩阵�
 | `prewarm_weights=True` | 首次 loop 前用真实 `ld.global.cg` 读取选定权重窗口；不修改参数 |
 | `stage_weights=True` | 小于等于 8 KiB 的参数在标量 phase kernel 内暂存 shared；不改变矩阵实现 |
 | `overlap=True` | 双 copy/compute stream 的 D2D checkpoint/prefetch；默认关闭 |
-| `allow_tf32=True` | 仅 cuBLAS 的显式计算精度选项；与缓存无关 |
+| `matmul_precision` / `allow_tf32` | 投影计算精度；旧 TF32 开关仅用于 FP32 存储，与缓存无关 |
 | `l2_fraction/window_bytes/offset_bytes` | 容量预算、可选窗口大小和起始偏移；Python 名为 `l2_fraction`、`l2_window_bytes`、`l2_offset_bytes` |
 
 普通前向和数值 replay 不写逐 token 的矩阵状态或反向 scratch；仅 backward 当前块的重算生成它们。例 `D256/H4/K64/V96/C256/FP32` 的单轮工作区从 34,195,968 B 降到 4,420,608 B（布局计算，非 GPU 流量测量）。这是原递推路径的容量对照；WY 使用不同布局，将局部算术跨微块并行，只保存微块边界状态。两条路径的边界状态传递仍有序，未做全序列 affine scan。
@@ -192,9 +239,13 @@ bash shared_gdn_cuda/build.sh cache-plan
 bash shared_gdn_cuda/build.sh wy-gradcheck
 bash shared_gdn_cuda/build.sh workspace-check
 bash shared_gdn_cuda/build.sh batch-check
+bash shared_gdn_cuda/build.sh mixed-check
 python3 shared_gdn_cuda/verify.py --recurrence wy --wy-chunk-size 32 --report shared_gdn_cuda/results/verification_wy_cpu.json
 python3 tests/check_binding_schedule.py
 python3 tests/check_batch_binding_schedule.py
+python3 tests/check_mixed_binding_schedule.py
+python3 tests/check_mixed_gemm_schedule.py
+python3 tests/check_fla_precision_contract.py
 python3 tests/check_wy_cuda_schedule.py
 python3 tests/check_accuracy_metrics.py
 python3 tests/check_benchmark_accuracy.py

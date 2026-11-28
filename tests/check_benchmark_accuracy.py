@@ -89,7 +89,7 @@ class Runtime:
         self.torch.__spec__ = importlib.machinery.ModuleSpec("torch", loader=None)
         self.torch.__version__ = "HOST_TEST_ADAPTER_NOT_TORCH"
         self.torch.version = types.SimpleNamespace(cuda="NOT_CUDA")
-        self.torch.float32, self.torch.float64 = "float32", "float64"
+        self.torch.float32, self.torch.float64, self.torch.bfloat16 = "float32", "float64", "bfloat16"
         self.torch.backends = types.SimpleNamespace(cuda=types.SimpleNamespace(matmul=types.SimpleNamespace()),
                                                    cudnn=types.SimpleNamespace())
         self.torch.set_float32_matmul_precision = lambda _: None
@@ -111,12 +111,12 @@ class Runtime:
         self.module.load_extension = lambda: None
         self.module.WeightCacheSession = self.session
         self.fla_reference = types.ModuleType("shared_gdn_cuda.torch.fla_reference")
-        self.fla_reference.fla_loop, self.fla_reference.fla_metadata = self.fla, lambda: {"host_adapter": True}
+        self.fla_reference.fla_loop, self.fla_reference.fla_metadata = self.fla, lambda **kwargs: {"host_adapter": True, **kwargs}
         self.fla_package = types.ModuleType("fla")
         self.fla_package.__spec__ = importlib.machinery.ModuleSpec("fla", loader=None)
 
     def randn(self, shape, **kwargs):
-        assert kwargs.get("dtype") == "float32", "fixtures must explicitly originate in FP32"
+        assert kwargs.get("dtype") in ("float32","bfloat16"), "fixtures must explicitly originate in storage dtype"
         self.counter += 1
         return Tensor(shape, ("random", self.counter, kwargs.get("generator")), kwargs.get("dtype","float32"))
 
@@ -140,16 +140,17 @@ class Runtime:
         return Session(options)
 
     def operation(self, owner, x, p, cfg, initial, options):
-        assert x.dtype == p.dtype == initial.dtype
+        assert x.dtype == p.dtype
+        assert initial.dtype == ("float32" if x.dtype=="bfloat16" else x.dtype)
         if x.shape[-2] == 1:
             assert initial.owner == owner, ("decode must use its own prefill cache",owner,initial.owner)
         if owner == "oracle":
             assert options["recurrence"] == "recurrent" and options["allow_tf32"] is False
         self.calls.append(dict(owner=owner, dtype=x.dtype, tokens=x.shape[-2], batch=x.shape[0] if x.ndim == 3 else 1, x=x.signature,
-                               p=p.signature, initial=initial.signature, initial_owner=initial.owner,
+                               p=p.signature, initial=initial.signature, initial_dtype=initial.dtype, initial_owner=initial.owner,
                                options=options.copy()))
         signature = (owner, x.signature, initial.signature)
-        return Tensor(x.shape, ("output",signature), x.dtype, owner), Tensor(initial.shape, ("state",signature), x.dtype, owner)
+        return Tensor(x.shape, ("output",signature), x.dtype, owner), Tensor(initial.shape, ("state",signature), initial.dtype, owner)
 
     def native(self, x, p, cfg, *, initial, **options):
         options = options.copy(); options.pop("session",None)
@@ -160,7 +161,7 @@ class Runtime:
 
     def grad(self, outputs, leaves, seeds):
         owner = outputs[0].owner
-        assert all(t.dtype == outputs[0].dtype for t in seeds)
+        assert all(t.dtype == o.dtype for t,o in zip(seeds,outputs))
         self.grad_calls.append(dict(owner=owner,dtype=outputs[0].dtype,seeds=tuple(t.signature for t in seeds)))
         return tuple(Tensor(t.shape,("grad",index,t.signature),t.dtype,owner) for index,t in enumerate(leaves))
 
@@ -318,6 +319,29 @@ class BenchmarkAccuracyTest(unittest.TestCase):
             with redirect_stderr(io.StringIO()),self.assertRaises(SystemExit) as raised:
                 benchmark.parse_args(option)
             self.assertEqual(raised.exception.code,2)
+
+    def test_bf16_storage_fp32_cache_and_independent_budgets(self):
+        for precision in ('auto','fp32','tf32','bf16'):
+            runtime=Runtime('pass')
+            code,report=runtime.execute(['--dtype','bfloat16','--matmul-precision',precision,'--batch-sizes','3'])
+            self.assertEqual(code,0,report)
+            native=[r for r in runtime.calls if r['owner']=='native']
+            self.assertTrue(native)
+            self.assertTrue(all(r['dtype']=='bfloat16' and r['initial_dtype']=='float32' for r in native))
+            self.assertTrue(all(r['options']['matmul_precision']==precision for r in native))
+            self.assertTrue(all(r['dtype']=='float64' and r['initial_dtype']=='float64' and
+                                r['options']['matmul_precision']=='fp32'
+                                for r in runtime.calls if r['owner']=='oracle'))
+            for m in runtime.metrics:
+                gradient=m['label'].split()[-1] in ('dx','dparams','dinitial')
+                self.assertEqual((m['atol'],m['rtol']),(.03,.1) if gradient else (.02,.05))
+            self.assertFalse(any(runtime.float64_live_at_timing))
+        for options in (['--dtype','bfloat16','--allow-tf32'],['--matmul-precision','bf16','--allow-tf32'],
+                        ['--matmul-precision','tf32','--variants','native_scalar']):
+            with redirect_stderr(io.StringIO()),self.assertRaises(SystemExit): benchmark.parse_args(options)
+        args=benchmark.parse_args(['--dtype','bfloat16','--atol','.5','--bf16-atol','.01','--bf16-fp64-atol','.015'])
+        self.assertEqual(benchmark.tolerances(args),(.01,.05))
+        self.assertEqual(benchmark.tolerances(args,fp64=True),(.015,.05))
 
     def test_fp64_same_values_and_cotangents_and_not_timed(self):
         runtime=Runtime("pass"); code,report=runtime.execute(["--allow-tf32"])

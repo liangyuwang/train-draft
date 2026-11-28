@@ -31,6 +31,13 @@ case "$mode" in
       "$project_dir/tests/compact_forward_check.cpp" -o "$project_dir/build/gdn_compact_check"
     "$project_dir/build/gdn_compact_check"
     ;;
+  mixed-check)
+    "${CXX:-c++}" -std=c++17 -O1 -g -Wall -Wextra -Werror \
+      -fsanitize=address,undefined -I"$project_dir/include" \
+      "$project_dir/tests/mixed_math_check.cpp" "$project_dir/src/backend_cpu.cpp" \
+      -o "$project_dir/build/gdn_mixed_check"
+    "$project_dir/build/gdn_mixed_check"
+    ;;
   batch-check)
     "${CXX:-c++}" -std=c++17 -O1 -g -Wall -Wextra -Werror \
       -fsanitize=address,undefined -I"$project_dir/include" \
@@ -62,5 +69,5 @@ case "$mode" in
       "$project_dir/tests/cache_plan_test.cpp" -o "$project_dir/build/gdn_cache_plan"
     "$project_dir/build/gdn_cache_plan"
     ;;
-  *) echo "usage: bash shared_gdn_cuda/build.sh cpu|cuda|gradcheck|compact-check|batch-check|rule-gradcheck|wy-gradcheck|workspace-check|cache-plan" >&2; exit 2 ;;
+  *) echo "usage: bash shared_gdn_cuda/build.sh cpu|cuda|gradcheck|compact-check|batch-check|mixed-check|rule-gradcheck|wy-gradcheck|workspace-check|cache-plan" >&2; exit 2 ;;
 esac

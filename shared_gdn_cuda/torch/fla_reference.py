@@ -7,8 +7,9 @@ parameter contract is identical to our pinned NVlabs model (including beta
 bias, which current fla.layers.GatedDeltaNet does not register).
 
 No dependencies are installed or fetched. Imports are lazy for --help/probes on
-machines without PyTorch/FLA. Primary comparisons intentionally use FP32; FLA's
-internal Triton dot precision is not controlled by torch.allow_tf32 alone.
+machines without PyTorch/FLA. FP32 and BF16 storage are supported, with FP32
+recurrent caches. FLA's internal Triton dot precision is not controlled by
+torch.allow_tf32 alone; BF16 shell rounding is explicitly reported.
 """
 from __future__ import annotations
 
@@ -127,7 +128,47 @@ def _git_details(source):
         return None
 
 
-def fla_metadata():
+def fla_precision_contract(dtype="float32"):
+    """Describe storage and rounding without importing torch or claiming a GPU run."""
+    dtype = str(dtype).removeprefix("torch.")
+    if dtype not in ("float32", "bfloat16"):
+        raise ValueError("official full-module FLA reference supports float32 or bfloat16")
+    mixed = dtype == "bfloat16"
+    return {
+        "storage_dtype": dtype,
+        "input_weight_output_dtype": dtype,
+        "recurrent_and_conv_cache_dtype": "float32",
+        "norm_conv_gate_arithmetic": "float32",
+        "projection_operand_dtype": dtype,
+        "projection_output_dtype": dtype,
+        "operator_qkv_dtype": dtype,
+        "operator_g_beta_dtype": "float32",
+        "operator_readout_dtype": dtype,
+        "residual": "FP32 add then BF16 loop boundary" if mixed else "FP32 add",
+        "native_rounding_differences": [
+            "native BF16 projection GEMMs return FP32; torch BF16 linear returns BF16",
+            "native keeps normalized Q/K/V and readout FP32; official operator consumes/returns BF16",
+            "native Q normalization includes scale in FP32 before the core; FLA applies scale inside its operator",
+            "native accumulates shared dW FP32 across loops; autograd returns BF16 leaf gradients once",
+        ] if mixed else [],
+        "upstream_state_precision": {
+            "live_accumulator_and_final_state": "FP32 in reviewed FLA implementation",
+            "chunk_boundary_storage": "k.dtype, hence BF16 for BF16 input",
+            "state_dot_operands": "live FP32 h is cast to w.dtype in reviewed chunk code",
+            "solve": "reviewed chunk triangular block products select TF32 when available",
+            "public_global_dot_precision_control": False,
+            "torch_tf32_flag_controls_triton": False,
+            "sources": [
+                UPSTREAM + "/blob/main/fla/ops/common/chunk_delta_h.py",
+                UPSTREAM + "/blob/main/fla/ops/gated_delta_rule/chunk_fwd.py",
+                UPSTREAM + "/blob/main/fla/ops/gated_delta_rule/fused_recurrent.py",
+            ],
+        },
+        "claim": "same GDN mathematical structure and supplied weights/inputs; internal rounding need not match native",
+    }
+
+
+def fla_metadata(dtype="float32"):
     """JSON-serializable provenance of the actually imported FLA installation."""
     torch, _, fla, cm, rm, chunk, recurrent = _dependencies()
     versions = {}
@@ -157,7 +198,8 @@ def fla_metadata():
                                 "fused_recurrent": str(inspect.signature(recurrent))},
         "reviewed_upstream_commit_not_installed_version": REVIEWED_UPSTREAM_COMMIT,
         "torch_version": str(torch.__version__),
-        "comparison_dtype": "float32",
+        "comparison_dtype": fla_precision_contract(dtype)["storage_dtype"],
+        "precision_contract": fla_precision_contract(dtype),
         "torch_matmul_allow_tf32": bool(torch.backends.cuda.matmul.allow_tf32),
         "torch_cudnn_allow_tf32": bool(torch.backends.cudnn.allow_tf32),
         "torch_float32_matmul_precision": torch.get_float32_matmul_precision(),
@@ -230,8 +272,8 @@ def _operator_call(function, q, k, v, g, beta, state, cfg, chunk_size, decode, s
         raise RuntimeError("Official FLA operator did not return (output, final_state); unsupported installed API")
     if tuple(result[0].shape) != tuple(v.shape) or tuple(result[1].shape) != tuple(state.shape):
         raise RuntimeError("Official FLA output/state layout does not match [B,T,H,V] and [B,H,K,V]")
-    if result[0].dtype != q.dtype or result[1].dtype != q.dtype:
-        raise RuntimeError("Official FLA returned an unexpected dtype for the FP32 comparison")
+    if result[0].dtype != q.dtype or result[1].dtype != state.dtype:
+        raise RuntimeError("Official FLA must return output in QKV dtype and final cache in the supplied FP32 state dtype")
     return result
 
 
@@ -314,8 +356,50 @@ def _batch_loop(torch, functional, function, x, weights, cfg, initial, chunk_siz
         final.append(torch.cat([last.reshape(b, -1)]+[history.reshape(b, -1) for history in next_history],dim=-1))
     return x, torch.stack(final)
 
+def _mixed_loop(torch, functional, function, x, weights, cfg, initial, chunk_size, decode):
+    """Real BF16 FLA, with explicit FP32 scalar work and BF16 tensor boundaries.
+
+    The native mixed backend keeps projection results/QKV/readout in FP32.
+    This baseline deliberately exercises official BF16 kernels, so those extra
+    BF16 boundaries are disclosed by fla_precision_contract instead of hidden.
+    """
+    b, n, h, k, v = x.shape[0], x.shape[1], cfg.heads, cfg.key_dim, cfg.value_dim
+    final = []
+    for loop in range(cfg.loops):
+        recurrent, histories = _batch_state_parts(initial[loop], cfg)
+        xf = x.float()
+        normalized = xf * torch.rsqrt(xf.square().mean(-1, keepdim=True)+cfg.norm_epsilon) * weights["in_norm"].float()
+        operands = normalized.to(torch.bfloat16)
+        raw = [functional.linear(operands, weights[name]).float() for name in ("q", "k", "v")]
+        projected, next_history = [], []
+        for values, history, name in zip(raw, histories, ("conv_q", "conv_k", "conv_v")):
+            convolved, following = _batch_shortconv(torch, functional, values, history, weights[name].float())
+            projected.append(convolved); next_history.append(following)
+        q, key, value = [values.reshape(b, n, h, dim) for values, dim in zip(projected, (k, k, v))]
+        q = (q * torch.rsqrt(q.square().sum(-1, keepdim=True)+1e-6)).to(torch.bfloat16).contiguous()
+        key = (key * torch.rsqrt(key.square().sum(-1, keepdim=True)+1e-6)).to(torch.bfloat16).contiguous()
+        value = value.to(torch.bfloat16).contiguous()
+        log_decay = -weights["A_log"].float().exp() * functional.softplus(
+            functional.linear(operands, weights["dt_proj"]).float()+weights["dt_bias"].float(), beta=1, threshold=20)
+        beta = (functional.linear(operands, weights["beta"]).float()+weights["beta_bias"].float()).sigmoid()
+        readout, last = _operator_call(function, q, key, value,
+                                      log_decay.contiguous(), beta.contiguous(),
+                                      recurrent, cfg, chunk_size, decode)
+        readout = readout.float().reshape(b, n, h, v)
+        scaled = readout * torch.rsqrt(readout.square().mean(-1, keepdim=True)+cfg.norm_epsilon) * weights["out_norm"].float()
+        gate = functional.silu(functional.linear(operands, weights["gate"]).float()).reshape(b, n, h, v)
+        mixed = (scaled*gate).reshape(b, n, h*v).to(torch.bfloat16)
+        projected_output = functional.linear(mixed, weights["out"])
+        x = (xf + projected_output.float()).to(torch.bfloat16)
+        final.append(torch.cat([last.reshape(b, -1)]+[history.reshape(b, -1) for history in next_history],dim=-1))
+    return x, torch.stack(final)
+
+
 def fla_loop(x, params, cfg, initial=None, mode="chunk", chunk_size=64):
-    """FP32 full module: [T,D]/[L,S] or native batch [B,T,D]/[L,B,S].
+    """FP32/BF16 full module: [T,D]/[L,S] or [B,T,D]/[L,B,S].
+
+    BF16 input/weights/output use FP32 caches. See fla_precision_contract for
+    the intentional rounding differences from the native mixed backend.
 
     ``chunk`` executes each logical loop through the official FLA chunk op.
     ``decode`` executes one token at a time with its official fused recurrent
@@ -334,17 +418,29 @@ def fla_loop(x, params, cfg, initial=None, mode="chunk", chunk_size=64):
     expected_cache = (cfg.loops, batch, state_size(cfg)) if batched else (cfg.loops, state_size(cfg))
     if not x.is_cuda or not params.is_cuda or x.device != params.device:
         raise ValueError("official FLA comparison requires input/parameters on the same CUDA device")
-    if x.dtype != torch.float32 or params.dtype != torch.float32:
-        raise ValueError("official FLA comparison is FP32; no implicit dtype conversion is performed")
+    if x.dtype not in (torch.float32, torch.bfloat16) or params.dtype != x.dtype:
+        raise ValueError("official FLA comparison requires matching FP32 or BF16 input/weights")
     if initial is None:
-        initial = x.new_zeros(expected_cache)
-    if tuple(initial.shape) != expected_cache or initial.device != x.device or initial.dtype != x.dtype:
-        raise ValueError("initial cache must match [loops,S] or [loops,batch,S] on the input CUDA device")
+        initial = x.new_zeros(expected_cache, dtype=torch.float32)
+    if tuple(initial.shape) != expected_cache or initial.device != x.device or initial.dtype != torch.float32:
+        raise ValueError("initial cache must be FP32 [loops,S] or [loops,batch,S] on the input CUDA device")
     if mode == "decode" and torch.is_grad_enabled():
         raise RuntimeError("official FLA fused recurrent decode is inference only; use torch.no_grad()")
     weights = unpack_parameters(params, cfg)
     if not batch or not tokens:
         return x + params.sum()*0, initial
+    if x.dtype == torch.bfloat16:
+        # The mixed shell uses an explicit B axis, including legacy 2D input.
+        xx, cache = (x, initial) if batched else (x.unsqueeze(0), initial.unsqueeze(1))
+        if mode == "chunk":
+            y, cache = _mixed_loop(torch, functional, chunk, xx, weights, cfg, cache, chunk_size, False)
+        else:
+            outputs = []
+            for token in xx.split(1, dim=1):
+                y, cache = _mixed_loop(torch, functional, recurrent, token, weights, cfg, cache, chunk_size, True)
+                outputs.append(y)
+            y = torch.cat(outputs, dim=1)
+        return (y, cache) if batched else (y.squeeze(0), cache.squeeze(1))
     if batched and batch == 1:
         # Preserve the legacy B=1 shell without introducing batch packing.
         y, cache = fla_loop(x[0], params, cfg, initial=initial[:, 0], mode=mode, chunk_size=chunk_size)

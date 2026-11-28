@@ -5,11 +5,11 @@
 #include <cstring>
 
 namespace gdn {
-template <class T> class CpuBackend final : public Backend<T> {
+template <class T,class Storage> class CpuBackend final : public Backend<T,Storage> {
     WeightCacheStats stats_;
     BackendOptions options_;
 public:
-    explicit CpuBackend(const BackendOptions& options):options_(options) { selected_wy_chunk(options_,0); }
+    explicit CpuBackend(const BackendOptions& options):options_(options) { selected_wy_chunk(options_,0); resolved_matmul_precision<T,Storage>(options_); }
     std::size_t workspace_size(const Config& c,std::size_t n,bool training,std::size_t batches=1) const override {
         const int chunk=selected_wy_chunk(options_,n);
         return planned_workspace_size(c,n,training,chunk,batches);
@@ -27,9 +27,20 @@ public:
         if (!rows || !row_elements) return;
         for (std::size_t row=0;row<rows;++row) copy(dst+row*dst_stride,src+row*src_stride,row_elements);
     }
+    void copy_activation_rows(Storage* dst,std::size_t dst_stride,const Storage* src,std::size_t src_stride,
+                              std::size_t row_elements,std::size_t rows) override {
+        if (!rows || !row_elements) return;
+        if (row_elements>dst_stride || row_elements>src_stride) throw std::invalid_argument("activation row width exceeds pitch");
+        for (std::size_t row=0;row<rows;++row)
+            std::memmove(dst+row*dst_stride,src+row*src_stride,row_elements*sizeof(Storage));
+    }
+    void checkpoint_activation_rows(Storage* dst,std::size_t ds,const Storage* src,std::size_t ss,
+                                    std::size_t width,std::size_t rows,int) override { copy_activation_rows(dst,ds,src,ss,width,rows); }
+    void prefetch_activation_rows(Storage* dst,std::size_t ds,const Storage* src,std::size_t ss,
+                                  std::size_t width,std::size_t rows,int) override { copy_activation_rows(dst,ds,src,ss,width,rows); }
     void zero(T* p, std::size_t n) override { std::fill_n(p, n, T(0)); }
-    void forward(const Config& c,int n,const T* p,const T* x,
-                 const T* si,T* w,T* y,T* so,bool save_intermediates=true,
+    void forward(const Config& c,int n,const Storage* p,const Storage* x,
+                 const T* si,T* w,Storage* y,T* so,bool save_intermediates=true,
                  std::size_t batches=1) override {
         if (n<0) throw std::invalid_argument("negative token count");
         const int chunk=selected_wy_chunk(options_,std::size_t(n));
@@ -50,12 +61,12 @@ public:
                 ++stats_.wy_forward_calls;
                 stats_.wy_chunks+=batches*((std::size_t(n)+chunk-1)/chunk);
             } else for (std::size_t j=0;j<forward_jobs(phase,c,n,batches);++j)
-                forward_job(phase,j,c,n,p,x,si,w,y,so,save_intermediates,chunk,batches);
+                forward_job<T,Storage>(phase,j,c,n,p,x,si,w,y,so,save_intermediates,chunk,batches,resolved_matmul_precision<T,Storage>(options_)==MatmulPrecision::BF16);
         }
     }
-    void backward(const Config& c,int n,const T* p,const T* x,
-                  const T* si,T* w,const T* dy,const T* dso,
-                  T* dx,T* dsi,T* dp,std::size_t batches=1) override {
+    void backward(const Config& c,int n,const Storage* p,const Storage* x,
+                  const T* si,T* w,const Storage* dy,const T* dso,
+                  Storage* dx,T* dsi,T* dp,std::size_t batches=1) override {
         if (n<0) throw std::invalid_argument("negative token count");
         const int chunk=selected_wy_chunk(options_,std::size_t(n));
         const WorkspaceLayout b(c,n,true,chunk,batches);
@@ -76,7 +87,7 @@ public:
                 }
                 ++stats_.wy_backward_calls;
             } else for (std::size_t j=0;j<backward_jobs(phase,c,n,batches);++j)
-                backward_job(phase,j,c,n,p,x,si,w,dy,dso,dx,dsi,dp,chunk,batches);
+                backward_job<T,Storage>(phase,j,c,n,p,x,si,w,dy,dso,dx,dsi,dp,chunk,batches,resolved_matmul_precision<T,Storage>(options_)==MatmulPrecision::BF16);
         }
     }
     void checkpoint(T* dst, const T* src, std::size_t n, int) override { copy(dst,src,n); }
@@ -91,17 +102,18 @@ public:
                        std::size_t row_elements,std::size_t rows,int) override {
         copy_rows(dst,dst_stride,src,src_stride,row_elements,rows);
     }
-    void prepare_weights(const T*, std::size_t count, std::uint64_t version=0) override {
-        ++stats_.prepare_calls; stats_.total_bytes=count*sizeof(T); stats_.version=version;
+    void prepare_weights(const Storage*, std::size_t count, std::uint64_t version=0) override {
+        ++stats_.prepare_calls; stats_.total_bytes=count*sizeof(Storage); stats_.version=version;
         stats_.reason="CPU backend has no device cache or GPU prewarm";
     }
     WeightCacheStats cache_stats() const override { return stats_; }
     void finish_transfers() override {}
     void synchronize() override {}
 };
-template <class T> std::unique_ptr<Backend<T>> make_cpu_backend(const BackendOptions& options) {
-    return std::unique_ptr<Backend<T>>(new CpuBackend<T>(options));
+template <class T,class Storage> std::unique_ptr<Backend<T,Storage>> make_cpu_backend(const BackendOptions& options) {
+    return std::unique_ptr<Backend<T,Storage>>(new CpuBackend<T,Storage>(options));
 }
 template std::unique_ptr<Backend<float>> make_cpu_backend<float>(const BackendOptions&);
 template std::unique_ptr<Backend<double>> make_cpu_backend<double>(const BackendOptions&);
+template std::unique_ptr<Backend<float,BFloat16>> make_cpu_backend<float,BFloat16>(const BackendOptions&);
 } // namespace gdn

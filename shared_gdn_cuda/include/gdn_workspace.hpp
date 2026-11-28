@@ -2,6 +2,7 @@
 #include "gdn_types.hpp"
 #include "gdn_wy_math.hpp"
 #include <initializer_list>
+#include <algorithm>
 #include <limits>
 #include <stdexcept>
 
@@ -36,4 +37,25 @@ inline std::size_t planned_workspace_size(const Config& c,std::size_t n,bool tra
     const auto base=WorkspaceLayout(c,n,training,wy_chunk,batches).total;
     return base+(wy_chunk?batches*wy::Layout(c,n,wy_chunk,training).total:0);
 }
+// Scratch for native BF16-storage GEMMs. Operands reuse two temporary arrays;
+// the returned output staging buffer lets residual addition round only once.
+// FP32/TF32 compute additionally promotes ONE matrix at a time, never a full
+// persistent FP32 parameter shadow. Counts are in FP32 workspace elements.
+struct MixedGemmLayout {
+    std::size_t operand_capacity, second, output, total;
+    MixedGemmLayout(const Config& c,std::size_t n,std::size_t batches,bool promote_weights) {
+        const auto maximum=std::max({std::size_t(c.dim),c.q_width(),c.v_width(),std::size_t(c.heads)});
+        const auto limit=std::numeric_limits<std::size_t>::max()/(8*sizeof(float));
+        if (n && batches>limit/n) throw std::overflow_error("mixed rows overflow");
+        const auto rows=n*batches;
+        if (maximum && rows>limit/maximum) throw std::overflow_error("mixed activation scratch overflow");
+        operand_capacity=rows*maximum;
+        if (promote_weights) {
+            if (maximum && std::size_t(c.dim)>limit/maximum) throw std::overflow_error("mixed matrix scratch overflow");
+            operand_capacity=std::max(operand_capacity,std::size_t(c.dim)*maximum);
+        }
+        second=operand_capacity; output=2*operand_capacity;
+        total=output+rows*std::size_t(c.dim);
+    }
+};
 } // namespace gdn

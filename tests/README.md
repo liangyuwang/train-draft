@@ -77,3 +77,28 @@ The benchmark control-flow adapter now checks multi-B sweeps, actual batched
 FLA/native calls versus the explicitly serial control, per-sample FP64 oracle,
 non-retained FP64 tensors and correct aggregate token/step timing units. No
 GPU speed or accuracy is inferred from synthetic control-flow outputs.
+
+## Mixed precision without a GPU
+
+```sh
+bash shared_gdn_cuda/build.sh mixed-check
+python3 tests/check_mixed_binding_schedule.py
+python3 tests/check_mixed_gemm_schedule.py
+python3 tests/check_fla_precision_contract.py
+```
+
+`mixed-check` verifies BF16 round-to-nearest-even encoding, independent sample
+execution, FP32 cache/adjoints/shared dW, chunk continuation and an independent
+state-transition VJP. It does not finite-difference discontinuous BF16 casts.
+The mixed binding check extracts the actual BF16/FP32 schedule and uses typed
+host buffers to check two-byte hidden tape versus four-byte cache/dW, batch
+tiling, replay, decode and gradient accumulation. The GEMM helper check extracts
+the actual CUDA helper code, replacing launch syntax and cuBLAS calls with host
+adapters. It checks dtype/compute arguments, strides, rounding boundaries and
+scratch guards, including odd matrix shapes. It does not emulate hardware TF32,
+cuBLAS algorithm choice, CUDA events, Tensor Cores or GPU performance.
+
+FLA contract checks validate dispatch and metadata only; real official FLA
+BF16 accuracy and timing require `torch.test_mixed_precision` and `benchmark`
+on the GPU. Existing FP32 budgets remain unchanged. The new BF16 engineering
+budgets and the native/FLA internal rounding differences are explicit in reports.

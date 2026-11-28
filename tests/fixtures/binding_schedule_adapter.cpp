@@ -45,6 +45,8 @@ struct Tensor {
         return result;
     }
 };
+Options compute_options(const Tensor& tensor) { return tensor.options(); }
+template<class A> A* tensor_data(const Tensor& tensor) { return tensor.data_ptr<A>(); }
 namespace torch {
 Tensor empty(std::initializer_list<int64_t> shape,Options) { return Tensor(shape); }
 Tensor empty_like(const Tensor& tensor,Options) { return Tensor(tensor.shape); }
@@ -59,13 +61,14 @@ struct WeightSession {
     std::unique_ptr<gdn::Backend<double>> cpu;
     explicit WeightSession(const gdn::BackendOptions& options):cpu(gdn::make_cpu_backend<double>(options)) {}
     std::unordered_map<std::string,Tensor> buffers;
-    template<class T> gdn::Backend<T>& backend() { return *cpu; }
+    template<class T,class A=T> gdn::Backend<T,A>& backend() { return *cpu; }
     Tensor scratch(const std::string& name,Size n) {
         auto& tensor=buffers[name];
         if (!tensor.storage || tensor.numel()<n) tensor=Tensor({dim(n)});
         return tensor;
     }
-    template<class T> void prepare(const Tensor& p,int64_t version) {
+    Tensor scratch_compute(const std::string& name,Size n) { return scratch(name,n); }
+    template<class T,class A=T> void prepare(const Tensor& p,int64_t version) {
         cpu->prepare_weights(p.data_ptr<T>(),p.numel(),version);
     }
     void count_forward() {} void count_backward() {}

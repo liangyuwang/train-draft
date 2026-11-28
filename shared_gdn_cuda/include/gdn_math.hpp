@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gdn_types.hpp"
+#include "gdn_bfloat16.hpp"
 #include <cmath>
 
 namespace gdn {
@@ -38,10 +39,11 @@ template<class T> GDN_HD inline T history_value(
   return si ? si[history_offset+std::size_t(token+history)*width+channel] : T(0);
 }
 
-template<class T> GDN_HD inline void forward_job(
+template<class T,class Storage> GDN_HD inline void forward_job(
     int phase, std::size_t job, const Config& c, std::size_t n,
-    const T* p, const T* x, const T* si, T* w, T* y, T* so,
-    bool save_intermediates=true, int wy_chunk=0, std::size_t batches=1) {
+    const Storage* parameters, const Storage* input, const T* si, T* w, Storage* y, T* so,
+    bool save_intermediates=true, int wy_chunk=0, std::size_t batches=1,bool bf16_dot=false) {
+  const ReadStorage<T,Storage> p{parameters},x{input};
   const ParamLayout a(c); const StateLayout s(c); const WorkspaceLayout b(c,n,save_intermediates,wy_chunk,batches);
   const std::size_t qn=c.q_width(), vn=c.v_width(), sn=qn*c.value_dim;
   const std::size_t d=c.dim, hcount=c.heads, kd=c.key_dim, vd=c.value_dim;
@@ -67,7 +69,7 @@ template<class T> GDN_HD inline void forward_job(
     const std::size_t outwidth=(wo==b.raw_q||wo==b.raw_k)?qn:
       ((wo==b.raw_v||wo==b.gate)?vn:hcount);
     T sum=0;
-    for (std::size_t i=0;i<d;++i) sum+=p[po+j*d+i]*w[b.z+t*d+i];
+    for (std::size_t i=0;i<d;++i) sum+=projection_operand<T,Storage>(p[po+j*d+i],bf16_dot)*projection_operand<T,Storage>(w[b.z+t*d+i],bf16_dot);
     w[wo+t*outwidth+j]=sum;
   } else if (phase == 2) {
     const std::size_t width=2*qn+vn, t=job/width, sample=t/n, local=t%n;
@@ -140,7 +142,7 @@ template<class T> GDN_HD inline void forward_job(
   } else if (phase == 6) {
     const std::size_t t=job/d, j=job%d;
     T sum=0;
-    for (std::size_t i=0;i<vn;++i) sum+=p[a.out+j*vn+i]*w[b.mixed+t*vn+i];
+    for (std::size_t i=0;i<vn;++i) sum+=projection_operand<T,Storage>(p[a.out+j*vn+i],bf16_dot)*projection_operand<T,Storage>(w[b.mixed+t*vn+i],bf16_dot);
     y[job]=x[job]+sum;
   } else if (phase == 7 && so) {
     const std::size_t width=2*qn+vn, packed_row=job/width;
@@ -155,10 +157,11 @@ template<class T> GDN_HD inline void forward_job(
   }
 }
 
-template<class T> GDN_HD inline void backward_job(
+template<class T,class Storage> GDN_HD inline void backward_job(
     int phase, std::size_t job, const Config& c, std::size_t n,
-    const T* p, const T* x, const T* si, T* w,
-    const T* dy, const T* dso, T* dx, T* dsi, T* dp, int wy_chunk=0, std::size_t batches=1) {
+    const Storage* parameters, const Storage* input, const T* si, T* w,
+    const Storage* output_grad, const T* dso, Storage* dx, T* dsi, T* dp, int wy_chunk=0, std::size_t batches=1,bool bf16_dot=false) {
+  const ReadStorage<T,Storage> p{parameters},x{input},dy{output_grad};
   const ParamLayout a(c); const StateLayout s(c); const WorkspaceLayout b(c,n,true,wy_chunk,batches);
   const std::size_t qn=c.q_width(), vn=c.v_width(), sn=qn*c.value_dim;
   const std::size_t d=c.dim, hcount=c.heads, kd=c.key_dim, vd=c.value_dim;
@@ -167,7 +170,7 @@ template<class T> GDN_HD inline void backward_job(
   if (phase == 0) {
     const std::size_t t=job/vn, j=job%vn;
     T sum=0;
-    for (std::size_t i=0;i<d;++i) sum+=dy[t*d+i]*p[a.out+i*vn+j];
+    for (std::size_t i=0;i<d;++i) sum+=gradient_operand(dy[t*d+i],bf16_dot)*projection_operand<T,Storage>(p[a.out+i*vn+j],bf16_dot);
     w[b.d_mixed+job]=sum;
   } else if (phase == 1) {
     const std::size_t t=job/hcount, h=job%hcount;
@@ -280,12 +283,12 @@ template<class T> GDN_HD inline void backward_job(
     const std::size_t t=job/d, i=job%d;
     T sum=0;
     for (std::size_t j=0;j<qn;++j)
-      sum+=p[a.q+j*d+i]*w[b.d_raw_q+t*qn+j]+p[a.k+j*d+i]*w[b.d_raw_k+t*qn+j];
+      sum+=projection_operand<T,Storage>(p[a.q+j*d+i],bf16_dot)*gradient_operand(w[b.d_raw_q+t*qn+j],bf16_dot)+projection_operand<T,Storage>(p[a.k+j*d+i],bf16_dot)*gradient_operand(w[b.d_raw_k+t*qn+j],bf16_dot);
     for (std::size_t j=0;j<vn;++j)
-      sum+=p[a.v+j*d+i]*w[b.d_raw_v+t*vn+j]+p[a.gate+j*d+i]*w[b.d_gate+t*vn+j];
+      sum+=projection_operand<T,Storage>(p[a.v+j*d+i],bf16_dot)*gradient_operand(w[b.d_raw_v+t*vn+j],bf16_dot)+projection_operand<T,Storage>(p[a.gate+j*d+i],bf16_dot)*gradient_operand(w[b.d_gate+t*vn+j],bf16_dot);
     for (std::size_t j=0;j<hcount;++j)
-      sum+=p[a.dt_proj+j*d+i]*w[b.d_dt+t*hcount+j]
-          +p[a.beta+j*d+i]*w[b.d_beta_logit+t*hcount+j];
+      sum+=projection_operand<T,Storage>(p[a.dt_proj+j*d+i],bf16_dot)*gradient_operand(w[b.d_dt+t*hcount+j],bf16_dot)
+          +projection_operand<T,Storage>(p[a.beta+j*d+i],bf16_dot)*gradient_operand(w[b.d_beta_logit+t*hcount+j],bf16_dot);
     w[b.d_z+job]=sum;
   } else if (phase == 6) {
     const std::size_t t=job;
@@ -317,10 +320,10 @@ template<class T> GDN_HD inline void backward_job(
       else if (job<a.beta) { po=a.dt_proj; go=b.d_dt; width=hcount; }
       else { po=a.beta; go=b.d_beta_logit; width=hcount; }
       const std::size_t j=(job-po)/d, i=(job-po)%d;
-      for (std::size_t t=0;t<n*batches;++t) sum+=w[go+t*width+j]*w[b.z+t*d+i];
+      for (std::size_t t=0;t<n*batches;++t) sum+=gradient_operand(w[go+t*width+j],bf16_dot)*projection_operand<T,Storage>(w[b.z+t*d+i],bf16_dot);
     } else if (job<a.dt_proj) {
       const std::size_t j=(job-a.out)/vn, i=(job-a.out)%vn;
-      for (std::size_t t=0;t<n*batches;++t) sum+=dy[t*d+j]*w[b.mixed+t*vn+i];
+      for (std::size_t t=0;t<n*batches;++t) sum+=gradient_operand(dy[t*d+j],bf16_dot)*projection_operand<T,Storage>(w[b.mixed+t*vn+i],bf16_dot);
     } else if (job<a.conv_q) {
       std::size_t h, go;
       if (job<a.A_log) { h=job-a.beta_bias; go=b.d_beta_logit; }
@@ -343,6 +346,21 @@ template<class T> GDN_HD inline void backward_job(
     }
     dp[job]+=sum;
   }
+}
+
+// Keep the original homogeneous template overload, including callers that pass
+// literal nullptr for unused phase arguments (Storage cannot be deduced there).
+template<class T> GDN_HD inline void forward_job(
+    int phase,std::size_t job,const Config& c,std::size_t n,
+    const T* p,const T* x,const T* si,T* w,T* y,T* so,
+    bool save=true,int wy_chunk=0,std::size_t batches=1,bool bf16_dot=false) {
+    forward_job<T,T>(phase,job,c,n,p,x,si,w,y,so,save,wy_chunk,batches,bf16_dot);
+}
+template<class T> GDN_HD inline void backward_job(
+    int phase,std::size_t job,const Config& c,std::size_t n,
+    const T* p,const T* x,const T* si,T* w,const T* dy,const T* dso,
+    T* dx,T* dsi,T* dp,int wy_chunk=0,std::size_t batches=1,bool bf16_dot=false) {
+    backward_job<T,T>(phase,job,c,n,p,x,si,w,dy,dso,dx,dsi,dp,wy_chunk,batches,bf16_dot);
 }
 
 }  // namespace gdn

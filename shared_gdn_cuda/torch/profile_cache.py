@@ -56,11 +56,12 @@ def main(argv=None):
     parser.add_argument("--wy-chunk-size", type=int, choices=(16, 32, 64), default=32)
     parser.add_argument("--wy-min-tokens", type=int, default=256)
     parser.add_argument("--state-stride", type=int, default=2)
-    parser.add_argument("--dtype", choices=("float32", "float64"), default="float32")
+    parser.add_argument("--dtype", choices=("float32", "float64", "bfloat16"), default="float32")
     parser.add_argument("--warmup", type=int, default=3)
     parser.add_argument("--repeats", type=int, default=1, help="keep small under multi-pass Nsight Compute")
     parser.add_argument("--gemm", choices=("cublas", "tiled", "scalar"), default="cublas")
     parser.add_argument("--serial-recurrence", action="store_true")
+    parser.add_argument("--matmul-precision", choices=("auto","fp32","tf32","bf16"), default="auto")
     parser.add_argument("--allow-tf32", action="store_true")
     parser.add_argument("--cache-weights", action="store_true", help="bounded persistence priority; no guaranteed residency")
     parser.add_argument("--prewarm-weights", action="store_true", help="explicit initial ld.global.cg weight read")
@@ -82,6 +83,12 @@ def main(argv=None):
     if (not math.isfinite(args.l2_fraction) or not 0 < args.l2_fraction <= 1 or
             min(args.l2_window_bytes, args.l2_offset_bytes) < 0 or args.l2_offset_bytes % 4):
         parser.error("invalid L2 fraction/window/offset; offset must be 4-byte aligned")
+    if args.allow_tf32 and (args.dtype=="bfloat16" or args.matmul_precision not in ("auto","tf32")):
+        parser.error("allow-tf32 conflicts with storage dtype or matmul-precision")
+    if args.dtype=="float64" and args.matmul_precision not in ("auto","fp32"):
+        parser.error("FP64 storage always uses FP64 arithmetic")
+    if args.matmul_precision in ("tf32","bf16") and args.gemm!="cublas":
+        parser.error("reduced matmul precision requires cuBLAS")
     result = {"status": "starting", "gpu_executed": False,
               "arguments": {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
               "ranges": {"steady": "gdn_steady", "optional_setup": "gdn_setup"},
@@ -91,7 +98,7 @@ def main(argv=None):
                   "policy": "independent of GEMM, recurrence, staging and overlap; residency not guaranteed",
                   "backward": "fresh forward graph + synchronization outside each backward-only steady range",
                   "decode": "same prefilled prefix per repeat; token steps update the returned per-loop cache",
-                  "precision": "FP32/FP64 only; TF32 is opt-in and can change rounding",
+                  "precision": "BF16/FP32/FP64 storage; BF16 retains FP32 state/cache/WY and accumulated dW; matmul_precision controls projection GEMMs only",
                   "timing": "instrumentation may perturb timings; use unprofiled benchmark.py for speed conclusions",
                   "memory": "HBM tape plus chunk recompute; no zero-HBM claim"}}
     try:
@@ -120,9 +127,10 @@ def main(argv=None):
             report_result(args, result)
             return 2
         torch.cuda.set_device(args.device)
-        torch.backends.cuda.matmul.allow_tf32 = args.allow_tf32
+        torch_tf32 = args.allow_tf32 or args.matmul_precision=="tf32"
+        torch.backends.cuda.matmul.allow_tf32 = torch_tf32
         torch.backends.cudnn.allow_tf32 = False
-        torch.set_float32_matmul_precision("high" if args.allow_tf32 else "highest")
+        torch.set_float32_matmul_precision("high" if torch_tf32 else "highest")
         device, dtype = torch.device(args.device), getattr(torch, args.dtype)
         cfg = Config(args.dim, args.heads, args.key_dim, args.value_dim, args.loops, args.conv_size)
         training = args.phase in ("backward", "forward_backward")
@@ -131,15 +139,16 @@ def main(argv=None):
         xshape = (args.length,cfg.dim) if args.batch_size == 1 else (args.batch_size,args.length,cfg.dim)
         cshape = cache_shape(cfg) if args.batch_size == 1 else cache_shape(cfg,args.batch_size)
         x = (torch.randn(xshape, device=device, dtype=dtype, generator=rng)*.3).requires_grad_(training)
-        initial = torch.zeros(cshape, device=device, dtype=dtype, requires_grad=training)
+        state_dtype = torch.float32 if dtype==torch.bfloat16 else dtype
+        initial = torch.zeros(cshape, device=device, dtype=state_dtype, requires_grad=training)
         dy = torch.randn(x.shape, device=device, dtype=dtype, generator=rng)*.1
-        ds = torch.randn(initial.shape, device=device, dtype=dtype, generator=rng)*.05
+        ds = torch.randn(initial.shape, device=device, dtype=state_dtype, generator=rng)*.05
         dshape = (args.decode_steps,cfg.dim) if args.batch_size == 1 else (args.batch_size,args.decode_steps,cfg.dim)
         decode_tokens = torch.randn(dshape, device=device, dtype=dtype, generator=rng)*.3
         token_axis = 0 if args.batch_size == 1 else 1
         options = dict(recurrence=args.recurrence, wy_chunk_size=args.wy_chunk_size,
                        wy_min_tokens=args.wy_min_tokens, gemm=args.gemm, parallel_recurrence=not args.serial_recurrence,
-                       allow_tf32=args.allow_tf32, cache_weights=args.cache_weights,
+                       allow_tf32=args.allow_tf32, matmul_precision=args.matmul_precision, cache_weights=args.cache_weights,
                        prewarm_weights=args.prewarm_weights, stage_weights=args.stage_weights,
                        overlap=args.overlap, l2_fraction=args.l2_fraction,
                        l2_window_bytes=args.l2_window_bytes, l2_offset_bytes=args.l2_offset_bytes)

@@ -21,8 +21,9 @@ from types import SimpleNamespace
 
 
 def extract_function(source, name):
-    marker = "template<class T> std::vector<Tensor> " + name + "("
-    start = source.index(marker)
+    match = re.search(r"template<class T(?:,class A=T)?> std::vector<Tensor> " + re.escape(name) + r"\(", source)
+    if match is None: raise RuntimeError("missing binding function: " + name)
+    start = match.start()
     opening = source.index("{", start)
     # Ignore braces in comments/quoted strings while finding the function end.
     tokens = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|[{}]', re.S)
@@ -52,8 +53,11 @@ def check_python_options(repo):
     assert schedule(64, 0, 3) == (64, 3)
     assert schedule(64, 2048, 3) == (2048, 3)
     assert schedule(64, 1, 1) == (1, 1)
-    cases = 6
-    for invalid in ({"recurrence": "scan"}, {"wy_chunk_size": 0}, {"wy_chunk_size": 128},
+    assert options({})["matmul_precision"] == "auto"
+    for precision in ("auto", "fp32", "tf32", "bf16"):
+        assert options({"matmul_precision":precision})["matmul_precision"] == precision
+    cases = 11
+    for invalid in ({"matmul_precision":"fp16"}, {"allow_tf32":True,"matmul_precision":"bf16"}, {"gemm":"scalar","matmul_precision":"tf32"}, {"recurrence": "scan"}, {"wy_chunk_size": 0}, {"wy_chunk_size": 128},
                     {"wy_chunk_size": 16.5}, {"wy_min_tokens": 0}, {"wy_min_tokens": 2**31}):
         try:
             options(invalid)

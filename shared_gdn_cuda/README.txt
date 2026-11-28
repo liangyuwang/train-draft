@@ -12,7 +12,7 @@ GPU 数值或加速效果。results/verification_cpu.json 与 ../reports/local_v
 记录实际检查。未声称比 FLA 快。
 
 CUDA 后端包含 cuBLAS、协作 recurrence、严格FP32 chunk-WY及其解析反向和可选L2预热。默认 FP32 GEMM pedantic，
---allow-tf32 显式请求可使用 Tensor Core 的 TF32；FP64 保持 FP64。BF16尚未实现。
+--allow-tf32 显式请求可使用 Tensor Core 的 TF32；FP64 保持 FP64。完整模块支持BF16权重/loop激活与FP32 state/dW；详见根README。
 不使用 SM100-only tcgen05/TMEM 指令；SM120/SM100/SM90分别编译，均待实机验收。
 
 数学合同
@@ -52,6 +52,7 @@ cache存raw projection。softplus线性阈值20，q/k与RMSNorm的epsilon独立�
   bash shared_gdn_cuda/build.sh wy-gradcheck
   bash shared_gdn_cuda/build.sh workspace-check
   bash shared_gdn_cuda/build.sh batch-check
+  bash shared_gdn_cuda/build.sh mixed-check
   python3 tests/check_binding_schedule.py
   python3 tests/check_batch_binding_schedule.py
     python3 tests/check_wy_cuda_schedule.py
@@ -139,7 +140,7 @@ cuBLAS投影、O、dx与矩阵dW独立于缓存开关；dW以beta=1累计到共�
 非矩阵参数仍做解析归约。shared/register中的局部和不跨kernel永久保存，未实现
 persistent全量dW。不能保证全量权重/梯度常驻SRAM。QKV/tape/局部状态仍在global。
 原recurrence协作CTA按K/V分工，时间仍串行；新WY按微块并行准备/读出/局部VJP，
-微块边界按head/value tile传递。BF16、稠密affine scan和低延迟decode融合尚未实现。cuBLAS可以增加部分阶段kernel数量，不宣称总launch数必降。
+微块边界按head/value tile传递。BF16存储与投影计算策略已实现；稠密affine scan和低延迟decode融合尚未实现。cuBLAS可以增加部分阶段kernel数量，不宣称总launch数必降。
 
 overlap是GPU global↔global D2D事件流水，不是CPU offload、TMA或cp.async。
 显存搬运可能增加，必须独立对照测量。RTX5090显存为GDDR7；这里沿用训练中常说

@@ -35,14 +35,14 @@ template <class T> std::size_t byte_count(std::size_t count) {
 // Compact parameter sets may be cooperatively staged once per CTA. This is
 // bounded reuse inside one kernel, not whole-model persistent shared memory.
 // Larger parameter sets use ordinary device pointers plus an optional L2 hint.
-template <class T> __global__ void forward_kernel(
+template <class T,class Storage> __global__ void forward_kernel(
     int phase, std::size_t jobs, Config cfg, std::size_t tokens,
-    const T* parameters, const T* input, const T* initial_state,
-    T* workspace, T* output, T* final_state, std::size_t staged_parameters,
-    bool save_intermediates,int wy_chunk,std::size_t batches) {
+    const Storage* parameters, const Storage* input, const T* initial_state,
+    T* workspace, Storage* output, T* final_state, std::size_t staged_parameters,
+    bool save_intermediates,int wy_chunk,std::size_t batches,bool bf16_dot) {
     extern __shared__ double shared_storage[];
-    T* shared_parameters = reinterpret_cast<T*>(shared_storage);
-    const T* weights = parameters;
+    Storage* shared_parameters = reinterpret_cast<Storage*>(shared_storage);
+    const Storage* weights = parameters;
     if (staged_parameters) {
         for (std::size_t i = threadIdx.x; i < staged_parameters; i += blockDim.x)
             shared_parameters[i] = parameters[i];
@@ -51,19 +51,19 @@ template <class T> __global__ void forward_kernel(
     }
     for (std::size_t job = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
          job < jobs; job += std::size_t(blockDim.x) * gridDim.x)
-        forward_job<T>(phase, job, cfg, tokens, weights, input, initial_state,
-                       workspace, output, final_state, save_intermediates,wy_chunk,batches);
+        forward_job<T,Storage>(phase, job, cfg, tokens, weights, input, initial_state,
+                       workspace, output, final_state, save_intermediates,wy_chunk,batches,bf16_dot);
 }
 
-template <class T> __global__ void backward_kernel(
+template <class T,class Storage> __global__ void backward_kernel(
     int phase, std::size_t jobs, Config cfg, std::size_t tokens,
-    const T* parameters, const T* input, const T* initial_state,
-    T* workspace, const T* output_grad, const T* final_state_grad,
-    T* input_grad, T* initial_state_grad, T* parameter_grad,
-    std::size_t staged_parameters, bool skip_matrix_gradients,int wy_chunk,std::size_t batches) {
+    const Storage* parameters, const Storage* input, const T* initial_state,
+    T* workspace, const Storage* output_grad, const T* final_state_grad,
+    Storage* input_grad, T* initial_state_grad, T* parameter_grad,
+    std::size_t staged_parameters, bool skip_matrix_gradients,int wy_chunk,std::size_t batches,bool bf16_dot) {
     extern __shared__ double shared_storage[];
-    T* shared_parameters = reinterpret_cast<T*>(shared_storage);
-    const T* weights = parameters;
+    Storage* shared_parameters = reinterpret_cast<Storage*>(shared_storage);
+    const Storage* weights = parameters;
     if (staged_parameters) {
         for (std::size_t i = threadIdx.x; i < staged_parameters; i += blockDim.x)
             shared_parameters[i] = parameters[i];
@@ -78,9 +78,9 @@ template <class T> __global__ void backward_kernel(
         // compressed tail, rather than launching idle threads over all dW.
         const std::size_t job=skip_matrix_gradients && phase==7 && local_job>=layout.q
             ? local_job+(layout.beta_bias-layout.q) : local_job;
-        backward_job<T>(phase, job, cfg, tokens, weights, input, initial_state,
+        backward_job<T,Storage>(phase, job, cfg, tokens, weights, input, initial_state,
                         workspace, output_grad, final_state_grad, input_grad,
-                        initial_state_grad, parameter_grad,wy_chunk,batches);
+                        initial_state_grad, parameter_grad,wy_chunk,batches,bf16_dot);
     }
 }
 
@@ -198,10 +198,11 @@ __global__ void prewarm_weight_window(const std::uint32_t* words,
     if (!threadIdx.x) sink[blockIdx.x]=sums[0];
 }
 
-template <class T> class CudaBackend final : public Backend<T> {
+template <class T,class Storage> class CudaBackend final : public Backend<T,Storage> {
     static constexpr unsigned threads_ = 128;
     static constexpr std::size_t shared_weight_limit_ = 8 * 1024;
     BackendOptions options_;
+    MatmulPrecision precision_=MatmulPrecision::FP32;
     WeightCacheStats stats_;
     cudaDeviceProp properties_{};
     int device_=-1;
@@ -212,7 +213,7 @@ template <class T> class CudaBackend final : public Backend<T> {
     cudaStream_t compute_=nullptr, transfer_=nullptr;
     cublasHandle_t cublas_=nullptr;
     std::uint32_t* warm_sink_=nullptr;
-    const T* prepared_weights_=nullptr;
+    const Storage* prepared_weights_=nullptr;
     std::size_t prepared_count_=0;
     std::uint64_t prepared_version_=0;
     bool prepared_=false;
@@ -233,7 +234,7 @@ template <class T> class CudaBackend final : public Backend<T> {
 
     std::size_t staged_count(const Config& cfg) const {
         const std::size_t count = ParamLayout(cfg).total;
-        return options_.stage_weights && byte_count<T>(count) <= shared_weight_limit_
+        return options_.stage_weights && byte_count<Storage>(count) <= shared_weight_limit_
                    ? count : 0;
     }
 
@@ -277,7 +278,7 @@ template <class T> class CudaBackend final : public Backend<T> {
         if (pending!=cudaSuccess && !policy_unavailable(pending))
             checked(pending,"CUDA error while handling unavailable persistence");
     }
-    void apply_policy(const T* parameters,WeightCachePlan& plan) {
+    void apply_policy(const Storage* parameters,WeightCachePlan& plan) {
         if (!options_.cache_weights || !plan.persisting_bytes) return;
         acquire_policy();
         if (!l2_policy_modified_) {
@@ -314,7 +315,7 @@ template <class T> class CudaBackend final : public Backend<T> {
         plan.full_coverage=plan.offset_bytes==0 && plan.window_bytes==plan.total_bytes;
         if (!plan.window_bytes) { restore_policy(); return; }
         cudaStreamAttrValue attribute{};
-        attribute.accessPolicyWindow.base_ptr=reinterpret_cast<unsigned char*>(const_cast<T*>(parameters))+plan.offset_bytes;
+        attribute.accessPolicyWindow.base_ptr=reinterpret_cast<unsigned char*>(const_cast<Storage*>(parameters))+plan.offset_bytes;
         attribute.accessPolicyWindow.num_bytes=plan.window_bytes;
         attribute.accessPolicyWindow.hitRatio=1.0f;
         attribute.accessPolicyWindow.hitProp=cudaAccessPropertyPersisting;
@@ -353,17 +354,17 @@ template <class T> class CudaBackend final : public Backend<T> {
         checked(cudaGetLastError(), "launch tiled GDN weight gradient");
     }
 
-    void copy_rows_on_stream(cudaStream_t stream,T* dst,std::size_t dst_stride,
-                             const T* src,std::size_t src_stride,std::size_t row_elements,std::size_t rows) {
-        const auto dst_bytes=byte_count<T>(dst_stride),src_bytes=byte_count<T>(src_stride);
-        const auto width_bytes=byte_count<T>(row_elements);
+    template<class U> void copy_rows_on_stream(cudaStream_t stream,U* dst,std::size_t dst_stride,
+                             const U* src,std::size_t src_stride,std::size_t row_elements,std::size_t rows) {
+        const auto dst_bytes=byte_count<U>(dst_stride),src_bytes=byte_count<U>(src_stride);
+        const auto width_bytes=byte_count<U>(row_elements);
         if (dst_bytes<=properties_.memPitch && src_bytes<=properties_.memPitch) {
             checked(cudaMemcpy2DAsync(dst,dst_bytes,src,src_bytes,width_bytes,rows,
                         cudaMemcpyDeviceToDevice,stream),"pitched D2D copy");
         } else {
             if (rows>std::numeric_limits<std::size_t>::max()/row_elements)
                 throw std::overflow_error("pitched copy element count overflows size_t");
-            copy_rows_kernel<T><<<blocks(rows*row_elements),threads_,0,stream>>>(
+            copy_rows_kernel<U><<<blocks(rows*row_elements),threads_,0,stream>>>(
                 dst,dst_stride,src,src_stride,row_elements,rows);
             checked(cudaGetLastError(),"launch oversized-pitch row copy");
         }
@@ -393,12 +394,18 @@ template <class T> class CudaBackend final : public Backend<T> {
 public:
     explicit CudaBackend(const BackendOptions& options,void* stream,bool borrow)
         : options_(options),borrow_compute_(borrow) {
+        precision_=resolved_matmul_precision<T,Storage>(options_);
+        if constexpr (!std::is_same<T,Storage>::value) {
+            if (options_.gemm==GemmMode::Tiled) throw std::invalid_argument("BF16 storage supports cuBLAS or scalar GEMM, not tiled");
+        }
         stats_.prewarm_enabled=options_.prewarm_weights;
         try {
             // Validate the independent numeric policy before mutating CUDA.
             plan_weight_cache(0,0,0,0,options_.l2_fraction,options_.l2_window_bytes,0,false);
             checked(cudaGetDevice(&device_),"query active CUDA device");
             checked(cudaGetDeviceProperties(&properties_,device_),"query CUDA device properties");
+            if (properties_.major<8 && (precision_==MatmulPrecision::BF16 || precision_==MatmulPrecision::TF32))
+                throw std::runtime_error("BF16/TF32 GEMM requires compute capability 8.0 or newer");
             if (borrow_compute_) compute_=reinterpret_cast<cudaStream_t>(stream);
             else checked(cudaStreamCreateWithFlags(&compute_,cudaStreamNonBlocking),"create compute stream");
             compute_initialized_=true;
@@ -426,7 +433,16 @@ public:
     const char* name() const override { return "cuda"; }
 
     std::size_t workspace_size(const Config& cfg,std::size_t n,bool training,std::size_t batches=1) const override {
-        return planned_workspace_size(cfg,n,training,selected_wy_chunk(options_,n),batches);
+        const auto base=planned_workspace_size(cfg,n,training,selected_wy_chunk(options_,n),batches);
+        if constexpr (!std::is_same<T,Storage>::value) {
+            if (options_.gemm==GemmMode::Cublas) {
+                const auto extra=MixedGemmLayout(cfg,n,batches,precision_!=MatmulPrecision::BF16).total;
+                if (extra>std::numeric_limits<std::size_t>::max()/sizeof(T)-base)
+                    throw std::overflow_error("mixed workspace size overflow");
+                return base+extra;
+            }
+        }
+        return base;
     }
 
     T* allocate(std::size_t count) override {
@@ -479,14 +495,46 @@ public:
         copy_rows_on_stream(compute_,dst,dst_stride,src,src_stride,row_elements,rows);
     }
 
+    void copy_activation_rows(Storage* dst,std::size_t dst_stride,const Storage* src,std::size_t src_stride,
+                              std::size_t width,std::size_t rows) override {
+        if (!rows || !width || (dst==src && dst_stride==src_stride)) return;
+        if (width>dst_stride || width>src_stride) throw std::invalid_argument("activation width exceeds pitch");
+        copy_rows_on_stream(compute_,dst,dst_stride,src,src_stride,width,rows);
+    }
+    void checkpoint_activation_rows(Storage* dst,std::size_t ds,const Storage* src,std::size_t ss,
+                                     std::size_t width,std::size_t rows,int slot) override {
+        check_slot(slot);
+        if (!rows || !width) return;
+        if (!options_.overlap) { copy_activation_rows(dst,ds,src,ss,width,rows); return; }
+        if (width>ds || width>ss) throw std::invalid_argument("activation checkpoint width exceeds pitch");
+        if (checkpoint_active_[slot]) checked(cudaStreamWaitEvent(compute_,checkpoint_done_[slot],0),"activation checkpoint reuse");
+        checked(cudaEventRecord(checkpoint_ready_[slot],compute_),"record activation ready");
+        checked(cudaStreamWaitEvent(transfer_,checkpoint_ready_[slot],0),"activation checkpoint producer");
+        if (dst!=src || ds!=ss) copy_rows_on_stream(transfer_,dst,ds,src,ss,width,rows);
+        checked(cudaEventRecord(checkpoint_done_[slot],transfer_),"record activation checkpoint done");
+        checkpoint_active_[slot]=true;
+    }
+    void prefetch_activation_rows(Storage* dst,std::size_t ds,const Storage* src,std::size_t ss,
+                                   std::size_t width,std::size_t rows,int slot) override {
+        check_slot(slot);
+        if (!rows || !width) return;
+        if (!options_.overlap) { copy_activation_rows(dst,ds,src,ss,width,rows); return; }
+        if (width>ds || width>ss) throw std::invalid_argument("activation prefetch width exceeds pitch");
+        checked(cudaEventRecord(prefetch_ready_[slot],compute_),"record activation prefetch ready");
+        checked(cudaStreamWaitEvent(transfer_,prefetch_ready_[slot],0),"activation prefetch waits for readers");
+        if (dst!=src || ds!=ss) copy_rows_on_stream(transfer_,dst,ds,src,ss,width,rows);
+        checked(cudaEventRecord(prefetch_done_[slot],transfer_),"record activation prefetch done");
+        prefetch_active_[slot]=true;
+    }
+
     void zero(T* dst, std::size_t count) override {
         if (!count) return;
         checked(cudaMemsetAsync(dst, 0, byte_count<T>(count), compute_), "zero");
     }
 
-    void forward(const Config& cfg,int tokens,const T* parameters,
-                 const T* input,const T* initial_state,T* workspace,
-                 T* output,T* final_state,bool save_intermediates=true,std::size_t batches=1) override {
+    void forward(const Config& cfg,int tokens,const Storage* parameters,
+                 const Storage* input,const T* initial_state,T* workspace,
+                 Storage* output,T* final_state,bool save_intermediates=true,std::size_t batches=1) override {
         if (tokens<0) throw std::invalid_argument("negative token count");
         if (!batches) return;
         const std::size_t rows=std::size_t(tokens)*batches;
@@ -500,7 +548,7 @@ public:
         const std::size_t smem=std::max(properties_.sharedMemPerBlock,properties_.sharedMemPerBlockOptin);
         for (int phase=0;phase<forward_phases();++phase) {
             if (options_.gemm==GemmMode::Cublas &&
-                cuda_compute::forward_gemm(cublas_,compute_,options_.allow_tf32,phase,cfg,
+                cuda_compute::forward_gemm(cublas_,compute_,precision_,phase,cfg,
                     std::size_t(tokens),parameters,input,workspace,output,save_intermediates,wc,batches)) {
                 ++stats_.cublas_phase_calls; continue;
             }
@@ -519,6 +567,7 @@ public:
                 }
                 ++stats_.recurrence_fallbacks;
             }
+            if constexpr (std::is_same<T,Storage>::value) {
             if (tiled && phase==1) {
                 const T* z=workspace+w.z;
                 projection(rows,cfg.dim,cfg.q_width(),z,parameters+a.q,workspace+w.raw_q);
@@ -533,19 +582,20 @@ public:
                 projection(rows,cfg.v_width(),cfg.dim,workspace+w.mixed,parameters+a.out,output,input);
                 continue;
             }
+            }
             const std::size_t jobs=forward_jobs(phase,cfg,std::size_t(tokens),batches);
             if (!jobs) continue;
-            forward_kernel<T><<<blocks(jobs),threads_,byte_count<T>(staged),compute_>>>(
+            forward_kernel<T,Storage><<<blocks(jobs),threads_,byte_count<Storage>(staged),compute_>>>(
                 phase,jobs,cfg,std::size_t(tokens),parameters,input,initial_state,
-                workspace,output,final_state,staged,save_intermediates,wc,batches);
+                workspace,output,final_state,staged,save_intermediates,wc,batches,precision_==MatmulPrecision::BF16);
             checked(cudaGetLastError(),"launch GDN forward phase");
         }
     }
 
-    void backward(const Config& cfg,int tokens,const T* parameters,
-                  const T* input,const T* initial_state,T* workspace,
-                  const T* output_grad,const T* final_state_grad,
-                  T* input_grad,T* initial_state_grad,T* parameter_grad,std::size_t batches=1) override {
+    void backward(const Config& cfg,int tokens,const Storage* parameters,
+                  const Storage* input,const T* initial_state,T* workspace,
+                  const Storage* output_grad,const T* final_state_grad,
+                  Storage* input_grad,T* initial_state_grad,T* parameter_grad,std::size_t batches=1) override {
         if (tokens<0) throw std::invalid_argument("negative token count");
         if (!batches) return;
         const std::size_t rows=std::size_t(tokens)*batches;
@@ -560,7 +610,7 @@ public:
         for (int phase=0;phase<backward_phases();++phase) {
             bool cublas_done=false;
             if (options_.gemm==GemmMode::Cublas)
-                cublas_done=cuda_compute::backward_gemm(cublas_,compute_,options_.allow_tf32,
+                cublas_done=cuda_compute::backward_gemm(cublas_,compute_,precision_,
                     phase,cfg,std::size_t(tokens),parameters,workspace,output_grad,parameter_grad,wc,batches);
             if (cublas_done) {
                 ++stats_.cublas_phase_calls;
@@ -586,11 +636,12 @@ public:
                 ? a.q+(a.total-a.beta_bias)
                 : backward_jobs(phase,cfg,std::size_t(tokens),batches);
             if (!jobs) continue;
-            backward_kernel<T><<<blocks(jobs),threads_,byte_count<T>(staged),compute_>>>(
+            backward_kernel<T,Storage><<<blocks(jobs),threads_,byte_count<Storage>(staged),compute_>>>(
                 phase,jobs,cfg,std::size_t(tokens),parameters,input,initial_state,workspace,
                 output_grad,final_state_grad,input_grad,initial_state_grad,parameter_grad,
-                staged,skip_matrices,wc,batches);
+                staged,skip_matrices,wc,batches,precision_==MatmulPrecision::BF16);
             checked(cudaGetLastError(),"launch GDN backward phase");
+            if constexpr (std::is_same<T,Storage>::value) {
             if (tiled && phase==7 && parameter_grad) {
                 const T* z=workspace+w.z;
                 weight_gradient(rows,cfg.dim,cfg.q_width(),z,workspace+w.d_raw_q,parameter_grad+a.q);
@@ -600,6 +651,7 @@ public:
                 weight_gradient(rows,cfg.v_width(),cfg.dim,workspace+w.mixed,output_grad,parameter_grad+a.out);
                 weight_gradient(rows,cfg.dim,cfg.heads,z,workspace+w.d_dt,parameter_grad+a.dt_proj);
                 weight_gradient(rows,cfg.dim,cfg.heads,z,workspace+w.d_beta_logit,parameter_grad+a.beta);
+            }
             }
         }
     }
@@ -686,12 +738,12 @@ public:
                     "wait prefetch before consumption");
     }
 
-    void prepare_weights(const T* parameters,std::size_t count,std::uint64_t version=0) override {
+    void prepare_weights(const Storage* parameters,std::size_t count,std::uint64_t version=0) override {
         ++stats_.prepare_calls;
         if (count && !parameters) throw std::invalid_argument("weight pointer is null");
         if (prepared_ && parameters==prepared_weights_ && count==prepared_count_ && version==prepared_version_)
             return;
-        const std::size_t bytes=byte_count<T>(count);
+        const std::size_t bytes=byte_count<Storage>(count);
         auto plan=plan_weight_cache(bytes,std::max(0,properties_.l2CacheSize),
             std::max(0,properties_.persistingL2CacheMaxSize),
             std::max(0,properties_.accessPolicyMaxWindowSize),options_.l2_fraction,
@@ -751,12 +803,14 @@ public:
 
 } // namespace
 
-template <class T>
-std::unique_ptr<Backend<T>> make_cuda_backend(const BackendOptions& options,void* stream,bool borrow) {
-    return std::unique_ptr<Backend<T>>(new CudaBackend<T>(options,stream,borrow));
+template <class T,class Storage>
+std::unique_ptr<Backend<T,Storage>> make_cuda_backend(const BackendOptions& options,void* stream,bool borrow) {
+    return std::unique_ptr<Backend<T,Storage>>(new CudaBackend<T,Storage>(options,stream,borrow));
 }
 
 template std::unique_ptr<Backend<float>> make_cuda_backend<float>(const BackendOptions&,void*,bool);
 template std::unique_ptr<Backend<double>> make_cuda_backend<double>(const BackendOptions&,void*,bool);
+
+template std::unique_ptr<Backend<float,BFloat16>> make_cuda_backend<float,BFloat16>(const BackendOptions&,void*,bool);
 
 } // namespace gdn

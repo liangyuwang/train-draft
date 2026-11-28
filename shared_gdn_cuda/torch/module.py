@@ -29,7 +29,7 @@ PARAMETER_ORDER = (
 )
 _BACKEND_DEFAULTS = dict(
     overlap=False, cache_weights=False, prewarm_weights=False, stage_weights=False,
-    gemm="cublas", parallel_recurrence=True, allow_tf32=False,
+    gemm="cublas", parallel_recurrence=True, allow_tf32=False, matmul_precision="auto",
     recurrence="auto", wy_chunk_size=32, wy_min_tokens=256,
     l2_fraction=0.5, l2_window_bytes=0, l2_offset_bytes=0,
 )
@@ -45,6 +45,11 @@ def cache_shape(cfg, batch_size=None):
     if not 0 <= batch_size <= 2**31-1:
         raise ValueError("batch_size must be a nonnegative int32")
     return (cfg.loops, batch_size, state)
+
+
+def cache_dtype(activation_dtype):
+    """Recurrent AND convolution caches stay FP32 for BF16 activations."""
+    return torch.float32 if activation_dtype == torch.bfloat16 else activation_dtype
 
 
 def parameter_count(cfg):
@@ -76,7 +81,7 @@ def load_extension():
             "python -m shared_gdn_cuda.torch.build with existing PyTorch/CUDA/setuptools. "
             "No dependency is downloaded automatically."
         ) from exc
-    if getattr(extension, "binding_api_version", lambda: 0)() != 4:
+    if getattr(extension, "binding_api_version", lambda: 0)() != 5:
         raise RuntimeError(
             "The installed native GDN extension is stale. Rebuild with "
             "python -m shared_gdn_cuda.torch.build using existing dependencies."
@@ -101,6 +106,12 @@ def _backend_options(values, base=None):
         raise ValueError("gemm must be scalar, tiled or cublas")
     if options["allow_tf32"] and options["gemm"] != "cublas":
         raise ValueError("allow_tf32 requires gemm='cublas'")
+    if options["matmul_precision"] not in ("auto", "fp32", "tf32", "bf16"):
+        raise ValueError("matmul_precision must be auto, fp32, tf32 or bf16")
+    if options["allow_tf32"] and options["matmul_precision"] not in ("auto", "tf32"):
+        raise ValueError("allow_tf32 conflicts with matmul_precision")
+    if options["gemm"] != "cublas" and options["matmul_precision"] not in ("auto", "fp32"):
+        raise ValueError("reduced matmul precision requires gemm='cublas'")
     if options["recurrence"] not in ("auto", "recurrent", "wy"):
         raise ValueError("recurrence must be auto, recurrent or wy")
     for key in ("wy_chunk_size", "wy_min_tokens"):
@@ -161,9 +172,11 @@ class WeightCacheSession:
     """
     def __init__(self, params, **options):
         if (not params.is_cuda or params.ndim != 1 or not params.is_contiguous() or
-                params.dtype not in (torch.float32, torch.float64)):
-            raise ValueError("a weight session needs contiguous flat CUDA FP32/FP64 parameters")
+                params.dtype not in (torch.float32, torch.float64, torch.bfloat16)):
+            raise ValueError("a weight session needs contiguous flat CUDA BF16/FP32/FP64 parameters")
         self.options = _backend_options(options)
+        if params.dtype == torch.bfloat16 and self.options["allow_tf32"]:
+            raise ValueError("BF16 storage uses matmul_precision explicitly; allow_tf32 is a legacy FP32 switch")
         self.parameters = params  # retain allocation for the whole CUDA lifetime
         self._closed = False
         self._handle = load_extension().WeightSession(params, self.options)
@@ -241,6 +254,11 @@ class _NativeGDN(torch.autograd.Function):
             params, hidden, checkpoints, dy.contiguous(), dfinal.contiguous(),
             _config(cfg), cfg.norm_epsilon, chunk_size, state_stride,
             options, _parameter_version(params), _session_handle(session, params, options), batch_tile)
+        # The native loop/group accumulation buffer is FP32 for BF16 weights.
+        # Cast exactly once at the autograd leaf boundary; torch .grad follows
+        # the parameter dtype. Separate backward calls accumulate in leaf dtype.
+        if dp.dtype != params.dtype:
+            dp = dp.to(params.dtype)
         return (dx if ctx.needs_input_grad[0] else None,
                 dp if ctx.needs_input_grad[1] else None,
                 di if ctx.needs_input_grad[2] else None,
@@ -250,14 +268,14 @@ class _NativeGDN(torch.autograd.Function):
 def native_forward(x, params, cfg, initial=None, *, chunk_size=64, window_size=0, state_stride=1,
                    overlap=None, cache_weights=None, prewarm_weights=None,
                    stage_weights=None, gemm=None, parallel_recurrence=None,
-                   allow_tf32=None, l2_fraction=None, l2_window_bytes=None,
+                   allow_tf32=None, matmul_precision=None, l2_fraction=None, l2_window_bytes=None,
                    l2_offset_bytes=None, recurrence=None, wy_chunk_size=None,
                    wy_min_tokens=None, session=None, batch_tile=0):
     """Return output shaped like x and per-loop caches, with gradients through both.
 
     Inputs may be [T,D] with cache [L,S], or [B,T,D] with cache [L,B,S].
     Samples have independent recurrent/convolution states and share parameters;
-    parameter gradients sum over all samples. Explicit B=1 uses the legacy path.
+    parameter gradients sum over all samples. FP32/FP64 B=1 uses the legacy path.
     batch_tile=0 computes all samples together; a positive value bounds the
     active group and its scratch space. Groups are dense and have equal length;
     padding tokens are real tokens, not an implicit mask.
@@ -271,16 +289,22 @@ def native_forward(x, params, cfg, initial=None, *, chunk_size=64, window_size=0
     (WY for windows of at least wy_min_tokens, recurrent for shorter windows),
     no overlap/cache/prewarm/staging, and L2 fraction 0.5. None-valued backend
     options inherit an explicit session. Singleton decode always uses recurrence.
-    no_grad()/inference_mode() avoids a tape. WY uses full FP32/FP64 arithmetic
-    for its input dtype even if allow_tf32 enables TF32 projection GEMMs.
+    BF16 x/parameters keep loop outputs, dx and hidden tapes BF16; caches,
+    WY/state contractions and factors, and shared dW accumulation stay FP32.
+    BF16 GEMM outputs and other internal pointwise arrays stay FP32. This is
+    intentionally a higher-precision internal policy than all-BF16 activations.
+    matmul_precision controls projections only: auto (BF16 for BF16 storage,
+    strict FP32 otherwise), fp32, tf32 or bf16. FP64 always remains FP64.
+    no_grad()/inference_mode() avoids a tape. BF16 parameter .grad is BF16,
+    converted once after FP32 accumulation across loops/groups of one call.
     """
     if x.ndim not in (2, 3) or x.shape[-1] != cfg.dim:
         raise ValueError("x must have shape [tokens, hidden_dim] or [batch, tokens, hidden_dim]")
     batched = x.ndim == 3
     expected_cache = cache_shape(cfg, x.shape[0] if batched else None)
     batch_tile = _batch_schedule(batch_tile)
-    if not x.is_cuda or x.dtype not in (torch.float32, torch.float64):
-        raise ValueError("native GDN needs CUDA FP32/FP64 tensors (BF16 is not implemented)")
+    if not x.is_cuda or x.dtype not in (torch.float32, torch.float64, torch.bfloat16):
+        raise ValueError("native GDN needs CUDA BF16/FP32/FP64 tensors")
     if params.ndim != 1 or params.numel() != parameter_count(cfg):
         raise ValueError("params must be the canonical flat shared parameter tensor")
     if params.device != x.device or params.dtype != x.dtype:
@@ -291,16 +315,24 @@ def native_forward(x, params, cfg, initial=None, *, chunk_size=64, window_size=0
     options = _backend_options(dict(
         overlap=overlap, cache_weights=cache_weights, prewarm_weights=prewarm_weights,
         stage_weights=stage_weights, gemm=gemm, parallel_recurrence=parallel_recurrence,
-        allow_tf32=allow_tf32, l2_fraction=l2_fraction, l2_window_bytes=l2_window_bytes,
+        allow_tf32=allow_tf32, matmul_precision=matmul_precision, l2_fraction=l2_fraction, l2_window_bytes=l2_window_bytes,
         l2_offset_bytes=l2_offset_bytes, recurrence=recurrence, wy_chunk_size=wy_chunk_size,
         wy_min_tokens=wy_min_tokens), None if session is None else session.options)
+    if x.dtype == torch.bfloat16 and options["allow_tf32"]:
+        raise ValueError("BF16 storage uses matmul_precision explicitly; allow_tf32 is a legacy FP32 switch")
+    if x.dtype == torch.float64 and options["matmul_precision"] not in ("auto", "fp32"):
+        raise ValueError("FP64 tensors require auto/fp32 policy and always use FP64 arithmetic")
+    state_dtype = cache_dtype(x.dtype)
     if initial is None:
-        initial = torch.zeros(expected_cache, device=x.device, dtype=x.dtype)
-    if tuple(initial.shape) != expected_cache or initial.device != x.device or initial.dtype != x.dtype:
-        raise ValueError("initial cache must match " + str(expected_cache) + ", device and dtype")
+        initial = torch.zeros(expected_cache, device=x.device, dtype=state_dtype)
+    if tuple(initial.shape) != expected_cache or initial.device != x.device or initial.dtype != state_dtype:
+        raise ValueError("initial cache must match " + str(expected_cache) + ", device and " + str(state_dtype))
     # Preserve the established singleton launch/scratch path without copying;
     # autograd propagates through these views back to the explicit batch axes.
-    singleton = batched and x.shape[0] == 1
+    mixed_legacy = not batched and x.dtype == torch.bfloat16
+    singleton = batched and x.shape[0] == 1 and x.dtype != torch.bfloat16
+    if mixed_legacy:
+        x, initial = x.unsqueeze(0), initial.unsqueeze(1)
     if singleton:
         x, initial = x.squeeze(0), initial.squeeze(1)
     x, params, initial = x.contiguous(), params.contiguous(), initial.contiguous()
@@ -312,6 +344,8 @@ def native_forward(x, params, cfg, initial=None, *, chunk_size=64, window_size=0
         y, cache, _, _ = load_extension().forward(
             x, params, initial, _config(cfg), cfg.norm_epsilon,
             effective_window, state_stride, False, options, _parameter_version(params), handle, batch_tile)
+    if mixed_legacy:
+        return y.squeeze(0), cache.squeeze(1)
     return (y.unsqueeze(0), cache.unsqueeze(1)) if singleton else (y, cache)
 
 
@@ -328,7 +362,7 @@ class SharedGDN(torch.nn.Module):
     def __init__(self, cfg=None, *, device=None, dtype=None, seed=7,
                  chunk_size=64, window_size=2048, state_stride=1, overlap=False, cache_weights=True,
                  prewarm_weights=True, stage_weights=False, gemm="cublas",
-                 parallel_recurrence=True, allow_tf32=False, l2_fraction=0.5,
+                 parallel_recurrence=True, allow_tf32=False, matmul_precision="auto", l2_fraction=0.5,
                  l2_window_bytes=0, l2_offset_bytes=0, recurrence="auto",
                  wy_chunk_size=32, wy_min_tokens=256, batch_tile=0):
         super().__init__()
@@ -338,7 +372,7 @@ class SharedGDN(torch.nn.Module):
                             batch_tile=_batch_schedule(batch_tile), **_backend_options(dict(
             overlap=overlap, cache_weights=cache_weights, prewarm_weights=prewarm_weights,
             stage_weights=stage_weights, gemm=gemm, parallel_recurrence=parallel_recurrence,
-            allow_tf32=allow_tf32, l2_fraction=l2_fraction, l2_window_bytes=l2_window_bytes,
+            allow_tf32=allow_tf32, matmul_precision=matmul_precision, l2_fraction=l2_fraction, l2_window_bytes=l2_window_bytes,
             l2_offset_bytes=l2_offset_bytes, recurrence=recurrence, wy_chunk_size=wy_chunk_size,
             wy_min_tokens=wy_min_tokens)))
         self._weight_session = None

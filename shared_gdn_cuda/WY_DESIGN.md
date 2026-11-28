@@ -66,7 +66,7 @@ All WY inputs, intermediate products, solves, boundary states and gradients use 
 
 ## Validation and real-GPU commands
 
-Build the ABI 4 extension explicitly with existing dependencies:
+Build the ABI 5 extension explicitly with existing dependencies:
 
 ```bash
 python -m shared_gdn_cuda.torch.build --arch 12.0 --force
@@ -119,3 +119,9 @@ partition per sample, with B folded only into the projection GEMM rows and
 CUDA task grids. batch_tile bounds active samples; window_size still bounds
 each sample's token window. Parameter gradients sum into the shared buffer.
 For batch tests, timing units and remaining GPU validation, see the root README.
+
+Mixed precision preserves FP32 WY factors, triangular solves, boundary states,
+state contractions and adjoints. BF16 is used for module weights/loop hidden
+storage and optionally the projection GEMM operands; it does not select a
+BF16 WY solve or state dot. BF16 projection outputs remain FP32 before the
+core. See root README for exact rounding boundaries and FLA baseline differences.

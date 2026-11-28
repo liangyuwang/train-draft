@@ -126,3 +126,14 @@ Use benchmark --batch-sizes 1 16 32 for unprofiled timing. Decode step latency i
 batch-wide, while tokens/s counts B tokens per step. Batch tiling bounds local
 scratch, not the full output/activation tape. FLA comparisons use its actual B
 axis, not a Python serial loop. All GPU batch behavior remains unverified locally.
+
+Mixed precision profiling
+-------------------------
+Use --dtype bfloat16 --matmul-precision bf16 for real BF16 weights/activations
+and projection operands with FP32 C/accumulation. --dtype float32 with
+--matmul-precision tf32 or bf16 keeps storage FP32 and changes only projection
+compute. Native WY/state/solve remains FP32 in every FP32/BF16 mode.
+The explicit BF16-storage fp32/tf32 modes add bounded promote/round scratch;
+include their cast kernels and scratch bytes in the profile. No full persistent
+FP32 weight shadow exists. BF16 tape reduces checkpoint bytes, but QKV/core
+workspace and caches remain FP32; overall traffic is not assumed to halve.

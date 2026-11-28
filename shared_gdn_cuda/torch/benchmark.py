@@ -76,6 +76,8 @@ def parse_args(argv=None):
     parser.add_argument("--phases", nargs="+", choices=["prefill", "backward", "forward_backward", "decode"],
                         default=["prefill", "backward", "forward_backward", "decode"])
     parser.add_argument("--variants", nargs="+", choices=list(VARIANTS), default=DEFAULT_VARIANTS)
+    parser.add_argument("--dtype", choices=("float32","bfloat16"), default="float32")
+    parser.add_argument("--matmul-precision", choices=("auto","fp32","tf32","bf16"), default="auto")
     parser.add_argument("--allow-tf32", action="store_true", help="explicit reduced-precision cuBLAS / PyTorch GEMM policy")
     parser.add_argument("--l2-fraction", type=float, default=.5)
     parser.add_argument("--l2-window-bytes", type=int, default=0)
@@ -84,14 +86,16 @@ def parse_args(argv=None):
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--accuracy-gate", choices=("fp64", "both"), default="fp64",
                         help="fp64: native accuracy required, FLA disagreement reported; both additionally requires FLA agreement")
-    for prefix, label in (("", "native vs official FLA agreement"), ("fp64-", "accuracy vs native recurrent FP64 oracle")):
-        parser.add_argument("--"+prefix+"atol", type=float, default=5e-4, help=label+": output/cache absolute tolerance")
-        parser.add_argument("--"+prefix+"rtol", type=float, default=3e-3, help=label+": output/cache relative tolerance")
-        parser.add_argument("--"+prefix+"grad-atol", type=float, default=2e-3, help=label+": gradient absolute tolerance")
-        parser.add_argument("--"+prefix+"grad-rtol", type=float, default=5e-3, help=label+": gradient relative tolerance")
+    for prefix, label in (("", "FP32 native vs official FLA agreement"), ("fp64-", "FP32 accuracy vs recurrent FP64 oracle"),
+                          ("bf16-", "BF16 native vs official FLA agreement"), ("bf16-fp64-", "BF16 accuracy vs recurrent FP64 oracle")):
+        mixed = prefix.startswith("bf16-")
+        parser.add_argument("--"+prefix+"atol", type=float, default=.02 if mixed else 5e-4, help=label+": output/cache absolute tolerance")
+        parser.add_argument("--"+prefix+"rtol", type=float, default=.05 if mixed else 3e-3, help=label+": output/cache relative tolerance")
+        parser.add_argument("--"+prefix+"grad-atol", type=float, default=.03 if mixed else 2e-3, help=label+": gradient absolute tolerance")
+        parser.add_argument("--"+prefix+"grad-rtol", type=float, default=.1 if mixed else 5e-3, help=label+": gradient relative tolerance")
     args = parser.parse_args(argv)
     try:
-        for prefix in ("", "fp64_"):
+        for prefix in ("", "fp64_", "bf16_", "bf16_fp64_"):
             for grad in ("", "grad_"):
                 validate_tolerances(getattr(args,prefix+grad+"atol"),getattr(args,prefix+grad+"rtol"))
     except ValueError as exc:
@@ -100,13 +104,17 @@ def parse_args(argv=None):
         parser.error("batch sizes/lengths/repeats/chunks/stride/decode steps must be positive; warmup/batch tile nonnegative")
     if not 0 < args.l2_fraction <= 1 or min(args.l2_window_bytes, args.l2_offset_bytes) < 0:
         parser.error("invalid L2 budget or window")
+    if args.allow_tf32 and (args.dtype=="bfloat16" or args.matmul_precision not in ("auto","tf32")):
+        parser.error("allow-tf32 is the legacy FP32 switch; choose matmul-precision explicitly for BF16")
+    if args.matmul_precision in ("tf32","bf16") and any(VARIANTS[n].get("gemm","cublas")!="cublas" for n in args.variants):
+        parser.error("reduced matmul precision requires cuBLAS variants")
     if args.allow_tf32 and any(VARIANTS[n].get("gemm", "cublas") != "cublas" for n in args.variants):
         parser.error("--allow-tf32 requires cuBLAS variants; run scalar/tiled diagnostics separately in strict FP32")
     return args
 
 
 def tolerances(args, gradient=False, fp64=False):
-    prefix = ("fp64_" if fp64 else "") + ("grad_" if gradient else "")
+    prefix = ("bf16_" if args.dtype=="bfloat16" else "") + ("fp64_" if fp64 else "") + ("grad_" if gradient else "")
     return getattr(args, prefix+"atol"), getattr(args, prefix+"rtol")
 
 
@@ -114,16 +122,16 @@ def main(argv=None):
     args = parse_args(argv)
     report = {"status": "starting", "gpu_execution_attempted": False, "gpu_executed": False,
               "baseline": "official FLA GDN operators + identical NVlabs attention shell",
-              "dtype": "float32", "arguments": {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
+              "dtype": args.dtype, "arguments": {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
               "results": [], "accuracy_preflight": [], "oracle_checks": [], "python": platform.python_version(),
               "accuracy_contract": {
                   "gate": args.accuracy_gate,
-                  "fp64_oracle": "native original per-sample recurrent module, same FP32 inputs/weights/caches/cotangents promoted to FP64; not FLA FP64 or independent model proof",
+                  "fp64_oracle": "native original per-sample recurrent module, same storage-rounded inputs/weights and FP32 caches/cotangents promoted to FP64; not FLA FP64 or independent model proof",
                   "fla": "real installed official FLA; agreement is separately reported, never assumed exact truth",
                   "budgets": {kind: {name: dict(zip(("atol","rtol"), tolerances(args,grad,oracle)))
                                      for name,grad in (("forward",False),("gradient",True))}
                               for kind,oracle in (("vs_fla",False),("vs_fp64",True))},
-                  "defaults": "same numeric tolerance defaults as the previous FLA check; independent fixed budgets, no sequence-length-dependent relaxation",
+                  "defaults": "FP32 budgets unchanged; separate explicit BF16 engineering budgets include storage quantization and are not validated accuracy guarantees; no sequence-length-dependent relaxation",
                   "invalid_data": "shape/device/nonfinite errors always block timing, including the FLA baseline",
                   "baseline": "finite FLA failing FP64 may be timed diagnostically; accuracy-qualified speedup is then null",
                   "preflight": "all variants/gradients/decode metrics saved before gate; oracle/validation outputs released before timing"},
@@ -143,7 +151,10 @@ def main(argv=None):
                   "cache": "policy/prewarm do not change GEMM or recurrence; no guaranteed L2 residency",
                   "window": "legacy variants use chunk_size; native_window_* use window_size; compare window_recurrent to window_wy to isolate WY",
                   "wy": "strict FP32 core; allow_tf32 affects shell GEMMs only; singleton decode always recurrent",
-                  "bf16": "not implemented; timed workloads are FP32, FP64 is untimed validation only"}}
+                  "bf16": "BF16 x/weights/loop output/tape; FP32 native projection outputs/core/state/cache/dW accumulation; BF16 leaf dW cast once per backward call",
+                  "matmul_precision": args.matmul_precision,
+                  "state_compute": "strict FP32 regardless of projection policy, including WY boundaries, state contractions and solve",
+                  "fla_bf16_rounding": "official BF16 QKV/readout plus BF16 linear outputs; native retains these internal arrays FP32, so internal rounding policies differ"}}
     try:
         missing = [name for name in ("torch", "fla") if importlib.util.find_spec(name) is None]
         if missing:
@@ -160,8 +171,9 @@ def main(argv=None):
             write_report(args.report, report)
             return 2
         torch.cuda.set_device(args.device)
-        torch.set_float32_matmul_precision("high" if args.allow_tf32 else "highest")
-        torch.backends.cuda.matmul.allow_tf32 = args.allow_tf32
+        torch_tf32 = args.allow_tf32 or args.matmul_precision == "tf32"
+        torch.set_float32_matmul_precision("high" if torch_tf32 else "highest")
+        torch.backends.cuda.matmul.allow_tf32 = torch_tf32
         torch.backends.cudnn.allow_tf32 = False
         try:
             load_extension()
@@ -173,21 +185,22 @@ def main(argv=None):
         report["configuration"] = asdict(cfg)
         report["environment"] = {"torch": torch.__version__, "torch_cuda": torch.version.cuda,
             "gpu": torch.cuda.get_device_name(), "capability": list(torch.cuda.get_device_capability()),
-            "fla": fla_metadata(), "torch_tf32": args.allow_tf32,
+            "fla": fla_metadata(dtype=args.dtype), "torch_tf32": torch_tf32,
             "fla_internal_precision": "FLA Triton kernels choose their own dot/solve precision; torch flags do not override it"}
         device = torch.device(args.device)
         rng = torch.Generator(device=device).manual_seed(args.seed)
-        base_params = make_flat_parameters(cfg, device=device, dtype=torch.float32, seed=args.seed)
+        storage_dtype = getattr(torch,args.dtype)
+        base_params = make_flat_parameters(cfg, device=device, dtype=storage_dtype, seed=args.seed)
         names = ["fla"] + args.variants
 
         def options(name):
             result = dict(gemm="cublas", parallel_recurrence=True, cache_weights=False,
                         prewarm_weights=False, stage_weights=False, overlap=False,
-                        allow_tf32=args.allow_tf32, recurrence="recurrent", wy_chunk_size=args.wy_chunk_size,
+                        allow_tf32=args.allow_tf32, matmul_precision=args.matmul_precision, recurrence="recurrent", wy_chunk_size=args.wy_chunk_size,
                         wy_min_tokens=args.wy_min_tokens, l2_fraction=args.l2_fraction,
                         l2_window_bytes=args.l2_window_bytes, l2_offset_bytes=args.l2_offset_bytes) | VARIANTS.get(name, {})
             if name == "oracle":
-                result.update(allow_tf32=False, recurrence="recurrent")
+                result.update(allow_tf32=False, matmul_precision="fp32", recurrence="recurrent")
             return result
 
         def scope(name, p):
@@ -220,22 +233,24 @@ def main(argv=None):
             return tensor_metrics(torch, actual, expected, atol, rtol, label=label)
 
         def collect(name, x, initial, dy, ds, need_grad):
-            dtype = torch.float64 if name == "oracle" else torch.float32
-            xx, pp, ii = (value.detach().to(dtype).clone().requires_grad_(need_grad)
-                          for value in (x, base_params, initial))
+            dtype = torch.float64 if name == "oracle" else storage_dtype
+            state_dtype = torch.float64 if name == "oracle" else torch.float32
+            xx, pp, ii = (value.detach().to(kind).clone().requires_grad_(need_grad)
+                          for value,kind in ((x,dtype),(base_params,dtype),(initial,state_dtype)))
             with scope(name, pp) as session:
                 with torch.set_grad_enabled(need_grad):
                     y, state = run(name, session, xx, pp, ii)
                     values = {"outputs": y.detach(), "cache": state.detach()}
                     if need_grad:
-                        grads = torch.autograd.grad((y, state), (xx, pp, ii), (dy.to(dtype), ds.to(dtype)))
+                        grads = torch.autograd.grad((y, state), (xx, pp, ii), (dy.to(dtype), ds.to(state_dtype)))
                         values.update(zip(("dx", "dparams", "dinitial"), (g.detach() for g in grads)))
             return values
 
         def collect_decode(name, prefix_cache, decode_x):
-            dtype = torch.float64 if name == "oracle" else torch.float32
-            pp, state, tokens = (value.detach().to(dtype).clone()
-                                 for value in (base_params, prefix_cache, decode_x))
+            dtype = torch.float64 if name == "oracle" else storage_dtype
+            state_dtype = torch.float64 if name == "oracle" else torch.float32
+            pp, state, tokens = (value.detach().to(kind).clone()
+                                 for value,kind in ((base_params,dtype),(prefix_cache,state_dtype),(decode_x,dtype)))
             with scope(name, pp) as session, torch.no_grad():
                 # Continue each implementation's OWN validated prefill cache.
                 # Reuse the untimed prefix result; do not repeat the FP64 prefix.
@@ -255,12 +270,12 @@ def main(argv=None):
             for length in args.lengths:
                 xshape = (length,cfg.dim) if batch_size == 1 else (batch_size,length,cfg.dim)
                 cshape = cache_shape(cfg) if batch_size == 1 else cache_shape(cfg,batch_size)
-                x = torch.randn(xshape, device=device, generator=rng, dtype=torch.float32)*.3
+                x = torch.randn(xshape, device=device, generator=rng, dtype=storage_dtype)*.3
                 initial = torch.zeros(cshape, device=device, dtype=torch.float32)
-                dy = torch.randn(x.shape, device=device, generator=rng, dtype=torch.float32)*.1
+                dy = torch.randn(x.shape, device=device, generator=rng, dtype=storage_dtype)*.1
                 ds = torch.randn(initial.shape, device=device, generator=rng, dtype=torch.float32)*.05
                 decode_shape = (args.decode_steps,cfg.dim) if batch_size == 1 else (batch_size,args.decode_steps,cfg.dim)
-                decode_x = torch.randn(decode_shape, device=device, generator=rng, dtype=torch.float32)*.3
+                decode_x = torch.randn(decode_shape, device=device, generator=rng, dtype=storage_dtype)*.3
                 token_axis = 0 if batch_size == 1 else 1
                 train_check = any(p in args.phases for p in ("backward", "forward_backward"))
                 preflight_start = time.perf_counter()
@@ -383,7 +398,7 @@ def main(argv=None):
                             stats = session.stats() if session is not None else None
                         median = statistics.median(wall)
                         tokens = batch_size*(args.decode_steps if phase == "decode" else length)
-                        row = {"variant": name, "phase": phase, "batch_size": batch_size, "length": length,
+                        row = {"variant": name, "phase": phase, "dtype": args.dtype, "state_dtype": "float32", "matmul_precision": args.matmul_precision if name!="fla" else "official", "batch_size": batch_size, "length": length,
                                "batch_tile": args.batch_tile,
                                "effective_batch_tile": None if name == "fla" else (1 if name == "native_batch_serial" else min(batch_size,args.batch_tile or batch_size)),
                                "total_tokens": tokens,
