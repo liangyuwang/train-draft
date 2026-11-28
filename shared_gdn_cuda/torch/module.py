@@ -1,14 +1,19 @@
-"""CUDA-only PyTorch autograd wrapper for the unchanged NVlabs GDN contract.
+"""CUDA PyTorch wrapper for the unchanged NVlabs GDN model contract.
 
-Build explicitly with ``python -m shared_gdn_cuda.torch.build``. Import/build
-never installs dependencies, and there is no CPU fallback for native_forward.
-The first binding synchronizes at its boundary; internal copy/compute overlap
-is optional. Higher-order derivatives, autocast and CUDA Graphs are unsupported.
+Build explicitly with ``python -m shared_gdn_cuda.torch.build``; no dependency is
+installed automatically. WeightCacheSession reuses a borrowed PyTorch stream,
+cuBLAS handle, transfer streams and scratch tensors. Its scope must include
+backward. One-shot calls synchronize on temporary-session teardown; scoped calls
+only join transfers onto the current stream. Higher-order gradients, autocast,
+concurrent use of one session and CUDA Graph capture are unsupported.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from functools import lru_cache
 import importlib
+import math
+import operator
 
 try:
     import torch
@@ -21,6 +26,11 @@ from shared_gdn.core import Config, make_parameters
 PARAMETER_ORDER = (
     "in_norm", "out_norm", "q", "k", "v", "gate", "out", "dt_proj", "beta",
     "beta_bias", "A_log", "D", "dt_bias", "conv_q", "conv_k", "conv_v",
+)
+_BACKEND_DEFAULTS = dict(
+    overlap=False, cache_weights=False, prewarm_weights=False, stage_weights=False,
+    gemm="cublas", parallel_recurrence=True, allow_tf32=False,
+    l2_fraction=0.5, l2_window_bytes=0, l2_offset_bytes=0,
 )
 
 
@@ -51,29 +61,136 @@ def pack_parameters(params, cfg):
 @lru_cache(maxsize=1)
 def load_extension():
     try:
-        return importlib.import_module("shared_gdn_cuda._C")
+        extension = importlib.import_module("shared_gdn_cuda._C")
     except ImportError as exc:
         raise RuntimeError(
             "Native CUDA extension is unavailable. On the GPU machine, run "
             "python -m shared_gdn_cuda.torch.build with existing PyTorch/CUDA/setuptools. "
             "No dependency is downloaded automatically."
         ) from exc
+    if getattr(extension, "binding_api_version", lambda: 0)() != 2:
+        raise RuntimeError(
+            "The installed native GDN extension is stale. Rebuild with "
+            "python -m shared_gdn_cuda.torch.build using existing dependencies."
+        )
+    return extension
 
 
 def _config(cfg):
     return [cfg.dim, cfg.heads, cfg.key_dim, cfg.value_dim, cfg.loops, cfg.conv_size]
 
 
+def _backend_options(values, base=None):
+    unknown = values.keys() - _BACKEND_DEFAULTS.keys()
+    if unknown:
+        raise TypeError("unknown backend options: " + ", ".join(sorted(unknown)))
+    options = dict(_BACKEND_DEFAULTS if base is None else base)
+    options.update((key, value) for key, value in values.items() if value is not None)
+    for key in ("overlap", "cache_weights", "prewarm_weights", "stage_weights",
+                "parallel_recurrence", "allow_tf32"):
+        options[key] = bool(options[key])
+    if options["gemm"] not in ("scalar", "tiled", "cublas"):
+        raise ValueError("gemm must be scalar, tiled or cublas")
+    if options["allow_tf32"] and options["gemm"] != "cublas":
+        raise ValueError("allow_tf32 requires gemm='cublas'")
+    options["l2_fraction"] = float(options["l2_fraction"])
+    if not math.isfinite(options["l2_fraction"]) or not 0 < options["l2_fraction"] <= 1:
+        raise ValueError("l2_fraction must be in (0, 1]")
+    for key in ("l2_window_bytes", "l2_offset_bytes"):
+        options[key] = operator.index(options[key])
+        if not 0 <= options[key] <= 2**63-1:
+            raise ValueError(key + " must be a nonnegative int64")
+    if options["l2_offset_bytes"] % 4:
+        raise ValueError("l2_offset_bytes must be 4-byte aligned")
+    return options
+
+
+def _parameter_version(params):
+    try:
+        return params._version
+    except RuntimeError:
+        # An inference tensor has no version counter. The backend then warms on
+        # every call, including after an in-place update inside inference_mode.
+        return -1
+
+
+class WeightCacheSession:
+    """Reuse one parameter allocation, execution stream and scratch pool.
+
+    Backend switches are independent: cache_weights sets the L2 access policy,
+    prewarm_weights launches real cache reads, stage_weights controls shared
+    staging, and gemm selects projections. None guarantees physical residency.
+    Unspecified native_forward options inherit this session's options. A session
+    is bound to the CUDA stream on which it is created; include its backward and
+    decode work in the scope. close() synchronizes once and restores L2 policy.
+    Normal optimizer updates invalidate prewarming via PyTorch's version counter.
+    """
+    def __init__(self, params, **options):
+        if (not params.is_cuda or params.ndim != 1 or not params.is_contiguous() or
+                params.dtype not in (torch.float32, torch.float64)):
+            raise ValueError("a weight session needs contiguous flat CUDA FP32/FP64 parameters")
+        self.options = _backend_options(options)
+        self.parameters = params  # retain allocation for the whole CUDA lifetime
+        self._closed = False
+        self._handle = load_extension().WeightSession(params, self.options)
+
+    @property
+    def closed(self):
+        return self._closed
+
+    def _native_handle(self, params, options):
+        if self._closed:
+            raise RuntimeError("weight session is closed; include backward inside the session context")
+        if options != self.options:
+            raise ValueError("backend options differ from this weight session")
+        if (params.device != self.parameters.device or params.dtype != self.parameters.dtype or
+                params.numel() != self.parameters.numel() or params.data_ptr() != self.parameters.data_ptr()):
+            raise ValueError("weight session belongs to a different parameter allocation/device/dtype")
+        return self._handle
+
+    def stats(self):
+        """Host metadata only; prewarmed_bytes counts enqueued reads, not cache hits."""
+        return dict(self._handle.stats())
+
+    def synchronize(self):
+        if self._closed:
+            raise RuntimeError("weight session is closed")
+        self._handle.synchronize()
+
+    def close(self):
+        if not self._closed:
+            self._handle.close()
+            self._closed = True
+
+    def __enter__(self):
+        if self._closed:
+            raise RuntimeError("weight session is closed")
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
+        return False
+
+
+def _session_handle(session, params, options):
+    if session is None:
+        return None
+    if not isinstance(session, WeightCacheSession):
+        raise TypeError("session must be a WeightCacheSession")
+    return session._native_handle(params, options)
+
+
 class _NativeGDN(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, params, initial, cfg, chunk_size, state_stride, overlap, cache_weights):
+    def forward(ctx, x, params, initial, cfg, chunk_size, state_stride, options, session):
+        handle = _session_handle(session, params, options)
         y, final, hidden, checkpoints = load_extension().forward(
             x, params, initial, _config(cfg), cfg.norm_epsilon,
-            chunk_size, state_stride, True, overlap, cache_weights)
-        # x/initial are saved too: normal PyTorch version checks catch in-place
-        # mutations between forward and backward, even though values were taped.
+            chunk_size, state_stride, True, options, _parameter_version(params), handle)
+        # Version checks cover original inputs even when values were taped. The
+        # retained session lets forward/backward share weights, handles and pools.
         ctx.save_for_backward(x, params, initial, hidden, checkpoints)
-        ctx.options = (cfg, chunk_size, state_stride, overlap, cache_weights)
+        ctx.options = (cfg, chunk_size, state_stride, options, session)
         ctx.set_materialize_grads(False)
         return y, final
 
@@ -81,29 +198,33 @@ class _NativeGDN(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, dy, dfinal):
         x, params, initial, hidden, checkpoints = ctx.saved_tensors
-        cfg, chunk_size, state_stride, overlap, cache_weights = ctx.options
+        cfg, chunk_size, state_stride, options, session = ctx.options
         if dy is None:
             dy = torch.zeros_like(x)
         if dfinal is None:
             dfinal = torch.zeros_like(initial)
         dx, dp, di = load_extension().backward(
             params, hidden, checkpoints, dy.contiguous(), dfinal.contiguous(),
-            _config(cfg), cfg.norm_epsilon, chunk_size, state_stride, overlap, cache_weights)
+            _config(cfg), cfg.norm_epsilon, chunk_size, state_stride,
+            options, _parameter_version(params), _session_handle(session, params, options))
         return (dx if ctx.needs_input_grad[0] else None,
                 dp if ctx.needs_input_grad[1] else None,
                 di if ctx.needs_input_grad[2] else None,
                 None, None, None, None, None)
 
 
-def native_forward(x, params, cfg, initial=None, *, chunk_size=64,
-                   state_stride=1, overlap=False, cache_weights=False):
-    """Return (output[N,D], cache[L,S]); gradients flow through both outputs.
+def native_forward(x, params, cfg, initial=None, *, chunk_size=64, state_stride=1,
+                   overlap=None, cache_weights=None, prewarm_weights=None,
+                   stage_weights=None, gemm=None, parallel_recurrence=None,
+                   allow_tf32=None, l2_fraction=None, l2_window_bytes=None,
+                   l2_offset_bytes=None, session=None):
+    """Return output[N,D] and per-loop cache[L,S], with gradients through both.
 
-    Initial caches are fixed-size chronological histories with left zero
-    padding. Each loop has its own matrix/conv state; weights are shared.
-    Use torch.no_grad()/inference_mode() for prefill/decode without a tape.
-    chunk_size=1 is one-token decode. Call repeatedly with the returned cache
-    to keep requests on device; this API never serializes tensor values to CPU.
+    Without a session, defaults are cuBLAS, parallel recurrence, strict FP32,
+    no overlap/cache/prewarm/staging, and an L2 budget fraction of 0.5. Backend
+    options left as None inherit an explicit session's settings. Each loop owns
+    its recurrent/conv state; weights are shared. no_grad()/inference_mode()
+    avoids a tape, and chunk_size=1 supports device-resident one-token decode.
     """
     if x.ndim != 2 or x.shape[1] != cfg.dim:
         raise ValueError("x must have shape [tokens, hidden_dim]")
@@ -113,36 +234,76 @@ def native_forward(x, params, cfg, initial=None, *, chunk_size=64,
         raise ValueError("params must be the canonical flat shared parameter tensor")
     if params.device != x.device or params.dtype != x.dtype:
         raise ValueError("params and x must have identical device/dtype")
-    if chunk_size < 1 or state_stride < 1:
-        raise ValueError("chunk_size and state_stride must be positive")
+    chunk_size, state_stride = operator.index(chunk_size), operator.index(state_stride)
+    if not 1 <= chunk_size <= 2**31-1 or not 1 <= state_stride <= 2**31-1:
+        raise ValueError("chunk_size and state_stride must be positive int32")
+    if session is not None and not isinstance(session, WeightCacheSession):
+        raise TypeError("session must be a WeightCacheSession")
+    options = _backend_options(dict(
+        overlap=overlap, cache_weights=cache_weights, prewarm_weights=prewarm_weights,
+        stage_weights=stage_weights, gemm=gemm, parallel_recurrence=parallel_recurrence,
+        allow_tf32=allow_tf32, l2_fraction=l2_fraction, l2_window_bytes=l2_window_bytes,
+        l2_offset_bytes=l2_offset_bytes), None if session is None else session.options)
     if initial is None:
         initial = torch.zeros(cache_shape(cfg), device=x.device, dtype=x.dtype)
     if tuple(initial.shape) != cache_shape(cfg) or initial.device != x.device or initial.dtype != x.dtype:
         raise ValueError("initial cache must match [loops, state_size], device and dtype")
     x, params, initial = x.contiguous(), params.contiguous(), initial.contiguous()
+    handle = _session_handle(session, params, options)
     if torch.is_grad_enabled() and any(t.requires_grad for t in (x, params, initial)):
-        return _NativeGDN.apply(x, params, initial, cfg, int(chunk_size), int(state_stride),
-                                bool(overlap), bool(cache_weights))
+        return _NativeGDN.apply(x, params, initial, cfg, chunk_size, state_stride, options, session)
     y, cache, _, _ = load_extension().forward(
         x, params, initial, _config(cfg), cfg.norm_epsilon,
-        int(chunk_size), int(state_stride), False, bool(overlap), bool(cache_weights))
+        chunk_size, state_stride, False, options, _parameter_version(params), handle)
     return y, cache
 
 
 class SharedGDN(torch.nn.Module):
-    """One Parameter object shared by all logical loops; cache is caller-owned."""
+    """Shared full hidden-state module; request caches remain caller-owned.
+
+    Cache policy and prewarming are enabled by default. For reuse across calls,
+    wrap prefill, loss.backward() and/or decode in ``with model.weight_cache():``.
+    A scope restores its L2 policy at exit; residency is always best effort.
+    """
     def __init__(self, cfg=None, *, device=None, dtype=None, seed=7,
-                 chunk_size=64, state_stride=1, overlap=False, cache_weights=False):
+                 chunk_size=64, state_stride=1, overlap=False, cache_weights=True,
+                 prewarm_weights=True, stage_weights=False, gemm="cublas",
+                 parallel_recurrence=True, allow_tf32=False, l2_fraction=0.5,
+                 l2_window_bytes=0, l2_offset_bytes=0):
         super().__init__()
         self.cfg = cfg or Config()
         self.weight = torch.nn.Parameter(make_flat_parameters(self.cfg, device, dtype, seed))
-        self.options = dict(chunk_size=chunk_size, state_stride=state_stride,
-                            overlap=overlap, cache_weights=cache_weights)
+        self.options = dict(chunk_size=chunk_size, state_stride=state_stride, **_backend_options(dict(
+            overlap=overlap, cache_weights=cache_weights, prewarm_weights=prewarm_weights,
+            stage_weights=stage_weights, gemm=gemm, parallel_recurrence=parallel_recurrence,
+            allow_tf32=allow_tf32, l2_fraction=l2_fraction, l2_window_bytes=l2_window_bytes,
+            l2_offset_bytes=l2_offset_bytes)))
+        self._weight_session = None
 
     def forward(self, x, initial=None, **options):
-        return native_forward(x, self.weight, self.cfg, initial, **(self.options | options))
+        options = self.options | options
+        options.setdefault("session", self._weight_session)
+        return native_forward(x, self.weight, self.cfg, initial, **options)
 
-    def decode(self, x, cache=None):
+    @contextmanager
+    def weight_cache(self, **options):
+        """Keep the same execution/cache scope through forward and backward."""
+        if self._weight_session is not None:
+            raise RuntimeError("a SharedGDN weight-cache scope is already active")
+        original_options = self.options
+        base = {key: original_options[key] for key in _BACKEND_DEFAULTS}
+        backend_options = _backend_options(options, base)
+        scope = WeightCacheSession(self.weight, **backend_options)
+        self._weight_session = scope
+        self.options = self.options | backend_options
+        try:
+            yield scope
+        finally:
+            self._weight_session = None
+            self.options = original_options
+            scope.close()
+
+    def decode(self, x, cache=None, **options):
         if x.shape[0] != 1:
             raise ValueError("decode expects exactly one token; batch requests are not implemented")
-        return self.forward(x, cache, chunk_size=1)
+        return self.forward(x, cache, **(options | {"chunk_size": 1}))

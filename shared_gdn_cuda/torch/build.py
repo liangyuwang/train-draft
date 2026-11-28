@@ -33,6 +33,7 @@ def main(argv=None):
             name="shared_gdn_cuda._C",
             sources=[str(root/"torch"/"binding.cpp"), str(root/"src"/"backend_cuda.cu"), str(root/"torch"/"rule_cuda.cu")],
             include_dirs=[str(root/"include")],
+            libraries=["cublas"],
             extra_compile_args={"cxx": options+["-std=c++17"],
                                 "nvcc": options+["-std=c++17", "-lineinfo"]},
         )],

@@ -15,11 +15,13 @@
     "nvcc": null,
     "nvidia-smi": null,
     "c++": "/usr/bin/c++",
-    "ninja": null
+    "ninja": null,
+    "ncu": null,
+    "nsys": null
   },
   "packages_installed": [],
-  "python_ast_files": 17,
-  "cli_help_checks_passed": 5,
+  "python_ast_files": 20,
+  "cli_help_checks_passed": 7,
   "cpu_native_build": true,
   "cpu_reference_cases_passed": 56,
   "cpu_max_errors": {
@@ -70,7 +72,7 @@
   "unavailable_behavior_probes": [
     {
       "command": [
-        "python3",
+        "/Library/Developer/CommandLineTools/usr/bin/python3",
         "-m",
         "shared_gdn_cuda.torch.build"
       ],
@@ -79,47 +81,69 @@
     },
     {
       "command": [
-        "python3",
+        "/Library/Developer/CommandLineTools/usr/bin/python3",
         "-m",
         "shared_gdn_cuda.torch.test_rule",
         "--report",
-        "reports/rule_accuracy_unavailable.json"
+        "reports/test_rule_unavailable.json"
       ],
       "exit_code": 2,
       "output": "UNAVAILABLE: Missing installed dependencies: torch, fla. Nothing installed."
     },
     {
       "command": [
-        "python3",
+        "/Library/Developer/CommandLineTools/usr/bin/python3",
         "-m",
         "shared_gdn_cuda.torch.test_accuracy",
         "--report",
-        "reports/attention_accuracy_unavailable.json"
+        "reports/test_accuracy_unavailable.json"
       ],
       "exit_code": 2,
       "output": "UNAVAILABLE: Missing installed dependencies: torch, fla. Nothing was installed."
     },
     {
       "command": [
-        "python3",
+        "/Library/Developer/CommandLineTools/usr/bin/python3",
+        "-m",
+        "shared_gdn_cuda.torch.test_weight_cache",
+        "--report",
+        "reports/test_weight_cache_unavailable.json"
+      ],
+      "exit_code": 2,
+      "output": "UNAVAILABLE: Missing installed dependencies: torch, fla; nothing installed"
+    },
+    {
+      "command": [
+        "/Library/Developer/CommandLineTools/usr/bin/python3",
         "-m",
         "shared_gdn_cuda.torch.benchmark_rule",
         "--report",
-        "reports/rule_speed_unavailable.json"
+        "reports/benchmark_rule_unavailable.json"
       ],
       "exit_code": 2,
       "output": "UNAVAILABLE: Missing installed dependencies: torch, fla. Nothing installed."
     },
     {
       "command": [
-        "python3",
+        "/Library/Developer/CommandLineTools/usr/bin/python3",
         "-m",
         "shared_gdn_cuda.torch.benchmark",
         "--report",
-        "reports/attention_speed_unavailable.json"
+        "reports/benchmark_unavailable.json"
       ],
       "exit_code": 2,
       "output": "Unavailable: missing torch, fla. Nothing installed; no GPU benchmark ran."
+    },
+    {
+      "command": [
+        "/Library/Developer/CommandLineTools/usr/bin/python3",
+        "-m",
+        "shared_gdn_cuda.torch.profile_cache",
+        "--report",
+        "reports/profile_cache_unavailable.json"
+      ],
+      "exit_code": 2,
+      "output": "{\n  \"status\": \"unavailable\",\n  \"gpu_executed\": false,\n  \"arguments\": {\n    \"phase\": \"prefill\",\n    \"length\": 2048,\n    \"decode_steps\": 8,\n    \"dim\": 128,\n    \"heads\": 2,\n    \"key_dim\": 64,\n    \"value_dim\": 96,\n    \"loops\": 4,\n    \"conv_size\": 4,\n    \"chunk_size\": 64,\n    \"state_stride\": 2,\n    \"dtype\": \"float32\",\n    \"warmup\": 3,\n    \"repeats\": 1,\n    \"gemm\": \"cublas\",\n    \"serial_recurrence\": false,\n    \"allow_tf32\": false,\n    \"cache_weights\": false,\n    \"prewarm_weights\": false,\n    \"stage_weights\": false,\n    \"overlap\": false,\n    \"l2_fraction\": 0.5,\n    \"l2_window_bytes\": 0,\n    \"l2_offset_bytes\": 0,\n    \"profile_setup\": false,\n    \"seed\": 2027,\n    \"device\": \"cuda:0\",\n    \"report\": \"reports/profile_cache_unavailable.json\"\n  },\n  \"ranges\": {\n    \"steady\": \"gdn_steady\",\n    \"optional_setup\": \"gdn_setup\"\n  },\n  \"contract\": {\n    \"input\": \"hidden states, shared flat parameters and per-loop matrix/convolution cache\",\n    \"prewarm\": \"once per unchanged parameter allocation/version; setup excluded from steady range\",\n    \"policy\": \"independent of GEMM, recurrence, staging and overlap; residency not guaranteed\",\n    \"backward\": \"fresh forward graph + synchronization outside each backward-only steady range\",\n    \"decode\": \"same prefilled prefix per repeat; token steps update the returned per-loop cache\",\n    \"precision\": \"FP32/FP64 only; TF32 is opt-in and can change rounding\",\n    \"timing\": \"instrumentation may perturb timings; use unprofiled benchmark.py for speed conclusions\",\n    \"memory\": \"HBM tape plus chunk recompute; no zero-HBM claim\"\n  },\n  \"missing_dependencies\": [\n    \"torch\",\n    \"shared_gdn_cuda._C\"\n  ],\n  \"reason\": \"Required local packages/extension missing. Nothing installed or built.\"\n}"
     },
     {
       "command": [
@@ -131,32 +155,66 @@
       "output": "nvcc is not installed. Nothing will be installed; GPU build was not performed."
     }
   ],
-  "limits": "Host math is verified; CUDA compilation, GPU rounding/synchronization and PyTorch/FLA integration require the real GPU machine.",
+  "limits": "Host math, workspace, planning, and extracted binding schedule checks only. CUDA/cuBLAS/PyTorch compilation, GPU rounding and async allocator/stream correctness, official FLA accuracy, physical cache residency, DRAM traffic and speed remain unverified locally.",
   "source_sha256": {
     "shared_gdn_cuda/__init__.py": "d290cb0416da7ebcbbab0e6f54082dc3c4a73f1410b00b24d9cccf225c0b3f60",
-    "shared_gdn_cuda/build.sh": "91da2cd72ccb811484f6ddcef16d43e699c8618e962475cb5172dd69ad2b9593",
-    "shared_gdn_cuda/include/gdn_backend.hpp": "16be22a2430e7b878570531e61f4d0d37ff8dfaaaea851915b1f7e0319a95fc0",
-    "shared_gdn_cuda/include/gdn_math.hpp": "c6f18b5d735be8893201f75e1e56fc401b877bcf9c9fd3029eca8df9e0f73cda",
+    "shared_gdn_cuda/build.sh": "929bbb67e0fa28791606bc9aca9460f7c9a3d4274ef7e76a771f8a1f2bae20ed",
+    "shared_gdn_cuda/include/gdn_backend.hpp": "d34581da5953ebbffb6aee1590fb7065ab4d6205f8831ae53aa3f2c27e6bb14f",
+    "shared_gdn_cuda/include/gdn_cache_plan.hpp": "4bc26ac067a21f00aabd8864c368ad4107f061bb0ff1236c194e8f319c6e537d",
+    "shared_gdn_cuda/include/gdn_cuda_compute.cuh": "169275abf6bf30d2e134eb01609cdc5ada8f8e9c87e3b43efcbe3a6130d9527e",
+    "shared_gdn_cuda/include/gdn_math.hpp": "31ee44ad9589cbb9ac1637d26b5a88a28e3fd375a53e35e62cd2d81c614a5f99",
     "shared_gdn_cuda/include/gdn_rule_torch.hpp": "94bb2f81b2a00f4bb982915484302be007d7340a71cb32d0eaca68b62a8a4a45",
-    "shared_gdn_cuda/include/gdn_runtime.hpp": "8d35ed2e36c50333bb21a3daae542f94af088f963546d654145be4fd6c155755",
-    "shared_gdn_cuda/include/gdn_types.hpp": "5d022a3dc428526c3dc65b6351a5b475b5f31f7c5236842e483efab9a7c5e1a9",
+    "shared_gdn_cuda/include/gdn_runtime.hpp": "1e3054a7a3ea1e2dbe8e878d3e3a9767239f7b2bb5125fa8570ae3ad4efddd89",
+    "shared_gdn_cuda/include/gdn_types.hpp": "b311547bb71d34a86b9818a162e2c8d68881c30da14730efa1106be78114099f",
     "shared_gdn_cuda/make_case.py": "aa9d4d2a64c2affe805483dccb27a793cd28dbeaf3f0d009479828044ec07920",
-    "shared_gdn_cuda/src/backend_cpu.cpp": "fb571bd1fdd875022695790b55efbc169c74f4259e23980eab0bbfbaa6b1cd94",
-    "shared_gdn_cuda/src/backend_cuda.cu": "b19ab0e528ac3ba739798a4deb07552a8c80cad400f1f9c6d376688ce980e660",
-    "shared_gdn_cuda/src/main.cpp": "9694842e6ee54914886276beaf9c4d7d34bc18bfc4888e939771c05f25c4b9e2",
+    "shared_gdn_cuda/src/backend_cpu.cpp": "693b624d72db5081561674802fbbe624426caa4b5eaa76929ec1d3214d6e5603",
+    "shared_gdn_cuda/src/backend_cuda.cu": "3648790bc68584ac0013c529663b1b302f16dc7123d3b9c1988e27dfc2d3da5c",
+    "shared_gdn_cuda/src/main.cpp": "3728020fb25000225fbffcabb2bd0872280c88796cb6a1d18356401d749126c8",
+    "shared_gdn_cuda/tests/cache_plan_test.cpp": "8382ca1f67d676536a01e6d515837f12f12c4b96a2ec0ec1648f4e990cc7e40e",
+    "shared_gdn_cuda/tests/compact_forward_check.cpp": "51a7909b2086382d890dda4ae2dfa182d2e998d34d84326d6e629e3ab7701e40",
     "shared_gdn_cuda/tests/math_gradcheck.cpp": "ffbf450f4b6ecab7ebfb0ad1e966be403ef97a3af39ae072b5995ca2199d16b5",
     "shared_gdn_cuda/tests/rule_gradcheck.cpp": "2a5fbdcb01f3fd597318a8266f4d7d44697beabba6949de4bc24fb6184312ce8",
     "shared_gdn_cuda/torch/__init__.py": "6ba291f89edb0aa031ee7a3b6bb85bd863aafad9ebe7e12096764538cff96a5f",
-    "shared_gdn_cuda/torch/benchmark.py": "3f521f2a4fb3fbe44abe0f4cbc3152b5e9d662a5f939d3bf158efe51466df6b2",
+    "shared_gdn_cuda/torch/benchmark.py": "f1b539c2b1ae1ac5aea4dd9af0dc0ba076bd73dea6444f548bfad78d67d3988d",
     "shared_gdn_cuda/torch/benchmark_rule.py": "b116188bd026b15ebc51c3f168ae467c63ec9f35a59a1f76f2c635047c74ade6",
-    "shared_gdn_cuda/torch/binding.cpp": "3fe5e70fb9ab46ffba6c8f9500a23da4a33c241aeb5fda60b6746f268ef95f32",
-    "shared_gdn_cuda/torch/build.py": "ac483bc71bb0222b398fd18b02df30d96c8356c77ff87c28094c4ba09066d417",
+    "shared_gdn_cuda/torch/binding.cpp": "c3e74e3e231395a47147ecb71ac66eae612c952d28e5cd7d7a5b1d17a9d8a766",
+    "shared_gdn_cuda/torch/build.py": "78179aed8f894c17be239fd02a12aa71a3b55f671621e5f1bf63d9cdeda3fcb0",
     "shared_gdn_cuda/torch/fla_reference.py": "e5eb37044464e06ba8a68644a5a7594d82e8c6936d0634b887a82f09c9f68f80",
-    "shared_gdn_cuda/torch/module.py": "429a970794f5af8e6bab62e679acec99325eaa707377cd62c878176133d22561",
+    "shared_gdn_cuda/torch/module.py": "e3a9eb9cb2b337341a86c24d7de645275434fbed43ffa9e32b5dd41068a3b304",
+    "shared_gdn_cuda/torch/profile_cache.py": "5e6733fb020f9eebef5d55e399150a04adedefeeb45b9819228d6dfd6e237fdb",
     "shared_gdn_cuda/torch/rule.py": "2044189408ee442cb032555e839af0819a27bee2880bed7b305e480e4fad2a37",
     "shared_gdn_cuda/torch/rule_cuda.cu": "55292e9301cc57d974a7617c29958d03402849ca07c310a609b6b556439c793a",
-    "shared_gdn_cuda/torch/test_accuracy.py": "5ccf467e7e87437959f8e801de1f168df891dc71388566ed5a446d6b06a2b1a4",
+    "shared_gdn_cuda/torch/test_accuracy.py": "47013d1bb2a24e3c4ee045ce14723027c3e9132ef76475ddc7a9c13bcaf761e0",
     "shared_gdn_cuda/torch/test_rule.py": "d41ca8610da1e0f6404c52fa03396bcdc919b8ec6befe313c6257769beb92dc8",
-    "shared_gdn_cuda/verify.py": "83484a2d8c6c0c2c7f80cbad6e7305438b5562958e1a42fb3d356ec8e07c9113"
+    "shared_gdn_cuda/torch/test_weight_cache.py": "b3ad9321b7385479baba2cf1a1dc0117d134c2beffd0d0d1abaa16a432fd355c",
+    "shared_gdn_cuda/verify.py": "9ff17eae205ba106fc7ff7d9275d0c6f548dfaacaae20dcd0d96f90e35c9d24b",
+    "tests/check_binding_schedule.py": "6750035d977846a4a76d73a69bab48a1a6ee7c21d4fd079d38eb677d05a104fc",
+    "tests/fixtures/binding_schedule_adapter.cpp": "11eebc9c7c40e040b74c0caeda1fafdcadfe1b6d48a66e2d1f5f4e83dff04433"
+  },
+  "validated_at_utc": "2026-11-28T11:25:28.221848+00:00",
+  "invalid_option_probes_passed": 3,
+  "compact_workspace_check": {
+    "asan_ubsan_passed": true,
+    "cases": 84,
+    "exact_compared_values": 453264,
+    "example_full_bytes": 34195968,
+    "example_compact_bytes": 4420608
+  },
+  "cache_plan_check": {
+    "asan_ubsan_passed": true,
+    "checks": 23
+  },
+  "binding_schedule_check": {
+    "command": "python3 tests/check_binding_schedule.py",
+    "asan_ubsan_passed": true,
+    "cases": 1152,
+    "exact_compared_doubles": 867456,
+    "source": "dynamically extracted actual forward_typed/backward_typed functions with host Tensor adapter",
+    "does_not_validate": [
+      "PyTorch extension compilation",
+      "CUDA streams/events",
+      "PyTorch allocator behavior",
+      "GPU kernels or accuracy"
+    ]
   }
 }

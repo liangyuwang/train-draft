@@ -3,8 +3,30 @@
 #include "gdn_types.hpp"
 #include <cstddef>
 #include <memory>
+#include <cstdint>
+#include <string>
 
 namespace gdn {
+
+enum class GemmMode { Scalar, Tiled, Cublas };
+struct BackendOptions {
+    bool overlap=false, cache_weights=false, prewarm_weights=false;
+    bool stage_weights=false, parallel_recurrence=true, allow_tf32=false;
+    GemmMode gemm=GemmMode::Cublas;
+    double l2_fraction=0.5;
+    std::size_t l2_window_bytes=0, l2_offset_bytes=0;
+};
+struct WeightCacheStats {
+    std::size_t total_bytes=0, offset_bytes=0, window_bytes=0;
+    std::size_t l2_budget_bytes=0, persisting_bytes=0, prewarmed_bytes=0;
+    std::uint64_t prewarm_launches=0, prepare_calls=0, version=0;
+    std::uint64_t parallel_forward_launches=0, parallel_backward_launches=0;
+    std::uint64_t recurrence_fallbacks=0, cublas_phase_calls=0;
+    bool policy_supported=false, policy_active=false, full_coverage=false;
+    bool prewarm_enabled=false;
+    std::string reason;
+};
+
 
 // All pointers returned by allocate() belong to the backend. Host code may add
 // offsets, but must use upload/download to access their contents. Operations
@@ -22,7 +44,7 @@ public:
 
     virtual void forward(const Config&, int tokens, const T* parameters,
                          const T* input, const T* initial_state, T* workspace,
-                         T* output, T* final_state) = 0;
+                         T* output, T* final_state, bool save_intermediates=true) = 0;
     // workspace must contain forward intermediates for this exact input/state.
     // Parameter gradients accumulate; input/state gradients are overwritten.
     virtual void backward(const Config&, int tokens, const T* parameters,
@@ -43,13 +65,26 @@ public:
     virtual void prefetch(T* dst, const T* src, std::size_t count, int slot) = 0;
     virtual void wait_prefetch(int slot) = 0;
 
-    // Optional L2 persistence preference, never a residency guarantee.
-    virtual void prefer_weights(const T* parameters, std::size_t count) = 0;
+    // If prewarm is enabled, enqueue a real weight read on the compute stream
+    // once per pointer/size/version. Call after initialization, before loops.
+    virtual void prepare_weights(const T* parameters, std::size_t count,
+                                 std::uint64_t version=0) = 0;
+    virtual WeightCacheStats cache_stats() const = 0;
+    // Compatibility for the standalone runtime; this now prepares, not merely
+    // suggests persistence. New callers should use the explicit method above.
+    void prefer_weights(const T* parameters, std::size_t count) {
+        prepare_weights(parameters,count,0);
+    }
+    // Join copy completion onto compute, without blocking the host. Borrowed
+    // PyTorch streams use this before returning allocator-owned tensors.
+    virtual void finish_transfers() = 0;
     virtual void synchronize() = 0;
 };
 
 template <class T> std::unique_ptr<Backend<T>> make_cpu_backend();
 template <class T>
-std::unique_ptr<Backend<T>> make_cuda_backend(bool overlap, bool cache_weights);
+std::unique_ptr<Backend<T>> make_cuda_backend(const BackendOptions& options,
+                                             void* compute_stream=nullptr,
+                                             bool borrow_compute=false);
 
 } // namespace gdn

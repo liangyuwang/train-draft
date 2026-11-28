@@ -51,6 +51,8 @@ struct StateLayout {
 
 // One bounded sequence chunk. Forward tape and analytic-adjoint scratch share
 // this allocation; every field is initialized by its owning phase/job.
+// Forward-only mode keeps two state slots and omits all adjoint allocations.
+// Full token-state tape is needed only immediately before a local backward.
 struct WorkspaceLayout {
   std::size_t z, raw_q, raw_k, raw_v, gate, dt, beta_logit;
   std::size_t pre_q, pre_k, pre_v, q, k, v, alpha, beta;
@@ -58,7 +60,7 @@ struct WorkspaceLayout {
   std::size_t d_mixed, d_readout, d_gate, d_q, d_k, d_v, d_alpha, d_beta;
   std::size_t d_dt, d_beta_logit, d_A_log, d_pre_q, d_pre_k, d_pre_v;
   std::size_t d_raw_q, d_raw_k, d_raw_v, d_z, d_state, d_error, total;
-  GDN_HD WorkspaceLayout(const Config& c, std::size_t n) {
+  GDN_HD WorkspaceLayout(const Config& c, std::size_t n, bool save_intermediates=true) {
     const std::size_t qn=c.q_width(), vn=c.v_width(), hn=n*c.heads;
     const std::size_t sn=qn*c.value_dim;
     std::size_t o=0;
@@ -68,9 +70,12 @@ struct WorkspaceLayout {
     GDN_FIELD(beta_logit,hn); GDN_FIELD(pre_q,n*qn); GDN_FIELD(pre_k,n*qn);
     GDN_FIELD(pre_v,n*vn); GDN_FIELD(q,n*qn); GDN_FIELD(k,n*qn);
     GDN_FIELD(v,n*vn); GDN_FIELD(alpha,hn); GDN_FIELD(beta,hn);
-    GDN_FIELD(states,(n+1)*sn); GDN_FIELD(error,n*vn);
+    GDN_FIELD(states,(save_intermediates?n+1:2)*sn);
+    GDN_FIELD(error,save_intermediates?n*vn:0);
     GDN_FIELD(readout,n*vn); GDN_FIELD(mixed,n*vn);
     GDN_FIELD(inv_x,n); GDN_FIELD(inv_q,hn); GDN_FIELD(inv_k,hn); GDN_FIELD(inv_r,hn);
+#undef GDN_FIELD
+#define GDN_FIELD(name, count) name=o; o+=(save_intermediates?(count):0)
     GDN_FIELD(d_mixed,n*vn); GDN_FIELD(d_readout,n*vn); GDN_FIELD(d_gate,n*vn);
     GDN_FIELD(d_q,n*qn); GDN_FIELD(d_k,n*qn); GDN_FIELD(d_v,n*vn);
     GDN_FIELD(d_alpha,hn); GDN_FIELD(d_beta,hn); GDN_FIELD(d_dt,hn);

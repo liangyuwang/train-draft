@@ -40,8 +40,9 @@ template<class T> GDN_HD inline T history_value(
 
 template<class T> GDN_HD inline void forward_job(
     int phase, std::size_t job, const Config& c, std::size_t n,
-    const T* p, const T* x, const T* si, T* w, T* y, T* so) {
-  const ParamLayout a(c); const StateLayout s(c); const WorkspaceLayout b(c,n);
+    const T* p, const T* x, const T* si, T* w, T* y, T* so,
+    bool save_intermediates=true) {
+  const ParamLayout a(c); const StateLayout s(c); const WorkspaceLayout b(c,n,save_intermediates);
   const std::size_t qn=c.q_width(), vn=c.v_width(), sn=qn*c.value_dim;
   const std::size_t d=c.dim, hcount=c.heads, kd=c.key_dim, vd=c.value_dim;
   const int history=c.conv_size-1;
@@ -102,24 +103,26 @@ template<class T> GDN_HD inline void forward_job(
     const std::size_t h=job, hs=h*kd*vd;
     for (std::size_t i=0;i<kd*vd;++i) w[b.states+hs+i]=si?si[hs+i]:T(0);
     for (std::size_t t=0;t<n;++t) {
+      const std::size_t previous=save_intermediates?t:t%2;
+      const std::size_t next=save_intermediates?t+1:(t+1)%2;
       const T alpha=w[b.alpha+t*hcount+h], beta=w[b.beta+t*hcount+h];
       for (std::size_t j=0;j<vd;++j) {
         T pred=0;
         for (std::size_t i=0;i<kd;++i)
-          pred+=w[b.k+t*qn+h*kd+i]*w[b.states+t*sn+hs+i*vd+j];
+          pred+=w[b.k+t*qn+h*kd+i]*w[b.states+previous*sn+hs+i*vd+j];
         const T e=w[b.v+t*vn+h*vd+j]-alpha*pred;
-        w[b.error+t*vn+h*vd+j]=e;
+        if (save_intermediates) w[b.error+t*vn+h*vd+j]=e;
         T r=0;
         for (std::size_t i=0;i<kd;++i) {
-          const T value=alpha*w[b.states+t*sn+hs+i*vd+j]
+          const T value=alpha*w[b.states+previous*sn+hs+i*vd+j]
             +beta*w[b.k+t*qn+h*kd+i]*e;
-          w[b.states+(t+1)*sn+hs+i*vd+j]=value;
+          w[b.states+next*sn+hs+i*vd+j]=value;
           r+=w[b.q+t*qn+h*kd+i]*value;
         }
         w[b.readout+t*vn+h*vd+j]=r;
       }
     }
-    if (so) for (std::size_t i=0;i<kd*vd;++i) so[hs+i]=w[b.states+n*sn+hs+i];
+    if (so) for (std::size_t i=0;i<kd*vd;++i) so[hs+i]=w[b.states+(save_intermediates?n:n%2)*sn+hs+i];
   } else if (phase == 5) {
     const std::size_t t=job/hcount, h=job%hcount;
     T sum=0;

@@ -1,16 +1,12 @@
 # train-draft：共享权重 GDN CUDA 实验
 
-`dev-shared-attn` 分支包含 RTX 5090 / SM120 的 CUDA C++ 实现、PyTorch autograd binding，以及**实际调用官方 FLA**的精度和速度对比。没有自动安装或下载依赖的步骤。
+`dev-shared-attn` 提供完整 hidden-state GDN 模块的 CUDA C++/PyTorch 实现，以及**实际调用官方 FLA**的同权重、同输入精度和速度对比。所有 loops 使用同一个 `model.weight`；不是只接收 Q/K/V 的核心算子演示。目标 RTX 5090 / SM120，也可为 H100/H200 的 SM90、B200 的 SM100 编译。
 
-本机只有 Apple Silicon C++/Python 环境：CPU 数学检查已运行，CUDA/PyTorch/FLA 的编译、GPU 精度与性能尚未验证。`reports/local_validation.json` 记录实际执行边界；不要把 CPU 结果当成 GPU 验收。
+本机只有 Apple Silicon C++/Python 环境。CPU 数学、状态布局和容量规划已验证；CUDA 编译、PyTorch/FLA 集成、GPU 精度和速度尚未验证。实际检查记录见 `reports/local_validation.json`。构建和测试不自动安装任何依赖。
 
-## 以官方 FLA GDN 算子为数学规范
+## 数学合同与官方基线
 
-低层接口直接对齐 `fla.ops.gated_delta_rule`，支持如下分支：
-
-- Q/K `[B,T,H,K]`，V `[B,T,H,V]`，`g`/`beta` `[B,T,H]`，状态 `[B,H,K,V]`。
-- `g` 已是 log-decay，`beta` 已激活；Q/K 原样传入，`use_qk_l2norm_in_kernel=False`。
-- 先衰减状态，再作 delta 更新，最后按 `scale` 读出：
+核心对齐 `fla.ops.gated_delta_rule`：Q/K `[B,T,H,K]`、V `[B,T,H,V]`、已激活的 beta 与 log-decay g `[B,T,H]`、key-major 状态 `[B,H,K,V]`。Q/K 原样传入算子，`use_qk_l2norm_in_kernel=False`，无 input gate、负特征值 gate、GVA 或 packed sequences：
 
 ```text
 D_t = exp(g_t) * S_(t-1)
@@ -19,37 +15,35 @@ S_t = D_t + beta_t * k_t * e_t^T
 o_t = scale * q_t^T S_t
 ```
 
-保留完整初始/最终状态梯度。固定 key-major 状态布局，不使用 input gate、负特征值 gate 扩展、GVA 或 packed sequences。分块只改变执行/保存/重算，不在切点重置状态。FLA 使用 chunk/WY 算法；本实现当前使用递推基线，两者实数数学相同，浮点运算次序不同，不要求逐位一致。
+完整模块保留 pre-RMSNorm → QKV 投影 → causal shortconv+SiLU → Q/K L2 → GDN → 输出 RMSNorm/SiLU gate/O projection → residual。所有 loops 共享权重，各轮拥有独立 recurrent/conv cache。分块不重置状态，不截断 BPTT；完整历史可改变每一轮的 Q/K/门控。没有修改模型结构、添加 RoPE 或近似历史补偿。
 
-完整 attention 保留此前的模型合同：pre-RMSNorm、QKV 投影、causal shortconv+SiLU、Q/K L2、上述 GDN 算子、输出 RMSNorm/SiLU gate/O projection 和 residual。所有 loops 共享参数，每轮 cache 独立。外层模型有 beta bias，而当前 `fla.layers.GatedDeltaNet` 的对应投影不带 bias；因此完整模块对比明确采用“**官方 FLA 算子 + 相同外围模型计算**”，不会通过删除 bias 改模型来凑一致。
+外围模型保留 NVlabs 参数合同（包括 beta bias）；当前 FLA 完整层的对应投影没有该 bias，因此完整模块的标准基线是“**官方 FLA GDN 算子 + 相同外围计算**”，不声称直接等于未经修改的 `fla.layers.GatedDeltaNet`。核心另有直接算子对照。FLA 使用 chunk/WY，本实现使用递推；实数数学相同，浮点归约次序不同。
 
-主精度和速度基线都是真实官方 FLA，不是本仓库的标量 reference。运行报告记录实际安装的 FLA 版本、源码 SHA256、可获得的 Git SHA、算子签名、dtype 与精度策略。调研时的 upstream commit 单独标注，不冒充你的安装版本。
+报告记录实际安装的 FLA 版本、源码 hash、可获得的 Git SHA、算子签名和精度策略。`shared_gdn/` 标准库参考及冻结 fixture 只用于本机数学排错，不充当 FLA 速度基线。
 
-## GPU 机器：构建与验收
+## GPU 构建与验收
 
-使用机器上已有的 CUDA Toolkit（能编译 `sm_120`，至少 CUDA 12.8）、兼容的 CUDA PyTorch、setuptools，以及官方 [flash-linear-attention](https://github.com/fla-org/flash-linear-attention)。扩展构建不需要 ninja，不执行 pip。当前主对比为 FP32；native 额外支持 FP64 数学检查，尚未实现 BF16/Tensor Core。
-
-在仓库根目录运行：
+使用已安装的 CUDA Toolkit、兼容的 CUDA PyTorch、setuptools 和官方 [FLA](https://github.com/fla-org/flash-linear-attention)。RTX 5090 需要支持 SM120 的工具链（CUDA 12.8 起）；不执行 pip，不需要 ninja。旧扩展需要重编译，本版 binding ABI 为 2。
 
 ```bash
 python -m shared_gdn_cuda.torch.build --arch 12.0
+# H100/H200: --arch 9.0；B200: --arch 10.0
 
-# 第一层：无 projection/norm/conv 的直接算子精度
 python -m shared_gdn_cuda.torch.test_rule --report reports/rule_accuracy.json
-
-# 第二层：共享 loops 的完整模块、状态与反向精度
 python -m shared_gdn_cuda.torch.test_accuracy --report reports/attention_accuracy.json
-
-# 分别测核心算子和完整模块；预热与编译不计入速度
-python -m shared_gdn_cuda.torch.benchmark_rule --report reports/rule_speed.json
+python -m shared_gdn_cuda.torch.test_weight_cache --report reports/cache_accuracy.json
 python -m shared_gdn_cuda.torch.benchmark --report reports/attention_speed.json
+
+# 显式启用 TF32，并再次做精度对照；不自动放宽容差
+python -m shared_gdn_cuda.torch.test_weight_cache --allow-tf32 --report reports/cache_tf32_accuracy.json
+python -m shared_gdn_cuda.torch.benchmark --allow-tf32 --report reports/attention_tf32_speed.json
 ```
 
-精度测试包含同权重/输入/状态、非零初末状态伴随量、各输入与共享参数梯度、切分透明、跨调用 cache 反向、prefill/decode 续接和长上下文。缺失环境时写 `unavailable` 并以2退出；数值或执行失败以1退出，不偷偷切换到 CPU 或其他 recurrence。旧 FLA 若没有需要的初末状态梯度，测试会明确失败，不用 detach 绕过。
+主对比为 FP32。默认 cuBLAS 使用 `CUBLAS_COMPUTE_32F_PEDANTIC`，`allow_tf32=True` 才请求 Tensor Core 可用的 TF32 路径；实际是否选择 Tensor Core 需要 profiler 确认。TF32 对比同时设置 PyTorch 外围 GEMM 的 TF32 策略，但 FLA Triton 内部 dot/solve 精度由其实现决定。没有逐位一致承诺。原生 FP64 可作数学排错；BF16 路径尚未实现。
 
-FLA 的 fused-recurrent backward 在调研版本中未实现，decode 对比限定推理；训练/反向使用官方 chunk 算子。FP32 的 FLA Triton 内部可能使用 TF32 dot/solve，PyTorch 的 TF32 开关不能控制所有 Triton 指令。容差与实际误差都记录在报告中。
+精度测试覆盖共享参数梯度、非零初末状态梯度、切分透明、跨调用反向、prefill/decode 续接、长上下文，以及独立缓存/计算开关、权重更新后的重新预热、会话与 stream 生命周期。缺依赖写 `unavailable` 并以 2 退出；计算/数值失败以 1 退出。不会安装包、退回 CPU、detach 状态梯度或静默放宽容差。FLA fused-recurrent 用于推理 decode，反向对照使用 chunk 算子。
 
-## PyTorch 用法
+## 完整模块与跨调用复用
 
 ```python
 import torch
@@ -57,49 +51,72 @@ from shared_gdn_cuda.torch.module import Config, SharedGDN
 
 cfg = Config(dim=128, heads=2, key_dim=64, value_dim=96, loops=4)
 model = SharedGDN(cfg, device="cuda", dtype=torch.float32,
-                  chunk_size=64, state_stride=2,
-                  cache_weights=True, overlap=True)
+                  chunk_size=64, state_stride=2)
 x = torch.randn(256, cfg.dim, device="cuda", requires_grad=True)
-y, state = model(x)
-y.square().mean().backward()  # model.weight.grad 为所有 loops 的累计梯度
 
-with torch.inference_mode():
+# scope 覆盖 backward：共享 stream、cuBLAS handle、scratch 和权重缓存策略
+with model.weight_cache() as scope:
+    y, cache = model(x)
+    y.square().mean().backward()
+    print(scope.stats())
+# model.weight.grad 是所有 loops 的累计梯度
+
+with model.weight_cache(), torch.no_grad():
     y, cache = model(x.detach())
-    next_y, cache = model.decode(torch.randn(1, cfg.dim, device="cuda"), cache)
+    for _ in range(8):
+        token = torch.randn(1, cfg.dim, device="cuda")
+        y, cache = model.decode(token, cache)
 ```
 
-独立核心算子：
+`SharedGDN` 默认启用 cache policy 和显式 prewarm。函数 `native_forward` 默认关闭二者，便于建立基线；也可显式使用 `WeightCacheSession(params, **options)`。省略的函数后端选项继承 session 设置。训练输出和检查点由各自 autograd 图持有，不复用为下一次调用的 scratch。
 
-```python
-from shared_gdn_cuda.torch.rule import native_rule
-# q/k/v/g/beta/initial 均是同设备 FP32 张量；支持初始/最终状态的 autograd。
-o, final_state = native_rule(q, k, v, g, beta, initial,
-                             scale=q.shape[-1] ** -0.5, chunk_size=64)
-```
+会话绑定参数 allocation、dtype、device 和创建时的 PyTorch current stream。作用域须包含 backward；关闭后再反向会报错。正常 optimizer 原地更新通过张量 version 检测，下次使用重新预热；不要用绕过 version 的 `.data` 修改。无 version 的 inference tensor 每次调用都预热。更新权重后历史 cache 不再对应新模型，需要重新 prefill。
 
-参数更新后旧 cache 不再对应新模型的历史，应重新 prefill。完整模块当前一次一条序列 `[T,D]`；低层算子支持 batch。两者只支持一阶反向，不支持 autocast 或 CUDA Graph capture。
+会话内正常调用不做入口/出口 host synchronize；通过 events 将 copy stream 接回 compute stream。退出时同步并恢复旧 L2 policy/set-aside。临时单次调用仍有销毁同步成本。当前不支持一个会话并发使用、跨 stream 调度、CUDA Graph capture、autocast 或高阶反向；完整模块输入为单序列 `[T,D]`，独立核心支持 batch。
 
-## 保存、重算、片上复用与计时范围
+## 独立开关与容量边界
 
-完整模块按 chunk→loop 前向，逆 chunk→逆 loop 反向。训练保存 hidden 边界与稀疏 recurrent/conv 检查点，内部 QKV/gates/逐 token state 按块重算，不截断 BPTT。长序列仍需 O(loops × sequence × hidden) 的训练边界存储；局部工作区随 chunk 容量而非整段长度增长。
+| 开关 | 控制内容 |
+| --- | --- |
+| `gemm="cublas"` | QKV/gates/O、反向输入梯度和矩阵 dW；不读取缓存开关 |
+| `parallel_recurrence=True` | 每 head 一个协作 CTA；shared memory 保存活跃 S/dS；容量不足显式计数并退回标量路径 |
+| `cache_weights=True` | 设置 bounded L2 persisting access-policy window；不切换 GEMM |
+| `prewarm_weights=True` | 首次 loop 前用真实 `ld.global.cg` 读取选定权重窗口；不修改参数 |
+| `stage_weights=True` | 小于等于 8 KiB 的参数在标量 phase kernel 内暂存 shared；不改变矩阵实现 |
+| `overlap=True` | 双 copy/compute stream 的 D2D checkpoint/prefetch；默认关闭 |
+| `allow_tf32=True` | 仅 cuBLAS 的显式计算精度选项；与缓存无关 |
+| `l2_fraction/window_bytes/offset_bytes` | 容量预算、可选窗口大小和起始偏移；Python 名为 `l2_fraction`、`l2_window_bytes`、`l2_offset_bytes` |
 
-- `cache_weights=True`：可选 L2 偏好；小参数集每 CTA 载入 shared memory，大投影/dW 使用16×16 shared-memory tiles。dW 对 token 在局部累计后写回，共用一份跨轮参数梯度缓冲。没有宣称整个 W/dW 跨所有 loops 常驻 SRAM。
-- `overlap=True`：双 stream 的设备 global-memory D2D checkpoint/预取，事件保护缓冲复用。这不是 CPU offload，也不是 TMA global→shared，可能增加显存流量。
-- L2 策略退出时恢复旧 set-aside/普通优先级，防止影响后续 FLA 基线；这是 context-wide API，不适合与外部策略修改并发运行，基准按单线程执行。
-- 完整模块 binding 在入口/出口同步，换取首版明确的 allocator/stream 生命周期；低层 rule 在 PyTorch current stream 上异步调度。两者性能结果分开报告。
-- 当前 recurrence 每个 batch/head 由单个 owner 顺序推进，尚未做 FLA 式高吞吐 chunk/WY、Tensor Core、decode fusion 或跨 kernel persistent dW；不能预先假定比 FLA 快。
+普通前向和数值 replay 不写逐 token 的矩阵状态或反向 scratch；仅 backward 当前块的重算生成它们。例 `D256/H4/K64/V96/C256/FP32` 的单轮工作区从 34,195,968 B 降到 4,420,608 B（布局计算，非 GPU 流量测量）。活跃矩阵状态按 head 在 shared memory 中递推；时间依赖仍顺序推进，没有实现 FLA 的并行 WY prefill。
 
-速度报告分别测 prefill、仅 backward、forward+backward（不含 optimizer）和 decode。仅 backward 每次创建新前向图并在计时外同步；decode 排除 prompt prefill。主数值为同步后的 host wall time，另报 CUDA event 区间与 PyTorch allocator peak；不是只挑单个 kernel 的时间。每组先通过精度门槛，再预热与计时。同 dtype、同输入、同权重；FLA 普通 autograd 与 native checkpoint/recompute 的内存策略会明确记入报告。
+所有 chunk/loop 的矩阵梯度直接以 GEMM `beta=1` 累加到同一个 dW allocation，避免每轮完整梯度副本。寄存器中的部分和仅活到当前 kernel；**没有保证全量 W/dW 跨 kernel 永久驻留 SRAM**。QKV、训练 tape、局部重算状态仍可访问显存。
+
+预热窗口受真实 L2 大小、请求比例、硬件 persistence/window 上限限制。`stats()` 返回总权重字节、窗口/偏移、覆盖比例判定、实际排入 stream 的预热字节及次数、policy 状态、算法计数、scratch 分配/复用计数。`full_coverage` 仅表示选中了全部参数；显式预热和 persisting policy 都不能锁住 L2。超容量只预热选定子集，不声称全部缓存。不支持 persistence 时记录原因，可继续普通 L2 预热。
+
+同一设备只允许一个本实现的 persisting-policy owner；不能与外部 context-wide L2 策略修改并发使用。退出恢复原策略，但不会恢复先前的物理 cache 内容。自然 L2 复用也可能已经足够，不能按每轮完整读取权重估算收益。
+
+## Prefill、backward、decode 与访存
+
+Prefill 按 chunk→loop 执行，hidden 用双缓冲，初始输入和末轮输出尽量直接读写，state buffer 交换代替逐层复制。Decode 使用各 loop 的 recurrent/conv cache，大小与历史长度无关，不存完整 KV 序列。
+
+训练保存 `(L+1)*N*D` hidden 边界和每 `state_stride` 块的完整入口 cache；反向逆 chunk→逆 loop，局部重算内部激活和逐 token state，完整传递 recurrent/conv 伴随量。增大 stride 减少检查点但增加 replay。局部工作区随 chunk 容量增长，训练 tape 仍随上下文增长，不承诺训练中间零显存访问或零通信 CP。
+
+不开 overlap 时直接读取 tape，省去 staging 复制；开启时双缓冲预取并保护 producer/consumer 生命周期。这是 GPU global-memory D2D 搬运，不是 CPU offload 或 TMA，可能增加流量，必须单独测量。会话复用 handles、events 和 scratch，减少重复分配和逐调用 host 同步。cuBLAS 可能增加某些阶段的 kernel 数量；不能据此声称总 launch 数必然减少。
+
+速度报告默认比较 FLA 和五种相同 cuBLAS/recurrence 调度的组合：无缓存、仅 policy、仅 prewarm、policy+prewarm、再加 overlap。另有 scalar/tiled/串行 recurrence/staging 诊断选项。所有 native 组使用相同会话生命周期。每组先过精度门槛，分别报告首次设置与首调用成本、稳态 prefill/backward/forward+backward/decode 的 host wall/CUDA event 时间；首次调用不等于冷显存测试。仅 backward 的建图、decode 的 prompt prefill 在稳态计时外。
+
+PyTorch allocator peak 包括 session scratch，`scratch_bytes` 是其子集，不应再相加；cuBLAS/runtime 的内部内存不包含在此数值中。没有已测得的 GPU 加速结论。权重缓存收益必须结合 DRAM 流量、L2 命中、实际 Tensor Core 使用、占用率和端到端时间判断，profiling 入口及 Nsight 指令见 [`PROFILE.txt`](shared_gdn_cuda/torch/PROFILE.txt)。
 
 ## 无 GPU 的辅助检查
 
 ```bash
 bash shared_gdn_cuda/build.sh cpu
-python shared_gdn_cuda/verify.py --report shared_gdn_cuda/results/verification_cpu.json
+python3 shared_gdn_cuda/verify.py --report shared_gdn_cuda/results/verification_cpu.json
 bash shared_gdn_cuda/build.sh gradcheck
 bash shared_gdn_cuda/build.sh rule-gradcheck
+bash shared_gdn_cuda/build.sh compact-check
+bash shared_gdn_cuda/build.sh cache-plan
+python3 tests/check_binding_schedule.py
 ```
 
-辅助数学参考与冻结数值 fixture 在 `shared_gdn/`，只用于排错，不用于 FLA 速度对比。上游源码正文不随分支分发，保留来源 URL/hash；官方 FLA 从你的实际安装导入。
-
-原仓库的 dataloader 配置仍在 `.gitmodules`，与本实验无依赖关系。
+独立 CLI 说明见 `shared_gdn_cuda/README.txt`。上游源码正文不随分支分发，保留 URL/hash 和数值 fixture。原仓库 `.gitmodules` 的 dataloader 配置与本实验无依赖关系。

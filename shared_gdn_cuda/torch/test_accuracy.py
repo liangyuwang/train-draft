@@ -29,14 +29,16 @@ def parse_args(argv=None):
     parser.add_argument("--seed", type=int, default=20261125)
     parser.add_argument("--long-length", type=int, default=32768,
                         help="0 explicitly disables the long-context case")
+    parser.add_argument("--backward-length", type=int, default=1025,
+                        help="0 explicitly disables the long-context VJP case")
     parser.add_argument("--atol", type=float, default=5e-4)
     parser.add_argument("--rtol", type=float, default=3e-3)
     parser.add_argument("--grad-atol", type=float, default=2e-3)
     parser.add_argument("--grad-rtol", type=float, default=5e-3)
     parser.add_argument("--fail-fast", action="store_true")
     args = parser.parse_args(argv)
-    if args.long_length < 0:
-        parser.error("--long-length must be nonnegative")
+    if min(args.long_length, args.backward_length) < 0:
+        parser.error("long/backward lengths must be nonnegative")
     if min(args.atol, args.rtol, args.grad_atol, args.grad_rtol) < 0:
         parser.error("tolerances must be nonnegative")
     if args.atol == 0 or args.grad_atol == 0:
@@ -178,8 +180,8 @@ def main(argv=None):
         "tolerances": {"forward": {"atol": args.atol, "rtol": args.rtol},
                        "gradients": {"atol": args.grad_atol, "rtol": args.grad_rtol}},
         "relative_error_denominator_floor": 1e-12,
-        "long_length": args.long_length,
-        "not_implemented": ["native BF16/Tensor Core path", "official FLA fused recurrent backward"],
+        "long_length": args.long_length, "backward_length": args.backward_length,
+        "not_implemented": ["native BF16 path", "official FLA fused recurrent backward"],
         "cases": [],
     }
     try:
@@ -279,6 +281,25 @@ def main(argv=None):
                           lambda xx=xx, pp=pp, ss=ss, cc=short_cfg: suite.forward(
                               xx, pp, ss, cc, dict(chunk_size=1), mode="decode"),
                           configuration=asdict(short_cfg), length=length)
+        empty_cfg = Config(dim=16, heads=1, key_dim=16, value_dim=16, loops=2, conv_size=4)
+        ex, ep, es = tensors(empty_cfg, 0, args.seed+300)
+        edy = torch.zeros_like(ex)
+        eds = torch.randn(es.shape, generator=generator, device=device)*0.01
+        suite.run("empty_sequence_vjp_identity",
+                  lambda: suite.gradients(ex, ep, es, empty_cfg, dict(chunk_size=7, state_stride=3), edy, eds),
+                  configuration=asdict(empty_cfg), length=0)
+        if args.backward_length:
+            bc = Config(dim=32, heads=1, key_dim=16, value_dim=32, loops=2, conv_size=4)
+            bx, bp, bs = tensors(bc, args.backward_length, args.seed+400)
+            bdy = torch.randn(bx.shape, generator=generator, device=device)*0.02
+            bds = torch.randn(bs.shape, generator=generator, device=device)*0.01
+            for overlap in (False, True):
+                opts = dict(chunk_size=127, state_stride=3, overlap=overlap, cache_weights=True, prewarm_weights=True)
+                suite.run("long_context_full_vjp_overlap_"+str(overlap),
+                          lambda opts=opts: suite.gradients(bx, bp, bs, bc, opts, bdy, bds),
+                          configuration=asdict(bc), length=len(bx), native_options=opts)
+        else:
+            report.setdefault("explicitly_disabled", []).append("long_context_vjp (--backward-length 0)")
         if args.long_length:
             long_cfg = Config(dim=32, heads=1, key_dim=16, value_dim=32, loops=2, conv_size=4)
             xx, pp, ss = tensors(long_cfg, args.long_length, args.seed+200)
@@ -286,7 +307,7 @@ def main(argv=None):
             suite.run("long_context_prefill", lambda: suite.forward(xx, pp, ss, long_cfg, options),
                       configuration=asdict(long_cfg), length=len(xx), native_options=options)
         else:
-            report["explicitly_disabled"] = ["long_context_prefill (--long-length 0)"]
+            report.setdefault("explicitly_disabled", []).append("long_context_prefill (--long-length 0)")
     except Exception as error:
         report["suite_error"] = {"error_type": type(error).__name__, "error": str(error),
                                  "traceback": traceback.format_exc()}

@@ -223,7 +223,7 @@ class Suite:
         workspace = stats.get("workspace_scalars", -1)
         if (n and workspace <= 0) or (not n and workspace != 0):
             raise AssertionError("invalid workspace size")
-        key = (tuple(asdict(cfg).values()), capacity)
+        key = (tuple(asdict(cfg).values()), capacity, mode == 1)
         previous = self.workspace_observations.setdefault(key, (n, workspace))
         if previous[1] != workspace:
             raise AssertionError("workspace grew with context length for the same config/chunk capacity: %r vs %r" %

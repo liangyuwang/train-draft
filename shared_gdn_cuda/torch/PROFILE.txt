@@ -1,0 +1,99 @@
+Real-GPU profiling: full hidden-state GDN
+=======================================
+Run from the repository root. These commands assume PyTorch, a compatible
+CUDA toolchain, this project's built extension, and profiling tools already
+exist. This entry point never installs packages or builds the extension.
+Missing local requirements return exit code 2. No GPU results were produced
+on the development Mac. Run the official-FLA accuracy suite before drawing
+performance conclusions. benchmark.py is the unprofiled speed comparison.
+
+The executable path takes hidden states and the same shared weight tensor
+through every loop. It includes norm, projections, convolution, GDN recurrence,
+output gate, output projection, and residual. It uses one WeightCacheSession
+for setup, warmup and steady calls. Parameters are ordinary versioned tensors,
+so unchanged values are explicitly prewarmed only once when that option is on.
+Optimizer updates require a new version and are intentionally outside this
+unchanged-weight profile. The recorded prewarm bytes are submitted load bytes,
+not a residency measurement or hardware traffic counter.
+
+Quick smoke:
+  python -m shared_gdn_cuda.torch.profile_cache --phase prefill --length 2048
+  python -m shared_gdn_cuda.torch.profile_cache --phase backward --length 2048
+  python -m shared_gdn_cuda.torch.profile_cache --phase decode --length 2048 --decode-steps 8
+
+Keep compute/scheduling flags identical between cache ablations. For example,
+compare no extra flags, --cache-weights, --prewarm-weights, and both together.
+All four default to cuBLAS + cooperative recurrence; none changes GEMM mode.
+Use --overlap as a separate ablation, and --allow-tf32 as a separate precision
+experiment. TF32 is off by default; cuBLAS usage alone is not proof that Tensor
+Cores ran. This binding supports FP32/FP64, not BF16. Use identical precision
+flags and input sizes when comparing results. No cache-flush baseline is used.
+
+NVTX:
+  gdn_steady: only the requested phase; setup and warmup are excluded.
+  gdn_setup: optional --profile-setup; session creation and first execution,
+             including the explicit prewarm_weight_window CUDA kernel.
+
+For backward-only runs, each fresh forward graph is prepared and synchronized
+outside gdn_steady. Backward includes chunk recomputation and shared dW
+accumulation. forward_backward measures both phases inside the steady range.
+Decode prefill is excluded: each repeat starts from the same prompt cache and
+performs sequential one-token calls with the returned cache. Repeats reset to
+that immutable prefix. Final validation kernels, session close/synchronization
+and cache policy restoration are outside all steady ranges.
+
+First inspect tool support and metric names on the actual GPU:
+  ncu --version
+  ncu --query-metrics > /tmp/gdn-ncu-metrics.txt
+  ncu --list-sections
+  rg 'dram__|lts__|tensor|hmma|mma' /tmp/gdn-ncu-metrics.txt
+
+Select the supported DRAM read/write byte, L2 sector/read-hit and Tensor Core
+activity metrics for that GPU/tool version. Metric names, submetrics and
+available sections differ between SM90, SM100, SM120 and Nsight versions;
+this project deliberately does not supply an assumed universal metric list.
+After querying, pass a comma-separated list with --metrics "$GDN_METRICS".
+Use --set basic first if no custom list has been selected.
+
+Steady profiling example (a separate application invocation per variant):
+  ncu --cache-control none --replay-mode application --nvtx \
+      --nvtx-include 'gdn_steady/' --set basic -o /tmp/gdn-prefill-base \
+      python -m shared_gdn_cuda.torch.profile_cache --phase prefill \
+      --length 2048 --warmup 3 --repeats 1
+
+  ncu --cache-control none --replay-mode application --nvtx \
+      --nvtx-include 'gdn_steady/' --set basic -o /tmp/gdn-prefill-cache \
+      python -m shared_gdn_cuda.torch.profile_cache --phase prefill \
+      --length 2048 --warmup 3 --repeats 1 --cache-weights --prewarm-weights
+
+Profile the warm kernel separately (the steady range should contain no warm
+kernel for unchanged weights):
+  ncu --cache-control none --replay-mode application --nvtx \
+      --nvtx-include 'gdn_setup/' --set basic -o /tmp/gdn-setup \
+      python -m shared_gdn_cuda.torch.profile_cache --phase prefill \
+      --length 2048 --profile-setup --cache-weights --prewarm-weights
+
+Application replay reconstructs setup for each pass. --cache-control none
+avoids profiler cache flushing, which would erase the behavior being studied.
+Neither option guarantees the exact unprofiled cache contents. Kernel replay,
+profiler serialization and instrumentation can alter concurrency and caches;
+Nsight Compute timings alone cannot establish an end-to-end speedup. For copy
+and compute overlap and host dispatch gaps, inspect the timeline separately:
+  nsys profile --trace=cuda,nvtx -o /tmp/gdn-overlap \
+      python -m shared_gdn_cuda.torch.profile_cache --phase backward \
+      --length 2048 --overlap --repeats 3
+
+Read the output JSON together with the trace. window_bytes/total_bytes give
+selected coverage; full_coverage refers to window selection, not retained
+residency. Check actual DRAM traffic, L2 activity, kernel counts, cooperative
+recurrence fallbacks, cuBLAS kernels and Tensor Core activity. Sum traffic over
+the same logical operation/number of loops; a hit percentage alone does not
+show how many bytes were avoided. HBM activations, reconstruction buffers and
+parameter gradients still exist. This implementation does not promise the
+entire attention layer or all shared gradients stay on chip. Hardware traffic
+includes activation/state access, so aggregate L2 hits cannot identify weights
+without additional controlled experiments.
+
+Official reference for NVTX filters, replay, metric queries and cache control:
+https://docs.nvidia.com/nsight-compute/NsightComputeCli/
+https://docs.nvidia.com/nsight-compute/ProfilingGuide/

@@ -10,7 +10,8 @@
 namespace {
 struct Options {
     std::string input,output,backend="cpu",precision="double";
-    bool overlap=false,cache_weights=false;
+    gdn::BackendOptions compute;
+    std::string gemm="cublas";
 };
 
 Options parse(int argc,char** argv) {
@@ -19,22 +20,39 @@ Options parse(int argc,char** argv) {
         const std::string arg=argv[i];
         if (arg=="--help") {
             std::cout<<"gdn_native --input CASE.bin --output RESULT.json [--backend cpu|cuda]\n"
-                       "           [--precision float|double] [--overlap] [--cache-weights]\n";
+                       "           [--precision float|double] [--overlap] [--cache-weights] [--prewarm-weights]\n"
+                       "           [--gemm scalar|tiled|cublas] [--allow-tf32] [--serial-recurrence]\n";
             std::exit(0);
         }
-        if (arg=="--overlap") { o.overlap=true; continue; }
-        if (arg=="--cache-weights") { o.cache_weights=true; continue; }
+        if (arg=="--overlap") { o.compute.overlap=true; continue; }
+        if (arg=="--cache-weights") { o.compute.cache_weights=true; continue; }
+        if (arg=="--prewarm-weights") { o.compute.prewarm_weights=true; continue; }
+        if (arg=="--stage-weights") { o.compute.stage_weights=true; continue; }
+        if (arg=="--allow-tf32") { o.compute.allow_tf32=true; continue; }
+        if (arg=="--serial-recurrence") { o.compute.parallel_recurrence=false; continue; }
         if (i+1==argc) throw std::invalid_argument("missing option value: "+arg);
         const std::string value=argv[++i];
         if (arg=="--input") o.input=value;
         else if (arg=="--output") o.output=value;
         else if (arg=="--backend") o.backend=value;
         else if (arg=="--precision") o.precision=value;
+        else if (arg=="--gemm") o.gemm=value;
+        else if (arg=="--l2-fraction") o.compute.l2_fraction=std::stod(value);
+        else if (arg=="--l2-window-bytes") o.compute.l2_window_bytes=std::stoull(value);
+        else if (arg=="--l2-offset-bytes") o.compute.l2_offset_bytes=std::stoull(value);
         else throw std::invalid_argument("unknown option: "+arg);
     }
     if (o.input.empty()) throw std::invalid_argument("--input is required");
     if (o.backend!="cpu" && o.backend!="cuda") throw std::invalid_argument("backend must be cpu or cuda");
     if (o.precision!="float" && o.precision!="double") throw std::invalid_argument("precision must be float or double");
+    if (o.gemm=="scalar") o.compute.gemm=gdn::GemmMode::Scalar;
+    else if (o.gemm=="tiled") o.compute.gemm=gdn::GemmMode::Tiled;
+    else if (o.gemm=="cublas") o.compute.gemm=gdn::GemmMode::Cublas;
+    else throw std::invalid_argument("gemm must be scalar, tiled or cublas");
+    if (o.compute.allow_tf32 && o.compute.gemm!=gdn::GemmMode::Cublas)
+        throw std::invalid_argument("allow-tf32 requires gemm=cublas");
+    if (!std::isfinite(o.compute.l2_fraction) || o.compute.l2_fraction<=0 || o.compute.l2_fraction>1)
+        throw std::invalid_argument("l2 fraction must be in (0,1]");
     return o;
 }
 
@@ -121,7 +139,7 @@ template <class T> int execute(const Options& o) {
     if (o.backend=="cpu") backend=gdn::make_cpu_backend<T>();
     else {
 #ifdef GDN_WITH_CUDA
-        backend=gdn::make_cuda_backend<T>(o.overlap,o.cache_weights);
+        backend=gdn::make_cuda_backend<T>(o.compute);
 #else
         throw std::runtime_error("this binary was built without CUDA; no GPU execution occurred");
 #endif
@@ -133,8 +151,15 @@ template <class T> int execute(const Options& o) {
     out<<std::setprecision(std::numeric_limits<T>::max_digits10);
     out<<"{\"backend\":\""<<backend->name()<<"\",\"precision\":\""<<o.precision<<"\",";
     out<<"\"gpu_execution_verified\":"<<(o.backend=="cuda"?"true":"false")<<',';
-    out<<"\"overlap_requested\":"<<(o.overlap?"true":"false")<<',';
-    out<<"\"cache_weights_requested\":"<<(o.cache_weights?"true":"false")<<',';
+    out<<"\"overlap_requested\":"<<(o.compute.overlap?"true":"false")<<',';
+    out<<"\"cache_weights_requested\":"<<(o.compute.cache_weights?"true":"false")<<',';
+    out<<"\"prewarm_weights_requested\":"<<(o.compute.prewarm_weights?"true":"false")<<',';
+    out<<"\"gemm\":\""<<o.gemm<<"\",\"allow_tf32\":"<<(o.compute.allow_tf32?"true":"false")<<',';
+    const auto cache=backend->cache_stats();
+    out<<"\"weight_cache\":{\"total_bytes\":"<<cache.total_bytes
+       <<",\"window_bytes\":"<<cache.window_bytes<<",\"prewarmed_bytes\":"<<cache.prewarmed_bytes
+       <<",\"prewarm_launches\":"<<cache.prewarm_launches<<",\"full_coverage\":"<<(cache.full_coverage?"true":"false")
+       <<",\"policy_active\":"<<(cache.policy_active?"true":"false")<<"},";
     out<<"\"outputs\":"; array(out,result.outputs);
     out<<",\"cache\":"; array(out,result.cache);
     out<<",\"dx\":"; array(out,result.dx);

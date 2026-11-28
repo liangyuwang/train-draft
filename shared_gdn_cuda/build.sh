@@ -14,10 +14,10 @@ case "$mode" in
       echo 'nvcc is not installed. Nothing will be installed; GPU build was not performed.' >&2
       exit 2
     fi
-    "${NVCC:-nvcc}" -std=c++17 -O3 -lineinfo -arch=sm_120 -DGDN_WITH_CUDA \
+    "${NVCC:-nvcc}" -std=c++17 -O3 -lineinfo -arch="${GDN_CUDA_ARCH:-sm_120}" -DGDN_WITH_CUDA \
       -Xcompiler=-Wall,-Wextra -I"$project_dir/include" \
       "$project_dir/src/main.cpp" "$project_dir/src/backend_cpu.cpp" \
-      "$project_dir/src/backend_cuda.cu" -o "$project_dir/build/gdn_cuda"
+      "$project_dir/src/backend_cuda.cu" -lcublas -o "$project_dir/build/gdn_cuda"
     ;;
   gradcheck)
     "${CXX:-c++}" -std=c++17 -O1 -g -Wall -Wextra -Werror \
@@ -25,11 +25,23 @@ case "$mode" in
       "$project_dir/tests/math_gradcheck.cpp" -o "$project_dir/build/gdn_gradcheck"
     "$project_dir/build/gdn_gradcheck"
     ;;
+  compact-check)
+    "${CXX:-c++}" -std=c++17 -O1 -g -Wall -Wextra -Werror \
+      -fsanitize=address,undefined -I"$project_dir/include" \
+      "$project_dir/tests/compact_forward_check.cpp" -o "$project_dir/build/gdn_compact_check"
+    "$project_dir/build/gdn_compact_check"
+    ;;
   rule-gradcheck)
     "${CXX:-c++}" -std=c++17 -O1 -g -Wall -Wextra -Werror \
       -fsanitize=address,undefined -I"$project_dir/include" \
       "$project_dir/tests/rule_gradcheck.cpp" -o "$project_dir/build/gdn_rule_gradcheck"
     "$project_dir/build/gdn_rule_gradcheck"
     ;;
-  *) echo "usage: bash shared_gdn_cuda/build.sh cpu|cuda|gradcheck|rule-gradcheck" >&2; exit 2 ;;
+  cache-plan)
+    "${CXX:-c++}" -std=c++17 -O1 -g -Wall -Wextra -Werror \
+      -fsanitize=address,undefined -I"$project_dir/include" \
+      "$project_dir/tests/cache_plan_test.cpp" -o "$project_dir/build/gdn_cache_plan"
+    "$project_dir/build/gdn_cache_plan"
+    ;;
+  *) echo "usage: bash shared_gdn_cuda/build.sh cpu|cuda|gradcheck|compact-check|rule-gradcheck|cache-plan" >&2; exit 2 ;;
 esac

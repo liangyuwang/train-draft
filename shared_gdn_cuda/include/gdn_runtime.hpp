@@ -87,10 +87,10 @@ template <class T> RunResult<T> run(
         throw std::invalid_argument("chunk exceeds kernel token range");
     const std::size_t chunks=1+(N-1)/C;
     const std::size_t checks=1+(chunks-1)/schedule.state_stride;
-    const auto work_count=WorkspaceLayout(c,C).total;
+    const auto work_count=WorkspaceLayout(c,C,training).total;
     const auto CD=checked_mul(C,D);
     Arena<T> arena(b);
-    T* p=arena.get(P); b.upload(p,params.data(),P); b.prefer_weights(p,P);
+    T* p=arena.get(P); b.upload(p,params.data(),P);
     T* state=arena.get(LS); b.upload(state,initial.data(),LS);
     T* work=arena.get(work_count);
     T* hidden[2]={arena.get(CD),arena.get(CD)};
@@ -107,6 +107,7 @@ template <class T> RunResult<T> run(
     stats.state_checkpoint_scalars=training?L*checks*S:0;
     stats.chunks=chunks;
     auto start=std::chrono::steady_clock::now();
+    b.prepare_weights(p,P,0);
     for (std::size_t chunk=0; chunk<chunks; ++chunk) {
         const std::size_t begin=chunk*C,n=std::min(C,N-begin),count=n*D;
         b.wait_checkpoint(0); b.copy(hidden[0],tape+begin*D,count);
@@ -116,7 +117,7 @@ template <class T> RunResult<T> run(
                 b.copy(state_tape+(loop*checks+chunk/schedule.state_stride)*S,state+loop*S,S);
             const int next=1-current;
             b.wait_checkpoint(next); // the old snapshot may still read this slot
-            b.forward(c,int(n),p,hidden[current],state+loop*S,work,hidden[next],state_temp);
+            b.forward(c,int(n),p,hidden[current],state+loop*S,work,hidden[next],state_temp,false);
             ++stats.forward_layer_calls;
             b.copy(state+loop*S,state_temp,S);
             if (training) {
@@ -175,7 +176,7 @@ template <class T> RunResult<T> run(
                 // it does not backpropagate twice through these earlier chunks.
                 for (std::size_t r=check*schedule.state_stride; r<chunk; ++r) {
                     const std::size_t rn=std::min(C,N-r*C);
-                    b.forward(c,int(rn),p,tape+loop*ND+r*C*D,entrance,work,replay_output,replay_next);
+                    b.forward(c,int(rn),p,tape+loop*ND+r*C*D,entrance,work,replay_output,replay_next,false);
                     b.copy(entrance,replay_next,S);
                     stats.recomputed_tokens+=rn;
                 }

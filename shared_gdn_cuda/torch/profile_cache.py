@@ -1,0 +1,220 @@
+"""NVTX entry point for real-GPU full-hidden-state GDN profiling.
+
+No build, download or installation occurs. Run as a module from the repo root.
+This measures one native configuration; use benchmark.py for FLA comparisons.
+"""
+from __future__ import annotations
+
+import argparse
+from contextlib import contextmanager
+from dataclasses import asdict
+import importlib.util
+import json
+import math
+from pathlib import Path
+import statistics
+import sys
+import time
+import traceback
+
+
+@contextmanager
+def nvtx_range(torch, name, enabled=True):
+    if enabled:
+        torch.cuda.nvtx.range_push(name)
+    try:
+        yield
+    finally:
+        if enabled:
+            torch.cuda.nvtx.range_pop()
+
+
+def report_result(args, result):
+    text = json.dumps(result, indent=2, allow_nan=False)
+    if args.report is not None:
+        args.report.parent.mkdir(parents=True, exist_ok=True)
+        args.report.write_text(text + "\n")
+    print(text, flush=True)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--phase", choices=("prefill", "backward", "forward_backward", "decode"), default="prefill")
+    parser.add_argument("--length", type=int, default=2048, help="prefill/training length; decode prompt length")
+    parser.add_argument("--decode-steps", type=int, default=8)
+    parser.add_argument("--dim", type=int, default=128)
+    parser.add_argument("--heads", type=int, default=2)
+    parser.add_argument("--key-dim", type=int, default=64)
+    parser.add_argument("--value-dim", type=int, default=96)
+    parser.add_argument("--loops", type=int, default=4)
+    parser.add_argument("--conv-size", type=int, default=4)
+    parser.add_argument("--chunk-size", type=int, default=64)
+    parser.add_argument("--state-stride", type=int, default=2)
+    parser.add_argument("--dtype", choices=("float32", "float64"), default="float32")
+    parser.add_argument("--warmup", type=int, default=3)
+    parser.add_argument("--repeats", type=int, default=1, help="keep small under multi-pass Nsight Compute")
+    parser.add_argument("--gemm", choices=("cublas", "tiled", "scalar"), default="cublas")
+    parser.add_argument("--serial-recurrence", action="store_true")
+    parser.add_argument("--allow-tf32", action="store_true")
+    parser.add_argument("--cache-weights", action="store_true", help="bounded persistence priority; no guaranteed residency")
+    parser.add_argument("--prewarm-weights", action="store_true", help="explicit initial ld.global.cg weight read")
+    parser.add_argument("--stage-weights", action="store_true", help="independent tiny-parameter shared-memory experiment")
+    parser.add_argument("--overlap", action="store_true", help="independent D2D checkpoint/prefetch overlap")
+    parser.add_argument("--l2-fraction", type=float, default=.5)
+    parser.add_argument("--l2-window-bytes", type=int, default=0)
+    parser.add_argument("--l2-offset-bytes", type=int, default=0)
+    parser.add_argument("--profile-setup", action="store_true", help="also annotate session setup + first execution as gdn_setup")
+    parser.add_argument("--seed", type=int, default=2027)
+    parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--report", type=Path)
+    args = parser.parse_args(argv)
+    positive = (args.length, args.decode_steps, args.dim, args.heads, args.key_dim,
+                args.value_dim, args.loops, args.conv_size, args.chunk_size,
+                args.state_stride, args.repeats)
+    if min(positive) < 1 or args.warmup < 0:
+        parser.error("dimensions, lengths, chunks, stride and repeats must be positive; warmup nonnegative")
+    if (not math.isfinite(args.l2_fraction) or not 0 < args.l2_fraction <= 1 or
+            min(args.l2_window_bytes, args.l2_offset_bytes) < 0 or args.l2_offset_bytes % 4):
+        parser.error("invalid L2 fraction/window/offset; offset must be 4-byte aligned")
+    result = {"status": "starting", "gpu_executed": False,
+              "arguments": {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
+              "ranges": {"steady": "gdn_steady", "optional_setup": "gdn_setup"},
+              "contract": {
+                  "input": "hidden states, shared flat parameters and per-loop matrix/convolution cache",
+                  "prewarm": "once per unchanged parameter allocation/version; setup excluded from steady range",
+                  "policy": "independent of GEMM, recurrence, staging and overlap; residency not guaranteed",
+                  "backward": "fresh forward graph + synchronization outside each backward-only steady range",
+                  "decode": "same prefilled prefix per repeat; token steps update the returned per-loop cache",
+                  "precision": "FP32/FP64 only; TF32 is opt-in and can change rounding",
+                  "timing": "instrumentation may perturb timings; use unprofiled benchmark.py for speed conclusions",
+                  "memory": "HBM tape plus chunk recompute; no zero-HBM claim"}}
+    try:
+        missing = [name for name in ("torch", "shared_gdn_cuda._C") if importlib.util.find_spec(name) is None]
+        if missing:
+            result.update(status="unavailable", missing_dependencies=missing,
+                          reason="Required local packages/extension missing. Nothing installed or built.")
+            report_result(args, result)
+            return 2
+        try:
+            import torch
+        except (ImportError, OSError) as exc:
+            result.update(status="unavailable", reason="Local PyTorch cannot load: " + str(exc))
+            report_result(args, result)
+            return 2
+        if not torch.cuda.is_available():
+            result.update(status="unavailable", reason="CUDA is unavailable. No GPU profile ran; nothing installed.")
+            report_result(args, result)
+            return 2
+        from shared_gdn.core import Config
+        from .module import WeightCacheSession, cache_shape, load_extension, make_flat_parameters, native_forward
+        try:
+            load_extension()
+        except RuntimeError as exc:
+            result.update(status="unavailable", reason=str(exc))
+            report_result(args, result)
+            return 2
+        torch.cuda.set_device(args.device)
+        torch.backends.cuda.matmul.allow_tf32 = args.allow_tf32
+        torch.backends.cudnn.allow_tf32 = False
+        torch.set_float32_matmul_precision("high" if args.allow_tf32 else "highest")
+        device, dtype = torch.device(args.device), getattr(torch, args.dtype)
+        cfg = Config(args.dim, args.heads, args.key_dim, args.value_dim, args.loops, args.conv_size)
+        training = args.phase in ("backward", "forward_backward")
+        rng = torch.Generator(device=device).manual_seed(args.seed)
+        params = make_flat_parameters(cfg, device=device, dtype=dtype, seed=args.seed).requires_grad_(training)
+        x = (torch.randn((args.length, cfg.dim), device=device, dtype=dtype, generator=rng)*.3).requires_grad_(training)
+        initial = torch.zeros(cache_shape(cfg), device=device, dtype=dtype, requires_grad=training)
+        dy = torch.randn(x.shape, device=device, dtype=dtype, generator=rng)*.1
+        ds = torch.randn(initial.shape, device=device, dtype=dtype, generator=rng)*.05
+        decode_tokens = torch.randn((args.decode_steps, cfg.dim), device=device, dtype=dtype, generator=rng)*.3
+        options = dict(gemm=args.gemm, parallel_recurrence=not args.serial_recurrence,
+                       allow_tf32=args.allow_tf32, cache_weights=args.cache_weights,
+                       prewarm_weights=args.prewarm_weights, stage_weights=args.stage_weights,
+                       overlap=args.overlap, l2_fraction=args.l2_fraction,
+                       l2_window_bytes=args.l2_window_bytes, l2_offset_bytes=args.l2_offset_bytes)
+        result.update(configuration=asdict(cfg), native_options=options,
+                      environment={"torch": torch.__version__, "torch_cuda": torch.version.cuda,
+                                   "gpu": torch.cuda.get_device_name(device),
+                                   "capability": list(torch.cuda.get_device_capability(device))})
+        torch.cuda.synchronize(device)
+        session = None
+        prompt_cache = None
+        try:
+            def run(input_, state, decode=False):
+                return native_forward(input_, params, cfg, initial=state,
+                                      chunk_size=1 if decode else args.chunk_size,
+                                      state_stride=args.state_stride, session=session, **options)
+
+            def prepare():
+                if args.phase == "backward":
+                    y, state = run(x, initial)
+                    return lambda: torch.autograd.grad((y, state), (x, params, initial), (dy, ds))
+                if args.phase == "forward_backward":
+                    def train():
+                        y, state = run(x, initial)
+                        return torch.autograd.grad((y, state), (x, params, initial), (dy, ds))
+                    return train
+                def inference():
+                    with torch.no_grad():
+                        if args.phase == "prefill":
+                            return run(x, initial)
+                        state = prompt_cache
+                        for token in decode_tokens.split(1):
+                            y, state = run(token, state, True)
+                        return y, state
+                return inference
+
+            with nvtx_range(torch, "gdn_setup", args.profile_setup):
+                session = WeightCacheSession(params, **options)
+                if args.phase == "decode":
+                    with torch.no_grad():
+                        _, prompt_cache = run(x, initial)
+                call = prepare()
+                outputs = call()
+                torch.cuda.synchronize(device)
+                del outputs, call
+            result["gpu_executed"] = True
+            for _ in range(args.warmup):
+                call = prepare()
+                outputs = call()
+                torch.cuda.synchronize(device)
+                del outputs, call
+            result["stats_before_steady"] = session.stats()
+            event_ms, wall_ms = [], []
+            for _ in range(args.repeats):
+                outputs = None  # release the previous repeat before constructing its replacement
+                call = prepare()
+                torch.cuda.synchronize(device)
+                start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+                began = time.perf_counter()
+                with nvtx_range(torch, "gdn_steady"):
+                    start.record()
+                    outputs = call()
+                    end.record()
+                torch.cuda.synchronize(device)
+                wall_ms.append((time.perf_counter()-began)*1e3)
+                event_ms.append(start.elapsed_time(end))
+                del call
+            result["stats_after_steady"] = session.stats()
+            launches = result["stats_after_steady"]["prewarm_launches"]-result["stats_before_steady"]["prewarm_launches"]
+            result["prewarm_launches_during_steady_and_backward_preparation"] = launches
+            if launches:
+                raise RuntimeError("Unchanged weights unexpectedly re-warmed during steady execution")
+            result["outputs_finite"] = all(torch.isfinite(t).all().item() for t in outputs)
+            if not result["outputs_finite"]:
+                raise RuntimeError("Nonfinite outputs/gradients; run official FLA accuracy tests before profiling")
+            result.update(status="completed", samples_event_ms=event_ms, samples_host_ms=wall_ms,
+                          median_event_ms=statistics.median(event_ms), median_host_ms=statistics.median(wall_ms))
+        finally:
+            if session is not None:
+                session.close()
+        report_result(args, result)
+        return 0
+    except Exception as exc:
+        result.update(status="failed", error=str(exc), traceback=traceback.format_exc())
+        report_result(args, result)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
