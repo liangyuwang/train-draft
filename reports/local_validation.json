@@ -20,7 +20,7 @@
     "nsys": null
   },
   "packages_installed": [],
-  "python_ast_files": 22,
+  "python_ast_files": 25,
   "cli_help_checks_passed": 8,
   "cpu_native_build": true,
   "cpu_reference_cases_passed": 56,
@@ -140,8 +140,12 @@
         "/Library/Developer/CommandLineTools/usr/bin/python3",
         "-m",
         "shared_gdn_cuda.torch.benchmark",
+        "--lengths",
+        "2048",
+        "--accuracy-gate",
+        "fp64",
         "--report",
-        "reports/benchmark_unavailable.json"
+        "reports/benchmark_accuracy_fix_unavailable.json"
       ],
       "exit_code": 2,
       "output": "Unavailable: missing torch, fla. Nothing installed; no GPU benchmark ran."
@@ -192,7 +196,8 @@
     "shared_gdn_cuda/tests/workspace_plan_test.cpp": "a296301e137cf88c668e63dd47770e6923231b858c3bcf0163ca6f066010ef1b",
     "shared_gdn_cuda/tests/wy_gradcheck.cpp": "1114b4c4ac83ec0210c43c136ab19b1536e2897be37f0fba7885d35608a1d058",
     "shared_gdn_cuda/torch/__init__.py": "6ba291f89edb0aa031ee7a3b6bb85bd863aafad9ebe7e12096764538cff96a5f",
-    "shared_gdn_cuda/torch/benchmark.py": "5b4927d8273e6ece218e9a181fd80c19c3c5eef90657ae57648941523d48f411",
+    "shared_gdn_cuda/torch/accuracy_metrics.py": "1b292aac3465e0df8d230246631189e0f14ac74db7310ad43171355eef44a630",
+    "shared_gdn_cuda/torch/benchmark.py": "c1dda47d028be1ab1da79748471b81bb038a5dcda3386f83db6bb9c6548c4a88",
     "shared_gdn_cuda/torch/benchmark_rule.py": "b116188bd026b15ebc51c3f168ae467c63ec9f35a59a1f76f2c635047c74ade6",
     "shared_gdn_cuda/torch/binding.cpp": "65f6077017df111a101060b2937a41da78bc7c751eff0d67d613dbf238b28ce1",
     "shared_gdn_cuda/torch/build.py": "022e5e49a444fe8b52e5ece5e38bbf77a22814f8c4ea6a7e65b3d006b4bdf199",
@@ -206,6 +211,8 @@
     "shared_gdn_cuda/torch/test_weight_cache.py": "b3ad9321b7385479baba2cf1a1dc0117d134c2beffd0d0d1abaa16a432fd355c",
     "shared_gdn_cuda/torch/test_wy.py": "aea08b04fe558a79fb83578244a15fe04e9f65f9b6eb27186a9a062f6bd1eab1",
     "shared_gdn_cuda/verify.py": "1d82134fcb9b696220bce4a994799e26730cae6ef7d51aab2d37ffa01f5039ea",
+    "tests/check_accuracy_metrics.py": "1258b876f0d33b9c57a0854f430d9b8a35b0d0001907b8b6c92f2fc5935797b8",
+    "tests/check_benchmark_accuracy.py": "60e524d8b4aca80eaac39bc2fa778b5fb1bebe9877ea61380a88afb3d55ffdd6",
     "tests/check_binding_schedule.py": "ed1f531509a252cdef43df510cd0297dca6c715d28583125a530dd1a3ac9e455",
     "tests/check_wy_cuda_schedule.py": "c0dbac1a8e14b22380b8682854dd485838b157323464ff00f1b61e8068089bad",
     "tests/fixtures/binding_schedule_adapter.cpp": "f4de152b863eadd5b6cdd1b88be1580f9fd304040ac8b1cb25eca7666a85dcf9",
@@ -381,5 +388,24 @@
     "shared_gdn",
     "shared_gdn_cuda",
     "tests"
-  ]
+  ],
+  "benchmark_accuracy_fix": {
+    "validated_at_utc": "2026-11-28T12:48:13.274676+00:00",
+    "scope": "Only benchmark diagnostics, gates, fixture dtype, tensor lifetime and documentation changed; native CUDA kernels and model math unchanged.",
+    "metric_policy_unit_tests_passed": 26,
+    "benchmark_control_flow_tests_passed": 8,
+    "synthetic_main_runs": 10,
+    "invalid_tolerance_subcases": 36,
+    "invalid_gate_subcases": 1,
+    "commands": [
+      "python3 tests/check_accuracy_metrics.py",
+      "python3 tests/check_benchmark_accuracy.py"
+    ],
+    "default_gate": "fp64",
+    "fla_agreement_remains_reported": true,
+    "numeric_tolerance_defaults_unchanged": true,
+    "packages_installed": [],
+    "real_torch_fla_cuda_executed": false,
+    "limitations": "Tests use standard-library adapters for diagnostic arithmetic and actual benchmark.main control flow. Not a GPU numerical reproduction of the reported N=2048 case."
+  }
 }

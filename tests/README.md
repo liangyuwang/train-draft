@@ -41,3 +41,16 @@ phases, comparing FP32 and FP64 results to the independently invoked WY math
 functions. It covers partial chunks, zero/weak decay, value tails, several value
 tiles and grid-stride execution under ASan/UBSan. It does not compile CUDA or
 simulate GPU memory ordering, warp scheduling, rounding or performance.
+
+## Accuracy diagnostics and benchmark preflight
+
+```sh
+python3 tests/check_accuracy_metrics.py
+python3 tests/check_benchmark_accuracy.py
+```
+
+These standard-library tests check actual diagnostic arithmetic, separate FP64
+accuracy/FLA agreement gates, CLI validation and benchmark control flow. They
+include a 2048-element tolerance tail, near-zero references, independent forward
+and gradient budgets, invalid values, and true native failures. The adapters
+exercise report/branch behavior only; they do not validate GPU accuracy or speed.

@@ -1,0 +1,171 @@
+"""GPU accuracy diagnostics and explicit benchmark gates, without eager imports.
+
+FLA agreement and native accuracy against an FP64 oracle are separate results.
+No threshold depends on sequence length, tensor size, or observed errors.
+"""
+from __future__ import annotations
+
+import math
+
+
+def validate_tolerances(atol, rtol):
+    """Reject nonfinite budgets; positive atol keeps scaled errors well defined."""
+    atol, rtol = float(atol), float(rtol)
+    if not math.isfinite(atol) or atol <= 0:
+        raise ValueError("atol must be finite and positive")
+    if not math.isfinite(rtol) or rtol < 0:
+        raise ValueError("rtol must be finite and nonnegative")
+    return atol, rtol
+
+
+def _index(flat, shape):
+    result = []
+    for size in reversed(shape):
+        result.append(flat % size)
+        flat //= size
+    return list(reversed(result))
+
+
+def tensor_metrics(torch, actual, reference, atol, rtol, *, label=None, require_cuda=True):
+    """Return diagnostics instead of raising for finite tolerance mismatches.
+
+    Different real floating dtypes are allowed (in particular FP32 versus FP64).
+    Inputs remain on their device and are converted to FP64 before subtraction;
+    an FP64 oracle is never rounded to FP32. This diagnostic synchronizes for
+    scalar reporting and belongs outside all benchmark timing ranges.
+
+    ``valid`` rejects incompatible shape/device, nonfloating or nonfinite data,
+    and arithmetic overflow in diagnostics. Invalid results contain JSON-safe
+    error metadata, never NaN/Infinity. ``passed`` is strictly the elementwise
+    condition abs(actual-reference) <= atol + rtol*abs(reference).
+    """
+    atol, rtol = validate_tolerances(atol, rtol)
+    result = {"valid": False, "passed": False, "atol": atol, "rtol": rtol,
+              "actual_shape": list(actual.shape), "reference_shape": list(reference.shape),
+              "actual_dtype": str(actual.dtype), "reference_dtype": str(reference.dtype),
+              "actual_device": str(actual.device), "reference_device": str(reference.device),
+              "relative_l2_denominator_floor": 1e-30}
+    if label is not None:
+        result["label"] = str(label)
+    if actual.shape != reference.shape:
+        result["error"] = "shape mismatch"
+        return result
+    if actual.device != reference.device:
+        result["error"] = "device mismatch"
+        return result
+    if require_cuda and (not actual.is_cuda or not reference.is_cuda):
+        result["error"] = "GPU comparison received a non-CUDA tensor"
+        return result
+    if not actual.is_floating_point() or not reference.is_floating_point():
+        result["error"] = "comparison requires real floating-point tensors"
+        return result
+    a, b = actual.detach().double(), reference.detach().double()
+    elements = a.numel()
+    result["elements"] = elements
+    finite_a, finite_b = torch.isfinite(a), torch.isfinite(b)
+    if not bool(finite_a.all()) or not bool(finite_b.all()):
+        result.update(error="nonfinite actual or reference",
+                      nonfinite_actual_elements=elements-int(finite_a.sum().item()),
+                      nonfinite_reference_elements=elements-int(finite_b.sum().item()))
+        return result
+    if not elements:
+        result.update(valid=True, passed=True, max_abs=0., reference_max_abs=0.,
+                      relative_l2=0., rms_error=0., max_scaled_error=0.,
+                      elements_outside_tolerance=0, fraction_outside_tolerance=0.,
+                      worst_scaled=None, worst_absolute=None)
+        return result
+    delta = (a-b).abs()
+    allowed = atol+rtol*b.abs()
+    if not bool(torch.isfinite(delta).all()) or not bool(torch.isfinite(allowed).all()):
+        result["error"] = "overflow computing differences or allowed errors"
+        return result
+    scaled = delta/allowed
+    if not bool(torch.isfinite(scaled).all()):
+        result["error"] = "overflow computing scaled errors"
+        return result
+    violations = int((delta > allowed).sum().item())
+    max_abs = float(delta.max().item())
+    # Scale before norms/mean-square so large finite inputs do not overflow
+    # merely because the intermediate reduction squares them.
+    reference_max = float(b.abs().max().item())
+    delta_unit = delta/(max_abs or 1.)
+    reference_unit = b/(reference_max or 1.)
+    delta_norm = float(torch.linalg.vector_norm(delta_unit).item())
+    reference_norm = float(torch.linalg.vector_norm(reference_unit).item())
+    if not max_abs:
+        relative_l2 = 0.
+    else:
+        denominator, denominator_unit = reference_max, reference_norm
+        if not reference_norm or reference_max < 1e-30/reference_norm:
+            denominator, denominator_unit = 1e-30, 1.
+        # frexp/ldexp avoids an overflowing intermediate quotient when the
+        # complete relative norm is still representable in FP64.
+        numerator_m, numerator_e = math.frexp(max_abs)
+        denominator_m, denominator_e = math.frexp(denominator)
+        try:
+            relative_l2 = math.ldexp((numerator_m/denominator_m)*
+                                    (delta_norm/denominator_unit), numerator_e-denominator_e)
+        except OverflowError:
+            relative_l2 = math.inf
+    rms = max_abs*float(delta_unit.square().mean().sqrt().item())
+    if not math.isfinite(relative_l2) or not math.isfinite(rms):
+        result["error"] = "overflow computing norm diagnostics"
+        return result
+
+    flat_a, flat_b = a.reshape(-1), b.reshape(-1)
+    flat_delta, flat_allowed, flat_scaled = delta.reshape(-1), allowed.reshape(-1), scaled.reshape(-1)
+
+    def location(flat):
+        return {"flat_index": flat, "index": _index(flat, a.shape),
+                "actual": float(flat_a[flat].item()), "reference": float(flat_b[flat].item()),
+                "abs_error": float(flat_delta[flat].item()),
+                "allowed_abs_error": float(flat_allowed[flat].item()),
+                "scaled_error": float(flat_scaled[flat].item())}
+
+    result.update(valid=True, passed=violations == 0, max_abs=max_abs,
+                  reference_max_abs=reference_max, relative_l2=relative_l2,
+                  rms_error=rms, max_scaled_error=float(scaled.max().item()),
+                  elements_outside_tolerance=violations,
+                  fraction_outside_tolerance=violations/elements,
+                  worst_scaled=location(int(flat_scaled.argmax().item())),
+                  worst_absolute=location(int(flat_delta.argmax().item())))
+    return result
+
+
+def classify_accuracy(native_vs_fp64, native_vs_fla, *, gate="fp64"):
+    """Classify flat name->metric mappings without modifying their thresholds.
+
+    FP64 accuracy is always required. ``both`` additionally requires native/FLA
+    agreement. Invalid comparisons in EITHER mapping always reject timing,
+    including when FLA agreement itself is diagnostic under the FP64 gate.
+    Empty/missing mappings do not pass by vacuous truth.
+    """
+    if gate not in ("fp64", "both"):
+        raise ValueError("accuracy gate must be fp64 or both")
+    invalid = []
+    for source, values in (("native_vs_fp64", native_vs_fp64), ("native_vs_fla", native_vs_fla)):
+        if not values:
+            invalid.append(source+":missing comparisons")
+        else:
+            invalid.extend(source+":"+str(name) for name, metric in values.items()
+                           if metric.get("valid") is not True)
+    native_ok = bool(native_vs_fp64) and all(metric.get("valid") is True and metric.get("passed") is True
+                                            for metric in native_vs_fp64.values())
+    fla_ok = bool(native_vs_fla) and all(metric.get("valid") is True and metric.get("passed") is True
+                                      for metric in native_vs_fla.values())
+    passed = not invalid and native_ok and (gate == "fp64" or fla_ok)
+    if invalid:
+        status = "invalid_comparison"
+    elif not native_ok:
+        status = "native_accuracy_failed"
+    elif not fla_ok:
+        status = "passed_with_fla_mismatch" if passed else "fla_agreement_failed"
+    else:
+        status = "passed"
+    return {"gate": gate, "valid": not invalid, "passed": passed, "status": status,
+            "native_accuracy_passed": native_ok, "fla_agreement_passed": fla_ok,
+            "invalid_comparisons": invalid,
+            "failed_native_tensors": [str(name) for name, metric in (native_vs_fp64 or {}).items()
+                                      if metric.get("valid") is not True or metric.get("passed") is not True],
+            "failed_fla_tensors": [str(name) for name, metric in (native_vs_fla or {}).items()
+                                   if metric.get("valid") is not True or metric.get("passed") is not True]}

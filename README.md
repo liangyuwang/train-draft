@@ -119,7 +119,22 @@ Prefill 按 chunk→loop 执行，hidden 用双缓冲，初始输入和末轮输
 
 不开 overlap 时直接读取 tape，省去 staging 复制；开启时双缓冲预取并保护 producer/consumer 生命周期。这是 GPU global-memory D2D 搬运，不是 CPU offload 或 TMA，可能增加流量，必须单独测量。会话复用 handles、events 和 scratch，减少重复分配和逐调用 host 同步。cuBLAS 可能增加某些阶段的 kernel 数量；不能据此声称总 launch 数必然减少。
 
-速度报告默认比较 FLA、旧小块递推、窗口化递推、窗口化 WY、自动分流，以及自动分流加 cache/overlap。窗口化递推与 WY 使用相同窗口，单独隔离调度收益和算法收益；WY/auto/cache 组合共享同一计算配置。原来的 policy/prewarm/GEMM/staging 诊断选项仍保留。所有 native 组使用相同会话生命周期。每组先过精度门槛，分别报告首次设置与首调用成本、稳态 prefill/backward/forward+backward/decode 的 host wall/CUDA event 时间；首次调用不等于冷显存测试。仅 backward 的建图、decode 的 prompt prefill 在稳态计时外。
+速度报告默认比较 FLA、旧小块递推、窗口化递推、窗口化 WY、自动分流，以及自动分流加 cache/overlap。窗口化递推与 WY 使用相同窗口，单独隔离调度收益和算法收益；WY/auto/cache 组合共享同一计算配置。原来的 policy/prewarm/GEMM/staging 诊断选项仍保留。所有 native 组使用相同会话生命周期。每组先完成精度预检，分别报告首次设置与首调用成本、稳态 prefill/backward/forward+backward/decode 的 host wall/CUDA event 时间；首次调用不等于冷显存测试。仅 backward 的建图、decode 的 prompt prefill 在稳态计时外。
+
+`benchmark.py` 默认 `--accuracy-gate fp64`：用原递推 FP64 检查 native 精度，独立记录与官方 FLA 的一致性；`--accuracy-gate both` 额外要求 FLA 逐元素对照通过。若 native 通过 FP64 而 FLA 对照越界，测速可以继续，报告标记 `passed_with_fla_mismatch`，不把 FLA 对照写成通过。FP64 oracle 来自本项目原递推，不能独立证明模型结构与 FLA 一致，因此 FLA 差异仍须审查。`test_accuracy.py`、`test_rule.py` 和 `test_wy.py` 的严格验收规则没有因此改变。
+
+容差不再在 benchmark 内硬编码：`--atol/--rtol` 控制 output/cache 对 FLA 的对照，`--grad-atol/--grad-rtol` 控制梯度；对应的 `--fp64-*` 参数独立控制 FP64 预算。两套默认值分别保留原来的 `5e-4/3e-3` 和梯度 `2e-3/5e-3`，不按长度放宽，也不自动追随观测误差。全部比较以 FP64 计算误差，记录越界数量/比例，以及最大 scaled error 的位置、实际值、参考值和允许误差。先写出所有张量诊断，再决定是否测速；形状、设备或非有限数值错误始终阻止测速。
+
+FP64 oracle 使用同一批 FP32 输入、权重、cache 和 cotangent 转换而来，每个长度只计算一次完整前缀；decode 各自续接本实现的 prefill cache，逐步检查输出和状态。预检耗时单独记录，FP64 校验可能较慢，且不计入速度结果；预检输出/梯度张量在所有计时和显存统计之前释放。若 FLA 自身未通过 FP64 预算，其计时明确标为诊断测量，`speedup_vs_fla` 为 null，原始时间比保留为 `raw_speed_ratio_vs_fla`。
+
+```bash
+# 针对原来发生容差尾部越界的长度；默认值未放宽
+python -m shared_gdn_cuda.torch.benchmark --lengths 2048 \
+    --accuracy-gate fp64 --report reports/accuracy_tail_2048.json
+# 同时强制要求 FLA 一致性；失败前仍保存完整诊断
+python -m shared_gdn_cuda.torch.benchmark --lengths 2048 \
+    --accuracy-gate both --report reports/strict_alignment_2048.json
+```
 
 PyTorch allocator peak 包括 session scratch，`scratch_bytes` 是其子集，不应再相加；cuBLAS/runtime 的内部内存不包含在此数值中。没有已测得的 GPU 加速结论。权重缓存收益必须结合 DRAM 流量、L2 命中、实际 Tensor Core 使用、占用率和端到端时间判断，profiling 入口及 Nsight 指令见 [`PROFILE.txt`](shared_gdn_cuda/torch/PROFILE.txt)。
 
@@ -137,6 +152,8 @@ bash shared_gdn_cuda/build.sh workspace-check
 python3 shared_gdn_cuda/verify.py --recurrence wy --wy-chunk-size 32 --report shared_gdn_cuda/results/verification_wy_cpu.json
 python3 tests/check_binding_schedule.py
 python3 tests/check_wy_cuda_schedule.py
+python3 tests/check_accuracy_metrics.py
+python3 tests/check_benchmark_accuracy.py
 ```
 
 独立 CLI 说明见 `shared_gdn_cuda/README.txt`。上游源码正文不随分支分发，保留 URL/hash 和数值 fixture。原仓库 `.gitmodules` 的 dataloader 配置与本实验无依赖关系。

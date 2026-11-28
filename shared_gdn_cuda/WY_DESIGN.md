@@ -94,3 +94,21 @@ python3 tests/check_wy_cuda_schedule.py
 ```
 
 The host CUDA-body simulation tests indexing and synchronization dependencies of extracted kernel bodies using host adapters. It is not nvcc compilation, GPU racecheck, or GPU numerical validation. For real profiling, see `torch/PROFILE.txt`; separate local WY stages from forward/reverse boundary passes. A coarse affine scan should only be considered after those boundary passes are measured to dominate end-to-end time.
+
+## Benchmark gate versus strict accuracy suites
+
+`torch.benchmark` now collects all native/FLA/FP64 diagnostics before gating. Its
+default `--accuracy-gate fp64` requires native output, cache, gradients and decode
+continuation to meet independently configurable FP64 budgets; a finite FLA
+agreement tail remains visible but need not stop timing. `--accuracy-gate both`
+also requires the original native-versus-FLA elementwise agreement. The numeric
+default tolerances are unchanged; no length-dependent relaxation is applied.
+Invalid shape/device/nonfinite data always blocks timing. An FLA baseline that
+fails its FP64 budget is timed diagnostically with `speedup_vs_fla=null`.
+
+Use `--atol/--rtol/--grad-atol/--grad-rtol` for FLA agreement and the corresponding
+`--fp64-*` flags for the independent oracle budget. Oracle inputs and cotangents
+are promoted from the exact same FP32 fixture values; FP64 is never a timed
+competitor. Oracle results are released before timing. The oracle is native
+recurrence, so FLA disagreement still needs semantic review. This benchmark fix
+does not change `test_wy` or the strict FLA accuracy suites' acceptance rules.

@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""Host-only regression of benchmark CLI and actual preflight/control flow.
+
+Uses Python stdlib runtime adapters and injected diagnostic outcomes. No torch,
+FLA or GPU kernels execute; temporary synthetic reports are deleted. Numeric
+metric arithmetic is separately covered by check_accuracy_metrics.py.
+"""
+from __future__ import annotations
+
+from contextlib import nullcontext, redirect_stdout, redirect_stderr
+import gc
+import importlib.machinery
+import io
+import json
+from pathlib import Path
+import sys
+import tempfile
+import types
+import unittest
+from unittest.mock import patch
+import weakref
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from shared_gdn_cuda.torch import benchmark
+
+
+class Tensor:
+    live = weakref.WeakSet()
+
+    def __init__(self, shape, signature, dtype="float32", owner=None, decoded=False):
+        self.shape = tuple(shape)
+        self.signature, self.dtype, self.owner = signature, dtype, owner
+        self.decoded = decoded
+        self.device = "cuda:0"
+        self.requires_grad = False
+        self.live.add(self)
+
+    def copy(self, dtype=None):
+        return Tensor(self.shape, self.signature, dtype or self.dtype, self.owner, self.decoded)
+
+    def detach(self):
+        return self.copy()
+
+    def clone(self):
+        return self.copy()
+
+    def to(self, dtype):
+        return self.copy(dtype)
+
+    def requires_grad_(self, enabled=True):
+        self.requires_grad = enabled
+        return self
+
+    def __mul__(self, scalar):
+        return Tensor(self.shape, ("scaled", self.signature, scalar), self.dtype)
+
+    def split(self, size):
+        assert size == 1
+        return [Tensor((1,)+self.shape[1:], ("token", self.signature, index), self.dtype)
+                for index in range(self.shape[0])]
+
+
+class Runtime:
+    """Metadata-only adapter: numerical results are supplied by metric scenarios."""
+    def __init__(self, scenario):
+        self.scenario = scenario
+        self.calls, self.grad_calls, self.metrics, self.reports = [], [], [], []
+        self.events = self.peak_resets = self.counter = 0
+        self.float64_live_at_timing = []
+        self.torch = types.ModuleType("torch")
+        self.torch.__spec__ = importlib.machinery.ModuleSpec("torch", loader=None)
+        self.torch.__version__ = "HOST_TEST_ADAPTER_NOT_TORCH"
+        self.torch.version = types.SimpleNamespace(cuda="NOT_CUDA")
+        self.torch.float32, self.torch.float64 = "float32", "float64"
+        self.torch.backends = types.SimpleNamespace(cuda=types.SimpleNamespace(matmul=types.SimpleNamespace()),
+                                                   cudnn=types.SimpleNamespace())
+        self.torch.set_float32_matmul_precision = lambda _: None
+        self.torch.set_grad_enabled = lambda _: nullcontext()
+        self.torch.no_grad = lambda: nullcontext()
+        self.torch.device = lambda value: value
+        self.torch.Generator = lambda **_: types.SimpleNamespace(manual_seed=lambda seed: seed)
+        self.torch.randn, self.torch.zeros = self.randn, self.zeros
+        self.torch.cat, self.torch.stack = self.cat, self.stack
+        self.torch.autograd = types.SimpleNamespace(grad=self.grad)
+        self.torch.cuda = types.SimpleNamespace(is_available=lambda: True, set_device=lambda _: None,
+            get_device_name=lambda: "HOST_CONTROL_FLOW_ADAPTER", get_device_capability=lambda: (0,0),
+            synchronize=lambda: None, memory_allocated=lambda: 0, max_memory_allocated=lambda: 0,
+            reset_peak_memory_stats=self.reset_peak, Event=self.event)
+        self.module = types.ModuleType("shared_gdn_cuda.torch.module")
+        self.module.native_forward = self.native
+        self.module.make_flat_parameters = lambda cfg, **kw: Tensor((8,), ("parameters",kw["seed"]), kw["dtype"])
+        self.module.cache_shape = lambda cfg: (cfg.loops, 2)
+        self.module.load_extension = lambda: None
+        self.module.WeightCacheSession = self.session
+        self.fla_reference = types.ModuleType("shared_gdn_cuda.torch.fla_reference")
+        self.fla_reference.fla_loop, self.fla_reference.fla_metadata = self.fla, lambda: {"host_adapter": True}
+        self.fla_package = types.ModuleType("fla")
+        self.fla_package.__spec__ = importlib.machinery.ModuleSpec("fla", loader=None)
+
+    def randn(self, shape, **kwargs):
+        assert kwargs.get("dtype") == "float32", "fixtures must explicitly originate in FP32"
+        self.counter += 1
+        return Tensor(shape, ("random", self.counter, kwargs.get("generator")), kwargs.get("dtype","float32"))
+
+    def zeros(self, shape, **kwargs):
+        assert kwargs.get("dtype") == "float32", "initial cache must explicitly originate in FP32"
+        return Tensor(shape, ("zeros", tuple(shape)), kwargs.get("dtype","float32"))
+
+    @staticmethod
+    def cat(values):
+        return Tensor((sum(t.shape[0] for t in values),)+values[0].shape[1:],
+                      ("cat",tuple(t.signature for t in values)), values[0].dtype, values[0].owner, True)
+
+    @staticmethod
+    def stack(values):
+        return Tensor((len(values),)+values[0].shape, ("stack",tuple(t.signature for t in values)),
+                      values[0].dtype, values[0].owner, True)
+
+    def session(self, params, **options):
+        return Session(options)
+
+    def operation(self, owner, x, p, cfg, initial, options):
+        assert x.dtype == p.dtype == initial.dtype
+        if x.shape[0] == 1:
+            assert initial.owner == owner, ("decode must use its own prefill cache",owner,initial.owner)
+        if owner == "oracle":
+            assert options["recurrence"] == "recurrent" and options["allow_tf32"] is False
+        self.calls.append(dict(owner=owner, dtype=x.dtype, tokens=x.shape[0], x=x.signature,
+                               p=p.signature, initial=initial.signature, initial_owner=initial.owner,
+                               options=options.copy()))
+        signature = (owner, x.signature, initial.signature)
+        return Tensor(x.shape, ("output",signature), x.dtype, owner), Tensor(initial.shape, ("state",signature), x.dtype, owner)
+
+    def native(self, x, p, cfg, *, initial, **options):
+        options = options.copy(); options.pop("session",None)
+        return self.operation("oracle" if p.dtype=="float64" else "native", x,p,cfg,initial,options)
+
+    def fla(self,x,p,cfg,*,initial,**options):
+        return self.operation("fla",x,p,cfg,initial,options)
+
+    def grad(self, outputs, leaves, seeds):
+        owner = outputs[0].owner
+        assert all(t.dtype == outputs[0].dtype for t in seeds)
+        self.grad_calls.append(dict(owner=owner,dtype=outputs[0].dtype,seeds=tuple(t.signature for t in seeds)))
+        return tuple(Tensor(t.shape,("grad",index,t.signature),t.dtype,owner) for index,t in enumerate(leaves))
+
+    def reset_peak(self):
+        self.peak_resets += 1
+        gc.collect()
+        self.float64_live_at_timing.append(sum(t.dtype=="float64" for t in Tensor.live))
+        assert self.float64_live_at_timing[-1]==0, "FP64 oracle tensors retained in timed memory peaks"
+
+    def event(self, **kwargs):
+        self.events += 1
+        return types.SimpleNamespace(record=lambda: None, elapsed_time=lambda _: 1.)
+
+    def metric(self, torch, actual, reference, atol, rtol, **kwargs):
+        label=kwargs.get("label","")
+        self.metrics.append(dict(label=label,actual=actual.owner,reference=reference.owner,
+                                 actual_dtype=actual.dtype,reference_dtype=reference.dtype,atol=atol,rtol=rtol))
+        valid, passed = True, True
+        peer = actual.owner=="native" and reference.owner=="fla"
+        native_oracle = actual.owner=="native" and reference.owner=="oracle"
+        baseline_oracle = actual.owner=="fla" and reference.owner=="oracle"
+        if self.scenario=="peer_output" and peer and label.endswith("outputs") and not actual.decoded: passed=False
+        if self.scenario=="peer_gradient" and peer and label.endswith("dparams"): passed=False
+        if self.scenario=="peer_decode" and peer and actual.decoded: passed=False
+        if self.scenario=="native_bad" and native_oracle and label.endswith("dinitial"): passed=False
+        if self.scenario=="baseline_bad" and baseline_oracle: passed=False
+        if self.scenario=="invalid_native" and native_oracle: valid=passed=False
+        if self.scenario=="invalid_fla" and (baseline_oracle or peer): valid=passed=False
+        return dict(valid=valid,passed=passed,atol=atol,rtol=rtol,
+                    elements_outside_tolerance=int(not passed),max_scaled_error=0. if passed else 1.25,
+                    label=label,host_adapter=True)
+
+    def execute(self, extra=()):
+        with tempfile.TemporaryDirectory(prefix="gdn-benchmark-host-") as tmp:
+            path=Path(tmp)/"synthetic.json"
+            args=["--lengths","2048","--dim","4","--heads","1","--key-dim","2","--value-dim","2",
+                  "--loops","2","--variants","native_window_wy","--phases","prefill","backward","forward_backward","decode",
+                  "--decode-steps","2","--warmup","0","--repeats","1","--report",str(path),*extra]
+            modules={"torch":self.torch,"fla":self.fla_package,
+                     "shared_gdn_cuda.torch.module":self.module,"shared_gdn_cuda.torch.fla_reference":self.fla_reference}
+            with patch.dict(sys.modules,modules), patch.object(benchmark,"tensor_metrics",self.metric), \
+                    redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                code=benchmark.main(args)
+            return code,json.loads(path.read_text())
+
+
+class Session:
+    def __init__(self, options): self.options=options
+    def __enter__(self): return self
+    def __exit__(self,*_): return False
+    def stats(self): return {"host_adapter":True}
+
+
+class BenchmarkAccuracyTest(unittest.TestCase):
+    def test_cli_defaults_and_independent_budgets(self):
+        args=benchmark.parse_args([])
+        self.assertEqual(args.accuracy_gate,"fp64")
+        for fp64 in (False,True):
+            self.assertEqual(benchmark.tolerances(args,False,fp64),(5e-4,3e-3))
+            self.assertEqual(benchmark.tolerances(args,True,fp64),(2e-3,5e-3))
+        custom=benchmark.parse_args(["--atol","0.1","--rtol","0.2","--grad-atol","0.3","--grad-rtol","0.4"])
+        self.assertEqual(benchmark.tolerances(custom),(0.1,0.2))
+        self.assertEqual(benchmark.tolerances(custom,True),(0.3,0.4))
+        self.assertEqual(benchmark.tolerances(custom,False,True),(5e-4,3e-3))
+        self.assertEqual(benchmark.tolerances(custom,True,True),(2e-3,5e-3))
+
+    def test_independent_budgets_reach_every_metric_at_2048(self):
+        runtime=Runtime("pass")
+        code,report=runtime.execute(["--atol","0.11","--rtol","0.12","--grad-atol","0.13","--grad-rtol","0.14",
+                                     "--fp64-atol","0.21","--fp64-rtol","0.22","--fp64-grad-atol","0.23","--fp64-grad-rtol","0.24"])
+        self.assertEqual(code,0,report)
+        for row in runtime.metrics:
+            gradient=row["label"].split()[-1] in ("dx","dparams","dinitial")
+            expected=((0.23,0.24) if gradient else (0.21,0.22)) if row["reference_dtype"]=="float64" else ((0.13,0.14) if gradient else (0.11,0.12))
+            self.assertEqual((row["atol"],row["rtol"]),expected)
+
+    def test_invalid_tolerances_and_gates(self):
+        for prefix in ("","fp64-"):
+            for grad in ("","grad-"):
+                for field in ("atol","rtol"):
+                    for value in ("nan","inf","-inf","-1")+(("0",) if field=="atol" else ()):
+                        with self.subTest(prefix=prefix,grad=grad,field=field,value=value), redirect_stderr(io.StringIO()):
+                            with self.assertRaises(SystemExit) as raised:
+                                benchmark.parse_args(["--"+prefix+grad+field+"="+value])
+                            self.assertEqual(raised.exception.code,2)
+        with redirect_stderr(io.StringIO()),self.assertRaises(SystemExit): benchmark.parse_args(["--accuracy-gate","none"])
+
+    def test_default_accepts_output_gradient_and_decode_peer_tails(self):
+        for scenario in ("peer_output","peer_gradient","peer_decode"):
+            with self.subTest(scenario=scenario):
+                runtime=Runtime(scenario); code,report=runtime.execute()
+                self.assertEqual(code,0,report)
+                self.assertEqual(report["status"],"passed_with_fla_mismatch")
+                self.assertTrue(report["native_accuracy_passed"])
+                self.assertFalse(report["fla_agreement_passed"])
+                self.assertEqual(len(report["results"]),8)
+                native=report["accuracy_preflight"][1]
+                self.assertEqual(set(native["vs_fp64"]),{"outputs","cache","dx","dparams","dinitial"})
+                self.assertEqual(set(native["decode"]["vs_fp64"]),{"outputs","cache"})
+                self.assertEqual(len(runtime.float64_live_at_timing),8)
+
+    def test_both_gate_rejects_only_after_all_diagnostics(self):
+        runtime=Runtime("peer_output"); code,report=runtime.execute(["--accuracy-gate","both"])
+        self.assertEqual(code,1); self.assertEqual(runtime.events,0)
+        self.assertEqual(report["results"],[])
+        self.assertEqual(len(report["accuracy_preflight"]),2)
+        self.assertEqual(set(report["accuracy_preflight"][1]["gradients"]),{"dx","dparams","dinitial"})
+        self.assertIn("decode",report["accuracy_preflight"][1])
+
+    def test_native_or_invalid_errors_always_block_timing(self):
+        for scenario in ("native_bad","invalid_native","invalid_fla"):
+            with self.subTest(scenario=scenario):
+                runtime=Runtime(scenario); code,report=runtime.execute()
+                self.assertEqual(code,1); self.assertEqual(runtime.events,0)
+                self.assertEqual(report["results"],[])
+                self.assertEqual(len(report["accuracy_preflight"]),2)
+
+    def test_baseline_failure_has_no_qualified_speedup(self):
+        runtime=Runtime("baseline_bad"); code,report=runtime.execute()
+        self.assertEqual(code,0,report)
+        self.assertFalse(report["baseline_accuracy_passed"])
+        for row in report["results"]:
+            self.assertIsNone(row["speedup_vs_fla"])
+            self.assertFalse(row["speedup_accuracy_qualified"])
+            self.assertGreater(row["raw_speed_ratio_vs_fla"],0)
+
+    def test_fp64_same_values_and_cotangents_and_not_timed(self):
+        runtime=Runtime("pass"); code,report=runtime.execute(["--allow-tf32"])
+        self.assertEqual(code,0,report); self.assertEqual(report["status"],"passed")
+        oracle=[row for row in runtime.calls if row["owner"]=="oracle" and row["tokens"]==2048]
+        native=[row for row in runtime.calls if row["owner"]=="native" and row["tokens"]==2048]
+        self.assertEqual(len(oracle),1) # one prefix/VJP oracle reused by decode, never a timed call
+        for row in oracle:
+            for key in ("x","p","initial"): self.assertEqual(row[key],native[0][key])
+            self.assertFalse(row["options"]["allow_tf32"])
+            self.assertEqual(row["options"]["recurrence"],"recurrent")
+        oracle_grad=[row for row in runtime.grad_calls if row["owner"]=="oracle"]
+        native_grad=[row for row in runtime.grad_calls if row["owner"]=="native"]
+        self.assertEqual(len(oracle_grad),1)
+        self.assertEqual(oracle_grad[0]["seeds"],native_grad[0]["seeds"])
+        self.assertEqual(oracle_grad[0]["dtype"],"float64")
+        self.assertTrue(any(m["reference_dtype"]=="float64" and m["actual_dtype"]=="float32" for m in runtime.metrics))
+        self.assertFalse(any(runtime.float64_live_at_timing))
+
+
+if __name__=="__main__":
+    print("HOST-ONLY benchmark CLI/control-flow tests; no PyTorch/FLA/GPU numerical validation.",flush=True)
+    unittest.main()

@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""Stdlib unit tests for diagnostic arithmetic and accuracy-gate decisions.
+
+The small tensor adapter below executes the REAL diagnostic helper on Python
+numbers. Its CUDA-shaped metadata only exercises validation branches; no torch,
+FLA, CUDA device, kernel or numerical benchmark is run or simulated here.
+"""
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+import sys
+import types
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from shared_gdn_cuda.torch.accuracy_metrics import (classify_accuracy, tensor_metrics,
+                                                   validate_tolerances)
+
+
+class Tensor:
+    def __init__(self, values, shape=None, *, dtype='torch.float32', device='cuda:0', floating=True):
+        self.values = list(values)
+        self.shape = tuple(shape) if shape is not None else (len(self.values),)
+        if math.prod(self.shape) != len(self.values):
+            raise ValueError('bad test adapter shape')
+        self.dtype, self.device, self.floating = dtype, device, floating
+        self.is_cuda = device.startswith('cuda:')
+
+    def is_floating_point(self):
+        return self.floating
+
+    def detach(self):
+        return self
+
+    def double(self):
+        return Tensor(self.values, self.shape, dtype='torch.float64', device=self.device)
+
+    def numel(self):
+        return len(self.values)
+
+    def _new(self, values, shape=None):
+        return Tensor(values, self.shape if shape is None else shape, dtype=self.dtype, device=self.device)
+
+    def _binary(self, other, operation):
+        right = other.values if isinstance(other, Tensor) else [other]*len(self.values)
+        if len(right) != len(self.values):
+            raise ValueError('test adapter does not broadcast tensors')
+        return self._new(operation(a, b) for a, b in zip(self.values, right))
+
+    def __sub__(self, other):
+        return self._binary(other, lambda a, b: a-b)
+
+    def __add__(self, other):
+        return self._binary(other, lambda a, b: a+b)
+
+    __radd__ = __add__
+
+    def __mul__(self, other):
+        return self._binary(other, lambda a, b: a*b)
+
+    __rmul__ = __mul__
+
+    def __truediv__(self, other):
+        return self._binary(other, lambda a, b: a/b)
+
+    def __gt__(self, other):
+        return self._binary(other, lambda a, b: a>b)
+
+    def abs(self):
+        return self._new(abs(x) for x in self.values)
+
+    def square(self):
+        return self._new(x*x for x in self.values)
+
+    def sqrt(self):
+        return self._new(math.sqrt(x) for x in self.values)
+
+    def sum(self):
+        return self._new([sum(self.values)], ())
+
+    def max(self):
+        return self._new([max(self.values)], ())
+
+    def mean(self):
+        return self._new([sum(self.values)/len(self.values)], ())
+
+    def all(self):
+        return all(self.values)
+
+    def argmax(self):
+        return self._new([max(range(len(self.values)), key=self.values.__getitem__)], ())
+
+    def reshape(self, *shape):
+        return self._new(self.values, (len(self.values),) if shape == (-1,) else shape)
+
+    def __getitem__(self, item):
+        return self._new([self.values[item]], ())
+
+    def item(self):
+        if len(self.values) != 1:
+            raise ValueError('item requires scalar')
+        return self.values[0]
+
+
+TORCH = types.SimpleNamespace(
+    isfinite=lambda tensor: tensor._new(math.isfinite(x) for x in tensor.values),
+    linalg=types.SimpleNamespace(vector_norm=lambda tensor: tensor._new([math.hypot(*tensor.values)], ())))
+
+
+def measure(actual, reference, atol=.125, rtol=0., **kwargs):
+    a = actual if isinstance(actual, Tensor) else Tensor(actual)
+    b = reference if isinstance(reference, Tensor) else Tensor(reference, dtype='torch.float64')
+    result = tensor_metrics(TORCH, a, b, atol, rtol, **kwargs)
+    json.dumps(result, allow_nan=False)
+    return result
+
+
+class MetricTests(unittest.TestCase):
+    def test_exact_threshold_is_inclusive(self):
+        result = measure([1.125], [1.])
+        self.assertTrue(result['passed'])
+        self.assertEqual(result['max_scaled_error'], 1.)
+
+    def test_one_ulp_above_threshold_fails(self):
+        result = measure([math.nextafter(1.125, math.inf)], [1.])
+        self.assertFalse(result['passed'])
+        self.assertEqual(result['elements_outside_tolerance'], 1)
+
+    def test_reference_not_actual_sets_relative_scale(self):
+        result = measure([2.], [1.], atol=.25, rtol=.5)
+        self.assertFalse(result['passed'])
+        self.assertEqual(result['worst_scaled']['allowed_abs_error'], .75)
+
+    def test_near_zero_reference_uses_absolute_floor(self):
+        result = measure([.25], [0.], atol=.125, rtol=100.)
+        self.assertFalse(result['passed'])
+        self.assertEqual(result['max_scaled_error'], 2.)
+        self.assertAlmostEqual(result['relative_l2']/2.5e29, 1.)
+
+    def test_2048_single_tail_outlier_is_reported(self):
+        actual = [0.]*2048; actual[-1] = .25
+        result = measure(Tensor(actual, (32, 64)), Tensor([0.]*2048, (32, 64)))
+        self.assertFalse(result['passed'])
+        self.assertEqual(result['elements_outside_tolerance'], 1)
+        self.assertEqual(result['fraction_outside_tolerance'], 1/2048)
+        self.assertEqual(result['worst_scaled']['index'], [31, 63])
+        self.assertEqual(result['worst_scaled']['flat_index'], 2047)
+        self.assertEqual(result['worst_scaled']['reference'], 0.)
+        self.assertEqual(result['worst_scaled']['actual'], .25)
+
+    def test_max_absolute_and_scaled_can_differ(self):
+        result = measure([100.25, .125], [100., 0.], atol=.0625, rtol=.01)
+        self.assertEqual(result['worst_absolute']['flat_index'], 0)
+        self.assertEqual(result['worst_scaled']['flat_index'], 1)
+
+    def test_fp64_oracle_not_rounded_to_float32(self):
+        step = 2**-40
+        result = measure([1.], [1.+step], atol=step/2)
+        self.assertFalse(result['passed'])
+        self.assertEqual(result['max_abs'], step)
+        self.assertEqual(result['actual_dtype'], 'torch.float32')
+        self.assertEqual(result['reference_dtype'], 'torch.float64')
+
+    def test_empty_tensors(self):
+        result = measure(Tensor([], (0, 3)), Tensor([], (0, 3)))
+        self.assertTrue(result['valid'] and result['passed'])
+        self.assertIsNone(result['worst_scaled'])
+        self.assertEqual(result['elements'], 0)
+
+    def test_scalar_index(self):
+        result = measure(Tensor([1.], ()), Tensor([0.], ()))
+        self.assertEqual(result['worst_scaled']['index'], [])
+
+    def test_shape_mismatch(self):
+        result = measure(Tensor([0., 1.], (2,)), Tensor([0., 1.], (1, 2)))
+        self.assertFalse(result['valid'])
+        self.assertEqual(result['error'], 'shape mismatch')
+
+    def test_same_shape_different_device(self):
+        result = measure(Tensor([1.]), Tensor([1.], device='cuda:1'))
+        self.assertFalse(result['valid'])
+        self.assertEqual(result['error'], 'device mismatch')
+
+    def test_non_cuda_rejected_by_default(self):
+        result = measure(Tensor([1.], device='cpu'), Tensor([1.], device='cpu'))
+        self.assertFalse(result['valid'])
+        self.assertTrue(measure(Tensor([1.], device='cpu'), Tensor([1.], device='cpu'), require_cuda=False)['passed'])
+
+    def test_integer_and_complex_rejected(self):
+        for dtype in ('torch.int32', 'torch.complex64'):
+            with self.subTest(dtype=dtype):
+                result = measure(Tensor([1.], dtype=dtype, floating=False), [1.])
+                self.assertFalse(result['valid'])
+
+    def test_nonfinite_data_is_json_safe_failure(self):
+        for bad in (math.nan, math.inf, -math.inf):
+            with self.subTest(bad=bad):
+                result = measure([bad, 1.], [0., bad])
+                self.assertFalse(result['valid'])
+                self.assertEqual(result['nonfinite_actual_elements'], 1)
+                self.assertEqual(result['nonfinite_reference_elements'], 1)
+
+    def test_large_finite_values_do_not_overflow_norm(self):
+        result = measure([1e200, 1e200], [1e200, 0.], atol=1e200)
+        self.assertTrue(result['valid'] and result['passed'])
+        self.assertAlmostEqual(result['relative_l2'], 1.)
+        self.assertAlmostEqual(result['rms_error']/1e200, math.sqrt(.5))
+
+    def test_subnormal_differences_are_not_misscaled(self):
+        result = measure([1e-310], [0.], atol=1e-310)
+        self.assertTrue(result['valid'] and result['passed'])
+        self.assertEqual(result['rms_error'], 1e-310)
+
+    def test_actual_difference_overflow_is_safe_failure(self):
+        result = measure([1e308], [-1e308], atol=1.)
+        self.assertFalse(result['valid'])
+        self.assertIn('overflow', result['error'])
+
+    def test_tolerance_validation(self):
+        self.assertEqual(validate_tolerances(1., 0.), (1., 0.))
+        for atol, rtol in ((0., 0.), (-1., 0.), (math.nan, 0.), (math.inf, 0.),
+                           (1., -1.), (1., math.nan), (1., math.inf)):
+            with self.subTest(atol=atol, rtol=rtol), self.assertRaises(ValueError):
+                validate_tolerances(atol, rtol)
+
+
+class GateTests(unittest.TestCase):
+    good = {'output': {'valid': True, 'passed': True}}
+    bad = {'output': {'valid': True, 'passed': False}}
+    invalid = {'output': {'valid': False, 'passed': False}}
+
+    def test_matching_results_pass_both_modes(self):
+        for gate in ('fp64', 'both'):
+            result = classify_accuracy(self.good, self.good, gate=gate)
+            self.assertTrue(result['passed'])
+            self.assertEqual(result['status'], 'passed')
+
+    def test_fla_tail_can_pass_fp64_gate_without_changing_fla_verdict(self):
+        result = classify_accuracy(self.good, self.bad)
+        self.assertTrue(result['passed'] and result['native_accuracy_passed'])
+        self.assertFalse(result['fla_agreement_passed'])
+        self.assertEqual(result['failed_fla_tensors'], ['output'])
+        self.assertEqual(result['status'], 'passed_with_fla_mismatch')
+
+    def test_strict_both_gate_rejects_fla_tail(self):
+        result = classify_accuracy(self.good, self.bad, gate='both')
+        self.assertFalse(result['passed'])
+        self.assertEqual(result['status'], 'fla_agreement_failed')
+
+    def test_matching_wrong_native_and_fla_do_not_pass(self):
+        result = classify_accuracy(self.bad, self.good)
+        self.assertFalse(result['passed'])
+        self.assertEqual(result['status'], 'native_accuracy_failed')
+
+    def test_invalid_fla_still_blocks_fp64_gate(self):
+        result = classify_accuracy(self.good, self.invalid)
+        self.assertFalse(result['passed'] or result['valid'])
+        self.assertEqual(result['status'], 'invalid_comparison')
+
+    def test_invalid_native_blocks_both_gates(self):
+        for gate in ('fp64', 'both'):
+            self.assertFalse(classify_accuracy(self.invalid, self.good, gate=gate)['passed'])
+
+    def test_missing_comparisons_are_not_vacuous_pass(self):
+        for left, right in (({}, self.good), (self.good, {}), (None, None)):
+            result = classify_accuracy(left, right)
+            self.assertFalse(result['passed'] or result['valid'])
+
+    def test_unknown_and_fla_only_gate_rejected(self):
+        for gate in ('fla', 'none', ''):
+            with self.assertRaises(ValueError):
+                classify_accuracy(self.good, self.good, gate=gate)
+
+
+if __name__ == '__main__':
+    print('Host diagnostic/policy unit tests only; no torch/FLA/GPU execution.', flush=True)
+    unittest.main()
