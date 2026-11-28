@@ -113,7 +113,7 @@ def main(argv=None):
 
     def evaluate(kind, data, cc, *, precision='auto', recurrence='wy', tile=2,
                  window=32, stride=2, training=True, split=None, decode_prefix=None,
-                 loss='both', overlap=False):
+                 loss='both', overlap=False, cache_weights=False, prewarm_weights=False):
         x, p, state, dy, ds = data
         oracle = kind == 'oracle'
         dtype = torch.float64 if oracle else x.dtype
@@ -123,7 +123,8 @@ def main(argv=None):
         options = dict(matmul_precision='auto' if oracle else precision,
                        recurrence=recurrence if kind == 'native' else 'recurrent',
                        wy_chunk_size=16, gemm='cublas', allow_tf32=False,
-                       cache_weights=False, prewarm_weights=False, overlap=overlap if kind == 'native' else False)
+                       cache_weights=cache_weights, prewarm_weights=prewarm_weights,
+                       overlap=overlap if kind == 'native' else False)
         context = nullcontext(None) if kind == 'fla' else WeightCacheSession(pp, **options)
         with context as session, torch.set_grad_enabled(training):
             def call(tokens, cache, decoding=False):
@@ -233,6 +234,61 @@ def main(argv=None):
         row['seconds'] = time.perf_counter()-start
         report['cases'].append(row); save()
         print(('PASS ' if row['passed'] else 'FAIL ')+name, flush=True)
+
+    def run_odd_bf16_cache_policy():
+        # An odd number of BF16 parameters is a valid allocation. Cache hints
+        # must leave its final two bytes alone without changing model results.
+        cc = Config(dim=33, heads=2, key_dim=16, value_dim=24, loops=2, conv_size=3)
+        row = {'name': 'odd_bf16_cache_policy_prefill_decode_vjp',
+               'configuration': asdict(cc), 'batch': 3, 'length': 35,
+               'storage_dtype': str(torch.bfloat16), 'variants': {}}
+        report['gpu_execution_attempted'] = True
+        start = time.perf_counter()
+        try:
+            data = fixtures(cc, 3, 35, torch.bfloat16)
+            nbytes = data[1].numel()*data[1].element_size()
+            assert data[1].numel() == 7397 and nbytes == 14794, 'regression fixture changed'
+            reference, reference_dispatch = None, None
+            for cache, prewarm in ((False, False), (True, False), (False, True), (True, True)):
+                name = 'cache_%d_prewarm_%d' % (cache, prewarm)
+                actual, stats = evaluate('native', data, cc, precision='bf16',
+                    recurrence='wy', decode_prefix=33, cache_weights=cache,
+                    prewarm_weights=prewarm)
+                report['gpu_executed'] = True
+                row['variants'][name] = {'session_stats': stats}
+                assert stats['total_bytes'] == nbytes, stats
+                assert stats['offset_bytes'] == 0, stats
+                assert 0 <= stats['window_bytes'] <= nbytes-2, stats
+                assert stats['window_bytes'] % 4 == 0 and not stats['full_coverage'], stats
+                # The device-wide set-aside can be rounded up by CUDA. It is
+                # capacity, not the bounded allocation/read window above.
+                if stats['policy_active']:
+                    assert cache and stats['persisting_bytes'] >= stats['window_bytes'] > 0, stats
+                else:
+                    assert stats['persisting_bytes'] == 0, stats
+                if not cache:
+                    assert not stats['policy_active'], stats
+                warms = int(prewarm and stats['window_bytes'] > 0)
+                assert stats['prewarm_launches'] == warms, stats
+                assert stats['prewarmed_bytes'] == warms*stats['window_bytes'], stats
+                dispatch = {key: stats[key] for key in
+                    ('cublas_phase_calls', 'wy_forward_calls', 'wy_backward_calls')}
+                assert dispatch['cublas_phase_calls'] > 0 and dispatch['wy_forward_calls'] > 0, stats
+                if reference is None:
+                    reference, reference_dispatch = actual, dispatch
+                assert dispatch == reference_dispatch, 'cache flags changed compute dispatch'
+                metrics = {key: tensor_metrics(torch, value, reference[key], 0., 0., label=key)
+                           for key, value in actual.items()}
+                row['variants'][name]['vs_cache_disabled'] = metrics
+                assert all(value['valid'] and value['passed'] for value in metrics.values()), metrics
+            row['passed'] = True
+        except Exception as error:
+            row.update(passed=False, error=str(error), traceback=traceback.format_exc())
+        row['seconds'] = time.perf_counter()-start
+        report['cases'].append(row); save()
+        print(('PASS ' if row['passed'] else 'FAIL ')+row['name'], flush=True)
+
+    run_odd_bf16_cache_policy()
 
     for precision in ('auto', 'fp32', 'tf32', 'bf16'):
         for recurrence in ('recurrent', 'wy'):

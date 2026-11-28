@@ -108,7 +108,9 @@ class Runtime:
         self.module.native_forward = self.native
         self.module.make_flat_parameters = lambda cfg, **kw: Tensor((8,), ("parameters",kw["seed"]), kw["dtype"])
         self.module.cache_shape = lambda cfg, batch_size=None: (cfg.loops, 2) if batch_size is None else (cfg.loops, batch_size, 2)
-        self.module.load_extension = lambda: None
+        self.extension = types.SimpleNamespace(binding_api_version=lambda: -1,
+                                               __file__="HOST_TEST_ADAPTER_NOT_NATIVE")
+        self.module.load_extension = lambda: self.extension
         self.module.WeightCacheSession = self.session
         self.fla_reference = types.ModuleType("shared_gdn_cuda.torch.fla_reference")
         self.fla_reference.fla_loop, self.fla_reference.fla_metadata = self.fla, lambda **kwargs: {"host_adapter": True, **kwargs}
@@ -228,6 +230,58 @@ class BenchmarkAccuracyTest(unittest.TestCase):
         self.assertEqual(benchmark.tolerances(custom,False,True),(5e-4,3e-3))
         self.assertEqual(benchmark.tolerances(custom,True,True),(2e-3,5e-3))
 
+    def test_report_records_loaded_binding_identity(self):
+        # Deliberately not the current ABI: this stub bypasses the real loader
+        # guard and verifies the report reads the loaded object, not a constant.
+        runtime = Runtime("pass")
+        code, report = runtime.execute(["--phases", "prefill"])
+        self.assertEqual(code, 0, report)
+        self.assertEqual(report["environment"]["native_binding_api_version"], -1)
+        self.assertEqual(report["environment"]["native_extension_file"], "HOST_TEST_ADAPTER_NOT_NATIVE")
+        del runtime.extension.__file__
+        code, report = runtime.execute(["--phases", "prefill"])
+        self.assertEqual(code, 0, report)
+        self.assertIsNone(report["environment"]["native_extension_file"])
+
+    def test_execution_metadata_resolves_precision_without_claiming_tensor_cores(self):
+        for dtype, requested, allow_tf32, expected in (
+            ("float32", "auto", False, "fp32"),
+            ("float32", "auto", True, "tf32"),
+            ("bfloat16", "auto", False, "bf16"),
+            ("bfloat16", "fp32", False, "fp32"),
+            ("bfloat16", "tf32", False, "tf32"),
+            ("float32", "bf16", False, "bf16"),
+        ):
+            with self.subTest(dtype=dtype, requested=requested, allow_tf32=allow_tf32):
+                options = dict(gemm="cublas", matmul_precision=requested, allow_tf32=allow_tf32, recurrence="auto")
+                data = benchmark.native_execution_metadata(dtype, options, {"cublas_phase_calls": 7})
+                self.assertEqual(data["projection_precision_requested"], requested)
+                self.assertEqual(data["projection_precision_effective"], expected)
+                self.assertEqual(data["projection_backend"], "cublas")
+                self.assertTrue(data["cublas_observed_session"])
+                self.assertEqual(data["tensor_core_usage"], "not_profiled")
+                self.assertEqual(data["wy_core_when_selected"], "strict_fp32_simt")
+
+    def test_execution_observations_do_not_infer_dispatch_from_requested_mode(self):
+        options = dict(gemm="cublas", recurrence="auto")
+        # One session can contain WY prompt prefill and recurrent decode. These
+        # are session observations, not a claim that the timed decode used WY.
+        stats = dict(wy_forward_calls=4, wy_backward_calls=0, parallel_forward_launches=8,
+                     parallel_backward_launches=0, recurrence_fallbacks=1, cublas_phase_calls=20)
+        data = benchmark.native_execution_metadata("float32", options, stats)
+        self.assertEqual(data["recurrence_requested"], "auto")
+        self.assertEqual(data["recurrence_observed_session"], ["wy", "parallel_recurrent", "scalar_recurrent_fallback"])
+        for absent in (None, {}, {"wy_forward_calls": 0, "wy_backward_calls": 0}):
+            data = benchmark.native_execution_metadata("float32", {"recurrence": "wy"}, absent)
+            self.assertEqual(data["recurrence_requested"], "wy")
+            self.assertEqual(data["recurrence_observed_session"], [])
+            self.assertIsNone(data["cublas_observed_session"])
+        data = benchmark.native_execution_metadata("bfloat16", {"gemm": "scalar", "recurrence": "recurrent"}, {"cublas_phase_calls": 0})
+        self.assertEqual(data["projection_backend"], "scalar")
+        self.assertEqual(data["projection_precision_effective"], "bf16")
+        self.assertFalse(data["cublas_observed_session"])
+        self.assertEqual(data["recurrence_observed_session"], [])
+
     def test_independent_budgets_reach_every_metric_at_2048(self):
         runtime=Runtime("pass")
         code,report=runtime.execute(["--atol","0.11","--rtol","0.12","--grad-atol","0.13","--grad-rtol","0.14",
@@ -329,6 +383,18 @@ class BenchmarkAccuracyTest(unittest.TestCase):
             self.assertTrue(native)
             self.assertTrue(all(r['dtype']=='bfloat16' and r['initial_dtype']=='float32' for r in native))
             self.assertTrue(all(r['options']['matmul_precision']==precision for r in native))
+            for row in report['results']:
+                if row['variant'] == 'fla':
+                    self.assertIsNone(row['native_execution'])
+                    continue
+                metadata = row['native_execution']
+                self.assertEqual(metadata['projection_precision_effective'], 'bf16' if precision == 'auto' else precision)
+                self.assertEqual(metadata['projection_precision_requested'], precision)
+                self.assertEqual(metadata['recurrence_requested'], 'wy')
+                # The host runtime adapter has no actual CUDA dispatch counters.
+                self.assertEqual(metadata['recurrence_observed_session'], [])
+                self.assertIsNone(metadata['cublas_observed_session'])
+                self.assertEqual(metadata['tensor_core_usage'], 'not_profiled')
             self.assertTrue(all(r['dtype']=='float64' and r['initial_dtype']=='float64' and
                                 r['options']['matmul_precision']=='fp32'
                                 for r in runtime.calls if r['owner']=='oracle'))

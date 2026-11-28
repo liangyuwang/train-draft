@@ -21,8 +21,11 @@ inline WeightCachePlan plan_weight_cache(
     std::size_t offset, bool request_persistence) {
     if (!std::isfinite(fraction) || fraction<=0 || fraction>1)
         throw std::invalid_argument("l2_fraction must be finite and in (0, 1]");
-    if ((weights%4) || (offset%4))
-        throw std::invalid_argument("weight bytes and L2 offset must be 4-byte aligned");
+    // BF16 allocations can end in a two-byte tail. Only the prewarm read
+    // address and window must be word-aligned, not the allocation length.
+    // Round the bounded window down below; an uncovered tail is valid.
+    if (offset%4)
+        throw std::invalid_argument("L2 offset must be 4-byte aligned");
     if (offset>weights || (weights && offset==weights))
         throw std::invalid_argument("L2 window offset is outside the weight allocation");
     WeightCachePlan p;

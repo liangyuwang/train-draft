@@ -281,7 +281,7 @@
     "shared_gdn_cuda/build.sh": "3fb31d7401a2f37e651388b8630938d1864b1ec35c9947917e719e71cf69748d",
     "shared_gdn_cuda/include/gdn_backend.hpp": "3ed9e75d19a73cb08d56f14970f3cfe5e3bc6c47f18317d4981e2ce37337d037",
     "shared_gdn_cuda/include/gdn_bfloat16.hpp": "42850f47b69d9ae3e66117088f0a90ead0063034201ec6f17141e1f8625aca4f",
-    "shared_gdn_cuda/include/gdn_cache_plan.hpp": "4bc26ac067a21f00aabd8864c368ad4107f061bb0ff1236c194e8f319c6e537d",
+    "shared_gdn_cuda/include/gdn_cache_plan.hpp": "904971e987b9472cb6f417f64f685ee09b53edef6be40bc20d47c7489937e351",
     "shared_gdn_cuda/include/gdn_cuda_compute.cuh": "80cfead8ced6e5db681240f319bc409a7636f0b3bea19fb54ea55822e20931d4",
     "shared_gdn_cuda/include/gdn_math.hpp": "7c520f95db6ffe81d42657ff8c46601a764a6824116b69c5c5565984012f0ffc",
     "shared_gdn_cuda/include/gdn_rule_torch.hpp": "94bb2f81b2a00f4bb982915484302be007d7340a71cb32d0eaca68b62a8a4a45",
@@ -295,7 +295,7 @@
     "shared_gdn_cuda/src/backend_cuda.cu": "76716a0f390b29881db3bf37bb9a37cb847cfd9edb1e81a4d67d951ea4a77411",
     "shared_gdn_cuda/src/main.cpp": "9a64feb5e84737e66e800befa6a203b60e13b57c11d470d109de5a3236bf45a3",
     "shared_gdn_cuda/tests/batch_math_check.cpp": "e696dc19915d3f09b90aa74194bb4bab11d55339fbedcc3932f42644ff29f4ae",
-    "shared_gdn_cuda/tests/cache_plan_test.cpp": "8382ca1f67d676536a01e6d515837f12f12c4b96a2ec0ec1648f4e990cc7e40e",
+    "shared_gdn_cuda/tests/cache_plan_test.cpp": "83a13a565f64bbb53a4d8ae395fc1837ea1316918ae2f03de37a431a5e84649a",
     "shared_gdn_cuda/tests/compact_forward_check.cpp": "51a7909b2086382d890dda4ae2dfa182d2e998d34d84326d6e629e3ab7701e40",
     "shared_gdn_cuda/tests/math_gradcheck.cpp": "ffbf450f4b6ecab7ebfb0ad1e966be403ef97a3af39ae072b5995ca2199d16b5",
     "shared_gdn_cuda/tests/mixed_math_check.cpp": "4656dd49d7547ad60e3c3d55fb1520d2d24c84d257ab6178c9dab4c8271dc5b5",
@@ -304,7 +304,7 @@
     "shared_gdn_cuda/tests/wy_gradcheck.cpp": "1114b4c4ac83ec0210c43c136ab19b1536e2897be37f0fba7885d35608a1d058",
     "shared_gdn_cuda/torch/__init__.py": "6ba291f89edb0aa031ee7a3b6bb85bd863aafad9ebe7e12096764538cff96a5f",
     "shared_gdn_cuda/torch/accuracy_metrics.py": "1b292aac3465e0df8d230246631189e0f14ac74db7310ad43171355eef44a630",
-    "shared_gdn_cuda/torch/benchmark.py": "fd2af518a65c3607698b406df888c2d8d9087c560f63ac6a3a0fbe8f8f419c8a",
+    "shared_gdn_cuda/torch/benchmark.py": "94750f129bc0c9ea41c5d49b503bcf8e1d157a7058d66f839486e4f2e256bce7",
     "shared_gdn_cuda/torch/benchmark_rule.py": "b116188bd026b15ebc51c3f168ae467c63ec9f35a59a1f76f2c635047c74ade6",
     "shared_gdn_cuda/torch/binding.cpp": "f83bb435e2cdec57eaf4cbdc8d512b68568ca578bda491fefb05aff395be850c",
     "shared_gdn_cuda/torch/build.py": "022e5e49a444fe8b52e5ece5e38bbf77a22814f8c4ea6a7e65b3d006b4bdf199",
@@ -315,14 +315,14 @@
     "shared_gdn_cuda/torch/rule_cuda.cu": "55292e9301cc57d974a7617c29958d03402849ca07c310a609b6b556439c793a",
     "shared_gdn_cuda/torch/test_accuracy.py": "47013d1bb2a24e3c4ee045ce14723027c3e9132ef76475ddc7a9c13bcaf761e0",
     "shared_gdn_cuda/torch/test_batch.py": "5114e5d6a4b644bfe8fdb8917702b44fa14e870879a78e42639cbaa2343cf3e3",
-    "shared_gdn_cuda/torch/test_mixed_precision.py": "5e883d299b26e37a94c4e63e5608d7a52237ddd5cac0c54d38d02d13e6813e73",
+    "shared_gdn_cuda/torch/test_mixed_precision.py": "325f5b6a2cd7d5f0289502f7fa5aa4ce10f4190468ab00ed1a79322ac8ef5bd6",
     "shared_gdn_cuda/torch/test_rule.py": "d41ca8610da1e0f6404c52fa03396bcdc919b8ec6befe313c6257769beb92dc8",
     "shared_gdn_cuda/torch/test_weight_cache.py": "b3ad9321b7385479baba2cf1a1dc0117d134c2beffd0d0d1abaa16a432fd355c",
     "shared_gdn_cuda/torch/test_wy.py": "aea08b04fe558a79fb83578244a15fe04e9f65f9b6eb27186a9a062f6bd1eab1",
     "shared_gdn_cuda/verify.py": "1d82134fcb9b696220bce4a994799e26730cae6ef7d51aab2d37ffa01f5039ea",
     "tests/check_accuracy_metrics.py": "1258b876f0d33b9c57a0854f430d9b8a35b0d0001907b8b6c92f2fc5935797b8",
     "tests/check_batch_binding_schedule.py": "0593e900a41ff9a5860b9b27f2c49c22c4fb7a6032eb69400fc6ecbd32b58cf3",
-    "tests/check_benchmark_accuracy.py": "ffc816fbc145a3be14283d1ca56ef6f821b28bd5bdb8225b8da656073b2969a7",
+    "tests/check_benchmark_accuracy.py": "b1f63cc7c780abe4dcd0d4550ff7179922a707fe8fe70032f40590ce58a7c6d8",
     "tests/check_binding_schedule.py": "7a851301d0d6f84b7d5782b12c8db5a98df944d8d194a712495b675d01beeca5",
     "tests/check_fla_precision_contract.py": "24d7042469ada27297df171df5432bd4329e7441513b3154461386607daf5a18",
     "tests/check_mixed_binding_schedule.py": "fe861f6677a524a6506e02a6eb46ced0cd0233b773923e3baa34321aa07ceed0",
@@ -334,7 +334,7 @@
     "tests/fixtures/mixed_gemm_adapter.cpp": "68eaf7668c5e79315bb5a130778e7ef7d9cf3c98f435372a347612b55daf0364",
     "tests/fixtures/wy_cuda_schedule_adapter.cpp": "943c744ea641b74b9fefd533efd077b7a3c8b82f14c123a9039b5905b28f6c93"
   },
-  "validated_at_utc": "2026-11-28T14:36:17.242341+00:00",
+  "validated_at_utc": "2026-11-28T15:35:33.637223+00:00",
   "invalid_option_probes_passed": 7,
   "compact_workspace_check": {
     "asan_ubsan_passed": true,
@@ -345,7 +345,8 @@
   },
   "cache_plan_check": {
     "asan_ubsan_passed": true,
-    "checks": 23
+    "checks": 34,
+    "validated_at_utc": "2026-11-28T15:35:33.637223+00:00"
   },
   "binding_schedule_check": {
     "command": "python3 tests/check_binding_schedule.py",
@@ -775,5 +776,31 @@
     "gpu_timing_run": false,
     "precision_comparison": "Same BF16-valued hidden inputs and weights; native projection/QKV/readout arrays retain FP32, FLA BF16 baseline rounds them. Error ratios against promoted-value FP64 reference are reported, not presumed.",
     "remaining_validation": "Real nvcc/PyTorch build, BF16/TF32 cuBLAS and official FLA accuracy/backward/decode/long context, asynchronous transfer correctness and hardware memory/performance metrics."
+  },
+  "bf16_cache_alignment_fix": {
+    "validated_at_utc": "2026-11-28T15:35:33.637223+00:00",
+    "base_revision": "4d3c4c330680214ccba8541b0e7bd56ff8c74029",
+    "scope": "Accept odd BF16 allocation sizes by rounding only the bounded cache/prewarm window down; benchmark execution/ABI reporting and regression tests; no GDN math, compute kernels, timing policy or tolerances changed.",
+    "host_cache_plan_checks_passed": 34,
+    "host_cache_plan_asan_ubsan": true,
+    "benchmark_control_flow_tests_passed": 14,
+    "accuracy_metric_tests_passed": 26,
+    "changed_python_ast_files_passed": 3,
+    "git_diff_check_passed": true,
+    "gpu_regression": "odd_bf16_cache_policy_prefill_decode_vjp: 7397 BF16 params, 14794 bytes; B=3, prefill=33 plus 2 decode tokens and full VJP; all four cache/prewarm combinations, zero tolerance against cache disabled",
+    "gpu_suite_default_cases": 33,
+    "gpu_suite_run": false,
+    "cuda_compilation_run": false,
+    "official_fla_run": false,
+    "gpu_timing_run": false,
+    "unavailable_probe": {
+      "exit_code": 2,
+      "missing_dependencies": [
+        "torch",
+        "fla"
+      ]
+    },
+    "packages_installed": [],
+    "performance_limit": "Reported BF16/batch timings are user measurements, not locally reproduced. WY remains strict FP32 SIMT; projection cuBLAS supports real BF16 operands. Nonmatrix dW reduction still loops over B*T per parameter. No new performance claim."
   }
 }

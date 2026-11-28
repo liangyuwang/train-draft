@@ -47,7 +47,29 @@ int main() {
     for (double fraction:{0.,-1.,1.1,std::numeric_limits<double>::infinity(),
                          std::numeric_limits<double>::quiet_NaN()})
         invalid([&]{ plan_weight_cache(16,64,64,64,fraction,0,0,true); });
-    invalid([&]{ plan_weight_cache(15,64,64,64,.5,0,0,true); });
+    // Regression: D=33 BF16 module has 7,397 parameters (14,794 bytes).
+    // Cache policy/prewarm are optional hints and must accept this allocation.
+    for (bool persistence:{false,true}) {
+        auto bf16=plan_weight_cache(14794,96*MiB,72*MiB,128*MiB,.5,0,0,persistence);
+        require(bf16.total_bytes==14794 && bf16.window_bytes==14792,
+                "odd BF16 count must round window down, not reject allocation");
+        require(!bf16.full_coverage && bf16.persisting_bytes==(persistence?14792:0),
+                "uncovered BF16 tail must be reported honestly");
+        auto tiny=plan_weight_cache(2,1024,1024,1024,1,0,0,persistence);
+        require(tiny.total_bytes==2 && tiny.window_bytes==0 && tiny.persisting_bytes==0 &&
+                !tiny.full_coverage,"sub-word allocation must produce an empty safe window");
+        auto last_word=plan_weight_cache(14794,96*MiB,72*MiB,128*MiB,1,128,14788,persistence);
+        require(last_word.offset_bytes==14788 && last_word.window_bytes==4,
+                "offset window must not include BF16 tail in a word read");
+        auto last_tail=plan_weight_cache(14794,96*MiB,72*MiB,128*MiB,1,0,14792,persistence);
+        require(last_tail.window_bytes==0,"tail-only window must skip prewarm");
+    }
+    auto unsupported_bf16=plan_weight_cache(14794,96*MiB,0,0,.5,0,0,true);
+    require(unsupported_bf16.window_bytes==14792 && unsupported_bf16.persisting_bytes==0 &&
+            !unsupported_bf16.policy_supported,"odd BF16 count without persistence support");
+    auto byte_tail=plan_weight_cache(15,64,64,64,.5,0,0,true);
+    require(byte_tail.total_bytes==15 && byte_tail.window_bytes==12 && !byte_tail.full_coverage,
+            "arbitrary trailing bytes must stay outside word reads");
     invalid([&]{ plan_weight_cache(16,64,64,64,.5,0,1,true); });
     invalid([&]{ plan_weight_cache(16,64,64,64,.5,0,16,true); });
     invalid([&]{ plan_weight_cache(16,64,64,64,.5,0,20,true); });

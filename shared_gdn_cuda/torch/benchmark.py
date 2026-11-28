@@ -118,6 +118,39 @@ def tolerances(args, gradient=False, fp64=False):
     return getattr(args, prefix+"atol"), getattr(args, prefix+"rtol")
 
 
+def native_execution_metadata(dtype, options, session_stats):
+    """Describe dispatch policy and positive observations, not hardware profiling.
+
+    Match resolved_matmul_precision<float, Storage> in gdn_backend.hpp. Counters
+    cover the entire session, so a decode row can include its WY prompt prefill.
+    Scalar recurrence without parallel dispatch has no dedicated launch counter;
+    an empty observed list is unknown, not proof that no recurrence executed.
+    """
+    requested = options.get("matmul_precision", "auto")
+    effective = requested
+    if requested == "auto":
+        effective = "bf16" if dtype == "bfloat16" else ("tf32" if options.get("allow_tf32", False) else "fp32")
+    stats = session_stats or {}
+    observed = []
+    for name, counters in (
+        ("wy", ("wy_forward_calls", "wy_backward_calls")),
+        ("parallel_recurrent", ("parallel_forward_launches", "parallel_backward_launches")),
+        ("scalar_recurrent_fallback", ("recurrence_fallbacks",)),
+    ):
+        if any(stats.get(counter, 0) > 0 for counter in counters):
+            observed.append(name)
+    return {
+        "projection_precision_requested": requested,
+        "projection_precision_effective": effective,
+        "projection_backend": options.get("gemm", "cublas"),
+        "cublas_observed_session": (stats["cublas_phase_calls"] > 0 if "cublas_phase_calls" in stats else None),
+        "recurrence_requested": options.get("recurrence", "auto"),
+        "recurrence_observed_session": observed,
+        "wy_core_when_selected": "strict_fp32_simt",
+        "tensor_core_usage": "not_profiled",
+    }
+
+
 def main(argv=None):
     args = parse_args(argv)
     report = {"status": "starting", "gpu_execution_attempted": False, "gpu_executed": False,
@@ -153,6 +186,7 @@ def main(argv=None):
                   "wy": "strict FP32 core; allow_tf32 affects shell GEMMs only; singleton decode always recurrent",
                   "bf16": "BF16 x/weights/loop output/tape; FP32 native projection outputs/core/state/cache/dW accumulation; BF16 leaf dW cast once per backward call",
                   "matmul_precision": args.matmul_precision,
+                  "native_execution": "effective projection policy is resolved from dtype/options; observed paths use cumulative session dispatch counters including setup, decode prompt and untimed forward/recompute; an empty recurrence list is unknown; cuBLAS does not prove Tensor Core use, which requires profiling",
                   "state_compute": "strict FP32 regardless of projection policy, including WY boundaries, state contractions and solve",
                   "fla_bf16_rounding": "official BF16 QKV/readout plus BF16 linear outputs; native retains these internal arrays FP32, so internal rounding policies differ"}}
     try:
@@ -176,7 +210,7 @@ def main(argv=None):
         torch.backends.cuda.matmul.allow_tf32 = torch_tf32
         torch.backends.cudnn.allow_tf32 = False
         try:
-            load_extension()
+            extension = load_extension()
         except RuntimeError as exc:
             report.update(status="unavailable", reason=str(exc))
             write_report(args.report, report)
@@ -186,6 +220,8 @@ def main(argv=None):
         report["environment"] = {"torch": torch.__version__, "torch_cuda": torch.version.cuda,
             "gpu": torch.cuda.get_device_name(), "capability": list(torch.cuda.get_device_capability()),
             "fla": fla_metadata(dtype=args.dtype), "torch_tf32": torch_tf32,
+            "native_binding_api_version": extension.binding_api_version(),
+            "native_extension_file": getattr(extension, "__file__", None),
             "fla_internal_precision": "FLA Triton kernels choose their own dot/solve precision; torch flags do not override it"}
         device = torch.device(args.device)
         rng = torch.Generator(device=device).manual_seed(args.seed)
@@ -411,6 +447,7 @@ def main(argv=None):
                                "baseline_torch_allocated_bytes": max(resident), "session_stats": stats,
                                "samples_host_ms": wall, "samples_event_ms": event,
                                "native_options": options(name) if name != "fla" else None,
+                               "native_execution": native_execution_metadata(args.dtype, options(name), stats) if name != "fla" else None,
                                "accuracy_gate": args.accuracy_gate,
                                "native_accuracy_passed": accuracy["native_accuracy_passed"],
                                "fla_agreement_passed": accuracy["fla_agreement_passed"],

@@ -198,6 +198,8 @@ WY backward 使用转置三角求解和解析 VJP，只保留微块边界矩阵�
 
 预热窗口受真实 L2 大小、请求比例、硬件 persistence/window 上限限制。`stats()` 返回总权重字节、窗口/偏移、覆盖比例判定、实际排入 stream 的预热字节及次数、policy 状态、算法计数、scratch 分配/复用计数。`full_coverage` 仅表示选中了全部参数；显式预热和 persisting policy 都不能锁住 L2。超容量只预热选定子集，不声称全部缓存。不支持 persistence 时记录原因，可继续普通 L2 预热。
 
+BF16 参数数目可以是奇数。预热按 4 字节读取，窗口长度向下取整，尾部不足 4 字节时不预热；权重计算仍使用完整参数。例 7,397 个 BF16 参数共 14,794 字节，最大预热窗口为 14,792 字节，`full_coverage=False`。显式 `l2_offset_bytes` 仍须 4 字节对齐；`persisting_bytes` 是设备实际 set-aside 容量，可能因硬件取整大于窗口长度。
+
 同一设备只允许一个本实现的 persisting-policy owner；不能与外部 context-wide L2 策略修改并发使用。退出恢复原策略，但不会恢复先前的物理 cache 内容。自然 L2 复用也可能已经足够，不能按每轮完整读取权重估算收益。
 
 ## Prefill、backward、decode 与访存
