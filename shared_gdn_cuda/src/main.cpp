@@ -11,7 +11,8 @@ namespace {
 struct Options {
     std::string input,output,backend="cpu",precision="double";
     gdn::BackendOptions compute;
-    std::string gemm="cublas";
+    std::string gemm="cublas",recurrence="auto";
+    std::size_t window_size=0;
 };
 
 Options parse(int argc,char** argv) {
@@ -21,7 +22,9 @@ Options parse(int argc,char** argv) {
         if (arg=="--help") {
             std::cout<<"gdn_native --input CASE.bin --output RESULT.json [--backend cpu|cuda]\n"
                        "           [--precision float|double] [--overlap] [--cache-weights] [--prewarm-weights]\n"
-                       "           [--gemm scalar|tiled|cublas] [--allow-tf32] [--serial-recurrence]\n";
+                       "           [--gemm scalar|tiled|cublas] [--allow-tf32] [--serial-recurrence]\n"
+                       "           [--recurrence auto|recurrent|wy] [--wy-chunk-size 16|32|64]\n"
+                       "           [--wy-min-tokens 256] [--window-size 0]\n";
             std::exit(0);
         }
         if (arg=="--overlap") { o.compute.overlap=true; continue; }
@@ -37,6 +40,10 @@ Options parse(int argc,char** argv) {
         else if (arg=="--backend") o.backend=value;
         else if (arg=="--precision") o.precision=value;
         else if (arg=="--gemm") o.gemm=value;
+        else if (arg=="--recurrence") o.recurrence=value;
+        else if (arg=="--wy-chunk-size") o.compute.wy_chunk_size=std::stoi(value);
+        else if (arg=="--wy-min-tokens") o.compute.wy_min_tokens=std::stoi(value);
+        else if (arg=="--window-size") o.window_size=std::stoull(value);
         else if (arg=="--l2-fraction") o.compute.l2_fraction=std::stod(value);
         else if (arg=="--l2-window-bytes") o.compute.l2_window_bytes=std::stoull(value);
         else if (arg=="--l2-offset-bytes") o.compute.l2_offset_bytes=std::stoull(value);
@@ -53,6 +60,13 @@ Options parse(int argc,char** argv) {
         throw std::invalid_argument("allow-tf32 requires gemm=cublas");
     if (!std::isfinite(o.compute.l2_fraction) || o.compute.l2_fraction<=0 || o.compute.l2_fraction>1)
         throw std::invalid_argument("l2 fraction must be in (0,1]");
+    if (o.recurrence=="auto") o.compute.recurrence=gdn::RecurrenceMode::Auto;
+    else if (o.recurrence=="wy") o.compute.recurrence=gdn::RecurrenceMode::WY;
+    else if (o.recurrence=="recurrent") o.compute.recurrence=gdn::RecurrenceMode::Recurrent;
+    else throw std::invalid_argument("recurrence must be auto, recurrent or wy");
+    gdn::selected_wy_chunk(o.compute,0);
+    if (o.window_size>std::size_t(std::numeric_limits<int>::max()))
+        throw std::invalid_argument("window-size exceeds int32");
     return o;
 }
 
@@ -123,6 +137,7 @@ template <class T> int execute(const Options& o) {
     c.loops=int(h[4]); c.conv_size=int(h[5]); c.norm_epsilon=f64(in);
     if (c.norm_epsilon<=0) throw std::runtime_error("norm epsilon must be positive");
     gdn::Schedule s; s.tokens=h[6]; s.chunk_size=h[7]; s.state_stride=h[8]; s.mode=int(h[9]);
+    if (o.window_size) s.chunk_size=o.window_size;
     validate_sizes(c,s);
     const std::size_t P=gdn::ParamLayout(c).total,ND=gdn::checked_mul(s.tokens,c.dim);
     const std::size_t LS=gdn::checked_mul(c.loops,gdn::StateLayout(c).total);
@@ -136,7 +151,7 @@ template <class T> int execute(const Options& o) {
     const auto params=read_vector<T>(in,P),x=read_vector<T>(in,ND),initial=read_vector<T>(in,LS);
     const auto dy=read_vector<T>(in,ND),dfinal=read_vector<T>(in,LS);
     std::unique_ptr<gdn::Backend<T>> backend;
-    if (o.backend=="cpu") backend=gdn::make_cpu_backend<T>();
+    if (o.backend=="cpu") backend=gdn::make_cpu_backend<T>(o.compute);
     else {
 #ifdef GDN_WITH_CUDA
         backend=gdn::make_cuda_backend<T>(o.compute);
@@ -155,10 +170,13 @@ template <class T> int execute(const Options& o) {
     out<<"\"cache_weights_requested\":"<<(o.compute.cache_weights?"true":"false")<<',';
     out<<"\"prewarm_weights_requested\":"<<(o.compute.prewarm_weights?"true":"false")<<',';
     out<<"\"gemm\":\""<<o.gemm<<"\",\"allow_tf32\":"<<(o.compute.allow_tf32?"true":"false")<<',';
+    out<<"\"recurrence\":\""<<o.recurrence<<"\",\"wy_chunk_size\":"<<o.compute.wy_chunk_size<<',';
     const auto cache=backend->cache_stats();
     out<<"\"weight_cache\":{\"total_bytes\":"<<cache.total_bytes
        <<",\"window_bytes\":"<<cache.window_bytes<<",\"prewarmed_bytes\":"<<cache.prewarmed_bytes
        <<",\"prewarm_launches\":"<<cache.prewarm_launches<<",\"full_coverage\":"<<(cache.full_coverage?"true":"false")
+       <<",\"wy_forward_calls\":"<<cache.wy_forward_calls<<",\"wy_backward_calls\":"<<cache.wy_backward_calls
+       <<",\"wy_chunks\":"<<cache.wy_chunks
        <<",\"policy_active\":"<<(cache.policy_active?"true":"false")<<"},";
     out<<"\"outputs\":"; array(out,result.outputs);
     out<<",\"cache\":"; array(out,result.cache);

@@ -41,8 +41,8 @@ template<class T> GDN_HD inline T history_value(
 template<class T> GDN_HD inline void forward_job(
     int phase, std::size_t job, const Config& c, std::size_t n,
     const T* p, const T* x, const T* si, T* w, T* y, T* so,
-    bool save_intermediates=true) {
-  const ParamLayout a(c); const StateLayout s(c); const WorkspaceLayout b(c,n,save_intermediates);
+    bool save_intermediates=true, int wy_chunk=0) {
+  const ParamLayout a(c); const StateLayout s(c); const WorkspaceLayout b(c,n,save_intermediates,wy_chunk);
   const std::size_t qn=c.q_width(), vn=c.v_width(), sn=qn*c.value_dim;
   const std::size_t d=c.dim, hcount=c.heads, kd=c.key_dim, vd=c.value_dim;
   const int history=c.conv_size-1;
@@ -152,8 +152,8 @@ template<class T> GDN_HD inline void forward_job(
 template<class T> GDN_HD inline void backward_job(
     int phase, std::size_t job, const Config& c, std::size_t n,
     const T* p, const T* x, const T* si, T* w,
-    const T* dy, const T* dso, T* dx, T* dsi, T* dp) {
-  const ParamLayout a(c); const StateLayout s(c); const WorkspaceLayout b(c,n);
+    const T* dy, const T* dso, T* dx, T* dsi, T* dp, int wy_chunk=0) {
+  const ParamLayout a(c); const StateLayout s(c); const WorkspaceLayout b(c,n,true,wy_chunk);
   const std::size_t qn=c.q_width(), vn=c.v_width(), sn=qn*c.value_dim;
   const std::size_t d=c.dim, hcount=c.heads, kd=c.key_dim, vd=c.value_dim;
   const int history=c.conv_size-1;

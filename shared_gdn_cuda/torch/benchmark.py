@@ -27,8 +27,16 @@ VARIANTS = {
     "native_tiled": {"gemm": "tiled"},
     "native_cublas_serial": {"parallel_recurrence": False},
     "native_stage": {"stage_weights": True},
+    "native_window_recurrent": {"recurrence": "recurrent"},
+    "native_window_wy": {"recurrence": "wy"},
+    "native_window_auto": {"recurrence": "auto"},
+    "native_window_auto_policy": {"recurrence": "auto", "cache_weights": True},
+    "native_window_auto_prewarm": {"recurrence": "auto", "prewarm_weights": True},
+    "native_window_auto_cache": {"recurrence": "auto", "cache_weights": True, "prewarm_weights": True},
+    "native_window_auto_overlap": {"recurrence": "auto", "cache_weights": True, "prewarm_weights": True, "overlap": True},
 }
-DEFAULT_VARIANTS = list(VARIANTS)[:5]
+DEFAULT_VARIANTS = ["native_cublas", "native_window_recurrent", "native_window_wy",
+                    "native_window_auto", "native_window_auto_cache", "native_window_auto_overlap"]
 
 
 def write_report(path, report):
@@ -52,6 +60,9 @@ def main(argv=None):
     parser.add_argument("--loops", type=int, default=4)
     parser.add_argument("--conv-size", type=int, default=4)
     parser.add_argument("--chunk-size", type=int, default=64)
+    parser.add_argument("--window-size", type=int, default=2048, help="outer capacity for native_window_* variants")
+    parser.add_argument("--wy-chunk-size", type=int, choices=[16, 32, 64], default=32)
+    parser.add_argument("--wy-min-tokens", type=int, default=256)
     parser.add_argument("--state-stride", type=int, default=2)
     parser.add_argument("--fla-chunk-size", type=int, choices=[16, 32, 64], default=64)
     parser.add_argument("--warmup", type=int, default=5)
@@ -67,7 +78,7 @@ def main(argv=None):
     parser.add_argument("--seed", type=int, default=2027)
     parser.add_argument("--device", default="cuda:0")
     args = parser.parse_args(argv)
-    if min(args.lengths+[args.repeats, args.decode_steps, args.chunk_size, args.state_stride]) < 1 or args.warmup < 0:
+    if min(args.lengths+[args.repeats, args.decode_steps, args.chunk_size, args.state_stride, args.window_size, args.wy_min_tokens]) < 1 or args.warmup < 0:
         parser.error("lengths/repeats/chunks/stride/decode steps must be positive; warmup nonnegative")
     if not 0 < args.l2_fraction <= 1 or min(args.l2_window_bytes, args.l2_offset_bytes) < 0:
         parser.error("invalid L2 budget or window")
@@ -88,6 +99,8 @@ def main(argv=None):
                   "memory": "torch peaks include session scratch; scratch_bytes is a subset, not additive; CUDA library internal allocations excluded",
                   "training_policy": "native boundary checkpoints/recompute versus ordinary FLA autograd",
                   "cache": "policy/prewarm do not change GEMM or recurrence; no guaranteed L2 residency",
+                  "window": "legacy variants use chunk_size; native_window_* use window_size; compare window_recurrent to window_wy to isolate WY",
+                  "wy": "strict FP32 core; allow_tf32 affects shell GEMMs only; singleton decode always recurrent",
                   "bf16": "not implemented; no cross-dtype comparisons"}}
     try:
         missing = [name for name in ("torch", "fla") if importlib.util.find_spec(name) is None]
@@ -128,7 +141,8 @@ def main(argv=None):
         def options(name):
             return dict(gemm="cublas", parallel_recurrence=True, cache_weights=False,
                         prewarm_weights=False, stage_weights=False, overlap=False,
-                        allow_tf32=args.allow_tf32, l2_fraction=args.l2_fraction,
+                        allow_tf32=args.allow_tf32, recurrence="recurrent", wy_chunk_size=args.wy_chunk_size,
+                        wy_min_tokens=args.wy_min_tokens, l2_fraction=args.l2_fraction,
                         l2_window_bytes=args.l2_window_bytes, l2_offset_bytes=args.l2_offset_bytes) | VARIANTS.get(name, {})
 
         def scope(name, p):
@@ -138,6 +152,7 @@ def main(argv=None):
             if name == "fla":
                 return fla_loop(x, p, cfg, initial=s, mode="decode" if decode else "chunk", chunk_size=args.fla_chunk_size)
             return native_forward(x, p, cfg, initial=s, chunk_size=1 if decode else args.chunk_size,
+                                  window_size=1 if decode else (args.window_size if name.startswith("native_window_") else 0),
                                   state_stride=args.state_stride, session=session, **options(name))
 
         def metrics(actual, expected, label, gradient=False):
@@ -246,7 +261,10 @@ def main(argv=None):
                            "peak_torch_allocated_bytes": max(peaks), "incremental_torch_peak_bytes": max(increments),
                            "baseline_torch_allocated_bytes": max(resident), "session_stats": stats,
                            "samples_host_ms": wall, "samples_event_ms": event,
-                           "native_options": options(name) if name != "fla" else None}
+                           "native_options": options(name) if name != "fla" else None,
+                           "effective_window": None if name == "fla" else (1 if phase == "decode" else (args.window_size if name.startswith("native_window_") else args.chunk_size)),
+                           "fla_chunk_size": args.fla_chunk_size if name == "fla" and phase != "decode" else None,
+                           "wy_chunk_size": args.wy_chunk_size if name.startswith("native_window_") else None}
                     report["results"].append(row)
                     print("%s %s N=%d: %.4f ms" % (name, phase, length, median), flush=True)
                     write_report(args.report, report)

@@ -78,11 +78,11 @@ template<class T> __global__ void residual_kernel(T* output,const T* residual,st
 }
 
 template<class T> inline bool forward_gemm(cublasHandle_t handle,cudaStream_t stream,bool tf32,
-    int phase,const Config& c,std::size_t n,const T* p,const T* x,T* w,T* y,bool save_intermediates) {
+    int phase,const Config& c,std::size_t n,const T* p,const T* x,T* w,T* y,bool save_intermediates,int wy_chunk=0) {
     if (phase!=1 && phase!=6) return false;
     if (!n) return true;
     configure(handle,stream);
-    const ParamLayout a(c); const WorkspaceLayout b(c,n,save_intermediates);
+    const ParamLayout a(c); const WorkspaceLayout b(c,n,save_intermediates,wy_chunk);
     if (phase==1) {
         const T* z=w+b.z;
         projection(handle,tf32,n,c.dim,c.q_width(),z,p+a.q,w+b.raw_q);
@@ -102,11 +102,11 @@ template<class T> inline bool forward_gemm(cublasHandle_t handle,cudaStream_t st
 }
 
 template<class T> inline bool backward_gemm(cublasHandle_t handle,cudaStream_t stream,bool tf32,
-    int phase,const Config& c,std::size_t n,const T* p,T* w,const T* dy,T* dp) {
+    int phase,const Config& c,std::size_t n,const T* p,T* w,const T* dy,T* dp,int wy_chunk=0) {
     if (phase!=0 && phase!=5 && phase!=7) return false;
     if (!n) return true;
     configure(handle,stream);
-    const ParamLayout a(c); const WorkspaceLayout b(c,n);
+    const ParamLayout a(c); const WorkspaceLayout b(c,n,true,wy_chunk);
     if (phase==0) {
         input_gradient(handle,tf32,n,c.v_width(),c.dim,p+a.out,dy,w+b.d_mixed);
     } else if (phase==5) {

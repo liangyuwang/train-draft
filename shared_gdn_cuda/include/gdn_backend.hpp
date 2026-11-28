@@ -1,18 +1,23 @@
 #pragma once
 
 #include "gdn_types.hpp"
+#include "gdn_workspace.hpp"
 #include <cstddef>
 #include <memory>
 #include <cstdint>
 #include <string>
+#include <stdexcept>
 
 namespace gdn {
 
 enum class GemmMode { Scalar, Tiled, Cublas };
+enum class RecurrenceMode { Recurrent, WY, Auto };
 struct BackendOptions {
     bool overlap=false, cache_weights=false, prewarm_weights=false;
     bool stage_weights=false, parallel_recurrence=true, allow_tf32=false;
     GemmMode gemm=GemmMode::Cublas;
+    RecurrenceMode recurrence=RecurrenceMode::Auto;
+    int wy_chunk_size=32, wy_min_tokens=256;
     double l2_fraction=0.5;
     std::size_t l2_window_bytes=0, l2_offset_bytes=0;
 };
@@ -22,11 +27,23 @@ struct WeightCacheStats {
     std::uint64_t prewarm_launches=0, prepare_calls=0, version=0;
     std::uint64_t parallel_forward_launches=0, parallel_backward_launches=0;
     std::uint64_t recurrence_fallbacks=0, cublas_phase_calls=0;
+    std::uint64_t wy_forward_calls=0, wy_backward_calls=0, wy_chunks=0;
     bool policy_supported=false, policy_active=false, full_coverage=false;
     bool prewarm_enabled=false;
     std::string reason;
 };
 
+
+inline int selected_wy_chunk(const BackendOptions& options,std::size_t tokens) {
+    if (options.wy_chunk_size!=16 && options.wy_chunk_size!=32 && options.wy_chunk_size!=64)
+        throw std::invalid_argument("wy_chunk_size must be 16, 32 or 64");
+    if (options.wy_min_tokens<1)
+        throw std::invalid_argument("wy_min_tokens must be positive");
+    // Decode has no time-parallel work; even forced WY keeps this exact path.
+    if (tokens<=1 || options.recurrence==RecurrenceMode::Recurrent) return 0;
+    if (options.recurrence==RecurrenceMode::Auto && tokens<std::size_t(options.wy_min_tokens)) return 0;
+    return options.wy_chunk_size;
+}
 
 // All pointers returned by allocate() belong to the backend. Host code may add
 // offsets, but must use upload/download to access their contents. Operations
@@ -41,6 +58,10 @@ public:
     virtual void download(T* host, const T* src, std::size_t count) = 0;
     virtual void copy(T* dst, const T* src, std::size_t count) = 0;
     virtual void zero(T* dst, std::size_t count) = 0;
+
+    // Dispatch-dependent layouts are not monotonic in token count: a short
+    // tail may select recurrent storage after a larger window selected WY.
+    virtual std::size_t workspace_size(const Config&,std::size_t tokens,bool training) const = 0;
 
     virtual void forward(const Config&, int tokens, const T* parameters,
                          const T* input, const T* initial_state, T* workspace,
@@ -81,7 +102,7 @@ public:
     virtual void synchronize() = 0;
 };
 
-template <class T> std::unique_ptr<Backend<T>> make_cpu_backend();
+template <class T> std::unique_ptr<Backend<T>> make_cpu_backend(const BackendOptions& options=BackendOptions{});
 template <class T>
 std::unique_ptr<Backend<T>> make_cuda_backend(const BackendOptions& options,
                                              void* compute_stream=nullptr,

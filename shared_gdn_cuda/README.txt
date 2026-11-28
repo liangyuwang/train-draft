@@ -11,7 +11,7 @@
 GPU 数值或加速效果。results/verification_cpu.json 与 ../reports/local_validation.json
 记录实际检查。未声称比 FLA 快。
 
-CUDA 后端包含 cuBLAS、协作 recurrence 和可选 L2 预热。默认 FP32 GEMM pedantic，
+CUDA 后端包含 cuBLAS、协作 recurrence、严格FP32 chunk-WY及其解析反向和可选L2预热。默认 FP32 GEMM pedantic，
 --allow-tf32 显式请求可使用 Tensor Core 的 TF32；FP64 保持 FP64。BF16尚未实现。
 不使用 SM100-only tcgen05/TMEM 指令；SM120/SM100/SM90分别编译，均待实机验收。
 
@@ -49,7 +49,10 @@ cache存raw projection。softplus线性阈值20，q/k与RMSNorm的epsilon独立�
   bash shared_gdn_cuda/build.sh rule-gradcheck
   bash shared_gdn_cuda/build.sh compact-check
   bash shared_gdn_cuda/build.sh cache-plan
+  bash shared_gdn_cuda/build.sh wy-gradcheck
+  bash shared_gdn_cuda/build.sh workspace-check
   python3 tests/check_binding_schedule.py
+  python3 tests/check_wy_cuda_schedule.py
 
 默认CPU对照包含FP32/FP64、同权重fixture、chunk/stride、非零初末状态梯度、
 短卷积、空序列、512-token完整BPTT和32768-token prefill/decode。
@@ -77,7 +80,11 @@ GPU独立构建
 
 CLI独立选项：
   --gemm scalar|tiled|cublas     矩阵算法；默认cublas
-  --serial-recurrence           关闭默认CTA/head协作recurrence
+  --serial-recurrence           仅关闭直接递推路径的CTA/head协作
+  --recurrence auto|recurrent|wy 默认auto；单token总走recurrent
+  --window-size 0               0使用case文件chunk_size，否则覆盖为窗口容量
+  --wy-chunk-size 32            WY微块，支持16/32/64；独立于window
+  --wy-min-tokens 256           auto在当前窗口达到此长度时使用WY
   --allow-tf32                  仅适用于cuBLAS；FP64不受影响
   --cache-weights               L2 access-policy preference
   --prewarm-weights             loop前真实读取选定权重窗口
@@ -113,7 +120,8 @@ CLI forward_ms/backward_ms是同步host时间；前向包含prepare_weights/预�
   state训练tape = L*ceil(ceil(N/C)/state_stride)*S
 普通forward/replay工作区不含逐token S/error/反向scratch，仅保留双state槽和
 投影数组。CUDA协作recurrence将活跃S放在shared；协作backward将dS放在shared。
-当前块的反向重算需要(C+1)*H*K*V token状态，大小随C而非完整N增长。
+直接递推当前窗口的反向重算需要(C+1)*H*K*V token状态。WY改为微块边界
+S/dS及O(N_window*H*(microchunk+K+V))的因子/局部VJP scratch，不保存逐tokenS。
 例D256/H4/K64/V96/C256/FP32，full工作区34195968B，compact4420608B。
 这是布局容量，不是测得的显存traffic。训练tape仍随L*N增长。
 
@@ -126,8 +134,8 @@ transfer events，不host synchronize；close时同步恢复策略。完整生�
 cuBLAS投影、O、dx与矩阵dW独立于缓存开关；dW以beta=1累计到共享allocation。
 非矩阵参数仍做解析归约。shared/register中的局部和不跨kernel永久保存，未实现
 persistent全量dW。不能保证全量权重/梯度常驻SRAM。QKV/tape/局部状态仍在global。
-recurrence协作CTA按K/V分工，时间仍串行，尚未实现FLA式chunk/WY并行、BF16或
-低延迟decode融合。cuBLAS可以增加部分阶段kernel数量，不宣称总launch数必降。
+原recurrence协作CTA按K/V分工，时间仍串行；新WY按微块并行准备/读出/局部VJP，
+微块边界按head/value tile传递。BF16、稠密affine scan和低延迟decode融合尚未实现。cuBLAS可以增加部分阶段kernel数量，不宣称总launch数必降。
 
 overlap是GPU global↔global D2D事件流水，不是CPU offload、TMA或cp.async。
 显存搬运可能增加，必须独立对照测量。RTX5090显存为GDDR7；这里沿用训练中常说
@@ -138,7 +146,11 @@ overlap是GPU global↔global D2D事件流水，不是CPU offload、TMA或cp.asy
 include/gdn_math.hpp          共享标量数学和完整VJP
 include/gdn_types.hpp         参数/cache与compact/full workspace布局
 include/gdn_cuda_compute.cuh  cuBLAS与协作shared S/dS kernels
-include/gdn_cache_plan.hpp    无CUDA依赖的容量计划
+include/gdn_cache_plan.hpp    无CUDA依赖的缓存容量计划
+include/gdn_wy_math.hpp       exact WY因子、转置求解、解析VJP
+include/gdn_wy_cuda.cuh       跨微块CUDA局部任务和shared边界S/dS
+include/gdn_workspace.hpp     dispatch相关工作区及溢出检查
+WY_DESIGN.md                 数学推导、精度与访存边界
 src/backend_cuda.cu          独立策略、真实预热、stream/event与compute调度
 include/gdn_runtime.hpp       独立CLI调度
  torch/binding.cpp           current-stream/session调度与autograd tape

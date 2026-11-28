@@ -49,6 +49,10 @@ def main(argv=None):
     parser.add_argument("--loops", type=int, default=4)
     parser.add_argument("--conv-size", type=int, default=4)
     parser.add_argument("--chunk-size", type=int, default=64)
+    parser.add_argument("--window-size", type=int, default=2048)
+    parser.add_argument("--recurrence", choices=("auto", "recurrent", "wy"), default="auto")
+    parser.add_argument("--wy-chunk-size", type=int, choices=(16, 32, 64), default=32)
+    parser.add_argument("--wy-min-tokens", type=int, default=256)
     parser.add_argument("--state-stride", type=int, default=2)
     parser.add_argument("--dtype", choices=("float32", "float64"), default="float32")
     parser.add_argument("--warmup", type=int, default=3)
@@ -70,8 +74,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     positive = (args.length, args.decode_steps, args.dim, args.heads, args.key_dim,
                 args.value_dim, args.loops, args.conv_size, args.chunk_size,
-                args.state_stride, args.repeats)
-    if min(positive) < 1 or args.warmup < 0:
+                args.state_stride, args.repeats, args.wy_min_tokens)
+    if min(positive) < 1 or args.warmup < 0 or args.window_size < 0:
         parser.error("dimensions, lengths, chunks, stride and repeats must be positive; warmup nonnegative")
     if (not math.isfinite(args.l2_fraction) or not 0 < args.l2_fraction <= 1 or
             min(args.l2_window_bytes, args.l2_offset_bytes) < 0 or args.l2_offset_bytes % 4):
@@ -127,7 +131,8 @@ def main(argv=None):
         dy = torch.randn(x.shape, device=device, dtype=dtype, generator=rng)*.1
         ds = torch.randn(initial.shape, device=device, dtype=dtype, generator=rng)*.05
         decode_tokens = torch.randn((args.decode_steps, cfg.dim), device=device, dtype=dtype, generator=rng)*.3
-        options = dict(gemm=args.gemm, parallel_recurrence=not args.serial_recurrence,
+        options = dict(recurrence=args.recurrence, wy_chunk_size=args.wy_chunk_size,
+                       wy_min_tokens=args.wy_min_tokens, gemm=args.gemm, parallel_recurrence=not args.serial_recurrence,
                        allow_tf32=args.allow_tf32, cache_weights=args.cache_weights,
                        prewarm_weights=args.prewarm_weights, stage_weights=args.stage_weights,
                        overlap=args.overlap, l2_fraction=args.l2_fraction,
@@ -143,6 +148,7 @@ def main(argv=None):
             def run(input_, state, decode=False):
                 return native_forward(input_, params, cfg, initial=state,
                                       chunk_size=1 if decode else args.chunk_size,
+                                      window_size=1 if decode else args.window_size,
                                       state_stride=args.state_stride, session=session, **options)
 
             def prepare():

@@ -1,0 +1,252 @@
+"""GPU-only full-module WY/recurrent/FP64/official-FLA accuracy regression.
+
+The FP64 oracle is this project's original recurrent native module, with the
+same FP32 input/weight/cache values converted to FP64. It is NOT FLA FP64.
+Official FLA is independently executed in FP32 with the identical model shell.
+Missing dependencies/extension/GPU => exit 2; failed checks => exit 1.
+Nothing is installed and no CPU fallback is used.
+"""
+from __future__ import annotations
+import argparse
+from contextlib import nullcontext
+from dataclasses import asdict
+import importlib.util
+import json
+from pathlib import Path
+import sys
+import time
+import traceback
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--report", type=Path, default=Path("reports/wy_accuracy.json"))
+    parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--seed", type=int, default=2143)
+    parser.add_argument("--long-length", type=int, default=32768, help="0 explicitly disables long prefill")
+    parser.add_argument("--backward-length", type=int, default=2049, help="0 explicitly disables long full VJP")
+    parser.add_argument("--forward-floor", type=float, default=2e-6)
+    parser.add_argument("--gradient-floor", type=float, default=2e-5)
+    parser.add_argument("--forward-multiplier", type=float, default=4.)
+    parser.add_argument("--gradient-multiplier", type=float, default=8.)
+    parser.add_argument("--fail-fast", action="store_true")
+    args = parser.parse_args(argv)
+    if min(args.long_length, args.backward_length) < 0:
+        parser.error("long lengths must be nonnegative")
+    import math
+    values = (args.forward_floor, args.gradient_floor, args.forward_multiplier, args.gradient_multiplier)
+    if any(not math.isfinite(v) or v <= 0 for v in values):
+        parser.error("error floors/multipliers must be finite and positive")
+    report = {"status": "starting", "gpu_attempted": False, "gpu_executed": False, "cases": [],
+              "arguments": {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
+              "oracle": "native recurrent FP64, identical FP32 values converted to FP64; not official FLA FP64",
+              "official_baseline": "installed official FLA GDN FP32 operators + identical full attention shell",
+              "precision": "strict FP32 native projection and WY; PyTorch TF32 disabled; FLA internal precision separately owned by FLA",
+              "fp64_budget": "max(floor * max(1,max_abs(reference)), multiplier * recurrent_fp32_max_abs_error), independently per tensor",
+              "budget_status": "engineering regression threshold, not a theoretical error guarantee; CLI values always recorded",
+              "fla_tolerances": {"forward": {"atol": 5e-4, "rtol": 3e-3},
+                                 "gradient": {"atol": 2e-3, "rtol": 5e-3}},
+              "packages_installed": []}
+
+    def save():
+        args.report.parent.mkdir(parents=True, exist_ok=True)
+        args.report.write_text(json.dumps(report, indent=2, allow_nan=False)+"\n")
+
+    try:
+        missing = [name for name in ("torch", "fla") if importlib.util.find_spec(name) is None]
+        if missing:
+            raise ImportError("Missing installed dependencies: "+", ".join(missing)+". Nothing installed.")
+        import torch
+        from shared_gdn.core import Config
+        from .module import WeightCacheSession, cache_shape, load_extension, make_flat_parameters, native_forward
+        from .fla_reference import fla_loop, fla_metadata, unpack_parameters
+        if not torch.cuda.is_available():
+            raise RuntimeError("CUDA GPU unavailable; no CPU fallback")
+        device = torch.device(args.device)
+        if device.type != "cuda":
+            raise ValueError("--device must select a CUDA device")
+        torch.cuda.set_device(device)
+        torch.set_float32_matmul_precision("highest")
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+        load_extension()
+        report["environment"] = {"torch": torch.__version__, "cuda": torch.version.cuda,
+                                  "gpu": torch.cuda.get_device_name(),
+                                  "capability": list(torch.cuda.get_device_capability()), "fla": fla_metadata()}
+    except Exception as exc:
+        report.update(status="unavailable", reason=str(exc)); save()
+        print("UNAVAILABLE: "+str(exc), file=sys.stderr)
+        return 2
+
+    gen = torch.Generator(device=device).manual_seed(args.seed)
+    cfg = Config(dim=32, heads=2, key_dim=16, value_dim=32, loops=2, conv_size=4)
+    serial = 0
+
+    def inputs(cc, n, gate_case=None):
+        nonlocal serial
+        serial += 1
+        pp = make_flat_parameters(cc, device=device, dtype=torch.float32, seed=args.seed+serial)
+        if gate_case:
+            with torch.no_grad():
+                weights = unpack_parameters(pp, cc)
+                if gate_case in ("weak_forget", "beta_near_one"):
+                    weights["A_log"].fill_(-10)
+                if gate_case == "strong_forget":
+                    weights["A_log"].fill_(8)  # exercise strong/possibly underflowing FP32 decay
+                if gate_case == "beta_near_zero":
+                    weights["beta_bias"].fill_(-14)
+                if gate_case == "beta_near_one":
+                    weights["beta_bias"].fill_(14)
+        xx = torch.randn((n, cc.dim), device=device, generator=gen)*.3
+        ss = torch.randn(cache_shape(cc), device=device, generator=gen)*.025
+        dy = torch.randn(xx.shape, device=device, generator=gen)*.02
+        ds = torch.randn(ss.shape, device=device, generator=gen)*.01
+        return xx, pp, ss, dy, ds
+
+    def collect(kind, cc, data, *, window, micro, stride, train, policy="wy", overlap=False,
+                split=None, decode_prefix=None):
+        x, p, initial, dy, ds = data
+        dtype = torch.float64 if kind == "oracle" else torch.float32
+        xx, pp, ss = (value.to(dtype).detach().clone().requires_grad_(train) for value in (x, p, initial))
+        native = kind != "fla"
+        options = dict(gemm="cublas", allow_tf32=False, parallel_recurrence=True,
+                       recurrence=policy if kind == "wy" else "recurrent",
+                       wy_chunk_size=micro, wy_min_tokens=256, overlap=overlap,
+                       cache_weights=False, prewarm_weights=False)
+        stats = None
+        with (WeightCacheSession(pp, **options) if native else nullcontext(None)) as scope:
+            def call(tokens, state, decode=False):
+                if native:
+                    return native_forward(tokens, pp, cc, initial=state, chunk_size=64,
+                                          window_size=1 if decode else window, state_stride=stride,
+                                          session=scope, **options)
+                return fla_loop(tokens, pp, cc, initial=state, mode="decode" if decode else "chunk")
+            with torch.set_grad_enabled(train):
+                if decode_prefix is not None:
+                    rows = []
+                    y, state = call(xx[:decode_prefix].contiguous(), ss)
+                    rows.append(y)
+                    before = scope.stats() if native else None
+                    for token in xx[decode_prefix:].split(1):
+                        y, state = call(token.contiguous(), state, True)
+                        rows.append(y)
+                    y = torch.cat(rows)
+                    if native:
+                        after = scope.stats()
+                        assert after["wy_forward_calls"] == before["wy_forward_calls"], after
+                        assert after["wy_backward_calls"] == before["wy_backward_calls"], after
+                elif split is not None and native and kind != "oracle":
+                    y0, carry = call(xx[:split].contiguous(), ss)
+                    y1, state = call(xx[split:].contiguous(), carry)
+                    y = torch.cat((y0, y1))
+                else:
+                    y, state = call(xx, ss)
+                values = {"output": y.detach(), "cache": state.detach()}
+                if train:
+                    grads = torch.autograd.grad((y, state), (xx, pp, ss), (dy.to(dtype), ds.to(dtype)))
+                    values.update(zip(("dx", "dweight", "dinitial"), (g.detach() for g in grads)))
+            if native:
+                stats = scope.stats()
+                if kind != "wy":
+                    assert stats["wy_forward_calls"] == 0 and stats["wy_backward_calls"] == 0, stats
+            torch.cuda.synchronize()
+        return values, stats
+
+    def errors(actual, expected):
+        a, b = actual.detach().double(), expected.detach().double()
+        if a.shape != b.shape or not torch.isfinite(a).all() or not torch.isfinite(b).all():
+            raise AssertionError("shape mismatch or nonfinite values")
+        err = (a-b).abs()
+        return {"max_abs": err.max().item() if err.numel() else 0.,
+                "relative_l2": (torch.linalg.vector_norm(err)/(torch.linalg.vector_norm(b)+1e-30)).item(),
+                "reference_max_abs": b.abs().max().item() if b.numel() else 0.}
+
+    def case(name, n, *, cc=cfg, window=512, micro=32, stride=1, train=True,
+             policy="wy", overlap=False, gate_case=None, split=None, decode_prefix=None):
+        started = time.perf_counter()
+        row = {"name": name, "length": n, "configuration": asdict(cc), "window_size": window,
+               "wy_chunk_size": micro, "state_stride": stride, "training": train,
+               "recurrence": policy, "overlap": overlap, "gate_case": gate_case,
+               "split": split, "decode_prefix": decode_prefix}
+        try:
+            # Set before GPU allocation/launch so partial failures remain visible.
+            report["gpu_attempted"] = True
+            data = inputs(cc, n, gate_case)
+            actual = {}
+            for kind in ("oracle", "recurrent", "wy", "fla"):
+                actual[kind], stats = collect(kind, cc, data, window=window, micro=micro, stride=stride,
+                                              train=train, policy=policy, overlap=overlap,
+                                              split=split, decode_prefix=decode_prefix)
+                if stats is not None:
+                    row[kind+"_stats"] = stats
+            report["gpu_executed"] = True
+            if n <= 1:
+                assert row["wy_stats"]["wy_forward_calls"] == 0, row["wy_stats"]
+            elif policy == "wy" or (policy == "auto" and min(n, window) >= 256):
+                assert row["wy_stats"]["wy_forward_calls"] > 0, row["wy_stats"]
+                if train:
+                    assert row["wy_stats"]["wy_backward_calls"] > 0, row["wy_stats"]
+            if name == "auto_wy_window_recurrent_tail":
+                assert row["wy_stats"]["parallel_forward_launches"] > 0, row["wy_stats"]
+            metrics = {}
+            passed = True
+            for key, oracle in actual["oracle"].items():
+                gradient = key in ("dx", "dweight", "dinitial")
+                comparisons = {kind: errors(actual[kind][key], oracle) for kind in ("recurrent", "wy", "fla")}
+                floor = args.gradient_floor if gradient else args.forward_floor
+                multiplier = args.gradient_multiplier if gradient else args.forward_multiplier
+                scale = max(1., comparisons["wy"]["reference_max_abs"])
+                budget = max(floor*scale, multiplier*comparisons["recurrent"]["max_abs"])
+                budget_ok = comparisons["wy"]["max_abs"] <= budget
+                atol, rtol = (2e-3, 5e-3) if gradient else (5e-4, 3e-3)
+                a, b = actual["wy"][key].double(), actual["fla"][key].double()
+                violations = int(((a-b).abs() > atol+rtol*b.abs()).sum().item())
+                metrics[key] = {"vs_fp64": comparisons, "wy_error_budget": budget,
+                                "wy_budget_passed": budget_ok,
+                                "vs_official_fla": {**errors(a, b), "atol": atol, "rtol": rtol,
+                                                    "elements_outside_tolerance": violations,
+                                                    "passed": violations == 0}}
+                passed = passed and budget_ok and violations == 0
+            row.update(passed=passed, metrics=metrics)
+        except Exception as exc:
+            row.update(passed=False, error=str(exc), traceback=traceback.format_exc())
+        row["seconds"] = time.perf_counter()-started
+        report["cases"].append(row); save()
+        print(("PASS " if row["passed"] else "FAIL ")+name, flush=True)
+        if args.fail_fast and not row["passed"]:
+            raise RuntimeError("--fail-fast: "+name)
+
+    try:
+        for micro in (16, 32, 64):
+            for window in (128, 512, 2048):
+                case("wy_micro_%d_window_%d" % (micro, window), window+17,
+                     window=window, micro=micro, stride=2, overlap=window == 512)
+        for n in (0, 1):
+            case("empty_identity_vjp" if not n else "singleton_forced_wy_dispatches_recurrent", n)
+        case("auto_wy_window_recurrent_tail", 545, window=512, policy="auto", overlap=True)
+        for gates in ("weak_forget", "strong_forget", "beta_near_zero", "beta_near_one"):
+            case(gates, 257, gate_case=gates)
+        case("cross_call_cache_vjp", 97, window=64, micro=16, stride=2, split=43, overlap=True)
+        case("prefill_then_decode_no_wy_during_decode", 79, window=128, micro=16,
+             train=False, decode_prefix=71)
+        long_cfg = Config(dim=32, heads=1, key_dim=16, value_dim=32, loops=2, conv_size=4)
+        if args.long_length:
+            case("long_prefill", args.long_length, cc=long_cfg, window=2048, train=False)
+        else:
+            report.setdefault("explicitly_disabled", []).append("long_prefill (--long-length 0)")
+        if args.backward_length:
+            case("long_full_vjp_sparse_windows", args.backward_length, cc=long_cfg,
+                 window=512, stride=3, overlap=True)
+        else:
+            report.setdefault("explicitly_disabled", []).append("long_full_vjp (--backward-length 0)")
+    except Exception as exc:
+        report["suite_error"] = str(exc)
+    report["cases_run"] = len(report["cases"])
+    report["cases_failed"] = sum(not c["passed"] for c in report["cases"])
+    report["status"] = "passed" if report["cases_run"] and not report["cases_failed"] and "suite_error" not in report else "failed"
+    save()
+    return 0 if report["status"] == "passed" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

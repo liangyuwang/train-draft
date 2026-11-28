@@ -17,21 +17,22 @@ o_t = scale * q_t^T S_t
 
 完整模块保留 pre-RMSNorm → QKV 投影 → causal shortconv+SiLU → Q/K L2 → GDN → 输出 RMSNorm/SiLU gate/O projection → residual。所有 loops 共享权重，各轮拥有独立 recurrent/conv cache。分块不重置状态，不截断 BPTT；完整历史可改变每一轮的 Q/K/门控。没有修改模型结构、添加 RoPE 或近似历史补偿。
 
-外围模型保留 NVlabs 参数合同（包括 beta bias）；当前 FLA 完整层的对应投影没有该 bias，因此完整模块的标准基线是“**官方 FLA GDN 算子 + 相同外围计算**”，不声称直接等于未经修改的 `fla.layers.GatedDeltaNet`。核心另有直接算子对照。FLA 使用 chunk/WY，本实现使用递推；实数数学相同，浮点归约次序不同。
+外围模型保留 NVlabs 参数合同（包括 beta bias）；当前 FLA 完整层的对应投影没有该 bias，因此完整模块的标准基线是“**官方 FLA GDN 算子 + 相同外围计算**”，不声称直接等于未经修改的 `fla.layers.GatedDeltaNet`。核心另有直接算子对照。本实现同时保留直接递推和严格 FP32 chunk-WY；实数数学相同，浮点归约次序不同。
 
 报告记录实际安装的 FLA 版本、源码 hash、可获得的 Git SHA、算子签名和精度策略。`shared_gdn/` 标准库参考及冻结 fixture 只用于本机数学排错，不充当 FLA 速度基线。
 
 ## GPU 构建与验收
 
-使用已安装的 CUDA Toolkit、兼容的 CUDA PyTorch、setuptools 和官方 [FLA](https://github.com/fla-org/flash-linear-attention)。RTX 5090 需要支持 SM120 的工具链（CUDA 12.8 起）；不执行 pip，不需要 ninja。旧扩展需要重编译，本版 binding ABI 为 2。
+使用已安装的 CUDA Toolkit、兼容的 CUDA PyTorch、setuptools 和官方 [FLA](https://github.com/fla-org/flash-linear-attention)。RTX 5090 需要支持 SM120 的工具链（CUDA 12.8 起）；不执行 pip，不需要 ninja。旧扩展需要重编译，本版 binding ABI 为 3。构建追踪头文件依赖，`--force` 可显式强制重编译。
 
 ```bash
-python -m shared_gdn_cuda.torch.build --arch 12.0
+python -m shared_gdn_cuda.torch.build --arch 12.0 --force
 # H100/H200: --arch 9.0；B200: --arch 10.0
 
 python -m shared_gdn_cuda.torch.test_rule --report reports/rule_accuracy.json
 python -m shared_gdn_cuda.torch.test_accuracy --report reports/attention_accuracy.json
 python -m shared_gdn_cuda.torch.test_weight_cache --report reports/cache_accuracy.json
+python -m shared_gdn_cuda.torch.test_wy --report reports/wy_accuracy.json
 python -m shared_gdn_cuda.torch.benchmark --report reports/attention_speed.json
 
 # 显式启用 TF32，并再次做精度对照；不自动放宽容差
@@ -51,7 +52,8 @@ from shared_gdn_cuda.torch.module import Config, SharedGDN
 
 cfg = Config(dim=128, heads=2, key_dim=64, value_dim=96, loops=4)
 model = SharedGDN(cfg, device="cuda", dtype=torch.float32,
-                  chunk_size=64, state_stride=2)
+                  window_size=2048, wy_chunk_size=32,
+                  recurrence="auto", state_stride=2)
 x = torch.randn(256, cfg.dim, device="cuda", requires_grad=True)
 
 # scope 覆盖 backward：共享 stream、cuBLAS handle、scratch 和权重缓存策略
@@ -74,12 +76,26 @@ with model.weight_cache(), torch.no_grad():
 
 会话内正常调用不做入口/出口 host synchronize；通过 events 将 copy stream 接回 compute stream。退出时同步并恢复旧 L2 policy/set-aside。临时单次调用仍有销毁同步成本。当前不支持一个会话并发使用、跨 stream 调度、CUDA Graph capture、autocast 或高阶反向；完整模块输入为单序列 `[T,D]`，独立核心支持 batch。
 
+## 窗口化 chunk-WY
+
+完整模块默认 `window_size=2048, recurrence="auto", wy_chunk_size=32, wy_min_tokens=256`。`native_forward` 函数的 `window_size=0` 保留旧 `chunk_size` 调度，便于对照。窗口内依次执行各 loop，每轮一次性为多个 WY 微块准备投影、卷积和局部因子；窗口之间携带每个 loop 的真实 recurrent/conv cache。`state_stride` 现在计数的是外层窗口。
+
+WY 准备、读出和局部 VJP 跨微块并行；边界状态及其伴随量按微块顺序传播，按 head/value tile 分工。三角求解采用直接代入，不显式求逆、不除以累计衰减。数学、causal 和参数结构不变。`recurrence="wy"` 强制多 token 窗口走 WY；单 token 始终走递推。`auto` 根据每个窗口的实际长度切换；阈值是初始工程默认值，尚未在目标 GPU 调优。
+
+WY backward 使用转置三角求解和解析 VJP，只保留微块边界矩阵及局部因子，不展开整个窗口的逐 token K×V 状态。QKV/因子/边界仍有显存流量；较短的 recurrent 尾块可能需要比大 WY 窗口更多的反向 scratch，分配会同时考虑两者。未实现完整稠密仿射 scan。
+
+新精度测试分别执行 native WY FP32、原递推 FP32、原递推 FP64 oracle 和实际官方 FLA FP32，检查 output/cache/dx/dweight/dinitial。保留现有 FLA 容差，同时单独检查 WY 相对 FP64 的误差预算；阈值和每条路径的误差都写入报告，不把 FLA 当 FP64 真值。覆盖微块/窗口大小、完整 BPTT、强弱衰减、零衰减边界、跨调用 cache VJP、decode 分流和长上下文。
+
+详细推导、存储与验收范围见 [`WY_DESIGN.md`](shared_gdn_cuda/WY_DESIGN.md)。
+
 ## 独立开关与容量边界
 
 | 开关 | 控制内容 |
 | --- | --- |
 | `gemm="cublas"` | QKV/gates/O、反向输入梯度和矩阵 dW；不读取缓存开关 |
-| `parallel_recurrence=True` | 每 head 一个协作 CTA；shared memory 保存活跃 S/dS；容量不足显式计数并退回标量路径 |
+| `parallel_recurrence=True` | 直接递推路径的协作 CTA；WY 路径独立选择，不由该开关控制 |
+| `recurrence="auto"` | 按窗口长度选择严格 FP32 WY 或原递推；也可显式指定 `wy`/`recurrent` |
+| `window_size` / `wy_chunk_size` | 外层并行窗口与内层数值微块，分别控制调度/临时存储和三角求解规模 |
 | `cache_weights=True` | 设置 bounded L2 persisting access-policy window；不切换 GEMM |
 | `prewarm_weights=True` | 首次 loop 前用真实 `ld.global.cg` 读取选定权重窗口；不修改参数 |
 | `stage_weights=True` | 小于等于 8 KiB 的参数在标量 phase kernel 内暂存 shared；不改变矩阵实现 |
@@ -87,7 +103,7 @@ with model.weight_cache(), torch.no_grad():
 | `allow_tf32=True` | 仅 cuBLAS 的显式计算精度选项；与缓存无关 |
 | `l2_fraction/window_bytes/offset_bytes` | 容量预算、可选窗口大小和起始偏移；Python 名为 `l2_fraction`、`l2_window_bytes`、`l2_offset_bytes` |
 
-普通前向和数值 replay 不写逐 token 的矩阵状态或反向 scratch；仅 backward 当前块的重算生成它们。例 `D256/H4/K64/V96/C256/FP32` 的单轮工作区从 34,195,968 B 降到 4,420,608 B（布局计算，非 GPU 流量测量）。活跃矩阵状态按 head 在 shared memory 中递推；时间依赖仍顺序推进，没有实现 FLA 的并行 WY prefill。
+普通前向和数值 replay 不写逐 token 的矩阵状态或反向 scratch；仅 backward 当前块的重算生成它们。例 `D256/H4/K64/V96/C256/FP32` 的单轮工作区从 34,195,968 B 降到 4,420,608 B（布局计算，非 GPU 流量测量）。这是原递推路径的容量对照；WY 使用不同布局，将局部算术跨微块并行，只保存微块边界状态。两条路径的边界状态传递仍有序，未做全序列 affine scan。
 
 所有 chunk/loop 的矩阵梯度直接以 GEMM `beta=1` 累加到同一个 dW allocation，避免每轮完整梯度副本。寄存器中的部分和仅活到当前 kernel；**没有保证全量 W/dW 跨 kernel 永久驻留 SRAM**。QKV、训练 tape、局部重算状态仍可访问显存。
 
@@ -99,11 +115,11 @@ with model.weight_cache(), torch.no_grad():
 
 Prefill 按 chunk→loop 执行，hidden 用双缓冲，初始输入和末轮输出尽量直接读写，state buffer 交换代替逐层复制。Decode 使用各 loop 的 recurrent/conv cache，大小与历史长度无关，不存完整 KV 序列。
 
-训练保存 `(L+1)*N*D` hidden 边界和每 `state_stride` 块的完整入口 cache；反向逆 chunk→逆 loop，局部重算内部激活和逐 token state，完整传递 recurrent/conv 伴随量。增大 stride 减少检查点但增加 replay。局部工作区随 chunk 容量增长，训练 tape 仍随上下文增长，不承诺训练中间零显存访问或零通信 CP。
+训练保存 `(L+1)*N*D` hidden 边界和每 `state_stride` 窗口的完整入口 cache；反向逆窗口→逆 loop，局部重算内部激活。递推路径保存该窗口逐 token state，WY 路径只保存微块边界及因子；两者都完整传递 recurrent/conv 伴随量。增大 stride 减少检查点但增加 replay。局部工作区随 chunk 容量增长，训练 tape 仍随上下文增长，不承诺训练中间零显存访问或零通信 CP。
 
 不开 overlap 时直接读取 tape，省去 staging 复制；开启时双缓冲预取并保护 producer/consumer 生命周期。这是 GPU global-memory D2D 搬运，不是 CPU offload 或 TMA，可能增加流量，必须单独测量。会话复用 handles、events 和 scratch，减少重复分配和逐调用 host 同步。cuBLAS 可能增加某些阶段的 kernel 数量；不能据此声称总 launch 数必然减少。
 
-速度报告默认比较 FLA 和五种相同 cuBLAS/recurrence 调度的组合：无缓存、仅 policy、仅 prewarm、policy+prewarm、再加 overlap。另有 scalar/tiled/串行 recurrence/staging 诊断选项。所有 native 组使用相同会话生命周期。每组先过精度门槛，分别报告首次设置与首调用成本、稳态 prefill/backward/forward+backward/decode 的 host wall/CUDA event 时间；首次调用不等于冷显存测试。仅 backward 的建图、decode 的 prompt prefill 在稳态计时外。
+速度报告默认比较 FLA、旧小块递推、窗口化递推、窗口化 WY、自动分流，以及自动分流加 cache/overlap。窗口化递推与 WY 使用相同窗口，单独隔离调度收益和算法收益；WY/auto/cache 组合共享同一计算配置。原来的 policy/prewarm/GEMM/staging 诊断选项仍保留。所有 native 组使用相同会话生命周期。每组先过精度门槛，分别报告首次设置与首调用成本、稳态 prefill/backward/forward+backward/decode 的 host wall/CUDA event 时间；首次调用不等于冷显存测试。仅 backward 的建图、decode 的 prompt prefill 在稳态计时外。
 
 PyTorch allocator peak 包括 session scratch，`scratch_bytes` 是其子集，不应再相加；cuBLAS/runtime 的内部内存不包含在此数值中。没有已测得的 GPU 加速结论。权重缓存收益必须结合 DRAM 流量、L2 命中、实际 Tensor Core 使用、占用率和端到端时间判断，profiling 入口及 Nsight 指令见 [`PROFILE.txt`](shared_gdn_cuda/torch/PROFILE.txt)。
 
@@ -116,7 +132,11 @@ bash shared_gdn_cuda/build.sh gradcheck
 bash shared_gdn_cuda/build.sh rule-gradcheck
 bash shared_gdn_cuda/build.sh compact-check
 bash shared_gdn_cuda/build.sh cache-plan
+bash shared_gdn_cuda/build.sh wy-gradcheck
+bash shared_gdn_cuda/build.sh workspace-check
+python3 shared_gdn_cuda/verify.py --recurrence wy --wy-chunk-size 32 --report shared_gdn_cuda/results/verification_wy_cpu.json
 python3 tests/check_binding_schedule.py
+python3 tests/check_wy_cuda_schedule.py
 ```
 
 独立 CLI 说明见 `shared_gdn_cuda/README.txt`。上游源码正文不随分支分发，保留 URL/hash 和数值 fixture。原仓库 `.gitmodules` 的 dataloader 配置与本实验无依赖关系。

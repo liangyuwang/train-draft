@@ -235,7 +235,8 @@ class Suite:
         write_case(source, case, chunk, stride, mode)
         output.unlink(missing_ok=True)
         command = [str(self.args.binary), "--input", str(source), "--output", str(output),
-                   "--precision", precision, "--backend", self.args.backend]
+                   "--precision", precision, "--backend", self.args.backend,
+                   "--recurrence", self.args.recurrence, "--wy-chunk-size", str(self.args.wy_chunk_size)]
         if optimized in (True, "both", "overlap"):
             command += ["--overlap"]
         if optimized in (True, "both", "cache"):
@@ -249,6 +250,9 @@ class Suite:
         response = json.loads(output.read_text())
         if response.get("backend") != self.args.backend or response.get("precision") != precision:
             raise AssertionError("native runner did not report the requested backend/precision")
+        if self.args.recurrence == "wy" and mode != 2 and min(len(case.inputs), chunk) > 1:
+            if response.get("weight_cache", {}).get("wy_forward_calls", 0) < 1:
+                raise AssertionError("forced WY case did not execute WY")
         response["process_seconds"] = time.monotonic()-start
         return response
 
@@ -284,6 +288,7 @@ class Suite:
                   "overlap": optimized in (True, "both", "overlap"),
                   "cache_weights": optimized in (True, "both", "cache"),
                   "metrics": metrics, "native_stats": response.get("stats", {}),
+                  "recurrence_stats": response.get("weight_cache", {}),
                   "process_seconds": response["process_seconds"]}
         self.results.append(record)
         print("PASS %-38s %6s %-7s chunk=%d stride=%d%s" %
@@ -317,6 +322,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=Path(__file__).parent/"build/gdn_cpu")
     parser.add_argument("--backend", choices=("cpu", "cuda"), default="cpu")
+    parser.add_argument("--recurrence", choices=("recurrent", "wy", "auto"), default="recurrent")
+    parser.add_argument("--wy-chunk-size", type=int, choices=(16, 32, 64), default=32)
     parser.add_argument("--precision", choices=("double", "float", "both"), default="both")
     parser.add_argument("--long-length", type=int, default=32768)
     parser.add_argument("--backward-length", type=int, default=512)
@@ -383,6 +390,7 @@ def main(argv=None):
                 by_precision[name] = max(by_precision.get(name, 0.0), metrics["max_abs_error"])
         report = {
             "passed": True, "backend": args.backend, "binary": str(args.binary),
+            "recurrence": args.recurrence, "wy_chunk_size": args.wy_chunk_size,
             "precisions": list(precisions), "elapsed_seconds": time.monotonic()-started,
             "cases_run": len(suite.results), "long_context_length": args.long_length,
             "backward_length": args.backward_length,

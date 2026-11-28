@@ -1,0 +1,3865 @@
+{
+  "passed": true,
+  "backend": "cpu",
+  "binary": "/Users/ly/Documents/Project/train-draft/shared_gdn_cuda/build/gdn_cpu",
+  "recurrence": "wy",
+  "wy_chunk_size": 32,
+  "precisions": [
+    "double",
+    "float"
+  ],
+  "elapsed_seconds": 4.490509542,
+  "cases_run": 56,
+  "long_context_length": 32768,
+  "backward_length": 512,
+  "max_absolute_errors": {
+    "double": {
+      "outputs": 3.727573805178963e-14,
+      "cache": 1.2698175844150228e-15,
+      "dx": 7.069900220812997e-13,
+      "dparams": 1.4139800441625994e-12,
+      "dinitial": 9.237055564881302e-14,
+      "frozen_outputs": 2.220446049250313e-15,
+      "frozen_dx": 1.3322676295501878e-14,
+      "frozen_dparams": 3.108624468950438e-14,
+      "combined_full_prefill": 1.1102230246251565e-15,
+      "combined_final_cache": 8.881784197001252e-16
+    },
+    "float": {
+      "outputs": 6.640619539416415e-05,
+      "cache": 1.7631630353509564e-06,
+      "dx": 0.000180552706723347,
+      "dparams": 0.00036118574291776895,
+      "dinitial": 0.00010475116388164452,
+      "frozen_outputs": 1.8056770159091684e-06,
+      "frozen_dx": 1.4602608709335385e-05,
+      "frozen_dparams": 1.4904210416055719e-05,
+      "combined_full_prefill": 5.900052183482885e-07,
+      "combined_final_cache": 5.083087467605552e-07
+    }
+  },
+  "oracle": "independent Python mathematical port plus frozen upstream-source-body fixture; same explicit weights and inputs",
+  "native_pytorch_fla_executed": false,
+  "gpu_execution_verified": false,
+  "cpu_result_limit": "CPU runs share arithmetic functions with CUDA kernels; they do not validate device compilation, synchronization, residency, performance, or GPU rounding",
+  "tolerances": {
+    "double": {
+      "atol": 3e-09,
+      "rtol": 2e-09
+    },
+    "float": {
+      "atol": 0.0005,
+      "rtol": 0.003
+    }
+  },
+  "results": [
+    {
+      "name": "official_same_weights_fixture",
+      "precision": "double",
+      "configuration": {
+        "dim": 8,
+        "heads": 2,
+        "key_dim": 3,
+        "value_dim": 6,
+        "loops": 2,
+        "conv_size": 4,
+        "norm_epsilon": 1e-05
+      },
+      "length": 5,
+      "chunk_size": 5,
+      "state_checkpoint_stride": 1,
+      "mode": "train",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 2.220446049250313e-15,
+          "max_tolerance_fraction": 4.103160903740273e-07
+        },
+        "cache": {
+          "max_abs_error": 1.2698175844150228e-15,
+          "max_tolerance_fraction": 4.1814112538288014e-07
+        },
+        "dx": {
+          "max_abs_error": 8.881784197001252e-15,
+          "max_tolerance_fraction": 1.8767758513127772e-06
+        },
+        "dparams": {
+          "max_abs_error": 1.4210854715202004e-14,
+          "max_tolerance_fraction": 2.0618780320673112e-06
+        },
+        "dinitial": {
+          "max_abs_error": 9.237055564881302e-14,
+          "max_tolerance_fraction": 1.2976629464813205e-06
+        },
+        "frozen_outputs": {
+          "max_abs_error": 2.220446049250313e-15,
+          "max_tolerance_fraction": 3.0603705789399883e-07
+        },
+        "frozen_dx": {
+          "max_abs_error": 1.3322676295501878e-14,
+          "max_tolerance_fraction": 2.135343016818423e-06
+        },
+        "frozen_dparams": {
+          "max_abs_error": 2.930988785010413e-14,
+          "max_tolerance_fraction": 2.3621480344195377e-06
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 534,
+        "cache_scalars": 216,
+        "workspace_scalars": 16013,
+        "hidden_checkpoint_scalars": 120,
+        "state_checkpoint_scalars": 216,
+        "peak_allocated_bytes": 149128,
+        "chunks": 1,
+        "recomputed_tokens": 10,
+        "forward_layer_calls": 2,
+        "backward_layer_calls": 2,
+        "checkpoint_copy_bytes": 640,
+        "prefetch_copy_bytes": 640,
+        "forward_ms": 0.175958,
+        "backward_ms": 0.429583
+      },
+      "recurrence_stats": {
+        "total_bytes": 4272,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 4,
+        "wy_backward_calls": 2,
+        "wy_chunks": 4,
+        "policy_active": false
+      },
+      "process_seconds": 0.48313724999999996
+    },
+    {
+      "name": "official_same_weights_fixture",
+      "precision": "double",
+      "configuration": {
+        "dim": 8,
+        "heads": 2,
+        "key_dim": 3,
+        "value_dim": 6,
+        "loops": 2,
+        "conv_size": 4,
+        "norm_epsilon": 1e-05
+      },
+      "length": 5,
+      "chunk_size": 2,
+      "state_checkpoint_stride": 1,
+      "mode": "train",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 1.7763568394002505e-15,
+          "max_tolerance_fraction": 2.783140720665409e-07
+        },
+        "cache": {
+          "max_abs_error": 1.1345091532888318e-15,
+          "max_tolerance_fraction": 3.7358510382568795e-07
+        },
+        "dx": {
+          "max_abs_error": 5.329070518200751e-15,
+          "max_tolerance_fraction": 1.0834115141669213e-06
+        },
+        "dparams": {
+          "max_abs_error": 1.4210854715202004e-14,
+          "max_tolerance_fraction": 1.5582131692722427e-06
+        },
+        "dinitial": {
+          "max_abs_error": 2.842170943040401e-14,
+          "max_tolerance_fraction": 1.5986075301804596e-06
+        },
+        "frozen_outputs": {
+          "max_abs_error": 1.7763568394002505e-15,
+          "max_tolerance_fraction": 2.6302757332559574e-07
+        },
+        "frozen_dx": {
+          "max_abs_error": 9.769962616701378e-15,
+          "max_tolerance_fraction": 1.4532195531125379e-06
+        },
+        "frozen_dparams": {
+          "max_abs_error": 3.108624468950438e-14,
+          "max_tolerance_fraction": 1.6492629875182462e-06
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 534,
+        "cache_scalars": 216,
+        "workspace_scalars": 15122,
+        "hidden_checkpoint_scalars": 120,
+        "state_checkpoint_scalars": 648,
+        "peak_allocated_bytes": 144112,
+        "chunks": 3,
+        "recomputed_tokens": 10,
+        "forward_layer_calls": 6,
+        "backward_layer_calls": 6,
+        "checkpoint_copy_bytes": 640,
+        "prefetch_copy_bytes": 640,
+        "forward_ms": 0.192666,
+        "backward_ms": 0.5325
+      },
+      "recurrence_stats": {
+        "total_bytes": 4272,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 8,
+        "wy_backward_calls": 4,
+        "wy_chunks": 8,
+        "policy_active": false
+      },
+      "process_seconds": 0.007276791999999865
+    },
+    {
+      "name": "official_same_weights_fixture",
+      "precision": "double",
+      "configuration": {
+        "dim": 8,
+        "heads": 2,
+        "key_dim": 3,
+        "value_dim": 6,
+        "loops": 2,
+        "conv_size": 4,
+        "norm_epsilon": 1e-05
+      },
+      "length": 5,
+      "chunk_size": 1,
+      "state_checkpoint_stride": 3,
+      "mode": "train",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 2.220446049250313e-15,
+          "max_tolerance_fraction": 3.507034311007943e-07
+        },
+        "cache": {
+          "max_abs_error": 8.881784197001252e-16,
+          "max_tolerance_fraction": 1.5042653767098757e-07
+        },
+        "dx": {
+          "max_abs_error": 7.105427357601002e-15,
+          "max_tolerance_fraction": 9.993661857691383e-07
+        },
+        "dparams": {
+          "max_abs_error": 1.4210854715202004e-14,
+          "max_tolerance_fraction": 9.525520330369969e-07
+        },
+        "dinitial": {
+          "max_abs_error": 2.842170943040401e-14,
+          "max_tolerance_fraction": 1.5291028549552222e-06
+        },
+        "frozen_outputs": {
+          "max_abs_error": 2.220446049250313e-15,
+          "max_tolerance_fraction": 3.507034311007943e-07
+        },
+        "frozen_dx": {
+          "max_abs_error": 1.199040866595169e-14,
+          "max_tolerance_fraction": 1.686430438485423e-06
+        },
+        "frozen_dparams": {
+          "max_abs_error": 3.108624468950438e-14,
+          "max_tolerance_fraction": 1.6492629875182462e-06
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 534,
+        "cache_scalars": 216,
+        "workspace_scalars": 389,
+        "hidden_checkpoint_scalars": 120,
+        "state_checkpoint_scalars": 432,
+        "peak_allocated_bytes": 24072,
+        "chunks": 5,
+        "recomputed_tokens": 18,
+        "forward_layer_calls": 10,
+        "backward_layer_calls": 10,
+        "checkpoint_copy_bytes": 640,
+        "prefetch_copy_bytes": 640,
+        "forward_ms": 0.01825,
+        "backward_ms": 0.110584
+      },
+      "recurrence_stats": {
+        "total_bytes": 4272,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.0035991249999995922
+    },
+    {
+      "name": "multihead_nonzero_state",
+      "precision": "double",
+      "configuration": {
+        "dim": 6,
+        "heads": 2,
+        "key_dim": 2,
+        "value_dim": 3,
+        "loops": 3,
+        "conv_size": 4,
+        "norm_epsilon": 1e-05
+      },
+      "length": 9,
+      "chunk_size": 9,
+      "state_checkpoint_stride": 1,
+      "mode": "train",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 8.881784197001252e-16,
+          "max_tolerance_fraction": 1.5645250603193903e-07
+        },
+        "cache": {
+          "max_abs_error": 5.273559366969494e-16,
+          "max_tolerance_fraction": 1.5811645943400055e-07
+        },
+        "dx": {
+          "max_abs_error": 1.532107773982716e-14,
+          "max_tolerance_fraction": 2.9815737585316316e-06
+        },
+        "dparams": {
+          "max_abs_error": 5.218048215738236e-14,
+          "max_tolerance_fraction": 8.03365972749165e-06
+        },
+        "dinitial": {
+          "max_abs_error": 7.105427357601002e-15,
+          "max_tolerance_fraction": 9.502859996360278e-07
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 253,
+        "cache_scalars": 162,
+        "workspace_scalars": 16031,
+        "hidden_checkpoint_scalars": 216,
+        "state_checkpoint_scalars": 162,
+        "peak_allocated_bytes": 143528,
+        "chunks": 1,
+        "recomputed_tokens": 27,
+        "forward_layer_calls": 3,
+        "backward_layer_calls": 3,
+        "checkpoint_copy_bytes": 1296,
+        "prefetch_copy_bytes": 1296,
+        "forward_ms": 0.043833,
+        "backward_ms": 0.105083
+      },
+      "recurrence_stats": {
+        "total_bytes": 2024,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 6,
+        "wy_backward_calls": 3,
+        "wy_chunks": 6,
+        "policy_active": false
+      },
+      "process_seconds": 0.003078833000000003
+    },
+    {
+      "name": "multihead_nonzero_state",
+      "precision": "double",
+      "configuration": {
+        "dim": 6,
+        "heads": 2,
+        "key_dim": 2,
+        "value_dim": 3,
+        "loops": 3,
+        "conv_size": 4,
+        "norm_epsilon": 1e-05
+      },
+      "length": 9,
+      "chunk_size": 2,
+      "state_checkpoint_stride": 3,
+      "mode": "train",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 6.661338147750939e-16,
+          "max_tolerance_fraction": 1.4774069095095117e-07
+        },
+        "cache": {
+          "max_abs_error": 6.106226635438361e-16,
+          "max_tolerance_fraction": 1.7469992606447225e-07
+        },
+        "dx": {
+          "max_abs_error": 9.547918011776346e-15,
+          "max_tolerance_fraction": 1.8071156191321872e-06
+        },
+        "dparams": {
+          "max_abs_error": 3.375077994860476e-14,
+          "max_tolerance_fraction": 4.4099664036017995e-06
+        },
+        "dinitial": {
+          "max_abs_error": 6.661338147750939e-15,
+          "max_tolerance_fraction": 8.500264675643368e-07
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 253,
+        "cache_scalars": 162,
+        "workspace_scalars": 14764,
+        "hidden_checkpoint_scalars": 216,
+        "state_checkpoint_scalars": 324,
+        "peak_allocated_bytes": 132336,
+        "chunks": 5,
+        "recomputed_tokens": 51,
+        "forward_layer_calls": 15,
+        "backward_layer_calls": 15,
+        "checkpoint_copy_bytes": 1296,
+        "prefetch_copy_bytes": 1296,
+        "forward_ms": 0.102042,
+        "backward_ms": 0.430417
+      },
+      "recurrence_stats": {
+        "total_bytes": 2024,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 36,
+        "wy_backward_calls": 12,
+        "wy_chunks": 36,
+        "policy_active": false
+      },
+      "process_seconds": 0.0036365840000001093
+    },
+    {
+      "name": "partial_conv_history",
+      "precision": "double",
+      "configuration": {
+        "dim": 4,
+        "heads": 1,
+        "key_dim": 3,
+        "value_dim": 2,
+        "loops": 2,
+        "conv_size": 4,
+        "norm_epsilon": 1e-05
+      },
+      "length": 7,
+      "chunk_size": 7,
+      "state_checkpoint_stride": 1,
+      "mode": "train",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 4.440892098500626e-16,
+          "max_tolerance_fraction": 1.3717814199231924e-07
+        },
+        "cache": {
+          "max_abs_error": 1.3877787807814457e-16,
+          "max_tolerance_fraction": 4.384592397416252e-08
+        },
+        "dx": {
+          "max_abs_error": 3.247402347028583e-15,
+          "max_tolerance_fraction": 1.0249135093552874e-06
+        },
+        "dparams": {
+          "max_abs_error": 1.199040866595169e-14,
+          "max_tolerance_fraction": 2.4294113062902385e-06
+        },
+        "dinitial": {
+          "max_abs_error": 1.3322676295501878e-15,
+          "max_tolerance_fraction": 2.3325289620871815e-07
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 98,
+        "cache_scalars": 60,
+        "workspace_scalars": 7851,
+        "hidden_checkpoint_scalars": 84,
+        "state_checkpoint_scalars": 60,
+        "peak_allocated_bytes": 69464,
+        "chunks": 1,
+        "recomputed_tokens": 14,
+        "forward_layer_calls": 2,
+        "backward_layer_calls": 2,
+        "checkpoint_copy_bytes": 448,
+        "prefetch_copy_bytes": 448,
+        "forward_ms": 0.036458,
+        "backward_ms": 0.041334
+      },
+      "recurrence_stats": {
+        "total_bytes": 784,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 4,
+        "wy_backward_calls": 2,
+        "wy_chunks": 4,
+        "policy_active": false
+      },
+      "process_seconds": 0.0035937920000002066
+    },
+    {
+      "name": "partial_conv_history",
+      "precision": "double",
+      "configuration": {
+        "dim": 4,
+        "heads": 1,
+        "key_dim": 3,
+        "value_dim": 2,
+        "loops": 2,
+        "conv_size": 4,
+        "norm_epsilon": 1e-05
+      },
+      "length": 7,
+      "chunk_size": 2,
+      "state_checkpoint_stride": 3,
+      "mode": "train",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 2.220446049250313e-16,
+          "max_tolerance_fraction": 6.858907099615962e-08
+        },
+        "cache": {
+          "max_abs_error": 1.3877787807814457e-16,
+          "max_tolerance_fraction": 4.384592397416252e-08
+        },
+        "dx": {
+          "max_abs_error": 2.0261570199409107e-15,
+          "max_tolerance_fraction": 6.394759502815042e-07
+        },
+        "dparams": {
+          "max_abs_error": 5.773159728050814e-15,
+          "max_tolerance_fraction": 9.422438238127431e-07
+        },
+        "dinitial": {
+          "max_abs_error": 1.5543122344752192e-15,
+          "max_tolerance_fraction": 2.5433565830826934e-07
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 98,
+        "cache_scalars": 60,
+        "workspace_scalars": 7386,
+        "hidden_checkpoint_scalars": 84,
+        "state_checkpoint_scalars": 120,
+        "peak_allocated_bytes": 65104,
+        "chunks": 4,
+        "recomputed_tokens": 26,
+        "forward_layer_calls": 8,
+        "backward_layer_calls": 8,
+        "checkpoint_copy_bytes": 448,
+        "prefetch_copy_bytes": 448,
+        "forward_ms": 0.034166,
+        "backward_ms": 0.107125
+      },
+      "recurrence_stats": {
+        "total_bytes": 784,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 18,
+        "wy_backward_calls": 6,
+        "wy_chunks": 18,
+        "policy_active": false
+      },
+      "process_seconds": 0.0038102919999998264
+    },
+    {
+      "name": "conv_kernel_one",
+      "precision": "double",
+      "configuration": {
+        "dim": 5,
+        "heads": 1,
+        "key_dim": 2,
+        "value_dim": 4,
+        "loops": 2,
+        "conv_size": 1,
+        "norm_epsilon": 1e-05
+      },
+      "length": 8,
+      "chunk_size": 8,
+      "state_checkpoint_stride": 1,
+      "mode": "train",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 2.220446049250313e-16,
+          "max_tolerance_fraction": 5.1140370504994636e-08
+        },
+        "cache": {
+          "max_abs_error": 8.326672684688674e-17,
+          "max_tolerance_fraction": 2.6808409124959358e-08
+        },
+        "dx": {
+          "max_abs_error": 3.3306690738754696e-16,
+          "max_tolerance_fraction": 1.0006949574955754e-07
+        },
+        "dparams": {
+          "max_abs_error": 7.077671781985373e-16,
+          "max_tolerance_fraction": 2.2642449620356144e-07
+        },
+        "dinitial": {
+          "max_abs_error": 6.38378239159465e-16,
+          "max_tolerance_fraction": 1.9468223151264058e-07
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 111,
+        "cache_scalars": 16,
+        "workspace_scalars": 8084,
+        "hidden_checkpoint_scalars": 120,
+        "state_checkpoint_scalars": 16,
+        "peak_allocated_bytes": 70928,
+        "chunks": 1,
+        "recomputed_tokens": 16,
+        "forward_layer_calls": 2,
+        "backward_layer_calls": 2,
+        "checkpoint_copy_bytes": 640,
+        "prefetch_copy_bytes": 640,
+        "forward_ms": 0.021042,
+        "backward_ms": 0.042916
+      },
+      "recurrence_stats": {
+        "total_bytes": 888,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 4,
+        "wy_backward_calls": 2,
+        "wy_chunks": 4,
+        "policy_active": false
+      },
+      "process_seconds": 0.003518750000000015
+    },
+    {
+      "name": "conv_kernel_one",
+      "precision": "double",
+      "configuration": {
+        "dim": 5,
+        "heads": 1,
+        "key_dim": 2,
+        "value_dim": 4,
+        "loops": 2,
+        "conv_size": 1,
+        "norm_epsilon": 1e-05
+      },
+      "length": 8,
+      "chunk_size": 2,
+      "state_checkpoint_stride": 3,
+      "mode": "train",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 2.498001805406602e-16,
+          "max_tolerance_fraction": 8.130502852788067e-08
+        },
+        "cache": {
+          "max_abs_error": 6.938893903907228e-17,
+          "max_tolerance_fraction": 2.1991145921591217e-08
+        },
+        "dx": {
+          "max_abs_error": 3.3306690738754696e-16,
+          "max_tolerance_fraction": 1.0810228725784992e-07
+        },
+        "dparams": {
+          "max_abs_error": 7.216449660063518e-16,
+          "max_tolerance_fraction": 2.1221683222016086e-07
+        },
+        "dinitial": {
+          "max_abs_error": 6.38378239159465e-16,
+          "max_tolerance_fraction": 1.9468223151264058e-07
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 111,
+        "cache_scalars": 16,
+        "workspace_scalars": 7430,
+        "hidden_checkpoint_scalars": 120,
+        "state_checkpoint_scalars": 32,
+        "peak_allocated_bytes": 64144,
+        "chunks": 4,
+        "recomputed_tokens": 28,
+        "forward_layer_calls": 8,
+        "backward_layer_calls": 8,
+        "checkpoint_copy_bytes": 640,
+        "prefetch_copy_bytes": 640,
+        "forward_ms": 0.036208,
+        "backward_ms": 0.114375
+      },
+      "recurrence_stats": {
+        "total_bytes": 888,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 22,
+        "wy_backward_calls": 8,
+        "wy_chunks": 22,
+        "policy_active": false
+      },
+      "process_seconds": 0.0038662089999998983
+    },
+    {
+      "name": "one_token_cache_vjp",
+      "precision": "double",
+      "configuration": {
+        "dim": 4,
+        "heads": 2,
+        "key_dim": 2,
+        "value_dim": 2,
+        "loops": 3,
+        "conv_size": 4,
+        "norm_epsilon": 1e-05
+      },
+      "length": 1,
+      "chunk_size": 1,
+      "state_checkpoint_stride": 1,
+      "mode": "train",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 1.1102230246251565e-16,
+          "max_tolerance_fraction": 2.62003012438775e-08
+        },
+        "cache": {
+          "max_abs_error": 3.3306690738754696e-16,
+          "max_tolerance_fraction": 6.905826522300843e-08
+        },
+        "dx": {
+          "max_abs_error": 1.6653345369377348e-16,
+          "max_tolerance_fraction": 4.3980076397313475e-08
+        },
+        "dparams": {
+          "max_abs_error": 2.7755575615628914e-16,
+          "max_tolerance_fraction": 7.610079767983496e-08
+        },
+        "dinitial": {
+          "max_abs_error": 1.2836953722228372e-16,
+          "max_tolerance_fraction": 4.1917764470899585e-08
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 158,
+        "cache_scalars": 132,
+        "workspace_scalars": 161,
+        "hidden_checkpoint_scalars": 16,
+        "state_checkpoint_scalars": 132,
+        "peak_allocated_bytes": 8808,
+        "chunks": 1,
+        "recomputed_tokens": 3,
+        "forward_layer_calls": 3,
+        "backward_layer_calls": 3,
+        "checkpoint_copy_bytes": 96,
+        "prefetch_copy_bytes": 96,
+        "forward_ms": 0.0075,
+        "backward_ms": 0.018334
+      },
+      "recurrence_stats": {
+        "total_bytes": 1264,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.0030654590000001036
+    },
+    {
+      "name": "one_token_cache_vjp",
+      "precision": "double",
+      "configuration": {
+        "dim": 4,
+        "heads": 2,
+        "key_dim": 2,
+        "value_dim": 2,
+        "loops": 3,
+        "conv_size": 4,
+        "norm_epsilon": 1e-05
+      },
+      "length": 1,
+      "chunk_size": 2,
+      "state_checkpoint_stride": 3,
+      "mode": "train",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 1.1102230246251565e-16,
+          "max_tolerance_fraction": 2.62003012438775e-08
+        },
+        "cache": {
+          "max_abs_error": 3.3306690738754696e-16,
+          "max_tolerance_fraction": 6.905826522300843e-08
+        },
+        "dx": {
+          "max_abs_error": 1.6653345369377348e-16,
+          "max_tolerance_fraction": 4.3980076397313475e-08
+        },
+        "dparams": {
+          "max_abs_error": 2.7755575615628914e-16,
+          "max_tolerance_fraction": 7.610079767983496e-08
+        },
+        "dinitial": {
+          "max_abs_error": 1.2836953722228372e-16,
+          "max_tolerance_fraction": 4.1917764470899585e-08
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 158,
+        "cache_scalars": 132,
+        "workspace_scalars": 161,
+        "hidden_checkpoint_scalars": 16,
+        "state_checkpoint_scalars": 132,
+        "peak_allocated_bytes": 8808,
+        "chunks": 1,
+        "recomputed_tokens": 3,
+        "forward_layer_calls": 3,
+        "backward_layer_calls": 3,
+        "checkpoint_copy_bytes": 96,
+        "prefetch_copy_bytes": 96,
+        "forward_ms": 0.007292,
+        "backward_ms": 0.017041
+      },
+      "recurrence_stats": {
+        "total_bytes": 1264,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.00304162500000027
+    },
+    {
+      "name": "empty_sequence_identity",
+      "precision": "double",
+      "configuration": {
+        "dim": 4,
+        "heads": 1,
+        "key_dim": 2,
+        "value_dim": 2,
+        "loops": 2,
+        "conv_size": 4,
+        "norm_epsilon": 1e-05
+      },
+      "length": 0,
+      "chunk_size": 1,
+      "state_checkpoint_stride": 1,
+      "mode": "train",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 0.0,
+          "max_tolerance_fraction": 0.0
+        },
+        "cache": {
+          "max_abs_error": 0.0,
+          "max_tolerance_fraction": 0.0
+        },
+        "dx": {
+          "max_abs_error": 0.0,
+          "max_tolerance_fraction": 0.0
+        },
+        "dparams": {
+          "max_abs_error": 0.0,
+          "max_tolerance_fraction": 0.0
+        },
+        "dinitial": {
+          "max_abs_error": 0.0,
+          "max_tolerance_fraction": 0.0
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 82,
+        "cache_scalars": 44,
+        "workspace_scalars": 0,
+        "hidden_checkpoint_scalars": 0,
+        "state_checkpoint_scalars": 0,
+        "peak_allocated_bytes": 0,
+        "chunks": 0,
+        "recomputed_tokens": 0,
+        "forward_layer_calls": 0,
+        "backward_layer_calls": 0,
+        "checkpoint_copy_bytes": 0,
+        "prefetch_copy_bytes": 0,
+        "forward_ms": 0,
+        "backward_ms": 0
+      },
+      "recurrence_stats": {
+        "total_bytes": 0,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.002498917000000045
+    },
+    {
+      "name": "empty_sequence_identity",
+      "precision": "double",
+      "configuration": {
+        "dim": 4,
+        "heads": 1,
+        "key_dim": 2,
+        "value_dim": 2,
+        "loops": 2,
+        "conv_size": 4,
+        "norm_epsilon": 1e-05
+      },
+      "length": 0,
+      "chunk_size": 2,
+      "state_checkpoint_stride": 3,
+      "mode": "train",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 0.0,
+          "max_tolerance_fraction": 0.0
+        },
+        "cache": {
+          "max_abs_error": 0.0,
+          "max_tolerance_fraction": 0.0
+        },
+        "dx": {
+          "max_abs_error": 0.0,
+          "max_tolerance_fraction": 0.0
+        },
+        "dparams": {
+          "max_abs_error": 0.0,
+          "max_tolerance_fraction": 0.0
+        },
+        "dinitial": {
+          "max_abs_error": 0.0,
+          "max_tolerance_fraction": 0.0
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 82,
+        "cache_scalars": 44,
+        "workspace_scalars": 0,
+        "hidden_checkpoint_scalars": 0,
+        "state_checkpoint_scalars": 0,
+        "peak_allocated_bytes": 0,
+        "chunks": 0,
+        "recomputed_tokens": 0,
+        "forward_layer_calls": 0,
+        "backward_layer_calls": 0,
+        "checkpoint_copy_bytes": 0,
+        "prefetch_copy_bytes": 0,
+        "forward_ms": 0,
+        "backward_ms": 0
+      },
+      "recurrence_stats": {
+        "total_bytes": 0,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.0029769160000001627
+    },
+    {
+      "name": "scalar_head",
+      "precision": "double",
+      "configuration": {
+        "dim": 3,
+        "heads": 1,
+        "key_dim": 1,
+        "value_dim": 1,
+        "loops": 1,
+        "conv_size": 2,
+        "norm_epsilon": 1e-05
+      },
+      "length": 6,
+      "chunk_size": 6,
+      "state_checkpoint_stride": 1,
+      "mode": "train",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 5.551115123125783e-17,
+          "max_tolerance_fraction": 1.788267628178809e-08
+        },
+        "cache": {
+          "max_abs_error": 1.1102230246251565e-16,
+          "max_tolerance_fraction": 2.7791204190323105e-08
+        },
+        "dx": {
+          "max_abs_error": 1.1102230246251565e-16,
+          "max_tolerance_fraction": 3.1041018404726244e-08
+        },
+        "dparams": {
+          "max_abs_error": 1.1102230246251565e-16,
+          "max_tolerance_fraction": 2.9110146575588174e-08
+        },
+        "dinitial": {
+          "max_abs_error": 1.1102230246251565e-16,
+          "max_tolerance_fraction": 3.6687634308774254e-08
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 35,
+        "cache_scalars": 4,
+        "workspace_scalars": 7468,
+        "hidden_checkpoint_scalars": 36,
+        "state_checkpoint_scalars": 4,
+        "peak_allocated_bytes": 62112,
+        "chunks": 1,
+        "recomputed_tokens": 6,
+        "forward_layer_calls": 1,
+        "backward_layer_calls": 1,
+        "checkpoint_copy_bytes": 144,
+        "prefetch_copy_bytes": 144,
+        "forward_ms": 0.0135,
+        "backward_ms": 0.020458
+      },
+      "recurrence_stats": {
+        "total_bytes": 280,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 2,
+        "wy_backward_calls": 1,
+        "wy_chunks": 2,
+        "policy_active": false
+      },
+      "process_seconds": 0.0033772920000001427
+    },
+    {
+      "name": "scalar_head",
+      "precision": "double",
+      "configuration": {
+        "dim": 3,
+        "heads": 1,
+        "key_dim": 1,
+        "value_dim": 1,
+        "loops": 1,
+        "conv_size": 2,
+        "norm_epsilon": 1e-05
+      },
+      "length": 6,
+      "chunk_size": 2,
+      "state_checkpoint_stride": 3,
+      "mode": "train",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 5.551115123125783e-17,
+          "max_tolerance_fraction": 1.788267628178809e-08
+        },
+        "cache": {
+          "max_abs_error": 1.1102230246251565e-16,
+          "max_tolerance_fraction": 2.7791204190323105e-08
+        },
+        "dx": {
+          "max_abs_error": 1.1102230246251565e-16,
+          "max_tolerance_fraction": 3.1041018404726244e-08
+        },
+        "dparams": {
+          "max_abs_error": 1.1102230246251565e-16,
+          "max_tolerance_fraction": 2.9364415270529728e-08
+        },
+        "dinitial": {
+          "max_abs_error": 1.5785983631388945e-16,
+          "max_tolerance_fraction": 5.2165230032788385e-08
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 35,
+        "cache_scalars": 4,
+        "workspace_scalars": 7272,
+        "hidden_checkpoint_scalars": 36,
+        "state_checkpoint_scalars": 4,
+        "peak_allocated_bytes": 59872,
+        "chunks": 3,
+        "recomputed_tokens": 12,
+        "forward_layer_calls": 3,
+        "backward_layer_calls": 3,
+        "checkpoint_copy_bytes": 144,
+        "prefetch_copy_bytes": 144,
+        "forward_ms": 0.020042,
+        "backward_ms": 0.054041
+      },
+      "recurrence_stats": {
+        "total_bytes": 280,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 9,
+        "wy_backward_calls": 3,
+        "wy_chunks": 9,
+        "policy_active": false
+      },
+      "process_seconds": 0.003206915999999893
+    },
+    {
+      "name": "tiled_projection_shape",
+      "precision": "double",
+      "configuration": {
+        "dim": 24,
+        "heads": 2,
+        "key_dim": 6,
+        "value_dim": 12,
+        "loops": 2,
+        "conv_size": 4,
+        "norm_epsilon": 1e-05
+      },
+      "length": 19,
+      "chunk_size": 16,
+      "state_checkpoint_stride": 2,
+      "mode": "train",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 7.147060721024445e-16,
+          "max_tolerance_fraction": 2.2877937664784627e-07
+        },
+        "cache": {
+          "max_abs_error": 6.661338147750939e-16,
+          "max_tolerance_fraction": 1.3623311905223476e-07
+        },
+        "dx": {
+          "max_abs_error": 1.9984014443252818e-15,
+          "max_tolerance_fraction": 4.6473055396293564e-07
+        },
+        "dparams": {
+          "max_abs_error": 9.769962616701378e-15,
+          "max_tolerance_fraction": 1.0364659608104254e-06
+        },
+        "dinitial": {
+          "max_abs_error": 2.4424906541753444e-15,
+          "max_tolerance_fraction": 5.213052169870255e-07
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 2636,
+        "cache_scalars": 576,
+        "workspace_scalars": 24376,
+        "hidden_checkpoint_scalars": 1368,
+        "state_checkpoint_scalars": 576,
+        "peak_allocated_bytes": 299968,
+        "chunks": 2,
+        "recomputed_tokens": 70,
+        "forward_layer_calls": 4,
+        "backward_layer_calls": 4,
+        "checkpoint_copy_bytes": 7296,
+        "prefetch_copy_bytes": 7296,
+        "forward_ms": 0.160917,
+        "backward_ms": 0.630792
+      },
+      "recurrence_stats": {
+        "total_bytes": 21088,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 10,
+        "wy_backward_calls": 4,
+        "wy_chunks": 10,
+        "policy_active": false
+      },
+      "process_seconds": 0.005653999999999826
+    },
+    {
+      "name": "tiled_projection_shape",
+      "precision": "double",
+      "configuration": {
+        "dim": 24,
+        "heads": 2,
+        "key_dim": 6,
+        "value_dim": 12,
+        "loops": 2,
+        "conv_size": 4,
+        "norm_epsilon": 1e-05
+      },
+      "length": 19,
+      "chunk_size": 19,
+      "state_checkpoint_stride": 2,
+      "mode": "train",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 7.147060721024445e-16,
+          "max_tolerance_fraction": 2.2877937664784627e-07
+        },
+        "cache": {
+          "max_abs_error": 6.661338147750939e-16,
+          "max_tolerance_fraction": 1.5517049976752767e-07
+        },
+        "dx": {
+          "max_abs_error": 1.9984014443252818e-15,
+          "max_tolerance_fraction": 4.074432074034513e-07
+        },
+        "dparams": {
+          "max_abs_error": 9.769962616701378e-15,
+          "max_tolerance_fraction": 8.317979271166967e-07
+        },
+        "dinitial": {
+          "max_abs_error": 1.7763568394002505e-15,
+          "max_tolerance_fraction": 3.8283351872484685e-07
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 2636,
+        "cache_scalars": 576,
+        "workspace_scalars": 26119,
+        "hidden_checkpoint_scalars": 1368,
+        "state_checkpoint_scalars": 576,
+        "peak_allocated_bytes": 317944,
+        "chunks": 1,
+        "recomputed_tokens": 38,
+        "forward_layer_calls": 2,
+        "backward_layer_calls": 2,
+        "checkpoint_copy_bytes": 7296,
+        "prefetch_copy_bytes": 7296,
+        "forward_ms": 0.136584,
+        "backward_ms": 0.406125
+      },
+      "recurrence_stats": {
+        "total_bytes": 21088,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 4,
+        "wy_backward_calls": 2,
+        "wy_chunks": 4,
+        "policy_active": false
+      },
+      "process_seconds": 0.005319040999999913
+    },
+    {
+      "name": "multihead_nonzero_state",
+      "precision": "double",
+      "configuration": {
+        "dim": 6,
+        "heads": 2,
+        "key_dim": 2,
+        "value_dim": 3,
+        "loops": 3,
+        "conv_size": 4,
+        "norm_epsilon": 1e-05
+      },
+      "length": 9,
+      "chunk_size": 3,
+      "state_checkpoint_stride": 1,
+      "mode": "prefill",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 8.881784197001252e-16,
+          "max_tolerance_fraction": 1.5645250603193903e-07
+        },
+        "cache": {
+          "max_abs_error": 8.326672684688674e-16,
+          "max_tolerance_fraction": 2.3822717190609853e-07
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 253,
+        "cache_scalars": 162,
+        "workspace_scalars": 8495,
+        "hidden_checkpoint_scalars": 0,
+        "state_checkpoint_scalars": 0,
+        "peak_allocated_bytes": 72864,
+        "chunks": 3,
+        "recomputed_tokens": 0,
+        "forward_layer_calls": 9,
+        "backward_layer_calls": 0,
+        "checkpoint_copy_bytes": 0,
+        "prefetch_copy_bytes": 0,
+        "forward_ms": 0.089583,
+        "backward_ms": 0
+      },
+      "recurrence_stats": {
+        "total_bytes": 2024,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 9,
+        "wy_backward_calls": 0,
+        "wy_chunks": 9,
+        "policy_active": false
+      },
+      "process_seconds": 0.0026249999999996554
+    },
+    {
+      "name": "multihead_nonzero_state",
+      "precision": "double",
+      "configuration": {
+        "dim": 6,
+        "heads": 2,
+        "key_dim": 2,
+        "value_dim": 3,
+        "loops": 3,
+        "conv_size": 4,
+        "norm_epsilon": 1e-05
+      },
+      "length": 9,
+      "chunk_size": 3,
+      "state_checkpoint_stride": 1,
+      "mode": "decode",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 1.1102230246251565e-15,
+          "max_tolerance_fraction": 2.497906900781289e-07
+        },
+        "cache": {
+          "max_abs_error": 8.881784197001252e-16,
+          "max_tolerance_fraction": 2.541089833665051e-07
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 253,
+        "cache_scalars": 162,
+        "workspace_scalars": 105,
+        "hidden_checkpoint_scalars": 0,
+        "state_checkpoint_scalars": 0,
+        "peak_allocated_bytes": 5552,
+        "chunks": 9,
+        "recomputed_tokens": 0,
+        "forward_layer_calls": 27,
+        "backward_layer_calls": 0,
+        "checkpoint_copy_bytes": 0,
+        "prefetch_copy_bytes": 0,
+        "forward_ms": 0.030167,
+        "backward_ms": 0
+      },
+      "recurrence_stats": {
+        "total_bytes": 2024,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.002597957999999956
+    },
+    {
+      "name": "multihead_nonzero_state_prefix",
+      "precision": "double",
+      "configuration": {
+        "dim": 6,
+        "heads": 2,
+        "key_dim": 2,
+        "value_dim": 3,
+        "loops": 3,
+        "conv_size": 4,
+        "norm_epsilon": 1e-05
+      },
+      "length": 1,
+      "chunk_size": 3,
+      "state_checkpoint_stride": 1,
+      "mode": "prefill",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 1.1102230246251565e-16,
+          "max_tolerance_fraction": 2.5829079347529632e-08
+        },
+        "cache": {
+          "max_abs_error": 2.220446049250313e-16,
+          "max_tolerance_fraction": 6.019845327411784e-08
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 253,
+        "cache_scalars": 162,
+        "workspace_scalars": 105,
+        "hidden_checkpoint_scalars": 0,
+        "state_checkpoint_scalars": 0,
+        "peak_allocated_bytes": 4784,
+        "chunks": 1,
+        "recomputed_tokens": 0,
+        "forward_layer_calls": 3,
+        "backward_layer_calls": 0,
+        "checkpoint_copy_bytes": 0,
+        "prefetch_copy_bytes": 0,
+        "forward_ms": 0.006583,
+        "backward_ms": 0
+      },
+      "recurrence_stats": {
+        "total_bytes": 2024,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.002955915999999892
+    },
+    {
+      "name": "multihead_nonzero_state_decode_continuation",
+      "precision": "double",
+      "configuration": {
+        "dim": 6,
+        "heads": 2,
+        "key_dim": 2,
+        "value_dim": 3,
+        "loops": 3,
+        "conv_size": 4,
+        "norm_epsilon": 1e-05
+      },
+      "length": 8,
+      "chunk_size": 7,
+      "state_checkpoint_stride": 1,
+      "mode": "decode",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 5.828670879282072e-16,
+          "max_tolerance_fraction": 1.8088291350485215e-07
+        },
+        "cache": {
+          "max_abs_error": 6.661338147750939e-16,
+          "max_tolerance_fraction": 1.7043072642707844e-07
+        },
+        "combined_full_prefill": {
+          "max_abs_error": 1.1102230246251565e-15,
+          "max_tolerance_fraction": 2.497906900781289e-07
+        },
+        "combined_final_cache": {
+          "max_abs_error": 8.881784197001252e-16,
+          "max_tolerance_fraction": 2.541089833665051e-07
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 253,
+        "cache_scalars": 162,
+        "workspace_scalars": 105,
+        "hidden_checkpoint_scalars": 0,
+        "state_checkpoint_scalars": 0,
+        "peak_allocated_bytes": 5456,
+        "chunks": 8,
+        "recomputed_tokens": 0,
+        "forward_layer_calls": 24,
+        "backward_layer_calls": 0,
+        "checkpoint_copy_bytes": 0,
+        "prefetch_copy_bytes": 0,
+        "forward_ms": 0.026667,
+        "backward_ms": 0
+      },
+      "recurrence_stats": {
+        "total_bytes": 2024,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.003058416999999647
+    },
+    {
+      "name": "multihead_nonzero_state_prefix",
+      "precision": "double",
+      "configuration": {
+        "dim": 6,
+        "heads": 2,
+        "key_dim": 2,
+        "value_dim": 3,
+        "loops": 3,
+        "conv_size": 4,
+        "norm_epsilon": 1e-05
+      },
+      "length": 4,
+      "chunk_size": 3,
+      "state_checkpoint_stride": 1,
+      "mode": "prefill",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 8.881784197001252e-16,
+          "max_tolerance_fraction": 1.5645250603193903e-07
+        },
+        "cache": {
+          "max_abs_error": 3.677613769070831e-16,
+          "max_tolerance_fraction": 1.1858786552696269e-07
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 253,
+        "cache_scalars": 162,
+        "workspace_scalars": 8495,
+        "hidden_checkpoint_scalars": 0,
+        "state_checkpoint_scalars": 0,
+        "peak_allocated_bytes": 72384,
+        "chunks": 2,
+        "recomputed_tokens": 0,
+        "forward_layer_calls": 6,
+        "backward_layer_calls": 0,
+        "checkpoint_copy_bytes": 0,
+        "prefetch_copy_bytes": 0,
+        "forward_ms": 0.035334,
+        "backward_ms": 0
+      },
+      "recurrence_stats": {
+        "total_bytes": 2024,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 3,
+        "wy_backward_calls": 0,
+        "wy_chunks": 3,
+        "policy_active": false
+      },
+      "process_seconds": 0.002445625000000007
+    },
+    {
+      "name": "multihead_nonzero_state_decode_continuation",
+      "precision": "double",
+      "configuration": {
+        "dim": 6,
+        "heads": 2,
+        "key_dim": 2,
+        "value_dim": 3,
+        "loops": 3,
+        "conv_size": 4,
+        "norm_epsilon": 1e-05
+      },
+      "length": 5,
+      "chunk_size": 7,
+      "state_checkpoint_stride": 1,
+      "mode": "decode",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 9.159339953157541e-16,
+          "max_tolerance_fraction": 2.842445783647677e-07
+        },
+        "cache": {
+          "max_abs_error": 9.71445146547012e-16,
+          "max_tolerance_fraction": 3.0241273013048e-07
+        },
+        "combined_full_prefill": {
+          "max_abs_error": 8.881784197001252e-16,
+          "max_tolerance_fraction": 2.2395027386315008e-07
+        },
+        "combined_final_cache": {
+          "max_abs_error": 7.771561172376096e-16,
+          "max_tolerance_fraction": 2.2726872223340003e-07
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 253,
+        "cache_scalars": 162,
+        "workspace_scalars": 105,
+        "hidden_checkpoint_scalars": 0,
+        "state_checkpoint_scalars": 0,
+        "peak_allocated_bytes": 5168,
+        "chunks": 5,
+        "recomputed_tokens": 0,
+        "forward_layer_calls": 15,
+        "backward_layer_calls": 0,
+        "checkpoint_copy_bytes": 0,
+        "prefetch_copy_bytes": 0,
+        "forward_ms": 0.016042,
+        "backward_ms": 0
+      },
+      "recurrence_stats": {
+        "total_bytes": 2024,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.002538833000000018
+    },
+    {
+      "name": "long_context_full_bptt",
+      "precision": "double",
+      "configuration": {
+        "dim": 4,
+        "heads": 1,
+        "key_dim": 2,
+        "value_dim": 2,
+        "loops": 2,
+        "conv_size": 4,
+        "norm_epsilon": 1e-05
+      },
+      "length": 512,
+      "chunk_size": 17,
+      "state_checkpoint_stride": 3,
+      "mode": "train",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 4.274358644806853e-15,
+          "max_tolerance_fraction": 1.1494644998352205e-06
+        },
+        "cache": {
+          "max_abs_error": 3.3306690738754696e-16,
+          "max_tolerance_fraction": 9.434482870367739e-08
+        },
+        "dx": {
+          "max_abs_error": 2.2026824808563106e-13,
+          "max_tolerance_fraction": 7.506776745811295e-06
+        },
+        "dparams": {
+          "max_abs_error": 4.796163466380676e-13,
+          "max_tolerance_fraction": 2.083299243334965e-05
+        },
+        "dinitial": {
+          "max_abs_error": 1.6653345369377348e-16,
+          "max_tolerance_fraction": 4.669190125187246e-08
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 82,
+        "cache_scalars": 44,
+        "workspace_scalars": 8533,
+        "hidden_checkpoint_scalars": 6144,
+        "state_checkpoint_scalars": 484,
+        "peak_allocated_bytes": 160584,
+        "chunks": 31,
+        "recomputed_tokens": 2044,
+        "forward_layer_calls": 62,
+        "backward_layer_calls": 62,
+        "checkpoint_copy_bytes": 32768,
+        "prefetch_copy_bytes": 32768,
+        "forward_ms": 0.488667,
+        "backward_ms": 1.755917
+      },
+      "recurrence_stats": {
+        "total_bytes": 656,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 184,
+        "wy_backward_calls": 62,
+        "wy_chunks": 184,
+        "policy_active": false
+      },
+      "process_seconds": 0.006541459000000138
+    },
+    {
+      "name": "long_context_full_bptt",
+      "precision": "double",
+      "configuration": {
+        "dim": 4,
+        "heads": 1,
+        "key_dim": 2,
+        "value_dim": 2,
+        "loops": 2,
+        "conv_size": 4,
+        "norm_epsilon": 1e-05
+      },
+      "length": 512,
+      "chunk_size": 64,
+      "state_checkpoint_stride": 1,
+      "mode": "train",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 9.658940314238862e-15,
+          "max_tolerance_fraction": 2.3432273770163193e-06
+        },
+        "cache": {
+          "max_abs_error": 3.3306690738754696e-16,
+          "max_tolerance_fraction": 9.434482870367739e-08
+        },
+        "dx": {
+          "max_abs_error": 7.069900220812997e-13,
+          "max_tolerance_fraction": 1.890034760633099e-05
+        },
+        "dparams": {
+          "max_abs_error": 1.4139800441625994e-12,
+          "max_tolerance_fraction": 3.065085136878235e-05
+        },
+        "dinitial": {
+          "max_abs_error": 2.7755575615628914e-16,
+          "max_tolerance_fraction": 7.781983541978743e-08
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 82,
+        "cache_scalars": 44,
+        "workspace_scalars": 19422,
+        "hidden_checkpoint_scalars": 6144,
+        "state_checkpoint_scalars": 352,
+        "peak_allocated_bytes": 257168,
+        "chunks": 8,
+        "recomputed_tokens": 1024,
+        "forward_layer_calls": 16,
+        "backward_layer_calls": 16,
+        "checkpoint_copy_bytes": 32768,
+        "prefetch_copy_bytes": 32768,
+        "forward_ms": 0.441042,
+        "backward_ms": 1.117708
+      },
+      "recurrence_stats": {
+        "total_bytes": 656,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 32,
+        "wy_backward_calls": 16,
+        "wy_chunks": 64,
+        "policy_active": false
+      },
+      "process_seconds": 0.006012291999999864
+    },
+    {
+      "name": "bounded_workspace_short",
+      "precision": "double",
+      "configuration": {
+        "dim": 4,
+        "heads": 1,
+        "key_dim": 2,
+        "value_dim": 2,
+        "loops": 2,
+        "conv_size": 4,
+        "norm_epsilon": 1e-05
+      },
+      "length": 129,
+      "chunk_size": 127,
+      "state_checkpoint_stride": 1,
+      "mode": "prefill",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 5.440092820663267e-15,
+          "max_tolerance_fraction": 1.5705715258021258e-06
+        },
+        "cache": {
+          "max_abs_error": 8.881784197001252e-16,
+          "max_tolerance_fraction": 2.4780232650487484e-07
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 82,
+        "cache_scalars": 44,
+        "workspace_scalars": 21611,
+        "hidden_checkpoint_scalars": 0,
+        "state_checkpoint_scalars": 0,
+        "peak_allocated_bytes": 190456,
+        "chunks": 2,
+        "recomputed_tokens": 0,
+        "forward_layer_calls": 4,
+        "backward_layer_calls": 0,
+        "checkpoint_copy_bytes": 0,
+        "prefetch_copy_bytes": 0,
+        "forward_ms": 0.151084,
+        "backward_ms": 0
+      },
+      "recurrence_stats": {
+        "total_bytes": 656,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 4,
+        "wy_backward_calls": 0,
+        "wy_chunks": 10,
+        "policy_active": false
+      },
+      "process_seconds": 0.0035759999999998016
+    },
+    {
+      "name": "long_context_forward",
+      "precision": "double",
+      "configuration": {
+        "dim": 4,
+        "heads": 1,
+        "key_dim": 2,
+        "value_dim": 2,
+        "loops": 2,
+        "conv_size": 4,
+        "norm_epsilon": 1e-05
+      },
+      "length": 32768,
+      "chunk_size": 127,
+      "state_checkpoint_stride": 1,
+      "mode": "prefill",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 3.727573805178963e-14,
+          "max_tolerance_fraction": 1.1000955805528277e-05
+        },
+        "cache": {
+          "max_abs_error": 6.661338147750939e-16,
+          "max_tolerance_fraction": 1.72781073370364e-07
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 82,
+        "cache_scalars": 44,
+        "workspace_scalars": 21611,
+        "hidden_checkpoint_scalars": 0,
+        "state_checkpoint_scalars": 0,
+        "peak_allocated_bytes": 2279352,
+        "chunks": 259,
+        "recomputed_tokens": 0,
+        "forward_layer_calls": 518,
+        "backward_layer_calls": 0,
+        "checkpoint_copy_bytes": 0,
+        "prefetch_copy_bytes": 0,
+        "forward_ms": 29.2795,
+        "backward_ms": 0
+      },
+      "recurrence_stats": {
+        "total_bytes": 656,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 518,
+        "wy_backward_calls": 0,
+        "wy_chunks": 2066,
+        "policy_active": false
+      },
+      "process_seconds": 0.08705904199999992
+    },
+    {
+      "name": "long_context_forward",
+      "precision": "double",
+      "configuration": {
+        "dim": 4,
+        "heads": 1,
+        "key_dim": 2,
+        "value_dim": 2,
+        "loops": 2,
+        "conv_size": 4,
+        "norm_epsilon": 1e-05
+      },
+      "length": 32768,
+      "chunk_size": 61,
+      "state_checkpoint_stride": 1,
+      "mode": "decode",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 2.8310687127941492e-14,
+          "max_tolerance_fraction": 8.35515630799616e-06
+        },
+        "cache": {
+          "max_abs_error": 4.996003610813204e-16,
+          "max_tolerance_fraction": 1.29585805027773e-07
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 82,
+        "cache_scalars": 44,
+        "workspace_scalars": 44,
+        "hidden_checkpoint_scalars": 0,
+        "state_checkpoint_scalars": 0,
+        "peak_allocated_bytes": 2098752,
+        "chunks": 32768,
+        "recomputed_tokens": 0,
+        "forward_layer_calls": 65536,
+        "backward_layer_calls": 0,
+        "checkpoint_copy_bytes": 0,
+        "prefetch_copy_bytes": 0,
+        "forward_ms": 25.833792,
+        "backward_ms": 0
+      },
+      "recurrence_stats": {
+        "total_bytes": 656,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.08431520800000047
+    },
+    {
+      "name": "official_same_weights_fixture",
+      "precision": "float",
+      "configuration": {
+        "dim": 8,
+        "heads": 2,
+        "key_dim": 3,
+        "value_dim": 6,
+        "loops": 2,
+        "conv_size": 4,
+        "norm_epsilon": 1e-05
+      },
+      "length": 5,
+      "chunk_size": 5,
+      "state_checkpoint_stride": 1,
+      "mode": "train",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 1.484715373978318e-06,
+          "max_tolerance_fraction": 0.0010206926440092232
+        },
+        "cache": {
+          "max_abs_error": 1.0591677796628618e-06,
+          "max_tolerance_fraction": 0.001907641412630278
+        },
+        "dx": {
+          "max_abs_error": 7.212608704509904e-06,
+          "max_tolerance_fraction": 0.006266496203759375
+        },
+        "dparams": {
+          "max_abs_error": 1.2044210417894163e-05,
+          "max_tolerance_fraction": 0.009986898100124212
+        },
+        "dinitial": {
+          "max_abs_error": 0.00010475116388164452,
+          "max_tolerance_fraction": 0.0013553191990858526
+        },
+        "frozen_outputs": {
+          "max_abs_error": 1.484715373978318e-06,
+          "max_tolerance_fraction": 0.0010206926434990062
+        },
+        "frozen_dx": {
+          "max_abs_error": 7.212608709394885e-06,
+          "max_tolerance_fraction": 0.006266496203128835
+        },
+        "frozen_dparams": {
+          "max_abs_error": 1.2044210416117807e-05,
+          "max_tolerance_fraction": 0.009986898097542917
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 534,
+        "cache_scalars": 216,
+        "workspace_scalars": 16013,
+        "hidden_checkpoint_scalars": 120,
+        "state_checkpoint_scalars": 216,
+        "peak_allocated_bytes": 74564,
+        "chunks": 1,
+        "recomputed_tokens": 10,
+        "forward_layer_calls": 2,
+        "backward_layer_calls": 2,
+        "checkpoint_copy_bytes": 320,
+        "prefetch_copy_bytes": 320,
+        "forward_ms": 0.033541,
+        "backward_ms": 0.084542
+      },
+      "recurrence_stats": {
+        "total_bytes": 2136,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 4,
+        "wy_backward_calls": 2,
+        "wy_chunks": 4,
+        "policy_active": false
+      },
+      "process_seconds": 0.003525290999999875
+    },
+    {
+      "name": "official_same_weights_fixture",
+      "precision": "float",
+      "configuration": {
+        "dim": 8,
+        "heads": 2,
+        "key_dim": 3,
+        "value_dim": 6,
+        "loops": 2,
+        "conv_size": 4,
+        "norm_epsilon": 1e-05
+      },
+      "length": 5,
+      "chunk_size": 2,
+      "state_checkpoint_stride": 1,
+      "mode": "train",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 1.5422854313662526e-06,
+          "max_tolerance_fraction": 0.0010206926440092232
+        },
+        "cache": {
+          "max_abs_error": 9.697677796627335e-07,
+          "max_tolerance_fraction": 0.001746625239778347
+        },
+        "dx": {
+          "max_abs_error": 6.9726087046362295e-06,
+          "max_tolerance_fraction": 0.0063516887199307525
+        },
+        "dparams": {
+          "max_abs_error": 1.155716710532495e-05,
+          "max_tolerance_fraction": 0.010176403039996486
+        },
+        "dinitial": {
+          "max_abs_error": 0.00010475116388164452,
+          "max_tolerance_fraction": 0.0014640483484791127
+        },
+        "frozen_outputs": {
+          "max_abs_error": 1.5422854304780742e-06,
+          "max_tolerance_fraction": 0.0010206926434990062
+        },
+        "frozen_dx": {
+          "max_abs_error": 6.972608709521211e-06,
+          "max_tolerance_fraction": 0.006351688719300213
+        },
+        "frozen_dparams": {
+          "max_abs_error": 1.1557167105991084e-05,
+          "max_tolerance_fraction": 0.010176403037415195
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 534,
+        "cache_scalars": 216,
+        "workspace_scalars": 15122,
+        "hidden_checkpoint_scalars": 120,
+        "state_checkpoint_scalars": 648,
+        "peak_allocated_bytes": 72056,
+        "chunks": 3,
+        "recomputed_tokens": 10,
+        "forward_layer_calls": 6,
+        "backward_layer_calls": 6,
+        "checkpoint_copy_bytes": 320,
+        "prefetch_copy_bytes": 320,
+        "forward_ms": 0.045583,
+        "backward_ms": 0.133166
+      },
+      "recurrence_stats": {
+        "total_bytes": 2136,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 8,
+        "wy_backward_calls": 4,
+        "wy_chunks": 8,
+        "policy_active": false
+      },
+      "process_seconds": 0.0028182079999998777
+    },
+    {
+      "name": "official_same_weights_fixture",
+      "precision": "float",
+      "configuration": {
+        "dim": 8,
+        "heads": 2,
+        "key_dim": 3,
+        "value_dim": 6,
+        "loops": 2,
+        "conv_size": 4,
+        "norm_epsilon": 1e-05
+      },
+      "length": 5,
+      "chunk_size": 1,
+      "state_checkpoint_stride": 3,
+      "mode": "train",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 1.8056770159091684e-06,
+          "max_tolerance_fraction": 0.001088477958093489
+        },
+        "cache": {
+          "max_abs_error": 8.915677796629551e-07,
+          "max_tolerance_fraction": 0.0016057811154274826
+        },
+        "dx": {
+          "max_abs_error": 1.4602608704450404e-05,
+          "max_tolerance_fraction": 0.007214972883922622
+        },
+        "dparams": {
+          "max_abs_error": 1.4904210417832076e-05,
+          "max_tolerance_fraction": 0.011697754118532983
+        },
+        "dinitial": {
+          "max_abs_error": 8.575116387987691e-05,
+          "max_tolerance_fraction": 0.0017590618952003654
+        },
+        "frozen_outputs": {
+          "max_abs_error": 1.8056770159091684e-06,
+          "max_tolerance_fraction": 0.0010884779575832716
+        },
+        "frozen_dx": {
+          "max_abs_error": 1.4602608709335385e-05,
+          "max_tolerance_fraction": 0.007214972883292084
+        },
+        "frozen_dparams": {
+          "max_abs_error": 1.4904210416055719e-05,
+          "max_tolerance_fraction": 0.011697754120140067
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 534,
+        "cache_scalars": 216,
+        "workspace_scalars": 389,
+        "hidden_checkpoint_scalars": 120,
+        "state_checkpoint_scalars": 432,
+        "peak_allocated_bytes": 12036,
+        "chunks": 5,
+        "recomputed_tokens": 18,
+        "forward_layer_calls": 10,
+        "backward_layer_calls": 10,
+        "checkpoint_copy_bytes": 320,
+        "prefetch_copy_bytes": 320,
+        "forward_ms": 0.0245,
+        "backward_ms": 0.111625
+      },
+      "recurrence_stats": {
+        "total_bytes": 2136,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.0029747910000006428
+    },
+    {
+      "name": "multihead_nonzero_state",
+      "precision": "float",
+      "configuration": {
+        "dim": 6,
+        "heads": 2,
+        "key_dim": 2,
+        "value_dim": 3,
+        "loops": 3,
+        "conv_size": 4,
+        "norm_epsilon": 1e-05
+      },
+      "length": 9,
+      "chunk_size": 9,
+      "state_checkpoint_stride": 1,
+      "mode": "train",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 5.876387465519883e-07,
+          "max_tolerance_fraction": 0.00034566634972642464
+        },
+        "cache": {
+          "max_abs_error": 4.483087467921365e-07,
+          "max_tolerance_fraction": 0.0004688622574244421
+        },
+        "dx": {
+          "max_abs_error": 9.51418400085835e-06,
+          "max_tolerance_fraction": 0.004207072271351631
+        },
+        "dparams": {
+          "max_abs_error": 3.257844409287891e-05,
+          "max_tolerance_fraction": 0.0056728727224299395
+        },
+        "dinitial": {
+          "max_abs_error": 4.099603069462887e-06,
+          "max_tolerance_fraction": 0.0018474063072548036
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 253,
+        "cache_scalars": 162,
+        "workspace_scalars": 16031,
+        "hidden_checkpoint_scalars": 216,
+        "state_checkpoint_scalars": 162,
+        "peak_allocated_bytes": 71764,
+        "chunks": 1,
+        "recomputed_tokens": 27,
+        "forward_layer_calls": 3,
+        "backward_layer_calls": 3,
+        "checkpoint_copy_bytes": 648,
+        "prefetch_copy_bytes": 648,
+        "forward_ms": 0.044625,
+        "backward_ms": 0.106375
+      },
+      "recurrence_stats": {
+        "total_bytes": 1012,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 6,
+        "wy_backward_calls": 3,
+        "wy_chunks": 6,
+        "policy_active": false
+      },
+      "process_seconds": 0.0032895000000001673
+    },
+    {
+      "name": "multihead_nonzero_state",
+      "precision": "float",
+      "configuration": {
+        "dim": 6,
+        "heads": 2,
+        "key_dim": 2,
+        "value_dim": 3,
+        "loops": 3,
+        "conv_size": 4,
+        "norm_epsilon": 1e-05
+      },
+      "length": 9,
+      "chunk_size": 2,
+      "state_checkpoint_stride": 3,
+      "mode": "train",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 6.95881231763118e-07,
+          "max_tolerance_fraction": 0.0008348735026960784
+        },
+        "cache": {
+          "max_abs_error": 5.381745286775486e-07,
+          "max_tolerance_fraction": 0.001006861665315294
+        },
+        "dx": {
+          "max_abs_error": 1.2843285702945906e-05,
+          "max_tolerance_fraction": 0.004543764341288777
+        },
+        "dparams": {
+          "max_abs_error": 4.53172252310452e-05,
+          "max_tolerance_fraction": 0.007650017704134202
+        },
+        "dinitial": {
+          "max_abs_error": 1.30703969305479e-05,
+          "max_tolerance_fraction": 0.0022214977564907856
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 253,
+        "cache_scalars": 162,
+        "workspace_scalars": 14764,
+        "hidden_checkpoint_scalars": 216,
+        "state_checkpoint_scalars": 324,
+        "peak_allocated_bytes": 66168,
+        "chunks": 5,
+        "recomputed_tokens": 51,
+        "forward_layer_calls": 15,
+        "backward_layer_calls": 15,
+        "checkpoint_copy_bytes": 648,
+        "prefetch_copy_bytes": 648,
+        "forward_ms": 0.111917,
+        "backward_ms": 0.396667
+      },
+      "recurrence_stats": {
+        "total_bytes": 1012,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 36,
+        "wy_backward_calls": 12,
+        "wy_chunks": 36,
+        "policy_active": false
+      },
+      "process_seconds": 0.003305833999999841
+    },
+    {
+      "name": "partial_conv_history",
+      "precision": "float",
+      "configuration": {
+        "dim": 4,
+        "heads": 1,
+        "key_dim": 3,
+        "value_dim": 2,
+        "loops": 2,
+        "conv_size": 4,
+        "norm_epsilon": 1e-05
+      },
+      "length": 7,
+      "chunk_size": 7,
+      "state_checkpoint_stride": 1,
+      "mode": "train",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 9.019403918175684e-08,
+          "max_tolerance_fraction": 0.00010922129078005042
+        },
+        "cache": {
+          "max_abs_error": 1.32162466415231e-07,
+          "max_tolerance_fraction": 0.00014624525987968194
+        },
+        "dx": {
+          "max_abs_error": 5.937022691249183e-07,
+          "max_tolerance_fraction": 0.0005218266461230662
+        },
+        "dparams": {
+          "max_abs_error": 1.1820022615127712e-06,
+          "max_tolerance_fraction": 0.0006389866635611599
+        },
+        "dinitial": {
+          "max_abs_error": 7.166740172426245e-07,
+          "max_tolerance_fraction": 0.0001300045384856151
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 98,
+        "cache_scalars": 60,
+        "workspace_scalars": 7851,
+        "hidden_checkpoint_scalars": 84,
+        "state_checkpoint_scalars": 60,
+        "peak_allocated_bytes": 34732,
+        "chunks": 1,
+        "recomputed_tokens": 14,
+        "forward_layer_calls": 2,
+        "backward_layer_calls": 2,
+        "checkpoint_copy_bytes": 224,
+        "prefetch_copy_bytes": 224,
+        "forward_ms": 0.0155,
+        "backward_ms": 0.038542
+      },
+      "recurrence_stats": {
+        "total_bytes": 392,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 4,
+        "wy_backward_calls": 2,
+        "wy_chunks": 4,
+        "policy_active": false
+      },
+      "process_seconds": 0.0024609589999995407
+    },
+    {
+      "name": "partial_conv_history",
+      "precision": "float",
+      "configuration": {
+        "dim": 4,
+        "heads": 1,
+        "key_dim": 3,
+        "value_dim": 2,
+        "loops": 2,
+        "conv_size": 4,
+        "norm_epsilon": 1e-05
+      },
+      "length": 7,
+      "chunk_size": 2,
+      "state_checkpoint_stride": 3,
+      "mode": "train",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 9.32693548227892e-08,
+          "max_tolerance_fraction": 0.00010330042311071402
+        },
+        "cache": {
+          "max_abs_error": 1.32162466415231e-07,
+          "max_tolerance_fraction": 0.00014624525987968194
+        },
+        "dx": {
+          "max_abs_error": 7.137022692838002e-07,
+          "max_tolerance_fraction": 0.0003810737981035239
+        },
+        "dparams": {
+          "max_abs_error": 1.3020022614496085e-06,
+          "max_tolerance_fraction": 0.0004051740963878475
+        },
+        "dinitial": {
+          "max_abs_error": 8.366740174015064e-07,
+          "max_tolerance_fraction": 0.00015177251704154442
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 98,
+        "cache_scalars": 60,
+        "workspace_scalars": 7386,
+        "hidden_checkpoint_scalars": 84,
+        "state_checkpoint_scalars": 120,
+        "peak_allocated_bytes": 32552,
+        "chunks": 4,
+        "recomputed_tokens": 26,
+        "forward_layer_calls": 8,
+        "backward_layer_calls": 8,
+        "checkpoint_copy_bytes": 224,
+        "prefetch_copy_bytes": 224,
+        "forward_ms": 0.028542,
+        "backward_ms": 0.09775
+      },
+      "recurrence_stats": {
+        "total_bytes": 392,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 18,
+        "wy_backward_calls": 6,
+        "wy_chunks": 18,
+        "policy_active": false
+      },
+      "process_seconds": 0.00241908400000046
+    },
+    {
+      "name": "conv_kernel_one",
+      "precision": "float",
+      "configuration": {
+        "dim": 5,
+        "heads": 1,
+        "key_dim": 2,
+        "value_dim": 4,
+        "loops": 2,
+        "conv_size": 1,
+        "norm_epsilon": 1e-05
+      },
+      "length": 8,
+      "chunk_size": 8,
+      "state_checkpoint_stride": 1,
+      "mode": "train",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 1.3843987375222744e-07,
+          "max_tolerance_fraction": 0.00026439173807479697
+        },
+        "cache": {
+          "max_abs_error": 2.7766401566875487e-08,
+          "max_tolerance_fraction": 3.265906624273656e-05
+        },
+        "dx": {
+          "max_abs_error": 1.480372290099674e-07,
+          "max_tolerance_fraction": 0.00023817345404339207
+        },
+        "dparams": {
+          "max_abs_error": 3.194685448959511e-07,
+          "max_tolerance_fraction": 0.0003478596722612261
+        },
+        "dinitial": {
+          "max_abs_error": 4.435277621839262e-07,
+          "max_tolerance_fraction": 0.000512133633389908
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 111,
+        "cache_scalars": 16,
+        "workspace_scalars": 8084,
+        "hidden_checkpoint_scalars": 120,
+        "state_checkpoint_scalars": 16,
+        "peak_allocated_bytes": 35464,
+        "chunks": 1,
+        "recomputed_tokens": 16,
+        "forward_layer_calls": 2,
+        "backward_layer_calls": 2,
+        "checkpoint_copy_bytes": 320,
+        "prefetch_copy_bytes": 320,
+        "forward_ms": 0.016,
+        "backward_ms": 0.037333
+      },
+      "recurrence_stats": {
+        "total_bytes": 444,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 4,
+        "wy_backward_calls": 2,
+        "wy_chunks": 4,
+        "policy_active": false
+      },
+      "process_seconds": 0.0023222079999998257
+    },
+    {
+      "name": "conv_kernel_one",
+      "precision": "float",
+      "configuration": {
+        "dim": 5,
+        "heads": 1,
+        "key_dim": 2,
+        "value_dim": 4,
+        "loops": 2,
+        "conv_size": 1,
+        "norm_epsilon": 1e-05
+      },
+      "length": 8,
+      "chunk_size": 2,
+      "state_checkpoint_stride": 3,
+      "mode": "train",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 1.3843987375222744e-07,
+          "max_tolerance_fraction": 0.00026439173807479697
+        },
+        "cache": {
+          "max_abs_error": 6.970699895081367e-08,
+          "max_tolerance_fraction": 5.065949135031525e-05
+        },
+        "dx": {
+          "max_abs_error": 2.039372290138508e-07,
+          "max_tolerance_fraction": 0.00032810958815634626
+        },
+        "dparams": {
+          "max_abs_error": 3.194685448959511e-07,
+          "max_tolerance_fraction": 0.00032761226275451196
+        },
+        "dinitial": {
+          "max_abs_error": 4.7252776219641746e-07,
+          "max_tolerance_fraction": 0.0004705947648849492
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 111,
+        "cache_scalars": 16,
+        "workspace_scalars": 7430,
+        "hidden_checkpoint_scalars": 120,
+        "state_checkpoint_scalars": 32,
+        "peak_allocated_bytes": 32072,
+        "chunks": 4,
+        "recomputed_tokens": 28,
+        "forward_layer_calls": 8,
+        "backward_layer_calls": 8,
+        "checkpoint_copy_bytes": 320,
+        "prefetch_copy_bytes": 320,
+        "forward_ms": 0.033625,
+        "backward_ms": 0.114
+      },
+      "recurrence_stats": {
+        "total_bytes": 444,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 22,
+        "wy_backward_calls": 8,
+        "wy_chunks": 22,
+        "policy_active": false
+      },
+      "process_seconds": 0.0024181659999999994
+    },
+    {
+      "name": "one_token_cache_vjp",
+      "precision": "float",
+      "configuration": {
+        "dim": 4,
+        "heads": 2,
+        "key_dim": 2,
+        "value_dim": 2,
+        "loops": 3,
+        "conv_size": 4,
+        "norm_epsilon": 1e-05
+      },
+      "length": 1,
+      "chunk_size": 1,
+      "state_checkpoint_stride": 1,
+      "mode": "train",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 8.643765370131007e-08,
+          "max_tolerance_fraction": 5.834332222160485e-05
+        },
+        "cache": {
+          "max_abs_error": 2.490699162471799e-07,
+          "max_tolerance_fraction": 0.00026453873065650625
+        },
+        "dx": {
+          "max_abs_error": 7.49836079894095e-08,
+          "max_tolerance_fraction": 0.00010323394859958391
+        },
+        "dparams": {
+          "max_abs_error": 1.633240483966958e-07,
+          "max_tolerance_fraction": 0.0002722528580303799
+        },
+        "dinitial": {
+          "max_abs_error": 2.4838016329797874e-07,
+          "max_tolerance_fraction": 0.0002860056142914597
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 158,
+        "cache_scalars": 132,
+        "workspace_scalars": 161,
+        "hidden_checkpoint_scalars": 16,
+        "state_checkpoint_scalars": 132,
+        "peak_allocated_bytes": 4404,
+        "chunks": 1,
+        "recomputed_tokens": 3,
+        "forward_layer_calls": 3,
+        "backward_layer_calls": 3,
+        "checkpoint_copy_bytes": 48,
+        "prefetch_copy_bytes": 48,
+        "forward_ms": 0.004917,
+        "backward_ms": 0.012708
+      },
+      "recurrence_stats": {
+        "total_bytes": 632,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.002365916999999662
+    },
+    {
+      "name": "one_token_cache_vjp",
+      "precision": "float",
+      "configuration": {
+        "dim": 4,
+        "heads": 2,
+        "key_dim": 2,
+        "value_dim": 2,
+        "loops": 3,
+        "conv_size": 4,
+        "norm_epsilon": 1e-05
+      },
+      "length": 1,
+      "chunk_size": 2,
+      "state_checkpoint_stride": 3,
+      "mode": "train",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 8.643765370131007e-08,
+          "max_tolerance_fraction": 5.834332222160485e-05
+        },
+        "cache": {
+          "max_abs_error": 2.490699162471799e-07,
+          "max_tolerance_fraction": 0.00026453873065650625
+        },
+        "dx": {
+          "max_abs_error": 7.49836079894095e-08,
+          "max_tolerance_fraction": 0.00010323394859958391
+        },
+        "dparams": {
+          "max_abs_error": 1.633240483966958e-07,
+          "max_tolerance_fraction": 0.0002722528580303799
+        },
+        "dinitial": {
+          "max_abs_error": 2.4838016329797874e-07,
+          "max_tolerance_fraction": 0.0002860056142914597
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 158,
+        "cache_scalars": 132,
+        "workspace_scalars": 161,
+        "hidden_checkpoint_scalars": 16,
+        "state_checkpoint_scalars": 132,
+        "peak_allocated_bytes": 4404,
+        "chunks": 1,
+        "recomputed_tokens": 3,
+        "forward_layer_calls": 3,
+        "backward_layer_calls": 3,
+        "checkpoint_copy_bytes": 48,
+        "prefetch_copy_bytes": 48,
+        "forward_ms": 0.004833,
+        "backward_ms": 0.012292
+      },
+      "recurrence_stats": {
+        "total_bytes": 632,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.002323665999999669
+    },
+    {
+      "name": "empty_sequence_identity",
+      "precision": "float",
+      "configuration": {
+        "dim": 4,
+        "heads": 1,
+        "key_dim": 2,
+        "value_dim": 2,
+        "loops": 2,
+        "conv_size": 4,
+        "norm_epsilon": 1e-05
+      },
+      "length": 0,
+      "chunk_size": 1,
+      "state_checkpoint_stride": 1,
+      "mode": "train",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 0.0,
+          "max_tolerance_fraction": 0.0
+        },
+        "cache": {
+          "max_abs_error": 1.4546037929719091e-08,
+          "max_tolerance_fraction": 1.0401488304189334e-05
+        },
+        "dx": {
+          "max_abs_error": 0.0,
+          "max_tolerance_fraction": 0.0
+        },
+        "dparams": {
+          "max_abs_error": 0.0,
+          "max_tolerance_fraction": 0.0
+        },
+        "dinitial": {
+          "max_abs_error": 4.21763268754205e-09,
+          "max_tolerance_fraction": 4.5985131857613725e-06
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 82,
+        "cache_scalars": 44,
+        "workspace_scalars": 0,
+        "hidden_checkpoint_scalars": 0,
+        "state_checkpoint_scalars": 0,
+        "peak_allocated_bytes": 0,
+        "chunks": 0,
+        "recomputed_tokens": 0,
+        "forward_layer_calls": 0,
+        "backward_layer_calls": 0,
+        "checkpoint_copy_bytes": 0,
+        "prefetch_copy_bytes": 0,
+        "forward_ms": 0,
+        "backward_ms": 0
+      },
+      "recurrence_stats": {
+        "total_bytes": 0,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.002332625000000199
+    },
+    {
+      "name": "empty_sequence_identity",
+      "precision": "float",
+      "configuration": {
+        "dim": 4,
+        "heads": 1,
+        "key_dim": 2,
+        "value_dim": 2,
+        "loops": 2,
+        "conv_size": 4,
+        "norm_epsilon": 1e-05
+      },
+      "length": 0,
+      "chunk_size": 2,
+      "state_checkpoint_stride": 3,
+      "mode": "train",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 0.0,
+          "max_tolerance_fraction": 0.0
+        },
+        "cache": {
+          "max_abs_error": 1.4546037929719091e-08,
+          "max_tolerance_fraction": 1.0401488304189334e-05
+        },
+        "dx": {
+          "max_abs_error": 0.0,
+          "max_tolerance_fraction": 0.0
+        },
+        "dparams": {
+          "max_abs_error": 0.0,
+          "max_tolerance_fraction": 0.0
+        },
+        "dinitial": {
+          "max_abs_error": 4.21763268754205e-09,
+          "max_tolerance_fraction": 4.5985131857613725e-06
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 82,
+        "cache_scalars": 44,
+        "workspace_scalars": 0,
+        "hidden_checkpoint_scalars": 0,
+        "state_checkpoint_scalars": 0,
+        "peak_allocated_bytes": 0,
+        "chunks": 0,
+        "recomputed_tokens": 0,
+        "forward_layer_calls": 0,
+        "backward_layer_calls": 0,
+        "checkpoint_copy_bytes": 0,
+        "prefetch_copy_bytes": 0,
+        "forward_ms": 0,
+        "backward_ms": 0
+      },
+      "recurrence_stats": {
+        "total_bytes": 0,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.0024353750000001284
+    },
+    {
+      "name": "scalar_head",
+      "precision": "float",
+      "configuration": {
+        "dim": 3,
+        "heads": 1,
+        "key_dim": 1,
+        "value_dim": 1,
+        "loops": 1,
+        "conv_size": 2,
+        "norm_epsilon": 1e-05
+      },
+      "length": 6,
+      "chunk_size": 6,
+      "state_checkpoint_stride": 1,
+      "mode": "train",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 5.595663987723043e-08,
+          "max_tolerance_fraction": 3.376324397729162e-05
+        },
+        "cache": {
+          "max_abs_error": 5.499144006826384e-08,
+          "max_tolerance_fraction": 1.957509471640187e-05
+        },
+        "dx": {
+          "max_abs_error": 3.2870706545562456e-08,
+          "max_tolerance_fraction": 2.906857444271197e-05
+        },
+        "dparams": {
+          "max_abs_error": 5.529283559485565e-08,
+          "max_tolerance_fraction": 9.072898925411683e-05
+        },
+        "dinitial": {
+          "max_abs_error": 1.133619703698463e-07,
+          "max_tolerance_fraction": 0.00021023101028296362
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 35,
+        "cache_scalars": 4,
+        "workspace_scalars": 7468,
+        "hidden_checkpoint_scalars": 36,
+        "state_checkpoint_scalars": 4,
+        "peak_allocated_bytes": 31056,
+        "chunks": 1,
+        "recomputed_tokens": 6,
+        "forward_layer_calls": 1,
+        "backward_layer_calls": 1,
+        "checkpoint_copy_bytes": 72,
+        "prefetch_copy_bytes": 72,
+        "forward_ms": 0.009334,
+        "backward_ms": 0.019041
+      },
+      "recurrence_stats": {
+        "total_bytes": 140,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 2,
+        "wy_backward_calls": 1,
+        "wy_chunks": 2,
+        "policy_active": false
+      },
+      "process_seconds": 0.0026549579999999295
+    },
+    {
+      "name": "scalar_head",
+      "precision": "float",
+      "configuration": {
+        "dim": 3,
+        "heads": 1,
+        "key_dim": 1,
+        "value_dim": 1,
+        "loops": 1,
+        "conv_size": 2,
+        "norm_epsilon": 1e-05
+      },
+      "length": 6,
+      "chunk_size": 2,
+      "state_checkpoint_stride": 3,
+      "mode": "train",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 5.595663987723043e-08,
+          "max_tolerance_fraction": 3.376324397729162e-05
+        },
+        "cache": {
+          "max_abs_error": 5.499144006826384e-08,
+          "max_tolerance_fraction": 1.957509471640187e-05
+        },
+        "dx": {
+          "max_abs_error": 3.2870706545562456e-08,
+          "max_tolerance_fraction": 2.906857444271197e-05
+        },
+        "dparams": {
+          "max_abs_error": 3.321045165260994e-08,
+          "max_tolerance_fraction": 5.1808990902088446e-05
+        },
+        "dinitial": {
+          "max_abs_error": 6.496197037068885e-08,
+          "max_tolerance_fraction": 0.00012047268247407388
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 35,
+        "cache_scalars": 4,
+        "workspace_scalars": 7272,
+        "hidden_checkpoint_scalars": 36,
+        "state_checkpoint_scalars": 4,
+        "peak_allocated_bytes": 29936,
+        "chunks": 3,
+        "recomputed_tokens": 12,
+        "forward_layer_calls": 3,
+        "backward_layer_calls": 3,
+        "checkpoint_copy_bytes": 72,
+        "prefetch_copy_bytes": 72,
+        "forward_ms": 0.014917,
+        "backward_ms": 0.04375
+      },
+      "recurrence_stats": {
+        "total_bytes": 140,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 9,
+        "wy_backward_calls": 3,
+        "wy_chunks": 9,
+        "policy_active": false
+      },
+      "process_seconds": 0.002993416999999887
+    },
+    {
+      "name": "tiled_projection_shape",
+      "precision": "float",
+      "configuration": {
+        "dim": 24,
+        "heads": 2,
+        "key_dim": 6,
+        "value_dim": 12,
+        "loops": 2,
+        "conv_size": 4,
+        "norm_epsilon": 1e-05
+      },
+      "length": 19,
+      "chunk_size": 16,
+      "state_checkpoint_stride": 2,
+      "mode": "train",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 5.035093286753778e-07,
+          "max_tolerance_fraction": 0.00042273657169368593
+        },
+        "cache": {
+          "max_abs_error": 4.0035694182094517e-07,
+          "max_tolerance_fraction": 0.0003645342515720608
+        },
+        "dx": {
+          "max_abs_error": 1.4580935503438752e-06,
+          "max_tolerance_fraction": 0.001069133945824877
+        },
+        "dparams": {
+          "max_abs_error": 4.090411618307144e-06,
+          "max_tolerance_fraction": 0.0023582944765283545
+        },
+        "dinitial": {
+          "max_abs_error": 1.047137523801922e-06,
+          "max_tolerance_fraction": 0.0005646148357193523
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 2636,
+        "cache_scalars": 576,
+        "workspace_scalars": 24376,
+        "hidden_checkpoint_scalars": 1368,
+        "state_checkpoint_scalars": 576,
+        "peak_allocated_bytes": 149984,
+        "chunks": 2,
+        "recomputed_tokens": 70,
+        "forward_layer_calls": 4,
+        "backward_layer_calls": 4,
+        "checkpoint_copy_bytes": 3648,
+        "prefetch_copy_bytes": 3648,
+        "forward_ms": 0.148125,
+        "backward_ms": 0.578916
+      },
+      "recurrence_stats": {
+        "total_bytes": 10544,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 10,
+        "wy_backward_calls": 4,
+        "wy_chunks": 10,
+        "policy_active": false
+      },
+      "process_seconds": 0.0051865839999996055
+    },
+    {
+      "name": "tiled_projection_shape",
+      "precision": "float",
+      "configuration": {
+        "dim": 24,
+        "heads": 2,
+        "key_dim": 6,
+        "value_dim": 12,
+        "loops": 2,
+        "conv_size": 4,
+        "norm_epsilon": 1e-05
+      },
+      "length": 19,
+      "chunk_size": 19,
+      "state_checkpoint_stride": 2,
+      "mode": "train",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 5.035093286753778e-07,
+          "max_tolerance_fraction": 0.00042273657169368593
+        },
+        "cache": {
+          "max_abs_error": 3.8103104038622604e-07,
+          "max_tolerance_fraction": 0.0003645342515720608
+        },
+        "dx": {
+          "max_abs_error": 9.862512548863833e-07,
+          "max_tolerance_fraction": 0.0010837291280215652
+        },
+        "dparams": {
+          "max_abs_error": 3.5217708420631766e-06,
+          "max_tolerance_fraction": 0.0024490175047568122
+        },
+        "dinitial": {
+          "max_abs_error": 9.271375238650847e-07,
+          "max_tolerance_fraction": 0.0006529893045364594
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 2636,
+        "cache_scalars": 576,
+        "workspace_scalars": 26119,
+        "hidden_checkpoint_scalars": 1368,
+        "state_checkpoint_scalars": 576,
+        "peak_allocated_bytes": 158972,
+        "chunks": 1,
+        "recomputed_tokens": 38,
+        "forward_layer_calls": 2,
+        "backward_layer_calls": 2,
+        "checkpoint_copy_bytes": 3648,
+        "prefetch_copy_bytes": 3648,
+        "forward_ms": 0.116708,
+        "backward_ms": 0.341209
+      },
+      "recurrence_stats": {
+        "total_bytes": 10544,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 4,
+        "wy_backward_calls": 2,
+        "wy_chunks": 4,
+        "policy_active": false
+      },
+      "process_seconds": 0.004184958999999822
+    },
+    {
+      "name": "multihead_nonzero_state",
+      "precision": "float",
+      "configuration": {
+        "dim": 6,
+        "heads": 2,
+        "key_dim": 2,
+        "value_dim": 3,
+        "loops": 3,
+        "conv_size": 4,
+        "norm_epsilon": 1e-05
+      },
+      "length": 9,
+      "chunk_size": 3,
+      "state_checkpoint_stride": 1,
+      "mode": "prefill",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 5.876387465519883e-07,
+          "max_tolerance_fraction": 0.000243489632312398
+        },
+        "cache": {
+          "max_abs_error": 5.083087467605552e-07,
+          "max_tolerance_fraction": 0.0005992355266723252
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 253,
+        "cache_scalars": 162,
+        "workspace_scalars": 8495,
+        "hidden_checkpoint_scalars": 0,
+        "state_checkpoint_scalars": 0,
+        "peak_allocated_bytes": 36432,
+        "chunks": 3,
+        "recomputed_tokens": 0,
+        "forward_layer_calls": 9,
+        "backward_layer_calls": 0,
+        "checkpoint_copy_bytes": 0,
+        "prefetch_copy_bytes": 0,
+        "forward_ms": 0.078584,
+        "backward_ms": 0
+      },
+      "recurrence_stats": {
+        "total_bytes": 1012,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 9,
+        "wy_backward_calls": 0,
+        "wy_chunks": 9,
+        "policy_active": false
+      },
+      "process_seconds": 0.002687916000000179
+    },
+    {
+      "name": "multihead_nonzero_state",
+      "precision": "float",
+      "configuration": {
+        "dim": 6,
+        "heads": 2,
+        "key_dim": 2,
+        "value_dim": 3,
+        "loops": 3,
+        "conv_size": 4,
+        "norm_epsilon": 1e-05
+      },
+      "length": 9,
+      "chunk_size": 3,
+      "state_checkpoint_stride": 1,
+      "mode": "decode",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 5.900052183482885e-07,
+          "max_tolerance_fraction": 0.0006021247919591504
+        },
+        "cache": {
+          "max_abs_error": 4.483087467921365e-07,
+          "max_tolerance_fraction": 0.0007700078566766371
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 253,
+        "cache_scalars": 162,
+        "workspace_scalars": 105,
+        "hidden_checkpoint_scalars": 0,
+        "state_checkpoint_scalars": 0,
+        "peak_allocated_bytes": 2776,
+        "chunks": 9,
+        "recomputed_tokens": 0,
+        "forward_layer_calls": 27,
+        "backward_layer_calls": 0,
+        "checkpoint_copy_bytes": 0,
+        "prefetch_copy_bytes": 0,
+        "forward_ms": 0.031292,
+        "backward_ms": 0
+      },
+      "recurrence_stats": {
+        "total_bytes": 1012,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.0022484999999994315
+    },
+    {
+      "name": "multihead_nonzero_state_prefix",
+      "precision": "float",
+      "configuration": {
+        "dim": 6,
+        "heads": 2,
+        "key_dim": 2,
+        "value_dim": 3,
+        "loops": 3,
+        "conv_size": 4,
+        "norm_epsilon": 1e-05
+      },
+      "length": 1,
+      "chunk_size": 3,
+      "state_checkpoint_stride": 1,
+      "mode": "prefill",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 1.3797391273939752e-07,
+          "max_tolerance_fraction": 5.570544441213539e-05
+        },
+        "cache": {
+          "max_abs_error": 1.8242673749391258e-07,
+          "max_tolerance_fraction": 7.997184699810648e-05
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 253,
+        "cache_scalars": 162,
+        "workspace_scalars": 105,
+        "hidden_checkpoint_scalars": 0,
+        "state_checkpoint_scalars": 0,
+        "peak_allocated_bytes": 2392,
+        "chunks": 1,
+        "recomputed_tokens": 0,
+        "forward_layer_calls": 3,
+        "backward_layer_calls": 0,
+        "checkpoint_copy_bytes": 0,
+        "prefetch_copy_bytes": 0,
+        "forward_ms": 0.00525,
+        "backward_ms": 0
+      },
+      "recurrence_stats": {
+        "total_bytes": 1012,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.0022796249999998963
+    },
+    {
+      "name": "multihead_nonzero_state_decode_continuation",
+      "precision": "float",
+      "configuration": {
+        "dim": 6,
+        "heads": 2,
+        "key_dim": 2,
+        "value_dim": 3,
+        "loops": 3,
+        "conv_size": 4,
+        "norm_epsilon": 1e-05
+      },
+      "length": 8,
+      "chunk_size": 7,
+      "state_checkpoint_stride": 1,
+      "mode": "decode",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 4.3815962555426857e-07,
+          "max_tolerance_fraction": 0.0005256755905065311
+        },
+        "cache": {
+          "max_abs_error": 4.567705933489208e-07,
+          "max_tolerance_fraction": 0.0006527103651052023
+        },
+        "combined_full_prefill": {
+          "max_abs_error": 5.900052183482885e-07,
+          "max_tolerance_fraction": 0.0006021247919591504
+        },
+        "combined_final_cache": {
+          "max_abs_error": 4.483087467921365e-07,
+          "max_tolerance_fraction": 0.0007700078566766371
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 253,
+        "cache_scalars": 162,
+        "workspace_scalars": 105,
+        "hidden_checkpoint_scalars": 0,
+        "state_checkpoint_scalars": 0,
+        "peak_allocated_bytes": 2728,
+        "chunks": 8,
+        "recomputed_tokens": 0,
+        "forward_layer_calls": 24,
+        "backward_layer_calls": 0,
+        "checkpoint_copy_bytes": 0,
+        "prefetch_copy_bytes": 0,
+        "forward_ms": 0.027209,
+        "backward_ms": 0
+      },
+      "recurrence_stats": {
+        "total_bytes": 1012,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.002720374999999997
+    },
+    {
+      "name": "multihead_nonzero_state_prefix",
+      "precision": "float",
+      "configuration": {
+        "dim": 6,
+        "heads": 2,
+        "key_dim": 2,
+        "value_dim": 3,
+        "loops": 3,
+        "conv_size": 4,
+        "norm_epsilon": 1e-05
+      },
+      "length": 4,
+      "chunk_size": 3,
+      "state_checkpoint_stride": 1,
+      "mode": "prefill",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 5.876387465519883e-07,
+          "max_tolerance_fraction": 0.00013013881347423716
+        },
+        "cache": {
+          "max_abs_error": 1.5156357002776844e-07,
+          "max_tolerance_fraction": 0.0001733823739887002
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 253,
+        "cache_scalars": 162,
+        "workspace_scalars": 8495,
+        "hidden_checkpoint_scalars": 0,
+        "state_checkpoint_scalars": 0,
+        "peak_allocated_bytes": 36192,
+        "chunks": 2,
+        "recomputed_tokens": 0,
+        "forward_layer_calls": 6,
+        "backward_layer_calls": 0,
+        "checkpoint_copy_bytes": 0,
+        "prefetch_copy_bytes": 0,
+        "forward_ms": 0.038042,
+        "backward_ms": 0
+      },
+      "recurrence_stats": {
+        "total_bytes": 1012,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 3,
+        "wy_backward_calls": 0,
+        "wy_chunks": 3,
+        "policy_active": false
+      },
+      "process_seconds": 0.003100125000000453
+    },
+    {
+      "name": "multihead_nonzero_state_decode_continuation",
+      "precision": "float",
+      "configuration": {
+        "dim": 6,
+        "heads": 2,
+        "key_dim": 2,
+        "value_dim": 3,
+        "loops": 3,
+        "conv_size": 4,
+        "norm_epsilon": 1e-05
+      },
+      "length": 5,
+      "chunk_size": 7,
+      "state_checkpoint_stride": 1,
+      "mode": "decode",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 2.2852526193606337e-07,
+          "max_tolerance_fraction": 0.00020262413132060388
+        },
+        "cache": {
+          "max_abs_error": 5.592966402234723e-07,
+          "max_tolerance_fraction": 0.0005551154438469674
+        },
+        "combined_full_prefill": {
+          "max_abs_error": 5.876387465519883e-07,
+          "max_tolerance_fraction": 0.0005301406546205788
+        },
+        "combined_final_cache": {
+          "max_abs_error": 5.083087467605552e-07,
+          "max_tolerance_fraction": 0.0006966692366255686
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 253,
+        "cache_scalars": 162,
+        "workspace_scalars": 105,
+        "hidden_checkpoint_scalars": 0,
+        "state_checkpoint_scalars": 0,
+        "peak_allocated_bytes": 2584,
+        "chunks": 5,
+        "recomputed_tokens": 0,
+        "forward_layer_calls": 15,
+        "backward_layer_calls": 0,
+        "checkpoint_copy_bytes": 0,
+        "prefetch_copy_bytes": 0,
+        "forward_ms": 0.016334,
+        "backward_ms": 0
+      },
+      "recurrence_stats": {
+        "total_bytes": 1012,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.002442249999999646
+    },
+    {
+      "name": "long_context_full_bptt",
+      "precision": "float",
+      "configuration": {
+        "dim": 4,
+        "heads": 1,
+        "key_dim": 2,
+        "value_dim": 2,
+        "loops": 2,
+        "conv_size": 4,
+        "norm_epsilon": 1e-05
+      },
+      "length": 512,
+      "chunk_size": 17,
+      "state_checkpoint_stride": 3,
+      "mode": "train",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 2.3672861211437857e-06,
+          "max_tolerance_fraction": 0.0028802582037973754
+        },
+        "cache": {
+          "max_abs_error": 1.542821439493025e-07,
+          "max_tolerance_fraction": 8.526467677804482e-05
+        },
+        "dx": {
+          "max_abs_error": 0.0001532472932765927,
+          "max_tolerance_fraction": 0.015736231276685997
+        },
+        "dparams": {
+          "max_abs_error": 0.00036118574291776895,
+          "max_tolerance_fraction": 0.06572670905366125
+        },
+        "dinitial": {
+          "max_abs_error": 2.3496930928734727e-07,
+          "max_tolerance_fraction": 0.0001740554577322008
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 82,
+        "cache_scalars": 44,
+        "workspace_scalars": 8533,
+        "hidden_checkpoint_scalars": 6144,
+        "state_checkpoint_scalars": 484,
+        "peak_allocated_bytes": 80292,
+        "chunks": 31,
+        "recomputed_tokens": 2044,
+        "forward_layer_calls": 62,
+        "backward_layer_calls": 62,
+        "checkpoint_copy_bytes": 16384,
+        "prefetch_copy_bytes": 16384,
+        "forward_ms": 0.518375,
+        "backward_ms": 1.690708
+      },
+      "recurrence_stats": {
+        "total_bytes": 328,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 184,
+        "wy_backward_calls": 62,
+        "wy_chunks": 184,
+        "policy_active": false
+      },
+      "process_seconds": 0.005574249999999559
+    },
+    {
+      "name": "long_context_full_bptt",
+      "precision": "float",
+      "configuration": {
+        "dim": 4,
+        "heads": 1,
+        "key_dim": 2,
+        "value_dim": 2,
+        "loops": 2,
+        "conv_size": 4,
+        "norm_epsilon": 1e-05
+      },
+      "length": 512,
+      "chunk_size": 64,
+      "state_checkpoint_stride": 1,
+      "mode": "train",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 2.432663204543495e-06,
+          "max_tolerance_fraction": 0.0027634557669861896
+        },
+        "cache": {
+          "max_abs_error": 1.542821439493025e-07,
+          "max_tolerance_fraction": 0.00012307725851402982
+        },
+        "dx": {
+          "max_abs_error": 0.000180552706723347,
+          "max_tolerance_fraction": 0.01597309096542834
+        },
+        "dparams": {
+          "max_abs_error": 0.00031778353170253126,
+          "max_tolerance_fraction": 0.04297097433708389
+        },
+        "dinitial": {
+          "max_abs_error": 2.3496930928734727e-07,
+          "max_tolerance_fraction": 0.0001740554577322008
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 82,
+        "cache_scalars": 44,
+        "workspace_scalars": 19422,
+        "hidden_checkpoint_scalars": 6144,
+        "state_checkpoint_scalars": 352,
+        "peak_allocated_bytes": 128584,
+        "chunks": 8,
+        "recomputed_tokens": 1024,
+        "forward_layer_calls": 16,
+        "backward_layer_calls": 16,
+        "checkpoint_copy_bytes": 16384,
+        "prefetch_copy_bytes": 16384,
+        "forward_ms": 0.421709,
+        "backward_ms": 1.027208
+      },
+      "recurrence_stats": {
+        "total_bytes": 328,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 32,
+        "wy_backward_calls": 16,
+        "wy_chunks": 64,
+        "policy_active": false
+      },
+      "process_seconds": 0.0047608330000006305
+    },
+    {
+      "name": "bounded_workspace_short",
+      "precision": "float",
+      "configuration": {
+        "dim": 4,
+        "heads": 1,
+        "key_dim": 2,
+        "value_dim": 2,
+        "loops": 2,
+        "conv_size": 4,
+        "norm_epsilon": 1e-05
+      },
+      "length": 129,
+      "chunk_size": 127,
+      "state_checkpoint_stride": 1,
+      "mode": "prefill",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 1.3244624499919588e-06,
+          "max_tolerance_fraction": 0.001300133135099597
+        },
+        "cache": {
+          "max_abs_error": 1.7631630353509564e-06,
+          "max_tolerance_fraction": 0.002423653114124855
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 82,
+        "cache_scalars": 44,
+        "workspace_scalars": 21611,
+        "hidden_checkpoint_scalars": 0,
+        "state_checkpoint_scalars": 0,
+        "peak_allocated_bytes": 95228,
+        "chunks": 2,
+        "recomputed_tokens": 0,
+        "forward_layer_calls": 4,
+        "backward_layer_calls": 0,
+        "checkpoint_copy_bytes": 0,
+        "prefetch_copy_bytes": 0,
+        "forward_ms": 0.138625,
+        "backward_ms": 0
+      },
+      "recurrence_stats": {
+        "total_bytes": 328,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 4,
+        "wy_backward_calls": 0,
+        "wy_chunks": 10,
+        "policy_active": false
+      },
+      "process_seconds": 0.0029242499999995175
+    },
+    {
+      "name": "long_context_forward",
+      "precision": "float",
+      "configuration": {
+        "dim": 4,
+        "heads": 1,
+        "key_dim": 2,
+        "value_dim": 2,
+        "loops": 2,
+        "conv_size": 4,
+        "norm_epsilon": 1e-05
+      },
+      "length": 32768,
+      "chunk_size": 127,
+      "state_checkpoint_stride": 1,
+      "mode": "prefill",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 6.640619539416415e-05,
+          "max_tolerance_fraction": 0.061338780754004736
+        },
+        "cache": {
+          "max_abs_error": 1.5121963070630073e-07,
+          "max_tolerance_fraction": 4.9891423626462286e-05
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 82,
+        "cache_scalars": 44,
+        "workspace_scalars": 21611,
+        "hidden_checkpoint_scalars": 0,
+        "state_checkpoint_scalars": 0,
+        "peak_allocated_bytes": 1139676,
+        "chunks": 259,
+        "recomputed_tokens": 0,
+        "forward_layer_calls": 518,
+        "backward_layer_calls": 0,
+        "checkpoint_copy_bytes": 0,
+        "prefetch_copy_bytes": 0,
+        "forward_ms": 27.949958,
+        "backward_ms": 0
+      },
+      "recurrence_stats": {
+        "total_bytes": 328,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 518,
+        "wy_backward_calls": 0,
+        "wy_chunks": 2066,
+        "policy_active": false
+      },
+      "process_seconds": 0.060087707999999296
+    },
+    {
+      "name": "long_context_forward",
+      "precision": "float",
+      "configuration": {
+        "dim": 4,
+        "heads": 1,
+        "key_dim": 2,
+        "value_dim": 2,
+        "loops": 2,
+        "conv_size": 4,
+        "norm_epsilon": 1e-05
+      },
+      "length": 32768,
+      "chunk_size": 61,
+      "state_checkpoint_stride": 1,
+      "mode": "decode",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 6.451319539416134e-05,
+          "max_tolerance_fraction": 0.059590234383017984
+        },
+        "cache": {
+          "max_abs_error": 1.5121963070630073e-07,
+          "max_tolerance_fraction": 5.6708602666401965e-05
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 82,
+        "cache_scalars": 44,
+        "workspace_scalars": 44,
+        "hidden_checkpoint_scalars": 0,
+        "state_checkpoint_scalars": 0,
+        "peak_allocated_bytes": 1049376,
+        "chunks": 32768,
+        "recomputed_tokens": 0,
+        "forward_layer_calls": 65536,
+        "backward_layer_calls": 0,
+        "checkpoint_copy_bytes": 0,
+        "prefetch_copy_bytes": 0,
+        "forward_ms": 24.799083,
+        "backward_ms": 0
+      },
+      "recurrence_stats": {
+        "total_bytes": 328,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.05545050000000007
+    }
+  ]
+}

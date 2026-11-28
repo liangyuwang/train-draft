@@ -2,11 +2,13 @@
   "passed": true,
   "backend": "cpu",
   "binary": "/Users/ly/Documents/Project/train-draft/shared_gdn_cuda/build/gdn_cpu",
+  "recurrence": "recurrent",
+  "wy_chunk_size": 32,
   "precisions": [
     "double",
     "float"
   ],
-  "elapsed_seconds": 4.204147375,
+  "elapsed_seconds": 4.694526334,
   "cases_run": 56,
   "long_context_length": 32768,
   "backward_length": 512,
@@ -117,10 +119,21 @@
         "backward_layer_calls": 2,
         "checkpoint_copy_bytes": 640,
         "prefetch_copy_bytes": 640,
-        "forward_ms": 0.044333,
-        "backward_ms": 0.1205
+        "forward_ms": 0.016375,
+        "backward_ms": 0.041791
       },
-      "process_seconds": 0.5095947079999998
+      "recurrence_stats": {
+        "total_bytes": 4272,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.005186207999999581
     },
     {
       "name": "official_same_weights_fixture",
@@ -188,10 +201,21 @@
         "backward_layer_calls": 6,
         "checkpoint_copy_bytes": 640,
         "prefetch_copy_bytes": 640,
-        "forward_ms": 0.039792,
-        "backward_ms": 0.145875
+        "forward_ms": 0.018959,
+        "backward_ms": 0.069792
       },
-      "process_seconds": 0.009160458999999843
+      "recurrence_stats": {
+        "total_bytes": 4272,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.004005042000000181
     },
     {
       "name": "official_same_weights_fixture",
@@ -259,10 +283,21 @@
         "backward_layer_calls": 10,
         "checkpoint_copy_bytes": 640,
         "prefetch_copy_bytes": 640,
-        "forward_ms": 0.035667,
-        "backward_ms": 0.195917
+        "forward_ms": 0.043125,
+        "backward_ms": 0.252333
       },
-      "process_seconds": 0.004984499999999947
+      "recurrence_stats": {
+        "total_bytes": 4272,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.005494665999999704
     },
     {
       "name": "multihead_nonzero_state",
@@ -318,10 +353,21 @@
         "backward_layer_calls": 3,
         "checkpoint_copy_bytes": 1296,
         "prefetch_copy_bytes": 1296,
-        "forward_ms": 0.034792,
-        "backward_ms": 0.082917
+        "forward_ms": 0.023417,
+        "backward_ms": 0.050667
       },
-      "process_seconds": 0.0040101249999997535
+      "recurrence_stats": {
+        "total_bytes": 2024,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.004515833000000136
     },
     {
       "name": "multihead_nonzero_state",
@@ -377,10 +423,21 @@
         "backward_layer_calls": 15,
         "checkpoint_copy_bytes": 1296,
         "prefetch_copy_bytes": 1296,
-        "forward_ms": 0.03775,
-        "backward_ms": 0.161958
+        "forward_ms": 0.026583,
+        "backward_ms": 0.110625
       },
-      "process_seconds": 0.0037949170000000088
+      "recurrence_stats": {
+        "total_bytes": 2024,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.004181707999999951
     },
     {
       "name": "partial_conv_history",
@@ -436,10 +493,21 @@
         "backward_layer_calls": 2,
         "checkpoint_copy_bytes": 448,
         "prefetch_copy_bytes": 448,
-        "forward_ms": 0.008625,
-        "backward_ms": 0.017875
+        "forward_ms": 0.009083,
+        "backward_ms": 0.0165
       },
-      "process_seconds": 0.0030746249999999975
+      "recurrence_stats": {
+        "total_bytes": 784,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.00341933300000008
     },
     {
       "name": "partial_conv_history",
@@ -495,10 +563,21 @@
         "backward_layer_calls": 8,
         "checkpoint_copy_bytes": 448,
         "prefetch_copy_bytes": 448,
-        "forward_ms": 0.012084,
-        "backward_ms": 0.040209
+        "forward_ms": 0.020042,
+        "backward_ms": 0.07
       },
-      "process_seconds": 0.003322083000000031
+      "recurrence_stats": {
+        "total_bytes": 784,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.004947292000000214
     },
     {
       "name": "conv_kernel_one",
@@ -554,10 +633,21 @@
         "backward_layer_calls": 2,
         "checkpoint_copy_bytes": 640,
         "prefetch_copy_bytes": 640,
-        "forward_ms": 0.008625,
-        "backward_ms": 0.019083
+        "forward_ms": 0.018709,
+        "backward_ms": 0.040334
       },
-      "process_seconds": 0.0028169999999998474
+      "recurrence_stats": {
+        "total_bytes": 888,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.005245916999999878
     },
     {
       "name": "conv_kernel_one",
@@ -613,10 +703,21 @@
         "backward_layer_calls": 8,
         "checkpoint_copy_bytes": 640,
         "prefetch_copy_bytes": 640,
-        "forward_ms": 0.009916,
-        "backward_ms": 0.034375
+        "forward_ms": 0.019083,
+        "backward_ms": 0.067917
       },
-      "process_seconds": 0.002934833000000303
+      "recurrence_stats": {
+        "total_bytes": 888,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.004809540999999751
     },
     {
       "name": "one_token_cache_vjp",
@@ -672,69 +773,91 @@
         "backward_layer_calls": 3,
         "checkpoint_copy_bytes": 96,
         "prefetch_copy_bytes": 96,
-        "forward_ms": 0.005333,
-        "backward_ms": 0.014666
-      },
-      "process_seconds": 0.0030590409999997625
-    },
-    {
-      "name": "one_token_cache_vjp",
-      "precision": "double",
-      "configuration": {
-        "dim": 4,
-        "heads": 2,
-        "key_dim": 2,
-        "value_dim": 2,
-        "loops": 3,
-        "conv_size": 4,
-        "norm_epsilon": 1e-05
-      },
-      "length": 1,
-      "chunk_size": 2,
-      "state_checkpoint_stride": 3,
-      "mode": "train",
-      "optimized": false,
-      "overlap": false,
-      "cache_weights": false,
-      "metrics": {
-        "outputs": {
-          "max_abs_error": 1.1102230246251565e-16,
-          "max_tolerance_fraction": 2.62003012438775e-08
-        },
-        "cache": {
-          "max_abs_error": 3.3306690738754696e-16,
-          "max_tolerance_fraction": 6.905826522300843e-08
-        },
-        "dx": {
-          "max_abs_error": 1.6653345369377348e-16,
-          "max_tolerance_fraction": 4.3980076397313475e-08
-        },
-        "dparams": {
-          "max_abs_error": 2.7755575615628914e-16,
-          "max_tolerance_fraction": 7.610079767983496e-08
-        },
-        "dinitial": {
-          "max_abs_error": 1.2836953722228372e-16,
-          "max_tolerance_fraction": 4.1917764470899585e-08
-        }
-      },
-      "native_stats": {
-        "parameter_scalars": 158,
-        "cache_scalars": 132,
-        "workspace_scalars": 161,
-        "hidden_checkpoint_scalars": 16,
-        "state_checkpoint_scalars": 132,
-        "peak_allocated_bytes": 8808,
-        "chunks": 1,
-        "recomputed_tokens": 3,
-        "forward_layer_calls": 3,
-        "backward_layer_calls": 3,
-        "checkpoint_copy_bytes": 96,
-        "prefetch_copy_bytes": 96,
-        "forward_ms": 0.005125,
+        "forward_ms": 0.0065,
         "backward_ms": 0.014458
       },
-      "process_seconds": 0.00283737499999992
+      "recurrence_stats": {
+        "total_bytes": 1264,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.0038809590000004057
+    },
+    {
+      "name": "one_token_cache_vjp",
+      "precision": "double",
+      "configuration": {
+        "dim": 4,
+        "heads": 2,
+        "key_dim": 2,
+        "value_dim": 2,
+        "loops": 3,
+        "conv_size": 4,
+        "norm_epsilon": 1e-05
+      },
+      "length": 1,
+      "chunk_size": 2,
+      "state_checkpoint_stride": 3,
+      "mode": "train",
+      "optimized": false,
+      "overlap": false,
+      "cache_weights": false,
+      "metrics": {
+        "outputs": {
+          "max_abs_error": 1.1102230246251565e-16,
+          "max_tolerance_fraction": 2.62003012438775e-08
+        },
+        "cache": {
+          "max_abs_error": 3.3306690738754696e-16,
+          "max_tolerance_fraction": 6.905826522300843e-08
+        },
+        "dx": {
+          "max_abs_error": 1.6653345369377348e-16,
+          "max_tolerance_fraction": 4.3980076397313475e-08
+        },
+        "dparams": {
+          "max_abs_error": 2.7755575615628914e-16,
+          "max_tolerance_fraction": 7.610079767983496e-08
+        },
+        "dinitial": {
+          "max_abs_error": 1.2836953722228372e-16,
+          "max_tolerance_fraction": 4.1917764470899585e-08
+        }
+      },
+      "native_stats": {
+        "parameter_scalars": 158,
+        "cache_scalars": 132,
+        "workspace_scalars": 161,
+        "hidden_checkpoint_scalars": 16,
+        "state_checkpoint_scalars": 132,
+        "peak_allocated_bytes": 8808,
+        "chunks": 1,
+        "recomputed_tokens": 3,
+        "forward_layer_calls": 3,
+        "backward_layer_calls": 3,
+        "checkpoint_copy_bytes": 96,
+        "prefetch_copy_bytes": 96,
+        "forward_ms": 0.006458,
+        "backward_ms": 0.01425
+      },
+      "recurrence_stats": {
+        "total_bytes": 1264,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.004728500000000135
     },
     {
       "name": "empty_sequence_identity",
@@ -793,7 +916,18 @@
         "forward_ms": 0,
         "backward_ms": 0
       },
-      "process_seconds": 0.0027282500000000987
+      "recurrence_stats": {
+        "total_bytes": 0,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.0032028340000000988
     },
     {
       "name": "empty_sequence_identity",
@@ -852,7 +986,18 @@
         "forward_ms": 0,
         "backward_ms": 0
       },
-      "process_seconds": 0.0025150420000001894
+      "recurrence_stats": {
+        "total_bytes": 0,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.003341999999999956
     },
     {
       "name": "scalar_head",
@@ -908,10 +1053,21 @@
         "backward_layer_calls": 1,
         "checkpoint_copy_bytes": 144,
         "prefetch_copy_bytes": 144,
-        "forward_ms": 0.003083,
-        "backward_ms": 0.005292
+        "forward_ms": 0.003292,
+        "backward_ms": 0.005541
       },
-      "process_seconds": 0.0024197909999998934
+      "recurrence_stats": {
+        "total_bytes": 280,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.002784707999999636
     },
     {
       "name": "scalar_head",
@@ -967,10 +1123,21 @@
         "backward_layer_calls": 3,
         "checkpoint_copy_bytes": 144,
         "prefetch_copy_bytes": 144,
-        "forward_ms": 0.003084,
-        "backward_ms": 0.0075
+        "forward_ms": 0.003792,
+        "backward_ms": 0.007458
       },
-      "process_seconds": 0.002295959000000014
+      "recurrence_stats": {
+        "total_bytes": 280,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.0028106250000003996
     },
     {
       "name": "tiled_projection_shape",
@@ -1026,10 +1193,21 @@
         "backward_layer_calls": 4,
         "checkpoint_copy_bytes": 7296,
         "prefetch_copy_bytes": 7296,
-        "forward_ms": 0.105292,
-        "backward_ms": 0.4335
+        "forward_ms": 0.10175,
+        "backward_ms": 0.433292
       },
-      "process_seconds": 0.005075041000000002
+      "recurrence_stats": {
+        "total_bytes": 21088,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.005606166999999829
     },
     {
       "name": "tiled_projection_shape",
@@ -1085,10 +1263,21 @@
         "backward_layer_calls": 2,
         "checkpoint_copy_bytes": 7296,
         "prefetch_copy_bytes": 7296,
-        "forward_ms": 0.097459,
-        "backward_ms": 0.293875
+        "forward_ms": 0.099459,
+        "backward_ms": 0.302042
       },
-      "process_seconds": 0.004664916999999935
+      "recurrence_stats": {
+        "total_bytes": 21088,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.006516249999999779
     },
     {
       "name": "multihead_nonzero_state",
@@ -1132,10 +1321,21 @@
         "backward_layer_calls": 0,
         "checkpoint_copy_bytes": 0,
         "prefetch_copy_bytes": 0,
-        "forward_ms": 0.021583,
+        "forward_ms": 0.058,
         "backward_ms": 0
       },
-      "process_seconds": 0.0024659160000002345
+      "recurrence_stats": {
+        "total_bytes": 2024,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.004030415999999981
     },
     {
       "name": "multihead_nonzero_state",
@@ -1179,10 +1379,21 @@
         "backward_layer_calls": 0,
         "checkpoint_copy_bytes": 0,
         "prefetch_copy_bytes": 0,
-        "forward_ms": 0.027792,
+        "forward_ms": 0.030459,
         "backward_ms": 0
       },
-      "process_seconds": 0.002639750000000163
+      "recurrence_stats": {
+        "total_bytes": 2024,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.0028347080000004077
     },
     {
       "name": "multihead_nonzero_state_prefix",
@@ -1226,10 +1437,21 @@
         "backward_layer_calls": 0,
         "checkpoint_copy_bytes": 0,
         "prefetch_copy_bytes": 0,
-        "forward_ms": 0.00475,
+        "forward_ms": 0.005792,
         "backward_ms": 0
       },
-      "process_seconds": 0.002323749999999958
+      "recurrence_stats": {
+        "total_bytes": 2024,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.002504792000000311
     },
     {
       "name": "multihead_nonzero_state_decode_continuation",
@@ -1281,10 +1503,21 @@
         "backward_layer_calls": 0,
         "checkpoint_copy_bytes": 0,
         "prefetch_copy_bytes": 0,
-        "forward_ms": 0.022667,
+        "forward_ms": 0.028708,
         "backward_ms": 0
       },
-      "process_seconds": 0.0023685000000002177
+      "recurrence_stats": {
+        "total_bytes": 2024,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.0034442499999998155
     },
     {
       "name": "multihead_nonzero_state_prefix",
@@ -1328,10 +1561,21 @@
         "backward_layer_calls": 0,
         "checkpoint_copy_bytes": 0,
         "prefetch_copy_bytes": 0,
-        "forward_ms": 0.011084,
+        "forward_ms": 0.013542,
         "backward_ms": 0
       },
-      "process_seconds": 0.002232291999999969
+      "recurrence_stats": {
+        "total_bytes": 2024,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.003626500000000199
     },
     {
       "name": "multihead_nonzero_state_decode_continuation",
@@ -1383,10 +1627,21 @@
         "backward_layer_calls": 0,
         "checkpoint_copy_bytes": 0,
         "prefetch_copy_bytes": 0,
-        "forward_ms": 0.014875,
+        "forward_ms": 0.041208,
         "backward_ms": 0
       },
-      "process_seconds": 0.002360708999999961
+      "recurrence_stats": {
+        "total_bytes": 2024,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.00529383399999972
     },
     {
       "name": "long_context_full_bptt",
@@ -1442,10 +1697,21 @@
         "backward_layer_calls": 62,
         "checkpoint_copy_bytes": 32768,
         "prefetch_copy_bytes": 32768,
-        "forward_ms": 0.2525,
-        "backward_ms": 0.820125
+        "forward_ms": 0.287084,
+        "backward_ms": 0.942917
       },
-      "process_seconds": 0.005343250000000133
+      "recurrence_stats": {
+        "total_bytes": 656,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.006683124999999901
     },
     {
       "name": "long_context_full_bptt",
@@ -1501,10 +1767,21 @@
         "backward_layer_calls": 16,
         "checkpoint_copy_bytes": 32768,
         "prefetch_copy_bytes": 32768,
-        "forward_ms": 0.246333,
-        "backward_ms": 0.543334
+        "forward_ms": 0.317167,
+        "backward_ms": 0.623583
       },
-      "process_seconds": 0.004749042000000259
+      "recurrence_stats": {
+        "total_bytes": 656,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.00657299999999994
     },
     {
       "name": "bounded_workspace_short",
@@ -1548,10 +1825,21 @@
         "backward_layer_calls": 0,
         "checkpoint_copy_bytes": 0,
         "prefetch_copy_bytes": 0,
-        "forward_ms": 0.06575,
+        "forward_ms": 0.17,
         "backward_ms": 0
       },
-      "process_seconds": 0.002631583000000326
+      "recurrence_stats": {
+        "total_bytes": 656,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.0055010000000002
     },
     {
       "name": "long_context_forward",
@@ -1595,10 +1883,21 @@
         "backward_layer_calls": 0,
         "checkpoint_copy_bytes": 0,
         "prefetch_copy_bytes": 0,
-        "forward_ms": 16.268042,
+        "forward_ms": 17.963708,
         "backward_ms": 0
       },
-      "process_seconds": 0.07621250000000002
+      "recurrence_stats": {
+        "total_bytes": 656,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.09720995799999965
     },
     {
       "name": "long_context_forward",
@@ -1642,10 +1941,21 @@
         "backward_layer_calls": 0,
         "checkpoint_copy_bytes": 0,
         "prefetch_copy_bytes": 0,
-        "forward_ms": 25.257959,
+        "forward_ms": 32.624417,
         "backward_ms": 0
       },
-      "process_seconds": 0.08330595799999996
+      "recurrence_stats": {
+        "total_bytes": 656,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.10385245799999954
     },
     {
       "name": "official_same_weights_fixture",
@@ -1713,10 +2023,21 @@
         "backward_layer_calls": 2,
         "checkpoint_copy_bytes": 320,
         "prefetch_copy_bytes": 320,
-        "forward_ms": 0.021916,
-        "backward_ms": 0.036042
+        "forward_ms": 0.015167,
+        "backward_ms": 0.042125
       },
-      "process_seconds": 0.003157041000000138
+      "recurrence_stats": {
+        "total_bytes": 2136,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.00478137500000031
     },
     {
       "name": "official_same_weights_fixture",
@@ -1784,10 +2105,21 @@
         "backward_layer_calls": 6,
         "checkpoint_copy_bytes": 320,
         "prefetch_copy_bytes": 320,
-        "forward_ms": 0.015667,
-        "backward_ms": 0.059875
+        "forward_ms": 0.0505,
+        "backward_ms": 0.07075
       },
-      "process_seconds": 0.0028262080000001077
+      "recurrence_stats": {
+        "total_bytes": 2136,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.003995125000000321
     },
     {
       "name": "official_same_weights_fixture",
@@ -1855,10 +2187,21 @@
         "backward_layer_calls": 10,
         "checkpoint_copy_bytes": 320,
         "prefetch_copy_bytes": 320,
-        "forward_ms": 0.017625,
-        "backward_ms": 0.095208
+        "forward_ms": 0.034209,
+        "backward_ms": 0.2025
       },
-      "process_seconds": 0.002638833999999868
+      "recurrence_stats": {
+        "total_bytes": 2136,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.003895041999999904
     },
     {
       "name": "multihead_nonzero_state",
@@ -1914,10 +2257,21 @@
         "backward_layer_calls": 3,
         "checkpoint_copy_bytes": 648,
         "prefetch_copy_bytes": 648,
-        "forward_ms": 0.018958,
-        "backward_ms": 0.04375
+        "forward_ms": 0.021584,
+        "backward_ms": 0.050708
       },
-      "process_seconds": 0.002483082999999997
+      "recurrence_stats": {
+        "total_bytes": 1012,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.003584874999999599
     },
     {
       "name": "multihead_nonzero_state",
@@ -1973,10 +2327,21 @@
         "backward_layer_calls": 15,
         "checkpoint_copy_bytes": 648,
         "prefetch_copy_bytes": 648,
-        "forward_ms": 0.022292,
-        "backward_ms": 0.095041
+        "forward_ms": 0.024917,
+        "backward_ms": 0.111083
       },
-      "process_seconds": 0.0025442500000001367
+      "recurrence_stats": {
+        "total_bytes": 1012,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.004142500000000382
     },
     {
       "name": "partial_conv_history",
@@ -2032,10 +2397,21 @@
         "backward_layer_calls": 2,
         "checkpoint_copy_bytes": 224,
         "prefetch_copy_bytes": 224,
-        "forward_ms": 0.007166,
-        "backward_ms": 0.013958
+        "forward_ms": 0.009083,
+        "backward_ms": 0.017375
       },
-      "process_seconds": 0.0023265420000000425
+      "recurrence_stats": {
+        "total_bytes": 392,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.0033934589999997655
     },
     {
       "name": "partial_conv_history",
@@ -2091,10 +2467,21 @@
         "backward_layer_calls": 8,
         "checkpoint_copy_bytes": 224,
         "prefetch_copy_bytes": 224,
-        "forward_ms": 0.008459,
-        "backward_ms": 0.026625
+        "forward_ms": 0.010917,
+        "backward_ms": 0.031875
       },
-      "process_seconds": 0.0024394580000000055
+      "recurrence_stats": {
+        "total_bytes": 392,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.004492166999999547
     },
     {
       "name": "conv_kernel_one",
@@ -2150,10 +2537,21 @@
         "backward_layer_calls": 2,
         "checkpoint_copy_bytes": 320,
         "prefetch_copy_bytes": 320,
-        "forward_ms": 0.007292,
-        "backward_ms": 0.015208
+        "forward_ms": 0.009125,
+        "backward_ms": 0.018542
       },
-      "process_seconds": 0.0022110839999998078
+      "recurrence_stats": {
+        "total_bytes": 444,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.00413512500000035
     },
     {
       "name": "conv_kernel_one",
@@ -2209,10 +2607,21 @@
         "backward_layer_calls": 8,
         "checkpoint_copy_bytes": 320,
         "prefetch_copy_bytes": 320,
-        "forward_ms": 0.007542,
-        "backward_ms": 0.02525
+        "forward_ms": 0.009125,
+        "backward_ms": 0.03025
       },
-      "process_seconds": 0.0022790409999999817
+      "recurrence_stats": {
+        "total_bytes": 444,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.0030751250000005115
     },
     {
       "name": "one_token_cache_vjp",
@@ -2268,10 +2677,21 @@
         "backward_layer_calls": 3,
         "checkpoint_copy_bytes": 48,
         "prefetch_copy_bytes": 48,
-        "forward_ms": 0.0045,
-        "backward_ms": 0.011875
+        "forward_ms": 0.005792,
+        "backward_ms": 0.014667
       },
-      "process_seconds": 0.002360792000000167
+      "recurrence_stats": {
+        "total_bytes": 632,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.0033338330000001193
     },
     {
       "name": "one_token_cache_vjp",
@@ -2327,10 +2747,21 @@
         "backward_layer_calls": 3,
         "checkpoint_copy_bytes": 48,
         "prefetch_copy_bytes": 48,
-        "forward_ms": 0.004458,
-        "backward_ms": 0.011833
+        "forward_ms": 0.005792,
+        "backward_ms": 0.014916
       },
-      "process_seconds": 0.00231420800000004
+      "recurrence_stats": {
+        "total_bytes": 632,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.002929916999999449
     },
     {
       "name": "empty_sequence_identity",
@@ -2389,7 +2820,18 @@
         "forward_ms": 0,
         "backward_ms": 0
       },
-      "process_seconds": 0.0022365830000001807
+      "recurrence_stats": {
+        "total_bytes": 0,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.002678500000000028
     },
     {
       "name": "empty_sequence_identity",
@@ -2448,7 +2890,18 @@
         "forward_ms": 0,
         "backward_ms": 0
       },
-      "process_seconds": 0.0022099999999998232
+      "recurrence_stats": {
+        "total_bytes": 0,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.0033560000000001367
     },
     {
       "name": "scalar_head",
@@ -2504,10 +2957,21 @@
         "backward_layer_calls": 1,
         "checkpoint_copy_bytes": 72,
         "prefetch_copy_bytes": 72,
-        "forward_ms": 0.003625,
-        "backward_ms": 0.005417
+        "forward_ms": 0.004333,
+        "backward_ms": 0.006208
       },
-      "process_seconds": 0.002158040999999944
+      "recurrence_stats": {
+        "total_bytes": 140,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.004273249999999784
     },
     {
       "name": "scalar_head",
@@ -2563,10 +3027,21 @@
         "backward_layer_calls": 3,
         "checkpoint_copy_bytes": 72,
         "prefetch_copy_bytes": 72,
-        "forward_ms": 0.002958,
-        "backward_ms": 0.006459
+        "forward_ms": 0.004584,
+        "backward_ms": 0.00875
       },
-      "process_seconds": 0.0021570410000002482
+      "recurrence_stats": {
+        "total_bytes": 140,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.004539333000000312
     },
     {
       "name": "tiled_projection_shape",
@@ -2622,10 +3097,21 @@
         "backward_layer_calls": 4,
         "checkpoint_copy_bytes": 3648,
         "prefetch_copy_bytes": 3648,
-        "forward_ms": 0.104375,
-        "backward_ms": 0.393958
+        "forward_ms": 0.102583,
+        "backward_ms": 0.467375
       },
-      "process_seconds": 0.00478637500000012
+      "recurrence_stats": {
+        "total_bytes": 10544,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.007775750000000414
     },
     {
       "name": "tiled_projection_shape",
@@ -2681,10 +3167,21 @@
         "backward_layer_calls": 2,
         "checkpoint_copy_bytes": 3648,
         "prefetch_copy_bytes": 3648,
-        "forward_ms": 0.087958,
-        "backward_ms": 0.258542
+        "forward_ms": 0.098208,
+        "backward_ms": 0.290875
       },
-      "process_seconds": 0.004371583000000179
+      "recurrence_stats": {
+        "total_bytes": 10544,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.00506574999999998
     },
     {
       "name": "multihead_nonzero_state",
@@ -2728,10 +3225,21 @@
         "backward_layer_calls": 0,
         "checkpoint_copy_bytes": 0,
         "prefetch_copy_bytes": 0,
-        "forward_ms": 0.021,
+        "forward_ms": 0.024334,
         "backward_ms": 0
       },
-      "process_seconds": 0.0026502909999996938
+      "recurrence_stats": {
+        "total_bytes": 1012,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.003618667000000464
     },
     {
       "name": "multihead_nonzero_state",
@@ -2775,10 +3283,21 @@
         "backward_layer_calls": 0,
         "checkpoint_copy_bytes": 0,
         "prefetch_copy_bytes": 0,
-        "forward_ms": 0.0705,
+        "forward_ms": 0.031292,
         "backward_ms": 0
       },
-      "process_seconds": 0.0031004169999997444
+      "recurrence_stats": {
+        "total_bytes": 1012,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.004469750000000161
     },
     {
       "name": "multihead_nonzero_state_prefix",
@@ -2822,10 +3341,21 @@
         "backward_layer_calls": 0,
         "checkpoint_copy_bytes": 0,
         "prefetch_copy_bytes": 0,
-        "forward_ms": 0.006125,
+        "forward_ms": 0.005583,
         "backward_ms": 0
       },
-      "process_seconds": 0.002762249999999966
+      "recurrence_stats": {
+        "total_bytes": 1012,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.00333708399999999
     },
     {
       "name": "multihead_nonzero_state_decode_continuation",
@@ -2877,10 +3407,21 @@
         "backward_layer_calls": 0,
         "checkpoint_copy_bytes": 0,
         "prefetch_copy_bytes": 0,
-        "forward_ms": 0.024417,
+        "forward_ms": 0.026709,
         "backward_ms": 0
       },
-      "process_seconds": 0.0025418329999999933
+      "recurrence_stats": {
+        "total_bytes": 1012,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.00349874999999944
     },
     {
       "name": "multihead_nonzero_state_prefix",
@@ -2924,10 +3465,21 @@
         "backward_layer_calls": 0,
         "checkpoint_copy_bytes": 0,
         "prefetch_copy_bytes": 0,
-        "forward_ms": 0.011833,
+        "forward_ms": 0.013167,
         "backward_ms": 0
       },
-      "process_seconds": 0.0022937919999996836
+      "recurrence_stats": {
+        "total_bytes": 1012,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.003013209000000572
     },
     {
       "name": "multihead_nonzero_state_decode_continuation",
@@ -2979,10 +3531,21 @@
         "backward_layer_calls": 0,
         "checkpoint_copy_bytes": 0,
         "prefetch_copy_bytes": 0,
-        "forward_ms": 0.015917,
+        "forward_ms": 0.017958,
         "backward_ms": 0
       },
-      "process_seconds": 0.002305542000000216
+      "recurrence_stats": {
+        "total_bytes": 1012,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.0038446249999992688
     },
     {
       "name": "long_context_full_bptt",
@@ -3038,10 +3601,21 @@
         "backward_layer_calls": 62,
         "checkpoint_copy_bytes": 16384,
         "prefetch_copy_bytes": 16384,
-        "forward_ms": 0.244291,
-        "backward_ms": 0.802333
+        "forward_ms": 0.279667,
+        "backward_ms": 1.174458
       },
-      "process_seconds": 0.004363542000000109
+      "recurrence_stats": {
+        "total_bytes": 328,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.0063469999999998805
     },
     {
       "name": "long_context_full_bptt",
@@ -3097,10 +3671,21 @@
         "backward_layer_calls": 16,
         "checkpoint_copy_bytes": 16384,
         "prefetch_copy_bytes": 16384,
-        "forward_ms": 0.237041,
-        "backward_ms": 0.519083
+        "forward_ms": 0.285709,
+        "backward_ms": 0.617
       },
-      "process_seconds": 0.004043875000000252
+      "recurrence_stats": {
+        "total_bytes": 328,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.006255084000000188
     },
     {
       "name": "bounded_workspace_short",
@@ -3144,10 +3729,21 @@
         "backward_layer_calls": 0,
         "checkpoint_copy_bytes": 0,
         "prefetch_copy_bytes": 0,
-        "forward_ms": 0.063166,
+        "forward_ms": 0.071458,
         "backward_ms": 0
       },
-      "process_seconds": 0.0025829580000000796
+      "recurrence_stats": {
+        "total_bytes": 328,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.003806834000000592
     },
     {
       "name": "long_context_forward",
@@ -3191,10 +3787,21 @@
         "backward_layer_calls": 0,
         "checkpoint_copy_bytes": 0,
         "prefetch_copy_bytes": 0,
-        "forward_ms": 15.992833,
+        "forward_ms": 19.119959,
         "backward_ms": 0
       },
-      "process_seconds": 0.04754149999999946
+      "recurrence_stats": {
+        "total_bytes": 328,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.059235166999999755
     },
     {
       "name": "long_context_forward",
@@ -3238,10 +3845,21 @@
         "backward_layer_calls": 0,
         "checkpoint_copy_bytes": 0,
         "prefetch_copy_bytes": 0,
-        "forward_ms": 24.894375,
+        "forward_ms": 26.042625,
         "backward_ms": 0
       },
-      "process_seconds": 0.05590529100000019
+      "recurrence_stats": {
+        "total_bytes": 328,
+        "window_bytes": 0,
+        "prewarmed_bytes": 0,
+        "prewarm_launches": 0,
+        "full_coverage": false,
+        "wy_forward_calls": 0,
+        "wy_backward_calls": 0,
+        "wy_chunks": 0,
+        "policy_active": false
+      },
+      "process_seconds": 0.0592679580000004
     }
   ]
 }

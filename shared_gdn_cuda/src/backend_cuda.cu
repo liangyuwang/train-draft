@@ -5,6 +5,7 @@
 #include "gdn_math.hpp"
 #include "gdn_cache_plan.hpp"
 #include "gdn_cuda_compute.cuh"
+#include "gdn_wy_cuda.cuh"
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
 
@@ -38,7 +39,7 @@ template <class T> __global__ void forward_kernel(
     int phase, std::size_t jobs, Config cfg, std::size_t tokens,
     const T* parameters, const T* input, const T* initial_state,
     T* workspace, T* output, T* final_state, std::size_t staged_parameters,
-    bool save_intermediates) {
+    bool save_intermediates,int wy_chunk) {
     extern __shared__ double shared_storage[];
     T* shared_parameters = reinterpret_cast<T*>(shared_storage);
     const T* weights = parameters;
@@ -51,7 +52,7 @@ template <class T> __global__ void forward_kernel(
     for (std::size_t job = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
          job < jobs; job += std::size_t(blockDim.x) * gridDim.x)
         forward_job<T>(phase, job, cfg, tokens, weights, input, initial_state,
-                       workspace, output, final_state, save_intermediates);
+                       workspace, output, final_state, save_intermediates,wy_chunk);
 }
 
 template <class T> __global__ void backward_kernel(
@@ -59,7 +60,7 @@ template <class T> __global__ void backward_kernel(
     const T* parameters, const T* input, const T* initial_state,
     T* workspace, const T* output_grad, const T* final_state_grad,
     T* input_grad, T* initial_state_grad, T* parameter_grad,
-    std::size_t staged_parameters, bool skip_matrix_gradients) {
+    std::size_t staged_parameters, bool skip_matrix_gradients,int wy_chunk) {
     extern __shared__ double shared_storage[];
     T* shared_parameters = reinterpret_cast<T*>(shared_storage);
     const T* weights = parameters;
@@ -79,7 +80,7 @@ template <class T> __global__ void backward_kernel(
             ? local_job+(layout.beta_bias-layout.q) : local_job;
         backward_job<T>(phase, job, cfg, tokens, weights, input, initial_state,
                         workspace, output_grad, final_state_grad, input_grad,
-                        initial_state_grad, parameter_grad);
+                        initial_state_grad, parameter_grad,wy_chunk);
     }
 }
 
@@ -395,6 +396,10 @@ public:
     ~CudaBackend() override { destroy(); }
     const char* name() const override { return "cuda"; }
 
+    std::size_t workspace_size(const Config& cfg,std::size_t n,bool training) const override {
+        return planned_workspace_size(cfg,n,training,selected_wy_chunk(options_,n));
+    }
+
     T* allocate(std::size_t count) override {
         T* pointer = nullptr;
         // A non-null minimal allocation makes empty tensor views safe to pass.
@@ -448,13 +453,22 @@ public:
         const std::size_t staged=staged_count(cfg);
         const bool tiled=use_tiled_matrices(cfg,tokens);
         const ParamLayout a(cfg);
-        const WorkspaceLayout w(cfg,std::size_t(tokens),save_intermediates);
+        const int wc=selected_wy_chunk(options_,std::size_t(tokens));
+        const WorkspaceLayout w(cfg,std::size_t(tokens),save_intermediates,wc);
         const std::size_t smem=std::max(properties_.sharedMemPerBlock,properties_.sharedMemPerBlockOptin);
         for (int phase=0;phase<forward_phases();++phase) {
             if (options_.gemm==GemmMode::Cublas &&
                 cuda_compute::forward_gemm(cublas_,compute_,options_.allow_tf32,phase,cfg,
-                    std::size_t(tokens),parameters,input,workspace,output,save_intermediates)) {
+                    std::size_t(tokens),parameters,input,workspace,output,save_intermediates,wc)) {
                 ++stats_.cublas_phase_calls; continue;
+            }
+            if (phase==4 && wc) {
+                wy_cuda::forward(compute_,cfg,std::size_t(tokens),wc,workspace+w.q,workspace+w.k,
+                    workspace+w.v,workspace+w.alpha,workspace+w.beta,initial_state,
+                    workspace+w.total,workspace+w.readout,final_state,save_intermediates,smem);
+                ++stats_.wy_forward_calls;
+                stats_.wy_chunks+=(std::size_t(tokens)+std::size_t(wc)-1)/std::size_t(wc);
+                continue;
             }
             if (phase==4 && options_.parallel_recurrence) {
                 if (cuda_compute::parallel_forward(compute_,cfg,std::size_t(tokens),initial_state,
@@ -481,7 +495,7 @@ public:
             if (!jobs) continue;
             forward_kernel<T><<<blocks(jobs),threads_,byte_count<T>(staged),compute_>>>(
                 phase,jobs,cfg,std::size_t(tokens),parameters,input,initial_state,
-                workspace,output,final_state,staged,save_intermediates);
+                workspace,output,final_state,staged,save_intermediates,wc);
             checked(cudaGetLastError(),"launch GDN forward phase");
         }
     }
@@ -494,16 +508,25 @@ public:
         const std::size_t staged=staged_count(cfg);
         const bool tiled=use_tiled_matrices(cfg,tokens);
         const ParamLayout a(cfg);
-        const WorkspaceLayout w(cfg,std::size_t(tokens));
+        const int wc=selected_wy_chunk(options_,std::size_t(tokens));
+        const WorkspaceLayout w(cfg,std::size_t(tokens),true,wc);
         const std::size_t smem=std::max(properties_.sharedMemPerBlock,properties_.sharedMemPerBlockOptin);
         for (int phase=0;phase<backward_phases();++phase) {
             bool cublas_done=false;
             if (options_.gemm==GemmMode::Cublas)
                 cublas_done=cuda_compute::backward_gemm(cublas_,compute_,options_.allow_tf32,
-                    phase,cfg,std::size_t(tokens),parameters,workspace,output_grad,parameter_grad);
+                    phase,cfg,std::size_t(tokens),parameters,workspace,output_grad,parameter_grad,wc);
             if (cublas_done) {
                 ++stats_.cublas_phase_calls;
                 if (phase!=7) continue;
+            }
+            if (phase==2 && wc) {
+                wy_cuda::backward(compute_,cfg,std::size_t(tokens),wc,workspace+w.q,workspace+w.k,
+                    workspace+w.v,workspace+w.alpha,workspace+w.beta,workspace+w.total,
+                    workspace+w.d_readout,final_state_grad,workspace+w.d_q,workspace+w.d_k,
+                    workspace+w.d_v,workspace+w.d_alpha,workspace+w.d_beta,initial_state_grad,smem);
+                ++stats_.wy_backward_calls;
+                continue;
             }
             if (phase==2 && options_.parallel_recurrence) {
                 if (cuda_compute::parallel_backward(compute_,cfg,std::size_t(tokens),workspace,
@@ -520,7 +543,7 @@ public:
             backward_kernel<T><<<blocks(jobs),threads_,byte_count<T>(staged),compute_>>>(
                 phase,jobs,cfg,std::size_t(tokens),parameters,input,initial_state,workspace,
                 output_grad,final_state_grad,input_grad,initial_state_grad,parameter_grad,
-                staged,skip_matrices);
+                staged,skip_matrices,wc);
             checked(cudaGetLastError(),"launch GDN backward phase");
             if (tiled && phase==7 && parameter_grad) {
                 const T* z=workspace+w.z;

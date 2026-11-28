@@ -90,6 +90,16 @@ gdn::BackendOptions options_from_dict(const py::dict& d) {
             const auto number=py::cast<int64_t>(value);
             TORCH_CHECK(number>=0,key," must be nonnegative");
             if (key=="l2_window_bytes") o.l2_window_bytes=Size(number); else o.l2_offset_bytes=Size(number);
+        } else if (key=="recurrence") {
+            const auto name=py::cast<std::string>(value);
+            if (name=="recurrent") o.recurrence=gdn::RecurrenceMode::Recurrent;
+            else if (name=="wy") o.recurrence=gdn::RecurrenceMode::WY;
+            else if (name=="auto") o.recurrence=gdn::RecurrenceMode::Auto;
+            else TORCH_CHECK(false,"recurrence must be auto, recurrent or wy");
+        } else if (key=="wy_chunk_size" || key=="wy_min_tokens") {
+            const auto number=py::cast<int64_t>(value);
+            TORCH_CHECK(number>0 && number<=std::numeric_limits<int>::max(),key," must be a positive int32");
+            if (key=="wy_chunk_size") o.wy_chunk_size=int(number); else o.wy_min_tokens=int(number);
         } else if (key=="gemm") {
             const auto name=py::cast<std::string>(value);
             if (name=="scalar") o.gemm=gdn::GemmMode::Scalar;
@@ -101,12 +111,15 @@ gdn::BackendOptions options_from_dict(const py::dict& d) {
     TORCH_CHECK(std::isfinite(o.l2_fraction) && o.l2_fraction>0 && o.l2_fraction<=1,"l2_fraction must be in (0,1]");
     TORCH_CHECK(o.l2_offset_bytes%4==0,"l2_offset_bytes must be 4-byte aligned");
     TORCH_CHECK(!o.allow_tf32 || o.gemm==gdn::GemmMode::Cublas,"allow_tf32 requires gemm='cublas'");
+    TORCH_CHECK(o.wy_chunk_size==16 || o.wy_chunk_size==32 || o.wy_chunk_size==64,
+                "wy_chunk_size must be 16, 32 or 64");
     return o;
 }
 bool same_options(const gdn::BackendOptions& a,const gdn::BackendOptions& b) {
     return a.overlap==b.overlap && a.cache_weights==b.cache_weights && a.prewarm_weights==b.prewarm_weights &&
         a.stage_weights==b.stage_weights && a.parallel_recurrence==b.parallel_recurrence && a.allow_tf32==b.allow_tf32 &&
-        a.gemm==b.gemm && a.l2_fraction==b.l2_fraction && a.l2_window_bytes==b.l2_window_bytes && a.l2_offset_bytes==b.l2_offset_bytes;
+        a.gemm==b.gemm && a.recurrence==b.recurrence && a.wy_chunk_size==b.wy_chunk_size &&
+        a.wy_min_tokens==b.wy_min_tokens && a.l2_fraction==b.l2_fraction && a.l2_window_bytes==b.l2_window_bytes && a.l2_offset_bytes==b.l2_offset_bytes;
 }
 
 class WeightSession {
@@ -197,6 +210,7 @@ public:
         FIELD(total_bytes); FIELD(offset_bytes); FIELD(window_bytes); FIELD(l2_budget_bytes);
         FIELD(persisting_bytes); FIELD(prewarmed_bytes); FIELD(prewarm_launches); FIELD(prepare_calls); FIELD(version);
         FIELD(parallel_forward_launches); FIELD(parallel_backward_launches); FIELD(recurrence_fallbacks); FIELD(cublas_phase_calls);
+        FIELD(wy_forward_calls); FIELD(wy_backward_calls); FIELD(wy_chunks);
         FIELD(policy_supported); FIELD(policy_active); FIELD(full_coverage); FIELD(prewarm_enabled); FIELD(reason);
 #undef FIELD
         Size bytes=0;
@@ -240,11 +254,14 @@ template<class T> std::vector<Tensor> forward_typed(
     auto y=training?tape.select(0,c.loops):torch::empty_like(x,options);
     auto state0=torch::empty_like(initial,options);
     auto state1=chunks>1?torch::empty_like(initial,options):torch::empty({0},options);
-    auto work=session.scratch("workspace",gdn::WorkspaceLayout(c,C,false).total);
+    auto& b=session.backend<T>();
+    const Size tail=N-(chunks-1)*C;
+    // Auto may select a different kernel/layout for the final short window.
+    const Size work_count=std::max(b.workspace_size(c,C,false),b.workspace_size(c,tail,false));
+    auto work=session.scratch("workspace",work_count);
     auto h0=session.scratch("hidden_0",CD),h1=session.scratch("hidden_1",CD);
     // This guard is destroyed before all Tensor locals above on exceptions.
     CallGuard guard(session);
-    auto& b=session.backend<T>();
     const T* weights=p.data_ptr<T>();
     T* hidden[2]={h0.data_ptr<T>(),h1.data_ptr<T>()};
     T* states[2]={state0.data_ptr<T>(),chunks>1?state1.data_ptr<T>():nullptr};
@@ -305,14 +322,18 @@ template<class T> std::vector<Tensor> backward_typed(
     auto dx=torch::empty_like(dy,options),dp=torch::empty_like(p,options);
     auto dstate0=torch::empty_like(dfinal,options);
     auto dstate1=chunks>1?torch::empty_like(dfinal,options):torch::empty({0},options);
-    auto work=session.scratch("workspace",gdn::WorkspaceLayout(c,C,true).total);
+    auto& b=session.backend<T>();
+    const Size tail=N-(chunks-1)*C;
+    // A short recurrent tail can need more state tape than a full WY window.
+    const Size work_count=std::max({b.workspace_size(c,C,true),b.workspace_size(c,tail,true),
+                                   b.workspace_size(c,C,false),b.workspace_size(c,tail,false)});
+    auto work=session.scratch("workspace",work_count);
     auto g0=session.scratch("gradient_0",CD),g1=session.scratch("gradient_1",CD);
     auto replay0=session.scratch("replay_state_0",S),replay1=session.scratch("replay_state_1",S);
     auto replay_output=session.scratch("replay_output",CD);
     Tensor stage0,stage1;
     if (opts.overlap) { stage0=session.scratch("prefetch_0",CD); stage1=session.scratch("prefetch_1",CD); }
     CallGuard guard(session);
-    auto& b=session.backend<T>();
     const T* weights=p.data_ptr<T>();
     const T* saved=tape.data_ptr<T>();
     const T* saved_state=state_tape.data_ptr<T>();
@@ -353,7 +374,8 @@ template<class T> std::vector<Tensor> backward_typed(
                           replay_output.data_ptr<T>(),next,false);
                 entrance=next;
             }
-            // Keep this local forward's token states only until its VJP.
+            // Reconstruct one window for its VJP. WY keeps microchunk boundary
+            // states and local factors; recurrent fallback keeps token states.
             b.forward(c,int(n),weights,input,entrance,work.data_ptr<T>(),replay_output.data_ptr<T>(),nullptr,true);
             T* dx_chunk=loop==0?dx.data_ptr<T>()+start*D:gradients[(L-reverse_loop)%2];
             b.backward(c,int(n),weights,input,entrance,work.data_ptr<T>(),upstream,outgoing+loop*S,
@@ -394,8 +416,8 @@ std::vector<Tensor> backward(
 } // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME,m) {
-    m.doc()="CUDA GDN tensor binding with stream-bound weight-cache sessions";
-    m.def("binding_api_version",[](){ return 2; });
+    m.doc()="CUDA GDN with finite-window scheduling, WY/recurrent dispatch and weight-cache sessions";
+    m.def("binding_api_version",[](){ return 3; });
     m.def("rule_forward",&gdn_torch::rule_forward,"Official-FLA-compatible GDN operator forward");
     m.def("rule_backward",&gdn_torch::rule_backward,"Full GDN operator VJP with sparse checkpoints");
     py::class_<WeightSession,std::shared_ptr<WeightSession>>(m,"WeightSession")

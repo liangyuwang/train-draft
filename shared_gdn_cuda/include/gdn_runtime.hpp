@@ -87,7 +87,9 @@ template <class T> RunResult<T> run(
         throw std::invalid_argument("chunk exceeds kernel token range");
     const std::size_t chunks=1+(N-1)/C;
     const std::size_t checks=1+(chunks-1)/schedule.state_stride;
-    const auto work_count=WorkspaceLayout(c,C,training).total;
+    const auto tail=N%C;
+    const auto work_count=std::max(b.workspace_size(c,C,training),
+                                  tail?b.workspace_size(c,tail,training):std::size_t(0));
     const auto CD=checked_mul(C,D);
     Arena<T> arena(b);
     T* p=arena.get(P); b.upload(p,params.data(),P);

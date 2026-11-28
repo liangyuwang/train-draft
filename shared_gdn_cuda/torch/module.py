@@ -30,6 +30,7 @@ PARAMETER_ORDER = (
 _BACKEND_DEFAULTS = dict(
     overlap=False, cache_weights=False, prewarm_weights=False, stage_weights=False,
     gemm="cublas", parallel_recurrence=True, allow_tf32=False,
+    recurrence="auto", wy_chunk_size=32, wy_min_tokens=256,
     l2_fraction=0.5, l2_window_bytes=0, l2_offset_bytes=0,
 )
 
@@ -68,7 +69,7 @@ def load_extension():
             "python -m shared_gdn_cuda.torch.build with existing PyTorch/CUDA/setuptools. "
             "No dependency is downloaded automatically."
         ) from exc
-    if getattr(extension, "binding_api_version", lambda: 0)() != 2:
+    if getattr(extension, "binding_api_version", lambda: 0)() != 3:
         raise RuntimeError(
             "The installed native GDN extension is stale. Rebuild with "
             "python -m shared_gdn_cuda.torch.build using existing dependencies."
@@ -93,6 +94,14 @@ def _backend_options(values, base=None):
         raise ValueError("gemm must be scalar, tiled or cublas")
     if options["allow_tf32"] and options["gemm"] != "cublas":
         raise ValueError("allow_tf32 requires gemm='cublas'")
+    if options["recurrence"] not in ("auto", "recurrent", "wy"):
+        raise ValueError("recurrence must be auto, recurrent or wy")
+    for key in ("wy_chunk_size", "wy_min_tokens"):
+        options[key] = operator.index(options[key])
+        if not 1 <= options[key] <= 2**31-1:
+            raise ValueError(key + " must be a positive int32")
+    if options["wy_chunk_size"] not in (16, 32, 64):
+        raise ValueError("wy_chunk_size must be 16, 32 or 64")
     options["l2_fraction"] = float(options["l2_fraction"])
     if not math.isfinite(options["l2_fraction"]) or not 0 < options["l2_fraction"] <= 1:
         raise ValueError("l2_fraction must be in (0, 1]")
@@ -103,6 +112,17 @@ def _backend_options(values, base=None):
     if options["l2_offset_bytes"] % 4:
         raise ValueError("l2_offset_bytes must be 4-byte aligned")
     return options
+
+
+def _window_schedule(chunk_size, window_size, state_stride):
+    """Resolve legacy chunk capacity versus a finite multi-microchunk window."""
+    chunk_size, state_stride = operator.index(chunk_size), operator.index(state_stride)
+    window_size = operator.index(window_size)
+    if not 1 <= chunk_size <= 2**31-1 or not 1 <= state_stride <= 2**31-1:
+        raise ValueError("chunk_size and state_stride must be positive int32")
+    if not 0 <= window_size <= 2**31-1:
+        raise ValueError("window_size must be a nonnegative int32 (0 uses chunk_size)")
+    return window_size or chunk_size, state_stride
 
 
 def _parameter_version(params):
@@ -213,18 +233,25 @@ class _NativeGDN(torch.autograd.Function):
                 None, None, None, None, None)
 
 
-def native_forward(x, params, cfg, initial=None, *, chunk_size=64, state_stride=1,
+def native_forward(x, params, cfg, initial=None, *, chunk_size=64, window_size=0, state_stride=1,
                    overlap=None, cache_weights=None, prewarm_weights=None,
                    stage_weights=None, gemm=None, parallel_recurrence=None,
                    allow_tf32=None, l2_fraction=None, l2_window_bytes=None,
-                   l2_offset_bytes=None, session=None):
+                   l2_offset_bytes=None, recurrence=None, wy_chunk_size=None,
+                   wy_min_tokens=None, session=None):
     """Return output[N,D] and per-loop cache[L,S], with gradients through both.
 
-    Without a session, defaults are cuBLAS, parallel recurrence, strict FP32,
-    no overlap/cache/prewarm/staging, and an L2 budget fraction of 0.5. Backend
-    options left as None inherit an explicit session's settings. Each loop owns
-    its recurrent/conv state; weights are shared. no_grad()/inference_mode()
-    avoids a tape, and chunk_size=1 supports device-resident one-token decode.
+    window_size>0 selects a finite outer window, processed through every loop
+    before advancing to the next window; 0 uses legacy chunk_size. WY microchunks
+    use the independent wy_chunk_size. state_stride counts outer windows. Every
+    window carries the true recurrent/conv caches, so history reaches each loop.
+
+    Without a session, backend defaults are cuBLAS, strict FP32, recurrence=auto
+    (WY for windows of at least wy_min_tokens, recurrent for shorter windows),
+    no overlap/cache/prewarm/staging, and L2 fraction 0.5. None-valued backend
+    options inherit an explicit session. Singleton decode always uses recurrence.
+    no_grad()/inference_mode() avoids a tape. WY uses full FP32/FP64 arithmetic
+    for its input dtype even if allow_tf32 enables TF32 projection GEMMs.
     """
     if x.ndim != 2 or x.shape[1] != cfg.dim:
         raise ValueError("x must have shape [tokens, hidden_dim]")
@@ -234,16 +261,15 @@ def native_forward(x, params, cfg, initial=None, *, chunk_size=64, state_stride=
         raise ValueError("params must be the canonical flat shared parameter tensor")
     if params.device != x.device or params.dtype != x.dtype:
         raise ValueError("params and x must have identical device/dtype")
-    chunk_size, state_stride = operator.index(chunk_size), operator.index(state_stride)
-    if not 1 <= chunk_size <= 2**31-1 or not 1 <= state_stride <= 2**31-1:
-        raise ValueError("chunk_size and state_stride must be positive int32")
+    effective_window, state_stride = _window_schedule(chunk_size, window_size, state_stride)
     if session is not None and not isinstance(session, WeightCacheSession):
         raise TypeError("session must be a WeightCacheSession")
     options = _backend_options(dict(
         overlap=overlap, cache_weights=cache_weights, prewarm_weights=prewarm_weights,
         stage_weights=stage_weights, gemm=gemm, parallel_recurrence=parallel_recurrence,
         allow_tf32=allow_tf32, l2_fraction=l2_fraction, l2_window_bytes=l2_window_bytes,
-        l2_offset_bytes=l2_offset_bytes), None if session is None else session.options)
+        l2_offset_bytes=l2_offset_bytes, recurrence=recurrence, wy_chunk_size=wy_chunk_size,
+        wy_min_tokens=wy_min_tokens), None if session is None else session.options)
     if initial is None:
         initial = torch.zeros(cache_shape(cfg), device=x.device, dtype=x.dtype)
     if tuple(initial.shape) != cache_shape(cfg) or initial.device != x.device or initial.dtype != x.dtype:
@@ -251,33 +277,38 @@ def native_forward(x, params, cfg, initial=None, *, chunk_size=64, state_stride=
     x, params, initial = x.contiguous(), params.contiguous(), initial.contiguous()
     handle = _session_handle(session, params, options)
     if torch.is_grad_enabled() and any(t.requires_grad for t in (x, params, initial)):
-        return _NativeGDN.apply(x, params, initial, cfg, chunk_size, state_stride, options, session)
+        return _NativeGDN.apply(x, params, initial, cfg, effective_window, state_stride, options, session)
     y, cache, _, _ = load_extension().forward(
         x, params, initial, _config(cfg), cfg.norm_epsilon,
-        chunk_size, state_stride, False, options, _parameter_version(params), handle)
+        effective_window, state_stride, False, options, _parameter_version(params), handle)
     return y, cache
 
 
 class SharedGDN(torch.nn.Module):
     """Shared full hidden-state module; request caches remain caller-owned.
 
+    Default finite windows contain up to 2048 tokens; WY microchunks contain 32.
+    Automatic dispatch keeps short windows and singleton decode recurrent.
+    window_size=0 restores legacy chunk_size scheduling.
     Cache policy and prewarming are enabled by default. For reuse across calls,
     wrap prefill, loss.backward() and/or decode in ``with model.weight_cache():``.
     A scope restores its L2 policy at exit; residency is always best effort.
     """
     def __init__(self, cfg=None, *, device=None, dtype=None, seed=7,
-                 chunk_size=64, state_stride=1, overlap=False, cache_weights=True,
+                 chunk_size=64, window_size=2048, state_stride=1, overlap=False, cache_weights=True,
                  prewarm_weights=True, stage_weights=False, gemm="cublas",
                  parallel_recurrence=True, allow_tf32=False, l2_fraction=0.5,
-                 l2_window_bytes=0, l2_offset_bytes=0):
+                 l2_window_bytes=0, l2_offset_bytes=0, recurrence="auto",
+                 wy_chunk_size=32, wy_min_tokens=256):
         super().__init__()
         self.cfg = cfg or Config()
         self.weight = torch.nn.Parameter(make_flat_parameters(self.cfg, device, dtype, seed))
-        self.options = dict(chunk_size=chunk_size, state_stride=state_stride, **_backend_options(dict(
+        self.options = dict(chunk_size=chunk_size, window_size=window_size, state_stride=state_stride, **_backend_options(dict(
             overlap=overlap, cache_weights=cache_weights, prewarm_weights=prewarm_weights,
             stage_weights=stage_weights, gemm=gemm, parallel_recurrence=parallel_recurrence,
             allow_tf32=allow_tf32, l2_fraction=l2_fraction, l2_window_bytes=l2_window_bytes,
-            l2_offset_bytes=l2_offset_bytes)))
+            l2_offset_bytes=l2_offset_bytes, recurrence=recurrence, wy_chunk_size=wy_chunk_size,
+            wy_min_tokens=wy_min_tokens)))
         self._weight_session = None
 
     def forward(self, x, initial=None, **options):
@@ -306,4 +337,4 @@ class SharedGDN(torch.nn.Module):
     def decode(self, x, cache=None, **options):
         if x.shape[0] != 1:
             raise ValueError("decode expects exactly one token; batch requests are not implemented")
-        return self.forward(x, cache, **(options | {"chunk_size": 1}))
+        return self.forward(x, cache, **(options | {"chunk_size": 1, "window_size": 1}))

@@ -16,14 +16,14 @@ Optimizer updates require a new version and are intentionally outside this
 unchanged-weight profile. The recorded prewarm bytes are submitted load bytes,
 not a residency measurement or hardware traffic counter.
 
-Quick smoke:
+Quick smoke (default window=2048, auto WY cutoff=256, microchunk=32):
   python -m shared_gdn_cuda.torch.profile_cache --phase prefill --length 2048
   python -m shared_gdn_cuda.torch.profile_cache --phase backward --length 2048
   python -m shared_gdn_cuda.torch.profile_cache --phase decode --length 2048 --decode-steps 8
 
 Keep compute/scheduling flags identical between cache ablations. For example,
 compare no extra flags, --cache-weights, --prewarm-weights, and both together.
-All four default to cuBLAS + cooperative recurrence; none changes GEMM mode.
+All four default to cuBLAS + auto WY/recurrent dispatch; none changes the compute algorithm.
 Use --overlap as a separate ablation, and --allow-tf32 as a separate precision
 experiment. TF32 is off by default; cuBLAS usage alone is not proof that Tensor
 Cores ran. This binding supports FP32/FP64, not BF16. Use identical precision
@@ -97,3 +97,19 @@ without additional controlled experiments.
 Official reference for NVTX filters, replay, metric queries and cache control:
 https://docs.nvidia.com/nsight-compute/NsightComputeCli/
 https://docs.nvidia.com/nsight-compute/ProfilingGuide/
+
+WY scheduling ablation (repeat each phase: prefill/backward/forward_backward):
+  python -m shared_gdn_cuda.torch.profile_cache --phase prefill --length 8192 \
+      --window-size 0 --chunk-size 64 --recurrence recurrent
+  python -m shared_gdn_cuda.torch.profile_cache --phase prefill --length 8192 \
+      --window-size 2048 --recurrence recurrent
+  python -m shared_gdn_cuda.torch.profile_cache --phase prefill --length 8192 \
+      --window-size 2048 --recurrence wy --wy-chunk-size 32
+
+Compare the first two to isolate larger GEMM/window scheduling. Compare the last
+two to isolate WY at the SAME window. local_stage kernels span microchunks;
+forward_state_kernel/backward_state_kernel still walk chunk boundaries in order,
+with head/value-tile CTAs. Track each group separately before considering scan.
+wy_forward_calls/wy_backward_calls/wy_chunks in session stats confirm dispatch.
+--recurrence auto uses the configurable --wy-min-tokens cutoff, not a GPU-tuned
+performance model. One-token decode always uses the recurrent path.
