@@ -25,6 +25,7 @@ def main(argv=None):
     parser.add_argument("--seed", type=int, default=2143)
     parser.add_argument("--wy-precision", choices=("fp32", "bf16x6"), default="fp32")
     parser.add_argument("--parallel-param-grads", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--parallel-shell", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--wy-value-tile", type=int, choices=(0, 1, 2, 4, 8, 16, 32), default=0)
     parser.add_argument("--wy-tensor-warps", type=int, choices=(1, 2, 4), default=1)
     parser.add_argument("--param-grad-rows", type=int, choices=(128, 256, 512), default=256)
@@ -121,6 +122,7 @@ def main(argv=None):
                        recurrence=policy if kind in ("wy", "strict_wy") else "recurrent",
                        wy_precision=args.wy_precision if kind == "wy" else "fp32",
                        parallel_param_grads=args.parallel_param_grads if kind == "wy" else False,
+                       parallel_shell=args.parallel_shell if kind == "wy" else False,
                        wy_value_tile=args.wy_value_tile if kind == "wy" else 0,
                        wy_tensor_warps=args.wy_tensor_warps if kind == "wy" else 1,
                        param_grad_rows=args.param_grad_rows if kind == "wy" else 256,
@@ -200,7 +202,7 @@ def main(argv=None):
         row = {"name": name, "length": n, "configuration": asdict(cc), "window_size": window,
                "wy_chunk_size": micro, "state_stride": stride, "training": train,
                "recurrence": policy, "overlap": overlap, "gate_case": gate_case,
-               "batch_size": batch, "wy_precision": args.wy_precision, "parallel_param_grads": args.parallel_param_grads,
+               "batch_size": batch, "parallel_shell": args.parallel_shell, "wy_precision": args.wy_precision, "parallel_param_grads": args.parallel_param_grads,
                "wy_value_tile": args.wy_value_tile, "wy_tensor_warps": args.wy_tensor_warps,
                "param_grad_rows": args.param_grad_rows,
                "split": split, "decode_prefix": decode_prefix,
@@ -238,6 +240,15 @@ def main(argv=None):
                 assert row["wy_stats"]["param_reduction_calls"] > 0, row["wy_stats"]
             if not args.parallel_param_grads:
                 assert row["wy_stats"]["param_reduction_calls"] == 0, row["wy_stats"]
+            assert row["strict_wy_stats"]["parallel_shell_forward_launches"] == 0
+            assert row["strict_wy_stats"]["parallel_shell_backward_launches"] == 0
+            if not args.parallel_shell or n <= 1:
+                assert row["wy_stats"]["parallel_shell_forward_launches"] == 0
+                assert row["wy_stats"]["parallel_shell_backward_launches"] == 0
+            elif split is None and decode_prefix is None and min(n, window) > 1:
+                assert row["wy_stats"]["parallel_shell_forward_launches"] > 0
+                if train:
+                    assert row["wy_stats"]["parallel_shell_backward_launches"] > 0
             metrics = {}
             passed = True
             for key, oracle in actual["oracle"].items():

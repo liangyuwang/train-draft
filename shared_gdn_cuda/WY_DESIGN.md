@@ -66,7 +66,7 @@ The strict WY path uses T (FP32 or FP64) for inputs, products, solves, boundary 
 
 ## Validation and real-GPU commands
 
-Build the ABI 7 extension explicitly with existing dependencies:
+Build the ABI 8 extension explicitly with existing dependencies:
 
 ```bash
 python -m shared_gdn_cuda.torch.build --arch 12.0 --force
@@ -127,7 +127,7 @@ BF16 WY solve or state dot. BF16 projection outputs remain FP32 before the
 core. See root README for exact rounding boundaries and FLA baseline differences.
 
 
-The optional ABI 7 `wy_precision=bf16x6` path implements real WMMA for local
+The optional ABI 8 `wy_precision=bf16x6` path implements real WMMA for local
 Gram/QK, output products and backward pair dots. It retains the equations above,
 with three-component BF16 operands and six products accumulated in FP32.
 State/adjoint propagation, state contractions and triangular solves stay on the
@@ -136,7 +136,7 @@ unchanged accuracy gates, GPU commands and current validation limitations.
 
 ## Measured startup plans
 
-ABI 7 exposes boundary `wy_value_tile` (0 or 1/2/4/8/16/32),
+ABI 8 exposes boundary `wy_value_tile` (0 or 1/2/4/8/16/32),
 `wy_tensor_warps` (1/2/4), and nonmatrix `param_grad_rows` (128/256/512).
 Explicit boundary tiles are checked against shared-memory capacity before any
 WY kernel launch. Two/four-warp Tensor Core CTAs cover 16x32/16x64 outputs and
@@ -149,3 +149,10 @@ SIMT candidates, never changes projection precision, and rejects accuracy or
 capacity failures under unchanged benchmark budgets. Calibration is explicit;
 `recurrence=auto` alone remains a fixed threshold. See root README for workload
 keys, cache revalidation, memory scope, commands and unverified GPU limits.
+
+The optional `parallel_shell` path is outside the WY recurrence: FP32 warp
+reductions replace serial feature loops in shell normalization/gating and their
+VJPs. It changes the reduction order, not formulas, state or hidden-storage
+rounding points, and allocates no new global workspace. It is off by default
+and is independently accuracy-gated during startup tuning. The training plan
+also retains any selected checkpoint stride for its complete replay/backward.

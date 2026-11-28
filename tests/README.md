@@ -143,3 +143,19 @@ other variant to be deployed. The oracle/strict control retain default tiles
 and serial nonmatrix reduction. Benchmark `native_window_autotuned` runs its
 selected configuration through the existing official FLA/FP64 preflight before
 steady timing; failed numeric gates remain failures.
+
+## Cooperative shell and loss-aligned tuning
+
+`python3 tests/check_shell_schedule.py` executes the actual new CUDA phase
+bodies through a host warp/shuffle adapter, comparing isolated phases and full
+forward/VJP results with original FP32/BF16 and FP64 paths. Odd feature widths,
+batches, full CTA mapping and workspace boundaries run with ASAN/UBSAN. It is
+not a substitute for nvcc, GPU shuffle/race checks or actual speed measurements.
+
+Use `--parallel-shell` on test_wy/test_mixed_precision to force GPU coverage;
+strict/oracle controls remain off. The startup policy tests cover dtype-specific
+budgets without changing numbers, joint tile/batch exploration, late batch
+revisits, memory-gated checkpoint stride1 and detailed reference failures.
+Benchmark tests verify that provided dy/ds are the exact same VJP cotangents
+used by calibration, preflight and timed native/FLA backward. No probe is
+rescaled after failure. The generic API retains its original unit probes.

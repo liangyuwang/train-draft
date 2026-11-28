@@ -1021,5 +1021,104 @@
     "gpu_timing_run": false,
     "packages_installed": [],
     "remaining_validation": "Rebuild ABI7 on target GPU. Run test_autotune, manual tile/warp/reduction FP64/strict/official FLA suites and native_window_autotuned benchmark; compute-sanitizer and real profile still required before performance conclusions."
+  },
+  "batch_shell_and_vjp_alignment": {
+    "validated_at_utc": "2026-11-28T17:42:44.642709+00:00",
+    "base_revision": "0546c84aea4b58fe7ca5a4e65149f63f8ce79111",
+    "binding_abi": 8,
+    "autotune_cache_schema": 2,
+    "scope": "Optional cooperative FP32 shell; coupled batch/boundary search and memory-gated checkpoint stride; exact benchmark training cotangents passed to calibration; no model or tolerance change.",
+    "source_sha256": {
+      "shared_gdn_cuda/include/gdn_shell_cuda.cuh": "4a1b3a5cb1586f251067b062892f2e9dd1fbaa2bf8dd50a91ba3e13f2f07e262",
+      "shared_gdn_cuda/include/gdn_backend.hpp": "ac71a07466cd52ea99cdbcbddb69d7f315f052a56530febdf556fce074fbf657",
+      "shared_gdn_cuda/src/backend_cuda.cu": "d9fc5874e208867021a15e519c22cc1fa9389df6b75f48f6acd720dc9a217d99",
+      "shared_gdn_cuda/torch/autotune.py": "4ad40d09d8be4e82593787b99c17297aa918a421ff9ebd5ef05e1ad3bea1f71e",
+      "shared_gdn_cuda/torch/benchmark.py": "f8785114b0a2e07583400f18b4f7cb32dfc6daebf57cee808f69822ee3b26af8",
+      "shared_gdn_cuda/torch/module.py": "e5a7532d573c7e7fe8ed908e33ace819496eb19ef446f62f070a1be8300d189f",
+      "shared_gdn_cuda/torch/binding.cpp": "7103e890bda6b2fdd5c8d774e49e6f6c970f571dca7d93de2517577e5121e1ba",
+      "tests/check_shell_schedule.py": "3254767d12c66caa5231fe66089fb1d57037f3856d3699a2db0fa530c5c85b9e",
+      "tests/fixtures/shell_schedule_adapter.cpp": "444d82e27ae1758c4bd1444595cc23a08a280ca71ce05ddeb3efe58a33b766ad",
+      "tests/check_autotune.py": "d550a7d6e14a1d348507ebc9922e73d8c4fd576480e878d823dcbfbe7d587ad3",
+      "tests/check_benchmark_accuracy.py": "f1f083d7d20c17991707b4a324f4b0565211bddde4c3d0c8b579d2bb0bae33b5"
+    },
+    "precision_contract": "GDN formulas, normalization epsilons, BF16 storage boundaries, FP32 state and accumulated dW unchanged; parallel shell changes FP32 summation order and is disabled by default until explicit selection or validated autotuning.",
+    "bf16_gate_finding": "Base revision already selected BF16 budgets from activation dtype. Fixed generic diagnostics and mismatched VJP workload: benchmark dy/ds had .1/.05 scale while tuner generated different unit probes. Benchmark now supplies unchanged dy/ds; generic API unit probes and all numerical budgets remain unchanged.",
+    "shell_host_adapter": {
+      "asan_ubsan": true,
+      "cases": 20,
+      "phase_comparisons": 99,
+      "full_forward_vjp_cases": 13,
+      "checks": 5049232,
+      "max_phase_vs_fp64": 5.39290547863e-05,
+      "max_full_vs_fp64": 1.44861481211e-06,
+      "max_strict": 1.90734863281e-06,
+      "max_bf16_strict": 1.19209289551e-07,
+      "coverage": "Actual CUDA kernel bodies with host warp shuffle barriers, FP32/BF16, odd/narrow features, B8 and128-thread mapping, zeros/empty/singleton, recurrent and WY layouts; not GPU execution"
+    },
+    "autotune_host_tests_passed": 32,
+    "benchmark_host_tests_passed": 27,
+    "accuracy_metric_tests_passed": 33,
+    "decode_vjp_contract_tests_passed": 3,
+    "fla_precision_contract_tests_passed": 9,
+    "binding_schedule": {
+      "cases": 5425,
+      "values": 4892944,
+      "python_option_checks": 77,
+      "api_checks": 25,
+      "cpp_metadata_checks": 200,
+      "asan_ubsan": true
+    },
+    "batch_binding_schedule": {
+      "cases": 2473,
+      "values": 7487392,
+      "asan_ubsan": true
+    },
+    "mixed_binding_schedule": {
+      "cases": 98,
+      "values": 490808,
+      "dtype_checks": 1274,
+      "asan_ubsan": true
+    },
+    "backend_dispatch": {
+      "checks": 7209,
+      "launch_spy_calls": 324,
+      "guard_checks": 129600,
+      "shell_eligibility_checks": 72,
+      "asan_ubsan": true
+    },
+    "cpu_native_build_passed": true,
+    "python_ast_files_passed": 34,
+    "gpu_unavailable_probes": [
+      {
+        "command": "python -m shared_gdn_cuda.torch.test_wy --parallel-shell --wy-value-tile 4",
+        "exit_code": 2,
+        "missing": [
+          "torch",
+          "fla"
+        ]
+      },
+      {
+        "command": "python -m shared_gdn_cuda.torch.test_mixed_precision --parallel-shell --wy-value-tile 4",
+        "exit_code": 2,
+        "missing": [
+          "torch",
+          "fla"
+        ]
+      },
+      {
+        "command": "python -m shared_gdn_cuda.torch.test_autotune",
+        "exit_code": 2,
+        "missing": [
+          "torch"
+        ]
+      }
+    ],
+    "gpu_test_autotune_cases_prepared": 12,
+    "cuda_compilation_run": false,
+    "gpu_accuracy_run": false,
+    "official_fla_run": false,
+    "gpu_timing_run": false,
+    "packages_installed": [],
+    "remaining_validation": "Rebuild ABI8 on target GPU; run parallel-shell strict/FP64/FLA suites, test_autotune and fixed shell ablation plus native_window_autotuned. No new GPU speedup or numerical guarantee claimed."
   }
 }

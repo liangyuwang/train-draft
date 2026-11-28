@@ -96,6 +96,7 @@ gdn::BackendOptions options_from_dict(const py::dict& d) {
         else if (key=="prewarm_weights") o.prewarm_weights=py::cast<bool>(value);
         else if (key=="stage_weights") o.stage_weights=py::cast<bool>(value);
         else if (key=="parallel_recurrence") o.parallel_recurrence=py::cast<bool>(value);
+        else if (key=="parallel_shell") o.parallel_shell=py::cast<bool>(value);
         else if (key=="parallel_param_grads") o.parallel_param_grads=py::cast<bool>(value);
         else if (key=="wy_value_tile" || key=="wy_tensor_warps" || key=="param_grad_rows") {
             const auto number=py::cast<int64_t>(value);
@@ -157,7 +158,7 @@ gdn::BackendOptions options_from_dict(const py::dict& d) {
 bool same_options(const gdn::BackendOptions& a,const gdn::BackendOptions& b) {
     return a.overlap==b.overlap && a.cache_weights==b.cache_weights && a.prewarm_weights==b.prewarm_weights &&
         a.stage_weights==b.stage_weights && a.parallel_recurrence==b.parallel_recurrence && a.allow_tf32==b.allow_tf32 &&
-        a.parallel_param_grads==b.parallel_param_grads && a.wy_precision==b.wy_precision &&
+        a.parallel_shell==b.parallel_shell && a.parallel_param_grads==b.parallel_param_grads && a.wy_precision==b.wy_precision &&
         a.wy_value_tile==b.wy_value_tile && a.wy_tensor_warps==b.wy_tensor_warps && a.param_grad_rows==b.param_grad_rows &&
         a.matmul_precision==b.matmul_precision && a.gemm==b.gemm && a.recurrence==b.recurrence && a.wy_chunk_size==b.wy_chunk_size &&
         a.wy_min_tokens==b.wy_min_tokens && a.l2_fraction==b.l2_fraction && a.l2_window_bytes==b.l2_window_bytes && a.l2_offset_bytes==b.l2_offset_bytes;
@@ -269,6 +270,7 @@ public:
         FIELD(total_bytes); FIELD(offset_bytes); FIELD(window_bytes); FIELD(l2_budget_bytes);
         FIELD(persisting_bytes); FIELD(prewarmed_bytes); FIELD(prewarm_launches); FIELD(prepare_calls); FIELD(version);
         FIELD(parallel_forward_launches); FIELD(parallel_backward_launches); FIELD(recurrence_fallbacks); FIELD(cublas_phase_calls);
+        FIELD(parallel_shell_forward_launches); FIELD(parallel_shell_backward_launches);
         FIELD(wy_forward_calls); FIELD(wy_backward_calls); FIELD(wy_chunks);
         FIELD(wy_tensor_forward_calls); FIELD(wy_tensor_backward_calls);
         FIELD(param_reduction_calls); FIELD(param_reduction_tiles);
@@ -691,7 +693,7 @@ std::vector<Tensor> backward(
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME,m) {
     m.doc()="CUDA GDN with finite-window scheduling, WY/recurrent dispatch and weight-cache sessions";
-    m.def("binding_api_version",[](){ return 7; });
+    m.def("binding_api_version",[](){ return 8; });
     m.def("rule_forward",&gdn_torch::rule_forward,"Official-FLA-compatible GDN operator forward");
     m.def("rule_backward",&gdn_torch::rule_backward,"Full GDN operator VJP with sparse checkpoints");
     py::class_<WeightSession,std::shared_ptr<WeightSession>>(m,"WeightSession")

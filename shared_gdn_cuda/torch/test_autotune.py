@@ -50,12 +50,18 @@ def main(argv=None):
             assert (t.grad is None)==(saved[1] is None),'caller gradient presence changed'
             if t.grad is not None: assert torch.equal(t.grad,saved[1]),'caller gradient values changed'
 
-        def run_case(dtype,phase,tokens,ambient_inference=False):
+        def run_case(dtype,phase,tokens,ambient_inference=False,explicit=False):
             x=(torch.randn((2,tokens,cfg.dim),generator=generator)*.15).to(device=device,dtype=dtype).requires_grad_()
             p=make_flat_parameters(cfg,device=device,dtype=dtype,seed=19).requires_grad_()
             initial=(torch.randn(cache_shape(cfg,2),generator=generator)*.01).to(device=device,dtype=cache_dtype(dtype)).requires_grad_()
             for value in (x,p,initial): value.grad=torch.full_like(value,.125)
-            saved=[snapshot(t) for t in (x,p,initial)]
+            supplied=None
+            if explicit:
+                supplied=((torch.randn(tuple(x.shape),generator=generator)*.1).to(device=device,dtype=dtype).requires_grad_(),
+                          (torch.randn(tuple(initial.shape),generator=generator)*.05).to(device=device,dtype=initial.dtype).requires_grad_())
+                for value in supplied: value.grad=torch.full_like(value,.25)
+            observed=(x,p,initial)+(() if supplied is None else supplied)
+            saved=[snapshot(t) for t in observed]
             cpu_rng=torch.get_rng_state().clone();gpu_rng=torch.cuda.get_rng_state(device).clone()
             options=dict(recurrence='wy',wy_precision='fp32',wy_chunk_size=32,window_size=128,
                          state_stride=2,batch_tile=0,matmul_precision='auto',
@@ -65,13 +71,18 @@ def main(argv=None):
                 # Internal grad mode must not inherit this inference-mode scope.
                 with torch.inference_mode(ambient_inference):
                     plan=autotune(x,p,cfg,initial,phase=phase,base_options=options,
-                                  max_candidates=args.max_candidates,warmup=0,repeats=1,cache_path=path)
+                                  max_candidates=args.max_candidates,warmup=0,repeats=1,cache_path=path,cotangents=supplied)
                     hit=autotune(x,p,cfg,initial,phase=phase,base_options=options,
-                                 max_candidates=args.max_candidates,warmup=0,repeats=1,cache_path=path)
+                                 max_candidates=args.max_candidates,warmup=0,repeats=1,cache_path=path,cotangents=supplied)
                 assert hit.report['cache_hit'] and hit.key==plan.key,'cache did not revalidate/reuse'
                 assert len(hit.report['candidates'])==1 and hit.report['candidates'][0]['cached_candidate']
                 assert 'samples_host_ms' not in hit.report['candidates'][0],'cache hit reran timing'
                 assert plan.matches(x,p,cfg,initial,phase=phase)
+                if explicit:
+                    assert plan.report['cotangents']['source']=='supplied'
+                    assert plan.report['cotangents']['dy']['max_abs']==float(supplied[0].abs().max())
+                elif phase=='training':
+                    assert plan.report['cotangents']['source']=='seeded_unit'
                 assert not plan.matches(x[:1],p,cfg,initial,phase=phase),'shape change reused a plan'
                 changed=plan.options;changed['wy_chunk_size']=16
                 assert plan.options==hit.options,'options are mutable through an accessor'
@@ -81,21 +92,22 @@ def main(argv=None):
                     assert y.dtype==dtype and state.dtype==cache_dtype(dtype)
                     assert bool(torch.isfinite(y).all()) and bool(torch.isfinite(state).all())
                     if phase=='training':
-                        grads=torch.autograd.grad((y,state),(x,p,initial),(torch.ones_like(y),torch.ones_like(state)))
+                        grads=torch.autograd.grad((y,state),(x,p,initial),supplied if explicit else (torch.ones_like(y),torch.ones_like(state)))
                         assert all(bool(torch.isfinite(g).all()) for g in grads)
-            for value,old in zip((x,p,initial),saved): assert_preserved(value,old)
+            for value,old in zip(observed,saved): assert_preserved(value,old)
             assert torch.equal(cpu_rng,torch.get_rng_state()),'CPU RNG was advanced'
             assert torch.equal(gpu_rng,torch.cuda.get_rng_state(device)),'CUDA RNG was advanced'
             if tokens==1: assert plan.options['recurrence']=='recurrent','single-token path selected WY'
             return {'plan':plan.report,'cache_hit':hit.report,'caller_state_preserved':True,'rng_preserved':True}
 
         for dtype in dtypes:
-            for phase,tokens,inference in (('prefill',129,True),('training',129,True),
-                                           ('decode',1,True),('prefill',1,False),('training',1,True)):
-                name=f'{str(dtype)}_{phase}_{tokens}'
+            for phase,tokens,inference,explicit in (('prefill',129,True,False),('training',129,True,False),
+                                           ('decode',1,True,False),('prefill',1,False,False),('training',1,True,False),
+                                           ('training',129,True,True)):
+                name=f'{str(dtype)}_{phase}_{tokens}'+('_supplied_vjp' if explicit else '')
                 row={'name':name}
                 try:
-                    row.update(run_case(dtype,phase,tokens,inference));row['passed']=True
+                    row.update(run_case(dtype,phase,tokens,inference,explicit));row['passed']=True
                 except Exception as exc:
                     row.update(passed=False,error=str(exc),traceback=traceback.format_exc())
                     if isinstance(exc,AutotuneError): row['autotune_report']=exc.report

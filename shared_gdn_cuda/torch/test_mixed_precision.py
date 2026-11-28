@@ -26,6 +26,7 @@ def parse_args(argv=None):
     parser.add_argument('--seed', type=int, default=5129)
     parser.add_argument('--wy-precision', choices=('fp32', 'bf16x6'), default='fp32')
     parser.add_argument('--parallel-param-grads', action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument('--parallel-shell', action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument('--wy-value-tile', type=int, choices=(0, 1, 2, 4, 8, 16, 32), default=0)
     parser.add_argument('--wy-tensor-warps', type=int, choices=(1, 2, 4), default=1)
     parser.add_argument('--param-grad-rows', type=int, choices=(128, 256, 512), default=256)
@@ -121,7 +122,7 @@ def main(argv=None):
                  window=32, stride=2, training=True, split=None, decode_prefix=None,
                  loss='both', overlap=False, cache_weights=False, prewarm_weights=False,
                  wy_precision=None, parallel_param_grads=None, wy_value_tile=None,
-                 wy_tensor_warps=None, param_grad_rows=None):
+                 wy_tensor_warps=None, param_grad_rows=None, parallel_shell=None):
         x, p, state, dy, ds = data
         oracle = kind == 'oracle'
         dtype = torch.float64 if oracle else x.dtype
@@ -133,6 +134,7 @@ def main(argv=None):
                        wy_chunk_size=16, gemm='cublas', allow_tf32=False,
                        wy_precision=(args.wy_precision if wy_precision is None else wy_precision) if kind == 'native' else 'fp32',
                        parallel_param_grads=(args.parallel_param_grads if parallel_param_grads is None else parallel_param_grads) if kind == 'native' else False,
+                       parallel_shell=(args.parallel_shell if parallel_shell is None else parallel_shell) if kind == 'native' else False,
                        wy_value_tile=(args.wy_value_tile if wy_value_tile is None else wy_value_tile) if kind == 'native' else 0,
                        wy_tensor_warps=(args.wy_tensor_warps if wy_tensor_warps is None else wy_tensor_warps) if kind == 'native' else 1,
                        param_grad_rows=(args.param_grad_rows if param_grad_rows is None else param_grad_rows) if kind == 'native' else 256,
@@ -213,7 +215,7 @@ def main(argv=None):
                'storage_dtype': str(dtype), 'matmul_precision': precision, 'recurrence': recurrence,
                'batch_tile': tile, 'window_size': window, 'state_stride': stride,
                'training': training, 'loss': loss, 'overlap': overlap,
-               'wy_precision': args.wy_precision, 'parallel_param_grads': args.parallel_param_grads,
+               'parallel_shell': args.parallel_shell, 'wy_precision': args.wy_precision, 'parallel_param_grads': args.parallel_param_grads,
                'wy_value_tile': args.wy_value_tile, 'wy_tensor_warps': args.wy_tensor_warps,
                'param_grad_rows': args.param_grad_rows,
                'fla_precision_contract': fla_precision_contract(dtype),
@@ -232,7 +234,7 @@ def main(argv=None):
             strict, row['strict_wy_serial_reduction_stats'] = evaluate('native', data, cc,
                 precision=precision, recurrence=recurrence, tile=tile, window=window, stride=stride,
                 training=training, split=split, decode_prefix=decode_prefix, loss=loss, overlap=overlap,
-                wy_precision='fp32', parallel_param_grads=False,
+                wy_precision='fp32', parallel_param_grads=False, parallel_shell=False,
                 wy_value_tile=0, wy_tensor_warps=1, param_grad_rows=256)
             report['gpu_executed'] = True
             native64 = measure(values['native'], values['oracle'], 'bf16')
@@ -261,6 +263,15 @@ def main(argv=None):
                 assert actual_stats['param_reduction_calls'] > 0, actual_stats
             if not args.parallel_param_grads:
                 assert actual_stats['param_reduction_calls'] == 0, actual_stats
+            assert row['strict_wy_serial_reduction_stats']['parallel_shell_forward_launches'] == 0
+            assert row['strict_wy_serial_reduction_stats']['parallel_shell_backward_launches'] == 0
+            if not args.parallel_shell or length <= 1:
+                assert actual_stats['parallel_shell_forward_launches'] == 0
+                assert actual_stats['parallel_shell_backward_launches'] == 0
+            elif split is None and decode_prefix is None and min(length, window) > 1:
+                assert actual_stats['parallel_shell_forward_launches'] > 0
+                if training:
+                    assert actual_stats['parallel_shell_backward_launches'] > 0
             row['observed_native_error_over_fla'] = {}
             for key in native64:
                 numerator = native64[key].get('max_abs')

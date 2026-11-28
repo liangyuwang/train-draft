@@ -124,6 +124,8 @@ void check_metadata_queries() {
     };
     gdn::BackendOptions original;
     require(same_options(original,original));
+    auto shell=original;shell.parallel_shell=true;
+    require(!same_options(original,shell) && !same_options(shell,original));
     for (auto member:{&gdn::BackendOptions::wy_value_tile,&gdn::BackendOptions::wy_tensor_warps,
                       &gdn::BackendOptions::param_grad_rows}) {
         auto changed=original; changed.*member+=1;

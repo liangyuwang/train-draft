@@ -9,7 +9,7 @@
 #include <vector>
 
 namespace {
-std::size_t cases=0,launches=0,guard_checks=0;
+std::size_t cases=0,launches=0,guard_checks=0,shell_dispatch_checks=0;
 void require(bool value,const char* message) { if (!value) throw std::runtime_error(message); }
 float* allocation_begin=nullptr;
 float* allocation_end=nullptr;
@@ -158,6 +158,15 @@ void large_plan() {
     }
     options.param_grad_rows=256;
     options.wy_precision=gdn::WYPrecision::BF16x6;
+    for (bool enabled:{false,true}) for (auto gemm:{gdn::GemmMode::Scalar,gdn::GemmMode::Tiled,gdn::GemmMode::Cublas})
+      for (std::size_t n:{std::size_t(0),std::size_t(1),std::size_t(2),std::size_t(2048)}) {
+        options.parallel_shell=enabled;options.gemm=gemm;
+        const bool eligible=enabled && gemm!=gdn::GemmMode::Scalar && n>1;
+        require(Probe<float,float>(options).use_parallel_shell(n)==eligible,"FP32 warp shell eligibility");
+        require(Probe<float,gdn::BFloat16>(options).use_parallel_shell(n)==eligible,"BF16 warp shell eligibility");
+        require(!Probe<double,double>(options).use_parallel_shell(n),"FP64 shell must retain scalar order");
+        shell_dispatch_checks+=3;
+      }
     Probe<float,float> tc(options);Probe<double,double> reference(options);
     require(tc.use_tensor_wy() && !reference.use_tensor_wy(),"Tensor Core dispatch dtype selection");
 }
@@ -165,5 +174,5 @@ void large_plan() {
 int main() {
     sweep<float,float>();sweep<float,gdn::BFloat16>();sweep<double,double>();large_plan();nonmonotonic_tail();
     std::cout << "actual backend workspace/dispatch checks=" << cases << " launch_spy_calls=" << launches
-              << " guard_checks=" << guard_checks << '\n';
+              << " guard_checks=" << guard_checks << " shell_dispatch_checks=" << shell_dispatch_checks << '\n';
 }

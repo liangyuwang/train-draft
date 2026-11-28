@@ -83,6 +83,7 @@ GPU独立构建
 
 CLI独立选项：
   --gemm scalar|tiled|cublas     矩阵算法；默认cublas
+  --parallel-shell              FP32 warp协作norm/gating及反向；默认关闭
   --serial-recurrence           仅关闭直接递推路径的CTA/head协作
   --recurrence auto|recurrent|wy 默认auto；单token总走recurrent
   --window-size 0               0使用case文件chunk_size，否则覆盖为窗口容量

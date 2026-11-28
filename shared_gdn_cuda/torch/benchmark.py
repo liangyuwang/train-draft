@@ -33,10 +33,11 @@ VARIANTS = {
     "native_stage": {"stage_weights": True},
     "native_window_recurrent": {"recurrence": "recurrent"},
     "native_window_wy": {"recurrence": "wy"},
-    "native_window_wy_reference": {"recurrence": "wy", "wy_precision": "fp32", "parallel_param_grads": False},
-    "native_window_wy_parallel": {"recurrence": "wy", "wy_precision": "fp32", "parallel_param_grads": True},
-    "native_window_wy_tensor": {"recurrence": "wy", "wy_precision": "bf16x6", "parallel_param_grads": False},
-    "native_window_wy_optimized": {"recurrence": "wy", "wy_precision": "bf16x6", "parallel_param_grads": True},
+    "native_window_wy_reference": {"recurrence": "wy", "wy_precision": "fp32", "parallel_param_grads": False, "parallel_shell": False},
+    "native_window_wy_parallel": {"recurrence": "wy", "wy_precision": "fp32", "parallel_param_grads": True, "parallel_shell": False},
+    "native_window_wy_tensor": {"recurrence": "wy", "wy_precision": "bf16x6", "parallel_param_grads": False, "parallel_shell": False},
+    "native_window_wy_optimized": {"recurrence": "wy", "wy_precision": "bf16x6", "parallel_param_grads": True, "parallel_shell": False},
+    "native_window_wy_shell": {"recurrence": "wy", "wy_precision": "fp32", "parallel_param_grads": True, "parallel_shell": True},
     "native_window_autotuned": {"recurrence": "auto"},
     "native_window_auto": {"recurrence": "auto"},
     "native_window_auto_policy": {"recurrence": "auto", "cache_weights": True},
@@ -78,6 +79,8 @@ def parse_args(argv=None):
                         help="WY matrix stages: strict FP32 or three-component BF16 six-product Tensor Core; state/solve stay FP32")
     parser.add_argument("--parallel-param-grads", action=argparse.BooleanOptionalAction, default=True,
                         help="parallel deterministic FP32 nonmatrix dW reduction for eligible long windows")
+    parser.add_argument("--parallel-shell", action=argparse.BooleanOptionalAction, default=False,
+                        help="opt-in multi-token FP32 cooperative normalization/gating shell; strict controls keep it disabled")
     parser.add_argument("--wy-value-tile", type=int, choices=(0, 1, 2, 4, 8, 16, 32), default=0,
                         help="WY FP32 state/boundary value tile; 0 keeps the capacity-based default")
     parser.add_argument("--wy-tensor-warps", type=int, choices=(1, 2, 4), default=1,
@@ -183,10 +186,91 @@ def native_execution_metadata(dtype, options, session_stats):
                                   if options.get("wy_precision", "fp32") == "bf16x6" else "strict_fp32_simt"),
         "wy_tensor_dispatch_observed_session": any(stats.get(key, 0) > 0 for key in
             ("wy_tensor_forward_calls", "wy_tensor_backward_calls")),
+        "parallel_shell_requested": options.get("parallel_shell", False),
+        "parallel_shell_observed_session": any(stats.get(key, 0) > 0 for key in
+            ("parallel_shell_forward_launches", "parallel_shell_backward_launches")),
         "parallel_param_grads_requested": options.get("parallel_param_grads", True),
         "param_reduction_observed_session": (stats["param_reduction_calls"] > 0 if "param_reduction_calls" in stats else None),
         "tensor_core_usage": "not_profiled",
     }
+
+
+
+def execution_label(row):
+    """Requested options plus resolved projection precision; auto tile values remain labeled 0."""
+    if row["variant"] == "fla":
+        return row["dtype"] + "; official FLA; " + row.get("timing_classification", "unclassified")
+    options, schedule = row.get("native_options") or {}, row.get("native_schedule") or {}
+    precision = (row.get("native_execution") or {}).get("projection_precision_effective", "unknown")
+    reduction = "parallel/%s" % options.get("param_grad_rows", 256) if options.get("parallel_param_grads", True) else "serial"
+    return ("%s; projection=%s; recurrence=%s; core=%s; warps=%s; value_tile=%s; dw_policy=%s; shell_requested=%s; batch_tile=%s; window=%s; stride=%s" %
+            (row["dtype"], precision, options.get("recurrence", "auto"), options.get("wy_precision", "fp32"),
+             options.get("wy_tensor_warps", 1), options.get("wy_value_tile", 0),
+             reduction, "cooperative" if options.get("parallel_shell", False) else "scalar",
+             row.get("effective_batch_tile"), row.get("effective_window"), schedule.get("state_stride")))
+
+
+def _plan_differences(left, right, ignored=()):
+    differences = {}
+    for group in ("native_options", "native_schedule"):
+        a, b = left.get(group) or {}, right.get(group) or {}
+        for key in sorted(a.keys() | b.keys()):
+            if key not in ignored and a.get(key) != b.get(key):
+                differences[group + "." + key] = {"control": a.get(key), "candidate": b.get(key)}
+    return differences
+
+
+def update_comparisons(report):
+    """Refresh ratios after each timed row, including reports from failed sweeps.
+
+    No timing or acceptance rule is changed here. Native paired ablations only
+    attribute a ratio to the selected switch when every other setting matches.
+    Batch scaling reports plan changes explicitly; it never infers missing
+    Tensor Cores, serial execution or a kernel bottleneck from a timing ratio.
+    """
+    rows = report["results"]
+    def key(row): return (row["dtype"], row["batch_size"], row["phase"], row["length"])
+    fla = {key(r): r for r in rows if r["variant"] == "fla"}
+    indexed = {(r["variant"],) + key(r): r for r in rows}
+    for row in rows:
+        baseline = fla.get(key(row))
+        ratio = baseline["host_ms_median"] / row["host_ms_median"] if baseline is not None else None
+        qualified = baseline is not None and row["baseline_accuracy_passed"] and row["native_accuracy_passed"] is not False
+        row.update(raw_speed_ratio_vs_fla=ratio, speedup_accuracy_qualified=qualified,
+                   speedup_vs_fla=ratio if qualified else None, configuration_label=execution_label(row))
+    pairs = (("native_window_wy_reference", "native_window_wy_parallel", "parallel_param_grads"),
+             ("native_window_wy_reference", "native_window_wy_tensor", "wy_precision"),
+             ("native_window_wy_parallel", "native_window_wy_optimized", "wy_precision"),
+             ("native_window_wy_tensor", "native_window_wy_optimized", "parallel_param_grads"),
+             ("native_window_wy_parallel", "native_window_wy_shell", "parallel_shell"))
+    ablations, scaling = [], []
+    for row in rows:
+        for control_name, candidate_name, changed in pairs:
+            if row["variant"] != candidate_name: continue
+            control = indexed.get((control_name,) + key(row))
+            if control is None: continue
+            differences = _plan_differences(control, row, (changed,))
+            matched = not differences
+            ratio = control["host_ms_median"] / row["host_ms_median"] if matched else None
+            qualified = matched and control["native_accuracy_passed"] is True and row["native_accuracy_passed"] is True
+            ablations.append(dict(control=control_name, candidate=candidate_name, changed_option=changed,
+                dtype=row["dtype"], batch_size=row["batch_size"], phase=row["phase"], length=row["length"],
+                status="matched_configuration" if matched else "configuration_mismatch",
+                other_setting_differences=differences, raw_speed_ratio_vs_control=ratio,
+                speedup_accuracy_qualified=qualified, speedup_vs_control=ratio if qualified else None))
+        if row["batch_size"] <= 1: continue
+        control = indexed.get((row["variant"], row["dtype"], 1, row["phase"], row["length"]))
+        if control is None: continue
+        latency = row["host_ms_median"] / control["host_ms_median"]
+        differences = _plan_differences(control, row)
+        scaling.append(dict(variant=row["variant"], dtype=row["dtype"], phase=row["phase"], length=row["length"],
+            control_batch_size=1, batch_size=row["batch_size"], batch_latency_ratio=latency,
+            throughput_ratio=row["batch_size"] / latency, same_requested_plan=not differences,
+            plan_differences=differences, control_effective_batch_tile=control.get("effective_batch_tile"),
+            effective_batch_tile=row.get("effective_batch_tile"),
+            accuracy_qualified=control["baseline_accuracy_passed"] and row["baseline_accuracy_passed"]
+                if row["variant"] == "fla" else control["native_accuracy_passed"] is True and row["native_accuracy_passed"] is True))
+    report["native_ablations"], report["batch_scaling"] = ablations, scaling
 
 
 def main(argv=None):
@@ -223,10 +307,11 @@ def main(argv=None):
                   "window": "legacy variants use chunk_size; native_window_* use window_size; compare window_recurrent to window_wy to isolate WY",
                   "wy": "wy_precision controls selected WY matrix stages: fp32 SIMT or bf16x6 WMMA; boundaries/solve/state remain FP32; singleton decode always recurrent",
                   "bf16": "BF16 x/weights/loop output/tape; FP32 native projection outputs/core/state/cache/dW accumulation; BF16 leaf dW cast once per backward call",
-                  "autotuning": "native_window_autotuned calibrates once per (B,N) before preflight/timing, then reuses one fixed backend/schedule across phases; objective training when any backward phase is requested, otherwise prefill or singleton decode; decode-only prompt uses the base finite window and is excluded from steady timing; calibration never chooses reduced projection precision",
+                  "autotuning": "native_window_autotuned calibrates once per (B,N) before preflight/timing, then reuses one fixed backend/schedule across phases; objective training when any backward phase is requested, otherwise prefill or singleton decode; decode-only prompt uses the base finite window and is excluded from steady timing; calibration never chooses reduced projection precision; training calibration uses the same dy/ds cotangents as preflight and timed backward",
                   "matmul_precision": args.matmul_precision,
                   "native_execution": "effective projection policy is resolved from dtype/options; observed paths use cumulative session dispatch counters including setup, decode prompt and untimed forward/recompute; an empty recurrence list is unknown; cuBLAS does not prove Tensor Core use, which requires profiling",
                   "state_compute": "FP32 state, adjoints, boundary contractions and solve; bf16x6 changes selected local WY matrix products only",
+                  "comparison_reporting": "resolved storage/projection/WY/reduction/shell/schedule labels; paired native ablations reject other setting mismatches; batch latency and throughput ratios identify plan changes, not bottleneck causes",
                   "parameter_reduction": "eligible nonmatrix shared dW uses deterministic FP32 row-tile partials and final accumulation; no floating atomic reduction",
                   "fla_bf16_rounding": "official BF16 QKV/readout plus BF16 linear outputs; native retains these internal arrays FP32, so internal rounding policies differ"}}
     try:
@@ -278,6 +363,7 @@ def main(argv=None):
                         prewarm_weights=False, stage_weights=False, overlap=False,
                         allow_tf32=args.allow_tf32, matmul_precision=args.matmul_precision, recurrence="recurrent", wy_chunk_size=args.wy_chunk_size,
                         wy_precision=args.wy_precision, parallel_param_grads=args.parallel_param_grads,
+                        parallel_shell=args.parallel_shell,
                         wy_value_tile=args.wy_value_tile, wy_tensor_warps=args.wy_tensor_warps,
                         param_grad_rows=args.param_grad_rows,
                         wy_min_tokens=args.wy_min_tokens, l2_fraction=args.l2_fraction,
@@ -285,7 +371,7 @@ def main(argv=None):
             result.update({key: value for key, value in selected_plans.get(name, {}).items() if key not in schedule_keys})
             if name == "oracle":
                 result.update(allow_tf32=False, matmul_precision="fp32", recurrence="recurrent", wy_precision="fp32",
-                              parallel_param_grads=False, wy_value_tile=0, wy_tensor_warps=1, param_grad_rows=256)
+                              parallel_param_grads=False, parallel_shell=False, wy_value_tile=0, wy_tensor_warps=1, param_grad_rows=256)
             return result
 
         def scope(name, p):
@@ -380,7 +466,8 @@ def main(argv=None):
                     tune_start = time.perf_counter()
                     tuning = {"variant": "native_window_autotuned", "batch_size": batch_size, "length": length,
                               "objective": tuning_objective, "reused_for_phases": list(args.phases),
-                              "fixed_plan_reused_across_phases": True, "status": "starting"}
+                              "fixed_plan_reused_across_phases": True, "status": "starting",
+                              "cotangent_policy": "benchmark_same_dy_ds" if tuning_objective == "training" else "inference_no_cotangents"}
                     report["autotuning"].append(tuning)
                     tune_x, tune_initial = x, initial
                     try:
@@ -392,6 +479,7 @@ def main(argv=None):
                                 del prefix_output
                             tune_x = next(iter(decode_x.split(1, dim=token_axis))).contiguous()
                         plan = autotune(tune_x, base_params, cfg, tune_initial, phase=tuning_objective,
+                                        cotangents=(dy, ds) if tuning_objective == "training" else None,
                                         base_options=options("native_window_autotuned") | schedule("native_window_autotuned", tuning_objective == "decode"),
                                         budget_bytes=None if args.autotune_budget_mib is None else int(args.autotune_budget_mib*2**20),
                                         max_candidates=args.autotune_max_candidates, warmup=args.autotune_warmup,
@@ -554,15 +642,11 @@ def main(argv=None):
                                "fla_chunk_size": args.fla_chunk_size if name == "fla" and phase != "decode" else None,
                                "wy_chunk_size": options(name)["wy_chunk_size"] if name.startswith("native_window_") else None}
                         report["results"].append(row)
-                        print("%s %s B=%d N=%d: %.4f ms" % (name, phase, batch_size, length, median), flush=True)
+                        update_comparisons(report)
+                        print("%s %s B=%d N=%d: %.4f ms [%s]" % (name, phase, batch_size, length, median, row["configuration_label"]), flush=True)
                         write_report(args.report, report)
                         del xx, pp, ii, prompt_cache
-        fla_times = {(r["batch_size"], r["phase"], r["length"]): r["host_ms_median"] for r in report["results"] if r["variant"] == "fla"}
-        for row in report["results"]:
-            ratio = fla_times[row["batch_size"], row["phase"], row["length"]]/row["host_ms_median"]
-            row["raw_speed_ratio_vs_fla"] = ratio
-            row["speedup_accuracy_qualified"] = row["baseline_accuracy_passed"] and row["native_accuracy_passed"] is not False
-            row["speedup_vs_fla"] = ratio if row["speedup_accuracy_qualified"] else None
+        update_comparisons(report)
         report["native_accuracy_passed"] = all(r["native_accuracy_passed"] is not False for r in report["accuracy_preflight"])
         report["fla_agreement_passed"] = all(r["fla_agreement_passed"] for r in report["accuracy_preflight"])
         report["baseline_accuracy_passed"] = all(r["baseline_accuracy_passed"] for r in report["oracle_checks"])

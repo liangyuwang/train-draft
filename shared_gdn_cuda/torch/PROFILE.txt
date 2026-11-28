@@ -176,7 +176,7 @@ Filter analysis to gdn_steady; setup and fresh-forward kernels are outside it.
 Use unprofiled benchmark.py for latency comparisons. Profiler traces are for
 attribution and can perturb timing. These commands require existing tools.
 
-ABI 7 optimization ablation
+ABI 8 optimization ablation
 ---------------------------
 Rebuild with the existing CUDA toolchain. Use --wy-precision bf16x6 to profile
 product_kernel<Stage,Product>: stage0 Gram/QK, stage2 local output, stage3
@@ -221,3 +221,21 @@ Keep projection precision and all cache flags identical. The tuner may select
 strict SIMT if compensated Tensor Core work is slower. No autotune implements
 a scan or removes shell/boundary costs. Verify actual kernels and tensor
 instructions on the GPU; host adapters cannot establish occupancy or speed.
+
+Cooperative FP32 shell (ABI 8)
+------------------------------
+Use --parallel-shell to profile shell_cuda::forward_kernel<0/3/5> and
+shell_cuda::backward_kernel<1/3/6>. A warp owns a row/head, with FP32 shuffle
+sums and coalesced feature loads. No extra global workspace or kernel stage;
+decode, scalar projections and FP64 keep the original scalar shell. Default
+is off; native_window_wy_shell and autotune test it independently. Compare
+against native_window_wy_parallel at the same value tile, dW row tile, window,
+checkpoint stride, projection precision and active batch group.
+
+Check state_stride in the selected plan: stride1 removes preceding-window
+replay for training, but increases entrance-cache checkpoints. More state tape
+is measured against the memory budget, not hidden from memory reporting.
+Training benchmark tuning now receives exactly the benchmark's dy/ds; the
+standalone tuner retains unit random probes unless cotangents are supplied.
+The report separates activation dtype from FP32 state dtype and prints failing
+FP64-gate tensors/budgets; do not increase tolerance to make a speed run pass.

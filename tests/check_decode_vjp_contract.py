@@ -88,7 +88,7 @@ def collector(runtime, name):
     function=next(n for n in ast.walk(tree) if isinstance(n,ast.FunctionDef) and n.name==name)
     namespace={"torch":runtime,"WeightCacheSession":Session,"native_forward":runtime.native,
                "fla_loop":runtime.fla,"nullcontext":nullcontext,"gradient_keys":("dx","dparams","dinitial"),
-               "args":SimpleNamespace(wy_precision="bf16x6",parallel_param_grads=True,
+               "args":SimpleNamespace(wy_precision="bf16x6",parallel_param_grads=True,parallel_shell=True,
                                       wy_value_tile=8,wy_tensor_warps=4,param_grad_rows=128)}
     exec(compile(ast.Module(body=[function],type_ignores=[]),filename,"exec"),namespace)
     return namespace[name]
@@ -109,9 +109,9 @@ class DecodeVJPContract(unittest.TestCase):
             result,_=run(kind,data,SimpleNamespace(),training=training,loss=loss,**options)
         candidate = kind == ("wy" if name == "collect" else "native")
         expected = (dict(wy_value_tile=8,wy_tensor_warps=4,param_grad_rows=128,
-                         wy_precision="bf16x6",parallel_param_grads=True) if candidate else
+                         wy_precision="bf16x6",parallel_param_grads=True,parallel_shell=True) if candidate else
                     dict(wy_value_tile=0,wy_tensor_warps=1,param_grad_rows=256,
-                         wy_precision="fp32",parallel_param_grads=False))
+                         wy_precision="fp32",parallel_param_grads=False,parallel_shell=False))
         expected.update(evaluate_overrides or {})
         for actual in runtime.native_options:
             for key,value in expected.items(): self.assertEqual(actual[key],value)
@@ -153,7 +153,7 @@ class DecodeVJPContract(unittest.TestCase):
                             self.exercise("collect",kind,batch,training,prefix)
     def test_mixed_strict_control_keeps_default_knobs(self):
         self.exercise("evaluate","native",3,True,3,evaluate_overrides=dict(
-            wy_precision="fp32",parallel_param_grads=False,
+            wy_precision="fp32",parallel_param_grads=False,parallel_shell=False,
             wy_value_tile=0,wy_tensor_warps=1,param_grad_rows=256))
 
     def test_mixed_collectors_and_loss_cotangents(self):

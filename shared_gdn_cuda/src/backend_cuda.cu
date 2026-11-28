@@ -7,6 +7,7 @@
 #include "gdn_cuda_compute.cuh"
 #include "gdn_wy_cuda.cuh"
 #include "gdn_parameter_reduce.cuh"
+#include "gdn_shell_cuda.cuh"
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
 
@@ -228,6 +229,10 @@ template <class T,class Storage> class CudaBackend final : public Backend<T,Stor
             return options_.parallel_param_grads && options_.gemm!=GemmMode::Scalar &&
                 parameter_reduce::eligible(n,batches);
         return false; // FP64 reference retains its original reduction order.
+    }
+    bool use_parallel_shell(std::size_t n) const {
+        return std::is_same<T,float>::value && options_.parallel_shell &&
+            options_.gemm!=GemmMode::Scalar && n>1;
     }
     bool use_tensor_wy() const {
         return std::is_same<T,float>::value && options_.wy_precision==WYPrecision::BF16x6;
@@ -566,6 +571,13 @@ public:
         const WorkspaceLayout w(cfg,std::size_t(tokens),save_intermediates,wc,batches);
         const std::size_t smem=std::max(properties_.sharedMemPerBlock,properties_.sharedMemPerBlockOptin);
         for (int phase=0;phase<forward_phases();++phase) {
+            if constexpr (std::is_same<T,float>::value) {
+                if (use_parallel_shell(std::size_t(tokens)) &&
+                    shell_cuda::forward(compute_,phase,cfg,std::size_t(tokens),parameters,input,workspace,
+                                        save_intermediates,wc,batches)) {
+                    ++stats_.parallel_shell_forward_launches; continue;
+                }
+            }
             if (options_.gemm==GemmMode::Cublas &&
                 cuda_compute::forward_gemm(cublas_,compute_,precision_,phase,cfg,
                     std::size_t(tokens),parameters,input,workspace,output,save_intermediates,wc,batches)) {
@@ -628,6 +640,13 @@ public:
         const WorkspaceLayout w(cfg,std::size_t(tokens),true,wc,batches);
         const std::size_t smem=std::max(properties_.sharedMemPerBlock,properties_.sharedMemPerBlockOptin);
         for (int phase=0;phase<backward_phases();++phase) {
+            if constexpr (std::is_same<T,float>::value) {
+                if (use_parallel_shell(std::size_t(tokens)) &&
+                    shell_cuda::backward(compute_,phase,cfg,std::size_t(tokens),parameters,input,workspace,
+                                         output_grad,input_grad,wc,batches)) {
+                    ++stats_.parallel_shell_backward_launches; continue;
+                }
+            }
             bool cublas_done=false;
             if (options_.gemm==GemmMode::Cublas)
                 cublas_done=cuda_compute::backward_gemm(cublas_,compute_,precision_,

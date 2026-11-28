@@ -62,11 +62,14 @@ def check_python_options(repo):
     for precision in ("auto", "fp32", "tf32", "bf16"):
         assert options({"matmul_precision":precision})["matmul_precision"] == precision
     assert options({})["wy_precision"] == "fp32"
+    assert options({})["parallel_shell"] is False
+    assert options({"parallel_shell": True})["parallel_shell"] is True
+    assert options({"parallel_shell": None}, options({"parallel_shell": True}))["parallel_shell"] is True
     assert options({})["parallel_param_grads"] is True
     assert options({"wy_precision":"bf16x6", "parallel_param_grads":False})["wy_precision"] == "bf16x6"
     assert options({"parallel_param_grads":False})["parallel_param_grads"] is False
     assert options({"wy_precision":"bf16x6"}, options({"gemm":"scalar"}))["gemm"] == "scalar"
-    cases = 16
+    cases = 19
     for key, allowed, default in (("wy_value_tile", (0, 1, 2, 4, 8, 16, 32), 0),
                                   ("wy_tensor_warps", (1, 2, 4), 1),
                                   ("param_grad_rows", (128, 256, 512), 256)):
@@ -171,7 +174,7 @@ def check_python_session_and_autotune(repo):
         except expected: checks += 1
         else: raise AssertionError("API accepted an invalid call")
     rejects(lambda: namespace["_session_handle"](object(), params, session.options), TypeError)
-    for key, value in (("wy_value_tile", 8), ("wy_tensor_warps", 2), ("param_grad_rows", 128)):
+    for key, value in (("wy_value_tile", 8), ("wy_tensor_warps", 2), ("param_grad_rows", 128), ("parallel_shell", True)):
         rejects(lambda: session._native_handle(params, session.options | {key: value}), ValueError)
     for key, value in (("device", "cuda:1"), ("dtype", "fp32"), ("numel", lambda: 90), ("data_ptr", lambda: 1001)):
         altered = SimpleNamespace(**(vars(params) | {key: value}))
@@ -193,7 +196,7 @@ def check_python_session_and_autotune(repo):
     previous_report = {"previous": True}
     model.autotune_report = previous_report
     x, initial = object(), object()
-    tuned_options = original | {"wy_value_tile": 8, "wy_tensor_warps": 2, "param_grad_rows": 128}
+    tuned_options = original | {"wy_value_tile": 8, "wy_tensor_warps": 2, "param_grad_rows": 128, "parallel_shell": True}
     plan = SimpleNamespace(options=dict(tuned_options), report={"selected": True})
     def successful(*args, **kwargs):
         assert model.options is original and original["wy_value_tile"] == 0

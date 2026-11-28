@@ -25,7 +25,7 @@ Options parse(int argc,char** argv) {
                        "           [--gemm scalar|tiled|cublas] [--allow-tf32] [--serial-recurrence]\n"
                        "           [--recurrence auto|recurrent|wy] [--wy-chunk-size 16|32|64]\n"
                        "           [--wy-min-tokens 256] [--window-size 0]\n"
-                       "           [--wy-precision fp32|bf16x6] [--serial-param-grads]\n"
+                       "           [--wy-precision fp32|bf16x6] [--serial-param-grads] [--parallel-shell]\n"
                        "           [--wy-value-tile 0|1|2|4|8|16|32] [--wy-tensor-warps 1|2|4] [--param-grad-rows 128|256|512]\n";
             std::exit(0);
         }
@@ -34,6 +34,7 @@ Options parse(int argc,char** argv) {
         if (arg=="--prewarm-weights") { o.compute.prewarm_weights=true; continue; }
         if (arg=="--stage-weights") { o.compute.stage_weights=true; continue; }
         if (arg=="--allow-tf32") { o.compute.allow_tf32=true; continue; }
+        if (arg=="--parallel-shell") { o.compute.parallel_shell=true; continue; }
         if (arg=="--serial-param-grads") { o.compute.parallel_param_grads=false; continue; }
         if (arg=="--serial-recurrence") { o.compute.parallel_recurrence=false; continue; }
         if (i+1==argc) throw std::invalid_argument("missing option value: "+arg);

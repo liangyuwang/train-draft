@@ -77,7 +77,7 @@ with model.weight_cache():
 FLA BF16 基线实际调用 BF16 linear、BF16 Q/K/V GDN 算子，并保留 FP32 scalar/norm/conv/cache；其 projection output 和 readout 也会按 BF16 舍入。native 的这些内部数组保留 FP32，因此两者是相同模型数学、相同存储值下的不同舍入策略，不是相同内部精度。报告明确记录这一点；PyTorch TF32 开关不能控制 FLA Triton 内部每个 dot/solve。
 
 ```bash
-# 主 BF16 测试与端到端速度；必须先用现有依赖重编译 ABI 7
+# 主 BF16 测试与端到端速度；必须先用现有依赖重编译 ABI 8
 python -m shared_gdn_cuda.torch.test_mixed_precision
 python -m shared_gdn_cuda.torch.benchmark --dtype bfloat16 --matmul-precision bf16 \
     --batch-sizes 1 16 --lengths 128 2048 8192 --report reports/bf16_speed.json
@@ -181,6 +181,7 @@ WY backward 使用转置三角求解和解析 VJP，只保留微块边界矩阵�
 | 开关 | 控制内容 |
 | --- | --- |
 | `gemm="cublas"` | QKV/gates/O、反向输入梯度和矩阵 dW；不读取缓存开关 |
+| `parallel_shell=False` | 可选 warp 协作 normalization/gating；默认关闭，调优可独立选择，FP32 累加 |
 | `parallel_recurrence=True` | 直接递推路径的协作 CTA；WY 路径独立选择，不由该开关控制 |
 | `recurrence="auto"` | 按窗口长度选择严格 FP32 WY 或原递推；也可显式指定 `wy`/`recurrent` |
 | `batch_tile` | 活跃样本数上限，0 为全部 B；不改变模型/cache，不裁剪训练 tape |
@@ -229,7 +230,7 @@ python -m shared_gdn_cuda.torch.benchmark --lengths 2048 \
 
 PyTorch allocator peak 包括 session scratch，`scratch_bytes` 是其子集，不应再相加；cuBLAS/runtime 的内部内存不包含在此数值中。没有已测得的 GPU 加速结论。权重缓存收益必须结合 DRAM 流量、L2 命中、实际 Tensor Core 使用、占用率和端到端时间判断，profiling 入口及 Nsight 指令见 [`PROFILE.txt`](shared_gdn_cuda/torch/PROFILE.txt)。
 
-## WY Tensor Core 与 batch 梯度归约（ABI 7）
+## WY Tensor Core 与 batch 梯度归约（ABI 8）
 
 `wy_precision="fp32"` 保留原有 WY 点积；`wy_precision="bf16x6"` 显式启用真正的 BF16 WMMA。每个 FP32 操作数拆成 `hi + mid + lo` 三个 BF16 残差分量，计算总阶数不超过 2 的六个乘积，主项、交叉项和小残差分别以 FP32 累加，再合并。它保持 GDN 方程，改变浮点乘加顺序；不承诺逐位等于原 FP32，也不等于单次 BF16 点积。
 
@@ -262,11 +263,11 @@ Cache 开关不改变结果的回归使用独立的精确相等检查（相同 d
 
 本地只能运行 host 数学、真实 CUDA 源码的 host adapter、调度/工作区检查；这些不能替代 nvcc 编译、真实 WMMA 精度、CUDA 内存检查或 GPU 性能实测。所有速度结论待真实 GPU 测量；六次 MMA、分解/打包和状态串行阶段都有成本。
 
-## 启动时 autotune（ABI 7）
+## 启动时 autotune（ABI 8）
 
 新增 `SharedGDN.autotune(...)` 与 `torch.autotune.autotune(...)`。它在现有预编译 CUDA C++ 变体中测量选参，不需要 Triton、JIT 编译或安装包，也不会在每个 forward 内隐式试跑。显式调优后返回不可变 `TunedPlan`，model 方法同时安装该计划；`plan.run(...)` 额外检查 shape、dtype、配置和训练/推理阶段是否匹配。换 workload 时应重新调优。调优输入、参数及 cache 须 contiguous，以保证隔离副本与正式执行的布局一致。
 
-候选覆盖 strict SIMT/guarded BF16x6、WY 微块 16/32/64、Tensor Core 的 1/2/4-warp CTA、boundary value tile、非矩阵梯度 128/256/512 行分块、有限外层窗口及 batch 分组。这是有上限的组合/坐标搜索，不穷举所有组合，也不保证超过 FLA。允许选回旧 FP32 路径。投影 `matmul_precision`、模型权重、方程、state 精度、累计梯度精度及精度预算均不由调优修改；`allow_tensor_core=False` 排除 BF16x6 候选。
+候选覆盖 strict SIMT/guarded BF16x6、WY 微块 16/32/64、Tensor Core 的 1/2/4-warp CTA、boundary value tile、非矩阵梯度 128/256/512 行分块、有限外层窗口、训练 checkpoint stride 及 batch 分组。先联合探测 boundary tile 与 batch，变更 kernel/window/checkpoint 后预留名额重测 batch，避免把旧配置下的 batch_tile=1 固定到新配置上。训练会在容量允许时探测 state_stride=1，减少稀疏 checkpoint 引起的窗口重放。这是有上限的组合/坐标搜索，不穷举所有组合，也不保证超过 FLA。允许选回旧 FP32 路径。投影 `matmul_precision`、模型权重、方程、state 精度、累计梯度精度及精度预算均不由调优修改；`allow_tensor_core=False` 排除 BF16x6 候选。
 
 ```python
 # x: [T,D] 或 [B,T,D]，initial: 各 loop 的 recurrent/conv cache
@@ -279,6 +280,8 @@ with model.weight_cache():
     loss.backward()
 print(plan.options)
 print(plan.report)
+# 有实际 loss 的 VJP 种子时，可在 phase="training" 下提供 cotangents=(dy, ds)。
+# 调优、控制组和 FP64 oracle 都使用这两个张量的原始数值，不重缩放。
 ```
 
 `phase="training"` 优化完整 forward+backward，选定参数在同一 autograd 图的前向、重算及反向中固定。`prefill` 测无梯度前向；`decode` 要求 T=1，可传真实 prompt cache，只调度 batch 分组，仍走递推。必须在 `weight_cache()` scope 外调优，避免改变活跃 session 的后端参数。后续调优不会改写已生成图中保存的参数。
@@ -304,6 +307,34 @@ python -m shared_gdn_cuda.torch.benchmark \
 没有修改容差。包含 backward 的 benchmark 会先按 training 目标选一套计划，再用该计划测各阶段；它不是每个阶段各自最优的结果。单独用 `--phases prefill` 或 `--phases decode` 才分别针对该阶段校准。每条结果保留 `autotuning` 报告，常规 FP64/官方 FLA preflight 继续执行。固定配置复现可用 `--wy-value-tile`、`--wy-tensor-warps`、`--param-grad-rows`，其余窗口/微块参数沿用已有 CLI。
 
 本机没有 CUDA/PyTorch/FLA，自动搜索的真实计时、硬件 WMMA 数值与加速尚未验证。多 warp 提高复用也可能减少 CTA 数、增加 shared/register 压力；host 测试不能替 GPU 选择赢家。shell、边界状态传播与重算仍可能限制总体收益。
+
+## GPU 反馈后的 batch 与 shell 优化
+
+`parallel_shell=True` 用一个 warp 协作处理一个 token 或 token/head 的输入 RMSNorm、Q/K L2 normalization、输出 RMSNorm/gating 及对应反向。旧路径由单线程串行遍历特征维；新路径按特征连续读取并用 FP32 shuffle 归约，不增加 kernel 阶段或全局工作区。state、累计 dW、归一化 epsilon、门控公式及 BF16 存储边界均不变，浮点归约顺序可以不同。它默认关闭，作为 autotune 候选接受同样的精度/容量检查；FP64、scalar 投影和单 token decode 保留原路径。
+
+`wy_value_tile=4` 表示一个 boundary CTA 负责四个 value 列；CTA 数约为 `active_B * H * ceil(V/4)`，不是整个模型只有四块。用户 GPU 测量支持该配置在被测 workload 上有收益，因此搜索优先探测它与不同 batch 分组的组合，仍保留其它 tile 和原始配置，不将 B=1 的赢家硬编码为所有形状的默认值。
+
+BF16 调优失败不能仅凭旧版通用错误文字判断为“用了 FP32 容差”：0546c84 已按 activation dtype 选取 BF16 预算。本版显式记录 `accuracy_dtype`、预算、失败张量、最大 scaled error 与违规元素数，并拒绝无法识别的 dtype；所有预算数字保持不变。还修复了 benchmark 的 VJP 对照不一致：原 benchmark 的 dy/ds 缩放为 0.1/0.05，而旧 tuner 使用另一组单位尺度探针；现在训练 benchmark 将同一组 dy/ds 传给调优、精度预检与计时。通用 API 未提供 cotangents 时仍使用原单位尺度探针，独立测试仍保留它；不会在失败后缩小探针或跳过检查。
+
+测速结果新增 `configuration_label`、`native_ablations` 和 `batch_scaling`。只有其余设置一致时，才将 native 配对比值归因于某个开关；batch 延迟和总吞吐分别统计，并标注执行计划是否变化。FLA 未通过其 FP64 门槛时，原始测速比值保留为 diagnostic，`speedup_vs_fla` 继续为 null。B 从 1 增到 8、耗时增约 2 倍对应约 4 倍总吞吐，单凭该比值不能断言 batch 未并行或只有 Tensor Core 才能改善。
+
+先构建 ABI 8，然后用固定配置隔离 shell 收益，再比较调优结果：
+
+```bash
+python -m shared_gdn_cuda.torch.build --arch 10.0 --force
+python -m shared_gdn_cuda.torch.test_wy --parallel-shell --wy-value-tile 4
+python -m shared_gdn_cuda.torch.test_mixed_precision --parallel-shell --wy-value-tile 4
+python -m shared_gdn_cuda.torch.test_autotune --report reports/autotune_contract.json
+python -m shared_gdn_cuda.torch.benchmark \
+    --dtype bfloat16 --matmul-precision bf16 \
+    --batch-sizes 1 2 4 8 --lengths 2048 8192 \
+    --wy-value-tile 4 --param-grad-rows 128 \
+    --variants native_window_wy_parallel native_window_wy_shell native_window_autotuned \
+    --autotune-cache reports/gdn_tuning_v2.json \
+    --report reports/shell_batch_speed.json
+```
+
+`native_window_wy_parallel` 与 `native_window_wy_shell` 的唯一后端差异是 shell 开关；其它配置与精度门相同。FP32 对照可将 dtype/投影改为 float32/fp32。本机仅有 host 检查结果，新 kernel 的 CUDA 编译、真实精度、GPU 内存安全和加速幅度仍待实机验证。
 
 ## 无 GPU 的辅助检查
 
@@ -332,6 +363,7 @@ python3 tests/check_wy_cuda_schedule.py
 python3 tests/check_accuracy_metrics.py
 python3 tests/check_benchmark_accuracy.py
 python3 tests/check_autotune.py
+python3 tests/check_shell_schedule.py
 ```
 
 独立 CLI 说明见 `shared_gdn_cuda/README.txt`。上游源码正文不随分支分发，保留 URL/hash 和数值 fixture。原仓库 `.gitmodules` 的 dataloader 配置与本实验无依赖关系。

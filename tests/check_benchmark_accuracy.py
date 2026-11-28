@@ -62,7 +62,7 @@ class Tensor:
         return self.copy()
 
     def to(self, dtype):
-        return self.copy(dtype)
+        return self if dtype == self.dtype else self.copy(dtype)
 
     def requires_grad_(self, enabled=True):
         self.requires_grad = enabled
@@ -196,7 +196,8 @@ class Runtime:
     def grad(self, outputs, leaves, seeds):
         owner = outputs[0].owner
         assert all(t.dtype == o.dtype for t,o in zip(seeds,outputs))
-        self.grad_calls.append(dict(owner=owner,dtype=outputs[0].dtype,seeds=tuple(t.signature for t in seeds)))
+        self.grad_calls.append(dict(owner=owner,dtype=outputs[0].dtype,seeds=tuple(t.signature for t in seeds),
+                                    seed_ids=tuple(id(t) for t in seeds)))
         return tuple(Tensor(t.shape,("grad",index,t.signature),t.dtype,owner) for index,t in enumerate(leaves))
 
     def reset_peak(self):
@@ -344,6 +345,7 @@ class BenchmarkAccuracyTest(unittest.TestCase):
         self.assertEqual(code, 0, report)
         call = runtime.tune_calls[0]
         self.assertEqual(call["phase"], "prefill")
+        self.assertIsNone(call["cotangents"])
         self.assertFalse(call["allow_tensor_core"])
         self.assertEqual(call["base_options"]["matmul_precision"], "fp32")
         self.assertEqual((call["dtype"], call["initial_dtype"]), ("bfloat16", "float32"))
@@ -360,6 +362,7 @@ class BenchmarkAccuracyTest(unittest.TestCase):
         call = runtime.tune_calls[0]
         self.assertEqual((call["phase"], call["shape"], call["initial_owner"]), ("decode", (8, 1, 4), "native"))
         self.assertEqual(call["base_options"]["window_size"], 1)
+        self.assertIsNone(call["cotangents"])
         self.assertEqual((call["metrics_before"], call["events_before"], call["calls_before"]), (0, 0, 1))
         native = [c for c in runtime.calls[1:] if c["owner"] == "native"]
         self.assertTrue(native)
@@ -370,6 +373,28 @@ class BenchmarkAccuracyTest(unittest.TestCase):
         self.assertEqual((tune["calibration_tokens"], tune["prompt_prefill_window"]), (1, 1024))
         self.assertEqual(report["results"][-1]["effective_window"], 1)
         self.assertEqual(runtime.active_sessions, 0)
+
+    def test_training_tuner_uses_same_cotangents_as_preflight_and_timed_backward(self):
+        for dtype in ("float32", "bfloat16"):
+            for batch in (1,8):
+                runtime=Runtime("pass")
+                code,report=runtime.execute(["--variants","native_window_autotuned", "--dtype",dtype,
+                    "--batch-sizes",str(batch), "--phases","backward","forward_backward"])
+                self.assertEqual(code,0,report)
+                call=runtime.tune_calls[0]
+                dy,ds=call["cotangents"]
+                self.assertEqual((dy.dtype,ds.dtype),(dtype,"float32"))
+                self.assertEqual((dy.signature[0],dy.signature[-1]),("scaled",.1))
+                self.assertEqual((ds.signature[0],ds.signature[-1]),("scaled",.05))
+                expected_ids=(id(dy),id(ds))
+                expected_values=(dy.signature,ds.signature)
+                native_and_fla=[g for g in runtime.grad_calls if g["owner"]!="oracle"]
+                self.assertGreaterEqual(len(native_and_fla),6)  # preflight plus steady/setup calls
+                self.assertTrue(all(g["seed_ids"]==expected_ids for g in native_and_fla))
+                self.assertTrue(all(g["seeds"]==expected_values for g in runtime.grad_calls))
+                self.assertEqual(report["autotuning"][0]["cotangent_policy"],"benchmark_same_dy_ds")
+                self.assertEqual(report["accuracy_contract"]["budgets"]["vs_fp64"]["gradient"],
+                                 {"atol":.03,"rtol":.1} if dtype=="bfloat16" else {"atol":2e-3,"rtol":5e-3})
 
     def test_autotuned_failure_preserves_calibration_report_and_accuracy_gate(self):
         runtime = Runtime("pass")
@@ -624,6 +649,72 @@ class BenchmarkAccuracyTest(unittest.TestCase):
         args=benchmark.parse_args(['--dtype','bfloat16','--atol','.5','--bf16-atol','.01','--bf16-fp64-atol','.015'])
         self.assertEqual(benchmark.tolerances(args),(.01,.05))
         self.assertEqual(benchmark.tolerances(args,fp64=True),(.015,.05))
+
+    def test_shell_switch_and_clean_ablation_controls(self):
+        self.assertFalse(benchmark.parse_args([]).parallel_shell)
+        runtime=Runtime("pass")
+        code,report=runtime.execute(["--parallel-shell", "--variants", "native_window_wy",
+            "native_window_wy_reference", "native_window_wy_parallel", "native_window_wy_tensor",
+            "native_window_wy_optimized", "native_window_wy_shell", "--phases", "backward"])
+        self.assertEqual(code,0,report)
+        for row in report["results"]:
+            if row["variant"]=="fla": continue
+            expected=row["variant"] in ("native_window_wy", "native_window_wy_shell")
+            self.assertEqual(row["native_options"]["parallel_shell"],expected)
+            self.assertEqual(row["native_execution"]["parallel_shell_requested"],expected)
+            self.assertIn("shell_requested=",row["configuration_label"])
+            self.assertIn("dw_policy=",row["configuration_label"])
+        self.assertTrue(all(not c["options"]["parallel_shell"] for c in runtime.calls if c["owner"]=="oracle"))
+        self.assertEqual(len(report["native_ablations"]),5)
+        self.assertTrue(all(r["status"]=="matched_configuration" for r in report["native_ablations"]))
+        meta=benchmark.native_execution_metadata("float32", {"parallel_shell":True},
+            {"parallel_shell_forward_launches":2,"parallel_shell_backward_launches":1})
+        self.assertTrue(meta["parallel_shell_observed_session"])
+        self.assertEqual(meta["tensor_core_usage"],"not_profiled")
+
+    def test_comparisons_reject_confounders_and_retain_partial_diagnostics(self):
+        def row(name,ms,**options):
+            return dict(variant=name,dtype="bfloat16",batch_size=1,phase="backward",length=2048,
+                host_ms_median=ms,baseline_accuracy_passed=False,native_accuracy_passed=True,
+                native_options=dict(wy_precision="fp32",parallel_param_grads=False,parallel_shell=False,**options),
+                native_schedule=dict(window_size=2048,batch_tile=0,state_stride=2),
+                effective_window=2048,effective_batch_tile=1)
+        fla=row("fla",15.);control=row("native_window_wy_reference",25.)
+        candidate=row("native_window_wy_parallel",18.);candidate["native_options"]["parallel_param_grads"]=True
+        report={"results":[fla,control,candidate]}
+        benchmark.update_comparisons(report)
+        self.assertAlmostEqual(candidate["raw_speed_ratio_vs_fla"],15/18)
+        self.assertIsNone(candidate["speedup_vs_fla"])
+        pair=report["native_ablations"][0]
+        # Native-vs-native isolation remains valid even if FLA failed its oracle.
+        self.assertAlmostEqual(pair["speedup_vs_control"],25/18)
+        candidate["native_options"]["wy_value_tile"]=4
+        benchmark.update_comparisons(report)
+        pair=report["native_ablations"][0]
+        self.assertEqual(pair["status"],"configuration_mismatch")
+        self.assertIn("native_options.wy_value_tile",pair["other_setting_differences"])
+        self.assertIsNone(pair["raw_speed_ratio_vs_control"])
+        self.assertFalse(pair["speedup_accuracy_qualified"])
+        # Rebuild ratios before a whole sweep completes; a later failure cannot
+        # erase completed diagnostic results or turn them accuracy-qualified.
+        report["status"]="failed"
+        self.assertIsNotNone(candidate["raw_speed_ratio_vs_fla"])
+        self.assertIsNone(candidate["speedup_vs_fla"])
+
+    def test_batch_scaling_separates_latency_throughput_and_plan_changes(self):
+        runtime=Runtime("pass")
+        code,report=runtime.execute(["--batch-sizes","1","8","--phases","backward"])
+        self.assertEqual(code,0,report)
+        self.assertEqual(len(report["batch_scaling"]),2)
+        for scale in report["batch_scaling"]:
+            self.assertAlmostEqual(scale["throughput_ratio"],8/scale["batch_latency_ratio"])
+            self.assertTrue(scale["same_requested_plan"])
+        native=next(r for r in report["results"] if r["variant"]!="fla" and r["batch_size"]==8)
+        native["native_schedule"]["batch_tile"]=1
+        benchmark.update_comparisons(report)
+        scale=next(s for s in report["batch_scaling"] if s["variant"]!="fla")
+        self.assertFalse(scale["same_requested_plan"])
+        self.assertIn("native_schedule.batch_tile",scale["plan_differences"])
 
     def test_fp64_same_values_and_cotangents_and_not_timed(self):
         runtime=Runtime("pass"); code,report=runtime.execute(["--allow-tf32"])

@@ -20,11 +20,11 @@ import time
 
 from .accuracy_metrics import tensor_metrics
 
-SCHEMA = 1
+SCHEMA = 2
 SCHEDULE_DEFAULTS = dict(chunk_size=64, window_size=2048, state_stride=1, batch_tile=0)
 TUNABLE = frozenset(('recurrence', 'wy_precision', 'wy_chunk_size', 'wy_value_tile',
                      'wy_tensor_warps', 'parallel_param_grads', 'param_grad_rows',
-                     'window_size', 'batch_tile'))
+                     'window_size', 'batch_tile', 'parallel_shell', 'state_stride'))
 _MEMORY_CACHE = {}
 
 
@@ -85,8 +85,22 @@ class TunedPlan:
         return native_forward(x, params, cfg, initial=initial, session=session, **self.options)
 
 
+def _dtype_name(dtype):
+    """Normalize torch dtype objects and public names; never guess FP32."""
+    name = str(dtype).lower()
+    aliases = {'bfloat16': 'torch.bfloat16', 'bf16': 'torch.bfloat16',
+               'float32': 'torch.float32', 'fp32': 'torch.float32',
+               'float64': 'torch.float64', 'fp64': 'torch.float64', 'double': 'torch.float64'}
+    name = aliases.get(name, name)
+    if name not in ('torch.bfloat16', 'torch.float32', 'torch.float64'):
+        raise ValueError('unsupported autotune accuracy dtype: '+str(dtype))
+    return name
+
+
 def _budgets(dtype):
-    mixed = dtype == 'torch.bfloat16'
+    # These are the existing benchmark defaults. Storage dtype controls the
+    # contract, not FP32 state dtype, oracle dtype, or requested WY dot precision.
+    mixed = _dtype_name(dtype) == 'torch.bfloat16'
     return {'forward': {'atol': .02 if mixed else 5e-4, 'rtol': .05 if mixed else 3e-3},
             'gradient': {'atol': .03 if mixed else 2e-3, 'rtol': .1 if mixed else 5e-3}}
 
@@ -96,7 +110,7 @@ def _canonical(options, phase, tokens):
     if phase == 'decode' or tokens == 1:
         result.update(recurrence='recurrent', wy_precision='fp32', wy_tensor_warps=1,
                       wy_value_tile=0, wy_chunk_size=32, window_size=1, parallel_param_grads=False,
-                      param_grad_rows=256)
+                      param_grad_rows=256, parallel_shell=False)
     elif result['recurrence'] == 'recurrent':
         result.update(wy_precision='fp32', wy_tensor_warps=1, wy_value_tile=0, wy_chunk_size=32)
     if result['wy_precision'] == 'fp32':
@@ -108,27 +122,81 @@ def _canonical(options, phase, tokens):
     return result
 
 
-def _groups(base, phase, tokens, batch, allow_tensor_core):
-    """Bounded joint mode/chunk search followed by coordinate refinement."""
-    # Tune batch grouping early, so a small search budget cannot starve B>1.
+def _batch_choices(base, batch):
     cap = min(batch, base.get('batch_tile', 0) or batch)
-    yield [dict(batch_tile=t) for t in sorted({1, min(4, cap), cap}) if t > 0]
-    if phase != 'decode' and tokens > 1:
-        # Chunk size and Tensor Core reuse are coupled. Always try C64 Tensor
-        # Core variants even when every C32 Tensor Core trial loses to SIMT.
-        modes = [dict(recurrence='wy', wy_precision='fp32', wy_chunk_size=c,
-                      wy_tensor_warps=1) for c in (16,32,64)]
-        modes += [dict(recurrence='recurrent', wy_precision='fp32')]
-        if allow_tensor_core:
-            modes += [dict(recurrence='wy', wy_precision='bf16x6', wy_chunk_size=c,
-                           wy_tensor_warps=w) for c in (32,64) for w in (1,2,4)]
-        yield modes
-        if phase == 'training':
-            yield [dict(parallel_param_grads=False)] + [dict(parallel_param_grads=True, param_grad_rows=r)
-                                                       for r in (128,256,512)]
-        # Preserve the mode/chunk winner. These tiles do not affect recurrence.
-        yield [dict(wy_value_tile=t) for t in (4,8,16,32,0)]
-        yield [dict(window_size=min(tokens,w)) for w in (256,512,1024,2048)]
+    return sorted({1, min(4, cap), cap})
+
+
+def _groups(base, phase, tokens, batch, allow_tensor_core):
+    """Yield groups plus reserved trial slots for coupled final refinements.
+
+    Batch and boundary tiles are coupled: picking batch on the capacity-only
+    tile and never revisiting it can freeze a serial winner after a much better
+    tile is found. Start with joint tile4/batch probes, then explicitly revisit
+    batch after kernel, row-reduction and window changes. This is still bounded
+    search, not a global optimum or a claim that tile4 wins on every GPU.
+    """
+    batches = _batch_choices(base, batch)
+    final_reserve = len(batches)
+    if phase == 'decode' or tokens == 1:
+        yield 'decode_batch', [dict(batch_tile=t) for t in batches], 0
+        return
+    # Original options/strict control are measured separately. These probes do
+    # not replace defaults or alter parameters; candidates must pass both gates.
+    yield 'joint_batch_boundary', [dict(recurrence='wy', wy_precision='fp32',
+        wy_tensor_warps=1, wy_value_tile=4, batch_tile=t) for t in batches], final_reserve
+    modes = [dict(recurrence='wy', wy_precision='fp32', wy_chunk_size=c,
+                  wy_tensor_warps=1) for c in (16,32,64)]
+    modes += [dict(recurrence='recurrent', wy_precision='fp32')]
+    if allow_tensor_core:
+        modes += [dict(recurrence='wy', wy_precision='bf16x6', wy_chunk_size=c,
+                       wy_tensor_warps=w) for c in (32,64) for w in (1,2,4)]
+    # Reserve reduction, shell, two windows and the final batch revisit. The
+    # default 24-trial budget covers C64 Tensor Core even when C32 loses.
+    yield 'mode_chunk_warps', modes, final_reserve+3+(3 if phase=='training' else 0)
+    if phase == 'training':
+        yield 'gradient_rows', [dict(parallel_param_grads=False)] + [
+            dict(parallel_param_grads=True,param_grad_rows=r) for r in (128,256,512)], final_reserve+3
+    yield 'parallel_shell', [dict(parallel_shell=True),dict(parallel_shell=False)], final_reserve+2
+    yield 'boundary_refine', [dict(wy_value_tile=t) for t in (8,16,32,0,2,1)], final_reserve+2
+    windows = []
+    current_window = min(tokens, base['window_size'] or base['chunk_size'])
+    if phase=='training' and base['state_stride']>1 and current_window<tokens:
+        # An entrance checkpoint for every outer window removes sparse-window
+        # replay, at the cost of more state tape. The normal estimate/peak gates
+        # must approve that extra storage. Earlier groups keep window unchanged.
+        windows.append(dict(state_stride=1))
+    for window in (512,1024,256,2048):
+        size = min(tokens,window)
+        patch = dict(window_size=size)
+        if phase=='training' and base['state_stride']>1 and size<tokens:
+            patch['state_stride'] = 1
+        windows.append(patch)
+    yield 'window_checkpoint', windows, final_reserve
+    yield 'batch_revisit', [dict(batch_tile=t) for t in batches], 0
+
+
+def _reference_failures(validation):
+    """Small JSON-safe diagnostics retained even when no candidate is timed."""
+    fields = ('valid','passed','atol','rtol','max_abs','max_scaled_error',
+              'elements_outside_tolerance','actual_dtype','reference_dtype','error','worst_scaled')
+    return [dict(tensor=key, **{field:value[field] for field in fields if field in value})
+            for key,value in validation.get('vs_fp64',{}).items()
+            if not value.get('valid') or not value.get('passed')]
+
+
+def _reference_error(dtype, validation, cotangents=None):
+    failures = _reference_failures(validation)
+    details = '; '.join(f"{v['tensor']}: atol={v.get('atol')}, rtol={v.get('rtol')}, "
+                        f"max_scaled={v.get('max_scaled_error')}, outside={v.get('elements_outside_tolerance')}"
+                        for v in failures[:5])
+    probe = ''
+    if cotangents and cotangents.get('source') in ('supplied','seeded_unit'):
+        probe = (f"; cotangents={cotangents['source']}, dy_rms={cotangents['dy']['rms']}, "
+                 f"ds_rms={cotangents['ds']['rms']}")
+    return ('strict reference fails the unchanged FP64 accuracy budget '
+            f"(activation_dtype={_dtype_name(dtype)}, budgets={_budgets(dtype)}"+
+            ('; '+details if details else '')+probe+')')
 
 
 def _read_cache(path, key):
@@ -179,9 +247,11 @@ def _cached_options(entry, base, phase, tokens, allow_tensor_core):
     if any(candidate[k] not in values for k, values in allowed.items()): return None
     if any(type(candidate[k]) is not int or not 0 <= candidate[k] < 2**31 for k in ('batch_tile','window_size')):
         return None
+    if type(candidate['state_stride']) is not int or not 1 <= candidate['state_stride'] <= min(base['state_stride'],2**31-1):
+        return None
     if base['batch_tile'] and (not candidate['batch_tile'] or candidate['batch_tile'] > base['batch_tile']):
         return None
-    if not isinstance(candidate['parallel_param_grads'], bool): return None
+    if any(not isinstance(candidate[k], bool) for k in ('parallel_param_grads','parallel_shell')): return None
     return _canonical(candidate, phase, tokens)
 
 
@@ -193,21 +263,23 @@ def _search(runner, base, spec, key_material, *, budget_bytes, max_candidates,
               'phase': spec['phase'], 'objective': 'forward_backward' if spec['phase']=='training' else spec['phase'],
               'budget_bytes': budget_bytes, 'max_candidates': max_candidates, 'warmup': warmup,
               'repeats': repeats, 'cache_hit': False, 'candidates': [], 'packages_installed': [],
-              'accuracy_budgets': _budgets(spec['dtype']),
+              'accuracy_dtype': _dtype_name(spec['dtype']), 'accuracy_budgets': _budgets(spec['dtype']),
+              'search_stages': [], 'cotangents':getattr(runner,'cotangent_metadata',{'source':'unspecified_test_adapter'}),
               'accuracy_contract': 'fixed existing benchmark budgets vs same-valued FP64 recurrent oracle AND same-projection strict WY/serial-reduction control; no adaptive relaxation; current-input probe is not proof for all data',
               'memory_contract': 'incremental candidate torch allocated bytes above caller residency; includes isolated clones, cotangents, outputs, tape, scratch and returned gradients; excludes CUDA library internals, calibration references and CPU reference tensors; conservative preflight plus measured rejection, not a CUDA allocation quota',
               'timing_contract': 'synchronized host time selects winner; CUDA event intervals also reported; fresh full forward+backward for training; clone/setup/validation/cache persistence excluded from steady samples',
-              'state_contract': 'isolated detached clones; autograd.grad never writes user .grad; own seeded cotangents; selected options fixed through forward/recompute/backward',
-              'search': 'bounded coordinate search with original candidate; not exhaustive or a performance guarantee'}
+              'state_contract': 'isolated detached clones; autograd.grad never writes user .grad; exact supplied cotangents or independent private unit probes; selected options fixed through forward/recompute/backward',
+              'search': 'bounded joint batch/boundary probes, mode/chunk/warp and memory-gated window/checkpoint search, reserved final batch revisit; original candidate retained; not exhaustive or a performance guarantee'}
     phase, tokens = spec['phase'], spec['shape'][-2]
     batch = spec['shape'][0] if len(spec['shape']) == 3 else 1
     reference = _canonical(dict(base, wy_precision='fp32', parallel_param_grads=False,
-                                wy_tensor_warps=1, wy_value_tile=0, param_grad_rows=256), phase, tokens)
+                                wy_tensor_warps=1, wy_value_tile=0, param_grad_rows=256, parallel_shell=False), phase, tokens)
     try:
         report['reference_validation'] = runner.prepare_references(reference)
         if not report['reference_validation']['passed']:
-            report.update(status='reference_failed', tuning_wall_ms=(time.perf_counter()-started)*1000)
-            raise AutotuneError('strict reference fails the unchanged FP64 accuracy budget', report)
+            report.update(status='reference_failed', reference_failures=_reference_failures(report['reference_validation']),
+                          tuning_wall_ms=(time.perf_counter()-started)*1000)
+            raise AutotuneError(_reference_error(spec['dtype'], report['reference_validation'], report['cotangents']), report)
     except AutotuneError:
         raise
     except Exception as exc:
@@ -216,12 +288,12 @@ def _search(runner, base, spec, key_material, *, budget_bytes, max_candidates,
         raise AutotuneError('autotune reference validation failed: '+str(exc), report) from exc
 
     seen = {}
-    def evaluate(options, cached=False):
+    def evaluate(options, cached=False, *, limit=None, stage=None):
         options = _canonical(options, phase, tokens)
         signature = _json(options)
         if signature in seen: return seen[signature]
-        if len(report['candidates']) >= max_candidates: return None
-        row = {'options': options, 'cached_candidate': cached}
+        if len(report['candidates']) >= min(max_candidates, max_candidates if limit is None else limit): return None
+        row = {'options': options, 'cached_candidate': cached, 'search_stage': stage}
         try:
             estimate = runner.estimate(options)
             row['estimated_incremental_bytes'] = estimate
@@ -261,12 +333,19 @@ def _search(runner, base, spec, key_material, *, budget_bytes, max_candidates,
             candidate = evaluate(options)
             if candidate and candidate['accepted'] and (winner is None or candidate['host_ms_median'] < winner['host_ms_median']):
                 winner = candidate
-        for group in _groups(base, phase, tokens, batch, allow_tensor_core):
+        for name, group, reserve in _groups(base, phase, tokens, batch, allow_tensor_core):
             anchor = dict(winner['options'] if winner else reference)
+            before = len(report['candidates'])
+            # Reserve slots only for later groups; all calls still share the
+            # user's hard candidate-count limit, including rejected trials.
+            limit = max(0, max_candidates-reserve)
             for patch in group:
-                candidate = evaluate(anchor | patch)
+                candidate = evaluate(anchor | patch, limit=limit, stage=name)
                 if candidate and candidate['accepted'] and (winner is None or candidate['host_ms_median'] < winner['host_ms_median']):
                     winner = candidate
+            report['search_stages'].append({'name':name, 'new_candidates':len(report['candidates'])-before,
+                'cumulative_candidates':len(report['candidates']), 'stage_limit':limit,
+                'selected_batch_tile':winner['options']['batch_tile'] if winner else None})
     if winner is None:
         report.update(status='no_valid_candidate', tuning_wall_ms=(time.perf_counter()-started)*1000)
         raise AutotuneError('no candidate met the unchanged accuracy and capacity budgets', report)
@@ -301,8 +380,48 @@ def _build_identity(extension):
     return result
 
 
+def _cotangent_record(value, source=None):
+    """Describe exact stored probes without changing their values or scale."""
+    source = value if source is None else source
+    record = {'shape':list(source.shape), 'dtype':str(source.dtype),
+              'device':str(source.device), 'stride':list(source.stride())}
+    data = value.double()
+    maximum = float(data.abs().max()) if value.numel() else 0.
+    # Scaled moments avoid overflow even for finite FP64 cotangents.
+    unit = data/maximum if maximum else data
+    record.update(max_abs=maximum,
+                  rms=maximum*math.sqrt(float(unit.square().mean())) if maximum else 0.,
+                  mean_abs=maximum*float(unit.abs().mean()) if maximum else 0.)
+    return record
+
+
+def _explicit_cotangents(torch, x, initial, phase, cotangents):
+    if phase != 'training':
+        raise ValueError('explicit cotangents require phase=training')
+    if not isinstance(cotangents,(tuple,list)) or len(cotangents)!=2:
+        raise ValueError('cotangents must be a (dy, ds) pair')
+    values, records = [], {}
+    for name,value,reference in zip(('dy','ds'),cotangents,(x,initial)):
+        if not torch.is_tensor(value):
+            raise TypeError(name+' cotangent must be a tensor')
+        if value.layout != torch.strided:
+            raise ValueError(name+' cotangent must have strided layout')
+        if tuple(value.shape)!=tuple(reference.shape) or value.dtype!=reference.dtype or value.device!=reference.device:
+            raise ValueError(name+' cotangent must match output shape, storage dtype and device exactly')
+        # No cast or rescaling: BF16 dy and FP32 ds retain the supplied stored
+        # values. The CPU copy is isolated even if the caller supplied CPU data.
+        copied = value.detach().to(device='cpu').clone()
+        # Validate on the CPU copy: allocating a full GPU finite mask here
+        # would escape the candidate/validation memory accounting.
+        if not bool(torch.isfinite(copied).all()):
+            raise ValueError(name+' cotangent must be finite')
+        values.append(copied)
+        records[name] = _cotangent_record(copied,value)
+    return tuple(values), {'source':'supplied', **records}
+
+
 class _TorchRunner:
-    def __init__(self, torch, x, params, cfg, initial, phase, dtype, budget_bytes, validation_budget_bytes, owned_cache_bytes=0):
+    def __init__(self, torch, x, params, cfg, initial, phase, dtype, budget_bytes, validation_budget_bytes, owned_cache_bytes=0, cotangents=None):
         from .module import WeightCacheSession, native_forward
         self.torch, self.x, self.params, self.cfg, self.initial = torch, x, params, cfg, initial
         self.phase, self.dtype = phase, dtype
@@ -311,11 +430,28 @@ class _TorchRunner:
         self.budget_bytes, self.owned_cache_bytes = budget_bytes, owned_cache_bytes
         self.validation_budget_bytes = validation_budget_bytes
         self.reference_capacity = []
-        self.budgets = _budgets(str(dtype))
-        # Local CPU generator does not advance either user CPU or CUDA RNG.
-        generator = torch.Generator(device='cpu').manual_seed(230017)
-        self.dy = torch.randn(tuple(x.shape), generator=generator, dtype=torch.float32).to(dtype) if phase == 'training' else None
-        self.ds = torch.randn(tuple(initial.shape), generator=generator, dtype=torch.float32).to(initial.dtype) if phase == 'training' else None
+        self.accuracy_dtype = _dtype_name(x.dtype)
+        if _dtype_name(dtype) != self.accuracy_dtype:
+            raise ValueError('runner dtype differs from activation storage dtype')
+        self.budgets = _budgets(self.accuracy_dtype)
+        if cotangents is not None:
+            (self.dy,self.ds),self.cotangent_metadata = _explicit_cotangents(torch,x,initial,phase,cotangents)
+        elif phase=='training':
+            # Preserve the original independent unit-scale stress probes.
+            # This private generator never advances user CPU or CUDA RNG.
+            generator = torch.Generator(device='cpu').manual_seed(230017)
+            self.dy = torch.randn(tuple(x.shape),generator=generator,dtype=torch.float32).to(dtype)
+            self.ds = torch.randn(tuple(initial.shape),generator=generator,dtype=torch.float32).to(initial.dtype)
+            self.cotangent_metadata = {'source':'seeded_unit', 'seed':230017,
+                'dy':_cotangent_record(self.dy), 'ds':_cotangent_record(self.ds)}
+        else:
+            self.dy = self.ds = None
+            self.cotangent_metadata = {'source':'not_used'}
+        self.cotangent_key = {k:v for k,v in self.cotangent_metadata.items() if k not in ('dy','ds')}
+        for name in ('dy','ds'):
+            if name in self.cotangent_metadata:
+                self.cotangent_key[name] = {k:v for k,v in self.cotangent_metadata[name].items()
+                                           if k not in ('max_abs','rms','mean_abs')}
         self.reference, self.oracle = None, None
 
     @staticmethod
@@ -400,6 +536,7 @@ class _TorchRunner:
             self.oracle = self._collect(oracle_options,self.torch.float64,label='fp64')
         metrics = self._metrics(self.reference, self.oracle)
         return {'passed': all(v['valid'] and v['passed'] for v in metrics.values()), 'vs_fp64': metrics,
+                'accuracy_dtype':self.accuracy_dtype, 'accuracy_budgets':self.budgets,
                 'capacity': self.reference_capacity,
                 'validation_budget_bytes': self.validation_budget_bytes,
                 'oracle': 'same stored values promoted to native recurrent FP64, per-sample/window64; full VJPs, CPU FP64 dparams sum; not independent official FLA'}
@@ -476,7 +613,7 @@ class _TorchRunner:
 
 def autotune(x, params, cfg, initial=None, *, phase='prefill', base_options=None,
              budget_bytes=None, validation_budget_bytes=None, max_candidates=24, warmup=1, repeats=3,
-             cache_path=None, allow_tensor_core=True):
+             cache_path=None, allow_tensor_core=True, cotangents=None):
     """Calibrate before opening a weight-cache scope; return a frozen plan.
 
     budget_bytes bounds incremental allocated candidate memory, not physical L2
@@ -485,10 +622,15 @@ def autotune(x, params, cfg, initial=None, *, phase='prefill', base_options=None
     plans are revalidated on current data; no timings rerun on a valid hit.
     Calibration references have the same cap by default; an explicit larger
     validation_budget_bytes allows the FP64 oracle additional temporary memory.
+    For training, optional cotangents=(dy, ds) validates the exact caller VJP;
+    they must match output/cache shape, storage dtype and device and be finite.
+    No rescaling is applied. None retains independent seeded unit-scale probes.
     """
     started = time.perf_counter()
     if phase not in ('prefill','training','decode'):
         raise ValueError('phase must be prefill, training or decode')
+    if cotangents is not None and phase!='training':
+        raise ValueError('explicit cotangents require phase=training')
     if (any(type(v) is not int for v in (max_candidates,warmup,repeats)) or
             max_candidates < 2 or warmup < 0 or repeats < 1):
         raise ValueError('max_candidates>=2, warmup>=0 and repeats>=1 required')
@@ -542,7 +684,8 @@ def autotune(x, params, cfg, initial=None, *, phase='prefill', base_options=None
                     'torch':str(torch.__version__),'cuda':torch.version.cuda,'build':_build_identity(extension),
                     'budgets':_budgets(str(x.dtype))}
         runner = _TorchRunner(torch,x,params,cfg,initial,phase,x.dtype,budget_bytes,validation_budget_bytes,
-                              initial.numel()*initial.element_size() if owned_cache else 0)
+                              initial.numel()*initial.element_size() if owned_cache else 0,cotangents=cotangents)
+        material['cotangents'] = runner.cotangent_key  # source/layout only; values are revalidated on every call
         try:
             plan = _search(runner,base,spec,material,budget_bytes=budget_bytes,max_candidates=max_candidates,
                            warmup=warmup,repeats=repeats,cache_path=cache_path,allow_tensor_core=allow_tensor_core)
