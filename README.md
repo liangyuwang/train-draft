@@ -1,3 +1,145 @@
-# train draft
+# TierWeave
 
-git submodule update --init --recursive
+TierWeave is a PyTorch training runtime with explicit parameter ownership,
+heterogeneous placement, bounded offload, and dependency-driven execution. It is implemented
+from `main`; it does not depend on the repository's other development branches.
+
+The implementation separates **what exists**, **where it lives**, and **when it
+executes**. There are no model-size, expert-count, or named-architecture presets.
+Unique parameter identities and execution invocations are separate: storage is
+counted once, while each use contributes computation, activations and gradients.
+
+## Implemented components
+
+| Component | Concrete implementation |
+| --- | --- |
+| Resident weights (scheme 1) | GPU compute weights and FP32 accumulated gradients; owner-only CPU FP32 master and optimizer state |
+| Streamed weights (scheme 2) | Per-parameter policy, bounded pinned staging, weight leases, forward/backward reload under one version |
+| Mixed residency | Both policies in the same store and training step |
+| Optimizer offload | CPU state staging → GPU Muon/AdamW → D2H direction/state → CPU master update → weight publication |
+| Distributed ownership | Complete parameter/matrix units, SUM reduction to owner and broadcast from owner; dense and expert replica groups are distinct |
+| CPU/GPU overlap | Dedicated compute, H2D, D2H, communication and optimizer CUDA streams, plus CPU workers |
+| Dependency safety | Device event waits, actual completion before CPU consumers, bounded windows and explicit versions |
+| Distributed safety | Deterministic group creation and joint communication ordering; preflight validates actual cross-rank task dependencies |
+| Pipeline parallelism | 1F1B, per-block resident/streamed offload, owner updates and P2P compiled into one graph and one executor |
+| Placement | Profile-driven contiguous stage partitioning under memory constraints, shared-parameter affinity and whole-parameter owner balancing |
+| Profiling | Measured-cost database, resource simulator and host-observed execution traces |
+| Recovery primitives | Drained-boundary owner-sharded state serialization and validated restore |
+
+Separate streams permit overlap; they do not create bandwidth or guarantee that
+all transfers are hidden. Link contention, kernel occupancy and the available
+dependency window determine actual performance.
+
+## Package structure
+
+The Python package and distribution name are `tierweave`.
+
+```text
+tierweave/
+  core/               Graph/block contracts, tensor and placement metadata
+  runtime/            Executor, CUDA backend, process groups, memory and weights
+  compiler/           Generic rank-graph and communication certification
+  modeling/           Functional/recomputing PyTorch block adapter
+  training/           State, optimizers, engine, offload lowering and 1F1B/PP
+  planning/           Heterogeneous placement and complete-parameter ownership
+  profiling/          Measured-cost database and resource simulation
+examples/             Planning, single-device, DP, PP and integrated offload examples
+tests/                Dependency, storage, planning and optional numerical tests
+scripts/check_structure.py  Standard-library-only static architecture checks
+docs/                 Contracts, migration guidance and validation boundaries
+```
+
+Shared execution mechanisms live in `runtime`; training policy stays in
+`training`. `WeightStore` owns compute-weight storage and leases, while the
+training `ParameterStore` composes it with gradients, owner masters and optimizer
+state. The model adapter consumes core block protocols rather than importing a
+training store. Generic graph certification lives in `compiler`; 1F1B scheduling
+and PP/update ordering remain training-specific.
+
+Use explicit subpackage APIs:
+
+```python
+from tierweave.core import Invocation, ParameterPlacement, TensorSpec
+from tierweave.runtime import Executor, Residency, TorchBackend
+from tierweave.modeling import FunctionalBlock
+from tierweave.training import EngineConfig, ParameterStore, PipelineConfig, TrainingEngine
+```
+
+The top-level `tierweave` package exposes only the small graph API. See
+[package structure and import migration](docs/package_structure.md) for module
+ownership, dependencies and replacements for the former flat imports.
+
+## Static validation without a training environment
+
+Use an existing Python interpreter to inspect source without importing the
+framework:
+
+```sh
+python3 scripts/check_structure.py
+```
+
+The script uses the standard library to parse and compile source without
+executing it, resolve internal imports and exported names, reject dependency
+cycles and layer violations, and detect eager PyTorch imports. It does not run
+tests, examples or training, install dependencies, or create an environment.
+Validation of the package refactor is static only. Test definitions and examples remain available for a provisioned
+runtime, but were not executed for this refactor.
+
+Python 3.10+ is the supported package target; PyTorch 2.5+ is an optional runtime
+dependency. API compatibility, numerical correctness and performance still need
+validation against the selected PyTorch/CUDA/NCCL versions. Nothing here downloads
+PyTorch or the unrelated dataloader submodule.
+
+## Run later in an existing training environment
+
+```sh
+# CPU correctness/debugging, if PyTorch is already available
+python -m examples.train_toy --device cpu --residency mixed
+
+# GPU reference integration: scheme 1, scheme 2, or a mixture
+python -m examples.train_toy --device cuda --residency resident --dtype bfloat16
+python -m examples.train_toy --device cuda --residency streamed --dtype bfloat16
+python -m examples.train_toy --device cuda --residency mixed --trace trace.json
+
+# Two local GPUs, dense DP and complete-parameter optimizer owners
+torchrun --standalone --nproc-per-node=2 -m examples.train_distributed --gpus-per-node 2
+
+# PP + owner-sharded updates, with a residency policy for each stage
+torchrun --standalone --nproc-per-node=2 -m examples.train_pipeline_offload \
+  --pp 2 --gpus-per-node 1 --residency resident,streamed
+```
+
+These commands target a provisioned runtime; they are not evidence of GPU
+execution in the development environment. See [validation](docs/validation.md).
+
+## Integration boundaries
+
+`TrainingEngine` composes a block sequence on every pipeline stage with repeated
+parameter uses, mixed residency, gradient accumulation, owner reduction and
+publication. Adding `PipelineConfig` selects the integrated 1F1B path. A global
+`ParameterPlacement` registry defines each unique key's stage, replica group and
+owner; each rank supplies only its local blocks and store. `FunctionalBlock`
+accepts one Tensor input and
+output and pure buffer-free modules. It always recomputes in backward so streamed
+weights are not accidentally retained by autograd. Other model graphs, mutable
+buffers and activation policies need another adapter; the task runtime is not
+restricted to this adapter.
+
+`PipelineGraphBuilder` supports explicit forward/backward callbacks and a
+`StageGraphLowerer` extension for fine-grained tasks. The integrated engine uses
+that extension to emit offload and compute tasks into the same graph as P2P,
+then adds updates using a joint communication order. It never runs a nested
+executor inside a callback. Arbitrary MoE routing still requires an explicit
+adapter and graph lowering; callbacks may not hide collectives. Existing
+primitives include variable-split all-to-all, reduce, broadcast and batched P2P,
+but there is no bundled MoE router or specialized grouped-GEMM kernel.
+
+Placement chooses contiguous partitions and keeps all uses of a shared parameter
+in one stage; cross-stage parameter replicas are not automatically synthesized.
+Optimizer communication uses complete-unit reduce/broadcast. Packed
+reduce-scatter/all-gather buckets are a future performance optimization.
+
+See [integrated training](docs/integrated_training.md),
+[architecture](docs/architecture.md), [package structure](docs/package_structure.md),
+[placement](docs/planning.md), and
+[pipeline integration](docs/pipeline.md) for contracts and extension points.

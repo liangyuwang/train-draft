@@ -1,0 +1,202 @@
+# TierWeave package structure and import migration
+
+TierWeave separates shared contracts and execution mechanisms from
+training policy. These are implemented modules, not placeholders for future
+subsystems. There are no inference, workflows or configuration packages in this
+refactor.
+
+```text
+tierweave/
+  __init__.py              Minimal graph API
+  core/
+    graph.py               TaskGraph, lanes and completion/backend contracts
+    blocks.py              Block, WeightView, GradientSink and Invocation
+    tensors.py             TensorSpec boundary metadata
+    communication.py       Mesh, group/call contracts and manifest validation
+    parameters.py          ParameterPlacement registry metadata
+    schedules.py           Schedule-view protocols
+  runtime/
+    executor.py            DAG submission, traces and ThreadBackend
+    backends/torch.py      PyTorch stream/event backend
+    distributed.py         ProcessGroups and Communicator execution
+    memory.py              PinnedPool and host staging leases
+    weights.py             Compute-weight storage, leases and publication
+  compiler/
+    validation.py          Generic topology and complete rank-graph validation
+  modeling/
+    functional.py          Concrete functional/recomputing PyTorch adapter
+  training/
+    engine.py              Unified training orchestration
+    state.py               Gradients, owner state and training checkpoints
+    optim.py               Functional Muon and AdamW update kernels
+    lowering.py            Block/offload graph construction and retirement
+    updates.py             Reduction, owner update and publication tasks
+    schedules.py           Synchronous 1F1B policy
+    pipeline.py            Stage lowering and matched PP transfers
+    joint_schedule.py      Combined PP/reduction/publication ordering
+  planning/
+    placement.py           Profile-driven placement and owner assignment
+  profiling/
+    database.py            Measured cost database and graph estimates
+    simulation.py          Lane/resource timing simulation
+```
+
+## Dependency rules
+
+The table lists allowed dependencies between package layers; dependencies inside
+one layer are permitted. Standard-library imports are omitted.
+
+| Layer | Other package layers it may import | Responsibility |
+| --- | --- | --- |
+| `core` | None | Shared protocols, descriptors and pure contract validation |
+| `runtime` | `core` | Execute graphs, communicate and manage weight storage |
+| `compiler` | `core` | Validate graph composition without executing actions |
+| `modeling` | `core` | Implement model adapters against contracts |
+| `planning` | `core` | Plan from explicit profiles and a supplied schedule policy |
+| `profiling` | `core` | Store measured costs and simulate core graphs |
+| `training` | `core`, `runtime`, `compiler`, `modeling`, `planning` | Compose training state, schedules and execution |
+
+The root `tierweave` initializer exports only `Lane`, `Task`, `TaskContext`
+and `TaskGraph`. Public APIs for the other components are explicit exports of
+their subpackages. Internal implementations generally import leaf modules to
+keep dependencies visible. PyTorch imports are deferred to methods that use
+tensor execution; importing a public package does not initialize a backend or
+distributed state.
+
+Generic certification belongs in `compiler.validation`: it inspects dependency
+metadata, merges matching communication endpoints and checks the complete graph.
+It does not decide when backward, clipping or publication should occur. Those
+decisions belong to `training.schedules`, `training.pipeline` and
+`training.joint_schedule`.
+
+`planning.partition_pipeline` and `search_pipeline_plans` require a
+`schedule_factory` keyword argument. The factory returns the core
+`PipelineScheduleView` protocol. Applications pass
+`training.make_1f1b_schedule` for the implemented training policy, so the planner
+does not import training. Its current costs and activation accounting still
+describe forward/backward training workloads.
+
+## Actual weight and training-state composition
+
+`runtime.WeightStore` owns compute-dtype CPU backing, optional resident device
+copies, streamed weight leases, staging buffers and publication versions. It
+does not allocate gradient buffers, FP32 master weights or optimizer moments.
+`WeightSpec` identifies the publication source, residency and compute dtype.
+
+`training.ParameterStore` owns a `weights: WeightStore` instance and a separate
+mapping of training entries. Each `ParameterEntry` references its `WeightEntry`
+and adds an FP32 gradient, owner-only FP32 master and optimizer state, optimizer
+step and master version. Its weight-related properties delegate to that entry;
+backing tensors and published versions are not duplicated. The store's device,
+rank, pinned pool and lock delegate to the same runtime store, so weight and
+optimizer staging share one bounded pool and coordinated state protection.
+
+Training computes and applies updates, then calls the runtime publication path.
+The weight store tracks backing and pending versions and blocks readers until
+publication commits on both sources and receiving replicas. Training checkpoint
+metadata and optimizer restore remain in `training.state`; drained weight
+restore belongs to `runtime.weights`.
+
+`modeling.FunctionalBlock` consumes `core.WeightView` rather than a concrete
+runtime lease type. Its backward method accepts `core.GradientSink`, using only
+`parameter_version(key)` and `accumulate(key, gradient)`. `ParameterStore`
+implements that protocol. The adapter has no import of training state or
+optimizer code.
+
+## Public API examples
+
+Training callers import components from their owning packages:
+
+```python
+from tierweave.core import Invocation, ParallelMesh, ParameterPlacement, TensorSpec
+from tierweave.runtime import Communicator, Executor, ProcessGroups, Residency, TorchBackend
+from tierweave.modeling import FunctionalBlock
+from tierweave.training import (
+    EngineConfig, Microbatch, OptimizerConfig, ParameterSpec, ParameterStore,
+    PipelineConfig, TrainingEngine,
+)
+```
+
+Planning explicitly receives the training schedule policy:
+
+```python
+from tierweave.planning import partition_pipeline
+from tierweave.training import make_1f1b_schedule
+
+placement = partition_pipeline(
+    parameter_profiles,
+    invocation_profiles,
+    placement_config,
+    schedule_factory=make_1f1b_schedule,
+)
+```
+
+Graph inspection and profiling use their own APIs:
+
+```python
+from tierweave.compiler import describe_rank_graph, validate_joint_graphs
+from tierweave.profiling import ProfileDatabase, simulate
+
+description = describe_rank_graph(compiled_step.graph)
+# validate_joint_graphs(mesh, descriptions_by_rank, manifests_by_rank)
+# simulate(compiled_step.graph, capacities=resource_capacities)
+```
+
+These snippets describe imports and composition; they were not executed during
+the source-only refactor. Constructing tensor stores or a PyTorch backend still
+requires an existing PyTorch environment.
+
+## Migrating former imports
+
+The Python namespace and distribution name are now `tierweave`. Update
+existing `train_runtime` imports to the corresponding TierWeave package;
+there are no compatibility aliases for the former namespace. Repository
+and checkout directory names do not change as part of this rename.
+
+The flat implementation modules are replaced by the packages below. Use the
+owning subpackage API rather than relying on incidental imports in another
+module. Tests that inspect private implementation symbols may use leaf modules.
+
+| Former import | New public import |
+| --- | --- |
+| `train_runtime.TrainingEngine`, `EngineConfig`, `PipelineConfig`, `Microbatch` | `tierweave.training` |
+| `train_runtime.Invocation` or `train_runtime.engine.Invocation` | `tierweave.core.Invocation` |
+| `train_runtime.ParameterPlacement` or `train_runtime.joint_schedule.ParameterPlacement` | `tierweave.core.ParameterPlacement` |
+| `train_runtime.TensorSpec` or `train_runtime.pipeline.TensorSpec` | `tierweave.core.TensorSpec` |
+| Graph types from `train_runtime.core` | `tierweave.core`; implementation is now `core.graph` |
+| `train_runtime.executor.Executor`, `ThreadBackend`, `ExecutionResult` | `tierweave.runtime` |
+| `train_runtime.torch_backend.TorchBackend` | `tierweave.runtime.TorchBackend` |
+| `train_runtime.communication.ParallelMesh`, `GroupSpec`, `CommunicationCall`, `P2PTransfer`, `validate_manifests` | `tierweave.core` |
+| `train_runtime.communication.ProcessGroups`, `Communicator` | `tierweave.runtime` |
+| `train_runtime.state.ParameterSpec`, `ParameterStore` | `tierweave.training` |
+| `train_runtime.state.Residency`, `WeightLease`, `PinnedPool`, `HostBatch` | `tierweave.runtime` |
+| `train_runtime.blocks.FunctionalBlock`, `ForwardRecord` | `tierweave.modeling` |
+| `train_runtime.optim.OptimizerConfig` | `tierweave.training.OptimizerConfig` |
+| `train_runtime.engine` training APIs | `tierweave.training` |
+| `train_runtime.pipeline` builders, plans and stage protocols | `tierweave.training` |
+| `train_runtime.updates.UpdateGraphBuilder`, `UpdateGraphPlan` | `tierweave.training` |
+| `train_runtime.joint_schedule` joint plan and planning function | `tierweave.training` |
+| `train_runtime.joint_schedule` rank descriptions and graph validators | `tierweave.compiler` |
+| Placement and owner APIs from `train_runtime.planning` | `tierweave.planning`; pass `schedule_factory` to partition/search |
+| `train_runtime.planning.make_1f1b_schedule`, `Phase`, pipeline schedule types | `tierweave.training` |
+| Database APIs from `train_runtime.profiling` | `tierweave.profiling`; implementation is now `profiling.database` |
+| `train_runtime.simulation.simulate`, `Simulation`, `SimulatedSpan` | `tierweave.profiling` |
+
+Specialized implementation helpers remain in leaf modules, for example
+`training.lowering.FunctionalStageLowerer` and `training.optim.update_direction`.
+The migration does not create compatibility shims at the old flat paths.
+
+## Static architecture validation
+
+Run only the source checker for the current development workflow:
+
+```sh
+python3 scripts/check_structure.py
+```
+
+It parses and compiles source without executing it, resolves internal modules
+and names, checks exports and dependency cycles, enforces the layer table and
+detects eager PyTorch imports. It also checks source/text whitespace. No
+framework module, test, example or training action is imported or run. Runtime
+and numerical validation require a later
+provisioned environment as described in [validation](validation.md).

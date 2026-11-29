@@ -1,0 +1,170 @@
+"""Joint PP/offload graph specifications; authored for later execution.
+
+The integration implementation is statically checked in the development
+environment. These tests contain no training/runtime installation mechanism.
+"""
+from types import SimpleNamespace
+import unittest
+
+from tierweave.core import CommunicationCall, ParallelMesh, validate_manifests
+from tierweave.core import Lane, Task, TaskGraph
+from tierweave.core import ParameterPlacement
+from tierweave.compiler import RankGraphDescription, describe_rank_graph, validate_joint_graphs
+from tierweave.training import plan_joint_communication
+from tierweave.training import PipelineGraphBuilder, StageCallbacks
+from tierweave.core import TensorSpec
+
+
+def pipeline_metadata(mesh, microbatches=3, rank=0):
+    communicator = SimpleNamespace(groups=SimpleNamespace(mesh=mesh, rank=rank))
+    builder = PipelineGraphBuilder(mesh, rank,
+        tuple(TensorSpec((2, 4), "float32") for _ in range(mesh.pp_degree - 1)), communicator)
+    return builder.build(microbatches, StageCallbacks(lambda *_: None, lambda *_: None),
+                         input_fn=lambda _: None, loss_grad_fn=lambda *_: None,
+                         synchronize_step=False)
+
+
+def registry(mesh):
+    groups = {group.name: group for group in mesh.groups()}
+    return tuple(ParameterPlacement(f"stage{stage}.weight", stage, f"dense_dp/{stage}",
+                                    groups[f"dense_dp/{stage}"].ranks[0], (4, 4), "float32")
+                 for stage in range(mesh.pp_degree))
+
+
+class JointScheduleTests(unittest.TestCase):
+    def test_all_modes_share_one_manifest_and_final_commit(self):
+        for stages in (1, 2, 4):
+            mesh = ParallelMesh(nodes=stages * 2, gpus_per_node=2, pp_degree=stages)
+            parameters = registry(mesh)
+            for statistics in (False, True):
+                plan = plan_joint_communication(mesh, pipeline_metadata(mesh), parameters,
+                    microbatches=3, parameter_order=tuple(p.key for p in reversed(parameters)),
+                    statistics=statistics)
+                validate_manifests(mesh.groups(), plan.manifests)
+                self.assertEqual(plan.communication_nodes[-1], "commit")
+                self.assertEqual(plan.commit_order, len(plan.communication_nodes) - 1)
+                self.assertEqual("statistics" in plan.update_orders, statistics)
+                for rank, manifest in plan.manifests.items():
+                    self.assertEqual(manifest[-1].order, plan.commit_order)
+                    self.assertEqual(manifest[-1].group, "world")
+                    self.assertEqual(manifest[-1].shape, (1,))
+                    for parameter in parameters:
+                        belongs = mesh.coordinates(rank)[1] == parameter.stage
+                        self.assertEqual(any(call.order == plan.update_orders[f"reduce/{parameter.key}"]
+                                             for call in manifest), belongs)
+
+    def test_late_stage_reduction_can_overlap_earlier_stage_drain(self):
+        mesh = ParallelMesh(6, 1, 3)
+        parameters = registry(mesh)
+        plan = plan_joint_communication(mesh, pipeline_metadata(mesh), parameters,
+            microbatches=3, parameter_order=tuple(p.key for p in reversed(parameters)))
+        self.assertLess(plan.update_orders["reduce/stage2.weight"], max(plan.pp_orders.values()))
+        for ordinal in plan.pp_orders.values():
+            self.assertLess(ordinal, plan.commit_order)
+
+    def test_publication_order_matches_optimizer_window_order(self):
+        mesh = ParallelMesh(4, 1, 2)
+        parameters = registry(mesh)
+        order = tuple(p.key for p in parameters)
+        plan = plan_joint_communication(mesh, pipeline_metadata(mesh), parameters,
+                                        microbatches=3, parameter_order=order)
+        self.assertLess(plan.update_orders[f"publish/{order[0]}"],
+                        plan.update_orders[f"publish/{order[1]}"])
+        self.assertIn(f"publish/{order[0]}", plan.global_dependencies[f"publish/{order[1]}"])
+
+    def test_registry_rejects_cross_stage_aliases_wrong_owner_and_missing_keys(self):
+        mesh = ParallelMesh(4, 1, 2)
+        metadata = pipeline_metadata(mesh)
+        bad = ParameterPlacement("shared", 0, "world", 0, (4, 4))
+        with self.assertRaisesRegex(ValueError, "spans pipeline stages"):
+            plan_joint_communication(mesh, metadata, (bad,), microbatches=3, parameter_order=("shared",))
+        wrong_owner = ParameterPlacement("weight", 0, "dense_dp/0", 1, (4, 4))
+        with self.assertRaisesRegex(ValueError, "group/owner"):
+            plan_joint_communication(mesh, metadata, (wrong_owner,), microbatches=3,
+                                     parameter_order=("weight",))
+        parameters = registry(mesh)
+        with self.assertRaisesRegex(ValueError, "every registry key"):
+            plan_joint_communication(mesh, metadata, parameters, microbatches=3,
+                                     parameter_order=(parameters[0].key,))
+        with self.assertRaisesRegex(ValueError, "globally unique"):
+            plan_joint_communication(mesh, metadata, (parameters[0], parameters[0]),
+                                     microbatches=3, parameter_order=(parameters[0].key,))
+
+    def test_pipeline_microbatch_metadata_and_fences_must_match(self):
+        mesh = ParallelMesh(2, 1, 2)
+        parameters = registry(mesh)
+        for count in (2, 7):
+            with self.subTest(microbatches=count), self.assertRaisesRegex(ValueError, "microbatch count"):
+                plan_joint_communication(mesh, pipeline_metadata(mesh), parameters,
+                                         microbatches=count, parameter_order=tuple(p.key for p in parameters))
+        metadata = pipeline_metadata(mesh)
+        changed = dict(metadata.manifests)
+        changed[0] = (*changed[0], CommunicationCall(999, "world", "all_reduce_sum", (1,), "float32"))
+        bad_metadata = SimpleNamespace(global_dependencies=metadata.global_dependencies,
+                                       global_communication=metadata.global_communication, manifests=changed)
+        with self.assertRaisesRegex(ValueError, "without its own step fence"):
+            plan_joint_communication(mesh, bad_metadata, parameters, microbatches=3,
+                                     parameter_order=tuple(p.key for p in parameters))
+
+    def test_full_graph_descriptions_match_declared_communication(self):
+        mesh = ParallelMesh(2, 1, 2)
+        parameters = registry(mesh)
+        joint = plan_joint_communication(mesh, pipeline_metadata(mesh), parameters,
+                                        microbatches=3, parameter_order=tuple(p.key for p in parameters))
+        descriptions = {}
+        for rank, manifest in joint.manifests.items():
+            graph = TaskGraph()
+            for call in manifest:
+                graph.add(Task(f"comm{call.order}", Lane.COMM, lambda _: None,
+                               communication_order=call.order))
+            descriptions[rank] = describe_rank_graph(graph)
+        validate_joint_graphs(mesh, descriptions, joint.manifests)
+        descriptions[0] = RankGraphDescription({}, {})
+        with self.assertRaisesRegex(ValueError, "differ from its declared manifest"):
+            validate_joint_graphs(mesh, descriptions, joint.manifests)
+
+    def test_real_compute_dependency_cycle_is_rejected(self):
+        mesh = ParallelMesh(2, 1, 2)
+        group = mesh.group_for_rank("pp", 0).name
+        manifests = {
+            0: (CommunicationCall(0, group, "send", (2,), "float32", peer=1),
+                CommunicationCall(1, group, "recv", (2,), "float32", peer=1)),
+            1: (CommunicationCall(0, group, "recv", (2,), "float32", peer=0),
+                CommunicationCall(1, group, "send", (2,), "float32", peer=0)),
+        }
+        descriptions = {
+            0: RankGraphDescription({"send": ("compute",), "compute": ("recv",), "recv": ()},
+                                    {"send": 0, "recv": 1}),
+            1: RankGraphDescription({"recv": (), "send": ("recv",)}, {"recv": 0, "send": 1}),
+        }
+        with self.assertRaisesRegex(ValueError, "dependency cycle"):
+            validate_joint_graphs(mesh, descriptions, manifests)
+
+    def test_joint_p2p_endpoints_require_the_same_global_ordinal(self):
+        mesh = ParallelMesh(2, 1, 2)
+        group = mesh.group_for_rank("pp", 0).name
+        manifests = {
+            0: (CommunicationCall(0, group, "send", (2,), "float32", peer=1),),
+            1: (CommunicationCall(1, group, "recv", (2,), "float32", peer=0),),
+        }
+        descriptions = {
+            0: RankGraphDescription({"send": ()}, {"send": 0}),
+            1: RankGraphDescription({"recv": ()}, {"recv": 1}),
+        }
+        with self.assertRaisesRegex(ValueError, "same joint ordinal"):
+            validate_joint_graphs(mesh, descriptions, manifests)
+
+    def test_parameter_metadata_is_immutable_and_validated(self):
+        shape = [4, 8]
+        parameter = ParameterPlacement("weight", 0, "dense_dp/0", 0, shape)
+        shape[0] = 99
+        self.assertEqual(parameter.shape, (4, 8))
+        for settings in ({"stage": True}, {"owner_rank": -1}, {"shape": (0, 4)}, {"dtype": "int64"}):
+            values = dict(key="weight", stage=0, group="dense_dp/0", owner_rank=0, shape=(4, 4))
+            values.update(settings)
+            with self.subTest(settings=settings), self.assertRaises((ValueError, TypeError)):
+                ParameterPlacement(**values)
+
+
+if __name__ == "__main__":
+    unittest.main()

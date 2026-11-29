@@ -1,0 +1,438 @@
+"""One training graph for resident/streamed parameters, PP, DP and CPU updates."""
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+import math
+from types import MappingProxyType
+from typing import Any, Callable, Mapping, Sequence
+
+from ..core.blocks import Invocation
+from ..core.communication import CommunicationCall
+from ..runtime.distributed import Communicator
+from ..core.graph import Lane, Task, TaskContext, TaskGraph
+from ..runtime.executor import Executor, ExecutionResult
+from ..runtime.weights import Residency
+from .state import ParameterStore
+from .lowering import FunctionalStageLowerer
+from .updates import UpdateGraphBuilder
+from ..core.tensors import TensorSpec
+from .pipeline import PipelineGraphBuilder, PipelineGraphPlan
+from ..core.parameters import ParameterPlacement
+from ..compiler.validation import describe_rank_graph, validate_joint_graphs
+from .joint_schedule import JointCommunicationPlan, plan_joint_communication
+
+
+def suggested_parameter_order(invocations: Sequence[Invocation]) -> tuple[str, ...]:
+    """Order parameters by their final contribution in a reverse chain backward.
+
+    For a shared parameter, the earliest forward use is its latest backward
+    use. Ordering by the last forward use would reduce it prematurely. Ties
+    preserve the model's deterministic parameter enumeration. Distributed
+    callers must derive the order from the same global invocation registry,
+    never independently reorder based on local runtime readiness.
+    """
+    first_use: dict[str, int] = {}
+    for index, invocation in enumerate(invocations):
+        for key in invocation.block.parameter_keys:
+            first_use.setdefault(key, index)
+    return tuple(sorted(first_use, key=lambda key: -first_use[key]))
+
+
+@dataclass(frozen=True)
+class Microbatch:
+    input: Any
+    target: Any = None
+
+
+@dataclass(frozen=True)
+class EngineConfig:
+    prefetch_depth: int = 2
+    optimizer_window: int = 2
+    check_finite: bool = True
+    max_grad_norm: float | None = None
+
+    def __post_init__(self) -> None:
+        if any(isinstance(value, bool) or not isinstance(value, int) or value < 1
+               for value in (self.prefetch_depth, self.optimizer_window)):
+            raise ValueError("Prefetch and optimizer windows must be positive integers")
+        if not isinstance(self.check_finite, bool):
+            raise TypeError("check_finite must be a bool")
+        if self.max_grad_norm is not None and (
+            isinstance(self.max_grad_norm, bool)
+            or not isinstance(self.max_grad_norm, (int, float))
+            or not math.isfinite(self.max_grad_norm) or self.max_grad_norm <= 0
+        ):
+            raise ValueError("Gradient norm bound must be finite and positive")
+
+
+@dataclass(frozen=True)
+class PipelineConfig:
+    """Global metadata shared by every rank; model modules remain stage-local.
+
+    The registry contains every unique parameter, its one pipeline stage,
+    actual replica group and complete-unit owner. Boundary shapes describe one
+    local microbatch. Cross-stage shared parameter replication is rejected.
+    """
+
+    boundaries: tuple[TensorSpec, ...]
+    parameters: tuple[ParameterPlacement, ...]
+    gradient_boundaries: tuple[TensorSpec, ...] | None = None
+
+    def __post_init__(self) -> None:
+        boundaries = tuple(self.boundaries)
+        parameters = tuple(self.parameters)
+        gradients = tuple(self.gradient_boundaries) if self.gradient_boundaries is not None else boundaries
+        if any(not isinstance(spec, TensorSpec) for spec in (*boundaries, *gradients)):
+            raise TypeError("Pipeline boundaries must be TensorSpec values")
+        if not parameters or any(not isinstance(spec, ParameterPlacement) for spec in parameters):
+            raise ValueError("Pipeline parameters require a nonempty ParameterPlacement registry")
+        if len({spec.key for spec in parameters}) != len(parameters):
+            raise ValueError("Parameter registry keys must be unique across pipeline stages")
+        if len(gradients) != len(boundaries) or any(a.shape != g.shape for a, g in zip(boundaries, gradients)):
+            raise ValueError("Activation and gradient boundary shapes must match")
+        if any(a.dtype != g.dtype for a, g in zip(boundaries, gradients)):
+            raise ValueError(
+                "Functional stages produce input gradients in the activation dtype; "
+                "different wire dtypes require a custom StageGraphLowerer with explicit casts"
+            )
+        object.__setattr__(self, "boundaries", boundaries)
+        object.__setattr__(self, "parameters", parameters)
+        object.__setattr__(self, "gradient_boundaries", gradients)
+
+
+@dataclass(frozen=True)
+class CompiledStep:
+    graph: TaskGraph
+    result_id: str
+    manifest: tuple[CommunicationCall, ...]
+    pipeline_plan: PipelineGraphPlan | None = None
+    joint_plan: JointCommunicationPlan | None = None
+    certificate: tuple[Any, ...] = ()
+
+
+@dataclass(frozen=True)
+class StepResult:
+    version: int
+    # Sum of this rank's loss_fn outputs multiplied by the supplied loss_scale.
+    local_loss: float
+    execution: ExecutionResult
+
+
+class TrainingEngine:
+    """A usable reference engine, with no model-size or architecture defaults.
+
+    ``loss_fn(output, target)`` returns one scalar. ``loss_scale`` is explicit:
+    for token-sum loss, pass 1/global_valid_tokens; reductions use SUM. Never
+    divide expert gradients by their smaller replication group a second time.
+
+    Distributed runs provide a global ``parameter_order`` (including keys not
+    resident on this rank), and a group name for every local parameter. All
+    participants must agree on that order and ownership. Pass an explicit
+    world-sized Gloo control group to the first distributed ``train_step``;
+    the engine certifies the combined rank graphs before issuing training work.
+    A parameter is one complete optimizer unit, including batched matrices.
+
+    FunctionalBlock recomputes each invocation in backward, so streaming really
+    releases weights between forward and backward. It is deliberately a pure,
+    single-Tensor block adapter, not a tracer for arbitrary Python models.
+    """
+
+    def __init__(
+        self, store: ParameterStore, invocations: Sequence[Invocation], executor: Executor,
+        *, config: EngineConfig = EngineConfig(), communicator: Communicator | None = None,
+        parameter_groups: Mapping[str, str] | None = None,
+        parameter_order: Sequence[str] | None = None,
+        pipeline: PipelineConfig | None = None,
+    ) -> None:
+        if not invocations or len({call.id for call in invocations}) != len(invocations):
+            raise ValueError("Invocations must have unique ids and cannot be empty")
+        referenced = {key for call in invocations for key in call.block.parameter_keys}
+        if not referenced:
+            raise ValueError("TrainingEngine needs at least one registered trainable parameter")
+        if referenced != set(store.entries):
+            raise ValueError("Store keys must exactly match the invocations' unique parameter keys")
+        self.store = store
+        self.invocations = tuple(invocations)
+        self.executor = executor
+        self.config = config
+        self.communicator = communicator
+        self.pipeline = pipeline
+        if pipeline is not None:
+            if communicator is None:
+                raise ValueError("Pipeline execution requires an explicit communicator")
+            if parameter_order is None:
+                parameter_order = tuple(spec.key for spec in pipeline.parameters)
+            if parameter_groups is None:
+                parameter_groups = {spec.key: spec.group for spec in pipeline.parameters if spec.key in store.entries}
+        elif communicator is not None and getattr(communicator.groups, "mesh", None) is not None:
+            if communicator.groups.mesh.pp_degree != 1:
+                raise ValueError("A multi-stage mesh requires PipelineConfig for integrated scheduling")
+        self.parameter_groups = MappingProxyType(dict(parameter_groups or {}))
+        if communicator is not None and parameter_order is None:
+            raise ValueError("Distributed execution requires a globally agreed parameter_order")
+        self.parameter_order = (
+            tuple(parameter_order) if parameter_order is not None
+            else suggested_parameter_order(self.invocations)
+        )
+        if len(set(self.parameter_order)) != len(self.parameter_order) or referenced - set(self.parameter_order):
+            raise ValueError("Global parameter order must contain unique keys and every local parameter")
+        self.keys = tuple(key for key in self.parameter_order if key in store.entries)
+        for key in self.keys:
+            spec = store.entries[key].spec
+            if communicator is None:
+                if spec.owner_rank != store.rank:
+                    raise ValueError("Remote optimizer owners require a communicator")
+            else:
+                if key not in self.parameter_groups:
+                    raise ValueError(f"Missing reduction/publication group for {key}")
+                group, _ = communicator.groups.resolve(self.parameter_groups[key])
+                if spec.owner_rank not in group.ranks or store.rank not in group.ranks:
+                    raise ValueError("Owner and replica must both belong to the parameter group")
+        versions = {entry.version for entry in store.entries.values()}
+        if len(versions) != 1:
+            raise ValueError("All local parameters must start at the same committed version")
+        self.version = next(iter(versions))
+        self._failed = False
+        self._running = False
+        self._validated_manifest: tuple[CommunicationCall, ...] | None = None
+        self._validated_graph: Any = None
+        self._validated_certificate: tuple[Any, ...] | None = None
+        if pipeline is not None:
+            self._validate_pipeline_registry()
+        self._validate_staging_budget()
+
+    def _validate_staging_budget(self) -> None:
+        entries = self.store.entries
+        max_weights = max(sum(
+            entries[key].backing.numel() * entries[key].backing.element_size()
+            for key in call.block.parameter_keys
+            if entries[key].spec.residency is Residency.STREAMED
+        ) for call in self.invocations)
+        max_update = max((
+            2 * sum(state.numel() * state.element_size() for state in entry.optimizer_state.values())
+            + entry.gradient.numel() * 4
+            + 2 * entry.backing.numel() * entry.backing.element_size()
+            for entry in entries.values()
+        ), default=0)
+        # Conservative upper bound, since input/output staging can briefly
+        # coexist until their CPU cleanup events execute.
+        needed = self.config.prefetch_depth * max_weights + self.config.optimizer_window * max_update
+        if self.store.pool.capacity_bytes < needed:
+            raise ValueError(f"Pinned staging budget requires at least {needed} bytes for these windows")
+
+    def _validate_pipeline_registry(self) -> None:
+        assert self.pipeline is not None and self.communicator is not None
+        mesh = self.communicator.groups.mesh
+        if self.communicator.groups.rank != self.store.rank:
+            raise ValueError("Store and communicator global ranks differ")
+        _, stage, _ = mesh.coordinates(self.store.rank)
+        if len(self.pipeline.boundaries) != mesh.pp_degree - 1:
+            raise ValueError("Boundary count must equal PP degree minus one")
+        groups = {spec.name: spec for spec in mesh.groups()}
+        expected = set()
+        for placement in self.pipeline.parameters:
+            group = groups.get(placement.group)
+            if group is None or placement.owner_rank not in group.ranks:
+                raise ValueError(f"Invalid replica group or owner for {placement.key}")
+            if placement.stage >= mesh.pp_degree or any(mesh.coordinates(rank)[1] != placement.stage for rank in group.ranks):
+                raise ValueError(f"Parameter {placement.key} spans pipeline stages")
+            if self.store.rank not in group.ranks:
+                continue
+            expected.add(placement.key)
+            if placement.stage != stage or placement.key not in self.store.entries:
+                raise ValueError(f"Missing local parameter {placement.key} for its assigned stage")
+            entry = self.store.entries[placement.key]
+            if (tuple(entry.backing.shape) != placement.shape or entry.spec.dtype != placement.dtype
+                    or entry.spec.owner_rank != placement.owner_rank
+                    or self.parameter_groups[placement.key] != placement.group):
+                raise ValueError(f"Local parameter metadata differs from the registry: {placement.key}")
+        if expected != set(self.store.entries):
+            raise ValueError("Local store must contain exactly this rank's registered parameter replicas")
+        if set(self.parameter_order) != {spec.key for spec in self.pipeline.parameters}:
+            raise ValueError("Parameter order must cover the global pipeline registry exactly")
+
+    def compile_step(
+        self, batches: Sequence[Microbatch], loss_fn: Callable[[Any, Any], Any] | None,
+        *, loss_scale: float = 1.0,
+    ) -> CompiledStep:
+        """Compile one integrated DAG; no tensor kernels or communication run."""
+        if (not batches or isinstance(loss_scale, bool) or not isinstance(loss_scale, (int, float))
+                or not math.isfinite(loss_scale) or loss_scale <= 0):
+            raise ValueError("Nonempty microbatches and a positive finite loss_scale are required")
+        if self._failed:
+            raise RuntimeError("Engine failed; recreate it and restore a drained checkpoint")
+        stage = 0
+        stages = 1
+        if self.pipeline is not None:
+            mesh = self.communicator.groups.mesh
+            _, stage, _ = mesh.coordinates(self.store.rank)
+            stages = mesh.pp_degree
+        if stage == stages - 1 and not callable(loss_fn):
+            raise ValueError("The last stage requires loss_fn")
+        if stage != stages - 1 and loss_fn is not None:
+            raise ValueError("Only the last pipeline stage may define loss_fn")
+        version = self.version
+        prefix = f"step{version}"
+        lowerer = FunctionalStageLowerer(
+            self.store, self.invocations, batches, version=version,
+            prefetch_depth=self.config.prefetch_depth, loss_fn=loss_fn, loss_scale=loss_scale,
+        )
+        pipeline_plan = None
+        joint_plan = None
+        certificate: tuple[Any, ...] = ()
+        if self.pipeline is None:
+            graph = TaskGraph()
+            lowerer.setup(graph)
+            previous = lowerer.begin_id
+            input_ready = lowerer.begin_id
+            for microbatch in range(len(batches)):
+                input_id = f"{prefix}/mb{microbatch}/input"
+                forward_id = f"{prefix}/mb{microbatch}/forward"
+                gradient_id = f"{prefix}/mb{microbatch}/output_gradient"
+                backward_id = f"{prefix}/mb{microbatch}/backward"
+                lowerer.input(graph, input_id, microbatch, (input_ready,))
+                lowerer.forward(graph, forward_id, microbatch, input_id, (input_id, previous))
+                lowerer.loss_gradient(graph, gradient_id, microbatch, forward_id)
+                lowerer.backward(graph, backward_id, microbatch, gradient_id, (forward_id, gradient_id))
+                previous = backward_id
+                input_ready = lowerer.first_forward_ids[microbatch]
+            communication_orders = None
+        else:
+            builder = PipelineGraphBuilder(
+                mesh, self.store.rank, self.pipeline.boundaries, self.communicator,
+                gradient_boundaries=self.pipeline.gradient_boundaries,
+            )
+            pipeline_plan = builder.build(len(batches), lowerer=lowerer, synchronize_step=False)
+            joint_plan = plan_joint_communication(
+                mesh, pipeline_plan, self.pipeline.parameters, microbatches=len(batches),
+                parameter_order=self.parameter_order,
+                statistics=self.config.check_finite or self.config.max_grad_norm is not None,
+            )
+            graph = TaskGraph()
+            for task in pipeline_plan.graph.tasks.values():
+                if task.communication_order is not None:
+                    task = replace(task, communication_order=joint_plan.pp_orders[task.communication_order])
+                graph.add(task)
+            communication_orders = joint_plan.update_orders
+            certificate = (
+                mesh, self.pipeline, self.parameter_order, len(batches),
+                self.config.check_finite, self.config.max_grad_norm,
+            )
+        updates = UpdateGraphBuilder(
+            self.store, self.keys, self.parameter_order, self.config, self.communicator,
+            self.parameter_groups, version, prefix=prefix, communication_orders=communication_orders,
+        ).build(graph, begin_id=lowerer.begin_id, last_backward=lowerer.last_backward,
+                reader_releases=lowerer.reader_releases)
+        final_dependencies = (*updates.commits, *updates.cleanup, *lowerer.cleanup)
+        manifest = updates.manifest
+        if pipeline_plan is not None and joint_plan is not None:
+            final_dependencies += (pipeline_plan.completion_id,)
+            fence_id = f"{prefix}/commit_fence"
+
+            def commit_fence(ctx: TaskContext) -> Any:
+                torch = ctx.backend.torch
+                ready = torch.ones((1,), dtype=torch.float32, device=self.store.device)
+                return self.communicator.all_reduce(ctx, ready, group="world")
+
+            graph.add(Task(fence_id, Lane.COMM, commit_fence,
+                           tuple(dict.fromkeys(final_dependencies)), communication_order=joint_plan.commit_order))
+            final_dependencies = (fence_id,)
+            pp_calls = tuple(replace(call, order=joint_plan.pp_orders[call.order])
+                             for call in pipeline_plan.manifests[self.store.rank])
+            manifest = tuple(sorted((*pp_calls, *updates.manifest,
+                CommunicationCall(joint_plan.commit_order, "world", "all_reduce_sum", (1,), "float32")),
+                key=lambda call: call.order))
+            if manifest != joint_plan.manifests[self.store.rank]:
+                raise ValueError("Lowered communication differs from the global joint plan")
+
+        def summarize(ctx: TaskContext) -> float:
+            if self.store.pool.used_bytes or any(entry.active_leases for entry in self.store.entries.values()):
+                raise RuntimeError("Step ended with outstanding parameter or staging leases")
+            if any(entry.version != version + 1 for entry in self.store.entries.values()):
+                raise RuntimeError("Step ended before every local parameter publication committed")
+            return sum(float(ctx.get(source).item()) for source in lowerer.loss_copies)
+
+        result_id = f"{prefix}/result"
+        graph.add(Task(result_id, Lane.CPU, summarize,
+                       tuple(dict.fromkeys((*final_dependencies, *lowerer.loss_copies)))))
+        graph.validate()
+        return CompiledStep(graph, result_id, tuple(sorted(manifest, key=lambda call: call.order)),
+                            pipeline_plan, joint_plan, certificate)
+
+    def _graph_signature(self, plan: CompiledStep) -> Any:
+        """Ignore only the advancing step prefix, never changes to graph edges."""
+        description = describe_rank_graph(plan.graph)
+        old_prefix = f"step{self.version}/"
+
+        def canonical(value: Any) -> Any:
+            if isinstance(value, str):
+                return "step/" + value[len(old_prefix):] if value.startswith(old_prefix) else value
+            if isinstance(value, dict):
+                return {canonical(key): canonical(item) for key, item in value.items()}
+            if isinstance(value, (tuple, list)):
+                return tuple(canonical(item) for item in value)
+            return value
+
+        return canonical((dict(description.dependencies), dict(description.communication_tasks)))
+
+    def _certify_pipeline(self, plan: CompiledStep, control_group: Any) -> None:
+        """One Gloo setup exchange certifies the actual combined rank graphs."""
+        import torch.distributed as dist
+
+        mesh = self.communicator.groups.mesh
+        if str(dist.get_backend(control_group)).lower() != "gloo" or dist.get_world_size(control_group) != mesh.world_size:
+            raise ValueError("Pipeline certification requires a world-sized Gloo control group")
+        packet = (self.store.rank, self.version, plan.certificate, plan.manifest, describe_rank_graph(plan.graph))
+        packets: list[Any] = [None] * mesh.world_size
+        dist.all_gather_object(packets, packet, group=control_group)
+        if {item[0] for item in packets} != set(range(mesh.world_size)):
+            raise ValueError("Pipeline certification did not receive every rank")
+        if any(item[1] != self.version or item[2] != plan.certificate for item in packets):
+            raise ValueError("Ranks disagree on pipeline metadata, versions or gradient policy")
+        validate_joint_graphs(mesh, {item[0]: item[4] for item in packets},
+                             {item[0]: item[3] for item in packets})
+
+    def train_step(
+        self, batches: Sequence[Microbatch], loss_fn: Callable[[Any, Any], Any] | None,
+        *, loss_scale: float = 1.0, control_group: Any = None,
+    ) -> StepResult:
+        """Execute one step; the first distributed call needs a control group.
+
+        The immutable communication manifest is certified once, outside the
+        steady-state path. Later plans must match it exactly. Changing topology,
+        ownership, or signatures requires rebuilding/revalidating the engine
+        collectively, rather than one rank silently entering a new preflight.
+        """
+        if self._running:
+            raise RuntimeError("TrainingEngine is not reentrant")
+        self._running = True
+        try:
+            plan = self.compile_step(batches, loss_fn, loss_scale=loss_scale)
+            if self.communicator is not None:
+                if self._validated_manifest is None:
+                    if control_group is None:
+                        raise ValueError("First distributed train_step requires a Gloo control_group for plan preflight")
+                    if plan.joint_plan is not None:
+                        self._certify_pipeline(plan, control_group)
+                        self._validated_graph = self._graph_signature(plan)
+                        self._validated_certificate = plan.certificate
+                    else:
+                        self.communicator.groups.preflight(plan.manifest, control_group=control_group)
+                    self._validated_manifest = plan.manifest
+                elif plan.manifest != self._validated_manifest:
+                    raise RuntimeError(
+                        "Communication manifest changed after preflight; rebuild and validate "
+                        "the engine collectively before issuing more distributed work"
+                    )
+                if plan.joint_plan is not None and (
+                    plan.certificate != self._validated_certificate or self._graph_signature(plan) != self._validated_graph
+                ):
+                    raise RuntimeError("Certified pipeline graph changed; rebuild and certify collectively")
+            execution = self.executor.run(plan.graph, outputs=(plan.result_id,))
+            self.version += 1
+            return StepResult(self.version, execution.outputs[plan.result_id], execution)
+        except BaseException:
+            self._failed = True
+            raise
+        finally:
+            self._running = False

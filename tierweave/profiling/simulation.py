@@ -1,0 +1,89 @@
+"""Deterministic, dependency-aware list scheduling. No numerical kernels run."""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Mapping
+
+from ..core.graph import Lane, TaskGraph
+
+
+@dataclass(frozen=True)
+class SimulatedSpan:
+    task_id: str
+    lane: Lane
+    start: float
+    end: float
+
+
+@dataclass(frozen=True)
+class Simulation:
+    spans: tuple[SimulatedSpan, ...]
+    makespan: float
+
+
+def simulate(graph: TaskGraph, capacities: Mapping[str, int] | None = None) -> Simulation:
+    """Single server per lane, shared capacities, critical-path-first priority.
+
+    Durations must come from profiling or explicit estimates. This is a resource
+    model, not a throughput prediction: bandwidth interference is represented by
+    shared resource claims, and must be calibrated on the target machine.
+    """
+    graph = graph.copy()
+    graph.validate()
+    capacities = dict(capacities or {})
+    for name, value in capacities.items():
+        if (not isinstance(name, str) or not name or isinstance(value, bool) or
+                not isinstance(value, int) or value <= 0):
+            raise ValueError("Resource capacities require nonempty names and positive integers")
+    for task in graph.tasks.values():
+        for key, amount in task.resources.items():
+            if key not in capacities or amount > capacities[key]:
+                raise ValueError(f"Insufficient capacity for {key} in {task.id}")
+    scores = graph.critical_paths()
+    dependencies = graph.effective_dependencies()
+    pending = set(graph.tasks)
+    finished: set[str] = set()
+    running: dict[str, SimulatedSpan] = {}
+    occupied: set[Lane] = set()
+    used = {key: 0 for key in capacities}
+    comm = graph.communication_sequence()
+    next_comm = 0
+    now = 0.0
+    spans: list[SimulatedSpan] = []
+    while pending or running:
+        for key, span in list(running.items()):
+            if span.end <= now:
+                finished.add(key)
+                occupied.remove(span.lane)
+                for resource, amount in graph.tasks[key].resources.items():
+                    used[resource] -= amount
+                del running[key]
+        launched = False
+        for key in sorted(pending, key=lambda x: (-graph.tasks[x].priority, -scores[x], x)):
+            task = graph.tasks[key]
+            if not set(dependencies[key]) <= finished or task.lane in occupied:
+                continue
+            if task.communication_order is not None and comm[next_comm] != key:
+                continue
+            if any(used[resource] + amount > capacities[resource]
+                   for resource, amount in task.resources.items()):
+                continue
+            end = now + task.estimated_seconds
+            if not math.isfinite(end):
+                raise ValueError("Simulation time overflow")
+            span = SimulatedSpan(key, task.lane, now, end)
+            spans.append(span)
+            running[key] = span
+            pending.remove(key)
+            occupied.add(task.lane)
+            for resource, amount in task.resources.items():
+                used[resource] += amount
+            if task.communication_order is not None:
+                next_comm += 1
+            launched = True
+        if running:
+            now = min(span.end for span in running.values())
+        elif pending and not launched:
+            raise ValueError("Schedule is infeasible")
+    return Simulation(tuple(spans), now)

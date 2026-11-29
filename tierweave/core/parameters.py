@@ -1,0 +1,43 @@
+"""Immutable parameter placement metadata, independent of tensor storage."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+def _integer(value: int, name: str, *, positive: bool = False) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < int(positive):
+        raise ValueError(f"{name} must be a {'positive' if positive else 'nonnegative'} integer")
+
+
+@dataclass(frozen=True)
+class ParameterPlacement:
+    """Globally agreed identity, stage, actual replica group and optimizer owner.
+
+    Every rank receives the entire registry, including parameters absent from
+    its local store. ``shape`` describes the complete local optimization unit;
+    it is never implicitly split by a communication bucket. Different expert
+    shards have different keys. Shared aliases use one key within one stage.
+    """
+
+    key: str
+    stage: int
+    group: str
+    owner_rank: int
+    shape: tuple[int, ...]
+    dtype: str = "bfloat16"
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.key, str) or not self.key:
+            raise ValueError("Parameter key must be a nonempty string")
+        if not isinstance(self.group, str) or not self.group:
+            raise ValueError("Parameter group must be a nonempty string")
+        _integer(self.stage, "stage")
+        _integer(self.owner_rank, "owner rank")
+        if isinstance(self.shape, (str, bytes)):
+            raise ValueError("Parameter shape must be a dimension sequence")
+        shape = tuple(self.shape)
+        for dimension in shape:
+            _integer(dimension, "parameter dimension", positive=True)
+        if self.dtype not in {"float16", "bfloat16", "float32"}:
+            raise ValueError("Parameter dtype must match a supported compute-weight dtype")
+        object.__setattr__(self, "shape", shape)

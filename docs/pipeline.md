@@ -1,0 +1,261 @@
+# Pipeline graph runtime
+
+The 1F1B schedule, pipeline graph builder, stage lowerer and joint PP/update
+planner belong to `tierweave.training`. They encode backward and update
+semantics. Generic dependency ordering and rank-graph certification belong to
+`tierweave.compiler`; tensor/mesh contracts belong to `core`, and process
+groups and communication execution belong to `runtime`.
+
+`PipelineGraphBuilder` lowers a synchronous, non-interleaved 1F1B schedule to an
+executable rank-local `TaskGraph`. It handles warmup, steady state, drain,
+activation sends/receives, backward-gradient sends/receives, and a step-version
+fence. It uses the same `Executor`, `TorchBackend`, and `Communicator` as the
+offload engine. Importing or compiling these plans does not require PyTorch.
+
+The compiler supports both explicit runtime callbacks and **compile-time stage
+lowering**. The latter expands stage-local input copies, resident/streamed weight
+loads, recomputation, gradients and releases into the same task graph as PP
+transfers. An enclosing training compiler attaches optimizer reduction, update
+and publication nodes to that graph. There is no nested executor or separate
+stage-local step boundary.
+
+It does not automatically trace or partition an arbitrary PyTorch module, infer
+boundary shapes, or synthesize an expert router. Those remain explicit model
+and placement descriptions.
+
+## Integrated training engine
+
+`TrainingEngine` accepts `PipelineConfig` to combine stage-local functional
+blocks, resident/streamed weights, PP transfers, owner updates and publication.
+Each rank supplies only its local store and invocations, together with the same
+global parameter registry and boundary specifications:
+
+```python
+from tierweave.core import ParameterPlacement, TensorSpec
+from tierweave.training import EngineConfig, Microbatch, PipelineConfig, TrainingEngine
+
+# All ranks construct the same tuples from the model/placement description.
+# Each ParameterPlacement(key, stage, group, owner_rank, shape, dtype) describes
+# one complete optimization unit, its actual replica group and global owner.
+pipeline = PipelineConfig(
+    boundaries=global_activation_specs,      # tuple[TensorSpec, ...], PP - 1 entries
+    gradient_boundaries=global_gradient_specs,
+    parameters=global_parameter_registry,   # tuple[ParameterPlacement, ...]
+)
+engine = TrainingEngine(
+    local_store, local_invocations, executor,
+    communicator=communicator,
+    pipeline=pipeline,
+    config=EngineConfig(prefetch_depth=2, optimizer_window=2, max_grad_norm=1.0),
+)
+result = engine.train_step(
+    local_microbatches,                     # sequence[Microbatch]
+    last_stage_loss_fn_or_none,
+    loss_scale=global_loss_scale,
+    control_group=gloo_world_group,
+)
+```
+
+Only the first stage supplies `Microbatch.input`; other stages may use `None`.
+Only the last stage supplies targets and a scalar `loss_fn`. Thus an intermediate
+stage can use `Microbatch(None, None)` placeholders with the globally agreed
+microbatch count. All ranks use the same parameter order, defaulting to registry
+order. Parameters shared by several local invocations have one registry key;
+cross-stage shared parameters require a separate synchronization design and are
+rejected by this adapter.
+
+The functional engine uses matching activation/gradient shapes and dtypes at
+each boundary. Unlike custom stage callbacks, it does not implicitly cast a
+gradient to a different wire dtype; an adapter that changes communication dtype
+must emit that conversion explicitly.
+
+The engine calls `FunctionalStageLowerer` during compilation and appends the
+shared optimizer compiler's tasks. It assigns one communication order across PP,
+parameter reductions, optional global gradient statistics, publications and the
+final commit fence. Before the first distributed run, its Gloo preflight checks
+the global configuration, manifests and fully lowered cross-rank dependency
+graph. One executor submits the resulting graph. Compilation does not constitute
+a numerical or performance validation of that graph.
+
+For inspection without execution, `engine.compile_step(...)` returns a
+`CompiledStep` with `graph`, `manifest`, `pipeline_plan`, `joint_plan` and a global
+configuration `certificate`. The `pipeline_plan` retains its PP compilation
+metadata; use `CompiledStep.graph` and `manifest` for the complete reordered
+training step, including offload updates and the version-commit fence.
+
+## Stage adapter contract
+
+```python
+from tierweave.core import TensorSpec
+from tierweave.training import PipelineGraphBuilder, StageCallbacks
+
+builder = PipelineGraphBuilder(
+    mesh, rank,
+    boundaries=[TensorSpec((batch, hidden_a), "bfloat16"),
+                TensorSpec((batch, hidden_b), "bfloat16")],
+    gradient_boundaries=[TensorSpec((batch, hidden_a), "float32"),
+                         TensorSpec((batch, hidden_b), "float32")],
+    communicator=communicator,
+)
+plan = builder.build(
+    microbatches,
+    StageCallbacks(forward=stage_forward, backward=stage_backward),
+    input_fn=lambda microbatch: device_inputs[microbatch],
+    loss_grad_fn=last_stage_loss_gradient,
+)
+groups.preflight(plan.manifests[rank], control_group=gloo_control_group)
+executor.run(plan.graph, outputs=(plan.completion_id,))
+```
+
+Every rank supplies the same mesh, boundary specifications, microbatch count,
+and synchronization settings. Boundary shapes may differ between stages;
+forward and backward dtypes can differ, but the corresponding shapes must agree.
+Each payload is a single contiguous floating-point tensor. The model adapter
+must make its returned boundary tensors conform to those specifications.
+
+The first stage's `input_fn(microbatch)` runs on the H2D lane. It returns the
+tensor that forward consumes; pinned input backing must remain unmodified until
+the transfer completes. The last stage's `loss_grad_fn(ctx, microbatch, output)`
+returns the normalized derivative with respect to the last stage output. No
+global-batch or token normalization is inferred by the builder.
+
+`forward(ctx, microbatch, input)` returns an activation. The adapter retains any
+autograd or recomputation record keyed by microbatch. `backward(ctx, microbatch,
+output_gradient)` returns an input gradient and retires that record. All calls
+use one parameter version per step. Callbacks enqueue CUDA work on the current
+task stream; they must not perform hidden distributed communication or optimizer
+updates. For model blocks requiring expert routing, explicit EP operations must
+be lowered into the schedule with agreed global communication order.
+
+## Compile-time offload lowering
+
+The integrated path passes a `StageGraphLowerer` instead of callbacks:
+
+```python
+plan = builder.build(
+    microbatches,
+    lowerer=stage_lowerer,
+    synchronize_step=False,  # enclosing compiler supplies the update/version fence
+)
+# The enclosing compiler appends optimizer/commit work to plan.graph, assigns
+# the joint communication order, and preflights that complete plan before run.
+```
+
+The lowerer implements these graph-construction methods:
+
+| Method | Required emitted result |
+| --- | --- |
+| `setup(graph)` | Local initialization tasks, once per graph |
+| `input(graph, task_id, microbatch, dependencies)` | Raw input Tensor at `task_id` |
+| `forward(graph, task_id, microbatch, input_id, dependencies)` | Stage output Tensor at `task_id` |
+| `backward(graph, task_id, microbatch, gradient_id, dependencies)` | Stage input-gradient Tensor at `task_id` |
+| `loss_gradient(graph, task_id, microbatch, output_id)` | Normalized output-gradient Tensor at `task_id` |
+
+These methods run during compilation. They add actual H2D, compute, D2H and CPU
+tasks; they must not execute kernels or recursively run an executor. Each public
+result transitively preserves the provided entry dependencies, including local
+1F1B order. The builder validates that contract before execution. Prefetch tasks
+may be ready before stage inputs arrive, while the kernels consuming those
+weights still wait for both the activation and the weight-copy event.
+
+`backward` can return a CPU retirement task ID. It completes only after old
+weight leases and saved activation records have been released. The builder adds
+that retirement dependency to activation and gradient window gates, and exposes
+the mapping as `plan.retirement_ids`. This matters because backward kernel
+completion alone need not imply that asynchronous CPU cleanup has run.
+
+Callback and lowerer paths are mutually exclusive. When a lowerer is supplied,
+separate `input_fn` and `loss_grad_fn` hooks are rejected because the lowerer owns
+those nodes. Lowerers cannot inject unplanned COMM tasks. The enclosing compiler
+must add any additional collectives together with global ordering and manifest
+entries, rather than letting a local adapter issue them opportunistically.
+
+## Why communication does not circularly wait
+
+The compiler first builds a **global logical graph** in which a transfer is one
+matched send/receive event. It contains local 1F1B order, forward dependencies,
+backward dependencies, and receive-window gates. A deterministic topological
+order assigns transfer identifiers before projection to each rank.
+
+The rank-local graphs use those identifiers as their `communication_order`.
+The executor orders COMM tasks on one communication stream and inserts event
+dependencies between them. Because those extra edges follow the global DAG's
+topological order, the local projection cannot introduce a cycle among matching
+PP operations. The regression suite includes checks that merge rank-local
+sends/receives for both short and long microbatch schedules.
+
+`ProcessGroups.create(warmup=True)` initializes the process-group communicators
+at setup. This allows later `batch_isend_irecv` calls by the two ranks participating
+in a boundary exchange without relying on first-use collective participation by
+every member of a larger PP group. Every peer/root is a **global** rank. The
+separate Gloo manifest preflight checks signatures, shapes, dtypes and peer order
+before executing the graph. It is a setup/plan-change operation, not a
+per-microbatch synchronization.
+
+The runtime can overlap a stage's next compute operation with an earlier
+activation send when the dependencies allow it. It does not assume that NIC,
+PCIe or compute resources provide perfect physical overlap. CUDA/NCCL behavior
+and end-to-end performance still need validation on the target hardware.
+
+## Buffer lifetime and parameter-version safety
+
+CUDA dependencies normally use stream events without blocking the host. That
+alone does not bound memory: a host can allocate many future receive buffers
+before their stream waits complete. The compiler therefore adds **CPU completion
+gates** before reusing each stage's activation window. A gate becomes ready only
+after the preceding microbatch in that slot has actually completed backward and,
+on the lowerer path, its explicit CPU retirement has completed.
+Gradient receives use a bounded two-window scheme. This permits useful prefetch
+while preventing arbitrary allocation ahead of device execution.
+
+Completion handles retain transfer buffers through actual device completion.
+The executor retires outputs after all consumers are submitted. The final fence
+depends on the last local backward, explicit CPU retirements and final ordered
+COMM operation; it does not depend directly on every earlier receive, which
+would keep all activations alive until the end of the step. Retirement tasks
+should return lightweight completion values rather than saved activation records.
+
+By default a scalar world all-reduce follows local compute and transfer work.
+A CPU completion gate then waits for its actual completion. `plan.completion_id`
+is therefore the boundary for an external synchronous optimizer. Disable
+`synchronize_step` only when an equivalent all-stage clipping/version-commit
+fence is provided elsewhere. Shared parameters across stages need explicit
+gradient ownership/reduction and weight publication in that external update
+plan; the PP builder does not infer those relationships.
+
+## Extending the compiler
+
+`PipelineGraphPlan` exposes `forward_ids`, `backward_ids`, `input_ids`, `grad_ids`,
+`output_ids`, `retirement_ids`, `completion_id`, per-rank communication `manifests`, the merged
+`global_dependencies`, and its `global_communication` order. A stage compiler can
+use the `StageGraphLowerer` protocol to emit a forward/backward subgraph directly,
+preserving original entry/exit dependencies and buffer-lifetime gates. The
+`global_dependencies` metadata describes the abstract PP graph; actual lowered
+rank-local graphs also contain residency and cleanup dependencies. Joint global
+cycle validation must include those lowered dependencies.
+Adding distributed operations requires recompiling the **global** communication
+order and manifests; inserting rank-local collectives opportunistically is unsafe.
+
+## Executable example and validation status
+
+In an existing environment with PyTorch, from the repository root:
+
+```sh
+torchrun --standalone --nproc-per-node=2 -m examples.train_pipeline --device cpu --verify
+torchrun --standalone --nproc-per-node=2 -m examples.train_pipeline --device cuda --verify
+```
+
+The example uses different linear-layer widths at adjacent boundaries, saves
+autograd contexts per microbatch, accumulates gradients, executes a version-fenced
+SGD update, and optionally compares the first update with a serial CPU reference.
+One rank owns one stage; the mesh's one-GPU nodes are logical for this demo and
+can be on the same physical host. This demonstrates PP independently of the
+offload store. It downloads and installs nothing.
+
+The development machine has no PyTorch/CUDA training environment. Regression
+tests cover graph cycles, matching peer order, buffer-window retirement,
+compile-time lowering contracts, boundary metadata, and a single-stage callback
+run through the standard-library backend. For the current package refactor, only the AST-based
+`python3 scripts/check_structure.py` validation is used; these tests and
+examples have **not** been executed. Numerical equivalence and CUDA overlap
+remain to be validated in the target environment.

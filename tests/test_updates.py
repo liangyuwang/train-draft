@@ -1,0 +1,157 @@
+"""Shared update-graph contracts; no tensor runtime is needed to compile them.
+
+These test definitions were added during a source-only implementation pass.
+They are intended to run later in the validation environment.
+"""
+from types import SimpleNamespace
+import unittest
+
+from tierweave.core import Lane, Task, TaskGraph
+from tierweave.training import UpdateGraphBuilder
+
+
+def graph_fixture(keys=("right", "left"), *, owner=0):
+    graph = TaskGraph()
+    graph.add(Task("begin", Lane.COMPUTE, lambda ctx: None))
+    graph.add(Task("pipeline_ready", Lane.CPU, lambda ctx: None, ("begin",)))
+    last_backward = {}
+    reader_releases = {}
+    for key in keys:
+        backward = f"backward/{key}"
+        last_backward[key] = backward
+        graph.add(Task(backward, Lane.COMPUTE, lambda ctx: None, ("begin",)))
+        reader_releases[key] = (f"release/{key}/0", f"release/{key}/1")
+        for release in reader_releases[key]:
+            graph.add(Task(release, Lane.CPU, lambda ctx: None, (backward,)))
+    store = SimpleNamespace(
+        rank=0,
+        device=SimpleNamespace(type="cpu"),
+        entries={key: SimpleNamespace(
+            spec=SimpleNamespace(owner_rank=owner, dtype="bfloat16"),
+            gradient=SimpleNamespace(shape=(3, 4)),
+            backing=SimpleNamespace(shape=(3, 4)),
+        ) for key in keys},
+    )
+    return graph, store, last_backward, reader_releases
+
+
+def settings(*, window=2, finite=True, clipping=None):
+    return SimpleNamespace(optimizer_window=window, check_finite=finite, max_grad_norm=clipping)
+
+
+class UpdateGraphTests(unittest.TestCase):
+    def builder(self, store, *, config=None, orders=None, communicator=None):
+        keys = tuple(store.entries)
+        return UpdateGraphBuilder(
+            store, keys, keys, config or settings(), communicator,
+            {key: "dense_dp/0" for key in keys}, 0, communication_orders=orders,
+        )
+
+    def test_default_orders_and_backward_compatibility_task_names(self):
+        graph, store, backward, releases = graph_fixture()
+        result = self.builder(store).build(graph, begin_id="begin", last_backward=backward,
+                                          reader_releases=releases)
+        self.assertEqual(graph.communication_sequence(), (
+            "step0/reduce/right", "step0/reduce/left", "step0/global_statistics",
+            "step0/publish/right/broadcast", "step0/publish/left/broadcast",
+        ))
+        self.assertEqual(result.statistics_id, "step0/global_statistics")
+        self.assertEqual(result.acceptance_id, "step0/accept_gradients")
+        self.assertEqual(result.commits, ("step0/publish/right/commit", "step0/publish/left/commit"))
+        graph.validate()
+
+    def test_commit_fence_does_not_delay_state_prefetch_or_speculative_compute(self):
+        graph, store, backward, releases = graph_fixture()
+        self.builder(store).build(graph, begin_id="begin", last_backward=backward,
+            reader_releases=releases, commit_dependencies=("pipeline_ready",))
+        for key in store.entries:
+            apply = graph.tasks[f"step0/optimizer/{key}/apply"]
+            self.assertIn("pipeline_ready", apply.dependencies)
+            self.assertIn("step0/accept_gradients", apply.dependencies)
+            self.assertTrue(set(releases[key]) <= set(apply.dependencies))
+            self.assertNotIn("pipeline_ready", graph.tasks[f"step0/optimizer/{key}/stage"].dependencies)
+            self.assertNotIn("step0/accept_gradients", graph.tasks[f"step0/optimizer/{key}/compute"].dependencies)
+            self.assertIn("pipeline_ready", graph.tasks[f"step0/publish/{key}/stage"].dependencies)
+
+    def test_custom_communication_slots_compose_with_existing_pp_work(self):
+        graph, store, backward, releases = graph_fixture()
+        graph.add(Task("pp_transfer", Lane.COMM, lambda ctx: None, ("begin",), communication_order=0))
+        orders = {"reduce/right": 2, "reduce/left": 3, "statistics": 7,
+                  "publish/right": 9, "publish/left": 10}
+        self.builder(store, orders=orders).build(graph, begin_id="begin", last_backward=backward,
+            reader_releases=releases, reduction_dependencies=("pp_transfer",))
+        self.assertEqual(graph.communication_sequence()[0], "pp_transfer")
+        self.assertEqual(graph.tasks["step0/reduce/right"].communication_order, 2)
+        self.assertIn("pp_transfer", graph.tasks["step0/reduce/left"].dependencies)
+
+    def test_nonowner_has_publication_and_commit_fence_but_no_optimizer(self):
+        graph, store, backward, releases = graph_fixture(owner=1)
+        communicator = SimpleNamespace(groups=SimpleNamespace(
+            resolve=lambda name: (SimpleNamespace(ranks=(0, 1)), None)))
+        result = self.builder(store, communicator=communicator).build(
+            graph, begin_id="begin", last_backward=backward, reader_releases=releases,
+            commit_dependencies=("pipeline_ready",),
+        )
+        self.assertFalse(any("/optimizer/" in key for key in graph.tasks))
+        for key in store.entries:
+            self.assertIn("pipeline_ready", graph.tasks[f"step0/publish/{key}/stage"].dependencies)
+        self.assertEqual([call.operation for call in result.manifest],
+                         ["reduce", "reduce", "all_reduce_sum", "broadcast", "broadcast"])
+        self.assertTrue(all(call.root == 1 for call in result.manifest if call.operation in {"reduce", "broadcast"}))
+
+    def test_clipping_reads_global_statistics_before_gpu_update(self):
+        graph, store, backward, releases = graph_fixture()
+        result = self.builder(store, config=settings(finite=False, clipping=1.0)).build(
+            graph, begin_id="begin", last_backward=backward, reader_releases=releases)
+        self.assertIsNotNone(result.acceptance_id)
+        for key in store.entries:
+            self.assertIn(result.statistics_id, graph.tasks[f"step0/optimizer/{key}/compute"].dependencies)
+
+    def test_no_finite_or_clip_policy_omits_statistics(self):
+        graph, store, backward, releases = graph_fixture()
+        result = self.builder(store, config=settings(finite=False)).build(
+            graph, begin_id="begin", last_backward=backward, reader_releases=releases)
+        self.assertIsNone(result.statistics_id)
+        self.assertIsNone(result.acceptance_id)
+        self.assertNotIn("step0/global_statistics", graph.tasks)
+
+    def test_window_slots_wait_for_publication_commit(self):
+        graph, store, backward, releases = graph_fixture()
+        self.builder(store, config=settings(window=1)).build(
+            graph, begin_id="begin", last_backward=backward, reader_releases=releases)
+        self.assertEqual(graph.tasks["step0/optimizer/left/stage"].dependencies,
+                         ("step0/publish/right/commit",))
+
+    def test_settings_and_custom_orders_are_snapshotted(self):
+        graph, store, backward, releases = graph_fixture()
+        config = settings()
+        orders = {"reduce/right": 0, "reduce/left": 1, "statistics": 2,
+                  "publish/right": 3, "publish/left": 4}
+        builder = self.builder(store, config=config, orders=orders)
+        config.check_finite = False
+        orders["reduce/right"] = 999
+        result = builder.build(graph, begin_id="begin", last_backward=backward, reader_releases=releases)
+        self.assertIsNotNone(result.acceptance_id)
+        self.assertEqual(graph.tasks["step0/reduce/right"].communication_order, 0)
+
+    def test_failed_composition_does_not_partially_mutate_graph(self):
+        graph, store, backward, releases = graph_fixture()
+        graph.add(Task("existing_comm", Lane.COMM, lambda ctx: None, communication_order=0))
+        original = dict(graph.tasks)
+        with self.assertRaisesRegex(ValueError, "unique"):
+            self.builder(store).build(graph, begin_id="begin", last_backward=backward, reader_releases=releases)
+        self.assertEqual(graph.tasks, original)
+
+    def test_missing_last_use_metadata_and_order_fail_early(self):
+        graph, store, backward, releases = graph_fixture()
+        with self.assertRaisesRegex(ValueError, "Missing communication orders"):
+            self.builder(store, orders={})
+        builder = self.builder(store)
+        with self.assertRaisesRegex(ValueError, "Missing last-use metadata"):
+            builder.build(graph, begin_id="begin", last_backward={}, reader_releases=releases)
+        with self.assertRaisesRegex(ValueError, "Unknown update dependency"):
+            builder.build(graph, begin_id="missing", last_backward=backward, reader_releases=releases)
+
+
+if __name__ == "__main__":
+    unittest.main()

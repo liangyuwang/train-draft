@@ -1,0 +1,491 @@
+#!/usr/bin/env python3
+"""Check repository structure from source text, without importing its packages.
+
+Only the Python standard library is used. Compilation produces code objects in
+memory; no inspected module, task, example, test, or training action is executed.
+"""
+from __future__ import annotations
+
+import argparse
+import ast
+import builtins
+from dataclasses import dataclass, field
+import os
+from pathlib import Path
+import sys
+import symtable
+import tokenize
+from typing import Iterable
+
+
+PACKAGE = "tierweave"
+LAYERS = {
+    "core": frozenset({"core"}),
+    "runtime": frozenset({"core", "runtime"}),
+    "compiler": frozenset({"core", "compiler"}),
+    "planning": frozenset({"core", "planning"}),
+    "modeling": frozenset({"core", "modeling"}),
+    "training": frozenset({"core", "runtime", "compiler", "planning", "modeling", "training"}),
+    "profiling": frozenset({"core", "profiling"}),
+}
+IGNORED_DIRECTORIES = frozenset({
+    ".git", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache",
+    ".ruff_cache", "node_modules", "build", "dist",
+})
+TEXT_SUFFIXES = frozenset({".py", ".md", ".rst", ".toml", ".yaml", ".yml", ".json", ".txt"})
+IMPLICIT_GLOBALS = frozenset({
+    "__name__", "__file__", "__package__", "__doc__", "__builtins__",
+    "__loader__", "__spec__", "__cached__", "__annotations__", "__path__",
+})
+
+
+@dataclass(frozen=True, order=True)
+class Diagnostic:
+    path: str
+    line: int
+    code: str
+    message: str
+
+    def __str__(self) -> str:
+        return f"{self.path}:{self.line}: {self.code}: {self.message}"
+
+
+@dataclass
+class Report:
+    diagnostics: list[Diagnostic] = field(default_factory=list)
+    python_files: int = 0
+    text_files: int = 0
+    project_modules: int = 0
+    project_imports: int = 0
+    dependency_edges: int = 0
+    checked_global_scopes: int = 0
+
+    @property
+    def ok(self) -> bool:
+        return not self.diagnostics
+
+
+@dataclass
+class Source:
+    path: Path
+    relative_path: str
+    text: str
+    tree: ast.Module
+    module: str | None
+    is_package: bool
+    bindings: set[str]
+    declared_exports: tuple[str, ...] | None
+    star_imports: list[str] = field(default_factory=list)
+
+
+def _top_level_nodes(tree: ast.AST) -> Iterable[ast.AST]:
+    """Include module control blocks, but do not enter functions or classes."""
+    for child in ast.iter_child_nodes(tree):
+        yield child
+        if not isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            yield from _top_level_nodes(child)
+
+
+def _assignment_names(node: ast.AST) -> set[str]:
+    if isinstance(node, ast.Name):
+        return {node.id}
+    if isinstance(node, (ast.Tuple, ast.List)):
+        return set().union(*(_assignment_names(item) for item in node.elts))
+    if isinstance(node, ast.Starred):
+        return _assignment_names(node.value)
+    return set()
+
+
+def _bindings(tree: ast.Module) -> set[str]:
+    names = set()
+    for node in _top_level_nodes(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, ast.Import):
+            names.update(alias.asname or alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            names.update(alias.asname or alias.name for alias in node.names if alias.name != "*")
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            names.add(node.id)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            names.add(node.name)
+    return names
+
+
+def _static_exports(tree: ast.Module) -> tuple[str, ...] | None:
+    """Resolve ordinary literal __all__ declarations without evaluating code.
+
+    An absent or dynamically computed declaration is unknown, not an assertion
+    that the module exports nothing. Explicit named imports do not require a
+    name to appear in __all__; Python reserves that list for star imports.
+    """
+    values: dict[str, tuple[str, ...] | None] = {}
+
+    def strings(node: ast.AST | None) -> tuple[str, ...] | None:
+        if isinstance(node, (ast.Tuple, ast.List)):
+            if all(isinstance(item, ast.Constant) and isinstance(item.value, str) for item in node.elts):
+                return tuple(item.value for item in node.elts)
+        if isinstance(node, ast.Name):
+            return values.get(node.id)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            left, right = strings(node.left), strings(node.right)
+            if left is not None and right is not None:
+                return left + right
+        return None
+
+    for node in tree.body:
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else (node.target,)
+            for target in targets:
+                for name in _assignment_names(target):
+                    values[name] = strings(node.value)
+        elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
+            prior, extra = values.get(node.target.id), strings(node.value)
+            values[node.target.id] = prior + extra if isinstance(node.op, ast.Add) and prior is not None and extra is not None else None
+        elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
+            function = node.value.func
+            if isinstance(function, ast.Attribute) and isinstance(function.value, ast.Name):
+                # Mutation is not interpreted by this static checker.
+                values[function.value.id] = None
+    return values.get("__all__")
+
+
+def _import_base(source: Source, node: ast.ImportFrom) -> str | None:
+    if not node.level:
+        return node.module
+    if source.module is None:
+        return None
+    package = source.module if source.is_package else source.module.rpartition(".")[0]
+    parts = package.split(".")
+    if node.level > len(parts):
+        raise ValueError("relative import escapes the project package")
+    parent = ".".join(parts[:len(parts) - node.level + 1])
+    return f"{parent}.{node.module}" if node.module else parent
+
+
+def _is_project(module: str | None) -> bool:
+    return module == PACKAGE or bool(module and module.startswith(PACKAGE + "."))
+
+
+def _layer(module: str) -> str:
+    # The top-level initializer is restricted to core exports.
+    return module.split(".")[1] if "." in module else "core"
+
+
+def _parents(module: str) -> tuple[str, ...]:
+    parts = module.split(".")
+    return tuple(".".join(parts[:index]) for index in range(1, len(parts)))
+
+
+def _cycles(edges: dict[str, set[str]]) -> list[tuple[str, ...]]:
+    """Return one concrete import cycle per strongly connected component."""
+    serial = 0
+    indices: dict[str, int] = {}
+    low: dict[str, int] = {}
+    stack: list[str] = []
+    active: set[str] = set()
+    components: list[set[str]] = []
+
+    def visit(node: str) -> None:
+        nonlocal serial
+        indices[node] = low[node] = serial
+        serial += 1
+        stack.append(node)
+        active.add(node)
+        for target in sorted(edges[node]):
+            if target not in indices:
+                visit(target)
+                low[node] = min(low[node], low[target])
+            elif target in active:
+                low[node] = min(low[node], indices[target])
+        if low[node] == indices[node]:
+            component = set()
+            while True:
+                member = stack.pop()
+                active.remove(member)
+                component.add(member)
+                if member == node:
+                    break
+            if len(component) > 1 or node in edges[node]:
+                components.append(component)
+
+    for node in sorted(edges):
+        if node not in indices:
+            visit(node)
+    result = []
+    for component in components:
+        start = min(component)
+
+        def find(node: str, path: tuple[str, ...]) -> tuple[str, ...] | None:
+            for target in sorted(edges[node] & component):
+                if target == start:
+                    return (*path, start)
+                if target not in path:
+                    found = find(target, (*path, target))
+                    if found is not None:
+                        return found
+            return None
+
+        cycle = find(start, (start,))
+        if cycle is not None:
+            result.append(cycle)
+    return result
+
+
+def _source_paths(root: Path) -> Iterable[Path]:
+    for directory, children, names in os.walk(root):
+        children[:] = sorted(name for name in children if name not in IGNORED_DIRECTORIES)
+        for name in sorted(names):
+            yield Path(directory) / name
+
+
+def _undefined_globals(source: Source) -> tuple[list[tuple[int, str]], int]:
+    """Use Python's scope analysis, without resolving or importing any values.
+
+    A local class binding and a closure's free variable are not global lookups.
+    Conversely, an unqualified name in a method does not resolve through class
+    attributes, so symtable correctly treats that as a global lookup. Future
+    annotation evaluation is not simulated by this check.
+    """
+    root = symtable.symtable(source.text, source.relative_path, "exec")
+    tables = []
+
+    def collect(table: symtable.SymbolTable) -> None:
+        tables.append(table)
+        for child in table.get_children():
+            collect(child)
+
+    collect(root)
+    known = set(source.bindings) | set(dir(builtins)) | IMPLICIT_GLOBALS
+    for table in tables:
+        for symbol in table.get_symbols():
+            # Include match/capture bindings and explicit global assignments
+            # performed by initializer functions. Their execution order cannot
+            # be proved by this source-level name check.
+            if (table is root or symbol.is_global()) and (symbol.is_assigned() or symbol.is_imported()):
+                known.add(symbol.get_name())
+    scopes = {
+        (node.lineno, node.name): node for node in ast.walk(source.tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+    }
+    findings = []
+    for table in tables:
+        for symbol in table.get_symbols():
+            if not symbol.is_referenced() or not symbol.is_global() or symbol.get_name() in known:
+                continue
+            name = symbol.get_name()
+            scope = scopes.get((table.get_lineno(), table.get_name()), source.tree)
+            references = [node.lineno for node in ast.walk(scope)
+                          if isinstance(node, ast.Name) and node.id == name and isinstance(node.ctx, ast.Load)]
+            line = min(references, default=max(table.get_lineno(), 1))
+            label = "module" if table is root else f"{table.get_type()} {table.get_name()!r}"
+            findings.append((line, f"{label} references undefined global {name!r}; add its import or definition"))
+    return findings, len(tables)
+
+
+def check_repository(root: Path) -> Report:
+    root = root.resolve()
+    package_root = root / PACKAGE
+    report = Report()
+
+    def error(path: str, line: int, code: str, message: str) -> None:
+        report.diagnostics.append(Diagnostic(path, line, code, message))
+
+    if not (package_root / "__init__.py").is_file():
+        error(f"{PACKAGE}/__init__.py", 1, "layout", "project package initializer is missing")
+    if package_root.is_dir():
+        for path in sorted(package_root.iterdir()):
+            if path.name in IGNORED_DIRECTORIES:
+                continue
+            if path.is_dir():
+                if path.name not in LAYERS:
+                    error(path.relative_to(root).as_posix(), 1, "layout", f"undeclared layer {path.name!r}; add only implemented architecture layers")
+                elif not (path / "__init__.py").is_file():
+                    error(path.relative_to(root).as_posix(), 1, "layout", "layer package needs an explicit __init__.py")
+            elif path.suffix == ".py" and path.name != "__init__.py":
+                error(path.relative_to(root).as_posix(), 1, "layout", "implementation modules must live inside a declared layer package")
+
+    sources = []
+    modules: dict[str, Source] = {}
+    for path in _source_paths(root):
+        relative = path.relative_to(root)
+        if not path.is_file():
+            continue
+        if path.suffix not in TEXT_SUFFIXES and path.name != ".gitignore":
+            continue
+        name = relative.as_posix()
+        try:
+            if path.suffix == ".py":
+                with tokenize.open(path) as stream:
+                    text = stream.read()
+            else:
+                text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError, SyntaxError) as exc:
+            error(name, 1, "read", str(exc))
+            continue
+        report.text_files += 1
+        for number, line in enumerate(text.splitlines(), 1):
+            if line.rstrip(" \t") != line:
+                error(name, number, "whitespace", "trailing spaces or tabs")
+        if text and not text.endswith("\n"):
+            error(name, len(text.splitlines()), "whitespace", "missing final newline")
+        if path.suffix != ".py":
+            continue
+        report.python_files += 1
+        try:
+            tree = ast.parse(text, filename=name)
+            compile(tree, name, "exec", dont_inherit=True)
+        except (SyntaxError, ValueError) as exc:
+            error(name, getattr(exc, "lineno", None) or 1, "syntax", str(exc))
+            continue
+        module = None
+        is_package = path.name == "__init__.py"
+        if relative.parts[0] == PACKAGE:
+            parts = list(relative.with_suffix("").parts)
+            if is_package:
+                parts.pop()
+            module = ".".join(parts)
+        source = Source(path, name, text, tree, module, is_package, _bindings(tree), _static_exports(tree))
+        sources.append(source)
+        if module is not None:
+            if module in modules:
+                error(name, 1, "module", f"duplicate module identity {module!r}")
+            modules[module] = source
+    report.project_modules = len(modules)
+    edges: dict[str, set[str]] = {module: set() for module in modules}
+    edge_locations: dict[tuple[str, str], tuple[str, int]] = {}
+    checked_layers: set[tuple[str, str, int]] = set()
+    pending_names: list[tuple[Source, ast.ImportFrom, str, str]] = []
+
+    def dependency(source: Source, target: str, line: int) -> None:
+        if source.module is None or target not in modules:
+            return
+        # Importing an external package child first executes its initializers.
+        # Ancestor initializers of the importing module are already active;
+        # adding them unconditionally creates false cycles for normal reexports.
+        active_packages = set(_parents(source.module))
+        if source.is_package:
+            active_packages.add(source.module)
+        targets = (target, *(parent for parent in _parents(target) if parent not in active_packages))
+        for destination in targets:
+            if destination not in modules:
+                continue
+            edges[source.module].add(destination)
+            edge_locations.setdefault((source.module, destination), (source.relative_path, line))
+            source_layer, target_layer = _layer(source.module), _layer(destination)
+            identity = (source.module, target_layer, line)
+            if (source_layer in LAYERS and target_layer not in LAYERS[source_layer]
+                    and identity not in checked_layers):
+                checked_layers.add(identity)
+                error(source.relative_path, line, "layer", f"{source_layer} cannot depend on {target_layer}: {destination}")
+
+    for source in sources:
+        for node in ast.walk(source.tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if _is_project(alias.name):
+                        report.project_imports += 1
+                        if alias.name not in modules:
+                            error(source.relative_path, node.lineno, "import", f"module {alias.name!r} does not exist")
+                        else:
+                            dependency(source, alias.name, node.lineno)
+            elif isinstance(node, ast.ImportFrom):
+                try:
+                    base = _import_base(source, node)
+                except ValueError as exc:
+                    error(source.relative_path, node.lineno, "import", str(exc))
+                    continue
+                if not _is_project(base):
+                    continue
+                report.project_imports += 1
+                if base not in modules:
+                    error(source.relative_path, node.lineno, "import", f"module {base!r} does not exist")
+                    continue
+                for alias in node.names:
+                    child = f"{base}.{alias.name}"
+                    if alias.name != "*" and child in modules and modules[base].is_package:
+                        dependency(source, child, node.lineno)
+                    else:
+                        dependency(source, base, node.lineno)
+                        if alias.name == "*":
+                            source.star_imports.append(base)
+                        else:
+                            pending_names.append((source, node, base, alias.name))
+
+    # Resolve star-import bindings to a fixed point. Ordinary explicit reexports
+    # are already bindings, and their own import statements are checked above.
+    changed = True
+    while changed:
+        changed = False
+        for source in sources:
+            for base in source.star_imports:
+                imported = modules[base]
+                exported = set(imported.declared_exports) if imported.declared_exports is not None else {
+                    name for name in imported.bindings if not name.startswith("_")
+                }
+                additional = exported - source.bindings
+                if additional:
+                    source.bindings.update(additional)
+                    changed = True
+    for source, node, base, name in pending_names:
+        if name not in modules[base].bindings and name not in IMPLICIT_GLOBALS:
+            error(source.relative_path, node.lineno, "import-name", f"{base!r} does not define or explicitly reexport {name!r}")
+    for source in modules.values():
+        undefined, scope_count = _undefined_globals(source)
+        report.checked_global_scopes += scope_count
+        for line, message in undefined:
+            error(source.relative_path, line, "undefined-global", message)
+        if source.declared_exports is not None:
+            for name in source.declared_exports:
+                if name not in source.bindings and f"{source.module}.{name}" not in modules:
+                    error(source.relative_path, 1, "export", f"__all__ names undefined export {name!r}")
+        top_nodes = tuple(_top_level_nodes(source.tree))
+        import_module_names = {"__import__"}
+        importlib_names = {"importlib"}
+        for node in top_nodes:
+            if isinstance(node, ast.ImportFrom) and node.module == "importlib":
+                import_module_names.update(alias.asname or alias.name for alias in node.names if alias.name == "import_module")
+            elif isinstance(node, ast.Import):
+                importlib_names.update(alias.asname or alias.name for alias in node.names if alias.name == "importlib")
+        for node in top_nodes:
+            eager = False
+            if isinstance(node, ast.Import):
+                eager = any(alias.name == "torch" or alias.name.startswith("torch.") for alias in node.names)
+            elif isinstance(node, ast.ImportFrom):
+                eager = bool(not node.level and node.module and (node.module == "torch" or node.module.startswith("torch.")))
+            elif isinstance(node, ast.Call) and node.args and isinstance(node.args[0], ast.Constant):
+                argument = node.args[0].value
+                function = node.func
+                loader = (isinstance(function, ast.Name) and function.id in import_module_names) or (
+                    isinstance(function, ast.Attribute) and function.attr == "import_module"
+                    and isinstance(function.value, ast.Name) and function.value.id in importlib_names)
+                eager = bool(loader and isinstance(argument, str) and (argument == "torch" or argument.startswith("torch.")))
+            if eager:
+                error(source.relative_path, node.lineno, "eager-torch", "defer PyTorch imports into runtime functions")
+    report.dependency_edges = sum(len(targets) for targets in edges.values())
+    for cycle in _cycles(edges):
+        path, line = edge_locations[cycle[0], cycle[1]]
+        error(path, line, "import-cycle", " -> ".join(cycle) + " (including package initializer dependencies)")
+    report.diagnostics = sorted(set(report.diagnostics))
+    return report
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1],
+                        help="repository root (defaults to the script's parent repository)")
+    arguments = parser.parse_args(argv)
+    report = check_repository(arguments.root)
+    for diagnostic in report.diagnostics:
+        print(diagnostic)
+    state = "PASS" if report.ok else "FAIL"
+    print(f"{state}: {report.python_files} Python files checked by in-memory AST/compile; "
+          f"{report.project_modules} project modules; {report.project_imports} project imports; "
+          f"{report.dependency_edges} dependency edges; {report.checked_global_scopes} global scopes; "
+          f"{report.text_files} text files; "
+          f"{len(report.diagnostics)} errors. No project code executed.")
+    return 0 if report.ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

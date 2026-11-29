@@ -1,0 +1,254 @@
+"""Optional numerical integration checks for the concrete block engine."""
+import importlib.util
+from types import ModuleType, SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+from tierweave.core import CommunicationCall
+from tierweave.core import TaskGraph
+from tierweave.training import CompiledStep, EngineConfig, TrainingEngine, suggested_parameter_order
+from tierweave.core import Invocation
+from tierweave.runtime import ExecutionResult
+from tierweave.training import ParameterSpec
+from tierweave.runtime import Residency
+
+
+class EngineConfigurationTests(unittest.TestCase):
+    def test_parameter_order_follows_final_backward_contribution(self):
+        calls = [Invocation("first", SimpleNamespace(parameter_keys=("shared", "first"))),
+                 Invocation("middle", SimpleNamespace(parameter_keys=("middle",))),
+                 Invocation("last", SimpleNamespace(parameter_keys=("last", "shared")))]
+        self.assertEqual(suggested_parameter_order(calls), ("last", "middle", "shared", "first"))
+
+    def test_compiled_dependency_plan_handles_shared_uses_and_bounded_windows(self):
+        from tierweave.training import Microbatch
+
+        class TensorDescription:
+            shape = (2, 2)
+
+            def numel(self):
+                return 4
+
+            def element_size(self):
+                return 4
+
+        tensor_module = ModuleType("torch")
+        tensor_module.Tensor = TensorDescription
+        calls = [Invocation("first", SimpleNamespace(parameter_keys=("shared",))),
+                 Invocation("middle", SimpleNamespace(parameter_keys=("middle",))),
+                 Invocation("again", SimpleNamespace(parameter_keys=("shared",)))]
+        entries = {
+            key: SimpleNamespace(
+                spec=ParameterSpec(key, residency=Residency.STREAMED if key == "shared" else Residency.RESIDENT,
+                                   dtype="float32"),
+                backing=TensorDescription(), gradient=TensorDescription(),
+                optimizer_state={"momentum": TensorDescription()}, version=0,
+            ) for key in ("shared", "middle")
+        }
+        store = SimpleNamespace(entries=entries, rank=0, device=SimpleNamespace(type="cpu"),
+                                pool=SimpleNamespace(capacity_bytes=4096))
+        # Only compile the dependency plan. No tensor kernel or fake GPU result
+        # is executed; numeric behavior has separate optional-PyTorch tests.
+        with patch.dict("sys.modules", {"torch": tensor_module}):
+            for window in (1, 2):
+                for clipping in (None, 1.0):
+                    engine = TrainingEngine(store, calls, None,
+                        config=EngineConfig(prefetch_depth=window, optimizer_window=window, max_grad_norm=clipping))
+                    plan = engine.compile_step(
+                        [Microbatch(TensorDescription()), Microbatch(TensorDescription())], lambda *_: None
+                    )
+                    plan.graph.validate()
+                    self.assertEqual(plan.graph.tasks["step0/reduce/shared"].dependencies, ("step0/mb1/b0",))
+                    self.assertEqual(plan.graph.tasks["step0/reduce/middle"].dependencies, ("step0/mb1/b1",))
+                    self.assertIn("step0/accept_gradients", plan.graph.tasks["step0/optimizer/shared/apply"].dependencies)
+                    if clipping is not None:
+                        self.assertIn("step0/global_statistics", plan.graph.tasks["step0/optimizer/shared/compute"].dependencies)
+
+    def test_windows_and_costs_are_validated(self):
+        for settings in ({"prefetch_depth": 1.5}, {"optimizer_window": True}, {"max_grad_norm": float("nan")}):
+            with self.subTest(settings=settings), self.assertRaises(ValueError):
+                EngineConfig(**settings)
+        for duration in (-1, float("inf"), True):
+            with self.subTest(duration=duration), self.assertRaises(ValueError):
+                Invocation("block", None, forward_seconds=duration)
+
+    def test_manifest_is_preflighted_once_and_changes_fail_before_execution(self):
+        # Isolate distributed certification from tensor execution; no GPU or
+        # torch import is needed to check this orchestration contract.
+        engine = object.__new__(TrainingEngine)
+        engine._running = False
+        engine._failed = False
+        engine._validated_manifest = None
+        engine.version = 0
+        engine.communicator = SimpleNamespace(groups=SimpleNamespace(preflight=Mock()))
+        engine.executor = SimpleNamespace(run=Mock(return_value=ExecutionResult({"result": 1.0}, (), 0.0)))
+        manifest = (CommunicationCall(0, "world", "reduce", (2, 2), "float32", root=0),)
+        engine.compile_step = Mock(return_value=CompiledStep(TaskGraph(), "result", manifest))
+        engine.train_step([], None, control_group=object())
+        engine.train_step([], None)
+        self.assertEqual(engine.communicator.groups.preflight.call_count, 1)
+        self.assertEqual(engine.executor.run.call_count, 2)
+        changed = (CommunicationCall(0, "world", "reduce", (3, 2), "float32", root=0),)
+        engine.compile_step.return_value = CompiledStep(TaskGraph(), "result", changed)
+        with self.assertRaises(RuntimeError):
+            engine.train_step([], None)
+        self.assertEqual(engine.executor.run.call_count, 2)
+
+
+@unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch is not installed; no dependencies are downloaded")
+class EngineNumericsTests(unittest.TestCase):
+    def setUp(self):
+        import torch
+        from tierweave.modeling import FunctionalBlock
+        from tierweave.training import Microbatch, TrainingEngine
+        from tierweave.runtime import Executor
+        from tierweave.training import OptimizerConfig
+        from tierweave.training import ParameterSpec, ParameterStore
+        from tierweave.runtime import Residency
+        from tierweave.runtime import TorchBackend
+
+        self.torch = torch
+        self.FunctionalBlock = FunctionalBlock
+        self.Microbatch = Microbatch
+        self.TrainingEngine = TrainingEngine
+        self.Executor = Executor
+        self.OptimizerConfig = OptimizerConfig
+        self.ParameterSpec = ParameterSpec
+        self.ParameterStore = ParameterStore
+        self.Residency = Residency
+        self.TorchBackend = TorchBackend
+        self.backends = []
+        self.expected_backend_failures = {}
+        torch.manual_seed(402)
+
+    def tearDown(self):
+        for backend in self.backends:
+            try:
+                backend.close()
+            except BaseException as error:
+                expected = self.expected_backend_failures.get(backend)
+                if expected is None or not isinstance(error, expected):
+                    raise
+
+    def make_engine(self, module, *, streamed=True, repeats=1, clip=None, capacity=1 << 16):
+        config = self.OptimizerConfig(kind="adamw", lr=0.01, weight_decay=0.02)
+        store = self.ParameterStore("cpu", max_pinned_bytes=capacity)
+        names = {}
+        for name, parameter in module.named_parameters():
+            policy = self.Residency.STREAMED if streamed else self.Residency.RESIDENT
+            # A mapping permits explicit mixed-residency coverage.
+            if isinstance(streamed, dict):
+                policy = streamed[name]
+            store.register(self.ParameterSpec(name, residency=policy, optimizer=config, dtype="float32"),
+                           parameter.detach().clone())
+            names[name] = name
+        block = self.FunctionalBlock(module, names)
+        backend = self.TorchBackend("cpu", cpu_workers=2)
+        self.backends.append(backend)
+        calls = [Invocation(f"call{index}", block, forward_seconds=0.01, backward_seconds=0.02)
+                 for index in range(repeats)]
+        return self.TrainingEngine(store, calls, self.Executor(backend),
+                                   config=EngineConfig(max_grad_norm=clip)), config
+
+    @staticmethod
+    def loss(output, target):
+        return (output - target).square().sum()
+
+    def test_two_steps_resident_streamed_and_mixed_match(self):
+        import copy
+
+        torch = self.torch
+        model = torch.nn.Linear(3, 3)
+        policies = [False, True, {"weight": self.Residency.STREAMED, "bias": self.Residency.RESIDENT}]
+        engines = [self.make_engine(copy.deepcopy(model), streamed=policy)[0] for policy in policies]
+        for version in (1, 2):
+            batches = [self.Microbatch(torch.randn(2, 3), torch.randn(2, 3)) for _ in range(3)]
+            results = [engine.train_step(batches, self.loss, loss_scale=1 / 18) for engine in engines]
+            for result in results:
+                self.assertEqual(result.version, version)
+                self.assertAlmostEqual(result.local_loss, results[0].local_loss, places=6)
+            for engine in engines:
+                self.assertEqual(engine.store.pool.used_bytes, 0)
+                for key, entry in engine.store.entries.items():
+                    self.assertEqual(entry.active_leases, 0)
+                    self.assertEqual(entry.version, version)
+                    torch.testing.assert_close(entry.master, engines[0].store.entries[key].master)
+
+    def test_repeated_block_and_accumulation_match_plain_pytorch(self):
+        import copy
+
+        torch = self.torch
+        model = torch.nn.Linear(3, 3, bias=False)
+        reference = copy.deepcopy(model)
+        engine, config = self.make_engine(model, streamed=True, repeats=2)
+        optimizer = torch.optim.AdamW(reference.parameters(), lr=config.lr,
+                                     weight_decay=config.weight_decay,
+                                     betas=(config.beta1, config.beta2), eps=config.eps)
+        for _ in range(2):
+            batches = [self.Microbatch(torch.randn(4, 3), torch.randn(4, 3)) for _ in range(2)]
+            optimizer.zero_grad(set_to_none=True)
+            reference_loss = 0.0
+            for batch in batches:
+                value = self.loss(reference(reference(batch.input)), batch.target) / 24
+                reference_loss += value.detach().item()
+                value.backward()
+            optimizer.step()
+            result = engine.train_step(batches, self.loss, loss_scale=1 / 24)
+            self.assertAlmostEqual(result.local_loss, reference_loss, places=5)
+            torch.testing.assert_close(engine.store.entries["weight"].master, reference.weight)
+            self.assertEqual(engine.store.pool.used_bytes, 0)
+
+    def test_global_gradient_clip_matches_reference(self):
+        import copy
+
+        torch = self.torch
+        model = torch.nn.Linear(3, 2)
+        reference = copy.deepcopy(model)
+        engine, config = self.make_engine(model, clip=0.1)
+        optimizer = torch.optim.AdamW(reference.parameters(), lr=config.lr, weight_decay=config.weight_decay,
+                                     betas=(config.beta1, config.beta2), eps=config.eps)
+        batch = self.Microbatch(torch.randn(5, 3) * 10, torch.randn(5, 2) * 10)
+        self.loss(reference(batch.input), batch.target).backward()
+        torch.nn.utils.clip_grad_norm_(reference.parameters(), 0.1)
+        optimizer.step()
+        engine.train_step([batch], self.loss)
+        norm = sum(entry.gradient.double().square().sum() for entry in engine.store.entries.values()).sqrt()
+        self.assertLessEqual(norm.item(), 0.100001)
+        for name, parameter in reference.named_parameters():
+            torch.testing.assert_close(engine.store.entries[name].master, parameter)
+
+    def test_cost_annotations_and_staging_validation(self):
+        torch = self.torch
+        engine, _ = self.make_engine(torch.nn.Linear(2, 2, bias=False))
+        graph = engine.compile_step([self.Microbatch(torch.ones(1, 2), torch.zeros(1, 2))], self.loss).graph
+        self.assertEqual(graph.tasks["step0/mb0/f0"].estimated_seconds, 0.01)
+        self.assertEqual(graph.tasks["step0/mb0/b0"].estimated_seconds, 0.02)
+        with self.assertRaises(ValueError):
+            self.make_engine(torch.nn.Linear(2, 2, bias=False), capacity=1)
+
+    def test_nonfinite_guard_is_fail_stop_without_committing_master(self):
+        torch = self.torch
+        engine, _ = self.make_engine(torch.nn.Linear(2, 2, bias=False))
+        original = engine.store.entries["weight"].master.clone()
+        batch = self.Microbatch(torch.full((1, 2), float("nan")), torch.zeros(1, 2))
+        with self.assertRaises(FloatingPointError):
+            engine.train_step([batch], self.loss)
+        self.expected_backend_failures[engine.executor.backend] = FloatingPointError
+        torch.testing.assert_close(engine.store.entries["weight"].master, original)
+        self.assertEqual(engine.version, 0)
+        with self.assertRaises(RuntimeError):
+            engine.train_step([batch], self.loss)
+
+    def test_stale_compiled_step_is_rejected(self):
+        torch = self.torch
+        engine, _ = self.make_engine(torch.nn.Linear(2, 2, bias=False))
+        batches = [self.Microbatch(torch.ones(1, 2), torch.zeros(1, 2))]
+        stale = engine.compile_step(batches, self.loss)
+        engine.train_step(batches, self.loss)
+        with self.assertRaises(RuntimeError):
+            engine.executor.run(stale.graph, outputs=(stale.result_id,))
+        self.expected_backend_failures[engine.executor.backend] = RuntimeError
+
+
+if __name__ == "__main__":
+    unittest.main()
