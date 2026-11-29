@@ -1651,5 +1651,147 @@
       "direct_both_dtypes": 60
     },
     "remaining_validation": "Rebuild ABI10 using installed CUDA/PyTorch; run direct test_wy_core with explicit fla_comparable policy and benchmark native_window_autotuned for BF16 B1/B8 N2048/N8192. Inspect strict and policy reports separately; no tolerance override or GPU speedup claim."
+  },
+  "fla_schedule_isolation_v1": {
+    "platform": "macOS-26.5.1-arm64-arm-64bit",
+    "python": "3.9.6 (default, May 22 2026, 11:13:45) \n[Clang 21.0.0 (clang-2100.1.1.101)]",
+    "packages_installed": [],
+    "available_packages": {
+      "torch": false,
+      "fla": false,
+      "triton": false,
+      "numpy": false
+    },
+    "available_tools": {
+      "nvcc": null,
+      "nvidia-smi": null,
+      "ncu": null
+    },
+    "ast_files": 8,
+    "host_new_test_count": 47,
+    "host_regression_test_count": 50,
+    "checks": [
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "tests/check_fla_schedule.py"
+        ],
+        "exit_code": 0,
+        "output": ".........\n----------------------------------------------------------------------\nRan 9 tests in 0.294s\n\nOK\n"
+      },
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "tests/check_fla_schedule_experiment.py"
+        ],
+        "exit_code": 0,
+        "output": "......................\n----------------------------------------------------------------------\nRan 22 tests in 0.008s\n\nOK\n"
+      },
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "tests/check_fla_schedule_traffic.py"
+        ],
+        "exit_code": 0,
+        "output": "[1/1] L1_B1_N32_W16_window_major_module_backward_b782634828ad\n{\"status\": \"incomplete\", \"report\": \"/private/var/folders/mx/xptj2q_17pb38_348v3y1v700000gn/T/tmplutnwynk/traffic/traffic_summary.json\", \"measured_cases\": 0}\n................\n----------------------------------------------------------------------\nRan 16 tests in 0.085s\n\nOK\n"
+      },
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "tests/check_accuracy_metrics.py"
+        ],
+        "exit_code": 0,
+        "output": "Host diagnostic/policy unit tests only; no torch/FLA/GPU execution.\n.........................................\n----------------------------------------------------------------------\nRan 41 tests in 0.005s\n\nOK\n"
+      },
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "tests/check_fla_precision_contract.py"
+        ],
+        "exit_code": 0,
+        "output": "HOST-ONLY FLA dtype/dispatch metadata; no torch/FLA numerical or GPU execution.\n.........\n----------------------------------------------------------------------\nRan 9 tests in 0.008s\n\nOK\n"
+      },
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "-m",
+          "shared_gdn_cuda.torch.benchmark_fla_schedule",
+          "--help"
+        ],
+        "exit_code": 0
+      },
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "-m",
+          "shared_gdn_cuda.torch.profile_fla_schedule",
+          "--help"
+        ],
+        "exit_code": 0
+      },
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "-m",
+          "shared_gdn_cuda.torch.fla_schedule_traffic",
+          "--help"
+        ],
+        "exit_code": 0
+      }
+    ],
+    "unavailable_probes": [
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "-m",
+          "shared_gdn_cuda.torch.benchmark_fla_schedule",
+          "--report",
+          "reports/fla_schedule_unavailable.json"
+        ],
+        "exit_code": 2,
+        "output": "UNAVAILABLE: No module named 'torch'\n"
+      },
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "-m",
+          "shared_gdn_cuda.torch.profile_fla_schedule",
+          "--report",
+          "reports/fla_schedule_profile_unavailable.json"
+        ],
+        "exit_code": 2,
+        "output": "{\"status\": \"unavailable\", \"report\": \"reports/fla_schedule_profile_unavailable.json\", \"gpu_executed\": false, \"nvtx_range\": \"gdn_fla_schedule_steady\", \"reason\": \"Required local packages absent; nothing installed or built.\"}\n"
+      },
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "-m",
+          "shared_gdn_cuda.torch.fla_schedule_traffic",
+          "collect",
+          "--output-prefix",
+          "/tmp/fla_schedule_probe_unavailable",
+          "--",
+          "--loops",
+          "1"
+        ],
+        "exit_code": 2,
+        "output": "{\"status\": \"unavailable\", \"reason\": \"Nsight Compute is not installed/on PATH; nothing installed.\", \"traffic_measured\": false}\n"
+      }
+    ],
+    "official_fla_executed": false,
+    "gpu_accuracy_executed": false,
+    "gpu_benchmark_executed": false,
+    "gpu_traffic_measured": false,
+    "source_sha256": {
+      "shared_gdn_cuda/torch/fla_schedule.py": "fb778628e080030cd8cf3dbf5142cf169539c6138cb4beed6f777dbd50a01de8",
+      "shared_gdn_cuda/torch/fla_schedule_experiment.py": "258852e546893040d4de11a718c5f742e01977954b011b4b045f1188be889f4f",
+      "shared_gdn_cuda/torch/benchmark_fla_schedule.py": "2037632880af432a2aca69e4b13b13b7b9de44a7ccfa3010d0b9dd76ff6b08c0",
+      "shared_gdn_cuda/torch/profile_fla_schedule.py": "0e380d40ffd79902a65979434cccc19e3531850eca660193aff4c0b9b57066f6",
+      "shared_gdn_cuda/torch/fla_schedule_traffic.py": "c231f352f777fb2d28bc5d9f6b1a74f2e4d06111847c615ec8fb03eeaf310dbb",
+      "tests/check_fla_schedule.py": "f221b5d40906113773697aef99dd957d406ff0dc5136211657c504a981f238ad",
+      "tests/check_fla_schedule_experiment.py": "43904836d1d885a41962fe833f137240a7cc66b94dd91f905096c55a27330bdb",
+      "tests/check_fla_schedule_traffic.py": "8776c883448e8f302568354deb31484328cf2bf124148c69ea65ba70dc5ee679"
+    },
+    "scope": "Host scheduling/AD control flow, checkpoint invocation contract, timing/report control and synthetic counter-parser/provenance tests only; actual FLA/CUDA/NCU unvalidated."
   }
 }

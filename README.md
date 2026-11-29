@@ -4,6 +4,19 @@
 
 本机只有 Apple Silicon C++/Python 环境。CPU 数学、状态布局和容量规划已验证；CUDA 编译、PyTorch/FLA 集成、GPU 精度和速度尚未验证。实际检查记录见 `reports/local_validation.json`。构建和测试不自动安装任何依赖。
 
+## 同一官方 FLA 核心的调度隔离实验
+
+新增独立实验，不使用原生扩展，也不需要 rebuild。三组使用同一官方 FLA BF16 核心和同一份共享权重，比较 `loop_major`、同窗口粒度的 `loop_major_windowed`、以及 `window_major`；覆盖 loops=1/4/16、普通 autograd/module checkpoint、prefill/backward/完整训练的时间和显存峰值。真实 DRAM/L2 访问由独立 Nsight 采集，不用容量估计代替。
+
+```bash
+python3 -m shared_gdn_cuda.torch.benchmark_fla_schedule \
+  --loops 1 4 16 --batch-sizes 1 8 --lengths 2048 8192 \
+  --window-sizes 2048 --checkpoint-modes none module \
+  --warmup 3 --repeats 10 --report reports/fla_schedule.json
+```
+
+[实验合同、尾块验证与结果解释](shared_gdn_cuda/torch/FLA_SCHEDULE_EXPERIMENT.md)；[Nsight 流量采集](shared_gdn_cuda/torch/FLA_SCHEDULE_PROFILE.md)。先验证全部输出/cache/VJP；门槛未放宽。此实验沿用官方 BF16 参数 leaf 梯度，原生实现的 FP32 dW 合同保持不变。GPU 结果尚未在本机验证。
+
 ## BF16 吞吐路径与 FLA 相近精度策略（ABI 10）
 
 当前目标是**在与官方 FLA 相近的精度下选择最快方案**，额外精度不再是所有候选必须承担的成本。GDN 数学和模型结构不变；直接 BF16 路径改变矩阵乘积的舍入行为，不保证与 FP32 或 FLA 逐位相同。
