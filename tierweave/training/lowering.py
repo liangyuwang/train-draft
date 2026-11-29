@@ -1,0 +1,238 @@
+"""Compile functional blocks and offload lifetimes into an existing task graph.
+
+This is a graph compiler, not a runtime callback or nested executor. Both the
+single-stage engine and the PP 1F1B compiler use the same implementation.
+"""
+from __future__ import annotations
+
+from typing import Any, Callable, Sequence
+
+from ..core.graph import Lane, Task, TaskContext, TaskGraph
+from ..core.blocks import Invocation
+from .state import ParameterStore
+
+
+class FunctionalStageLowerer:
+    """Lower one stage's invocation sequence under a fixed parameter version.
+
+    Inputs and targets are supplied only where consumed: first-stage inputs,
+    last-stage targets. Intermediate ranks may supply microbatch placeholders.
+    Every block has a separate stage/load/compute/release path, irrespective of
+    whether its parameters are resident, streamed or a mixture.
+    """
+
+    def __init__(
+        self, store: ParameterStore, invocations: Sequence[Invocation], batches: Sequence[Any],
+        *, version: int, prefetch_depth: int, loss_fn: Callable[[Any, Any], Any] | None,
+        loss_scale: float = 1.0, prefix: str | None = None,
+    ) -> None:
+        if prefetch_depth < 1:
+            raise ValueError("Prefetch depth must be positive")
+        self.store = store
+        self.invocations = tuple(invocations)
+        self.batches = tuple(batches)
+        self.version = version
+        self.prefetch_depth = prefetch_depth
+        self.loss_fn = loss_fn
+        self.loss_scale = loss_scale
+        self.prefix = prefix or f"step{version}"
+        self.begin_id = f"{self.prefix}/begin"
+        self.graph: TaskGraph | None = None
+        self.last_backward: dict[str, str] = {}
+        self.reader_releases: dict[str, list[str]] = {key: [] for key in store.entries}
+        self.cleanup: list[str] = []
+        self.loss_copies: list[str] = []
+        self.first_forward_ids: dict[int, str] = {}
+        self.retirement_ids: dict[int, str] = {}
+        self._records: dict[int, list[str]] = {}
+        self._targets: dict[int, str] = {}
+        self._operation_releases: list[str] = []
+        self._microbatch_cleanup: dict[int, list[str]] = {}
+
+    def _add(
+        self, name: str, lane: Lane, action: Callable[[TaskContext], Any],
+        dependencies: Sequence[str] = (), *, priority: int = 0, seconds: float = 0,
+        public: bool = False,
+    ) -> str:
+        if self.graph is None:
+            raise RuntimeError("Call setup before lowering stage operations")
+        key = name if public else f"{self.prefix}/{name}"
+        self.graph.add(Task(key, lane, action, tuple(dict.fromkeys(dependencies)),
+                            priority=priority, estimated_seconds=seconds))
+        return key
+
+    def _check_graph(self, graph: TaskGraph) -> None:
+        if graph is not self.graph:
+            raise ValueError("A stage lowerer belongs to exactly one task graph")
+
+    def setup(self, graph: TaskGraph) -> None:
+        if self.graph is not None:
+            raise RuntimeError("A stage lowerer cannot be compiled twice")
+        self.graph = graph
+        external_event = None
+        if self.store.device.type == "cuda":
+            import torch
+
+            external_event = torch.cuda.current_stream(self.store.device).record_event()
+
+        def begin(ctx: TaskContext) -> None:
+            if external_event is not None:
+                ctx.backend.torch.cuda.current_stream(self.store.device).wait_event(external_event)
+            self.store.begin_step(self.version)
+
+        self._add(self.begin_id, Lane.COMPUTE, begin, public=True)
+
+    def _copy_payload(
+        self, name: str, payload: Any, dependencies: Sequence[str], *, output_id: str | None = None,
+    ) -> str:
+        def stage(ctx: TaskContext) -> Any:
+            import torch
+
+            if isinstance(payload, torch.Tensor) and payload.device.type == "cpu" and self.store.device.type == "cuda":
+                return payload if payload.is_pinned() else payload.pin_memory()
+            return payload
+
+        staged = self._add(f"{name}_stage", Lane.CPU, stage, (self.begin_id, *dependencies))
+
+        def copy(ctx: TaskContext) -> Any:
+            import torch
+
+            value = ctx.get(staged)
+            ctx.retain(value)
+            return value.to(self.store.device, non_blocking=True) if isinstance(value, torch.Tensor) else value
+
+        return self._add(output_id or name, Lane.H2D, copy, (staged, self.begin_id), public=output_id is not None)
+
+    def input(self, graph: TaskGraph, task_id: str, microbatch: int, dependencies: Sequence[str]) -> None:
+        self._check_graph(graph)
+        # Tensor validation occurs in the runtime action to keep compilation
+        # available with metadata-only test descriptors.
+        payload = self.batches[microbatch].input
+        if payload is None:
+            raise ValueError("The first pipeline stage needs each microbatch input")
+        self._copy_payload(f"mb{microbatch}/input", payload, dependencies, output_id=task_id)
+
+    def _weights(self, name: str, keys: tuple[str, ...]) -> tuple[str, str]:
+        dependencies = [self.begin_id]
+        if len(self._operation_releases) >= self.prefetch_depth:
+            dependencies.append(self._operation_releases[-self.prefetch_depth])
+        staged = self._add(f"{name}/stage", Lane.CPU,
+                           lambda ctx: self.store.stage_weights(keys, self.version), dependencies)
+        loaded = self._add(f"{name}/load", Lane.H2D,
+                           lambda ctx: self.store.load_weights(ctx.get(staged), ctx), (staged,))
+        return staged, loaded
+
+    def _release(
+        self, name: str, microbatch: int, keys: tuple[str, ...], staged: str, loaded: str, computed: str,
+    ) -> str:
+        def release(ctx: TaskContext) -> None:
+            self.store.release_weights(ctx.get(loaded))
+            ctx.get(staged).release()
+
+        released = self._add(f"{name}/release", Lane.CPU, release, (staged, loaded, computed), priority=20)
+        self._operation_releases.append(released)
+        self.cleanup.append(released)
+        self._microbatch_cleanup.setdefault(microbatch, []).append(released)
+        for key in keys:
+            self.reader_releases[key].append(released)
+        return released
+
+    def forward(
+        self, graph: TaskGraph, task_id: str, microbatch: int, input_id: str,
+        dependencies: Sequence[str],
+    ) -> None:
+        self._check_graph(graph)
+        if microbatch in self._records:
+            raise ValueError("A microbatch forward can only be lowered once")
+        if self.loss_fn is not None:
+            # Target staging overlaps this stage's forward, while the incoming
+            # activation/previous-operation gate bounds target allocation ahead.
+            self._targets[microbatch] = self._copy_payload(
+                f"mb{microbatch}/target", self.batches[microbatch].target,
+                (input_id, *dependencies),
+            )
+        records: list[str] = []
+        for index, call in enumerate(self.invocations):
+            name = f"mb{microbatch}/f{index}"
+            staged, loaded = self._weights(name, call.block.parameter_keys)
+            source = input_id if index == 0 else records[-1]
+
+            def forward(ctx: TaskContext, block=call.block, src=source, load=loaded, first=index == 0) -> Any:
+                value = ctx.get(src)
+                return block.forward(value if first else value.output, ctx.get(load), self.version)
+
+            deps = (loaded, source, *(dependencies if index == 0 else ()))
+            computed = self._add(name, Lane.COMPUTE, forward, deps, seconds=call.forward_seconds)
+            records.append(computed)
+            self._release(name, microbatch, call.block.parameter_keys, staged, loaded, computed)
+        self._records[microbatch] = records
+        self.first_forward_ids[microbatch] = records[0]
+        self._add(task_id, Lane.COMPUTE, lambda ctx: ctx.get(records[-1]).output,
+                  (records[-1],), public=True)
+
+    def loss_gradient(self, graph: TaskGraph, task_id: str, microbatch: int, output_id: str) -> None:
+        self._check_graph(graph)
+        if self.loss_fn is None or microbatch not in self._targets:
+            raise ValueError("Only a stage with a loss adapter can lower loss gradients")
+        target_id = self._targets[microbatch]
+
+        def loss(ctx: TaskContext) -> tuple[Any, Any]:
+            import torch
+
+            with torch.enable_grad():
+                activation = ctx.get(output_id).detach().requires_grad_(True)
+                value = self.loss_fn(activation, ctx.get(target_id))
+                if not isinstance(value, torch.Tensor) or value.numel() != 1:
+                    raise ValueError("loss_fn must return one scalar Tensor")
+                scaled = value * self.loss_scale
+                gradient, = torch.autograd.grad(scaled, activation)
+            return gradient, scaled.detach()
+
+        loss_id = self._add(f"mb{microbatch}/loss", Lane.COMPUTE, loss, (output_id, target_id))
+
+        def copy_loss(ctx: TaskContext) -> Any:
+            import torch
+
+            value = ctx.get(loss_id)[1]
+            host = torch.empty((), dtype=value.dtype, device="cpu", pin_memory=self.store.device.type == "cuda")
+            host.copy_(value.reshape(()), non_blocking=True)
+            ctx.retain(value, host)
+            return host
+
+        self.loss_copies.append(self._add(f"mb{microbatch}/loss_host", Lane.D2H, copy_loss, (loss_id,)))
+        self._add(task_id, Lane.COMPUTE, lambda ctx: ctx.get(loss_id)[0], (loss_id,), public=True)
+
+    def backward(
+        self, graph: TaskGraph, task_id: str, microbatch: int, gradient_id: str,
+        dependencies: Sequence[str],
+    ) -> str:
+        self._check_graph(graph)
+        if microbatch not in self._records or microbatch in self.retirement_ids:
+            raise ValueError("Backward requires an unmatched forward invocation")
+        upstream = gradient_id
+        for index in reversed(range(len(self.invocations))):
+            call = self.invocations[index]
+            name = f"mb{microbatch}/b{index}"
+            staged, loaded = self._weights(name, call.block.parameter_keys)
+            record = self._records[microbatch][index]
+
+            def backward(ctx: TaskContext, block=call.block, rid=record, load=loaded, grad=upstream) -> Any:
+                return block.backward(ctx.get(rid), ctx.get(grad), ctx.get(load), self.store)
+
+            deps = (loaded, record, upstream,
+                    *(dependencies if index == len(self.invocations) - 1 else ()))
+            computed = self._add(name, Lane.COMPUTE, backward, deps, seconds=call.backward_seconds)
+            upstream = computed
+            for key in call.block.parameter_keys:
+                self.last_backward[key] = computed
+            self._release(name, microbatch, call.block.parameter_keys, staged, loaded, computed)
+            released = self._add(f"{name}/record_release", Lane.CPU,
+                                 lambda ctx, rid=record: ctx.get(rid).release(), (record, computed), priority=20)
+            self.cleanup.append(released)
+            self._microbatch_cleanup[microbatch].append(released)
+        self._add(task_id, Lane.COMPUTE, lambda ctx: ctx.get(upstream), (upstream,), public=True)
+        retired = self._add(f"mb{microbatch}/retired", Lane.CPU, lambda ctx: None,
+                            (task_id, *self._microbatch_cleanup[microbatch]), priority=20)
+        self.retirement_ids[microbatch] = retired
+        self.cleanup.append(retired)
+        return retired

@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tierweave"
+version = "0.1.0"
+description = "Dependency-driven PyTorch training with explicit placement and asynchronous offload"
+requires-python = ">=3.10"
+license = {file = "LICENSE"}
+
+[project.optional-dependencies]
+torch = ["torch>=2.5"]
+
+[tool.setuptools.packages.find]
+include = ["tierweave", "tierweave.*"]

@@ -1,0 +1,299 @@
+"""Communication contracts, mesh metadata and pure manifest validation.
+
+All ranks and roots are global ranks. This module owns no process groups or
+execution state and does not import a tensor library.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Mapping, Sequence
+
+
+def _rank_value(value: Any, name: str = "rank") -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} must be a nonnegative integer")
+
+
+@dataclass(frozen=True)
+class GroupSpec:
+    name: str
+    kind: str
+    ranks: tuple[int, ...]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str) or not self.name or not self.ranks:
+            raise ValueError("Groups need a name and nonnegative ranks")
+        if not isinstance(self.kind, str) or not self.kind:
+            raise ValueError("Group kind must be a nonempty string")
+        for rank in self.ranks:
+            _rank_value(rank)
+        if len(set(self.ranks)) != len(self.ranks):
+            raise ValueError("Group ranks must be unique")
+        object.__setattr__(self, "ranks", tuple(self.ranks))
+
+    @property
+    def size(self) -> int:
+        return len(self.ranks)
+
+
+@dataclass(frozen=True)
+class ParallelMesh:
+    nodes: int
+    gpus_per_node: int
+    pp_degree: int = 1
+
+    def __post_init__(self) -> None:
+        for name in ("nodes", "gpus_per_node", "pp_degree"):
+            _rank_value(getattr(self, name), name)
+        if min(self.nodes, self.gpus_per_node, self.pp_degree) < 1:
+            raise ValueError("Mesh dimensions must be positive")
+        if self.nodes % self.pp_degree:
+            raise ValueError("pp_degree must divide the number of nodes")
+
+    @property
+    def world_size(self) -> int:
+        return self.nodes * self.gpus_per_node
+
+    @property
+    def expert_dp_degree(self) -> int:
+        return self.nodes // self.pp_degree
+
+    @property
+    def dense_dp_degree(self) -> int:
+        return self.world_size // self.pp_degree
+
+    def rank(self, replica: int, stage: int, local_rank: int) -> int:
+        for name, value in (("replica", replica), ("stage", stage), ("local_rank", local_rank)):
+            _rank_value(value, name)
+        if not (0 <= replica < self.expert_dp_degree
+                and 0 <= stage < self.pp_degree
+                and 0 <= local_rank < self.gpus_per_node):
+            raise ValueError("Coordinate outside mesh")
+        return (replica * self.pp_degree + stage) * self.gpus_per_node + local_rank
+
+    def coordinates(self, rank: int) -> tuple[int, int, int]:
+        _rank_value(rank)
+        if not 0 <= rank < self.world_size:
+            raise ValueError("Rank outside mesh")
+        node, local_rank = divmod(rank, self.gpus_per_node)
+        replica, stage = divmod(node, self.pp_degree)
+        return replica, stage, local_rank
+
+    def groups(self) -> tuple[GroupSpec, ...]:
+        result = [GroupSpec("world", "world", tuple(range(self.world_size)))]
+        for node in range(self.nodes):
+            start = node * self.gpus_per_node
+            result.append(GroupSpec(f"ep/{node}", "ep", tuple(range(start, start + self.gpus_per_node))))
+        for stage in range(self.pp_degree):
+            for local_rank in range(self.gpus_per_node):
+                result.append(GroupSpec(
+                    f"expert_dp/{stage}/{local_rank}", "expert_dp",
+                    tuple(self.rank(replica, stage, local_rank)
+                          for replica in range(self.expert_dp_degree)),
+                ))
+            result.append(GroupSpec(
+                f"dense_dp/{stage}", "dense_dp",
+                tuple(self.rank(replica, stage, local_rank)
+                      for replica in range(self.expert_dp_degree)
+                      for local_rank in range(self.gpus_per_node)),
+            ))
+        for replica in range(self.expert_dp_degree):
+            for local_rank in range(self.gpus_per_node):
+                result.append(GroupSpec(
+                    f"pp/{replica}/{local_rank}", "pp",
+                    tuple(self.rank(replica, stage, local_rank) for stage in range(self.pp_degree)),
+                ))
+        return tuple(result)
+
+    def group_for_rank(self, kind: str, rank: int) -> GroupSpec:
+        self.coordinates(rank)
+        matches = [group for group in self.groups() if group.kind == kind and rank in group.ranks]
+        if len(matches) != 1:
+            raise ValueError(f"Expected one {kind!r} group for rank {rank}")
+        return matches[0]
+
+
+@dataclass(frozen=True)
+class CommunicationCall:
+    """A preflight declaration, not an implicit runtime communication.
+
+    ``order`` is a globally assigned collective identifier; a rank may skip
+    identifiers for groups it does not belong to. P2P calls use local sequence
+    order; matching peer sequences are checked separately. Split lengths are
+    measured along dimension zero, in group rank order.
+    """
+
+    order: int
+    group: str
+    operation: str
+    shape: tuple[int, ...]
+    dtype: str
+    root: int | None = None
+    peer: int | None = None
+    input_splits: tuple[int, ...] | None = None
+    output_splits: tuple[int, ...] | None = None
+
+    def __post_init__(self) -> None:
+        _rank_value(self.order, "communication order")
+        for name in ("group", "operation", "dtype"):
+            if not isinstance(getattr(self, name), str) or not getattr(self, name):
+                raise ValueError(f"{name} must be a nonempty string")
+        for dimension in self.shape:
+            _rank_value(dimension, "tensor dimension")
+        object.__setattr__(self, "shape", tuple(self.shape))
+        for name in ("root", "peer"):
+            value = getattr(self, name)
+            if value is not None:
+                _rank_value(value, name)
+        for name in ("input_splits", "output_splits"):
+            values = getattr(self, name)
+            if values is not None:
+                for value in values:
+                    _rank_value(value, name)
+                object.__setattr__(self, name, tuple(values))
+
+
+@dataclass(frozen=True)
+class P2PTransfer:
+    direction: str
+    tensor: Any
+    peer: int
+
+
+def validate_splits(splits: Sequence[int] | None, count: int, size: int) -> None:
+    if count < 0:
+        raise ValueError("All-to-all tensors require at least one dimension")
+    if splits is None:
+        if count % size:
+            raise ValueError("Equal all-to-all splits must divide dimension zero")
+    else:
+        for value in splits:
+            _rank_value(value, "split size")
+        if len(splits) != size or sum(splits) != count:
+            raise ValueError("Split sizes must be nonnegative and sum to dimension zero")
+
+
+def validate_manifests(
+    groups: Sequence[GroupSpec], manifests: Mapping[int, Sequence[CommunicationCall]],
+) -> None:
+    """Check signatures, peer matching and global COMM completion ordering.
+
+    Each manifest entry represents one sequentially ordered communication
+    completion. Matched P2P endpoints and collective participants are collapsed
+    into a single node; every rank's local order adds dependency edges. A cycle
+    is rejected even if every pairwise tensor signature matches. This catches
+    send-first rings and collective/P2P order inversions before device launch.
+
+    This check covers communication dependencies, not arbitrary model callback
+    dependencies or unreported communication inside an action.
+    """
+    manifests = {rank: tuple(calls) for rank, calls in manifests.items()}
+    specs = {group.name: group for group in groups}
+    if len(specs) != len(groups):
+        raise ValueError("Duplicate group names")
+    world = set(specs["world"].ranks) if "world" in specs else set(manifests)
+    for rank in manifests:
+        _rank_value(rank)
+    if set(manifests) != world:
+        raise ValueError("A manifest is required for every global rank")
+    if any(set(spec.ranks) - world for spec in groups):
+        raise ValueError("Every subgroup rank must belong to the declared world")
+    # Keys include the local order rather than assuming matching peers assigned
+    # the same number to their send and receive. Pair-index matching below is
+    # valid even when peer-local order numbers differ or a pair is reused.
+    completion_nodes: dict[tuple[int, int], tuple[Any, ...]] = {}
+    supported = {"reduce", "broadcast", "all_reduce_sum", "all_reduce_max", "all_to_all", "send", "recv"}
+    for rank, calls in manifests.items():
+        orders = [call.order for call in calls]
+        if orders != sorted(set(orders)):
+            raise ValueError(f"Rank {rank} communication order is not strictly increasing")
+        for call in calls:
+            spec = specs.get(call.group)
+            if spec is None or rank not in spec.ranks:
+                raise ValueError(f"Rank {rank} is not a member of {call.group}")
+            if call.operation not in supported or not call.dtype or any(n < 0 for n in call.shape):
+                raise ValueError("Invalid communication signature")
+            if call.operation in {"reduce", "broadcast"} and call.root not in spec.ranks:
+                raise ValueError("Collective root is not in its group")
+            if call.operation in {"send", "recv"} and (call.peer not in spec.ranks or call.peer == rank):
+                raise ValueError("P2P peer must be another member of its group")
+    for spec in groups:
+        sequences = {
+            rank: [call for call in manifests[rank]
+                   if call.group == spec.name and call.operation not in {"send", "recv"}]
+            for rank in spec.ranks
+        }
+        first = sequences[spec.ranks[0]]
+        if any(len(calls) != len(first) for calls in sequences.values()):
+            raise ValueError(f"Collective count mismatch for {spec.name}")
+        for index, reference in enumerate(first):
+            node = ("collective", spec.name, reference.order)
+            for rank, calls in sequences.items():
+                call = calls[index]
+                completion_nodes[rank, call.order] = node
+                signature = (call.order, call.operation, call.dtype, call.root)
+                expected = (reference.order, reference.operation, reference.dtype, reference.root)
+                if signature != expected:
+                    raise ValueError(f"Collective signature/order mismatch for {spec.name}")
+                if call.operation != "all_to_all" and call.shape != reference.shape:
+                    raise ValueError(f"Collective shape mismatch for {spec.name}")
+                if call.operation == "all_to_all":
+                    validate_splits(call.input_splits, call.shape[0] if call.shape else -1, spec.size)
+                    if call.output_splits is None or len(call.output_splits) != spec.size:
+                        raise ValueError("All-to-all manifests require explicit output splits")
+                    if any(count < 0 for count in call.output_splits):
+                        raise ValueError("Split sizes cannot be negative")
+                    if call.shape[1:] != reference.shape[1:]:
+                        raise ValueError("All-to-all tensor tails differ")
+            if reference.operation == "all_to_all":
+                for source_index, source in enumerate(spec.ranks):
+                    for destination_index, destination in enumerate(spec.ranks):
+                        send = sequences[source][index].input_splits
+                        receive = sequences[destination][index].output_splits
+                        if send is None or receive is None or send[destination_index] != receive[source_index]:
+                            raise ValueError(f"All-to-all split mismatch: {source} -> {destination}")
+        for first_index, source in enumerate(spec.ranks):
+            for destination in spec.ranks[first_index + 1:]:
+                left = [call for call in manifests[source]
+                        if call.group == spec.name and call.peer == destination and call.operation in {"send", "recv"}]
+                right = [call for call in manifests[destination]
+                         if call.group == spec.name and call.peer == source and call.operation in {"send", "recv"}]
+                if len(left) != len(right):
+                    raise ValueError(f"Unmatched P2P count: {source}, {destination}")
+                for index, (send, receive) in enumerate(zip(left, right)):
+                    if {send.operation, receive.operation} != {"send", "recv"} or (send.shape, send.dtype) != (receive.shape, receive.dtype):
+                        raise ValueError(f"P2P signature mismatch: {source}, {destination}")
+                    node = ("p2p", spec.name, source, destination, index)
+                    completion_nodes[source, send.order] = node
+                    completion_nodes[destination, receive.order] = node
+    _validate_completion_order(manifests, completion_nodes)
+
+
+def _validate_completion_order(
+    manifests: Mapping[int, Sequence[CommunicationCall]],
+    completion_nodes: Mapping[tuple[int, int], tuple[Any, ...]],
+) -> None:
+    dependencies: dict[tuple[Any, ...], set[tuple[Any, ...]]] = {
+        node: set() for node in completion_nodes.values()
+    }
+    for rank, calls in manifests.items():
+        sequence = [completion_nodes[rank, call.order] for call in calls]
+        for previous, current in zip(sequence, sequence[1:]):
+            dependencies[current].add(previous)
+    successors: dict[tuple[Any, ...], list[tuple[Any, ...]]] = {node: [] for node in dependencies}
+    indegrees = {node: len(deps) for node, deps in dependencies.items()}
+    for node, deps in dependencies.items():
+        for dependency in deps:
+            successors[dependency].append(node)
+    ready = [node for node, degree in indegrees.items() if degree == 0]
+    visited = 0
+    while ready:
+        node = ready.pop()
+        visited += 1
+        for successor in successors[node]:
+            indegrees[successor] -= 1
+            if indegrees[successor] == 0:
+                ready.append(successor)
+    if visited != len(dependencies):
+        blocked = sorted((repr(node) for node, degree in indegrees.items() if degree), key=str)
+        raise ValueError(f"Global communication dependency cycle: {blocked}")

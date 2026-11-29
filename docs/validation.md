@@ -1,0 +1,94 @@
+# Validation boundaries
+
+Development is source-only with respect to the training environment. No PyTorch,
+CUDA, NCCL, virtual environment or other dependency is downloaded. For the
+current package refactor, source-only validation uses:
+
+```sh
+python3 scripts/check_structure.py
+```
+
+This standard-library script parses source with AST and compiles it in memory
+without executing compiled code. It checks internal module/import-name
+resolution, public exports, import cycles, package dependency boundaries and
+eager PyTorch imports. It does not import the framework, run test suites or
+examples, launch training, or exercise a backend. Documentation and source
+inspection accompany these checks.
+
+Static architecture validation establishes source and dependency consistency.
+It does not establish tensor correctness, distributed liveness or measured
+overlap. The test cases and examples below remain definitions for later use.
+
+## Tests to run later
+
+These are future validation commands, not results of the current static review:
+
+```sh
+python3 -m unittest discover -s tests -v
+python3 -m examples.plan
+```
+
+The dependency-free suite checks cycles, communication order, lifetimes, resource
+accounting, concurrent Python actions, failure propagation, heterogeneous
+placement, shared identities, 1F1B liveness, matching peer declarations, global PP
+dependencies and profile persistence. Compile-only engine tests use tensor
+descriptors, not a numerical torch substitute.
+
+New integration definitions cover PP degrees 1/2/4, fewer microbatches than
+stages, mixed residency, repeated parameter keys, windows of 1/2, owner and
+nonowner ranks, clipping, whole-graph dependency certification and step-version
+signature stability. An optional CPU numerical definition compares all three
+residency modes with a serial reference. Their outcomes remain unverified.
+
+Synthetic planner inputs are not measurements. Execution traces record host-
+observed intervals; CUDA events/device profilers measure kernel/transfer service
+times. The profile database keeps these sources separate.
+
+## Existing PyTorch environment
+
+Run optional CPU/CUDA tests and check:
+
+1. Resident, streamed and mixed modes agree on gradients, optimizer states,
+   masters and publications over multiple steps.
+2. Microbatch accumulation and repeated parameter uses match ordinary PyTorch
+   with identical loss normalization and optimizer formulas.
+3. Dropout replay preserves RNG semantics; streamed weights are released between
+   forward and backward, including with asynchronous consumers.
+4. Clipping counts owner gradients once and nonfinite gradients do not commit.
+5. D2H reads and pinned-buffer recycling wait for actual DMA completion.
+6. A drained checkpoint restores the same next-step result.
+
+Muon uses explicit EMA momentum, Nesterov interpolation, independent matrix
+normalization and Newton–Schulz coefficients. Comparing Muon implementations
+requires matching these conventions and shape scaling, not only learning rate.
+
+## Existing distributed environment
+
+Begin with two ranks, then validate the intended mesh:
+
+- Owner-only updates and reduce/broadcast agree with a serial reference.
+- Dense/Expert DP groups contain exactly the intended replicas; global owner
+  ranks and unequal group sizes work.
+- Variable-split all-to-all matches a reference permutation, including empty
+  partitions; reverse exchange returns expected gradients.
+- PP agrees with a serial reference for one microbatch, fewer microbatches than
+  stages, and multiple steady steps.
+- Integrated PP/DP resident, streamed and mixed stages agree with a serial
+  reference at the same global batch and loss scale. Use the integrated example's
+  optional verification mode in an already provisioned runtime.
+- Preflight rejects mismatched collectives, roots, peers, dtypes and split sizes.
+- CUDA peaks stabilize, pinned leases return to zero and completion chains do
+  not retain an unbounded history.
+- Deployment timeout/process-failure behavior is tested. One rank cannot safely
+  recover by retrying a distributed operation independently.
+
+## Performance acceptance
+
+Compare end-to-end tokens/s at the same global work and numerical policy.
+Inspect exposed stalls on device timelines; measure concurrent whole-node DMA
+instead of extrapolating a single GPU's bandwidth. Record CUDA peaks, pinned
+memory, CPU DRAM/NUMA pressure, collective tails and stage imbalance, then
+calibrate the simulator using these measurements.
+
+A valid graph and passing standard-library suite do not establish numerical
+correctness on CUDA or any particular multi-node throughput.

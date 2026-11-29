@@ -1,0 +1,198 @@
+# Runtime architecture
+
+The packages separate contracts (`core`), execution and weight storage
+(`runtime`), generic graph certification (`compiler`), concrete model adapters
+(`modeling`), and training state and scheduling (`training`). Placement and
+measurement tools live in `planning` and `profiling`. The top-level package
+exports only basic graph types. See [package structure](package_structure.md)
+for dependency rules and import migration.
+
+## Identity, execution and placement
+
+- `ParameterSpec.key` identifies one numerical optimization unit. Aliases and
+  repeated uses share that key. Muon units contain complete matrices; leading
+  dimensions may batch independent matrices.
+- `Invocation.id` identifies an execution site. Multiple sites can reference
+  the same parameters. The graph compiler adds microbatch identity.
+- `ParameterProfile` describes unique storage; `InvocationProfile` describes
+  each call's work, temporary memory and retained activations.
+- `PlacementPlan` chooses stage boundaries and reports modeled memory/cost.
+  `ParameterSpec` selects residency and a global optimizer owner. Communication
+  groups identify actual parameter replicas.
+- `TaskGraph` states dependencies, resource claims and a fixed communication
+  order. Backends implement the asynchronous completion contracts.
+
+The low-level graph is independent of the reference block engine, and explicit
+placement can be supplied without invoking the automatic planner.
+
+## Unified compilation
+
+`TrainingEngine` uses `FunctionalStageLowerer` for both a local block sequence
+and a distributed pipeline. `PipelineGraphBuilder` supplies stage-local 1F1B
+dependencies, boundary sends/receives and activation slots; the lowerer expands
+each stage operation into weight staging, H2D, block math and CPU retirement.
+`UpdateGraphBuilder` adds the same reduction, optimizer and publication path in
+both cases. One executor sees the complete local DAG.
+
+`PipelineConfig` contains global boundary specifications and a unique parameter
+registry. Registry entries identify the stage, actual replica group, complete
+shape, compute dtype and owner. Each rank validates its local store against the
+registry. Residency and window sizes may differ across stages; repeated uses
+within a stage share one key and one optimizer update.
+
+`plan_joint_communication` expands the logical pipeline across all replica lanes,
+then inserts reductions, owner-norm statistics, publications and a final world
+commit fence. Reductions can overlap the earlier stages' backward drain. Ready
+pipeline transfers take precedence; publications follow the global parameter
+order, also used by bounded optimizer slots. Graph ordering is deterministic,
+not a function of which rank happens to become ready first.
+
+## Parameter states
+
+`runtime.WeightStore` owns CPU compute-weight backing, optional resident device
+weights, transient weight leases and versioned publication. It allocates no
+training gradients, FP32 masters or optimizer moments. `runtime.PinnedPool`
+provides bounded host staging. `training.ParameterStore` composes these runtime
+mechanisms with FP32 gradient accumulation, owner-only master/optimizer state,
+updates and training checkpoint metadata; it remains the store passed to
+`TrainingEngine`.
+
+`modeling.FunctionalBlock` depends on the core `WeightView` and `GradientSink`
+protocols. Backward asks `parameter_version(key)` and calls
+`accumulate(key, gradient)`, without reaching into a training store's entries.
+
+Every local replica has a CPU low-precision backing value and a GPU FP32 gradient
+buffer. Resident parameters additionally keep GPU compute weights. Streamed
+parameters acquire transient leases. Only the owner holds CPU FP32 master and
+momentum/Adam state.
+
+```text
+committed version t
+  -> stage CPU backing -> H2D -> lease t -> compute/recompute
+  -> completed last reader -> release lease
+  -> completed all gradient contributions -> SUM to owner
+  -> stage optimizer state -> H2D -> GPU direction/new state
+  -> D2H complete -> accepted step -> CPU master update
+  -> owner H2D -> replica broadcast -> replica backing D2H
+  -> publication commit -> committed version t+1
+```
+
+Both residency policies share this update path. New GPU momentum returns to CPU
+and is committed with the master. Ownership distributes complete matrices or
+registered matrix groups, rather than independently orthogonalizing flat slices.
+
+`PinnedPool` bounds weight/optimizer staging bytes and fails explicitly when the
+budget is insufficient. It currently allocates bounded leases, not a recycled
+allocation cache. CPU authoritative state is pageable. The block engine limits
+prefetch and optimizer windows and checks a conservative staging budget.
+Input pinning and small scalar/statistics buffers are separate from that pool.
+Activations, gradients and kernel workspaces also require a GPU memory budget.
+
+## True streaming and recomputation
+
+Deleting a module's weight reference does not release tensors saved by autograd.
+`FunctionalBlock` runs forward without grad, retains input/output plus RNG state,
+and recomputes under the same weight version in backward. Shared uses contribute
+to the same FP32 buffer; the update waits for **all** backward uses and old-version
+lease releases.
+
+The adapter replays default-generator dropout and restores the outer CPU/CUDA
+RNG state. It rejects registered buffers and changes to training mode. Modules
+must not mutate parameters, inputs or Python state. External generators need a
+custom replay contract. Retained activations still need a memory budget.
+
+FP32 accumulation describes the persistent buffer. With BF16 functional weights,
+autograd first produces a BF16 weight gradient before this implementation adds
+it to FP32. True FP32 weight-gradient GEMM output requires a specialized adapter;
+this implementation does not claim to provide that kernel.
+
+## Asynchronous completion
+
+`Task.action(context)` enqueues work on the current lane and returns a Python
+result. A returned CUDA Tensor may exist before its contents are ready:
+
+- CUDA consumers wait on the producer event in their own stream.
+- CPU consumers launch only after actual completion. This protects D2H reads,
+  CPU updates, pinned-source mutation and storage recycling.
+
+The backend retains input/output storage, tracked work and explicitly retained
+objects until completion. The executor retires outputs after consumers capture
+them, rather than retaining all activations for the whole step. Resource capacity
+is held until actual completion, not merely enqueue.
+
+CUDA actions must not launch untracked work on another stream. Distributed work
+registers with `context.track_work`; the backend orders its current stream after
+NCCL before recording its completion event. CPU actions must remain CPU-only.
+Custom adapters own external tensor stream handoffs and storage lifetimes.
+
+One communication stream provides a conservative ordered NCCL path while
+communication overlaps compute, copies and optimizer kernels. Multiple NCCL
+streams require a stronger global ordering proof. See
+[PyTorch CUDA semantics](https://docs.pytorch.org/docs/stable/notes/cuda.html) and
+[process-group semantics](https://docs.pytorch.org/docs/stable/distributed.html).
+
+## Distributed topology and normalization
+
+`ParallelMesh` maps `(replica, pipeline_stage, local_gpu)` to a global rank:
+EP groups remain in one node; Expert DP groups contain matching expert ranks at
+the same stage; dense DP groups contain all dense replicas at that stage; PP
+groups connect matching local ranks across stages in one replica.
+
+The application initializes distributed state and binds the CUDA device first.
+Group creation is explicit and identically ordered on all ranks, including
+nonmembers. Optional setup warmup initializes NCCL before subset P2P calls.
+Imports do not initialize distributed state.
+
+Communication tasks have predetermined order IDs. Local readiness never changes
+that order. Explicit Gloo preflight validates group, operation, root/peer, dtype,
+shape, order and all-to-all split counts, then rejects cycles in the merged
+communication completion graph. The integrated engine gathers the fully lowered
+rank graphs and uses `compiler.validate_joint_graphs` to collapse matching
+communication endpoints and validate their
+combined compute, offload, slot-reuse and communication dependencies. This
+includes dependencies absent from an abstract PP schedule. The first distributed
+step requires a world-sized Gloo control group; later steps must preserve the
+certified manifest and graph structure, modulo their version prefix. Changing
+the topology, microbatch count or dependency windows requires rebuilding and
+certifying all engines together. Initial numerical weights must agree across replicas;
+metadata validation does not compare all parameter bytes.
+
+Preflight entries describe sequential communication completions. The PP builder
+uses one matching transfer per entry. A custom atomic multi-transfer P2P batch
+needs a corresponding compound graph/manifest representation; listing its
+transfers as independent sequential entries can conservatively reject a valid
+batch. The raw batched-P2P primitive does not override this scheduling contract.
+
+Roots and peers use global ranks. All reductions use SUM. For token-sum loss,
+pass `loss_scale=1/global_valid_tokens`. Dense and expert group sizes differ, but
+both must represent the same objective. Do not divide expert gradients by a
+smaller group size again. Distributed parameter order is explicit and globally
+agreed; local order defaults to reverse earliest forward use to prioritize
+gradients that become ready first, including shared weights.
+
+## Clipping, failure and step boundaries
+
+Finite checking introduces a global acceptance fence before CPU master commits.
+Owner gradients contribute once to FP64 norm statistics. Clipping, when enabled,
+scales reduced gradients before optimizer computation. Without clipping, GPU
+updates may be speculative while CPU authoritative state waits for acceptance.
+Unused parameters have zero gradients, with consistent momentum/decay semantics.
+
+The engine drains publications at `train_step` return. In the integrated PP
+path the final world fence waits for local CPU publication commits, all weight
+leases, record retirement and pipeline completion. Every stage therefore starts
+the next step under the committed version. It overlaps work inside a step but
+does not start step t+1 forward during step t publication. The callback-only PP
+runtime also supplies a synchronous completion fence. Custom
+multi-step graphs need per-parameter version/read dependencies before removing
+these conservative boundaries.
+
+Exceptions are fail-stop. Scheduling stops after a reported failure; backend
+close drains launched work while retaining its buffers. A failed store may have
+outstanding leases or partial commits and must be recreated from a checkpoint.
+In-memory rollback and distributed process-failure recovery are not implemented.
+
+`state_dict` and `load_state_dict` are drained-boundary primitives requiring
+matching keys, ownership, shapes, dtypes and optimizer settings. They do not
+reshard checkpoints across worlds. Production checkpoint IO must coordinate
+rank files and atomically publish a global manifest after every rank succeeds.

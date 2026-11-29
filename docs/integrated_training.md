@@ -1,0 +1,213 @@
+# Pipeline parallelism and CPU offload in one training graph
+
+`TrainingEngine` composes parameter residency, optimizer ownership, pipeline
+parallelism and data parallelism. Resident weights (scheme 1), streamed weights
+(scheme 2), and mixtures of the two use the same stage compiler and update
+compiler. CPU FP32 master parameters and optimizer state belong to each
+parameter's designated owner in both residency modes. GPU optimizer work remains
+an explicit part of the graph.
+
+Pipeline degree one uses this same engine with an empty boundary list. Changing
+pipeline degree changes stage placement and the communication graph; it does not
+select a separate training loop or a separate optimizer implementation.
+
+## Model and placement contracts
+
+Each rank provides its local `Invocation` sequence and `ParameterStore`, plus
+the same global `PipelineConfig` metadata as every other rank:
+
+```python
+from tierweave.core import Invocation, ParameterPlacement, TensorSpec
+from tierweave.runtime import Communicator, Executor
+from tierweave.modeling import FunctionalBlock
+from tierweave.training import EngineConfig, ParameterStore, PipelineConfig, TrainingEngine
+
+engine = TrainingEngine(
+    store,
+    local_invocations,
+    Executor(backend),
+    communicator=Communicator(groups),
+    config=EngineConfig(prefetch_depth=2, optimizer_window=2, max_grad_norm=1.0),
+    pipeline=PipelineConfig(
+        boundaries=activation_specs,
+        parameters=global_parameter_registry,
+        gradient_boundaries=gradient_specs,  # Optional; defaults to activation_specs.
+    ),
+)
+```
+
+Every `ParameterPlacement` identifies a key, pipeline stage, replica group,
+actual global owner rank, full tensor shape and compute-weight dtype. The
+registry includes parameters absent from the current rank. Replica groups must
+stay inside one pipeline stage; their optimizer owners must be actual group
+members. A shared parameter has one key and may be used repeatedly within that
+stage. Sharing one parameter across pipeline stages is currently rejected.
+
+The registry order is the default global parameter order. A caller can supply
+`parameter_order` explicitly, containing every registry key exactly once. For a
+chain, reverse the order of each parameter's earliest forward use: this reflects
+when its last backward contribution arrives, including repeated uses. Local
+replicas must not independently reorder collectives based on observed readiness.
+
+Boundary `TensorSpec` values describe one local microbatch. Different boundaries
+can have different dimensions. The functional engine requires matching activation
+and gradient shapes and dtypes at each boundary: autograd returns input gradients
+in the input dtype. Different wire dtypes need explicit casting in a custom
+stage lowerer. Parameters, costs and shapes are metadata;
+the compiler does not assume a fixed layer size or model family. The supplied
+placement is validated and scheduled; automatic model partition search is a
+separate planning concern.
+
+`FunctionalBlock` adapts pure, buffer-free, single-input/single-output Tensor
+modules and recomputes their forward pass during backward. The module is a
+blueprint. `ParameterStore` composes runtime `WeightStore` storage with training
+gradients and owner state. The adapter receives a core `WeightView` and uses the
+`GradientSink` protocol for version checks and accumulation; it does not import
+the training store. Arbitrary
+Python model control flow, dynamic boundary shapes, cross-stage tied weights and
+hidden collectives inside a block require a different explicit adapter.
+
+## Scheduling and dependencies
+
+`FunctionalStageLowerer` expands every local PP operation into the shared
+`TaskGraph`: input/target staging, parameter staging, H2D copies, forward or
+recomputed backward, gradient accumulation and CPU buffer retirement. It does
+not run a nested executor. `PipelineGraphBuilder` adds the stage-level 1F1B
+schedule and matched activation/gradient sends and receives around those tasks.
+
+`UpdateGraphBuilder` consumes each parameter's last backward producer and all
+of its old-version reader-release tasks. It adds owner reduction, optional global
+statistics, state prefetch, GPU optimizer work, D2H results, CPU application,
+weight publication and version commits. The same builder serves PP=1 and PP>1.
+
+```mermaid
+flowchart LR
+    F[Weight stage and H2D] --> C[Forward or backward]
+    C --> R[Old-version reader release]
+    C --> G[Last gradient contribution]
+    G --> D[Reduce to owner]
+    D --> N[Global finite check and optional clipping]
+    S[CPU state stage and H2D] --> O[GPU optimizer]
+    D --> O
+    N -->|When clipping| O
+    O --> H[D2H update]
+    H --> A[Apply FP32 master on CPU]
+    R --> A
+    N --> A
+    A --> P[Publish compute weights to replicas]
+    P --> V[Commit local versions]
+    V --> W[Final world version fence]
+```
+
+The joint communication planner orders PP transfers, replica reductions,
+statistics, publication broadcasts and the final fence together. Its abstract
+reduction readiness follows a stage's final backward; ready PP transfers receive
+priority during ordering. Local dependencies still identify the precise last
+contribution for each parameter. A single deterministic communication order
+avoids incompatible per-rank collective and P2P launch orders.
+
+H2D, D2H, model compute, communication and optimizer work use separate execution
+lanes. CUDA events and tracked communication work carry dependencies across
+streams. CPU actions wait for actual completion before reading copied data or
+retiring a buffer; a queued CUDA wait alone does not make a CPU read safe.
+Receive-window reuse similarly waits for activation and weight-lease retirement.
+
+Prefetch depth and optimizer windows bound concurrency, and the host staging
+pool enforces a byte limit. They are scheduling constraints rather than a claim
+that all communication is hidden: achievable overlap depends on link bandwidth,
+kernel duration, device resources and the selected placement. With clipping,
+optimizer compute waits for the global norm. Without clipping, speculative GPU
+optimizer work may start earlier; authoritative CPU application still waits for
+finite acceptance, reader retirement and the step's commit dependencies.
+
+Every microbatch uses the same parameter version for that step. Publication
+waits for the necessary old-version readers even on nonowner replicas. The final
+world fence follows old-version PP work, local commits and cleanup. A successful
+`train_step` therefore returns only after ranks can enter the next version.
+
+## Normalization, finite checks and clipping
+
+Replica gradients are summed to the designated owners. The loss scale is
+explicit and must describe the global objective. For this example's squared
+error sum:
+
+```text
+dense_DP = world_size / PP
+global_batch = dense_DP * microbatches * local_microbatch_size
+loss_scale = 1 / (global_batch * final_output_width)
+```
+
+Only the last stage evaluates the loss. Stage zero supplies microbatch input
+tensors, the last stage supplies target tensors, and intermediate stages supply
+`Microbatch(None, None)` placeholders. For PP=1 the local microbatch supplies
+both. All ranks supply the same number of microbatches and the same loss scale;
+only the last stage receives a `loss_fn`.
+
+Global statistics count each reduced gradient on its unique optimizer owner.
+FP64 squared norms and finite indicators are combined across the world, so
+clipping covers all stages without counting DP replicas twice. The clipping
+coefficient is applied before computing an AdamW or Muon update. CPU master and
+optimizer-state mutations wait for global acceptance. A failed execution marks
+the engine unusable; rebuilding/recovering collectively is required before
+issuing further communication.
+
+## Preflight and example
+
+Before the first distributed step, provide a world-sized Gloo control group.
+Preflight uses `tierweave.compiler` to check the combined communication
+manifests and expanded rank graphs, including implicit communication order
+edges. The 1F1B schedule and the PP/reduction/publication plan remain in
+`tierweave.training` because they encode training dependencies. It validates operation
+matching, metadata agreement and cross-rank dependency cycles before launching
+the planned training work. A cached certificate rejects later plan changes;
+changing microbatch counts, placement or graph structure requires collective
+reconstruction and certification.
+
+`examples/train_pipeline_offload.py` constructs unequal-width local stages with
+deterministically identical replica initialization. Full parameters receive
+round-robin owners drawn from their actual stage DP group. `--residency` accepts
+one policy or one comma-separated policy per stage; `mixed` keeps alternate
+blocks resident and streams the others. The example holds global batch size
+fixed across topology choices and derives the local microbatch size from DP.
+
+The following commands are for a future machine with PyTorch already available.
+They were not executed as part of this code-only implementation.
+
+CPU/Gloo: emulate four logical nodes, two pipeline stages and two dense replicas:
+
+```bash
+torchrun --standalone --nproc-per-node=4 -m examples.train_pipeline_offload \
+  --device cpu --gpus-per-node 1 --pp 2 --residency resident,streamed \
+  --widths 16,24,12 --global-batch-size 64 --microbatches 4 --verify
+```
+
+CPU/Gloo: PP=1 with mixed residency uses the identical engine entry point:
+
+```bash
+torchrun --standalone --nproc-per-node=2 -m examples.train_pipeline_offload \
+  --device cpu --gpus-per-node 1 --pp 1 --residency mixed --verify
+```
+
+Two physical GPU nodes, four processes per node, PP=2 and four dense replicas;
+run on both nodes with a shared rendezvous address and the corresponding node
+rank:
+
+```bash
+torchrun --nnodes=2 --nproc-per-node=4 --node-rank="$NODE_RANK" \
+  --master-addr="$MASTER_ADDR" --master-port=29500 \
+  -m examples.train_pipeline_offload --device cuda --gpus-per-node 4 --pp 2 \
+  --residency mixed,streamed --global-batch-size 64 --microbatches 4 \
+  --dtype bfloat16 --optimizer muon
+```
+
+`--optimizer muon` uses complete matrix Muon updates and AdamW for vectors.
+`--verify` requires float32 and AdamW. After the first step's final version
+fence, it gathers owner FP32 masters and compares them with a full CPU serial
+AdamW step over every dense replica's inputs. The reference uses the same global
+loss scale and clipping rule, and also compares the global mean loss. Reporting
+and verification use the Gloo control group after the training graph completes;
+they are diagnostics, not additional optimizer communication inside the DAG.
+
+No performance claim follows from static checks. Numerical comparisons,
+multi-process deadlock checks, CUDA lifetime checks and overlap profiling still
+need an existing CPU/Gloo or CUDA/NCCL execution environment.
