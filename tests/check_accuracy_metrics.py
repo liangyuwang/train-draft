@@ -94,6 +94,9 @@ class Tensor:
     def all(self):
         return all(self.values)
 
+    def sort(self):
+        return types.SimpleNamespace(values=self._new(sorted(self.values)))
+
     def argmax(self):
         return self._new([max(range(len(self.values)), key=self.values.__getitem__)], ())
 
@@ -125,6 +128,77 @@ def measure(actual, reference, atol=.125, rtol=0., **kwargs):
     result = tensor_metrics(TORCH, a, b, atol, rtol, **kwargs)
     json.dumps(result, allow_nan=False)
     return result
+
+
+class FLADistributionTests(unittest.TestCase):
+    def compare(self,actual,baseline,reference=None,atol=.01,rtol=0.):
+        reference=[0.]*len(actual) if reference is None else reference
+        result=fla_comparable_metrics(TORCH,Tensor(actual),Tensor(baseline),Tensor(reference),atol,rtol,
+                                      policy='fla_distribution')
+        json.dumps(result,allow_nan=False)
+        return result
+
+    def test_explicit_policy_preserves_old_contract(self):
+        old=accuracy_policy_metadata('fla_comparable')
+        new=accuracy_policy_metadata('fla_distribution')
+        self.assertEqual(old['version'],1);self.assertEqual(new['version'],1)
+        self.assertIn('each normalized',new['distribution_gate'])
+        self.assertNotEqual(old['name'],new['name'])
+
+    def test_crossing_roundoff_can_pass_without_relabeling_pointwise(self):
+        result=self.compare([.13,.01],[.029,.20],atol=.03)
+        self.assertTrue(result['passed'])
+        self.assertFalse(result['strict_native_passed'])
+        self.assertFalse(result['pointwise_policy_passed'])
+        self.assertEqual(result['elements_outside_envelope'],1)
+        self.assertEqual(result['worst_scaled']['index'],[0])
+        self.assertTrue(all(v['passed'] for v in result['distribution_checks'].values()))
+
+    def test_permutation_is_distribution_invariant_but_diagnostic_retained(self):
+        result=self.compare([.1,.2,.3],[.3,.2,.1])
+        self.assertTrue(result['passed']);self.assertFalse(result['pointwise_policy_passed'])
+        self.assertEqual(result['distribution_checks']['max']['native'],30.)
+
+    def test_maximum_rejects_sparse_spike_despite_smaller_rmse(self):
+        result=self.compare([.5]+[0.]*99,[.1]*100)
+        self.assertTrue(result['distribution_checks']['absolute_rmse']['passed'])
+        self.assertFalse(result['passed'])
+        self.assertIn('max',result['failed_distribution_checks'])
+
+    def test_quantiles_reject_widespread_error_despite_better_max_and_rms(self):
+        result=self.compare([.02]*1000,[0.]*990+[1.]*10)
+        self.assertTrue(result['distribution_checks']['absolute_rmse']['passed'])
+        self.assertTrue(result['distribution_checks']['absolute_max']['passed'])
+        self.assertFalse(result['distribution_checks']['p90']['passed'])
+        self.assertFalse(result['passed'])
+
+    def test_normalization_protects_small_reference_values(self):
+        result=self.compare([1000.,.1],[1000.,0.],[1000.,0.],atol=.03,rtol=.1)
+        self.assertTrue(result['distribution_checks']['absolute_max']['passed'])
+        self.assertFalse(result['distribution_checks']['max']['passed'])
+        self.assertFalse(result['passed'])
+
+    def test_parameter_groups_cannot_hide_behind_other_group(self):
+        actual={'dparams':Tensor([.02,.02]+[0.]*998)}
+        baseline={'dparams':Tensor([0.,0.]+[1.]*998)}
+        reference={'dparams':Tensor([0.]*1000)}
+        budgets={'gradient':{'atol':.01,'rtol':0.},'forward':{'atol':.01,'rtol':0.}}
+        result=fla_comparable_results(TORCH,actual,baseline,reference,budgets,
+            parameter_slices=[('small',0,2),('large',2,1000)],policy='fla_distribution')
+        self.assertTrue(result['dparams']['passed'])
+        self.assertFalse(result['dparams.small']['passed'])
+
+    def test_empty_singleton_and_nearest_rank(self):
+        self.assertTrue(self.compare([],[])['passed'])
+        self.assertFalse(self.compare([.011],[0.])['passed'])
+        result=self.compare([.01,.02,.03,.04],[.01,.02,.03,.04])
+        self.assertEqual(result['distribution_checks']['p50']['native'],2.)
+        self.assertEqual(result['distribution_checks']['p999']['native'],4.)
+
+    def test_nonfinite_and_invalid_shapes_are_rejected(self):
+        self.assertFalse(self.compare([float('nan')],[0.])['valid'])
+        self.assertFalse(self.compare([0.,0.],[0.])['valid'])
+        self.assertFalse(self.compare([1e308],[-1e308],reference=[1e308])['valid'])
 
 
 class FLAComparableTests(unittest.TestCase):

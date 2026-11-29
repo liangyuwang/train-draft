@@ -139,6 +139,15 @@ class FrozenPlan(unittest.TestCase):
         with self.assertRaises(m.TrafficError): self.resolve()
         self.assertFalse(self.resolve(allow_diagnostic=True)['native_accuracy_qualified'])
 
+    def test_distribution_policy_uses_its_selected_gate(self):
+        self.doc['arguments']['accuracy_policy']='fla_distribution'
+        self.doc['results'][0].update(native_accuracy_passed=False,policy_accuracy_passed=True,accuracy_passed=True)
+        self.save()
+        self.assertTrue(self.resolve()['accuracy_qualified'])
+        self.doc['results'][0]['policy_accuracy_passed']=False;self.save()
+        with self.assertRaises(m.TrafficError):self.resolve()
+        self.assertFalse(self.resolve(allow_diagnostic=True)['accuracy_qualified'])
+
     def test_fla_replay_uses_benchmark_chunk_and_precision(self):
         row=self.doc['results'][0]
         row.update(variant='fla',native_options=None,native_schedule=None,native_accuracy_passed=None,

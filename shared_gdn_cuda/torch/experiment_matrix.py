@@ -21,13 +21,16 @@ import time
 from shared_gdn.core import Config
 from .fla_reference import parameter_count, state_size
 
-SCHEMA = 1
+SCHEMA = 2
 ROOT = Path(__file__).resolve().parents[2]
 PAIRED = ('native_window_autotuned', 'native_window_autotuned_overlap')
 CACHE = ('native_window_autotuned', 'native_window_autotuned_policy', 'native_window_autotuned_prewarm')
 TENSOR = ('native_window_wy_core_reference', 'native_window_wy_local_bf16',
           'native_window_wy_grad_bf16', 'native_window_wy_boundary_bf16',
           'native_window_wy_core_bf16', 'native_window_wy_all_bf16')
+FIXED = ('native_window_fixed_bf16', 'native_window_fixed_bf16_overlap')
+WARPS = ('native_window_fixed_bf16', 'native_window_fixed_bf16_warp4')
+QUALIFIED = ('accuracy_qualified','fla_comparable_qualified','fla_distribution_qualified')
 PHASES = ('prefill', 'backward', 'forward_backward', 'decode')
 ACTIVATION_IO_FIELDS = ('hidden_checkpoint_calls','hidden_checkpoint_payload_bytes',
     'hidden_prefetch_calls','hidden_prefetch_payload_bytes','direct_final_calls',
@@ -35,7 +38,7 @@ ACTIVATION_IO_FIELDS = ('hidden_checkpoint_calls','hidden_checkpoint_payload_byt
 MODELS = {'regression': (128,2,64,96), 'd512': (512,4,128,128),
           'd1024': (1024,8,128,128), 'd2048': (2048,16,128,128),
           'd4096': (4096,32,128,128), 'heads64': (1024,16,64,64)}
-PRESETS = ('smoke','primary','geometry','context','cache','precision','tensor','pressure')
+PRESETS = ('smoke','primary','geometry','context','cache','precision','tensor','pressure','fixed','warps')
 
 
 def digest(value):
@@ -72,6 +75,12 @@ def preset_cases(name):
     if name=='primary':
         return [case(m,batch=b,loops=l,role='small_model_control' if m=='regression' else 'primary')
                 for b in (1,8) for m in ('regression','d512','d1024','d2048') for l in (1,4,16)]
+    if name=='fixed':
+        return [case(m,batch=b,loops=l,variants=FIXED,role='fixed_bf16_overlap')
+                for b in (1,8) for m in ('d512','d1024','d2048') for l in (1,4,16)]
+    if name=='warps':
+        return [case(m,batch=b,length=n,variants=WARPS,role='fixed_bf16_warp_objective')
+                for b in (1,8) for m in ('regression','d1024') for n in (2048,8192)]
     if name=='geometry':
         return [case(m,batch=b,loops=l,role='fixed_hidden_head_geometry')
                 for b in (1,8) for m in ('d1024','heads64') for l in (1,4,16)]
@@ -126,7 +135,7 @@ def capacity(spec, phases):
 
 def parse_args(argv=None):
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('action',nargs='?',choices=('plan','run'),default='plan')
+    p.add_argument('action',nargs='?',choices=('plan','run','collect'),default='plan')
     p.add_argument('--preset',choices=PRESETS,nargs='+',default=['primary'])
     p.add_argument('--output-dir',type=Path,default=Path('reports/experiment_matrix'))
     p.add_argument('--phases',choices=PHASES,nargs='+',default=list(PHASES))
@@ -136,8 +145,8 @@ def parse_args(argv=None):
     p.add_argument('--warmup',type=int,default=3); p.add_argument('--repeats',type=int,default=10)
     p.add_argument('--decode-steps',type=int,default=16)
     p.add_argument('--autotune-max-candidates',type=int,default=56)
-    p.add_argument('--autotune-warmup',type=int,default=1); p.add_argument('--autotune-repeats',type=int,default=3)
-    p.add_argument('--accuracy-policy',choices=('strict','fla_comparable'),default='strict')
+    p.add_argument('--autotune-warmup',type=int,default=3); p.add_argument('--autotune-repeats',type=int,default=7)
+    p.add_argument('--accuracy-policy',choices=('strict','fla_comparable','fla_distribution'),default='strict')
     p.add_argument('--diagnostic-timing',action='store_true',help='explicit finite-failure profiling; never qualifies failed accuracy')
     p.add_argument('--device',default='cuda:0'); p.add_argument('--seed',type=int,default=2027)
     p.add_argument('--python',default=sys.executable)
@@ -145,6 +154,11 @@ def parse_args(argv=None):
     p.add_argument('--capacity-fraction',type=float,default=.85)
     p.add_argument('--capacity-limit-gib',type=float,default=None,help='optional tighter cap for lower-bound precheck')
     p.add_argument('--resume',action='store_true',help='reuse only exact-identity complete reports, recheck file hash')
+    p.add_argument('--profile-phases',choices=PHASES,nargs='+',default=None,help='collect requires an explicit measured phase selection')
+    p.add_argument('--profile-tools',choices=('nsys','ncu'),nargs='+',default=None,help='collect requires explicit profiler tools')
+    p.add_argument('--profile-variants',nargs='+',default=None,help='default: FLA and every native variant in selected cases')
+    p.add_argument('--max-profile-jobs',type=int,default=12,help='explicit job-count ceiling; narrow selection or raise deliberately')
+    p.add_argument('--allow-diagnostic-profile',action='store_true',help='profile measured accuracy failures without qualifying them')
     args=p.parse_args(argv)
     if (args.warmup<0 or args.repeats<1 or args.decode_steps<1 or args.autotune_max_candidates<2
             or args.autotune_warmup<0 or args.autotune_repeats<1 or (args.max_cases is not None and args.max_cases<1)):
@@ -153,7 +167,10 @@ def parse_args(argv=None):
     if not math.isfinite(args.capacity_fraction) or not 0<args.capacity_fraction<=1: p.error('capacity-fraction must be in (0,1]')
     if args.capacity_limit_gib is not None and (not math.isfinite(args.capacity_limit_gib) or args.capacity_limit_gib<=0):
         p.error('capacity-limit-gib must be finite and positive')
-    for name in ('preset','phases','variants','case_id'):
+    if args.max_profile_jobs<1: p.error('max-profile-jobs must be positive')
+    if args.action=='collect' and not (args.case_id and args.profile_phases and args.profile_tools):
+        p.error('collect requires --case-id, --profile-phases and --profile-tools; no implicit full sweep')
+    for name in ('preset','phases','variants','case_id','profile_phases','profile_tools','profile_variants'):
         value=getattr(args,name)
         if value is not None and len(value)!=len(set(value)): p.error('duplicate '+name)
     return args
@@ -227,7 +244,7 @@ def build_plan(args):
             'same_fla_controls':same_fla_controls(args),
             'contract':{'packages_installed':False,'default_action':'plan_only_no_gpu',
                 'accuracy':'Existing benchmark budgets unchanged; explicit policy recorded, no auto tolerance inflation.',
-                'pairing':'Autotune once with fixed requested window/stride; overlap/cache siblings reuse the same plan.',
+                'pairing':'Autotuned presets calibrate once; fixed/warps presets never tune. Matched siblings change only the named switch.',
                 'timing':'Uninstrumented benchmark only; Nsight capture is a separate command.',
                 'fla':'Same input/weights; native recomputation vs ordinary FLA autograd remains an explicit algorithmic difference.',
                 'small_model':'D128 has a different K/V ratio and is a regression control, not a pure-width scaling datapoint.'}}
@@ -295,24 +312,28 @@ def validate_report(report, spec, phases):
             counter_errors.append({'variant':row.get('variant'),'phase':row.get('phase'),'missing_or_invalid':missing})
     counters_valid=not counter_errors
     checks=[]
-    for variant,knob in (('native_window_autotuned_overlap','overlap'),
-                         ('native_window_autotuned_policy','cache_weights'),
-                         ('native_window_autotuned_prewarm','prewarm_weights')):
+    for base,variant,knob,off,on in (
+            ('native_window_autotuned','native_window_autotuned_overlap','overlap',False,True),
+            ('native_window_autotuned','native_window_autotuned_policy','cache_weights',False,True),
+            ('native_window_autotuned','native_window_autotuned_prewarm','prewarm_weights',False,True),
+            ('native_window_fixed_bf16','native_window_fixed_bf16_overlap','overlap',False,True),
+            ('native_window_fixed_bf16','native_window_fixed_bf16_warp4','wy_tensor_warps',2,4)):
+
         if variant not in spec['variants']: continue
         for phase in phases:
-            left=next((r for r in rows if r.get('variant')=='native_window_autotuned' and r.get('phase')==phase),None)
+            left=next((r for r in rows if r.get('variant')==base and r.get('phase')==phase),None)
             right=next((r for r in rows if r.get('variant')==variant and r.get('phase')==phase),None)
             if left is None or right is None:
                 checks.append({'variant':variant,'phase':phase,'passed':False,'reason':'missing pair'});continue
             lo,ro=left.get('native_options') or {},right.get('native_options') or {}
             differences=sorted(k for k in lo.keys()|ro.keys() if lo.get(k)!=ro.get(k))
-            checks.append({'variant':variant,'phase':phase,'passed':differences==[knob] and lo.get(knob) is False
-                           and ro.get(knob) is True and left.get('native_schedule')==right.get('native_schedule'),
+            checks.append({'variant':variant,'phase':phase,'control':base,'changed_option':knob,'passed':differences==[knob] and lo.get(knob)==off
+                           and ro.get(knob)==on and left.get('native_schedule')==right.get('native_schedule'),
                            'different_options':differences})
     controls=all(c['passed'] for c in checks)
-    terminal=report.get('status') in ('passed','passed_with_fla_mismatch','fla_comparable_passed')
+    terminal=report.get('status') in ('passed','passed_with_fla_mismatch','fla_comparable_passed','fla_distribution_passed')
     qualified=finite and controls and counters_valid and terminal and all(r.get('timing_classification') in
-                   ('accuracy_qualified','fla_comparable_qualified') for r in rows)
+                   QUALIFIED for r in rows)
     return {'measurement_complete':finite,'configuration_matches':configuration_matches,'paired_controls_valid':controls,'paired_checks':checks,
             'accuracy_qualified':qualified,'child_status':report.get('status'),
             'activation_io_contract_passed':counters_valid,'activation_io_errors':counter_errors,
@@ -328,7 +349,7 @@ def profiling_commands(args, spec, report_path, report):
         for tool in ('nsys','ncu'):
             prefix=report_path.parent/('profile_'+row['variant']+'_'+row['phase']+'_'+tool)
             commands.append({'variant':row['variant'],'phase':row['phase'],'tool':tool,
-                'requires_allow_diagnostic':row.get('timing_classification') not in ('accuracy_qualified','fla_comparable_qualified'),
+                'requires_allow_diagnostic':row.get('timing_classification') not in QUALIFIED,
                 'command':[args.python,'-m','shared_gdn_cuda.torch.native_traffic','collect',
                     '--benchmark-report',str(report_path),'--variant',row['variant'],'--phase',row['phase'],
                     '--length',str(spec['length']),'--batch-size',str(spec['batch_size']),
@@ -382,6 +403,7 @@ def run_case(args, entry, directory, runtime):
     entry['source_identity']=report.get('source_identity'); entry['results']=report.get('results',[])
     entry['native_ablations']=report.get('native_ablations',[])
     entry['batch_scaling']=report.get('batch_scaling',[])
+    entry['fixed_plan_phase_comparisons']=fixed_phase_comparisons(report)
     entry['profiling_todo']=profiling_commands(args,entry['spec'],report_path,report)
     error=str(report.get('error',''))+' '+str(report.get('reason',''))
     if result.returncode==2 or report.get('status')=='unavailable': status='unavailable'
@@ -395,8 +417,189 @@ def run_case(args, entry, directory, runtime):
     return entry
 
 
+def fixed_phase_comparisons(report):
+    """Report fixed pair timings by actual phase, never infer a training winner from prefill."""
+    rows=report.get('results',[]); comparisons=[]
+    for candidate,knob in ((FIXED[1],'overlap'),(WARPS[1],'wy_tensor_warps')):
+        for right in rows:
+            if right.get('variant')!=candidate: continue
+            match=lambda left: left.get('variant')==FIXED[0] and all(left.get(k)==right.get(k) for k in ('phase','batch_size','length','dtype'))
+            controls=[left for left in rows if match(left)]
+            if len(controls)!=1: continue
+            left=controls[0];lo=left.get('native_options') or {};ro=right.get('native_options') or {}
+            differences=sorted(k for k in lo.keys()|ro.keys() if lo.get(k)!=ro.get(k))
+            matched=differences==[knob] and left.get('native_schedule')==right.get('native_schedule')
+            lt,rt=left.get('host_ms_median'),right.get('host_ms_median')
+            finite=all(isinstance(v,(float,int)) and math.isfinite(v) and v>0 for v in (lt,rt))
+            qualified=matched and finite and all(r.get('timing_classification') in QUALIFIED and r.get('accuracy_passed',True) for r in (left,right))
+            ratio=lt/rt if matched and finite else None
+            comparisons.append({'control':FIXED[0],'candidate':candidate,'changed_option':knob,
+                'phase':right['phase'],'objective':right['phase'],'batch_size':right['batch_size'],'length':right['length'],
+                'same_other_options':matched,'different_options':differences,
+                'raw_control_over_candidate':ratio,'accuracy_qualified':qualified,
+                'qualified_speedup':ratio if qualified else None,
+                'control_samples_host_ms':left.get('samples_host_ms',[]),'candidate_samples_host_ms':right.get('samples_host_ms',[]),
+                'interpretation':'Independent phase result; forward_backward is the training objective. No autotune winner inferred from prefill.'})
+    return comparisons
+
+
+def profile_jobs(args, manifest):
+    """Validate a bounded selection before launching any external profiler."""
+    if manifest.get('schema_version')!=SCHEMA: raise ValueError('Matrix schema changed; rerun the benchmark matrix')
+    if manifest.get('source')!=source_identity(): raise ValueError('Matrix sources differ; rerun benchmarks before profiling')
+    entries={row['case_id']:row for row in manifest.get('cases',[])+manifest.get('previous_unselected_cases',[])}
+    unknown=set(args.case_id)-set(entries)
+    if unknown: raise ValueError('Unknown measured case IDs: '+', '.join(sorted(unknown)))
+    jobs=[]
+    for case_id in args.case_id:
+        entry=entries[case_id]
+        if entry.get('status') not in ('measured','measured_diagnostic'):
+            raise ValueError(case_id+': no complete measurement available')
+        path=Path(entry.get('benchmark_report',''))
+        if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest()!=entry.get('benchmark_report_sha256'):
+            raise ValueError(case_id+': benchmark file missing or changed')
+        report=json.loads(path.read_text())
+        validation=validate_report(report,entry['spec'],manifest['settings']['phases'])
+        if not (validation['measurement_complete'] and validation['paired_controls_valid'] and validation['activation_io_contract_passed']):
+            raise ValueError(case_id+': incomplete or confounded benchmark measurements')
+        variants=args.profile_variants or ['fla',*entry['spec']['variants']]
+        for phase in args.profile_phases:
+            for variant in variants:
+                matches=[r for r in report['results'] if r['variant']==variant and r['phase']==phase]
+                if len(matches)!=1: raise ValueError(case_id+': measured row missing for '+variant+'/'+phase)
+                row=matches[0]
+                diagnostic=(row.get('timing_classification') not in QUALIFIED or row.get('accuracy_passed') is False
+                            or (variant=='fla' and row.get('baseline_accuracy_passed') is False))
+                if diagnostic and not args.allow_diagnostic_profile:
+                    raise ValueError(case_id+': accuracy-failed row requires --allow-diagnostic-profile: '+variant+'/'+phase)
+                for tool in args.profile_tools:
+                    jobs.append({'case_id':case_id,'variant':variant,'phase':phase,'tool':tool,
+                        'length':entry['spec']['length'],'batch_size':entry['spec']['batch_size'],
+                        'benchmark_report':str(path.resolve()),'benchmark_sha256':entry['benchmark_report_sha256'],
+                        'diagnostic':diagnostic,'unprofiled_speed_memory':{key:row.get(key) for key in
+                            ('host_ms_median','event_ms_median','peak_torch_allocated_bytes','incremental_torch_peak_bytes')},
+                        'status':'planned'})
+    if len(jobs)>args.max_profile_jobs:
+        raise ValueError('Selection has %d profiler jobs, exceeding --max-profile-jobs=%d; narrow the selection or raise the explicit ceiling' % (len(jobs),args.max_profile_jobs))
+    if not jobs: raise ValueError('No profiler jobs selected')
+    return jobs
+
+
+def traffic_comparisons(jobs):
+    """Keep hardware counters, timeline and uninstrumented speed in separate fields."""
+    completed=[j for j in jobs if j.get('traffic_measured') is True]
+    indexed={(j['case_id'],j['phase'],j['tool'],j['variant']):j for j in completed}
+    comparisons=[]
+    for right in completed:
+        if right['variant']=='fla':continue
+        controls=[('fla','implementation_comparison')]
+        if right['variant'] in (FIXED[1],WARPS[1]):controls.append((FIXED[0],'fixed_plan_single_switch'))
+        for control,kind in controls:
+            left=indexed.get((right['case_id'],right['phase'],right['tool'],control))
+            if left is None:continue
+            fields=('dram_read_bytes','dram_write_bytes','l2_read_bytes','l2_write_bytes') if right['tool']=='ncu' else (
+                'logical_d2d_bytes','kernel_union_ns','copy_union_ns','copy_compute_intersection_ns','d2d_time_overlapped_fraction')
+            values={}
+            for field in fields:
+                a=(left.get('measurement') or {}).get(field);b=(right.get('measurement') or {}).get(field)
+                if all(type(x) in (int,float) and math.isfinite(x) and x>=0 for x in (a,b)):
+                    values[field]={'control':a,'candidate':b,'candidate_minus_control':b-a,
+                                   'candidate_over_control':b/a if a else None}
+            comparisons.append({'case_id':right['case_id'],'phase':right['phase'],'tool':right['tool'],
+                'control':control,'candidate':right['variant'],'comparison_kind':kind,
+                'accuracy_qualified':not (left['diagnostic'] or right['diagnostic']),
+                'measurements':values,'control_unprofiled':left['unprofiled_speed_memory'],
+                'candidate_unprofiled':right['unprofiled_speed_memory'],
+                'interpretation':'NCU totals cover kernel counters only; NSYS D2D bytes are payload. Do not add them or use profile duration as normal latency.'})
+    return comparisons
+
+
+def collect_selected(args):
+    output=args.output_dir.resolve();matrix_path=output/'matrix.json'
+    try:
+        manifest=json.loads(matrix_path.read_text()); jobs=profile_jobs(args,manifest)
+    except (OSError,ValueError,KeyError) as error:
+        print('Cannot collect: '+str(error),file=sys.stderr);return 1
+    matrix_sha=hashlib.sha256(matrix_path.read_bytes()).hexdigest()
+    number=1
+    while (output/'traffic'/('collection-%03d'%number)).exists(): number+=1
+    directory=output/'traffic'/('collection-%03d'%number);directory.mkdir(parents=True)
+    index=directory/'collection.json'
+    collection={'schema_version':1,'status':'running','benchmark_matrix':str(matrix_path),
+        'benchmark_matrix_sha256':matrix_sha,'selection':{'case_ids':args.case_id,'phases':args.profile_phases,
+        'tools':args.profile_tools,'variants':args.profile_variants,'max_profile_jobs':args.max_profile_jobs,
+        'allow_diagnostic':args.allow_diagnostic_profile},'jobs':jobs,
+        'contract':'Measured selected rows only; counters and timeline do not replace unprofiled timings. Completion applies to this explicit selection, not the entire matrix.'}
+    write_json(index,collection)
+    for number,job in enumerate(jobs):
+        prefix=directory/('job-%03d-%s-%s-%s'%(number,job['variant'],job['phase'],job['tool']))
+        command=[args.python,'-m','shared_gdn_cuda.torch.native_traffic','collect',
+            '--benchmark-report',job['benchmark_report'],'--variant',job['variant'],'--phase',job['phase'],
+            '--length',str(job['length']),'--batch-size',str(job['batch_size']),
+            '--tool',job['tool'],'--output-prefix',str(prefix),'--warmup',str(max(1,args.warmup)),
+            '--timeout',str(max(1,int(args.timeout_seconds)))]
+        if args.allow_diagnostic_profile: command.append('--allow-diagnostic')
+        profile_path=Path(str(prefix)+'.json');log=Path(str(prefix)+'.driver.log')
+        job.update(command=command,profile_report=str(profile_path),log=str(log),status='running')
+        write_json(index,collection)
+        try:
+            if hashlib.sha256(matrix_path.read_bytes()).hexdigest()!=matrix_sha:
+                raise ValueError('Matrix changed during collection')
+            if source_identity()!=manifest['source']: raise ValueError('Sources changed during collection')
+            with log.open('w') as handle:
+                completed=subprocess.run(command,cwd=ROOT,stdout=handle,stderr=subprocess.STDOUT,
+                    timeout=args.timeout_seconds,env=dict(os.environ,PYTHONDONTWRITEBYTECODE='1'))
+            job['exit_code']=completed.returncode
+            result=json.loads(profile_path.read_text())
+            if completed.returncode==2 and result.get('status')=='unavailable':
+                job.update(status='unavailable',reason=result.get('reason'))
+            elif completed.returncode!=0 or result.get('status')!='completed' or result.get('traffic_measured') is not True:
+                job.update(status='failed',reason=result.get('reason','Profiler did not complete a measured scope'))
+            else:
+                selection=result.get('benchmark_selection',{});row=selection.get('row',{})
+                if selection.get('benchmark_sha256')!=job['benchmark_sha256'] or any(row.get(k)!=job[k] for k in ('variant','phase','length','batch_size')):
+                    raise ValueError('Profiler result does not match selected benchmark row')
+                artifacts=result.get('files',{});hashes=result.get('sha256',{})
+                if not artifacts or set(artifacts)!=set(hashes): raise ValueError('Profiler artifact hashes missing')
+                for key,path in artifacts.items():
+                    if hashlib.sha256(Path(path).read_bytes()).hexdigest()!=hashes[key]:
+                        raise ValueError('Profiler artifact changed: '+key)
+                if hashlib.sha256(Path(job['benchmark_report']).read_bytes()).hexdigest()!=job['benchmark_sha256']:
+                    raise ValueError('Benchmark changed during collection')
+                if source_identity()!=manifest['source']: raise ValueError('Sources changed during collection')
+                if hashlib.sha256(matrix_path.read_bytes()).hexdigest()!=matrix_sha: raise ValueError('Matrix changed during collection')
+                job['diagnostic']=job['diagnostic'] or selection.get('accuracy_qualified') is False
+                job.update(status='completed_diagnostic' if job['diagnostic'] else 'completed',
+                    traffic_measured=True,profile_sha256=hashlib.sha256(profile_path.read_bytes()).hexdigest(),
+                    measurement=result.get('measurement'),artifacts=artifacts,artifact_sha256=hashes)
+        except subprocess.TimeoutExpired:
+            job.update(status='timeout',reason='Profiler exceeded explicit collection timeout')
+        except (OSError,ValueError,KeyError) as error:
+            job.update(status='failed',reason=str(error))
+        write_json(index,collection)
+    statuses=[job['status'] for job in jobs]
+    complete=all(s in ('completed','completed_diagnostic') for s in statuses)
+    collection['status']='completed_diagnostic' if complete and any(job['diagnostic'] for job in jobs) else 'completed' if complete else 'incomplete'
+    collection['traffic_measured_jobs']=sum(job.get('traffic_measured') is True for job in jobs)
+    collection['comparisons']=traffic_comparisons(jobs)
+    write_json(index,collection)
+    # Benchmark pass/fail is never changed by profiling, including diagnostic collection.
+    if hashlib.sha256(matrix_path.read_bytes()).hexdigest()==matrix_sha:
+        manifest.setdefault('traffic_collections',[]).append({'report':str(index),
+            'sha256':hashlib.sha256(index.read_bytes()).hexdigest(),'status':collection['status'],
+            'selected_jobs':len(jobs),'measured_jobs':collection['traffic_measured_jobs'],
+            'selection':collection['selection']})
+        manifest['traffic_status']='see explicit traffic_collections; unselected rows remain uncollected'
+        write_json(matrix_path,manifest)
+    print(json.dumps({'status':collection['status'],'report':str(index),'selected_jobs':len(jobs),
+                      'measured_jobs':collection['traffic_measured_jobs']}))
+    if complete:return 0
+    return 2 if all(s=='unavailable' for s in statuses) else 1
+
+
 def main(argv=None):
     args=parse_args(argv)
+    if args.action=='collect': return collect_selected(args)
     try: manifest=build_plan(args)
     except ValueError as error: print(str(error),file=sys.stderr);return 1
     output=args.output_dir.resolve();path=output/'matrix.json'

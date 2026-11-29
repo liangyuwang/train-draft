@@ -2,8 +2,9 @@
 
 FLA agreement and native accuracy against an FP64 oracle are separate results.
 Strict thresholds never depend on sequence length, tensor size, or observed errors.
-Explicit FLA-comparable policy uses the measured official-baseline error at the
-same element, with a fixed versioned factor; it never changes strict tolerances.
+Explicit FLA policies preserve strict diagnostics. The original policy compares
+corresponding elements; the separately named distribution policy compares fixed
+normalized-error statistics per tensor/parameter group, never adaptive thresholds.
 """
 from __future__ import annotations
 
@@ -231,14 +232,28 @@ def classify_accuracy(native_vs_fp64, native_vs_fla, *, gate="fp64"):
 
 FLA_COMPARABLE_VERSION = 1
 FLA_ERROR_FACTOR = 1.10
+FLA_DISTRIBUTION_VERSION = 1
+DISTRIBUTION_QUANTILES = (("p50", .5), ("p90", .9), ("p99", .99), ("p999", .999))
 
 
 def accuracy_policy_metadata(policy='strict'):
     """Versioned public contracts; the relative policy is always explicit."""
-    if policy not in ('strict', 'fla_comparable'):
-        raise ValueError('accuracy_policy must be strict or fla_comparable')
+    if policy not in ('strict', 'fla_comparable', 'fla_distribution'):
+        raise ValueError('accuracy_policy must be strict, fla_comparable or fla_distribution')
     if policy == 'strict':
         return {'name': policy, 'version': 1, 'contract': 'unchanged fixed FP64 and strict-control budgets'}
+    if policy == 'fla_distribution':
+        return {'name': policy, 'version': FLA_DISTRIBUTION_VERSION,
+                'fla_error_factor': FLA_ERROR_FACTOR,
+                'scaled_error': 'abs(actual-oracle)/(unchanged_atol+unchanged_rtol*abs(oracle))',
+                'distribution_gate': 'each normalized RMS/p50/p90/p99/p99.9/max <= max(1,1.10*same FLA statistic)',
+                'quantile_method': 'nearest rank: sorted[ceil(q*n)-1], full tensor, no random sampling',
+                'absolute_guards': 'RMSE and max_abs <= max(respective strict-budget statistic,1.10*same FLA statistic)',
+                'scope': 'each tensor AND every named parameter-gradient slice; all checks must pass',
+                'retained_diagnostics': 'strict native/FLA and original pointwise FLA envelope, including failing coordinates',
+                'qualification': 'distribution-comparable only, not strict or pointwise-comparable; not proof of training quality',
+                'reference': 'actual installed official FLA on identical stored inputs/weights/cotangents and the same FP64 oracle',
+                'selection': 'explicit only; no fallback or tolerance/quantile change after observing a failure'}
     return {'name': policy, 'version': FLA_COMPARABLE_VERSION,
             'fla_error_factor': FLA_ERROR_FACTOR,
             'elementwise': 'abs(native-oracle) <= max(atol+rtol*abs(oracle), 1.10*abs(official_fla-oracle))',
@@ -248,17 +263,20 @@ def accuracy_policy_metadata(policy='strict'):
             'reference': 'actual installed official FLA on identical stored inputs, weights, caches and cotangents; same FP64 recurrent oracle'}
 
 
-def fla_comparable_metrics(torch, actual, baseline, reference, atol, rtol, *, label=None, require_cuda=True):
+def fla_comparable_metrics(torch, actual, baseline, reference, atol, rtol, *, label=None, require_cuda=True, policy="fla_comparable"):
     """Compare error to official FLA without globally inflating a tolerance.
 
-    A baseline error only increases the envelope at that same element. An
-    additional RMS constraint prevents distributing independent tail allowances
-    across a whole tensor. Original strict native/FLA diagnostics are retained.
-    This is an explicit alternative accuracy policy, not the old strict gate.
+    The original pointwise policy uses same-coordinate envelopes plus RMS.
+    The explicitly named distribution policy instead checks fixed normalized
+    error statistics and absolute guards, retaining that pointwise verdict.
+    Neither policy relabels the unchanged strict native/FLA diagnostics.
     """
+    metadata = accuracy_policy_metadata(policy)
+    if policy == "strict":
+        raise ValueError("FLA comparison requires an explicit FLA policy")
     native = tensor_metrics(torch, actual, reference, atol, rtol, label=label, require_cuda=require_cuda)
     fla = tensor_metrics(torch, baseline, reference, atol, rtol, label=label, require_cuda=require_cuda)
-    result = {'policy': 'fla_comparable', 'policy_version': FLA_COMPARABLE_VERSION,
+    result = {'policy': policy, 'policy_version': metadata['version'],
               'fla_error_factor': FLA_ERROR_FACTOR, 'valid': False, 'passed': False,
               'strict_native_passed': native['passed'], 'strict_fla_passed': fla['passed'],
               'native_vs_fp64': native, 'fla_vs_fp64': fla}
@@ -270,6 +288,8 @@ def fla_comparable_metrics(torch, actual, baseline, reference, atol, rtol, *, la
         result.update(valid=True, passed=True, elementwise_passed=True, rmse_passed=True,
                       max_scaled_error=0., elements_outside_envelope=0,
                       rms_error=0., allowed_rms_error=0., worst_scaled=None)
+        if policy == 'fla_distribution':
+            result.update(pointwise_policy_passed=True, distribution_passed=True, distribution_checks={}, empty_tensor=True)
         return result
     a, f, ref = (value.detach().double() for value in (actual, baseline, reference))
     error, fla_error = (a-ref).abs(), (f-ref).abs()
@@ -305,10 +325,50 @@ def fla_comparable_metrics(torch, actual, baseline, reference, atol, rtol, *, la
                   elements_outside_envelope=count, rms_error=native['rms_error'],
                   allowed_rms_error=rms_limit, strict_rms_floor=rms_floor,
                   fla_rms_error=fla['rms_error'], worst_scaled=location)
+    if policy == 'fla_distribution':
+        # Keep the original pointwise verdict. A new policy never relabels it.
+        result['pointwise_policy_passed'] = result['passed']
+        try:
+            native_distribution = normalized_error_statistics(torch, error/floor)
+            fla_distribution = normalized_error_statistics(torch, fla_error/floor)
+            checks = {}
+            for name, value in native_distribution.items():
+                limit = max(1., FLA_ERROR_FACTOR*fla_distribution[name])
+                if not math.isfinite(limit): raise ValueError('overflow computing distribution allowance')
+                checks[name] = {'native':value, 'official_fla':fla_distribution[name],
+                                'allowed':limit, 'passed':value <= limit}
+            absolute_max_limit = max(max_floor, FLA_ERROR_FACTOR*fla['max_abs'])
+            if not math.isfinite(absolute_max_limit): raise ValueError('overflow computing absolute max allowance')
+            checks['absolute_rmse'] = {'native':native['rms_error'], 'official_fla':fla['rms_error'],
+                                      'allowed':rms_limit, 'passed':rms_passed}
+            checks['absolute_max'] = {'native':native['max_abs'], 'official_fla':fla['max_abs'],
+                                     'allowed':absolute_max_limit, 'passed':native['max_abs'] <= absolute_max_limit}
+            passed = all(check['passed'] for check in checks.values())
+            result.update(passed=passed, distribution_passed=passed, distribution_checks=checks,
+                          failed_distribution_checks=[key for key,value in checks.items() if not value['passed']])
+        except ValueError as error:
+            result.update(valid=False, passed=False, distribution_passed=False, error=str(error))
     return result
 
 
-def fla_comparable_results(torch, actual, baseline, oracle, budgets, *, parameter_slices=None, require_cuda=True):
+def normalized_error_statistics(torch, scaled):
+    """Fixed full-population statistics, outside timed regions; no quantile fitting."""
+    if not bool(torch.isfinite(scaled).all()):
+        raise ValueError('nonfinite normalized error')
+    count = scaled.numel()
+    if not count: return {'rms':0., **{key:0. for key,_ in DISTRIBUTION_QUANTILES}, 'max':0.}
+    maximum = float(scaled.max().item())
+    if maximum < 0: raise ValueError('normalized errors must be nonnegative')
+    rms = maximum*float((scaled/(maximum or 1.)).square().mean().sqrt().item())
+    ordered = scaled.reshape(-1).sort().values
+    result = {'rms':rms, **{key:float(ordered[max(0,math.ceil(q*count)-1)].item())
+                          for key,q in DISTRIBUTION_QUANTILES}, 'max':maximum}
+    if not all(math.isfinite(value) for value in result.values()):
+        raise ValueError('overflow computing normalized error statistics')
+    return result
+
+
+def fla_comparable_results(torch, actual, baseline, oracle, budgets, *, parameter_slices=None, require_cuda=True, policy="fla_comparable"):
     """Full outputs/cache/VJP policy, optionally subdividing flat dparams."""
     if not actual or not baseline or not oracle or actual.keys() != baseline.keys() or actual.keys() != oracle.keys():
         return {'invalid_results': {'valid': False, 'passed': False, 'error': 'missing or mismatched result tensors'}}
@@ -316,7 +376,7 @@ def fla_comparable_results(torch, actual, baseline, oracle, budgets, *, paramete
     for key, value in actual.items():
         budget = budgets['gradient' if key in ('dx','dparams','dinitial') else 'forward']
         result[key] = fla_comparable_metrics(torch, value, baseline[key], oracle[key],
-                                             **budget, label=key, require_cuda=require_cuda)
+                                             **budget, label=key, require_cuda=require_cuda, policy=policy)
     if 'dparams' in actual and parameter_slices:
         count = actual['dparams'].numel()
         cursor = 0
@@ -326,7 +386,7 @@ def fla_comparable_results(torch, actual, baseline, oracle, budgets, *, paramete
                 return result
             result['dparams.'+name] = fla_comparable_metrics(torch,
                 actual['dparams'][start:end], baseline['dparams'][start:end], oracle['dparams'][start:end],
-                **budgets['gradient'], label='dparams.'+name, require_cuda=require_cuda)
+                **budgets['gradient'], label='dparams.'+name, require_cuda=require_cuda, policy=policy)
             cursor = end
         if cursor != count:
             result['invalid_parameter_slices'] = {'valid':False,'passed':False,'error':'parameter slices do not cover dparams'}

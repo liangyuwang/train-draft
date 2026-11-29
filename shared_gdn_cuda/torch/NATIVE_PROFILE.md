@@ -76,3 +76,8 @@ PYTHONDONTWRITEBYTECODE=1 python3 tests/check_native_traffic.py
 这些测试使用合成 SQLite，覆盖重叠/去重、边界裁剪、跨进程/设备/context 过滤、缺失 schema、来源与二进制校验、诊断门控及缺工具。它们没有执行 GPU/NCU/Nsight Systems。
 
 参考：[Nsight Systems SQLite schema](https://docs.nvidia.com/nsight-systems/AnalysisGuide/)、[Nsight Systems CLI](https://docs.nvidia.com/nsight-systems/UserGuide/)、[Nsight Compute CLI](https://docs.nvidia.com/nsight-compute/NsightComputeCli/)、[Nsight Compute counters](https://docs.nvidia.com/nsight-compute/ProfilingGuide/)。
+
+
+## 从矩阵收集固定配置
+
+`experiment_matrix collect` 可按显式 case ID、phase 和工具列表有界调用本采集器，默认最多 12 个任务；每次新建收集目录并校验原报告与原始 artifact 的 hash。用法见 [EXPERIMENT_MATRIX.md](EXPERIMENT_MATRIX.md)。原 strict、逐元素 `fla_comparable` 和显式 `fla_distribution` 的资格分别按实际所选政策处理；失败只能用显式 diagnostic 模式分析，不能被硬件采集改写成通过。

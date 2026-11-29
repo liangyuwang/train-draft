@@ -2474,5 +2474,280 @@
       "tests/fixtures/mixed_binding_schedule_adapter.cpp": "e6bee717be32ede56425981eef7278c140f3a091216dafcf5d09374d9dc892d5"
     },
     "scope": "Host control-flow, C++/sanitizer mathematics and scheduling, synthetic profiler parsing and dependency behavior only. Native global workspaces remain. Final-output copy elimination and scratch savings are implemented; actual CUDA correctness, overlap benefit, Tensor Core performance, and large-model capacity require GPU validation."
+  },
+  "accuracy_stability_fixed_experiments": {
+    "validated_at_utc": "2026-11-29T12:19:14.084327+00:00",
+    "parent_commit": "762859e4ff1796118d90b8d635733f2b41ef7069",
+    "scope": "accuracy policy, raw FP32/leaf gradient diagnostics, stable autotune, frozen-plan size/overlap/profiler control flow; no CUDA or GDN math changes",
+    "host_test_cases_passed": 344,
+    "host_test_programs": 12,
+    "host_tests": [
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "tests/check_accuracy_metrics.py"
+        ],
+        "exit_code": 0,
+        "summary": "Host diagnostic/policy unit tests only; no torch/FLA/GPU execution.\n..................................................\n----------------------------------------------------------------------\nRan 50 tests in 0.018s\n\nOK\n"
+      },
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "tests/check_autotune.py"
+        ],
+        "exit_code": 0,
+        "summary": "HOST ONLY: startup search/cache/accuracy/capacity decisions; no GPU timing or numerical validation.\n...................................................................\n----------------------------------------------------------------------\nRan 67 tests in 0.119s\n\nOK\n"
+      },
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "tests/check_benchmark_accuracy.py"
+        ],
+        "exit_code": 0,
+        "summary": "HOST-ONLY benchmark CLI/control-flow tests; no PyTorch/FLA/GPU numerical validation.\n..............................................\n----------------------------------------------------------------------\nRan 46 tests in 1.616s\n\nOK\n"
+      },
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "tests/check_decode_vjp_contract.py"
+        ],
+        "exit_code": 0,
+        "summary": "HOST ONLY: actual collectors and graph/dtype/cotangent contracts; no torch/FLA/CUDA numeric validation.\n.........\n----------------------------------------------------------------------\nRan 9 tests in 0.329s\n\nOK\n"
+      },
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "tests/check_fla_precision_contract.py"
+        ],
+        "exit_code": 0,
+        "summary": "HOST-ONLY FLA dtype/dispatch metadata; no torch/FLA numerical or GPU execution.\n..........\n----------------------------------------------------------------------\nRan 10 tests in 0.010s\n\nOK\n"
+      },
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "tests/check_fla_schedule.py"
+        ],
+        "exit_code": 0,
+        "summary": "..........\n----------------------------------------------------------------------\nRan 10 tests in 0.395s\n\nOK\n"
+      },
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "tests/check_fla_schedule_experiment.py"
+        ],
+        "exit_code": 0,
+        "summary": "...............................\n----------------------------------------------------------------------\nRan 31 tests in 0.016s\n\nOK\n"
+      },
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "tests/check_fla_schedule_precision.py"
+        ],
+        "exit_code": 0,
+        "summary": "..............\n----------------------------------------------------------------------\nRan 14 tests in 0.035s\n\nOK\n"
+      },
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "tests/check_fla_schedule_traffic.py"
+        ],
+        "exit_code": 0,
+        "summary": "...................[1/1] L1_B1_N32_W16_window_major_module_backward_fece4f3c4adb\n...\n----------------------------------------------------------------------\nRan 22 tests in 0.112s\n\nOK\n{\"status\": \"incomplete\", \"report\": \"/private/var/folders/mx/xptj2q_17pb38_348v3y1v700000gn/T/tmp2qt6h8o6/traffic/traffic_summary.json\", \"measured_cases\": 0}\n"
+      },
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "tests/check_experiment_matrix.py"
+        ],
+        "exit_code": 0,
+        "summary": "........................................\n----------------------------------------------------------------------\nRan 40 tests in 0.633s\n\nOK\n"
+      },
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "tests/check_native_traffic.py"
+        ],
+        "exit_code": 0,
+        "summary": "..........................\n----------------------------------------------------------------------\nRan 26 tests in 0.038s\n\nOK\n"
+      },
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "tests/check_gradient_diagnostics.py"
+        ],
+        "exit_code": 0,
+        "summary": "...................\n----------------------------------------------------------------------\nRan 19 tests in 0.016s\n\nOK\n"
+      }
+    ],
+    "python_ast_files_passed": 57,
+    "cli_help_checks": [
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "-m",
+          "shared_gdn_cuda.torch.benchmark",
+          "--help"
+        ],
+        "exit_code": 0
+      },
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "-m",
+          "shared_gdn_cuda.torch.test_autotune",
+          "--help"
+        ],
+        "exit_code": 0
+      },
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "-m",
+          "shared_gdn_cuda.torch.test_wy_core",
+          "--help"
+        ],
+        "exit_code": 0
+      },
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "-m",
+          "shared_gdn_cuda.torch.diagnose_gradients",
+          "--help"
+        ],
+        "exit_code": 0
+      },
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "-m",
+          "shared_gdn_cuda.torch.experiment_matrix",
+          "--help"
+        ],
+        "exit_code": 0
+      },
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "-m",
+          "shared_gdn_cuda.torch.native_traffic",
+          "--help"
+        ],
+        "exit_code": 0
+      },
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "-m",
+          "shared_gdn_cuda.torch.profile_cache",
+          "--help"
+        ],
+        "exit_code": 0
+      }
+    ],
+    "plan_validation": {
+      "fixed_cases": 18,
+      "warp_cases": 8,
+      "total_cases": 26,
+      "gpu_executed": false
+    },
+    "actual_missing_dependencies_probe": {
+      "command": [
+        "python3",
+        "-m",
+        "shared_gdn_cuda.torch.diagnose_gradients",
+        "--length",
+        "256",
+        "--windows",
+        "128",
+        "--loops",
+        "1",
+        "--seeds",
+        "2027",
+        "--variants",
+        "native_window_wy_core_reference",
+        "--report",
+        "/tmp/gdn_final_diagnostics_unavailable.json"
+      ],
+      "exit_code": 2,
+      "report": {
+        "status": "unavailable",
+        "gpu_executed": false,
+        "packages_installed": [],
+        "arguments": {
+          "report": "/tmp/gdn_final_diagnostics_unavailable.json",
+          "scopes": [
+            "full",
+            "projection"
+          ],
+          "dtype": "bfloat16",
+          "length": 256,
+          "windows": [
+            128
+          ],
+          "loops": [
+            1
+          ],
+          "batch_sizes": [
+            1
+          ],
+          "seeds": [
+            2027
+          ],
+          "max_cases": 32,
+          "dim": 128,
+          "heads": 2,
+          "key_dim": 64,
+          "value_dim": 96,
+          "conv_size": 4,
+          "state_stride": 1,
+          "batch_tile": 0,
+          "fla_chunk_size": 64,
+          "variants": [
+            "native_window_wy_core_reference"
+          ],
+          "top_k": 8,
+          "device": "cuda:0"
+        },
+        "cases": [],
+        "contract": "strict tolerances unchanged; diagnostic quantiles and FLA envelopes are not pass gates; no performance qualification",
+        "missing": [
+          "torch",
+          "fla",
+          "shared_gdn_cuda._C"
+        ]
+      }
+    },
+    "changed_python_sha256": {
+      "shared_gdn_cuda/torch/accuracy_metrics.py": "73f42c14b78c991b16c5afec9f3157a3cd8e30c347537881aa0f338b718a6ebc",
+      "shared_gdn_cuda/torch/autotune.py": "d9ac4cf3d9aa401fc0eafa2d5f3ee232188e381d8033c4a2e97df5e7d72c339e",
+      "shared_gdn_cuda/torch/benchmark.py": "7ffa4bb4c290c808ca9e369e86f7cab6da1ba9e28e19379ff64630596178ebc4",
+      "shared_gdn_cuda/torch/experiment_matrix.py": "0d51d231dfefc417b83190086b49686a6c52c6a30a324223fb04c4c0c41b0bd0",
+      "shared_gdn_cuda/torch/native_traffic.py": "a0c1a229727f7eec13f0ff5f24b47812ea9cbeb2002472de2c23b55f3ef1fd0d",
+      "shared_gdn_cuda/torch/test_autotune.py": "792169612702633fe82ff195d81c8a5284ce5dc7c318862896a544dba966d7c9",
+      "shared_gdn_cuda/torch/test_wy_core.py": "149c7e46d21e94bc83d9194ef459d7a4f7abeea61e52763a5701a66299dad1e6",
+      "tests/check_accuracy_metrics.py": "372b2e7a8c276a5083d6509962187671114fdd78d72a9f777b73be7f0701cf78",
+      "tests/check_autotune.py": "1538048548ac3868bfb8d7093835d14184b022ae17e6b70321187b320fd22f06",
+      "tests/check_benchmark_accuracy.py": "5b5f0b69191f59cea49f543b2240319e4bb03d983aaa378db854011a56f444b6",
+      "tests/check_decode_vjp_contract.py": "05200b75414bde661c8583e698107dc2b35026bc6a228b27114a3cc733cdfa42",
+      "tests/check_experiment_matrix.py": "cf3f577a3d84afb7e969d3214a253cc612f2a832c61eb5ac67056d36966db61c",
+      "tests/check_native_traffic.py": "7bd68d378ca9c58ffbd7b0ee3b5a25469d3288fbcd515fefb88937731f90a863",
+      "shared_gdn_cuda/torch/diagnose_gradients.py": "71515f2ed530faa5ea80162dd9d86ec86a179b002ff3e78f0d3c77a12e3f12d9",
+      "tests/check_gradient_diagnostics.py": "7fc7f640e8fe426e1b47d68587569cb0a0f62b377a1d1aa30b3dca2b38f7155a"
+    },
+    "packages_installed": [],
+    "numerical_tolerance_defaults_changed": false,
+    "new_accuracy_policy": "explicit fla_distribution v1; strict and original pointwise FLA verdicts retained; not a claim strict failures passed",
+    "cuda_source_changed": false,
+    "cuda_compiled": false,
+    "gpu_accuracy_executed": false,
+    "official_fla_executed": false,
+    "gpu_performance_executed": false,
+    "actual_dram_l2_collected": false,
+    "limitations": [
+      "Host adapters check arithmetic and control flow, not real torch/FLA/CUDA numerics or performance.",
+      "Earlier validation sections are retained historical checks; only this section was executed for this change.",
+      "GPU precision, stable plan selection, large-size memory, copy overlap and DRAM/L2 remain to be measured on user hardware."
+    ]
   }
 }

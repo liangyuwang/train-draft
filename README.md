@@ -4,6 +4,32 @@
 
 本机只有 Apple Silicon C++/Python 环境。CPU 数学、状态布局和容量规划已验证；CUDA 编译、PyTorch/FLA 集成、GPU 精度和速度尚未验证。实际检查记录见 `reports/local_validation.json`。构建和测试不自动安装任何依赖。
 
+## 本轮：精度归因、稳定调优和固定配置实验
+
+新增显式的 [`fla_distribution` 精度政策](shared_gdn_cuda/torch/ACCURACY_POLICY.md)：按每个张量和参数组比较原预算归一化后的 RMS、分位数和极值；保留原 strict 与逐元素 FLA 判定及失败坐标。默认仍 strict，没有提高 atol/rtol，也不承诺新政策一定能接受现有 BF16 候选。
+
+[梯度诊断](shared_gdn_cuda/torch/GRADIENT_DIAGNOSTICS.md)直接读取扩展返回的 raw FP32 dW，检查最终 BF16 leaf 转换，分别对照官方 FLA、FP64 oracle 和独立投影舍入实验。[稳定 autotune](shared_gdn_cuda/torch/AUTOTUNE_STABILITY.md)增加均衡次序的候选复测、成对比较和持平保留原计划；明确训练目标是完整 forward+backward。缓存 schema 升至 6，旧计划重新调优。
+
+[固定配置矩阵](shared_gdn_cuda/torch/EXPERIMENT_MATRIX.md)新增 D512/1024/2048、B1/8、loops1/4/16 的 base/overlap 对照，以及单独的 2/4 warps 对照，不依赖 autotune 选出计划。速度、显存及实际 Nsight DRAM/L2、搬运/计算重叠分别记录，缺采集或失败不算完成。
+
+```bash
+# 先诊断一个可控尺寸，完整主组及 B8 命令见梯度文档
+python3 -m shared_gdn_cuda.torch.diagnose_gradients \
+  --length 256 --windows 128 --loops 1 --seeds 2027 \
+  --variants native_window_wy_core_reference --report reports/grad_smoke.json
+# 不依赖 autotune 的固定计划；plan 不需要 GPU/torch
+python3 -m shared_gdn_cuda.torch.experiment_matrix plan --preset fixed \
+  --accuracy-policy fla_distribution --output-dir reports/matrix_fixed
+python3 -m shared_gdn_cuda.torch.experiment_matrix run --preset fixed \
+  --accuracy-policy fla_distribution --output-dir reports/matrix_fixed
+# 以 matrix.json 里的实际 CASE_ID 选择一次有界采集
+python3 -m shared_gdn_cuda.torch.experiment_matrix collect \
+  --output-dir reports/matrix_fixed --case-id CASE_ID \
+  --profile-phases forward_backward --profile-tools nsys ncu
+```
+
+本轮只修改 Python 判定、调优、诊断与实验组织，没有修改 CUDA/GDN 数学。GPU 需使用包含此前 activation IO 更新的 ABI 10 扩展；本轮未改变扩展接口。未安装依赖，本机无法验证 CUDA 数值或性能。
+
 ## 模型尺寸、激活 IO 与缓存对照
 
 新增[分阶段实验矩阵](shared_gdn_cuda/torch/EXPERIMENT_MATRIX.md)，覆盖 D=128/512/1024/2048、可选 D=4096，B=1/8、loops=1/4/16、head 配置、长上下文、窗口及状态检查点间隔。BF16 为主，FP32 作控制。每项独立进程、保存原始失败和容量下界，不自动缩小问题、不放宽容差。默认只生成计划：
@@ -68,7 +94,7 @@ native_error <= max(original_atol + original_rtol * abs(FP64_reference),
 
 同时检查每个输出/cache/梯度张量、以及每个参数梯度切片的 RMSE；一处 FLA 大误差不能扩大其它位置的预算。这是固定版本的工程比较策略，10% 是显式比较余量，不是理论误差保证。原 strict native/FLA 检查及失败位置均保留在报告里；通过新策略不会被标成原严格门通过。非有限/缺失参考直接拒绝。完整模型的 BF16 量化边界仍与 FLA 有差别，必须用这些实测结果评估精度。
 
-调优默认最多 56 个候选，包含直接、补偿和 SIMT 路径，分别优化 prefill、训练和 decode。选择通过相应精度及容量门的最快候选；保留原配置作为候选，不强制启用任何 TC 路径。Schema 5 的缓存包含精度策略及 FLA 源码/运行环境信息，命中后仍重新校验当前输入。单次校准不代表所有训练数据均通过。
+调优默认最多 56 个候选，包含直接、补偿和 SIMT 路径，分别优化 prefill、训练和 decode。在通过相应精度及容量门的候选中，经独立复测和稳定性规则选择计划；保留原配置作为候选，不强制启用任何 TC 路径。Schema 6 的缓存包含精度策略及 FLA 源码/运行环境信息，命中后仍重新校验当前输入。单次校准不代表所有训练数据均通过。
 
 ```bash
 # GPU 上重建；5090 用 12.0，B200 用 10.0，H100/H200 用 9.0
@@ -79,7 +105,7 @@ python -m shared_gdn_cuda.torch.test_wy_core \
   --dtype bfloat16 --precision direct --accuracy-policy fla_comparable \
   --report reports/wy_direct_bf16_accuracy.json
 
-# 推荐主测速：不手动放宽 atol；按 FLA 相近精度筛选后调优
+# 原逐元素政策的独立对照；分布政策见上方新工作流
 python -m shared_gdn_cuda.torch.benchmark \
   --dtype bfloat16 --matmul-precision bf16 --accuracy-policy fla_comparable \
   --lengths 2048 8192 --batch-sizes 1 8 \
@@ -435,7 +461,7 @@ BF16 的投影原已通过 cuBLAS 接收 BF16 操作数和 FP32 累加；本版�
 
 梯度乘积的 grid 跨 batch/head/chunk，1/2/4 warp 由 `wy_tensor_warps` 选择。Tensor Core 边界固定每 CTA 16 个 value 列，1/2/4 warp 协作处理行方向并共享 B 操作数；`wy_value_tile` 仅控制原 SIMT 边界。动态与静态 shared memory 总量在启动前检查。新路径没有全序列分解副本，也没有新增 global scratch；有限窗口、hidden/checkpoint tape 和 backward 重算规则保持原有合同。prefill/重算采用相同计划；单 token decode 不进入 WY，继续原递推路径。
 
-当前 Autotune cache schema 为 4，默认最多 56 个候选（ABI 9 引入的补偿路径继续保留）。除了分别探测梯度 TC、边界 TC、组合和协作求解，也在容量门下探测 4096/8192 窗口及 checkpoint 策略。可以显式减小候选数，但搜索不再保证覆盖全部组合。`allow_tensor_core=False` 禁止所有 WY TC 候选，不改变用户指定的投影精度。
+当前 Autotune cache schema 为 6，默认最多 56 个候选（ABI 9 引入的补偿路径继续保留）。除了分别探测梯度 TC、边界 TC、组合和协作求解，也在容量门下探测 4096/8192 窗口及 checkpoint 策略。可以显式减小候选数，但搜索不再保证覆盖全部组合。`allow_tensor_core=False` 禁止所有 WY TC 候选，不改变用户指定的投影精度。
 
 真实 GPU 验证请先重编扩展（下例 SM100；RTX 5090 改为 `--arch 12.0`，Hopper 改为 `9.0`）：
 

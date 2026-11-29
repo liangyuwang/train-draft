@@ -243,3 +243,19 @@ the public binding ABI remains 10. Run `test_activation_io` on the GPU before
 [the staged matrix](../shared_gdn_cuda/torch/EXPERIMENT_MATRIX.md).
 [Profiler replay](../shared_gdn_cuda/torch/NATIVE_PROFILE.md) uses the measured
 FLA/native row, with source/runtime checks and separate uninstrumented timings.
+
+
+## 分布精度、梯度诊断与稳定调优
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python3 tests/check_accuracy_metrics.py
+PYTHONDONTWRITEBYTECODE=1 python3 tests/check_gradient_diagnostics.py
+PYTHONDONTWRITEBYTECODE=1 python3 tests/check_autotune.py
+PYTHONDONTWRITEBYTECODE=1 python3 tests/check_benchmark_accuracy.py
+PYTHONDONTWRITEBYTECODE=1 python3 tests/check_experiment_matrix.py
+PYTHONDONTWRITEBYTECODE=1 python3 tests/check_native_traffic.py
+```
+
+新 `fla_distribution` 是显式独立政策，旧 strict 与逐元素政策不变。测试覆盖误差位置交叉、分布/极值恶化、具名参数组、非有限值、报告资格隔离。梯度诊断验证原始扩展 API/布局与最终 cast 合同接线；没有用 fake tensor 验证真实 GPU 舍入。
+
+Autotune 测试使用可控噪声和轮次顺序验证 finalist 复测、成对比较、预算及精度失效；固定矩阵和 profiler 测试验证单开关匹配、source/hash、缺失工具和诊断标签。所有这些都是 host 控制流/算术测试，不是真实 GPU 性能、显存、overlap 或 DRAM/L2 测量。

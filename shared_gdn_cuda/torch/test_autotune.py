@@ -4,7 +4,8 @@
 Exercises the actual engine's FP64/strict gates, cache revalidation, immutable
 plans, training under inference_mode, and preservation of caller values/.grad/
 version/storage/RNG. Missing torch/CUDA/built extension exits 2 explicitly.
-Official FLA comparisons remain in benchmark.py and the other GPU suites.
+Explicit FLA policies require the installed official baseline; the strict gate
+remains the default and every selected policy is recorded per case.
 """
 from __future__ import annotations
 
@@ -23,6 +24,7 @@ def main(argv=None):
     parser.add_argument('--dtype',choices=('float32','bfloat16','both'),default='both')
     parser.add_argument('--max-candidates',type=int,default=40)
     parser.add_argument('--report',type=Path,default=Path(__file__).resolve().parents[1]/'results/autotune.json')
+    parser.add_argument('--accuracy-policy',choices=('strict','fla_comparable','fla_distribution'),default='strict')
     args=parser.parse_args(argv)
     report={'status':'starting','gpu_executed':False,'packages_installed':[],'cases':[]}
     started=time.perf_counter()
@@ -71,9 +73,9 @@ def main(argv=None):
                 # Internal grad mode must not inherit this inference-mode scope.
                 with torch.inference_mode(ambient_inference):
                     plan=autotune(x,p,cfg,initial,phase=phase,base_options=options,
-                                  max_candidates=args.max_candidates,warmup=0,repeats=1,cache_path=path,cotangents=supplied)
+                                  max_candidates=args.max_candidates,warmup=0,repeats=1,cache_path=path,cotangents=supplied,accuracy_policy=args.accuracy_policy)
                     hit=autotune(x,p,cfg,initial,phase=phase,base_options=options,
-                                 max_candidates=args.max_candidates,warmup=0,repeats=1,cache_path=path,cotangents=supplied)
+                                 max_candidates=args.max_candidates,warmup=0,repeats=1,cache_path=path,cotangents=supplied,accuracy_policy=args.accuracy_policy)
                 assert hit.report['cache_hit'] and hit.key==plan.key,'cache did not revalidate/reuse'
                 assert len(hit.report['candidates'])==1 and hit.report['candidates'][0]['cached_candidate']
                 assert 'samples_host_ms' not in hit.report['candidates'][0],'cache hit reran timing'
@@ -105,7 +107,7 @@ def main(argv=None):
                                            ('decode',1,True,False),('prefill',1,False,False),('training',1,True,False),
                                            ('training',129,True,True)):
                 name=f'{str(dtype)}_{phase}_{tokens}'+('_supplied_vjp' if explicit else '')
-                row={'name':name}
+                row={'name':name,'accuracy_policy':args.accuracy_policy}
                 try:
                     row.update(run_case(dtype,phase,tokens,inference,explicit));row['passed']=True
                 except Exception as exc:

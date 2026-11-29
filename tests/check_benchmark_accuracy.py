@@ -330,6 +330,82 @@ class BenchmarkAccuracyTest(unittest.TestCase):
         self.assertTrue(all(r['speedup_vs_fla'] is None and r['policy_speedup_vs_fla'] is None
                             for r in report['results'] if r['variant']!='fla'))
 
+    def test_distribution_policy_keeps_separate_verdict_and_strict_failures(self):
+        runtime=Runtime("native_bad")
+        code,report=runtime.execute(['--accuracy-policy','fla_distribution'])
+        self.assertEqual(code,0,report)
+        self.assertEqual(report['status'],'fla_distribution_passed')
+        for row in report['results']:
+            if row['variant']=='fla': continue
+            self.assertFalse(row['native_accuracy_passed'])
+            self.assertTrue(row['policy_accuracy_passed'])
+            self.assertEqual(row['timing_classification'],'fla_distribution_qualified')
+            self.assertIsNone(row['speedup_vs_fla'])
+            self.assertIsNotNone(row['policy_speedup_vs_fla'])
+        self.assertIn('fla_distribution',report['accuracy_preflight'][-1])
+        self.assertNotIn('fla_comparable',report['accuracy_preflight'][-1])
+
+    def test_distribution_pairs_and_scaling_keep_strict_separate(self):
+        runtime=Runtime('native_bad')
+        code,report=runtime.execute(['--accuracy-policy','fla_distribution','--batch-sizes','1','8',
+            '--variants','native_window_fixed_bf16','native_window_fixed_bf16_overlap','--phases','forward_backward'])
+        self.assertEqual(code,0,report)
+        for row in report['native_ablations']:
+            self.assertFalse(row['speedup_accuracy_qualified']);self.assertIsNone(row['speedup_vs_control'])
+            self.assertTrue(row['policy_speedup_qualified']);self.assertIsNotNone(row['policy_speedup_vs_control'])
+        for row in report['batch_scaling']:
+            if row['variant']=='fla': continue
+            self.assertFalse(row['accuracy_qualified']);self.assertTrue(row['policy_accuracy_qualified'])
+            self.assertIsNotNone(row['policy_throughput_ratio'])
+        native=next(r for r in report['results'] if r['variant']=='native_window_fixed_bf16_overlap' and r['batch_size']==8)
+        native['native_options']['wy_value_tile']=8
+        benchmark.update_comparisons(report)
+        pair=next(r for r in report['native_ablations'] if r['batch_size']==8)
+        self.assertFalse(pair['policy_speedup_qualified']);self.assertIsNone(pair['policy_speedup_vs_control'])
+        native['accuracy_policy']='fla_comparable'
+        benchmark.update_comparisons(report)
+        scale=next(r for r in report['batch_scaling'] if r['variant']=='native_window_fixed_bf16_overlap')
+        self.assertFalse(scale['policy_accuracy_qualified'])
+
+    def test_distribution_failure_is_diagnostic_only(self):
+        runtime=Runtime("policy_bad")
+        code,report=runtime.execute(['--accuracy-policy','fla_distribution','--diagnostic-timing'])
+        self.assertEqual(code,1,report)
+        self.assertEqual(report['status'],'diagnostic_accuracy_failed')
+        self.assertTrue(all(r['policy_speedup_vs_fla'] is None for r in report['results']))
+
+    def test_fixed_controls_never_autotune_and_only_named_flag_changes(self):
+        runtime=Runtime("pass")
+        code,report=runtime.execute(['--variants','native_window_fixed_bf16','native_window_fixed_bf16_overlap',
+                                     'native_window_fixed_bf16_warp4','--phases','prefill','forward_backward'])
+        self.assertEqual(code,0,report);self.assertEqual(runtime.tune_calls,[])
+        self.assertEqual(len(report['native_ablations']),4)
+        for row in report['native_ablations']:
+            self.assertEqual(row['status'],'matched_configuration')
+            self.assertEqual(row['other_setting_differences'],{})
+            self.assertIn(row['changed_option'],('overlap','wy_tensor_warps'))
+
+    def test_explicit_tuning_objective_and_finalist_settings(self):
+        runtime=Runtime("pass")
+        code,report=runtime.execute(['--variants','native_window_autotuned','--phases','prefill','forward_backward',
+            '--autotune-objective','prefill','--autotune-finalists','3','--autotune-finalist-rounds','6',
+            '--autotune-finalist-repeats','9','--autotune-min-improvement','.04'])
+        self.assertEqual(code,0,report)
+        self.assertEqual(report['autotune_selection_objective'],'prefill')
+        args=runtime.tune_calls[0]
+        self.assertEqual(args['phase'],'prefill');self.assertIsNone(args['cotangents'])
+        self.assertEqual((args['finalist_count'],args['finalist_rounds'],args['finalist_repeats']),(3,6,9))
+        self.assertEqual(args['min_improvement'],.04)
+        self.assertEqual((args['warmup'],args['repeats']),(3,7))
+
+    def test_invalid_stability_settings_rejected(self):
+        for options in (['--autotune-finalists','1'],['--autotune-finalist-rounds','1'],
+                        ['--autotune-finalist-repeats','101'],['--autotune-min-improvement','nan'],
+                        ['--autotune-objective','training','--phases','prefill'],
+                        ['--autotune-objective','decode','--phases','prefill']):
+            with self.assertRaises(SystemExit),redirect_stderr(io.StringIO()):
+                benchmark.parse_args(options)
+
     def test_cli_defaults_and_independent_budgets(self):
         args=benchmark.parse_args([])
         self.assertEqual(args.accuracy_gate,"fp64")

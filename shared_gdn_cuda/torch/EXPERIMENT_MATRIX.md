@@ -15,6 +15,8 @@
 | `cache` | 12 | D128/1024/2048/4096，B1/N8192/W2048，L1/4/16，独立 cache hint 与 prewarm |
 | `precision` | 4 | D128/1024，B1/N8192/W2048/L4，BF16 与严格 FP32 存储/计算控制 |
 | `tensor` | 3 | D128/1024/2048，B1/N8192/W2048/L4，固定几何的 local/backward/boundary direct BF16 路径消融 |
+| `fixed` | 18 | D512/1024/2048，B1/8，N8192/W2048，L1/4/16；不调优的 BF16 base/overlap 精确开关对照 |
+| `warps` | 8 | D128/1024，B1/8，N2048/8192，L4；固定其它配置，仅比较 2/4 warps |
 | `pressure` | 6 | D4096，B1/8，N8192/W2048，L1/4/16，明确的容量压力测试 |
 
 除回归配置 `D128/H2/K64/V96` 外，宽度系列采用 `H=D/128,K=V=128`；D128 的比例不同，不把它直接拟合到纯 D 缩放曲线。`geometry` 固定总 Q/V 投影宽度，变化 head 数与每头状态维度。`state_stride` 只减少入口状态检查点，不减少各 loop 的 hidden tape；反向可能增加历史重放。
@@ -62,15 +64,35 @@ python3 -m shared_gdn_cuda.torch.experiment_matrix run --preset tensor --output-
 python3 -m shared_gdn_cuda.torch.experiment_matrix run --preset pressure --output-dir reports/matrix_pressure
 ```
 
+## 本轮优先执行：固定配置隔离
+
+`fixed` 使用显式固定的直接 BF16 配置，始终比较 `native_window_fixed_bf16` 与 `_overlap`。C64、2 warps、SIMT boundary value_tile4、parallel shell/参数归约及 parallel solve 保持相同，仅 overlap 不同；不执行 autotune，因此调优的精度门失败不会阻止我们诊断固定计划本身。它是预先声明的候选，不声称对每个尺寸最优。
+
+```bash
+python3 -m shared_gdn_cuda.torch.experiment_matrix plan --preset fixed \
+  --output-dir reports/matrix_fixed
+python3 -m shared_gdn_cuda.torch.experiment_matrix run --preset fixed \
+  --accuracy-policy fla_distribution --output-dir reports/matrix_fixed
+
+python3 -m shared_gdn_cuda.torch.experiment_matrix run --preset warps \
+  --accuracy-policy fla_distribution --output-dir reports/matrix_warps
+```
+
+默认仍保留严格门；示例显式选择新的、版本化的 `fla_distribution` 政策，原 strict 与逐元素 `fla_comparable` 结果不被改写。如果固定配置未通过选定政策，可另在新目录加 `--diagnostic-timing`，保留真实失败后采集有限结果的诊断速度。它不增加容差，不使失败结果成为合格加速。
+
+`warps` 的 base 和 warp4 只有 `wy_tensor_warps` 不同。`fixed_plan_phase_comparisons` 分别报告 prefill、backward、forward_backward、decode 的原始样本与比例；**训练目标是完整 forward_backward，不能仅凭 prefill 较慢断言训练计划误选**。decode 的循环路径可能不使用 WY warps，它在此只是负对照。需要复测次序影响时，在新目录反转固定 variant 顺序；与原 autotuned 组比较时不要混同“固定 kernel”与“独立调优后的最佳计划”。
+
+当前 matrix schema 为 2。旧 matrix 和旧源码报告必须重新跑，不能仅改 JSON schema 字段继续使用。
+
 ## 固定计划和精度合同
 
 主矩阵默认使用 `native_window_autotuned` 与 `native_window_autotuned_overlap`。每 case 只调优一次，然后两者共享同一 kernel/精度/window/state_stride/batch 配置，仅 `overlap` 不同。runner 独立检查两个结果中只有这个开关变化，其他变化会使控制实验失败。`cache` 同理仅改变 `cache_weights` 或 `prewarm_weights`，不同时启用多个优化。所有命令传 `--autotune-fixed-window`，确保 context 轴请求的窗口与 stride 不被调优替换。
 
-prefill/decode 没有训练 hidden tape，overlap 对这些阶段主要是负对照；训练收益以 `forward_backward` 为主，backward-only 保留 fresh forward 在计时区外的既有语义。每个尺寸独立调优，不能把 D128 的最优 tile 直接称为大尺寸最优。
+prefill/decode 没有训练 hidden tape，overlap 对这些阶段主要是负对照；训练收益以 `forward_backward` 为主，backward-only 保留 fresh forward 在计时区外的既有语义。autotuned presets 在每个尺寸独立调优，不能把 D128 的最优 tile 直接称为大尺寸最优；`fixed/warps` 不调优，专门隔离配置与尺寸。矩阵启动搜索默认使用 warmup=3/repeats=7，稳定性复测由 autotune 自身完成。
 
 `tensor` preset 是固定几何候选比较，不声称这些配置已经调优。它使用 core_reference、local_bf16、grad_bf16、boundary_bf16、core_bf16、all_bf16，记录每个实际开关和执行计数。最终是否真的利用 Tensor Core、利用率及瓶颈，以 profiler 为准。
 
-默认 `--accuracy-policy strict`，沿用 benchmark 现有预算，runner 不提供 atol/rtol 放宽参数，也不随长度/模型大小自动放宽。已有 `fla_comparable` 只能显式选择且记录为不同实验政策。`--diagnostic-timing` 同样必须显式指定：有限但失败的结果可以做诊断，不能输出合格加速比。调优本身失败仍保留失败，不静默降级为另一个计划。
+默认 `--accuracy-policy strict`，沿用 benchmark 现有预算，runner 不提供 atol/rtol 放宽参数，也不随长度/模型大小自动放宽。已有 `fla_comparable` 与新的 `fla_distribution` 只能显式选择且记录为不同实验政策。`--diagnostic-timing` 同样必须显式指定：有限但失败的结果可以做诊断，不能输出合格加速比。调优本身失败仍保留失败，不静默降级为另一个计划。
 
 当前 benchmark 按 variant 顺序逐组执行，组内保留多次原始样本；它不是候选间随机交错计时。对决定优化方向的关键 case，应另用 `--variants native_window_autotuned_overlap native_window_autotuned` 反转 native 顺序、写入新的输出目录复测，观察温度、频率和运行次序影响。FLA 仍在 native 前测量，因此这项检查不能彻底消除 baseline 顺序偏差；不要仅凭时间近似平坦就断言 overhead-bound。
 
@@ -93,6 +115,22 @@ python3 -m shared_gdn_cuda.torch.native_traffic collect \
 ```
 
 使用不同 variant 重复同一 case，输出前缀必须唯一。NSYS 检查 D2D 与 kernel 的实际时间交集；NCU 检查 kernel 的 DRAM/L2 和可用的 Tensor/SM 指标。**D2D payload 不是 DRAM 字节，不能与 kernel counters 直接相加。** 相关定义与边界见 [NATIVE_PROFILE.md](NATIVE_PROFILE.md)。未采集 counters 的矩阵明确显示 `traffic_status=not_collected`，不推测访存量。
+
+## 有界 profiler 收集与配对结果
+
+已有 `matrix.json` 后，复制一个已完成 case 的 `case_id`，显式选择阶段与工具。以下示例对该 case 的 FLA/base/overlap 各执行 nsys 与 ncu，共 6 个任务；不重新 benchmark、不重新调优：
+
+```bash
+python3 -m shared_gdn_cuda.torch.experiment_matrix collect \
+  --output-dir reports/matrix_fixed --case-id CASE_ID \
+  --profile-phases forward_backward --profile-tools nsys ncu
+```
+
+必须提供 `--case-id`、`--profile-phases`、`--profile-tools`，默认最多 12 个任务。可用 `--profile-variants fla native_window_fixed_bf16 native_window_fixed_bf16_overlap` 选择行；需要更大收集时显式指定 `--max-profile-jobs`。每个任务使用现有 `--timeout-seconds` 上限。若选中的行是有限的精度失败诊断，必须另外传 `--allow-diagnostic-profile`；NCU/NSYS 缺失返回 unavailable，不安装任何工具。
+
+每次收集生成独立 `traffic/collection-XXX/collection.json`，包含命令、原始文件 hash、来源、失败/超时、硬件结果和配对比较。`comparisons` 区分 FLA/native 实现对照和 native base/overlap 单开关对照。NCU 的 DRAM/L2 数字、NSYS 的 D2D/计算重叠、原 benchmark 的正常速度与显存分开保存，不能相加或相互替代。
+
+完成只表示**本次显式选中的 profiler 行**采集齐全。整矩阵 benchmark 的原 pass/fail 状态不会改变；`completed_diagnostic` 不等于精度合格；未选择的行仍没有 counters。相同 case 多次采集写新目录，既有结果不覆盖；原 benchmark、源文件或 profiler 产物 hash 不匹配则失败。
 
 ## 大尺寸同 FLA 核心调度对照
 

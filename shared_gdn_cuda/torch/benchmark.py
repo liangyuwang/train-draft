@@ -59,6 +59,15 @@ for _name, _control in (('native_window_wy_grad_bf16','native_window_wy_grad_ten
     VARIANTS[_name] = dict(VARIANTS[_control], wy_core_precision='bf16')
 VARIANTS['native_window_wy_local_bf16'] = dict(VARIANTS['native_window_wy_core_reference'], wy_precision='bf16')
 VARIANTS['native_window_wy_all_bf16'] = dict(VARIANTS['native_window_wy_core_bf16'], wy_precision='bf16')
+# Fixed, explicitly non-autotuned controls. These are not claimed optimal.
+FIXED_BF16_PLAN = dict(recurrence="wy", wy_precision="bf16", wy_core_precision="bf16",
+    wy_chunk_size=64, wy_tensor_warps=2, parallel_shell=True, parallel_param_grads=True,
+    param_grad_rows=128, wy_value_tile=4, wy_tensor_boundary=False, wy_tensor_backward=True,
+    wy_parallel_solve=True, cache_weights=False, prewarm_weights=False, overlap=False)
+VARIANTS["native_window_fixed_bf16"] = dict(FIXED_BF16_PLAN)
+VARIANTS["native_window_fixed_bf16_overlap"] = dict(FIXED_BF16_PLAN, overlap=True)
+VARIANTS["native_window_fixed_bf16_warp4"] = dict(FIXED_BF16_PLAN, wy_tensor_warps=4)
+
 # Calibrate ONCE, then preserve every selected option except the named switch.
 AUTOTUNED_ABLATIONS = {
     "native_window_autotuned": {},
@@ -134,8 +143,14 @@ def parse_args(argv=None):
                         help="time finite accuracy failures as diagnostic only; retains failures, exits 1, no qualified speedup")
     parser.add_argument("--autotune-cache", type=Path, default=None,
                         help="optional persistent tuning cache; cached winners are revalidated on current data")
-    parser.add_argument("--autotune-warmup", type=int, default=1)
-    parser.add_argument("--autotune-repeats", type=int, default=3)
+    parser.add_argument("--autotune-warmup", type=int, default=3)
+    parser.add_argument("--autotune-repeats", type=int, default=7)
+    parser.add_argument("--autotune-finalists", type=int, default=4)
+    parser.add_argument("--autotune-finalist-rounds", type=int, default=4)
+    parser.add_argument("--autotune-finalist-repeats", type=int, default=7)
+    parser.add_argument("--autotune-min-improvement", type=float, default=.02)
+    parser.add_argument("--autotune-objective", choices=("auto","prefill","training","decode"), default="auto",
+                        help="auto selects full forward+backward when training is requested; all measured phases reuse that plan")
     parser.add_argument("--autotune-tensor-core", action=argparse.BooleanOptionalAction, default=True,
                         help="include guarded direct BF16 and compensated BF16x6 WY candidates; never changes projection precision")
     parser.add_argument("--state-stride", type=int, default=2)
@@ -154,8 +169,8 @@ def parse_args(argv=None):
     parser.add_argument("--l2-offset-bytes", type=int, default=0)
     parser.add_argument("--seed", type=int, default=2027)
     parser.add_argument("--device", default="cuda:0")
-    parser.add_argument("--accuracy-policy", choices=("strict","fla_comparable"), default="strict",
-                        help="strict keeps existing gates; fla_comparable explicitly compares errors to actual FLA using a versioned per-element and per-parameter envelope")
+    parser.add_argument("--accuracy-policy", choices=("strict","fla_comparable","fla_distribution"), default="strict",
+                        help="strict and original pointwise FLA gates unchanged; fla_distribution explicitly checks per-group normalized error distributions and extremes")
     parser.add_argument("--accuracy-gate", choices=("fp64", "both"), default="fp64",
                         help="fp64: native accuracy required, FLA disagreement reported; both additionally requires FLA agreement")
     for prefix, label in (("", "FP32 native vs official FLA agreement"), ("fp64-", "FP32 accuracy vs recurrent FP64 oracle"),
@@ -176,6 +191,14 @@ def parse_args(argv=None):
         parser.error("batch sizes/lengths/repeats/chunks/stride/decode steps must be positive; warmup/batch tile nonnegative")
     if args.autotune_max_candidates < 2 or args.autotune_warmup < 0 or args.autotune_repeats < 1:
         parser.error("autotune requires max-candidates>=2, warmup>=0 and repeats>=1")
+    if not 2 <= args.autotune_finalists <= 8 or not 2 <= args.autotune_finalist_rounds <= 32 or not 1 <= args.autotune_finalist_repeats <= 100:
+        parser.error("autotune finalist count/rounds/repeats must be in [2,8]/[2,32]/[1,100]")
+    if not math.isfinite(args.autotune_min_improvement) or not 0 <= args.autotune_min_improvement < 1:
+        parser.error("autotune-min-improvement must be finite in [0,1)")
+    if args.autotune_objective == "training" and not any(p in args.phases for p in ("backward","forward_backward")):
+        parser.error("training autotune objective requires a training phase")
+    if args.autotune_objective == "decode" and "decode" not in args.phases:
+        parser.error("decode autotune objective requires decode phase")
     if args.autotune_budget_mib is not None and (not math.isfinite(args.autotune_budget_mib) or args.autotune_budget_mib*2**20 < 1):
         parser.error("autotune-budget-mib must be finite and at least one byte")
     if not 0 < args.l2_fraction <= 1 or min(args.l2_window_bytes, args.l2_offset_bytes) < 0:
@@ -297,11 +320,13 @@ def update_comparisons(report):
         qualified = baseline is not None and row["baseline_accuracy_passed"] and row["native_accuracy_passed"] is not False and row.get("accuracy_passed",True)
         row.update(raw_speed_ratio_vs_fla=ratio, speedup_accuracy_qualified=qualified,
                    speedup_vs_fla=ratio if qualified else None, configuration_label=execution_label(row))
-        policy_qualified = (baseline is not None and row.get('accuracy_policy') == 'fla_comparable'
+        policy_qualified = (baseline is not None and row.get('accuracy_policy') in ('fla_comparable','fla_distribution')
                             and row.get('policy_accuracy_passed') is True and row.get('baseline_valid') is True)
         row.update(policy_speedup_qualified=policy_qualified,
                    policy_speedup_vs_fla=ratio if policy_qualified else None)
-    pairs = (("native_window_autotuned", "native_window_autotuned_overlap", "overlap"),
+    pairs = (("native_window_fixed_bf16", "native_window_fixed_bf16_overlap", "overlap"),
+             ("native_window_fixed_bf16", "native_window_fixed_bf16_warp4", "wy_tensor_warps"),
+             ("native_window_autotuned", "native_window_autotuned_overlap", "overlap"),
              ("native_window_autotuned", "native_window_autotuned_policy", "cache_weights"),
              ("native_window_autotuned", "native_window_autotuned_prewarm", "prewarm_weights"),
              ("native_window_wy_reference", "native_window_wy_parallel", "parallel_param_grads"),
@@ -319,6 +344,11 @@ def update_comparisons(report):
              ("native_window_wy_boundary_tensor", "native_window_wy_boundary_bf16", "wy_core_precision"),
              ("native_window_wy_core_tensor", "native_window_wy_core_bf16", "wy_core_precision"),
              ("native_window_wy_core_bf16", "native_window_wy_all_bf16", "wy_precision"))
+    def policy_pair(control, candidate):
+        return (control.get('accuracy_policy') == candidate.get('accuracy_policy')
+                and candidate.get('accuracy_policy') in ('fla_comparable','fla_distribution')
+                and all(r.get('policy_accuracy_passed') is True and r.get('baseline_valid') is True
+                        and r.get('accuracy_passed') is True for r in (control,candidate)))
     ablations, scaling = [], []
     for row in rows:
         for control_name, candidate_name, changed in pairs:
@@ -334,7 +364,10 @@ def update_comparisons(report):
                 dtype=row["dtype"], batch_size=row["batch_size"], phase=row["phase"], length=row["length"],
                 status="matched_configuration" if matched else "configuration_mismatch",
                 other_setting_differences=differences, raw_speed_ratio_vs_control=ratio,
-                speedup_accuracy_qualified=qualified, speedup_vs_control=ratio if qualified else None))
+                speedup_accuracy_qualified=qualified, speedup_vs_control=ratio if qualified else None,
+                accuracy_policy=row.get('accuracy_policy','strict'),
+                policy_speedup_qualified=matched and policy_pair(control,row),
+                policy_speedup_vs_control=ratio if matched and policy_pair(control,row) else None))
         if row["batch_size"] <= 1: continue
         control = indexed.get((row["variant"], row["dtype"], 1, row["phase"], row["length"]))
         if control is None: continue
@@ -345,6 +378,10 @@ def update_comparisons(report):
             throughput_ratio=row["batch_size"] / latency, same_requested_plan=not differences,
             plan_differences=differences, control_effective_batch_tile=control.get("effective_batch_tile"),
             effective_batch_tile=row.get("effective_batch_tile"),
+            accuracy_policy=row.get('accuracy_policy','strict'),
+            policy_accuracy_qualified=policy_pair(control,row),
+            policy_batch_latency_ratio=latency if policy_pair(control,row) else None,
+            policy_throughput_ratio=row['batch_size']/latency if policy_pair(control,row) else None,
             accuracy_qualified=(control.get("accuracy_passed",True) and row.get("accuracy_passed",True) and
                 (control["baseline_accuracy_passed"] and row["baseline_accuracy_passed"]
                  if row["variant"] == "fla" else control["native_accuracy_passed"] is True and row["native_accuracy_passed"] is True))))
@@ -368,7 +405,7 @@ def main(argv=None):
                               for kind,oracle in (("vs_fla",False),("vs_fp64",True))},
                   "defaults": "FP32 budgets unchanged; separate explicit BF16 engineering budgets include storage quantization and are not validated accuracy guarantees; no sequence-length-dependent relaxation",
                   "invalid_data": "shape/device/nonfinite errors always block timing, including the FLA baseline",
-                  "baseline": "finite FLA failing FP64 may be timed diagnostically; accuracy-qualified speedup is then null",
+                  "baseline": "finite FLA failing FP64 may be timed diagnostically; strict speedup_vs_fla is then null; an explicit FLA policy is qualified separately",
                   "preflight": "all variants/gradients/decode metrics saved before gate; oracle/validation outputs released before timing"},
               "timing_contract": {
                   "primary": "synchronized host wall time; dispatch, allocations and completion included",
@@ -439,6 +476,9 @@ def main(argv=None):
         selected_plans = {}
         tuning_objective = ("training" if any(p in args.phases for p in ("backward", "forward_backward"))
                             else "prefill" if "prefill" in args.phases else "decode")
+        if args.autotune_objective != "auto": tuning_objective = args.autotune_objective
+        report["autotune_selection_objective"] = "forward_backward" if tuning_objective == "training" else tuning_objective
+        report["phase_plan_contract"] = "One selected plan is reused across requested phases; only the stated objective is optimized."
 
         def options(name):
             result = dict(gemm="cublas", parallel_recurrence=True, cache_weights=False,
@@ -536,7 +576,7 @@ def main(argv=None):
             return fla_comparable_results(torch, actual, baseline, oracle,
                 {kind:dict(zip(('atol','rtol'),tolerances(args,gradient,True)))
                  for kind,gradient in (('forward',False),('gradient',True))},
-                parameter_slices=parameter_gradient_slices(cfg))
+                parameter_slices=parameter_gradient_slices(cfg), policy=args.accuracy_policy)
 
         for batch_size in args.batch_sizes:
             for length in args.lengths:
@@ -577,6 +617,8 @@ def main(argv=None):
                                         repeats=args.autotune_repeats, cache_path=args.autotune_cache,
                                         allow_tensor_core=args.autotune_tensor_core, accuracy_policy=args.accuracy_policy,
                                         tune_overlap=False, fixed_window=args.autotune_fixed_window,
+                                        finalist_count=args.autotune_finalists, finalist_rounds=args.autotune_finalist_rounds,
+                                        finalist_repeats=args.autotune_finalist_repeats, min_improvement=args.autotune_min_improvement,
                                         fla_chunk_size=args.fla_chunk_size)
                         selected_plans.update(frozen_ablation_plans(plan.options))
                         tuning.update(status="selected", selected_options=selected_plans["native_window_autotuned"], calibration=plan.report,
@@ -622,9 +664,9 @@ def main(argv=None):
                         accuracy["gradients"] = {key: peer[key] for key in ("dx", "dparams", "dinitial")}
                     flat_peer, flat_precise = dict(peer), dict(precise)
                     policy_metrics = (policy_comparisons(checked, reference, oracle)
-                                      if args.accuracy_policy == 'fla_comparable' and name != 'fla' else {})
+                                      if args.accuracy_policy in ('fla_comparable','fla_distribution') and name != 'fla' else {})
                     flat_policy = dict(policy_metrics)
-                    if policy_metrics: accuracy['fla_comparable'] = policy_metrics
+                    if policy_metrics: accuracy[args.accuracy_policy] = policy_metrics
                     if oracle_decode is not None:
                         decoded = reference_decode if name == "fla" else collect_decode(name, checked["cache"], decode_x)
                         decode_peer = comparisons(decoded, reference_decode, name, decode=True)
@@ -633,9 +675,9 @@ def main(argv=None):
                         accuracy["decode_checked_tokens"] = args.decode_steps
                         flat_peer.update({"decode_"+key: value for key,value in decode_peer.items()})
                         flat_precise.update({"decode_"+key: value for key,value in decode_precise.items()})
-                        if args.accuracy_policy == 'fla_comparable' and name != 'fla':
+                        if args.accuracy_policy in ('fla_comparable','fla_distribution') and name != 'fla':
                             decode_policy = policy_comparisons(decoded, reference_decode, oracle_decode)
-                            accuracy['decode']['fla_comparable'] = decode_policy
+                            accuracy['decode'][args.accuracy_policy] = decode_policy
                             flat_policy.update({'decode_'+key:value for key,value in decode_policy.items()})
                         del decoded
                     del checked
@@ -647,13 +689,13 @@ def main(argv=None):
                     else:
                         accuracy.update(classify_accuracy(flat_precise, flat_peer, gate=args.accuracy_gate))
                         accuracy["timing_allowed"] = accuracy["passed"]
-                        if args.accuracy_policy == 'fla_comparable':
+                        if args.accuracy_policy in ('fla_comparable','fla_distribution'):
                             qualified = (accuracy['valid'] and bool(flat_policy) and
                                 all(m['valid'] and m['passed'] for m in flat_policy.values()) and
                                 (args.accuracy_gate != 'both' or accuracy['fla_agreement_passed']))
                             accuracy.update(strict_gate_passed=accuracy['passed'],
                                 passed=qualified, timing_allowed=qualified, policy_accuracy_passed=qualified,
-                                status='fla_comparable_passed' if qualified else 'fla_comparable_failed')
+                                status=args.accuracy_policy+('_passed' if qualified else '_failed'))
                     accuracy['accuracy_policy'] = args.accuracy_policy
                     accuracy_rows[name] = accuracy
                     report["accuracy_preflight"].append(accuracy)
@@ -679,7 +721,7 @@ def main(argv=None):
                         print("FLA_MISMATCH %s B=%d N=%d: selected accuracy gate %s; FLA agreement remains failed in report." %
                               (name,batch_size,length,"passed" if accuracy["passed"] else "failed (diagnostic only)"), flush=True)
                     if name == "fla" and not baseline_passed:
-                        print("DIAGNOSTIC FLA B=%d N=%d: baseline failed FP64 budget; no accuracy-qualified speedup will be reported." % (batch_size,length), flush=True)
+                        print("DIAGNOSTIC FLA B=%d N=%d: baseline failed FP64 budget; no strict accuracy-qualified speedup will be reported." % (batch_size,length), flush=True)
                     for phase in args.phases:
                         training = phase in ("backward", "forward_backward")
                         xx = x.detach().clone().requires_grad_(training)
@@ -767,7 +809,7 @@ def main(argv=None):
                                "fla_agreement_passed": accuracy["fla_agreement_passed"],
                                "baseline_accuracy_passed": baseline_passed,
                                "timing_classification": ("diagnostic_accuracy_failed" if not accuracy["timing_allowed"] else
-                                   "fla_comparable_qualified" if accuracy.get("policy_accuracy_passed") else
+                                   args.accuracy_policy+"_qualified" if accuracy.get("policy_accuracy_passed") else
                                    "accuracy_qualified" if baseline_passed else "diagnostic_baseline_accuracy_failed"),
                                "effective_window": None if name == "fla" else (outer_window(name,phase == "decode") or schedule(name,phase == "decode")["chunk_size"]),
                                "fla_chunk_size": args.fla_chunk_size if name == "fla" and phase != "decode" else None,
@@ -782,9 +824,9 @@ def main(argv=None):
         report["fla_agreement_passed"] = all(r["fla_agreement_passed"] for r in report["accuracy_preflight"])
         report["baseline_accuracy_passed"] = all(r["baseline_accuracy_passed"] for r in report["oracle_checks"])
         report["status"] = ("passed_with_fla_mismatch" if not report["fla_agreement_passed"] or not report["baseline_accuracy_passed"] else "passed")
-        if args.accuracy_policy == 'fla_comparable':
+        if args.accuracy_policy in ('fla_comparable','fla_distribution'):
             report['policy_accuracy_passed'] = all(r.get('policy_accuracy_passed',True) for r in report['accuracy_preflight'])
-            report['status'] = 'fla_comparable_passed'
+            report['status'] = args.accuracy_policy+'_passed'
         if report.get("failed_preflight_cases"):
             report["status"] = "diagnostic_accuracy_failed"
         write_report(args.report, report)

@@ -25,7 +25,8 @@ class MatrixTests(unittest.TestCase):
         for variant in ['fla',*spec['variants']]:
             for phase in phases:
                 options={'overlap':variant.endswith('_overlap'),'cache_weights':variant.endswith('_policy'),
-                         'prewarm_weights':variant.endswith('_prewarm'),'wy_value_tile':4}
+                         'prewarm_weights':variant.endswith('_prewarm'),'wy_value_tile':4,
+                         'wy_tensor_warps':4 if variant.endswith('_warp4') else 2}
                 rows.append({'variant':variant,'phase':phase,'batch_size':spec['batch_size'],'length':spec['length'],
                     'host_ms_median':2.,'event_ms_median':1.,'timing_classification':'accuracy_qualified',
                     'native_options':options if variant!='fla' else None,
@@ -277,6 +278,162 @@ class MatrixTests(unittest.TestCase):
             doc=json.loads((Path(d)/'matrix.json').read_text())
             self.assertTrue(all(r['resumed'] for r in doc['cases']))
             self.assertTrue(doc['traffic_status'].startswith('not_collected'))
+
+    def test_fixed_presets_are_explicit_and_do_not_request_autotune(self):
+        fixed=m.preset_cases('fixed')
+        self.assertEqual(len(fixed),18)
+        self.assertEqual({r['configuration']['dim'] for r in fixed},{512,1024,2048})
+        self.assertEqual({r['configuration']['loops'] for r in fixed},{1,4,16})
+        self.assertEqual({r['batch_size'] for r in fixed},{1,8})
+        for spec in fixed:
+            self.assertEqual(spec['variants'],list(m.FIXED))
+            self.assertFalse(any('autotuned' in name for name in spec['variants']))
+        warps=m.preset_cases('warps')
+        self.assertEqual(len(warps),8)
+        self.assertTrue(all(r['variants']==list(m.WARPS) for r in warps))
+
+    def test_fixed_pairs_require_exact_options_and_report_actual_phase(self):
+        spec=m.case('d1024',variants=m.WARPS)
+        report=self.report(spec,('prefill','forward_backward'))
+        valid=m.validate_report(report,spec,['prefill','forward_backward'])
+        self.assertTrue(valid['paired_controls_valid'])
+        row=next(r for r in report['results'] if r['variant']==m.WARPS[1] and r['phase']=='prefill')
+        row['host_ms_median']=4.
+        comparisons=m.fixed_phase_comparisons(report)
+        self.assertEqual({r['objective']:r['raw_control_over_candidate'] for r in comparisons},
+                         {'prefill':.5,'forward_backward':1.})
+        row['native_options']['wy_value_tile']=8
+        self.assertFalse(m.validate_report(report,spec,['prefill','forward_backward'])['paired_controls_valid'])
+        self.assertFalse(next(r for r in m.fixed_phase_comparisons(report) if r['phase']=='prefill')['accuracy_qualified'])
+
+    def test_distribution_policy_is_explicit_and_labels_preserved(self):
+        args=self.args('--accuracy-policy','fla_distribution')
+        self.assertIn('fla_distribution',m.benchmark_command(args,m.case('regression'),'r'))
+        spec=m.case('regression');report=self.report(spec)
+        report['status']='fla_distribution_passed'
+        for row in report['results']:row['timing_classification']='fla_distribution_qualified'
+        self.assertTrue(m.validate_report(report,spec,['prefill'])['accuracy_qualified'])
+
+    def collection_fixture(self,directory,diagnostic=False):
+        spec=m.case('d1024',variants=m.FIXED)
+        report=self.report(spec,('prefill','forward_backward'))
+        if diagnostic:
+            report['status']='diagnostic_accuracy_failed'
+            report['results'][-1]['timing_classification']='diagnostic_accuracy_failed'
+            report['results'][-1]['accuracy_passed']=False
+        benchmark=Path(directory)/'benchmark.json';benchmark.write_text(json.dumps(report))
+        entry={'case_id':'chosen','status':'measured_diagnostic' if diagnostic else 'measured','spec':spec,
+               'benchmark_report':str(benchmark),'benchmark_report_sha256':hashlib.sha256(benchmark.read_bytes()).hexdigest()}
+        manifest={'schema_version':m.SCHEMA,'source':m.source_identity(),'status':'incomplete' if diagnostic else 'passed',
+                  'settings':{'phases':['prefill','forward_backward']},'cases':[entry]}
+        m.write_json(Path(directory)/'matrix.json',manifest)
+        return manifest
+
+    def collect_args(self,directory,*extra):
+        return m.parse_args(['collect','--output-dir',directory,'--case-id','chosen',
+                             '--profile-phases','forward_backward','--profile-tools','nsys','ncu',*extra])
+
+    def test_collection_requires_explicit_bounded_selection(self):
+        with redirect_stderr(io.StringIO()):
+            for args in (['collect'],['collect','--case-id','chosen'],
+                         ['collect','--case-id','chosen','--profile-phases','prefill']):
+                with self.assertRaises(SystemExit):m.parse_args(args)
+        with tempfile.TemporaryDirectory() as d:
+            manifest=self.collection_fixture(d)
+            jobs=m.profile_jobs(self.collect_args(d),manifest)
+            self.assertEqual(len(jobs),6)
+            self.assertEqual({r['variant'] for r in jobs},{'fla',*m.FIXED})
+            with self.assertRaisesRegex(ValueError,'exceeding'):
+                m.profile_jobs(self.collect_args(d,'--max-profile-jobs','5'),manifest)
+            with self.assertRaisesRegex(ValueError,'Unknown'):
+                m.profile_jobs(self.collect_args(d,'--case-id','bad'),manifest)
+            with self.assertRaisesRegex(ValueError,'row missing'):
+                m.profile_jobs(self.collect_args(d,'--profile-phases','decode'),manifest)
+
+    def test_collection_rejects_changed_sources_reports_and_diagnostic_without_optin(self):
+        with tempfile.TemporaryDirectory() as d:
+            manifest=self.collection_fixture(d,True);args=self.collect_args(d)
+            with self.assertRaisesRegex(ValueError,'allow-diagnostic-profile'):m.profile_jobs(args,manifest)
+            args=self.collect_args(d,'--allow-diagnostic-profile')
+            self.assertTrue(any(r['diagnostic'] for r in m.profile_jobs(args,manifest)))
+            changed=dict(manifest,source={})
+            with self.assertRaisesRegex(ValueError,'sources differ'):m.profile_jobs(args,changed)
+            Path(d,'benchmark.json').write_text('{}')
+            with self.assertRaisesRegex(ValueError,'missing or changed'):m.profile_jobs(args,manifest)
+
+    def test_collector_missing_tool_and_timeout_never_complete(self):
+        for timeout in (False,True):
+            with tempfile.TemporaryDirectory() as d,redirect_stdout(io.StringIO()):
+                self.collection_fixture(d)
+                def fake(command,**kwargs):
+                    if timeout:raise subprocess.TimeoutExpired(command,1)
+                    prefix=command[command.index('--output-prefix')+1]
+                    m.write_json(prefix+'.json',{'status':'unavailable','reason':'tool missing'})
+                    return subprocess.CompletedProcess(command,2)
+                with patch.object(m.subprocess,'run',side_effect=fake):
+                    self.assertEqual(m.collect_selected(self.collect_args(d)),1 if timeout else 2)
+                updated=json.loads(Path(d,'matrix.json').read_text())
+                self.assertEqual(updated['status'],'passed')
+                collected=json.loads(Path(updated['traffic_collections'][0]['report']).read_text())
+                self.assertEqual(collected['status'],'incomplete')
+                self.assertEqual(collected['traffic_measured_jobs'],0)
+                self.assertTrue(all(j['status']==('timeout' if timeout else 'unavailable') for j in collected['jobs']))
+
+    def test_collector_exact_completion_keeps_diagnostics_and_provenance(self):
+        with tempfile.TemporaryDirectory() as d,redirect_stdout(io.StringIO()):
+            original=self.collection_fixture(d,True)
+            def fake(command,**kwargs):
+                prefix=command[command.index('--output-prefix')+1];raw=Path(prefix+'.raw');raw.write_text('synthetic host-only artifact')
+                value=lambda flag:command[command.index(flag)+1]
+                row={'variant':value('--variant'),'phase':value('--phase'),'length':int(value('--length')),'batch_size':int(value('--batch-size'))}
+                m.write_json(prefix+'.json',{'status':'completed','traffic_measured':True,
+                    'benchmark_selection':{'benchmark_sha256':original['cases'][0]['benchmark_report_sha256'],'row':row},
+                    'files':{'raw':str(raw)},'sha256':{'raw':hashlib.sha256(raw.read_bytes()).hexdigest()},
+                    'measurement':{'synthetic':True}})
+                return subprocess.CompletedProcess(command,0)
+            with patch.object(m.subprocess,'run',side_effect=fake):
+                self.assertEqual(m.collect_selected(self.collect_args(d,'--allow-diagnostic-profile')),0)
+            updated=json.loads(Path(d,'matrix.json').read_text())
+            self.assertEqual(updated['status'],'incomplete')
+            result=json.loads(Path(updated['traffic_collections'][0]['report']).read_text())
+            self.assertEqual(result['status'],'completed_diagnostic')
+            self.assertEqual(result['traffic_measured_jobs'],6)
+            self.assertTrue(any(j['status']=='completed_diagnostic' for j in result['jobs']))
+            self.assertTrue(all('--allow-diagnostic' in j['command'] for j in result['jobs']))
+
+    def test_collector_wrong_selected_row_and_tampered_artifact_fail(self):
+        for wrong_row in (False,True):
+            with tempfile.TemporaryDirectory() as d,redirect_stdout(io.StringIO()):
+                original=self.collection_fixture(d)
+                def fake(command,**kwargs):
+                    value=lambda flag:command[command.index(flag)+1]
+                    prefix=value('--output-prefix');raw=Path(prefix+'.raw');raw.write_text('data')
+                    row={'variant':'wrong' if wrong_row else value('--variant'),'phase':value('--phase'),
+                         'length':int(value('--length')),'batch_size':int(value('--batch-size'))}
+                    m.write_json(prefix+'.json',{'status':'completed','traffic_measured':True,
+                        'benchmark_selection':{'benchmark_sha256':original['cases'][0]['benchmark_report_sha256'],'row':row},
+                        'files':{'raw':str(raw)},'sha256':{'raw':'wrong hash'}})
+                    return subprocess.CompletedProcess(command,0)
+                with patch.object(m.subprocess,'run',side_effect=fake):
+                    self.assertEqual(m.collect_selected(self.collect_args(d,'--profile-variants','fla','--profile-tools','ncu')),1)
+                updated=json.loads(Path(d,'matrix.json').read_text())
+                result=json.loads(Path(updated['traffic_collections'][0]['report']).read_text())
+                self.assertEqual(result['traffic_measured_jobs'],0)
+                self.assertEqual(result['jobs'][0]['status'],'failed')
+
+    def test_traffic_pairs_separate_counters_from_timeline_and_speed(self):
+        common={'case_id':'c','phase':'forward_backward','traffic_measured':True,'diagnostic':False,
+                'unprofiled_speed_memory':{'host_ms_median':3.}}
+        jobs=[dict(common,variant=v,tool='ncu',measurement={'dram_read_bytes':value})
+              for v,value in [('fla',100),(m.FIXED[0],80),(m.FIXED[1],60)]]
+        jobs.append(dict(common,variant=m.FIXED[1],tool='nsys',measurement={'logical_d2d_bytes':20}))
+        jobs[2]['diagnostic']=True
+        pairs=m.traffic_comparisons(jobs)
+        fixed=next(row for row in pairs if row['comparison_kind']=='fixed_plan_single_switch')
+        self.assertEqual(fixed['measurements']['dram_read_bytes']['candidate_over_control'],.75)
+        self.assertNotIn('logical_d2d_bytes',fixed['measurements'])
+        self.assertFalse(fixed['accuracy_qualified'])
+        self.assertEqual(fixed['candidate_unprofiled']['host_ms_median'],3.)
 
     def test_invalid_arguments_rejected(self):
         with redirect_stderr(io.StringIO()):

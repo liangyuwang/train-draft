@@ -168,6 +168,78 @@ class DecodeVJPContract(unittest.TestCase):
                                 self.exercise("evaluate",kind,batch,training,prefix,loss)
 
 
+class WYCoreAccuracyContract(unittest.TestCase):
+    """Exercise the real pure acceptance helper, without torch/GPU imports."""
+    @classmethod
+    def setUpClass(cls):
+        path=Path(__file__).resolve().parents[1]/'shared_gdn_cuda/torch/test_wy_core.py'
+        tree=ast.parse(path.read_text())
+        helper=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=='case_passes')
+        namespace={}
+        exec(compile(ast.Module(body=[helper],type_ignores=[]),str(path),'exec'),namespace)
+        cls.accept=staticmethod(namespace['case_passes'])
+
+    @staticmethod
+    def row(policy, decode=False):
+        def metrics():
+            return {key:{'valid':True,'passed':True} for key in ('outputs','cache')}
+        row={'strict_passed':False,'prefill_vs_training_forward':metrics(),
+             policy:metrics(),'prefill_'+policy:metrics()}
+        if decode:
+            row.update(decode_vs_full=metrics())
+            row['decode_'+policy]=metrics()
+        return row
+
+    def test_selected_policy_retains_strict_failure_diagnostic(self):
+        for policy in ('fla_comparable','fla_distribution'):
+            row=self.row(policy)
+            self.assertTrue(self.accept(row,policy))
+            self.assertFalse(row['strict_passed'])
+            self.assertNotIn('decode_vs_full',row)
+
+    def test_prefill_mismatch_cannot_be_overridden_by_policy(self):
+        for policy in ('fla_comparable','fla_distribution'):
+            for field in ('valid','passed'):
+                with self.subTest(policy=policy,field=field):
+                    row=self.row(policy)
+                    row['prefill_vs_training_forward']['outputs'][field]=False
+                    self.assertFalse(self.accept(row,policy))
+
+    def test_prefill_is_mandatory_even_without_decode(self):
+        for policy in ('strict','fla_comparable','fla_distribution'):
+            for bad_group in (None,{}, {'outputs':{'valid':True,'passed':True}}):
+                with self.subTest(policy=policy,bad_group=bad_group):
+                    row=self.row(policy);row['strict_passed']=True
+                    if bad_group is None:del row['prefill_vs_training_forward']
+                    else:row['prefill_vs_training_forward']=bad_group
+                    self.assertFalse(self.accept(row,policy))
+
+    def test_tested_decode_requires_full_invariant_and_policy_checks(self):
+        for policy in ('fla_comparable','fla_distribution'):
+            self.assertTrue(self.accept(self.row(policy,True),policy,decode_tested=True))
+            for group in ('decode_vs_full','decode_'+policy):
+                for missing in (False,True):
+                    with self.subTest(policy=policy,group=group,missing=missing):
+                        row=self.row(policy,True)
+                        if missing:del row[group]
+                        else:row[group]['cache']['passed']=False
+                        self.assertFalse(self.accept(row,policy,decode_tested=True))
+
+    def test_required_policy_groups_cannot_be_empty(self):
+        for policy in ('fla_comparable','fla_distribution'):
+            for name in (policy,'prefill_'+policy):
+                row=self.row(policy);row[name]={}
+                self.assertFalse(self.accept(row,policy))
+
+    def test_strict_verdict_remains_required(self):
+        row=self.row('strict')
+        self.assertFalse(self.accept(row,'strict'))
+        row['strict_passed']=True
+        self.assertTrue(self.accept(row,'strict'))
+        self.assertFalse(self.accept(row,'strict',decode_tested=True))
+        with self.assertRaises(ValueError):self.accept(row,'unknown')
+
+
 if __name__=="__main__":
     print("HOST ONLY: actual collectors and graph/dtype/cotangent contracts; no torch/FLA/CUDA numeric validation.",flush=True)
     unittest.main()

@@ -51,12 +51,43 @@ def route_cases(direct=False):
                                 wy_tensor_warps=2,wy_precision='bf16',wy_core_precision='bf16x6')
 
 
+
+def case_passes(row, policy, *, decode_tested=False):
+    """Apply the selected accuracy gate without dropping execution invariants.
+
+    Prefill/training forward equality is always checked. Decode/full equality
+    is mandatory only for cases that actually execute decode. Missing or empty
+    required groups fail closed; policy qualification cannot replace them.
+    """
+    if policy not in ('strict', 'fla_comparable', 'fla_distribution'):
+        raise ValueError('unknown accuracy policy: ' + str(policy))
+
+    def passing_group(name, required=()):
+        group = row.get(name)
+        return (isinstance(group, dict) and bool(group) and
+                all(key in group for key in required) and
+                all(isinstance(metric, dict) and metric.get('valid') is True and
+                    metric.get('passed') is True for metric in group.values()))
+
+    invariants = ['prefill_vs_training_forward']
+    if decode_tested:
+        invariants.append('decode_vs_full')
+    if not all(passing_group(name, ('outputs', 'cache')) for name in invariants):
+        return False
+    if policy == 'strict':
+        return row.get('strict_passed') is True
+    groups = [policy, 'prefill_' + policy]
+    if decode_tested:
+        groups.append('decode_' + policy)
+    return all(passing_group(name) for name in groups)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--device', default='cuda:0')
     parser.add_argument('--dtype', choices=('float32', 'bfloat16', 'both'), default='both')
     parser.add_argument('--precision', choices=('compensated','direct'), default='compensated')
-    parser.add_argument('--accuracy-policy', choices=('strict','fla_comparable'), default='strict')
+    parser.add_argument('--accuracy-policy', choices=('strict','fla_comparable','fla_distribution'), default='strict')
     parser.add_argument('--long-length', type=int, default=8193,
                         help='additional multi-window VJP case; zero explicitly skips it')
     parser.add_argument('--report', type=Path, default=Path('reports/wy_core_accuracy.json'))
@@ -83,7 +114,7 @@ def main(argv=None):
         if not torch.cuda.is_bf16_supported():
             raise RuntimeError('BF16 Tensor Cores unavailable on selected device')
         load_extension()
-        if args.accuracy_policy=='fla_comparable':
+        if args.accuracy_policy in ('fla_comparable','fla_distribution'):
             from .fla_reference import fla_loop, fla_metadata
             # Require the actual installed FLA before executing candidate kernels.
             report['fla']={kind:fla_metadata(dtype=kind) for kind in
@@ -174,7 +205,7 @@ def main(argv=None):
 
             def qualified(actual,baseline,oracle_values):
                 return fla_comparable_results(torch,actual,baseline,oracle_values,budgets,
-                    parameter_slices=parameter_gradient_slices(cfg))
+                    parameter_slices=parameter_gradient_slices(cfg),policy=args.accuracy_policy)
 
             def compare(actual,reference):
                 return {key:tensor_metrics(torch,value,reference[key],**budgets['gradient' if key.startswith('d') else 'forward'],label=key)
@@ -182,7 +213,7 @@ def main(argv=None):
             try:
                 oracle,_=collect(base_options,oracle=True)
                 strict,strict_stats=collect(base_options)
-                baseline=collect_fla() if args.accuracy_policy=='fla_comparable' else None
+                baseline=collect_fla() if args.accuracy_policy in ('fla_comparable','fla_distribution') else None
                 baseline_decode=collect_fla(training=False,decode=True) if baseline is not None and label=='odd_tail' else None
                 reference_metrics=compare(strict,oracle)
                 reference_ok=all(v['valid'] and v['passed'] for v in reference_metrics.values())
@@ -211,20 +242,20 @@ def main(argv=None):
                         assert (stats[counter]>0)==expected, (counter,expected,stats)
                     prefill,_=collect(row['options'],training=False)
                     row['prefill_vs_training_forward']=compare(prefill,actual)
-                    if label=='odd_tail' and name=='core_combined':
+                    decode_tested = label=='odd_tail' and name=='core_combined'
+                    if decode_tested:
                         decoded,_=collect(row['options'],training=False,decode=True)
                         row['decode_vs_full']=compare(decoded,actual)
                         if baseline is not None:
-                            row['decode_fla_comparable']=qualified(decoded,baseline_decode,{k:oracle[k] for k in decoded})
+                            row['decode_'+args.accuracy_policy]=qualified(decoded,baseline_decode,{k:oracle[k] for k in decoded})
                     groups=('vs_fp64','vs_strict','prefill_vs_training_forward','decode_vs_full')
                     row['strict_passed']=reference_ok and all(m['valid'] and m['passed'] for group in groups for m in row.get(group,{}).values())
                     row['passed']=row['strict_passed']
                     if baseline is not None:
                         row['fla_vs_fp64']=compare(baseline,oracle)
-                        row['fla_comparable']=qualified(actual,baseline,oracle)
-                        row['prefill_fla_comparable']=qualified(prefill,{k:baseline[k] for k in prefill},{k:oracle[k] for k in prefill})
-                        row['passed']=all(m['valid'] and m['passed'] for group in
-                            ('fla_comparable','prefill_fla_comparable','decode_fla_comparable') for m in row.get(group,{}).values())
+                        row[args.accuracy_policy]=qualified(actual,baseline,oracle)
+                        row['prefill_'+args.accuracy_policy]=qualified(prefill,{k:baseline[k] for k in prefill},{k:oracle[k] for k in prefill})
+                    row['passed']=case_passes(row,args.accuracy_policy,decode_tested=decode_tested)
                 except Exception as error:
                     row.update(passed=False,error=str(error),traceback=traceback.format_exc())
                 report['cases'].append(row);save()

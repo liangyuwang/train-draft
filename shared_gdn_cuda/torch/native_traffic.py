@@ -62,7 +62,7 @@ def resolve_row(path,variant,phase,length,batch,*,allow_diagnostic=False):
             raise TrafficError('Incomplete or invalid benchmark timing samples')
     if row.get('measurement_complete') is False: raise TrafficError('Incomplete measured row')
     qualified=(row.get('baseline_accuracy_passed') if is_fla else row.get('policy_accuracy_passed')
-               if args.get('accuracy_policy')=='fla_comparable' else row.get('native_accuracy_passed'))
+               if args.get('accuracy_policy') in ('fla_comparable','fla_distribution') else row.get('native_accuracy_passed'))
     qualified = bool(qualified) and row.get('accuracy_passed',True) is True
     if not qualified and not allow_diagnostic:
         raise TrafficError('Selected implementation accuracy failed; use --allow-diagnostic explicitly for diagnostic profiling')

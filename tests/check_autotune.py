@@ -46,15 +46,17 @@ class Runner:
                  vs_strict={},vs_fp64={})
         if not row['accepted']: row['reason']='accuracy'
         if measure:
-            row.update(host_ms_median=self.score(options),event_ms_median=self.score(options)*.9)
+            value=self.score(options)
+            row.update(host_ms_median=value,event_ms_median=value*.9,
+                       samples_host_ms=[value]*repeats,samples_event_ms=[value*.9]*repeats)
         return row
 
 
-def search(runner=None, *, base=None, spec=None, key=None, path=None, cap=1000, count=56, tc=True, policy='strict', tune_overlap=False, fixed_window=False):
+def search(runner=None, *, base=None, spec=None, key=None, path=None, cap=1000, count=56, tc=True, policy='strict', tune_overlap=False, fixed_window=False, **stability):
     return tuning._search(runner or Runner(),BASE if base is None else base,SPEC if spec is None else spec,
         {'unique':object.__repr__(runner)} if key is None else key,budget_bytes=cap,max_candidates=count,
         warmup=1,repeats=3,cache_path=path,allow_tensor_core=tc,accuracy_policy=policy,
-        tune_overlap=tune_overlap,fixed_window=fixed_window)
+        tune_overlap=tune_overlap,fixed_window=fixed_window,**stability)
 
 
 class SearchContracts(unittest.TestCase):
@@ -307,6 +309,18 @@ class SearchContracts(unittest.TestCase):
         self.assertEqual(plan.report['accuracy_policy']['name'],'fla_comparable')
         with self.assertRaises(tuning.AutotuneError): search(FLAReady())
 
+    def test_distribution_policy_has_distinct_identity_and_strict_failures(self):
+        class Ready(Runner):
+            def prepare_references(self,options):
+                return {'passed':False,'policy_reference_valid':True,'vs_fp64':{}}
+        key={'policy':'distinct'}
+        pointwise=search(Ready(),policy='fla_comparable',key=key)
+        distribution=search(Ready(),policy='fla_distribution',key=key)
+        self.assertNotEqual(pointwise.key,distribution.key)
+        self.assertEqual(distribution.report['accuracy_policy']['name'],'fla_distribution')
+        self.assertFalse(distribution.report['reference_validation']['passed'])
+        self.assertFalse(distribution.report['cache_hit'])
+
     def test_fla_policy_invalid_reference_still_stops_before_timing(self):
         runner=Runner(reference=True)
         with self.assertRaises(tuning.AutotuneError): search(runner,policy='fla_comparable')
@@ -388,6 +402,156 @@ class SearchContracts(unittest.TestCase):
     def test_cached_batch_cannot_exceed_callers_explicit_cap(self):
         base=BASE|dict(batch_tile=2)
         self.assertIsNone(tuning._cached_options({'options':base|dict(batch_tile=8)},base,'training',2048,True))
+
+
+class StabilityContracts(unittest.TestCase):
+    def setUp(self): tuning._MEMORY_CACHE.clear()
+
+    @staticmethod
+    def confirm(scores, actual, **settings):
+        report={'objective':'forward_backward','candidates':[
+            dict(options={'name':name},accepted=True,host_ms_median=value) for name,value in scores]}
+        runner=Runner(score=lambda o:actual[o['name']])
+        winner=tuning._confirm_finalists(runner,report,budget_bytes=1000,warmup=3,
+            settings=tuning._stability_settings(settings.get('count',4),settings.get('rounds',4),7,settings.get('effect',.02)))
+        return winner,report,runner
+
+    def test_confirmation_overturns_lucky_discovery_sample(self):
+        winner,report,runner=self.confirm([('control',8.),('lucky',1.),('fast',4.)],
+                                         dict(control=8.,lucky=12.,fast=4.))
+        self.assertEqual(winner['options']['name'],'fast')
+        self.assertEqual(report['confirmation']['selected_host_ms_median'],4.)
+        self.assertTrue(all(warm==3 and repeats==7 for _,_,warm,repeats in runner.calls))
+
+    def test_complete_latin_cycles_balance_position_and_counts(self):
+        _,report,_=self.confirm([('control',8.),('b',7.),('c',6.)],dict(control=8.,b=7.,c=6.))
+        final=report['confirmation']
+        self.assertEqual(final['effective_rounds'],6)
+        for index in final['candidate_indices']:
+            positions=[order.index(index) for order in final['round_order']]
+            self.assertEqual([positions.count(i) for i in range(3)],[2,2,2])
+        self.assertEqual(len(final['visits']),18)
+
+    def test_near_tie_keeps_qualified_control(self):
+        winner,report,_=self.confirm([('control',10.),('candidate',9.9)],dict(control=10.,candidate=9.9))
+        self.assertEqual(winner['options']['name'],'control')
+        self.assertFalse(report['confirmation']['comparisons'][0]['replace'])
+        self.assertEqual(report['confirmation']['objective'],'forward_backward')
+
+    def test_single_fast_round_does_not_displace_stable_incumbent(self):
+        report={'objective':'prefill','candidates':[dict(options={'name':name},accepted=True,host_ms_median=v)
+            for name,v in (('control',10.),('noisy',1.))]}
+        counts={'control':0,'noisy':0}
+        class Noisy(Runner):
+            def evaluate(self,options,**kwargs):
+                name=options['name']; i=counts[name];counts[name]+=1
+                value=10. if name=='control' else [1.,11.,11.,11.][i]
+                self.score=lambda _:value
+                return super().evaluate(options,**kwargs)
+        winner=tuning._confirm_finalists(Noisy(),report,budget_bytes=1000,warmup=3,
+            settings=tuning._stability_settings(4,4,7,.02))
+        self.assertEqual(winner['options']['name'],'control')
+        self.assertEqual(report['confirmation']['comparisons'][0]['wins_by_minimum_effect'],1)
+        noisy=next(row for row in report['confirmation']['summaries'] if row['candidate_index']==1)
+        self.assertEqual(noisy['host_ms']['minimum'],1.)
+        self.assertEqual(noisy['host_ms']['median'],11.)
+
+    def test_aggregate_speed_needs_paired_round_wins(self):
+        report={'objective':'training','candidates':[dict(options={'name':name},accepted=True,host_ms_median=v)
+            for name,v in (('control',10.),('volatile',1.))]}
+        counts={'control':0,'volatile':0}
+        class Alternating(Runner):
+            def evaluate(self,options,**kwargs):
+                name=options['name'];i=counts[name];counts[name]+=1
+                self.score=lambda _:10. if name=='control' else [1.,12.,1.,12.][i]
+                return super().evaluate(options,**kwargs)
+        winner=tuning._confirm_finalists(Alternating(),report,budget_bytes=1000,warmup=0,
+            settings=tuning._stability_settings(4,4,7,.02))
+        self.assertEqual(winner['options']['name'],'control')
+        row=report['confirmation']['comparisons'][0]
+        self.assertLess(row['median_ratio'],.98)
+        self.assertEqual(row['wins_by_minimum_effect'],2)
+        self.assertFalse(row['replace'])
+
+    def test_finalist_accuracy_failure_cannot_keep_old_fast_score(self):
+        class FailsConfirmation(Runner):
+            def evaluate(self,options,**kwargs):
+                row=super().evaluate(options,**kwargs)
+                if kwargs['repeats']==7 and options['wy_precision']=='bf16':
+                    row.update(accepted=False,reason='accuracy')
+                return row
+        plan=search(FailsConfirmation(score=lambda o:1. if o['wy_precision']=='bf16' else 10.))
+        self.assertNotEqual(plan.options['wy_precision'],'bf16')
+        self.assertTrue(any(r.get('confirmation_rejected') for r in plan.report['candidates']))
+
+    def test_all_fresh_failures_are_not_silently_fallbacks(self):
+        class AllFail(Runner):
+            def evaluate(self,options,**kwargs):
+                row=super().evaluate(options,**kwargs)
+                if kwargs['repeats']==7:row.update(accepted=False,reason='accuracy')
+                return row
+        with self.assertRaises(tuning.AutotuneError) as ctx:search(AllFail())
+        self.assertEqual(ctx.exception.report['status'],'no_valid_finalist')
+        self.assertEqual(ctx.exception.report['confirmation']['status'],'no_valid_finalist')
+        self.assertFalse(tuning._MEMORY_CACHE)
+
+    def test_confirmation_checks_capacity_and_invalid_samples(self):
+        for reason in ('measured_capacity','invalid_timing'):
+            class Changed(Runner):
+                def evaluate(self,options,**kwargs):
+                    row=super().evaluate(options,**kwargs)
+                    if kwargs['repeats']==7 and options['wy_precision']=='bf16':
+                        if reason=='measured_capacity':row['peak_incremental_bytes']=2000
+                        else:row['samples_host_ms']=[float('nan')]*7
+                    return row
+            plan=search(Changed(score=lambda o:1. if o['wy_precision']=='bf16' else 10.))
+            self.assertNotEqual(plan.options['wy_precision'],'bf16')
+            self.assertTrue(any(v.get('reason')==reason for v in plan.report['confirmation']['visits']))
+            tuning._json(plan.report)
+
+    def test_confirmation_checks_estimated_capacity_before_execution(self):
+        report={'objective':'decode','candidates':[dict(options={'name':n},accepted=True,host_ms_median=v)
+                for n,v in (('control',10.),('large',1.))]}
+        runner=Runner(score=lambda o:10.,estimate=lambda o:2000 if o['name']=='large' else 10)
+        winner=tuning._confirm_finalists(runner,report,budget_bytes=100,warmup=3,
+            settings=tuning._stability_settings(4,4,7,.02))
+        self.assertEqual(winner['options']['name'],'control')
+        self.assertTrue(all(call[0]['name']=='control' for call in runner.calls))
+
+    def test_confirmation_device_error_stops_immediately(self):
+        class Poisoned(Runner):
+            def evaluate(self,options,**kwargs):
+                if kwargs['repeats']==7:raise RuntimeError('CUDA illegal memory access')
+                return super().evaluate(options,**kwargs)
+        with self.assertRaises(tuning.AutotuneError) as ctx:search(Poisoned())
+        self.assertEqual(ctx.exception.report['status'],'device_error')
+        self.assertEqual(len(ctx.exception.report['confirmation']['visits']),1)
+
+    def test_cache_retains_selection_evidence_but_not_fresh_time_claim(self):
+        key={'stability':'cache'}
+        first=search(Runner(),key=key)
+        reused=search(Runner(),key=key)
+        self.assertTrue(reused.report['cache_hit'])
+        self.assertIsNone(reused.report['selected_host_ms_median'])
+        self.assertEqual(reused.report['cached_selection']['objective'],'forward_backward')
+        self.assertEqual(reused.report['cached_selection']['method'],'balanced_finalists_v1')
+        for settings in (dict(finalist_count=3),dict(finalist_rounds=6),dict(finalist_repeats=9),dict(min_improvement=.05)):
+            changed=search(Runner(),key=key,**settings)
+            self.assertFalse(changed.report['cache_hit'])
+            self.assertNotEqual(changed.key,first.key)
+
+    def test_confirmation_work_is_explicitly_bounded(self):
+        runner=Runner();plan=search(runner,count=8)
+        report=plan.report
+        self.assertLessEqual(len(report['candidates']),8)
+        self.assertLessEqual(len(report['confirmation']['visits']),report['stability']['max_finalist_evaluations'])
+        self.assertLessEqual(len(runner.calls),report['max_measurement_evaluations'])
+
+    def test_settings_reject_unbounded_or_invalid_values(self):
+        for setting in (dict(finalist_count=1),dict(finalist_count=9),dict(finalist_rounds=1),dict(finalist_rounds=33),
+                        dict(finalist_repeats=0),dict(finalist_repeats=101),dict(min_improvement=-1),
+                        dict(min_improvement=float('nan')),dict(min_improvement=1),dict(min_improvement=True)):
+            with self.assertRaises(ValueError):search(Runner(),**setting)
 
 
 class ProbeTensor:
@@ -524,6 +688,15 @@ class RuntimeContracts(unittest.TestCase):
             self.assertFalse(row['strict_accuracy_passed'])
             self.assertFalse(row['vs_fp64']['dparams']['passed'])
             self.assertNotIn('host_ms_median',row)
+
+    def test_distribution_dispatch_keeps_distinct_report_key(self):
+        runner=tuning._TorchRunner.__new__(tuning._TorchRunner)
+        runner.torch=object();runner.fla=object();runner.oracle=object()
+        runner.budgets={};runner.parameter_slices={};runner.accuracy_policy='fla_distribution'
+        with patch.object(tuning,'fla_comparable_results',return_value={'probe':{}}) as policy:
+            self.assertEqual(runner._policy_metrics({}),{'probe':{}})
+        self.assertEqual(policy.call_args.kwargs['policy'],'fla_distribution')
+        self.assertIs(policy.call_args.args[2],runner.fla)
 
     def test_actual_runner_supplied_cotangents_are_exact_isolated_and_not_seeded(self):
         runtime=ProbeRuntime();x=ProbeTensor([0.,0.],'torch.bfloat16');state=ProbeTensor([0.,0.])
