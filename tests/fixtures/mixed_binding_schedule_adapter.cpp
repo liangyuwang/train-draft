@@ -2,6 +2,7 @@
 // Independent reference uses sample -> loop -> window order, full checkpoints,
 // and a CPU mixed backend; it does not call or duplicate the binding scheduler.
 #include "gdn_backend.hpp"
+#include "gdn_activation_plan.hpp"
 #include "gdn_bfloat16.hpp"
 #include <algorithm>
 #include <cmath>
@@ -88,6 +89,8 @@ Tensor zeros_like(const Tensor& tensor,Options options) {
 }
 }
 struct WeightSession {
+    gdn::ActivationIOStats activation_io_stats;
+    gdn::ActivationIOStats& activation_io() { return activation_io_stats; }
     std::unique_ptr<gdn::Backend<float,BF>> cpu;
     std::unordered_map<std::string,Tensor> buffers;
     explicit WeightSession(const gdn::BackendOptions& options):cpu(gdn::make_cpu_backend<float,BF>(options)) {}

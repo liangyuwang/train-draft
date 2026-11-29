@@ -438,6 +438,9 @@ public:
             plan_weight_cache(0,0,0,0,options_.l2_fraction,options_.l2_window_bytes,0,false);
             checked(cudaGetDevice(&device_),"query active CUDA device");
             checked(cudaGetDeviceProperties(&properties_,device_),"query CUDA device properties");
+            stats_.device_l2_capacity_bytes=std::size_t(std::max(0,properties_.l2CacheSize));
+            stats_.device_persisting_l2_max_bytes=std::size_t(std::max(0,properties_.persistingL2CacheMaxSize));
+            stats_.device_access_policy_max_window_bytes=std::size_t(std::max(0,properties_.accessPolicyMaxWindowSize));
             if (properties_.major<8 && (precision_==MatmulPrecision::BF16 || precision_==MatmulPrecision::TF32 || use_tensor_wy() || use_tensor_gradients() || use_tensor_boundary()))
                 throw std::runtime_error("BF16/TF32 GEMM or WY Tensor Core arithmetic requires compute capability 8.0 or newer");
             if (borrow_compute_) compute_=reinterpret_cast<cudaStream_t>(stream);

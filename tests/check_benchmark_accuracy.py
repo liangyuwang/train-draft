@@ -270,6 +270,66 @@ class Session:
 
 
 class BenchmarkAccuracyTest(unittest.TestCase):
+    def test_autotuned_overlap_is_one_calibration_with_only_flag_changed(self):
+        runtime=Runtime("ok")
+        code,report=runtime.execute(["--variants","native_window_autotuned","native_window_autotuned_overlap",
+                                     "--autotune-fixed-window"])
+        self.assertEqual(code,0,report)
+        self.assertEqual(len(runtime.tune_calls),1)
+        self.assertFalse(runtime.tune_calls[0]['tune_overlap'])
+        self.assertTrue(runtime.tune_calls[0]['fixed_window'])
+        for phase in ('prefill','backward','forward_backward','decode'):
+            pair=[r for r in report['results'] if r['phase']==phase and r['variant']!='fla']
+            a,b=pair
+            self.assertFalse(a['native_options']['overlap']); self.assertTrue(b['native_options']['overlap'])
+            self.assertEqual(benchmark._plan_differences(a,b,('overlap',)),{})
+        self.assertEqual(len(report['native_ablations']),4)
+        self.assertTrue(all(r['status']=='matched_configuration' for r in report['native_ablations']))
+
+    def test_overlap_variant_alone_still_calibrates_and_decode_has_prompt_plan(self):
+        runtime=Runtime("ok")
+        code,report=runtime.execute(["--variants","native_window_autotuned_overlap","--phases","decode"])
+        self.assertEqual(code,0,report)
+        self.assertEqual(len(runtime.tune_calls),1)
+        row=next(r for r in report['results'] if r['variant']!='fla')
+        self.assertEqual(row['native_schedule']['window_size'],1)
+        self.assertEqual(row['native_prompt_schedule']['window_size'],2048)
+        self.assertTrue(row['native_options']['overlap'])
+
+    def test_cache_siblings_do_not_toggle_overlap_or_retune(self):
+        runtime=Runtime("ok")
+        code,report=runtime.execute(["--variants","native_window_autotuned","native_window_autotuned_policy",
+                                     "native_window_autotuned_prewarm","--phases","prefill"])
+        self.assertEqual(code,0,report); self.assertEqual(len(runtime.tune_calls),1)
+        rows={r['variant']:r for r in report['results']}
+        a=rows['native_window_autotuned']
+        for suffix,flag in (('policy','cache_weights'),('prewarm','prewarm_weights')):
+            b=rows['native_window_autotuned_'+suffix]
+            self.assertEqual(benchmark._plan_differences(a,b,(flag,)),{})
+            self.assertTrue(b['native_options'][flag]); self.assertFalse(b['native_options']['overlap'])
+
+    def test_diagnostic_timing_retains_failure_and_disqualifies_speedup(self):
+        runtime=Runtime(scenario='native_bad')
+        code,report=runtime.execute(['--diagnostic-timing'])
+        self.assertEqual(code,1,report)
+        self.assertEqual(report['status'],'diagnostic_accuracy_failed')
+        rows=[r for r in report['results'] if r['variant']!='fla']
+        self.assertTrue(rows)
+        self.assertTrue(all(r['timing_classification']=='diagnostic_accuracy_failed' for r in rows))
+        self.assertTrue(all(r['speedup_vs_fla'] is None for r in rows))
+        runtime=Runtime(scenario='invalid_native')
+        code,report=runtime.execute(['--diagnostic-timing'])
+        self.assertEqual(code,1,report)
+        self.assertFalse(any(r['variant']!='fla' for r in report['results']))
+        self.assertTrue(report['skipped_nonfinite'])
+
+    def test_diagnostic_policy_failure_is_not_qualified_by_strict_pass(self):
+        runtime=Runtime(scenario='policy_bad')
+        code,report=runtime.execute(['--accuracy-policy','fla_comparable','--diagnostic-timing'])
+        self.assertEqual(code,1,report)
+        self.assertTrue(all(r['speedup_vs_fla'] is None and r['policy_speedup_vs_fla'] is None
+                            for r in report['results'] if r['variant']!='fla'))
+
     def test_cli_defaults_and_independent_budgets(self):
         args=benchmark.parse_args([])
         self.assertEqual(args.accuracy_gate,"fp64")
@@ -729,6 +789,18 @@ class BenchmarkAccuracyTest(unittest.TestCase):
         scale=next(s for s in report["batch_scaling"] if s["variant"]!="fla")
         self.assertFalse(scale["same_requested_plan"])
         self.assertIn("native_schedule.batch_tile",scale["plan_differences"])
+
+    def test_batch_scaling_keeps_failed_selected_gate_unqualified(self):
+        runtime=Runtime("pass")
+        code,report=runtime.execute(["--batch-sizes","1","8","--phases","backward"])
+        self.assertEqual(code,0,report)
+        for row in report["results"]:
+            if row["batch_size"]==8:
+                row["accuracy_passed"]=False
+                row["timing_classification"]="diagnostic_accuracy_failed"
+        benchmark.update_comparisons(report)
+        self.assertTrue(report["batch_scaling"])
+        self.assertTrue(all(not row["accuracy_qualified"] for row in report["batch_scaling"]))
 
     def test_new_core_variants_are_independent_ablations(self):
         base=benchmark.VARIANTS['native_window_wy_core_reference']

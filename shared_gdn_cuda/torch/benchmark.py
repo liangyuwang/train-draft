@@ -9,6 +9,7 @@ import argparse
 from contextlib import nullcontext
 from dataclasses import asdict
 import importlib.util
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -58,6 +59,22 @@ for _name, _control in (('native_window_wy_grad_bf16','native_window_wy_grad_ten
     VARIANTS[_name] = dict(VARIANTS[_control], wy_core_precision='bf16')
 VARIANTS['native_window_wy_local_bf16'] = dict(VARIANTS['native_window_wy_core_reference'], wy_precision='bf16')
 VARIANTS['native_window_wy_all_bf16'] = dict(VARIANTS['native_window_wy_core_bf16'], wy_precision='bf16')
+# Calibrate ONCE, then preserve every selected option except the named switch.
+AUTOTUNED_ABLATIONS = {
+    "native_window_autotuned": {},
+    "native_window_autotuned_overlap": {"overlap": True},
+    "native_window_autotuned_policy": {"cache_weights": True},
+    "native_window_autotuned_prewarm": {"prewarm_weights": True},
+}
+for _name in AUTOTUNED_ABLATIONS:
+    VARIANTS[_name] = {"recurrence": "auto"}
+
+
+def frozen_ablation_plans(options):
+    control = dict(options, overlap=False, cache_weights=False, prewarm_weights=False)
+    return {name: control | patch for name, patch in AUTOTUNED_ABLATIONS.items()}
+
+
 DEFAULT_VARIANTS = ["native_cublas", "native_window_recurrent", "native_window_wy",
                     "native_window_auto", "native_window_auto_cache", "native_window_auto_overlap"]
 
@@ -111,6 +128,10 @@ def parse_args(argv=None):
     parser.add_argument("--autotune-budget-mib", type=float, default=None,
                         help="candidate incremental allocation budget; omitted uses 70%% of currently free GPU memory")
     parser.add_argument("--autotune-max-candidates", type=int, default=56)
+    parser.add_argument("--autotune-fixed-window", action="store_true",
+                        help="freeze requested outer window/chunk/state stride while tuning kernel and batch tiles")
+    parser.add_argument("--diagnostic-timing", action="store_true",
+                        help="time finite accuracy failures as diagnostic only; retains failures, exits 1, no qualified speedup")
     parser.add_argument("--autotune-cache", type=Path, default=None,
                         help="optional persistent tuning cache; cached winners are revalidated on current data")
     parser.add_argument("--autotune-warmup", type=int, default=1)
@@ -273,14 +294,17 @@ def update_comparisons(report):
     for row in rows:
         baseline = fla.get(key(row))
         ratio = baseline["host_ms_median"] / row["host_ms_median"] if baseline is not None else None
-        qualified = baseline is not None and row["baseline_accuracy_passed"] and row["native_accuracy_passed"] is not False
+        qualified = baseline is not None and row["baseline_accuracy_passed"] and row["native_accuracy_passed"] is not False and row.get("accuracy_passed",True)
         row.update(raw_speed_ratio_vs_fla=ratio, speedup_accuracy_qualified=qualified,
                    speedup_vs_fla=ratio if qualified else None, configuration_label=execution_label(row))
         policy_qualified = (baseline is not None and row.get('accuracy_policy') == 'fla_comparable'
                             and row.get('policy_accuracy_passed') is True and row.get('baseline_valid') is True)
         row.update(policy_speedup_qualified=policy_qualified,
                    policy_speedup_vs_fla=ratio if policy_qualified else None)
-    pairs = (("native_window_wy_reference", "native_window_wy_parallel", "parallel_param_grads"),
+    pairs = (("native_window_autotuned", "native_window_autotuned_overlap", "overlap"),
+             ("native_window_autotuned", "native_window_autotuned_policy", "cache_weights"),
+             ("native_window_autotuned", "native_window_autotuned_prewarm", "prewarm_weights"),
+             ("native_window_wy_reference", "native_window_wy_parallel", "parallel_param_grads"),
              ("native_window_wy_reference", "native_window_wy_tensor", "wy_precision"),
              ("native_window_wy_parallel", "native_window_wy_optimized", "wy_precision"),
              ("native_window_wy_tensor", "native_window_wy_optimized", "parallel_param_grads"),
@@ -304,7 +328,8 @@ def update_comparisons(report):
             differences = _plan_differences(control, row, (changed,))
             matched = not differences
             ratio = control["host_ms_median"] / row["host_ms_median"] if matched else None
-            qualified = matched and control["native_accuracy_passed"] is True and row["native_accuracy_passed"] is True
+            qualified = (matched and control["native_accuracy_passed"] is True and row["native_accuracy_passed"] is True
+                         and control.get("accuracy_passed",True) and row.get("accuracy_passed",True))
             ablations.append(dict(control=control_name, candidate=candidate_name, changed_option=changed,
                 dtype=row["dtype"], batch_size=row["batch_size"], phase=row["phase"], length=row["length"],
                 status="matched_configuration" if matched else "configuration_mismatch",
@@ -320,14 +345,17 @@ def update_comparisons(report):
             throughput_ratio=row["batch_size"] / latency, same_requested_plan=not differences,
             plan_differences=differences, control_effective_batch_tile=control.get("effective_batch_tile"),
             effective_batch_tile=row.get("effective_batch_tile"),
-            accuracy_qualified=control["baseline_accuracy_passed"] and row["baseline_accuracy_passed"]
-                if row["variant"] == "fla" else control["native_accuracy_passed"] is True and row["native_accuracy_passed"] is True))
+            accuracy_qualified=(control.get("accuracy_passed",True) and row.get("accuracy_passed",True) and
+                (control["baseline_accuracy_passed"] and row["baseline_accuracy_passed"]
+                 if row["variant"] == "fla" else control["native_accuracy_passed"] is True and row["native_accuracy_passed"] is True))))
     report["native_ablations"], report["batch_scaling"] = ablations, scaling
 
 
 def main(argv=None):
     args = parse_args(argv)
+    from .native_traffic import source_identity
     report = {"status": "starting", "gpu_execution_attempted": False, "gpu_executed": False,
+              "source_identity": source_identity(),
               "baseline": "official FLA GDN operators + identical NVlabs attention shell",
               "dtype": args.dtype, "arguments": {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
               "results": [], "accuracy_preflight": [], "oracle_checks": [], "autotuning": [], "python": platform.python_version(),
@@ -399,6 +427,8 @@ def main(argv=None):
             "fla": fla_metadata(dtype=args.dtype), "torch_tf32": torch_tf32,
             "native_binding_api_version": extension.binding_api_version(),
             "native_extension_file": getattr(extension, "__file__", None),
+            "native_extension_sha256": (hashlib.sha256(Path(extension.__file__).read_bytes()).hexdigest()
+                if getattr(extension,"__file__",None) and Path(extension.__file__).is_file() else None),
             "fla_internal_precision": "FLA Triton kernels choose their own dot/solve precision; torch flags do not override it"}
         device = torch.device(args.device)
         rng = torch.Generator(device=device).manual_seed(args.seed)
@@ -436,7 +466,7 @@ def main(argv=None):
             result = dict(chunk_size=args.chunk_size, state_stride=args.state_stride, batch_tile=args.batch_tile,
                           window_size=args.window_size if name.startswith("native_window_") or name == "native_batch_serial" else 0)
             result.update({key: value for key, value in selected_plans.get(name, {}).items() if key in schedule_keys})
-            if name == "native_window_autotuned" and tuning_objective == "decode" and not decode:
+            if name in AUTOTUNED_ABLATIONS and tuning_objective == "decode" and not decode:
                 # The singleton winner was not calibrated for prompt prefill.
                 # Retain a finite prompt capacity, while keeping session/backend
                 # options identical to the selected decode plan.
@@ -522,7 +552,7 @@ def main(argv=None):
                 train_check = any(p in args.phases for p in ("backward", "forward_backward"))
                 selected_plans.clear()
                 report["gpu_execution_attempted"] = True
-                if "native_window_autotuned" in args.variants:
+                if any(name in AUTOTUNED_ABLATIONS for name in args.variants):
                     from .autotune import autotune
                     tune_start = time.perf_counter()
                     tuning = {"variant": "native_window_autotuned", "batch_size": batch_size, "length": length,
@@ -546,9 +576,12 @@ def main(argv=None):
                                         max_candidates=args.autotune_max_candidates, warmup=args.autotune_warmup,
                                         repeats=args.autotune_repeats, cache_path=args.autotune_cache,
                                         allow_tensor_core=args.autotune_tensor_core, accuracy_policy=args.accuracy_policy,
+                                        tune_overlap=False, fixed_window=args.autotune_fixed_window,
                                         fla_chunk_size=args.fla_chunk_size)
-                        selected_plans["native_window_autotuned"] = plan.options
-                        tuning.update(status="selected", selected_options=plan.options, calibration=plan.report,
+                        selected_plans.update(frozen_ablation_plans(plan.options))
+                        tuning.update(status="selected", selected_options=selected_plans["native_window_autotuned"], calibration=plan.report,
+                                      frozen_ablations={n:selected_plans[n] for n in args.variants if n in AUTOTUNED_ABLATIONS},
+                                      overlap_calibrated=False, fixed_window=args.autotune_fixed_window,
                                       calibration_tokens=tune_x.shape[-2], prompt_prefill_window=args.window_size if tuning_objective == "decode" else None)
                         del plan
                     except Exception as exc:
@@ -583,7 +616,7 @@ def main(argv=None):
                     accuracy = {"variant": name, "batch_size": batch_size, "length": length, "outputs": peer["outputs"],
                                 "cache": peer["cache"], "vs_official_fla": peer, "vs_fp64": precise,
                                 "baseline_accuracy_passed": baseline_passed}
-                    if name == "native_window_autotuned":
+                    if name in AUTOTUNED_ABLATIONS:
                         accuracy.update(native_options=options(name), native_schedule=schedule(name), tuning_objective=tuning_objective)
                     if train_check:
                         accuracy["gradients"] = {key: peer[key] for key in ("dx", "dparams", "dinitial")}
@@ -632,13 +665,19 @@ def main(argv=None):
                 report["oracle_checks"][-1]["preflight_wall_ms"] = (time.perf_counter()-preflight_start)*1e3
                 failed = [name for name,row in accuracy_rows.items() if not row["timing_allowed"]]
                 if failed:
+                    report.setdefault("failed_preflight_cases",[]).append(dict(batch_size=batch_size,length=length,variants=failed))
                     report["failed_preflight_variants"] = failed
                     write_report(args.report, report)
-                    raise AssertionError("Accuracy gate rejected timing for B=%d N=%d: %s. Full per-tensor diagnostics are in accuracy_preflight." % (batch_size, length, ", ".join(failed)))
+                    if not args.diagnostic_timing:
+                        raise AssertionError("Accuracy gate rejected timing for B=%d N=%d: %s. Full per-tensor diagnostics are in accuracy_preflight." % (batch_size, length, ", ".join(failed)))
                 for name in names:
                     accuracy = accuracy_rows[name]
+                    if not accuracy["valid"]:
+                        report.setdefault("skipped_nonfinite",[]).append(dict(variant=name,batch_size=batch_size,length=length))
+                        continue
                     if not accuracy["fla_agreement_passed"]:
-                        print("FLA_MISMATCH %s B=%d N=%d: selected policy passed; FLA agreement remains failed in report." % (name,batch_size,length), flush=True)
+                        print("FLA_MISMATCH %s B=%d N=%d: selected accuracy gate %s; FLA agreement remains failed in report." %
+                              (name,batch_size,length,"passed" if accuracy["passed"] else "failed (diagnostic only)"), flush=True)
                     if name == "fla" and not baseline_passed:
                         print("DIAGNOSTIC FLA B=%d N=%d: baseline failed FP64 budget; no accuracy-qualified speedup will be reported." % (batch_size,length), flush=True)
                     for phase in args.phases:
@@ -680,16 +719,22 @@ def main(argv=None):
                             for _ in range(args.warmup):
                                 call = prepare(); result = call(); torch.cuda.synchronize(); del result, call
                             wall, event, peaks, increments, resident = [], [], [], [], []
+                            steady_counter_samples = []
                             for _ in range(args.repeats):
                                 call = prepare()
                                 torch.cuda.synchronize()
                                 allocated = torch.cuda.memory_allocated(); resident.append(allocated)
                                 torch.cuda.reset_peak_memory_stats()
+                                before_stats = session.stats() if session is not None else {}
                                 start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
                                 began = time.perf_counter(); start.record()
                                 result = call()
                                 end.record(); torch.cuda.synchronize()
                                 wall.append((time.perf_counter()-began)*1e3); event.append(start.elapsed_time(end))
+                                after_stats = session.stats() if session is not None else {}
+                                steady_counter_samples.append({key:after_stats[key]-value for key,value in before_stats.items()
+                                    if type(value) is int and type(after_stats.get(key)) is int and
+                                    (key.endswith("_calls") or key.endswith("_payload_bytes"))})
                                 peak = torch.cuda.max_memory_allocated(); peaks.append(peak); increments.append(max(0, peak-allocated))
                                 del result, call
                             stats = session.stats() if session is not None else None
@@ -706,18 +751,23 @@ def main(argv=None):
                                "tokens_per_second": tokens*1000/median, "ms_per_token": median/tokens,
                                "peak_torch_allocated_bytes": max(peaks), "incremental_torch_peak_bytes": max(increments),
                                "baseline_torch_allocated_bytes": max(resident), "session_stats": stats,
+                               "steady_counter_samples": steady_counter_samples,
+                               "counter_scope": "per timed call only; logical payload is not measured DRAM; backward preparation excluded",
                                "samples_host_ms": wall, "samples_event_ms": event,
                                "native_options": options(name) if name != "fla" else None,
                                "native_schedule": schedule(name, phase == "decode") if name != "fla" else None,
-                               "autotuning_objective": tuning_objective if name == "native_window_autotuned" else None,
+                               "native_prompt_schedule": schedule(name, False) if name != "fla" else None,
+                               "autotuning_objective": tuning_objective if name in AUTOTUNED_ABLATIONS else None,
                                "native_execution": native_execution_metadata(args.dtype, options(name), stats) if name != "fla" else None,
                                "accuracy_gate": args.accuracy_gate, "accuracy_policy": args.accuracy_policy,
+                               "accuracy_passed": accuracy["passed"],
                                "policy_accuracy_passed": accuracy.get("policy_accuracy_passed"),
                                "baseline_valid": baseline_valid,
                                "native_accuracy_passed": accuracy["native_accuracy_passed"],
                                "fla_agreement_passed": accuracy["fla_agreement_passed"],
                                "baseline_accuracy_passed": baseline_passed,
-                               "timing_classification": ("fla_comparable_qualified" if accuracy.get("policy_accuracy_passed") else
+                               "timing_classification": ("diagnostic_accuracy_failed" if not accuracy["timing_allowed"] else
+                                   "fla_comparable_qualified" if accuracy.get("policy_accuracy_passed") else
                                    "accuracy_qualified" if baseline_passed else "diagnostic_baseline_accuracy_failed"),
                                "effective_window": None if name == "fla" else (outer_window(name,phase == "decode") or schedule(name,phase == "decode")["chunk_size"]),
                                "fla_chunk_size": args.fla_chunk_size if name == "fla" and phase != "decode" else None,
@@ -735,8 +785,10 @@ def main(argv=None):
         if args.accuracy_policy == 'fla_comparable':
             report['policy_accuracy_passed'] = all(r.get('policy_accuracy_passed',True) for r in report['accuracy_preflight'])
             report['status'] = 'fla_comparable_passed'
+        if report.get("failed_preflight_cases"):
+            report["status"] = "diagnostic_accuracy_failed"
         write_report(args.report, report)
-        return 0
+        return 1 if report.get("failed_preflight_cases") else 0
     except Exception as exc:
         report.update(status="failed", error=str(exc), traceback=traceback.format_exc())
         write_report(args.report, report)

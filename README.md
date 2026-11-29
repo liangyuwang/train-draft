@@ -4,6 +4,27 @@
 
 本机只有 Apple Silicon C++/Python 环境。CPU 数学、状态布局和容量规划已验证；CUDA 编译、PyTorch/FLA 集成、GPU 精度和速度尚未验证。实际检查记录见 `reports/local_validation.json`。构建和测试不自动安装任何依赖。
 
+## 模型尺寸、激活 IO 与缓存对照
+
+新增[分阶段实验矩阵](shared_gdn_cuda/torch/EXPERIMENT_MATRIX.md)，覆盖 D=128/512/1024/2048、可选 D=4096，B=1/8、loops=1/4/16、head 配置、长上下文、窗口及状态检查点间隔。BF16 为主，FP32 作控制。每项独立进程、保存原始失败和容量下界，不自动缩小问题、不放宽容差。默认只生成计划：
+
+```bash
+python3 -m shared_gdn_cuda.torch.experiment_matrix plan --preset primary \
+  --output-dir reports/size_io_primary
+# GPU 上先重建扩展，然后用小组检查新执行路径
+python3 -m shared_gdn_cuda.torch.test_activation_io --report reports/activation_io.json
+python3 -m shared_gdn_cuda.torch.experiment_matrix run --preset smoke \
+  --output-dir reports/size_io_smoke
+python3 -m shared_gdn_cuda.torch.experiment_matrix run --preset primary \
+  --output-dir reports/size_io_primary
+```
+
+严格预算默认保留；如采用此前约定的 FLA 相近精度策略，须显式传 `--accuracy-policy fla_comparable`，报告同时保留 strict 结果。失败、OOM、未采集的 profiler 数据均不会被标成实验完成。
+
+实现同步改进了[激活保存与缓冲复用](shared_gdn_cuda/torch/ACTIVATION_IO.md)：连续布局的最后一轮直接写输出/tape，减少一次拷贝；单轮及两轮减少 hidden scratch。训练 autotune 增加 overlap 实测候选和 C64＋直接 BF16 核心的联合候选。state/累计梯度仍为 FP32，未改变 GDN 数学；当前活跃工作区仍有 global memory 分配，没有宣称全模块片上驻留。
+
+矩阵中的 overlap/cache/prewarm 对照只调优一次，固定窗口/状态间隔，保持同一 kernel 计划后仅切一个开关。速度与显存由普通 benchmark 测量；[独立 Nsight 采集](shared_gdn_cuda/torch/NATIVE_PROFILE.md)重放报告中的配置，分别记录 DRAM/L2 counters、D2D payload 和实际计算/搬运重叠。逻辑字节与硬件访存分开报告，profiler 耗时不充当正常延迟。
+
 ## 同一官方 FLA 核心的调度隔离实验
 
 独立实验不使用原生扩展，无需 rebuild。三组使用同一官方 FLA BF16 核心和同一份共享权重：`loop_major`、同窗口粒度的 `loop_major_windowed`、`window_major`。主实验为 **N=8192、W=2048、loops=1/4/16**；N=2048 单窗口只作退化对照。
@@ -47,7 +68,7 @@ native_error <= max(original_atol + original_rtol * abs(FP64_reference),
 
 同时检查每个输出/cache/梯度张量、以及每个参数梯度切片的 RMSE；一处 FLA 大误差不能扩大其它位置的预算。这是固定版本的工程比较策略，10% 是显式比较余量，不是理论误差保证。原 strict native/FLA 检查及失败位置均保留在报告里；通过新策略不会被标成原严格门通过。非有限/缺失参考直接拒绝。完整模型的 BF16 量化边界仍与 FLA 有差别，必须用这些实测结果评估精度。
 
-调优默认最多 56 个候选，包含直接、补偿和 SIMT 路径，分别优化 prefill、训练和 decode。选择通过相应精度及容量门的最快候选；保留原配置作为候选，不强制启用任何 TC 路径。Schema 4 的缓存包含精度策略及 FLA 源码/运行环境信息，命中后仍重新校验当前输入。单次校准不代表所有训练数据均通过。
+调优默认最多 56 个候选，包含直接、补偿和 SIMT 路径，分别优化 prefill、训练和 decode。选择通过相应精度及容量门的最快候选；保留原配置作为候选，不强制启用任何 TC 路径。Schema 5 的缓存包含精度策略及 FLA 源码/运行环境信息，命中后仍重新校验当前输入。单次校准不代表所有训练数据均通过。
 
 ```bash
 # GPU 上重建；5090 用 12.0，B200 用 10.0，H100/H200 用 9.0

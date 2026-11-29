@@ -77,9 +77,18 @@ void run_case(gdn::Config c,int batches,int tokens,int window,int stride,int til
     if (B && tokens) {
         const Size active=tile?std::min(B,Size(tile)):B;
         const Size hidden_capacity=active*std::min(Size(tokens),Size(window))*c.dim;
-        for (const auto* name:{"batch_hidden_0","batch_hidden_1","batch_gradient_0","batch_gradient_1"})
+        // The final output bypasses scratch for one row or one full window.
+        // Backward gradients still require both ping-pong slots.
+        const Size scratch_loops=L-Size(active==1 || tokens<=window);
+        for (Size slot=0;slot<2;++slot) {
+            const auto name=std::string("batch_hidden_")+std::to_string(slot);
+            const Size expected=slot<scratch_loops?hidden_capacity:0;
+            if (session.buffers.at(name).numel()!=expected)
+                throw std::runtime_error("hidden scratch did not respect live output slots");
+        }
+        for (const auto* name:{"batch_gradient_0","batch_gradient_1"})
             if (session.buffers.at(name).numel()!=hidden_capacity)
-                throw std::runtime_error("scratch did not respect active batch/window capacity");
+                throw std::runtime_error("gradient scratch did not respect active batch/window capacity");
         if (tokens<=window)
             for (const auto* name:{"batch_state_0","batch_state_1","batch_dstate_0","batch_dstate_1"})
                 if (session.buffers.at(name).numel())

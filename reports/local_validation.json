@@ -2011,5 +2011,468 @@
       "tests/check_fla_schedule_precision.py": "44a66f09b599edc977744bf3bba1e606fb23b5a8f8d15a01d7a5d45f7cfe410b"
     },
     "scope": "212 stdlib/fake-runtime tests passed in this local session. BF16 projection rounding witnesses, actual autograd wiring with host doubles, schedule/checkpoint graph, report gates, and synthetic counter parsing only. Actual official FLA BF16 CUDA forward/backward, N8192 W2048 L1/4/16 numerical agreement, timing, GPU memory, and DRAM/L2 counters remain unvalidated pending GPU execution."
+  },
+  "size_io_matrix_and_activation_optimization": {
+    "recorded_utc": "2026-11-29T11:17:39.777352+00:00",
+    "base_commit": "32a939ce110b54e413e65c24270ad15b409330e6",
+    "branch": "dev-shared-attn",
+    "packages_installed": [],
+    "available_packages": {
+      "torch": false,
+      "fla": false,
+      "numpy": false,
+      "triton": false
+    },
+    "available_tools": {
+      "c++": "/usr/bin/c++",
+      "nvcc": null,
+      "ncu": null,
+      "nsys": null,
+      "nvidia-smi": null
+    },
+    "host_commands_passed": 28,
+    "stdlib_unittest_cases_passed": 286,
+    "host_checks": [
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "tests/check_accuracy_metrics.py"
+        ],
+        "exit_code": 0,
+        "elapsed_seconds": 0.05476770900000001,
+        "test_count": 41,
+        "output": "Host diagnostic/policy unit tests only; no torch/FLA/GPU execution.\n.........................................\n----------------------------------------------------------------------\nRan 41 tests in 0.006s\n\nOK\n"
+      },
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "tests/check_activation_io.py"
+        ],
+        "exit_code": 0,
+        "elapsed_seconds": 0.074087959,
+        "test_count": 7,
+        "output": ".......\n----------------------------------------------------------------------\nRan 7 tests in 0.002s\n\nOK\n"
+      },
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "tests/check_autotune.py"
+        ],
+        "exit_code": 0,
+        "elapsed_seconds": 0.15315520800000001,
+        "test_count": 52,
+        "output": "HOST ONLY: startup search/cache/accuracy/capacity decisions; no GPU timing or numerical validation.\n....................................................\n----------------------------------------------------------------------\nRan 52 tests in 0.061s\n\nOK\n"
+      },
+      {
+        "command": [
+          "PYTHONDONTWRITEBYTECODE=1",
+          "python3",
+          "tests/check_batch_binding_schedule.py"
+        ],
+        "exit_code": 0,
+        "output": "Pure Python window/batch/backend option checks: 91\nSanitizers: address,undefined\nActual batch binding schedules: 2473 cases; 7487392 doubles checked.\nbatched=1033 empty=1008 decode=576 replay=228 grouped=632 wy=792 auto=913 mixed_workspace=1 max_abs=2.77555756156e-17 max_scaled=9.56712382647e-08\nCUDA stream order, PyTorch allocator, extension compilation and GPU accuracy/performance are NOT tested.\n"
+      },
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "tests/check_benchmark_accuracy.py"
+        ],
+        "exit_code": 0,
+        "test_count": 40,
+        "output": "HOST-ONLY benchmark CLI/control-flow tests; no PyTorch/FLA/GPU numerical validation.\n........................................\n----------------------------------------------------------------------\nRan 40 tests in 1.510s\n\nOK\n"
+      },
+      {
+        "command": [
+          "PYTHONDONTWRITEBYTECODE=1",
+          "python3",
+          "tests/check_binding_schedule.py"
+        ],
+        "exit_code": 0,
+        "output": "Pure Python window/batch/backend option checks: 91\nPure Python session/workspace/autotune API checks: 30\nSanitizers: address,undefined\nActual binding option/workspace metadata: 203 checks (dtype dispatch spies).\nActual binding forward/backward schedule: 5425 cases; 4892944 doubles checked.\nrecurrent_exact_cases=1800 wy_cases=1824 auto_cases=1801 mixed_workspace_cases=1 max_abs=8.67361737988e-19 max_scaled=4.32243596634e-09\nCUDA streams, PyTorch allocator, extension compilation and GPU accuracy/performance are NOT tested.\n"
+      },
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "tests/check_decode_vjp_contract.py"
+        ],
+        "exit_code": 0,
+        "elapsed_seconds": 0.4322872499999999,
+        "test_count": 3,
+        "output": "HOST ONLY: actual collectors and graph/dtype/cotangent contracts; no torch/FLA/CUDA numeric validation.\n...\n----------------------------------------------------------------------\nRan 3 tests in 0.400s\n\nOK\n"
+      },
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "tests/check_fla_precision_contract.py"
+        ],
+        "exit_code": 0,
+        "elapsed_seconds": 0.07483625000000016,
+        "test_count": 10,
+        "output": "HOST-ONLY FLA dtype/dispatch metadata; no torch/FLA numerical or GPU execution.\n..........\n----------------------------------------------------------------------\nRan 10 tests in 0.010s\n\nOK\n"
+      },
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "tests/check_fla_schedule.py"
+        ],
+        "exit_code": 0,
+        "elapsed_seconds": 0.4416128750000001,
+        "test_count": 10,
+        "output": "..........\n----------------------------------------------------------------------\nRan 10 tests in 0.376s\n\nOK\n"
+      },
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "tests/check_fla_schedule_experiment.py"
+        ],
+        "exit_code": 0,
+        "elapsed_seconds": 0.09032895800000018,
+        "test_count": 31,
+        "output": "...............................\n----------------------------------------------------------------------\nRan 31 tests in 0.015s\n\nOK\n"
+      },
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "tests/check_fla_schedule_precision.py"
+        ],
+        "exit_code": 0,
+        "elapsed_seconds": 0.08536587499999992,
+        "test_count": 14,
+        "output": "..............\n----------------------------------------------------------------------\nRan 14 tests in 0.031s\n\nOK\n"
+      },
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "tests/check_fla_schedule_traffic.py"
+        ],
+        "exit_code": 0,
+        "elapsed_seconds": 0.16927337499999995,
+        "test_count": 22,
+        "output": "[1/1] L1_B1_N32_W16_window_major_module_backward_4182ba95eafa\n{\"status\": \"incomplete\", \"report\": \"/private/var/folders/mx/xptj2q_17pb38_348v3y1v700000gn/T/tmp6fb8lq4s/traffic/traffic_summary.json\", \"measured_cases\": 0}\n......................\n----------------------------------------------------------------------\nRan 22 tests in 0.105s\n\nOK\n"
+      },
+      {
+        "command": [
+          "PYTHONDONTWRITEBYTECODE=1",
+          "python3",
+          "tests/check_mixed_binding_schedule.py"
+        ],
+        "exit_code": 0,
+        "output": "Sanitizers: address,undefined\nPASS actual mixed binding cases=98 values=490808 dtype_checks=1274 max_dweight_abs=2.38418579102e-07\nbatch=50 empty=24 decode=24 replay=38\nHost BF16 storage/FP32 arithmetic only. CUDA/cuBLAS/TF32 rounding, streams and GPU speed remain unverified.\n"
+      },
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "tests/check_mixed_gemm_schedule.py"
+        ],
+        "exit_code": 0,
+        "elapsed_seconds": 2.4768689590000004,
+        "test_count": null,
+        "output": "HOST-ONLY mixed GEMM adapter; sanitizers address,undefined\nPASS mixed GEMM host adapter cases=220 compared_values=10984017 dtype_dispatch_checks=6076 guard_checks=3038 max_abs=1.78813934326e-07\n"
+      },
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "tests/check_optimization_dispatch.py"
+        ],
+        "exit_code": 0,
+        "elapsed_seconds": 3.619506708,
+        "test_count": null,
+        "output": "actual backend workspace/dispatch checks=7209 launch_spy_calls=324 guard_checks=129600 shell_dispatch_checks=114\nHOST ONLY: actual backend methods with launch spy; no CUDA/GPU execution.\n"
+      },
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "tests/check_parameter_reduce.py"
+        ],
+        "exit_code": 0,
+        "elapsed_seconds": 3.4465527080000005,
+        "test_count": null,
+        "output": "parameter reduction cases=558 close=175185 exact=483948 guards=2232 max_serial=0.02612304688 max_fp64=0.002527385917\nHOST ONLY: actual CUDA kernel bodies; no CUDA compilation, GPU or Tensor Core validation.\n"
+      },
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "tests/check_shell_schedule.py"
+        ],
+        "exit_code": 0,
+        "elapsed_seconds": 5.144603582999999,
+        "test_count": null,
+        "output": "PASS warp shell host cases=20 phase_cases=99 full_vjp_cases=13 checks=5049232\nmax_phase_vs_fp64=5.39290547863e-05 max_full_vs_fp64=1.44861481211e-06 max_strict=1.90734863281e-06 max_bf16_strict=1.19209289551e-07\nActual CUDA source with host 32-lane shuffle barriers only; GPU math/occupancy/speed unverified.\n"
+      },
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "tests/check_wy_backward_tensor_schedule.py"
+        ],
+        "exit_code": 0,
+        "elapsed_seconds": 13.6981115,
+        "test_count": null,
+        "output": "HOST ONLY backward WMMA bodies: 72 cases, 2846286 checks; ordinary max vs FP64=5.26780098686e-06, max vs strict=9.53674316406e-07, maximum scaled error=0.00115377182106, extreme-guard max vs FP64=3864990.04688. Direct BF16 independently quantized-dot equality and one-MMA counts checked; shared packing, 1/2/4-warp CTA barriers, batch/grid stride, padded tails, FP32 fallback checked. No GPU compilation/timing.\n"
+      },
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "tests/check_wy_boundary_tensor.py"
+        ],
+        "exit_code": 0,
+        "elapsed_seconds": 11.007637082999999,
+        "test_count": null,
+        "output": "boundary WMMA host adapter cases=51 checks=2211421 max_output_vs_fp64=4.9948131825e-08 max_state_vs_fp64=3.63839972907e-08 max_gradient_vs_fp64=9.41487133366e-07 max_vs_strict=3.57627868652e-07 GPU execution unverified\ndirect BF16 boundary cases=27 max_vs_quantized_contract=0 diagnostic_max_output_vs_fp64=0.00052019771436 diagnostic_max_state_vs_fp64=0.000820011572526 diagnostic_max_gradient_vs_fp64=0.00175945589213 FLA-equivalent accuracy and GPU performance unverified\n"
+      },
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "tests/check_wy_cuda_schedule.py"
+        ],
+        "exit_code": 0,
+        "elapsed_seconds": 23.402552250000003,
+        "test_count": null,
+        "output": "Sanitizers: address,undefined\nActual CUDA WY tile selector: 18 capacity/validation cases.\nActual CUDA WY local/boundary bodies: 64 cases, 356586 FP32/FP64 values exactly match host WY math; B=1/3/16, training/inference.\nIntegrated cooperative WY solve: 16 FP32 cases, existing 64-epsilon budget.\nActual CUDA recurrent bodies: 72 cases, 424080 FP32/FP64 values checked (adjoints allow 64 eps*(.001+abs(ref))); B=1/3/16, null/nonzero cache.\nMaximum observed adjoint scaled error=24.2138 eps*(.001+abs(ref)).\nActual oversized-pitch copy kernel body: 32 padded-view cases exactly match host copy.\nCUDA compilation, GPU floating point, inter-CTA concurrency, streams and performance are NOT tested.\n"
+      },
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "tests/check_wy_precision_dispatch.py"
+        ],
+        "exit_code": 0,
+        "elapsed_seconds": 1.6253664170000022,
+        "test_count": null,
+        "output": "HOST ONLY actual WY dispatch: 409 cases, 11473 checks; direct-local/core independent, FP64 fallback, stage4->5->6 order, capacity rejection before mutation. No CUDA compilation.\n"
+      },
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "tests/check_wy_tensor_schedule.py"
+        ],
+        "exit_code": 0,
+        "elapsed_seconds": 17.084988958,
+        "test_count": null,
+        "output": "HOST ONLY WY WMMA body/index/arithmetic checks: 102 cases, 3729732 checks; compensated max output=6.9298580907e-07, state=8.49476095632e-07, gradient=6.11664924399e-06, output vs strict=7.15255737305e-07\nDirect BF16 independently rounded-dot equality + one-MMA count checked; compensated gates unchanged. Logical-warp threads and CTA barriers exercised for 1/2/4 warps. No CUDA compilation, hardware WMMA or speed validation.\n"
+      },
+      {
+        "command": [
+          "bash",
+          "shared_gdn_cuda/build.sh",
+          "cpu"
+        ],
+        "exit_code": 0,
+        "elapsed_seconds": 3.5378528329999988,
+        "test_count": null,
+        "output": ""
+      },
+      {
+        "command": [
+          "bash",
+          "shared_gdn_cuda/build.sh",
+          "activation-io-check"
+        ],
+        "exit_code": 0,
+        "elapsed_seconds": 1.3894068340000025,
+        "test_count": null,
+        "output": "activation IO host routing/lifetime checks: 1620 schedules passed; CUDA runtime unvalidated\n"
+      },
+      {
+        "command": [
+          "bash",
+          "shared_gdn_cuda/build.sh",
+          "batch-check"
+        ],
+        "exit_code": 0,
+        "elapsed_seconds": 19.518381625,
+        "test_count": null,
+        "output": "PASS batch math cases=430 exact_values=7914193 gradient_values=261092 max_shared_gradient_abs=8.34465026855e-06 finite_differences=1656 max_fd_abs=5.20653183761e-10 pitched_copy_checks=3\n"
+      },
+      {
+        "command": [
+          "bash",
+          "shared_gdn_cuda/build.sh",
+          "mixed-check"
+        ],
+        "exit_code": 0,
+        "elapsed_seconds": 4.024296916999994,
+        "test_count": null,
+        "output": "PASS mixed math cases=173 codec_checks=71685 exact_values=547319 close_values=114983 copies=3 state_vjp_checks=8 max_shared_gradient_abs=8.19563865662e-08 max_wy_abs=1.81049108505e-06 max_state_vjp_abs=1.53314269613e-09 fp32_state_witness=1 fp32_gradient_witness=1\n"
+      },
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "tests/check_experiment_matrix.py"
+        ],
+        "exit_code": 0,
+        "test_count": 31,
+        "output": "...............................\n----------------------------------------------------------------------\nRan 31 tests in 0.217s\n\nOK\n"
+      },
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "tests/check_native_traffic.py"
+        ],
+        "exit_code": 0,
+        "test_count": 25,
+        "output": ".........................\n----------------------------------------------------------------------\nRan 25 tests in 0.033s\n\nOK\n"
+      }
+    ],
+    "cli_and_unavailable_probes": {
+      "ast_files": 52,
+      "checks": [
+        {
+          "command": [
+            "/Library/Developer/CommandLineTools/usr/bin/python3",
+            "-m",
+            "shared_gdn_cuda.torch.experiment_matrix",
+            "--help"
+          ],
+          "exit_code": 0,
+          "output": "usage: experiment_matrix.py [-h]\n                            [--preset {smoke,primary,geometry,context,cache,precision,tensor,pressure} [{smoke,primary,geometry,context,cache,precision,tensor,pressure} ...]]\n                            [--output-dir OUTPUT_DIR]\n                            [--phases {prefill,backward,forward_backward,decode} [{prefill,backward,forward_backward,decode} ...]]\n                            [--variants VARIANTS [VARIANTS ...]]\n                            [--case-id CASE_ID [CASE_ID ...]]\n                            [--max-cases MAX_CASES] [--warmup WARMUP]\n                            [--repeats REPEATS] [--decode-steps DECODE_STEPS]\n                            [--autotune-max-candidates AUTOTUNE_MAX_CANDIDATES]\n                            [--autotune-warmup AUTOTUNE_WARMUP]\n                            [--autotune-repeats AUTOTUNE_REPEATS]\n                            [--accuracy-policy {strict,fla_comparable}]\n                            [--diagnostic-timing] [--device DEVICE]\n                            [--seed SEED] [--python PYTHON]\n                            [--timeout-seconds TIMEOUT_SECONDS]\n                            [--capacity-fraction CAPACITY_FRACTION]\n                            [--capacity-limit-gib CAPACITY_LIMIT_GIB]\n                            [--resume]\n                            [{plan,run}]\n\nPlan or run staged GDN size/IO experiments using existing local packages only.\nDefault action is plan: no torch import, GPU allocation, build or\ninstallation. Each run case is an isolated benchmark subprocess. A passing\ncapacity lower bound is not a fit guarantee. Failed/skipped/diagnostic cases\nremain visible.\n\npositional arguments:\n  {plan,run}\n\noptional arguments:\n  -h, --help            show this help message and exit\n  --preset {smoke,primary,geometry,context,cache,precision,tensor,pressure} [{smoke,primary,geometry,context,cache,precision,tensor,pressure} ...]\n  --output-dir OUTPUT_DIR\n  --phases {prefill,backward,forward_backward,decode} [{prefill,backward,forward_backward,decode} ...]\n  --variants VARIANTS [VARIANTS ...]\n                        explicit override; FLA is always the benchmark\n                        baseline\n  --case-id CASE_ID [CASE_ID ...]\n                        run/plan only listed stable case IDs\n  --max-cases MAX_CASES\n                        explicit bounded prefix, recorded in manifest\n  --warmup WARMUP\n  --repeats REPEATS\n  --decode-steps DECODE_STEPS\n  --autotune-max-candidates AUTOTUNE_MAX_CANDIDATES\n  --autotune-warmup AUTOTUNE_WARMUP\n  --autotune-repeats AUTOTUNE_REPEATS\n  --accuracy-policy {strict,fla_comparable}\n  --diagnostic-timing   explicit finite-failure profiling; never qualifies\n                        failed accuracy\n  --device DEVICE\n  --seed SEED\n  --python PYTHON\n  --timeout-seconds TIMEOUT_SECONDS\n  --capacity-fraction CAPACITY_FRACTION\n  --capacity-limit-gib CAPACITY_LIMIT_GIB\n                        optional tighter cap for lower-bound precheck\n  --resume              reuse only exact-identity complete reports, recheck\n                        file hash\n"
+        },
+        {
+          "command": [
+            "/Library/Developer/CommandLineTools/usr/bin/python3",
+            "-m",
+            "shared_gdn_cuda.torch.native_traffic",
+            "--help"
+          ],
+          "exit_code": 0,
+          "output": "usage: native_traffic.py [-h] {collect,inspect-sqlite} ...\n\nReplay measured native plans; collect real kernel counters and copy timelines.\nStandard library only. Never installs dependencies, retunes, changes\ntolerances, uses profiler wall time as benchmark latency, or substitutes\ncapacity for traffic.\n\npositional arguments:\n  {collect,inspect-sqlite}\n    collect             collect one measured native row without retuning\n    inspect-sqlite      analyze a manually exported unique range (no benchmark\n                        provenance claim)\n\noptional arguments:\n  -h, --help            show this help message and exit\n"
+        },
+        {
+          "command": [
+            "/Library/Developer/CommandLineTools/usr/bin/python3",
+            "-m",
+            "shared_gdn_cuda.torch.profile_cache",
+            "--help"
+          ],
+          "exit_code": 0,
+          "output": "usage: profile_cache.py [-h]\n                        [--phase {prefill,backward,forward_backward,decode}]\n                        [--length LENGTH] [--decode-steps DECODE_STEPS]\n                        [--batch-size BATCH_SIZE] [--batch-tile BATCH_TILE]\n                        [--dim DIM] [--heads HEADS] [--key-dim KEY_DIM]\n                        [--value-dim VALUE_DIM] [--loops LOOPS]\n                        [--conv-size CONV_SIZE] [--chunk-size CHUNK_SIZE]\n                        [--fla-chunk-size {16,32,64}]\n                        [--window-size WINDOW_SIZE]\n                        [--recurrence {auto,recurrent,wy}]\n                        [--wy-chunk-size {16,32,64}]\n                        [--wy-min-tokens WY_MIN_TOKENS]\n                        [--wy-precision {fp32,bf16x6,bf16}]\n                        [--wy-core-precision {bf16x6,bf16}]\n                        [--parallel-param-grads | --no-parallel-param-grads]\n                        [--parallel-shell | --no-parallel-shell]\n                        [--wy-tensor-backward | --no-wy-tensor-backward]\n                        [--wy-tensor-boundary | --no-wy-tensor-boundary]\n                        [--wy-parallel-solve | --no-wy-parallel-solve]\n                        [--wy-value-tile {0,1,2,4,8,16,32}]\n                        [--wy-tensor-warps {1,2,4}]\n                        [--param-grad-rows {128,256,512}]\n                        [--state-stride STATE_STRIDE]\n                        [--dtype {float32,float64,bfloat16}] [--warmup WARMUP]\n                        [--repeats REPEATS] [--gemm {cublas,tiled,scalar}]\n                        [--serial-recurrence]\n                        [--matmul-precision {auto,fp32,tf32,bf16}]\n                        [--allow-tf32] [--cache-weights] [--prewarm-weights]\n                        [--stage-weights] [--overlap]\n                        [--l2-fraction L2_FRACTION]\n                        [--l2-window-bytes L2_WINDOW_BYTES]\n                        [--l2-offset-bytes L2_OFFSET_BYTES] [--profile-setup]\n                        [--seed SEED] [--device DEVICE] [--report REPORT]\n                        [--benchmark-report BENCHMARK_REPORT]\n                        [--variant VARIANT] [--allow-diagnostic]\n                        [--run-id RUN_ID]\n\nNVTX entry point for real-GPU full-hidden-state GDN profiling. No build,\ndownload or installation occurs. Run as a module from the repo root. This\nmeasures one native configuration; use benchmark.py for FLA comparisons.\n\noptional arguments:\n  -h, --help            show this help message and exit\n  --phase {prefill,backward,forward_backward,decode}\n  --length LENGTH       prefill/training length; decode prompt length\n  --decode-steps DECODE_STEPS\n  --batch-size BATCH_SIZE\n  --batch-tile BATCH_TILE\n  --dim DIM\n  --heads HEADS\n  --key-dim KEY_DIM\n  --value-dim VALUE_DIM\n  --loops LOOPS\n  --conv-size CONV_SIZE\n  --chunk-size CHUNK_SIZE\n  --fla-chunk-size {16,32,64}\n  --window-size WINDOW_SIZE\n  --recurrence {auto,recurrent,wy}\n  --wy-chunk-size {16,32,64}\n  --wy-min-tokens WY_MIN_TOKENS\n  --wy-precision {fp32,bf16x6,bf16}\n  --wy-core-precision {bf16x6,bf16}\n  --parallel-param-grads, --no-parallel-param-grads\n  --parallel-shell, --no-parallel-shell\n  --wy-tensor-backward, --no-wy-tensor-backward\n  --wy-tensor-boundary, --no-wy-tensor-boundary\n  --wy-parallel-solve, --no-wy-parallel-solve\n  --wy-value-tile {0,1,2,4,8,16,32}\n  --wy-tensor-warps {1,2,4}\n  --param-grad-rows {128,256,512}\n  --state-stride STATE_STRIDE\n  --dtype {float32,float64,bfloat16}\n  --warmup WARMUP\n  --repeats REPEATS     keep small under multi-pass Nsight Compute\n  --gemm {cublas,tiled,scalar}\n  --serial-recurrence\n  --matmul-precision {auto,fp32,tf32,bf16}\n  --allow-tf32\n  --cache-weights       bounded persistence priority; no guaranteed residency\n  --prewarm-weights     explicit initial ld.global.cg weight read\n  --stage-weights       independent tiny-parameter shared-memory experiment\n  --overlap             independent D2D checkpoint/prefetch overlap\n  --l2-fraction L2_FRACTION\n  --l2-window-bytes L2_WINDOW_BYTES\n  --l2-offset-bytes L2_OFFSET_BYTES\n  --profile-setup       also annotate session setup + first execution as\n                        gdn_setup\n  --seed SEED\n  --device DEVICE\n  --report REPORT\n  --benchmark-report BENCHMARK_REPORT\n                        replay one measured benchmark row with its exact\n                        frozen options\n  --variant VARIANT\n  --allow-diagnostic    explicitly profile a finite but accuracy-failed\n                        measured row\n  --run-id RUN_ID\n"
+        },
+        {
+          "command": [
+            "/Library/Developer/CommandLineTools/usr/bin/python3",
+            "-m",
+            "shared_gdn_cuda.torch.test_activation_io",
+            "--help"
+          ],
+          "exit_code": 0,
+          "output": "usage: test_activation_io.py [-h] [--report REPORT] [--device DEVICE]\n\nReal-GPU activation-copy routing and overlap regression; no installation.\nChecks exact logical byte/call counters, train/no-grad agreement and all VJPs\nwith overlap off/on. This does not certify physical DRAM traffic or speed.\nExisting batch/mixed/FLA suites remain the independent mathematical checks.\n\noptional arguments:\n  -h, --help       show this help message and exit\n  --report REPORT\n  --device DEVICE\n"
+        },
+        {
+          "command": [
+            "/Library/Developer/CommandLineTools/usr/bin/python3",
+            "-m",
+            "shared_gdn_cuda.torch.benchmark",
+            "--help"
+          ],
+          "exit_code": 0,
+          "output": "usage: benchmark.py [-h] [--report REPORT] [--lengths LENGTHS [LENGTHS ...]]\n                    [--batch-sizes BATCH_SIZES [BATCH_SIZES ...]]\n                    [--batch-tile BATCH_TILE] [--dim DIM] [--heads HEADS]\n                    [--key-dim KEY_DIM] [--value-dim VALUE_DIM]\n                    [--loops LOOPS] [--conv-size CONV_SIZE]\n                    [--chunk-size CHUNK_SIZE] [--window-size WINDOW_SIZE]\n                    [--wy-chunk-size {16,32,64}]\n                    [--wy-min-tokens WY_MIN_TOKENS]\n                    [--wy-precision {fp32,bf16x6,bf16}]\n                    [--wy-core-precision {bf16x6,bf16}]\n                    [--parallel-param-grads | --no-parallel-param-grads]\n                    [--parallel-shell | --no-parallel-shell]\n                    [--wy-tensor-backward | --no-wy-tensor-backward]\n                    [--wy-tensor-boundary | --no-wy-tensor-boundary]\n                    [--wy-parallel-solve | --no-wy-parallel-solve]\n                    [--wy-value-tile {0,1,2,4,8,16,32}]\n                    [--wy-tensor-warps {1,2,4}]\n                    [--param-grad-rows {128,256,512}]\n                    [--autotune-budget-mib AUTOTUNE_BUDGET_MIB]\n                    [--autotune-max-candidates AUTOTUNE_MAX_CANDIDATES]\n                    [--autotune-fixed-window] [--diagnostic-timing]\n                    [--autotune-cache AUTOTUNE_CACHE]\n                    [--autotune-warmup AUTOTUNE_WARMUP]\n                    [--autotune-repeats AUTOTUNE_REPEATS]\n                    [--autotune-tensor-core | --no-autotune-tensor-core]\n                    [--state-stride STATE_STRIDE]\n                    [--fla-chunk-size {16,32,64}] [--warmup WARMUP]\n                    [--repeats REPEATS] [--decode-steps DECODE_STEPS]\n                    [--phases {prefill,backward,forward_backward,decode} [{prefill,backward,forward_backward,decode} ...]]\n                    [--variants {native_cublas,native_batch_serial,native_l2,native_prewarm,native_l2_prewarm,native_l2_prewarm_overlap,native_scalar,native_tiled,native_cublas_serial,native_stage,native_window_recurrent,native_window_wy,native_window_wy_reference,native_window_wy_parallel,native_window_wy_tensor,native_window_wy_optimized,native_window_wy_shell,native_window_wy_core_reference,native_window_wy_grad_tensor,native_window_wy_boundary_tensor,native_window_wy_core_tensor,native_window_wy_solve,native_window_autotuned,native_window_auto,native_window_auto_policy,native_window_auto_prewarm,native_window_auto_cache,native_window_auto_overlap,native_window_wy_grad_bf16,native_window_wy_boundary_bf16,native_window_wy_core_bf16,native_window_wy_local_bf16,native_window_wy_all_bf16,native_window_autotuned_overlap,native_window_autotuned_policy,native_window_autotuned_prewarm} [{native_cublas,native_batch_serial,native_l2,native_prewarm,native_l2_prewarm,native_l2_prewarm_overlap,native_scalar,native_tiled,native_cublas_serial,native_stage,native_window_recurrent,native_window_wy,native_window_wy_reference,native_window_wy_parallel,native_window_wy_tensor,native_window_wy_optimized,native_window_wy_shell,native_window_wy_core_reference,native_window_wy_grad_tensor,native_window_wy_boundary_tensor,native_window_wy_core_tensor,native_window_wy_solve,native_window_autotuned,native_window_auto,native_window_auto_policy,native_window_auto_prewarm,native_window_auto_cache,native_window_auto_overlap,native_window_wy_grad_bf16,native_window_wy_boundary_bf16,native_window_wy_core_bf16,native_window_wy_local_bf16,native_window_wy_all_bf16,native_window_autotuned_overlap,native_window_autotuned_policy,native_window_autotuned_prewarm} ...]]\n                    [--dtype {float32,bfloat16}]\n                    [--matmul-precision {auto,fp32,tf32,bf16}] [--allow-tf32]\n                    [--l2-fraction L2_FRACTION]\n                    [--l2-window-bytes L2_WINDOW_BYTES]\n                    [--l2-offset-bytes L2_OFFSET_BYTES] [--seed SEED]\n                    [--device DEVICE]\n                    [--accuracy-policy {strict,fla_comparable}]\n                    [--accuracy-gate {fp64,both}] [--atol ATOL] [--rtol RTOL]\n                    [--grad-atol GRAD_ATOL] [--grad-rtol GRAD_RTOL]\n                    [--fp64-atol FP64_ATOL] [--fp64-rtol FP64_RTOL]\n                    [--fp64-grad-atol FP64_GRAD_ATOL]\n                    [--fp64-grad-rtol FP64_GRAD_RTOL] [--bf16-atol BF16_ATOL]\n                    [--bf16-rtol BF16_RTOL] [--bf16-grad-atol BF16_GRAD_ATOL]\n                    [--bf16-grad-rtol BF16_GRAD_RTOL]\n                    [--bf16-fp64-atol BF16_FP64_ATOL]\n                    [--bf16-fp64-rtol BF16_FP64_RTOL]\n                    [--bf16-fp64-grad-atol BF16_FP64_GRAD_ATOL]\n                    [--bf16-fp64-grad-rtol BF16_FP64_GRAD_RTOL]\n\nFull hidden-state GDN versus installed official FLA; independent ablations. No\npackages are installed. All native variants use the same session lifecycle.\nTiming includes host dispatch and device completion. Cache contents are not\nflushed: first invocation means first in this session, NOT a cold-DRAM run.\n\noptional arguments:\n  -h, --help            show this help message and exit\n  --report REPORT\n  --lengths LENGTHS [LENGTHS ...]\n  --batch-sizes BATCH_SIZES [BATCH_SIZES ...], --batch-size BATCH_SIZES [BATCH_SIZES ...]\n  --batch-tile BATCH_TILE\n                        0 processes all batch rows together; positive bounds\n                        native scratch\n  --dim DIM\n  --heads HEADS\n  --key-dim KEY_DIM\n  --value-dim VALUE_DIM\n  --loops LOOPS\n  --conv-size CONV_SIZE\n  --chunk-size CHUNK_SIZE\n  --window-size WINDOW_SIZE\n                        outer capacity for native_window_* variants\n  --wy-chunk-size {16,32,64}\n  --wy-min-tokens WY_MIN_TOKENS\n  --wy-precision {fp32,bf16x6,bf16}\n                        WY local products: strict FP32, compensated BF16x6, or\n                        direct BF16 MMA; state/solve stay FP32\n  --wy-core-precision {bf16x6,bf16}\n                        arithmetic for enabled boundary/backward Tensor Core\n                        paths; FP32 state and accumulator\n  --parallel-param-grads, --no-parallel-param-grads\n                        parallel deterministic FP32 nonmatrix dW reduction for\n                        eligible long windows (default: True)\n  --parallel-shell, --no-parallel-shell\n                        opt-in multi-token FP32 cooperative\n                        normalization/gating shell; strict controls keep it\n                        disabled (default: False)\n  --wy-tensor-backward, --no-wy-tensor-backward\n                        compensated Tensor Core independent backward\n                        contractions; FP32 accumulation (default: False)\n  --wy-tensor-boundary, --no-wy-tensor-boundary\n                        fused compensated Tensor Core boundary products; fixed\n                        16-column tile, FP32 state (default: False)\n  --wy-parallel-solve, --no-wy-parallel-solve\n                        cooperative FP32 triangular solve (default: False)\n  --wy-value-tile {0,1,2,4,8,16,32}\n                        WY FP32 state/boundary value tile; 0 keeps the\n                        capacity-based default\n  --wy-tensor-warps {1,2,4}\n                        BF16x6 WMMA column warps per CTA, sharing one A\n                        decomposition\n  --param-grad-rows {128,256,512}\n                        deterministic FP32 nonmatrix gradient partial-\n                        reduction row tile\n  --autotune-budget-mib AUTOTUNE_BUDGET_MIB\n                        candidate incremental allocation budget; omitted uses\n                        70% of currently free GPU memory\n  --autotune-max-candidates AUTOTUNE_MAX_CANDIDATES\n  --autotune-fixed-window\n                        freeze requested outer window/chunk/state stride while\n                        tuning kernel and batch tiles\n  --diagnostic-timing   time finite accuracy failures as diagnostic only;\n                        retains failures, exits 1, no qualified speedup\n  --autotune-cache AUTOTUNE_CACHE\n                        optional persistent tuning cache; cached winners are\n                        revalidated on current data\n  --autotune-warmup AUTOTUNE_WARMUP\n  --autotune-repeats AUTOTUNE_REPEATS\n  --autotune-tensor-core, --no-autotune-tensor-core\n                        include guarded direct BF16 and compensated BF16x6 WY\n                        candidates; never changes projection precision\n                        (default: True)\n  --state-stride STATE_STRIDE\n  --fla-chunk-size {16,32,64}\n  --warmup WARMUP\n  --repeats REPEATS\n  --decode-steps DECODE_STEPS\n  --phases {prefill,backward,forward_backward,decode} [{prefill,backward,forward_backward,decode} ...]\n  --variants {native_cublas,native_batch_serial,native_l2,native_prewarm,native_l2_prewarm,native_l2_prewarm_overlap,native_scalar,native_tiled,native_cublas_serial,native_stage,native_window_recurrent,native_window_wy,native_window_wy_reference,native_window_wy_parallel,native_window_wy_tensor,native_window_wy_optimized,native_window_wy_shell,native_window_wy_core_reference,native_window_wy_grad_tensor,native_window_wy_boundary_tensor,native_window_wy_core_tensor,native_window_wy_solve,native_window_autotuned,native_window_auto,native_window_auto_policy,native_window_auto_prewarm,native_window_auto_cache,native_window_auto_overlap,native_window_wy_grad_bf16,native_window_wy_boundary_bf16,native_window_wy_core_bf16,native_window_wy_local_bf16,native_window_wy_all_bf16,native_window_autotuned_overlap,native_window_autotuned_policy,native_window_autotuned_prewarm} [{native_cublas,native_batch_serial,native_l2,native_prewarm,native_l2_prewarm,native_l2_prewarm_overlap,native_scalar,native_tiled,native_cublas_serial,native_stage,native_window_recurrent,native_window_wy,native_window_wy_reference,native_window_wy_parallel,native_window_wy_tensor,native_window_wy_optimized,native_window_wy_shell,native_window_wy_core_reference,native_window_wy_grad_tensor,native_window_wy_boundary_tensor,native_window_wy_core_tensor,native_window_wy_solve,native_window_autotuned,native_window_auto,native_window_auto_policy,native_window_auto_prewarm,native_window_auto_cache,native_window_auto_overlap,native_window_wy_grad_bf16,native_window_wy_boundary_bf16,native_window_wy_core_bf16,native_window_wy_local_bf16,native_window_wy_all_bf16,native_window_autotuned_overlap,native_window_autotuned_policy,native_window_autotuned_prewarm} ...]\n  --dtype {float32,bfloat16}\n  --matmul-precision {auto,fp32,tf32,bf16}\n  --allow-tf32          explicit reduced-precision cuBLAS / PyTorch GEMM\n                        policy\n  --l2-fraction L2_FRACTION\n  --l2-window-bytes L2_WINDOW_BYTES\n  --l2-offset-bytes L2_OFFSET_BYTES\n  --seed SEED\n  --device DEVICE\n  --accuracy-policy {strict,fla_comparable}\n                        strict keeps existing gates; fla_comparable explicitly\n                        compares errors to actual FLA using a versioned per-\n                        element and per-parameter envelope\n  --accuracy-gate {fp64,both}\n                        fp64: native accuracy required, FLA disagreement\n                        reported; both additionally requires FLA agreement\n  --atol ATOL           FP32 native vs official FLA agreement: output/cache\n                        absolute tolerance\n  --rtol RTOL           FP32 native vs official FLA agreement: output/cache\n                        relative tolerance\n  --grad-atol GRAD_ATOL\n                        FP32 native vs official FLA agreement: gradient\n                        absolute tolerance\n  --grad-rtol GRAD_RTOL\n                        FP32 native vs official FLA agreement: gradient\n                        relative tolerance\n  --fp64-atol FP64_ATOL\n                        FP32 accuracy vs recurrent FP64 oracle: output/cache\n                        absolute tolerance\n  --fp64-rtol FP64_RTOL\n                        FP32 accuracy vs recurrent FP64 oracle: output/cache\n                        relative tolerance\n  --fp64-grad-atol FP64_GRAD_ATOL\n                        FP32 accuracy vs recurrent FP64 oracle: gradient\n                        absolute tolerance\n  --fp64-grad-rtol FP64_GRAD_RTOL\n                        FP32 accuracy vs recurrent FP64 oracle: gradient\n                        relative tolerance\n  --bf16-atol BF16_ATOL\n                        BF16 native vs official FLA agreement: output/cache\n                        absolute tolerance\n  --bf16-rtol BF16_RTOL\n                        BF16 native vs official FLA agreement: output/cache\n                        relative tolerance\n  --bf16-grad-atol BF16_GRAD_ATOL\n                        BF16 native vs official FLA agreement: gradient\n                        absolute tolerance\n  --bf16-grad-rtol BF16_GRAD_RTOL\n                        BF16 native vs official FLA agreement: gradient\n                        relative tolerance\n  --bf16-fp64-atol BF16_FP64_ATOL\n                        BF16 accuracy vs recurrent FP64 oracle: output/cache\n                        absolute tolerance\n  --bf16-fp64-rtol BF16_FP64_RTOL\n                        BF16 accuracy vs recurrent FP64 oracle: output/cache\n                        relative tolerance\n  --bf16-fp64-grad-atol BF16_FP64_GRAD_ATOL\n                        BF16 accuracy vs recurrent FP64 oracle: gradient\n                        absolute tolerance\n  --bf16-fp64-grad-rtol BF16_FP64_GRAD_RTOL\n                        BF16 accuracy vs recurrent FP64 oracle: gradient\n                        relative tolerance\n"
+        },
+        {
+          "command": [
+            "/Library/Developer/CommandLineTools/usr/bin/python3",
+            "-m",
+            "shared_gdn_cuda.torch.experiment_matrix",
+            "plan",
+            "--preset",
+            "primary",
+            "--output-dir",
+            "/tmp/gdn_matrix_cli_checks/primary"
+          ],
+          "exit_code": 0,
+          "output": "{\"status\": \"planned\", \"cases\": 24, \"report\": \"/private/tmp/gdn_matrix_cli_checks/primary/plan.json\", \"gpu_executed\": false, \"largest_lower_bound_gib\": 6.878573417663574}\n"
+        },
+        {
+          "command": [
+            "/Library/Developer/CommandLineTools/usr/bin/python3",
+            "-m",
+            "shared_gdn_cuda.torch.experiment_matrix",
+            "run",
+            "--preset",
+            "smoke",
+            "--output-dir",
+            "/tmp/gdn_matrix_cli_checks/unavailable"
+          ],
+          "exit_code": 2,
+          "output": "{\"status\": \"unavailable\", \"report\": \"/private/tmp/gdn_matrix_cli_checks/unavailable/matrix.json\", \"runtime\": {\"status\": \"unavailable\", \"missing\": [\"torch\", \"fla\", \"shared_gdn_cuda._C\"], \"exit_code\": 2}}\n"
+        },
+        {
+          "command": [
+            "/Library/Developer/CommandLineTools/usr/bin/python3",
+            "-m",
+            "shared_gdn_cuda.torch.test_activation_io",
+            "--report",
+            "/tmp/gdn_matrix_cli_checks/activation_unavailable.json"
+          ],
+          "exit_code": 2,
+          "output": "UNAVAILABLE: No module named 'torch'\n"
+        },
+        {
+          "command": [
+            "/Library/Developer/CommandLineTools/usr/bin/python3",
+            "-m",
+            "shared_gdn_cuda.torch.profile_cache",
+            "--report",
+            "/tmp/gdn_matrix_cli_checks/profile_unavailable.json"
+          ],
+          "exit_code": 2,
+          "output": "{\n  \"status\": \"unavailable\",\n  \"gpu_executed\": false,\n  \"arguments\": {\n    \"phase\": \"prefill\",\n    \"length\": 2048,\n    \"decode_steps\": 8,\n    \"batch_size\": 1,\n    \"batch_tile\": 0,\n    \"dim\": 128,\n    \"heads\": 2,\n    \"key_dim\": 64,\n    \"value_dim\": 96,\n    \"loops\": 4,\n    \"conv_size\": 4,\n    \"chunk_size\": 64,\n    \"fla_chunk_size\": 64,\n    \"window_size\": 2048,\n    \"recurrence\": \"auto\",\n    \"wy_chunk_size\": 32,\n    \"wy_min_tokens\": 256,\n    \"wy_precision\": \"fp32\",\n    \"wy_core_precision\": \"bf16x6\",\n    \"parallel_param_grads\": true,\n    \"parallel_shell\": false,\n    \"wy_tensor_backward\": false,\n    \"wy_tensor_boundary\": false,\n    \"wy_parallel_solve\": false,\n    \"wy_value_tile\": 0,\n    \"wy_tensor_warps\": 1,\n    \"param_grad_rows\": 256,\n    \"state_stride\": 2,\n    \"dtype\": \"float32\",\n    \"warmup\": 3,\n    \"repeats\": 1,\n    \"gemm\": \"cublas\",\n    \"serial_recurrence\": false,\n    \"matmul_precision\": \"auto\",\n    \"allow_tf32\": false,\n    \"cache_weights\": false,\n    \"prewarm_weights\": false,\n    \"stage_weights\": false,\n    \"overlap\": false,\n    \"l2_fraction\": 0.5,\n    \"l2_window_bytes\": 0,\n    \"l2_offset_bytes\": 0,\n    \"profile_setup\": false,\n    \"seed\": 2027,\n    \"device\": \"cuda:0\",\n    \"report\": \"/tmp/gdn_matrix_cli_checks/profile_unavailable.json\",\n    \"benchmark_report\": null,\n    \"variant\": \"native_window_autotuned\",\n    \"allow_diagnostic\": false,\n    \"run_id\": null\n  },\n  \"run_id\": null,\n  \"steady_samples\": 0,\n  \"ranges\": {\n    \"steady\": \"gdn_steady\",\n    \"optional_setup\": \"gdn_setup\"\n  },\n  \"benchmark_selection\": null,\n  \"contract\": {\n    \"input\": \"hidden states, shared flat parameters and per-loop matrix/convolution cache\",\n    \"prewarm\": \"once per unchanged parameter allocation/version; setup excluded from steady range\",\n    \"policy\": \"independent of GEMM, recurrence, staging and overlap; residency not guaranteed\",\n    \"backward\": \"fresh forward graph + synchronization outside each backward-only steady range\",\n    \"decode\": \"same prefilled prefix per repeat; token steps update the returned per-loop cache\",\n    \"precision\": \"BF16/FP32/FP64 storage; BF16 retains FP32 state/cache/solve and accumulated dW; matmul_precision controls projections, wy_precision and wy_core_precision independently select SIMT/compensated/direct matrix products\",\n    \"timing\": \"instrumentation may perturb timings; use unprofiled benchmark.py for speed conclusions\",\n    \"memory\": \"HBM tape plus chunk recompute; no zero-HBM claim\"\n  },\n  \"missing_dependencies\": [\n    \"torch\",\n    \"shared_gdn_cuda._C\"\n  ],\n  \"reason\": \"Required local packages/extension missing. Nothing installed or built.\"\n}\n"
+        }
+      ]
+    },
+    "resolved_integration_failures": "Three extracted-binding host adapters initially lacked the new activation routing header and stats owner; updated adapters compile and run the unchanged production function bodies under ASan/UBSan.",
+    "primary_matrix": {
+      "dim": [
+        128,
+        512,
+        1024,
+        2048
+      ],
+      "length": 8192,
+      "window_size": 2048,
+      "batch_sizes": [
+        1,
+        8
+      ],
+      "loops": [
+        1,
+        4,
+        16
+      ],
+      "cases": 24,
+      "gpu_executed": false
+    },
+    "math_changed": false,
+    "tolerances_relaxed": false,
+    "gpu_extension_compiled": false,
+    "gpu_accuracy_executed": false,
+    "gpu_benchmark_executed": false,
+    "gpu_dram_l2_measured": false,
+    "gpu_overlap_measured": false,
+    "source_sha256": {
+      "README.md": "8177dbfe8920e9f67616f46698b7cbe1d0247408ecad1d80bf5f5bac49392280",
+      "shared_gdn_cuda/build.sh": "0db3182a2f0d0e216f916f6b49ec2fef0bfe01f37132dc41ec6d9366f6c7c4ce",
+      "shared_gdn_cuda/include/gdn_activation_plan.hpp": "0e26b741355617652505ee7db22d4e007be044f905c2f7e3934d42313d5ea377",
+      "shared_gdn_cuda/include/gdn_backend.hpp": "5df868783b1251abdbd654f870c2eec3e83968eff89b6f76e6f42c13a69ed6aa",
+      "shared_gdn_cuda/src/backend_cuda.cu": "cc8a07ffb0a34de91ea56514356307c9dcd70c5226955d0ad83ff576ff5abb0d",
+      "shared_gdn_cuda/tests/activation_io_check.cpp": "c9efe8fa7dbc59ee0114275e25f0d56c42efc6e4aeadd715e1a6b81ec0b2eb2d",
+      "shared_gdn_cuda/torch/ACTIVATION_IO.md": "7de431c6c7406de45353e17df1d5804d7c61fb1c67b35a086a797a9f1fa8fc91",
+      "shared_gdn_cuda/torch/EXPERIMENT_MATRIX.md": "a06e6e133534d27377539bea9ea3290c99c244a8d52e1be56721c2ce9aa927d3",
+      "shared_gdn_cuda/torch/NATIVE_PROFILE.md": "32d223770fbea92a086237f42ab950911645ac78d99a04884f5dc6fdd01828c2",
+      "shared_gdn_cuda/torch/autotune.py": "0f188150d6c1b0c38587752c7ebba0b17afd3729b626985359a41a148c40cb02",
+      "shared_gdn_cuda/torch/benchmark.py": "9d42821b4cd45cb1560fcd54d89859da0d282ef6dda63b93096c8d3b785511be",
+      "shared_gdn_cuda/torch/binding.cpp": "c7df4bd496619c7c9041dcac9bd13349cfe525d178167b0160f83fdb011cd7dd",
+      "shared_gdn_cuda/torch/experiment_matrix.py": "5af2068741f2591bd19d2c030cfecb4798308e0d5e238bab2c34c2b7cec821c3",
+      "shared_gdn_cuda/torch/native_traffic.py": "be98cd2a96338bcf3edd401580e93340e66bd82ce9e345736ad6ac0ad2acd625",
+      "shared_gdn_cuda/torch/profile_cache.py": "6d8cbcad2c017a424cadad103a169e197a7e31aac16521f1ed8335442bf219ff",
+      "shared_gdn_cuda/torch/test_activation_io.py": "c2772c041f2248e9ffa0bac817db27c27fbc38d66edf55ef7bcffb9cc8bcfcec",
+      "tests/README.md": "8501e39fd30c1271239201c37c8d0ed6cd3c19b496f58b3379a83ac4faff7c61",
+      "tests/check_activation_io.py": "dfd250a4a3c23c4f57c56b9f8cccf631873c5b47f6db67e84e9a954ebc8e764d",
+      "tests/check_autotune.py": "1cbc4e4a79ad16eb280d41c4f3f34eaadb2fb9ffdfb0d1cc408d34019d1989c5",
+      "tests/check_benchmark_accuracy.py": "ef28db70f2dcd5c2b44157c3f7e1bee86f42690318a2beda0a8f19a60e836639",
+      "tests/check_experiment_matrix.py": "a8c3f9819e71aa5c8a1b83267f871bed882ac645c23b0b71ea6a08bc667e66d6",
+      "tests/check_native_traffic.py": "048e929d6f5648ed3c285a91218c834e045df0c2ac81cd991cc7adfe95a911f6",
+      "tests/fixtures/batch_binding_schedule_adapter.cpp": "dd652b19b4f57b9658cd84df4e1489c37c45263f2dc78c5cc2269eed9f8a066a",
+      "tests/fixtures/binding_schedule_adapter.cpp": "21babd8865df1c9bce1f4bff65301516c99ba762af5c0afda864e4f135bab4dd",
+      "tests/fixtures/mixed_binding_schedule_adapter.cpp": "e6bee717be32ede56425981eef7278c140f3a091216dafcf5d09374d9dc892d5"
+    },
+    "scope": "Host control-flow, C++/sanitizer mathematics and scheduling, synthetic profiler parsing and dependency behavior only. Native global workspaces remain. Final-output copy elimination and scratch savings are implemented; actual CUDA correctness, overlap benefit, Tensor Core performance, and large-model capacity require GPU validation."
   }
 }

@@ -22,12 +22,12 @@ import time
 from .accuracy_metrics import (tensor_metrics, accuracy_policy_metadata, fla_comparable_results,
                                parameter_gradient_slices)
 
-SCHEMA = 4
+SCHEMA = 5
 SCHEDULE_DEFAULTS = dict(chunk_size=64, window_size=2048, state_stride=1, batch_tile=0)
 TUNABLE = frozenset(('recurrence', 'wy_precision', 'wy_chunk_size', 'wy_value_tile',
                      'wy_tensor_warps', 'parallel_param_grads', 'param_grad_rows',
                      'window_size', 'batch_tile', 'parallel_shell', 'state_stride',
-                     'wy_tensor_backward', 'wy_tensor_boundary', 'wy_parallel_solve', 'wy_core_precision'))
+                     'wy_tensor_backward', 'wy_tensor_boundary', 'wy_parallel_solve', 'wy_core_precision', 'overlap'))
 _MEMORY_CACHE = {}
 
 
@@ -138,7 +138,7 @@ def _batch_choices(base, batch):
     return sorted({1, min(4, cap), cap})
 
 
-def _groups(base, phase, tokens, batch, allow_tensor_core):
+def _groups(base, phase, tokens, batch, allow_tensor_core, tune_overlap=False):
     """Yield groups plus reserved trial slots for coupled final refinements.
 
     Batch and boundary tiles are coupled: picking batch on the capacity-only
@@ -148,7 +148,8 @@ def _groups(base, phase, tokens, batch, allow_tensor_core):
     search, not a global optimum or a claim that tile4 wins on every GPU.
     """
     batches = _batch_choices(base, batch)
-    final_reserve = len(batches)
+    overlap_reserve = int(tune_overlap and phase == "training" and "overlap" in base)
+    final_reserve = len(batches)+overlap_reserve
     if phase == 'decode' or tokens == 1:
         yield 'decode_batch', [dict(batch_tile=t) for t in batches], 0
         return
@@ -171,7 +172,13 @@ def _groups(base, phase, tokens, batch, allow_tensor_core):
                             wy_tensor_warps=w) for boundary in (False,True) for w in (1,2,4)]
         direct.append(dict(recurrence='wy', wy_precision='bf16', wy_core_precision='bf16',
                            wy_tensor_backward=phase=='training', wy_tensor_boundary=True, wy_tensor_warps=2))
-        yield 'direct_bf16_products', direct, final_reserve+30
+        # Larger microchunks must be tested jointly with direct core products:
+        # a slow C32 core must not prevent discovering a profitable C64 kernel.
+        joint = [dict(recurrence='wy', wy_precision='fp32', wy_core_precision='bf16',
+                      wy_chunk_size=64, wy_tensor_backward=phase=='training',
+                      wy_tensor_boundary=boundary, wy_tensor_warps=2)
+                 for boundary in ((False,True) if phase=='training' else (True,))]
+        yield 'direct_bf16_products', joint+direct, final_reserve+30
     modes = [dict(recurrence='wy', wy_precision='fp32', wy_chunk_size=c,
                   wy_tensor_warps=1) for c in (16,32,64)]
     modes += [dict(recurrence='recurrent', wy_precision='fp32')]
@@ -215,7 +222,9 @@ def _groups(base, phase, tokens, batch, allow_tensor_core):
             patch['state_stride'] = 1
         windows.append(patch)
     yield 'window_checkpoint', windows, final_reserve
-    yield 'batch_revisit', [dict(batch_tile=t) for t in batches], 0
+    yield 'batch_revisit', [dict(batch_tile=t) for t in batches], overlap_reserve
+    if overlap_reserve:
+        yield 'activation_overlap', [dict(overlap=False),dict(overlap=True)], 0
 
 
 def _reference_failures(validation):
@@ -301,18 +310,21 @@ def _cached_options(entry, base, phase, tokens, allow_tensor_core):
 
 
 def _search(runner, base, spec, key_material, *, budget_bytes, max_candidates,
-            warmup, repeats, cache_path, allow_tensor_core, accuracy_policy='strict'):
+            warmup, repeats, cache_path, allow_tensor_core, accuracy_policy='strict',
+            tune_overlap=False, fixed_window=False):
     started = time.perf_counter()
     if not allow_tensor_core:
         base = dict(base, wy_precision='fp32', wy_tensor_backward=False, wy_tensor_boundary=False)
     policy = accuracy_policy_metadata(accuracy_policy)
-    key_material = dict(key_material, accuracy_policy=policy)
+    key_material = dict(key_material, accuracy_policy=policy, tune_overlap=tune_overlap, fixed_window=fixed_window)
     key = _digest(key_material)
     report = {'schema': SCHEMA, 'key': key, 'key_material': key_material, 'status': 'starting',
               'phase': spec['phase'], 'objective': 'forward_backward' if spec['phase']=='training' else spec['phase'],
               'budget_bytes': budget_bytes, 'max_candidates': max_candidates, 'warmup': warmup,
               'repeats': repeats, 'cache_hit': False, 'candidates': [], 'packages_installed': [],
               'accuracy_policy': policy, 'accuracy_dtype': _dtype_name(spec['dtype']), 'accuracy_budgets': _budgets(spec['dtype']),
+              'overlap_search_enabled': tune_overlap and spec['phase']=='training',
+              'fixed_window': fixed_window,
               'search_stages': [], 'cotangents':getattr(runner,'cotangent_metadata',{'source':'unspecified_test_adapter'}),
               'accuracy_contract': 'fixed existing benchmark budgets vs same-valued FP64 recurrent oracle AND same-projection strict WY/serial-reduction control; no adaptive relaxation; current-input probe is not proof for all data',
               'memory_contract': 'incremental candidate torch allocated bytes above caller residency; includes isolated clones, cotangents, outputs, tape, scratch and returned gradients; excludes CUDA library internals, calibration references and CPU reference tensors; conservative preflight plus measured rejection, not a CUDA allocation quota',
@@ -345,6 +357,8 @@ def _search(runner, base, spec, key_material, *, budget_bytes, max_candidates,
     seen = {}
     def evaluate(options, cached=False, *, limit=None, stage=None):
         options = _canonical(options, phase, tokens)
+        if fixed_window and phase != 'decode' and tokens > 1:
+            options.update({k:base[k] for k in ('chunk_size','window_size','state_stride')})
         signature = _json(options)
         if signature in seen: return seen[signature]
         if len(report['candidates']) >= min(max_candidates, max_candidates if limit is None else limit): return None
@@ -376,6 +390,10 @@ def _search(runner, base, spec, key_material, *, budget_bytes, max_candidates,
         return row
 
     entry = _cached_options(_read_cache(cache_path, key), base, phase, tokens, allow_tensor_core)
+    if entry is not None and not tune_overlap and entry.get('overlap') != base.get('overlap'):
+        entry = None
+    if entry is not None and fixed_window and any(entry[k] != base[k] for k in ('chunk_size','window_size','state_stride')):
+        entry = None
     winner = evaluate(entry, cached=True) if entry is not None else None
     if winner and winner['accepted']:
         report['cache_hit'] = True
@@ -388,7 +406,7 @@ def _search(runner, base, spec, key_material, *, budget_bytes, max_candidates,
             candidate = evaluate(options)
             if candidate and candidate['accepted'] and (winner is None or candidate['host_ms_median'] < winner['host_ms_median']):
                 winner = candidate
-        for name, group, reserve in _groups(base, phase, tokens, batch, allow_tensor_core):
+        for name, group, reserve in _groups(base, phase, tokens, batch, allow_tensor_core, tune_overlap):
             anchor = dict(winner['options'] if winner else reference)
             before = len(report['candidates'])
             # Reserve slots only for later groups; all calls still share the
@@ -732,9 +750,12 @@ class _TorchRunner:
 def autotune(x, params, cfg, initial=None, *, phase='prefill', base_options=None,
              budget_bytes=None, validation_budget_bytes=None, max_candidates=56, warmup=1, repeats=3,
              cache_path=None, allow_tensor_core=True, cotangents=None,
-             accuracy_policy='strict', fla_chunk_size=64):
+             accuracy_policy='strict', fla_chunk_size=64, tune_overlap=True, fixed_window=False):
     """Calibrate before opening a weight-cache scope; return a frozen plan.
 
+    Training also probes checkpoint/prefetch overlap after kernel selection.
+    tune_overlap=False freezes it for controlled A/B experiments. fixed_window
+    preserves outer window/chunk/state stride while kernel and batch tiles tune.
     budget_bytes bounds incremental allocated candidate memory, not physical L2
     residency. Omitted budget uses 70% of currently free device memory. First
     tuning/validation time is reported separately from steady samples. Cached
@@ -820,7 +841,8 @@ def autotune(x, params, cfg, initial=None, *, phase='prefill', base_options=None
         try:
             plan = _search(runner,base,spec,material,budget_bytes=budget_bytes,max_candidates=max_candidates,
                            warmup=warmup,repeats=repeats,cache_path=cache_path,allow_tensor_core=allow_tensor_core,
-                           accuracy_policy=accuracy_policy)
+                           accuracy_policy=accuracy_policy, tune_overlap=tune_overlap,
+                           fixed_window=fixed_window)
         except AutotuneError as exc:
             exc.report.update(tuning_wall_ms=(time.perf_counter()-started)*1000)
             raise

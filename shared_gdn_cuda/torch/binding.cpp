@@ -7,6 +7,7 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #include "gdn_backend.hpp"
+#include "gdn_activation_plan.hpp"
 #include "gdn_rule_torch.hpp"
 
 #include <algorithm>
@@ -188,6 +189,7 @@ class WeightSession {
     std::unique_ptr<gdn::Backend<float,gdn::BFloat16>> bf16_;
     std::unordered_map<std::string,Tensor> scratch_;
     gdn::WeightCacheStats final_stats_;
+    gdn::ActivationIOStats activation_io_;
 public:
     WeightSession(const Tensor& parameters,const py::dict& options):parameters_(parameters),options_(options_from_dict(options)) {
         parameter_check(parameters_);
@@ -243,6 +245,7 @@ public:
         const auto value=version>=0?std::uint64_t(version):std::numeric_limits<std::uint64_t>::max()-unknown_version_++;
         backend<T,A>().prepare_weights(tensor_data<A>(p),p.numel(),value);
     }
+    gdn::ActivationIOStats& activation_io() { return activation_io_; }
     void count_forward() { ++forward_calls_; }
     void count_backward() { ++backward_calls_; }
     void finish() {
@@ -278,6 +281,7 @@ public:
         const auto s=closed_?final_stats_:(f32_?f32_->cache_stats():(f64_?f64_->cache_stats():bf16_->cache_stats()));
         py::dict result;
 #define FIELD(name) result[#name]=py::cast(s.name)
+        FIELD(device_l2_capacity_bytes); FIELD(device_persisting_l2_max_bytes); FIELD(device_access_policy_max_window_bytes);
         FIELD(total_bytes); FIELD(offset_bytes); FIELD(window_bytes); FIELD(l2_budget_bytes);
         FIELD(persisting_bytes); FIELD(prewarmed_bytes); FIELD(prewarm_launches); FIELD(prepare_calls); FIELD(version);
         FIELD(parallel_forward_launches); FIELD(parallel_backward_launches); FIELD(recurrence_fallbacks); FIELD(cublas_phase_calls);
@@ -315,6 +319,15 @@ public:
             (precision==gdn::MatmulPrecision::BF16?"bf16":(precision==gdn::MatmulPrecision::TF32?"tf32":"fp32"));
         result["state_compute_precision"]=parameters_.scalar_type()==torch::kFloat64?"fp64":"fp32";
         result["persistent_fp32_weight_shadow"]=false;
+        result["activation_io_schema"]=1;
+        result["activation_io_counter_scope"]="cumulative logical binding payload, not DRAM traffic or overlap timing";
+#define IO_FIELD(name) result[#name]=py::cast(activation_io_.name)
+        IO_FIELD(hidden_checkpoint_calls); IO_FIELD(hidden_checkpoint_payload_bytes);
+        IO_FIELD(hidden_prefetch_calls); IO_FIELD(hidden_prefetch_payload_bytes);
+        IO_FIELD(direct_final_calls); IO_FIELD(direct_final_payload_bytes);
+        IO_FIELD(initial_hidden_copy_payload_bytes); IO_FIELD(state_checkpoint_payload_bytes);
+        IO_FIELD(module_recompute_calls); IO_FIELD(state_replay_calls);
+#undef IO_FIELD
         return result;
     }
 };
@@ -348,7 +361,8 @@ template<class T> std::vector<Tensor> forward_typed(
     // Auto may select a different kernel/layout for the final short window.
     const Size work_count=std::max(b.workspace_size(c,C,false),b.workspace_size(c,tail,false));
     auto work=session.scratch("workspace",work_count);
-    auto h0=session.scratch("hidden_0",CD),h1=session.scratch("hidden_1",CD);
+    const auto hidden_slots=gdn::activation_hidden_slots(1,C,N,L);
+    auto h0=session.scratch("hidden_0",hidden_slots>0?CD:0),h1=session.scratch("hidden_1",hidden_slots>1?CD:0);
     // This guard is destroyed before all Tensor locals above on exceptions.
     CallGuard guard(session);
     const T* weights=p.data_ptr<T>();
@@ -356,7 +370,10 @@ template<class T> std::vector<Tensor> forward_typed(
     T* states[2]={state0.data_ptr<T>(),chunks>1?state1.data_ptr<T>():nullptr};
     T* saved=training?tape.data_ptr<T>():nullptr;
     T* saved_state=training?state_tape.data_ptr<T>():nullptr;
-    if (training) b.copy(saved,x.data_ptr<T>(),ND);
+    if (training) {
+        b.copy(saved,x.data_ptr<T>(),ND);
+        gdn::ActivationIOStats::add(session.activation_io().initial_hidden_copy_payload_bytes,ND,sizeof(T));
+    }
     // The explicit cache read occurs after large initialization copies and
     // before the first projection. An unchanged scoped session skips repeats.
     session.prepare<T>(p,version);
@@ -366,13 +383,22 @@ template<class T> std::vector<Tensor> forward_typed(
         T* exit_state=states[block%2];
         const T* input=x.data_ptr<T>()+start*D;
         for (Size loop=0;loop<L;++loop) {
-            if (training && block%stride==0)
+            if (training && block%stride==0) {
                 b.copy(saved_state+(loop*checks+block/stride)*S,entrance+loop*S,S);
+                gdn::ActivationIOStats::add(session.activation_io().state_checkpoint_payload_bytes,S,sizeof(T));
+            }
             const int slot=int(loop%2);
-            T* output=(!training && loop+1==L)?y.data_ptr<T>()+start*D:hidden[slot];
-            b.wait_checkpoint(slot);
+            const auto route=gdn::activation_output_plan(1,n,N,loop,L,training);
+            // y aliases the final tape layer during training. Write it directly
+            // rather than producing a scratch output and copying it once more.
+            T* output=route.direct_final?y.data_ptr<T>()+start*D:hidden[slot];
+            if (route.wait_hidden_slot) b.wait_checkpoint(slot);
             b.forward(c,int(n),weights,input,entrance+loop*S,work.data_ptr<T>(),output,exit_state+loop*S,false);
-            if (training) b.checkpoint(saved+(loop+1)*ND+start*D,output,count,slot);
+            if (route.save_checkpoint) {
+                b.checkpoint(saved+(loop+1)*ND+start*D,output,count,slot);
+                session.activation_io().checkpoint(count,sizeof(T));
+            }
+            if (route.direct_final) session.activation_io().direct(count,sizeof(T));
             input=output;
         }
         entrance=exit_state;
@@ -401,7 +427,8 @@ template<class T,class A=T> std::vector<Tensor> forward_batched_typed(
     const Size tail=N-(chunks-1)*C;
     const Size work_count=std::max(b.workspace_size(c,C,false,BT),b.workspace_size(c,tail,false,BT));
     auto work=session.scratch_compute("batch_workspace",work_count);
-    auto h0=session.scratch("batch_hidden_0",BCD),h1=session.scratch("batch_hidden_1",BCD);
+    const auto hidden_slots=gdn::activation_hidden_slots(BT,C,N,L);
+    auto h0=session.scratch("batch_hidden_0",hidden_slots>0?BCD:0),h1=session.scratch("batch_hidden_1",hidden_slots>1?BCD:0);
     auto input_pack=session.scratch("batch_input",BT>1 && C<N?BCD:0);
     auto state0=session.scratch_compute("batch_state_0",chunks>1?BLS:0),state1=session.scratch_compute("batch_state_1",chunks>2?BLS:0);
     CallGuard guard(session);
@@ -410,7 +437,10 @@ template<class T,class A=T> std::vector<Tensor> forward_batched_typed(
     T* states[2]={chunks>1?state0.data_ptr<T>():nullptr,chunks>2?state1.data_ptr<T>():nullptr};
     A* saved=training?tensor_data<A>(tape):nullptr;
     T* saved_state=training?state_tape.data_ptr<T>():nullptr;
-    if (training) b.copy_activation_rows(saved,BND,tensor_data<A>(x),BND,BND,1);
+    if (training) {
+        b.copy_activation_rows(saved,BND,tensor_data<A>(x),BND,BND,1);
+        gdn::ActivationIOStats::add(session.activation_io().initial_hidden_copy_payload_bytes,BND,sizeof(A));
+    }
     session.prepare<T,A>(p,version);
     for (Size first=0;first<B;first+=BT) {
         const Size batch=std::min(BT,B-first),BS=mul(batch,S);
@@ -429,18 +459,25 @@ template<class T,class A=T> std::vector<Tensor> forward_batched_typed(
                 input=tensor_data<A>(input_pack);
             }
             for (Size loop=0;loop<L;++loop) {
-                if (training && block%stride==0)
+                if (training && block%stride==0) {
                     b.copy(saved_state+((loop*checks+block/stride)*B+first)*S,
                            entrance+loop*entrance_stride,BS);
+                    gdn::ActivationIOStats::add(session.activation_io().state_checkpoint_payload_bytes,BS,sizeof(T));
+                }
                 const int slot=int(loop%2);
-                A* output=(!training && loop+1==L && !packed)?tensor_data<A>(y)+first*ND+start*D:hidden[slot];
-                b.wait_checkpoint(slot);
+                const auto route=gdn::activation_output_plan(batch,n,N,loop,L,training);
+                // A packed multi-row window cannot be written directly into
+                // strided full-sequence tape. Single rows/full windows can.
+                A* output=route.direct_final?tensor_data<A>(y)+first*ND+start*D:hidden[slot];
+                if (route.wait_hidden_slot) b.wait_checkpoint(slot);
                 b.forward(c,int(n),weights,input,entrance+loop*entrance_stride,work.data_ptr<T>(),
                           output,exit_state+loop*exit_stride,false,batch);
-                if (training)
+                if (route.save_checkpoint) {
                     b.checkpoint_activation_rows(saved+(loop+1)*BND+first*ND+start*D,ND,output,width,width,batch,slot);
-                else if (loop+1==L && packed)
+                    session.activation_io().checkpoint(batch*width,sizeof(A));
+                } else if (route.copy_final)
                     b.copy_activation_rows(tensor_data<A>(y)+first*ND+start*D,ND,output,width,width,batch);
+                if (route.direct_final) session.activation_io().direct(batch*width,sizeof(A));
                 input=output;
             }
             entrance=exit_state; entrance_stride=exit_stride;
@@ -495,6 +532,7 @@ template<class T,class A=T> std::vector<Tensor> backward_batched_typed(
         if (opts.overlap) {
             const Size n=std::min(C,N-(chunks-1)*C),width=n*D;
             b.prefetch_activation_rows(staging[0],width,saved+(L-1)*BND+first*ND+(chunks-1)*C*D,ND,width,batch,0);
+            session.activation_io().prefetch(batch*width,sizeof(A));
         }
         for (Size reverse=chunks;reverse>0;--reverse) {
             const Size block=reverse-1,start=block*C,n=std::min(C,N-start),width=n*D;
@@ -517,6 +555,7 @@ template<class T,class A=T> std::vector<Tensor> backward_batched_typed(
                         const Size next_width=std::min(C,N-nc*C)*D;
                         b.prefetch_activation_rows(staging[1-slot],next_width,saved+nl*BND+first*ND+nc*C*D,
                                         ND,next_width,batch,1-slot);
+                        session.activation_io().prefetch(batch*next_width,sizeof(A));
                     }
                 } else if (packed) {
                     b.copy_activation_rows(tensor_data<A>(input_pack),width,input,ND,width,batch);
@@ -534,9 +573,11 @@ template<class T,class A=T> std::vector<Tensor> backward_batched_typed(
                     T* next=replay[(r-checkpoint*stride)%2];
                     b.forward(c,int(rn),weights,replay_x,entrance,work.data_ptr<T>(),
                               tensor_data<A>(replay_output),next,false,batch);
+                    ++session.activation_io().state_replay_calls;
                     entrance=next;
                 }
                 b.forward(c,int(n),weights,input,entrance,work.data_ptr<T>(),tensor_data<A>(replay_output),nullptr,true,batch);
+                ++session.activation_io().module_recompute_calls;
                 A* dx_chunk=loop==0 && !packed?tensor_data<A>(dx)+first*ND+start*D:gradients[(L-reverse_loop)%2];
                 b.backward(c,int(n),weights,input,entrance,work.data_ptr<T>(),upstream,outgoing+loop*outgoing_stride,
                            dx_chunk,incoming+loop*incoming_stride,dp.data_ptr<T>(),batch);
@@ -619,6 +660,7 @@ template<class T> std::vector<Tensor> backward_typed(
     b.zero(dp.data_ptr<T>(),p.numel());
     if (opts.overlap) {
         b.prefetch(staging[0],saved+(L-1)*ND+(chunks-1)*C*D,std::min(C,N-(chunks-1)*C)*D,0);
+        session.activation_io().prefetch(std::min(C,N-(chunks-1)*C)*D,sizeof(T));
         b.wait_prefetch(0);
     }
     session.prepare<T>(p,version);
@@ -638,6 +680,7 @@ template<class T> std::vector<Tensor> backward_typed(
                 if (loop>0 || block>0) {
                     const Size nc=loop>0?block:block-1,nl=loop>0?loop-1:L-1;
                     b.prefetch(staging[1-slot],saved+nl*ND+nc*C*D,std::min(C,N-nc*C)*D,1-slot);
+                    session.activation_io().prefetch(std::min(C,N-nc*C)*D,sizeof(T));
                 }
             }
             const Size checkpoint=block/stride;
@@ -647,11 +690,13 @@ template<class T> std::vector<Tensor> backward_typed(
                 T* next=replay[(r-checkpoint*stride)%2];
                 b.forward(c,int(rn),weights,saved+loop*ND+r*C*D,entrance,work.data_ptr<T>(),
                           replay_output.data_ptr<T>(),next,false);
+                ++session.activation_io().state_replay_calls;
                 entrance=next;
             }
             // Reconstruct one window for its VJP. WY keeps microchunk boundary
             // states and local factors; recurrent fallback keeps token states.
             b.forward(c,int(n),weights,input,entrance,work.data_ptr<T>(),replay_output.data_ptr<T>(),nullptr,true);
+            ++session.activation_io().module_recompute_calls;
             T* dx_chunk=loop==0?dx.data_ptr<T>()+start*D:gradients[(L-reverse_loop)%2];
             b.backward(c,int(n),weights,input,entrance,work.data_ptr<T>(),upstream,outgoing+loop*S,
                        dx_chunk,incoming+loop*S,dp.data_ptr<T>());

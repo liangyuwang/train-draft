@@ -11,6 +11,7 @@ from dataclasses import asdict
 import importlib.util
 import json
 import math
+import re
 from pathlib import Path
 import statistics
 import sys
@@ -37,6 +38,16 @@ def report_result(args, result):
     print(text, flush=True)
 
 
+def execute_forward(native_function, fla_function, args, inputs, params, cfg, state, session, options, *, decode=False):
+    """Dispatch the exact benchmark implementation; FLA receives no native knobs."""
+    if fla_function is not None:
+        return fla_function(inputs,params,cfg,initial=state,mode="decode" if decode else "chunk",chunk_size=args.fla_chunk_size)
+    return native_function(inputs,params,cfg,initial=state,
+                           chunk_size=1 if decode else args.chunk_size,
+                           window_size=1 if decode else args.window_size,
+                           batch_tile=args.batch_tile,state_stride=args.state_stride,session=session,**options)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--phase", choices=("prefill", "backward", "forward_backward", "decode"), default="prefill")
@@ -51,6 +62,7 @@ def main(argv=None):
     parser.add_argument("--loops", type=int, default=4)
     parser.add_argument("--conv-size", type=int, default=4)
     parser.add_argument("--chunk-size", type=int, default=64)
+    parser.add_argument("--fla-chunk-size", type=int, choices=(16,32,64), default=64)
     parser.add_argument("--window-size", type=int, default=2048)
     parser.add_argument("--recurrence", choices=("auto", "recurrent", "wy"), default="auto")
     parser.add_argument("--wy-chunk-size", type=int, choices=(16, 32, 64), default=32)
@@ -84,7 +96,23 @@ def main(argv=None):
     parser.add_argument("--seed", type=int, default=2027)
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--report", type=Path)
+    parser.add_argument("--benchmark-report", type=Path, help="replay one measured benchmark row with its exact frozen options")
+    parser.add_argument("--variant", default="native_window_autotuned")
+    parser.add_argument("--allow-diagnostic", action="store_true", help="explicitly profile a finite but accuracy-failed measured row")
+    parser.add_argument("--run-id", default=None)
     args = parser.parse_args(argv)
+    frozen = None
+    if args.run_id is not None and not re.fullmatch(r"[a-f0-9]{32}", args.run_id):
+        parser.error("run-id must be 32 lowercase hex characters")
+    if args.benchmark_report:
+        from .native_traffic import resolve_row, replay_arguments
+        frozen = resolve_row(args.benchmark_report,args.variant,args.phase,args.length,args.batch_size,
+                             allow_diagnostic=args.allow_diagnostic)
+        for key,value in replay_arguments(frozen).items():
+            setattr(args,key,value)
+        args.repeats = 1
+    is_fla = frozen is not None and frozen["row"]["variant"] == "fla"
+    range_name = "gdn_steady" + ("_"+args.run_id if args.run_id else "")
     positive = (args.batch_size, args.length, args.decode_steps, args.dim, args.heads, args.key_dim,
                 args.value_dim, args.loops, args.conv_size, args.chunk_size,
                 args.state_stride, args.repeats, args.wy_min_tokens)
@@ -101,7 +129,10 @@ def main(argv=None):
         parser.error("reduced matmul precision requires cuBLAS")
     result = {"status": "starting", "gpu_executed": False,
               "arguments": {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
-              "ranges": {"steady": "gdn_steady", "optional_setup": "gdn_setup"},
+              "run_id": args.run_id, "steady_samples": 0,
+              "ranges": {"steady": range_name, "optional_setup": "gdn_setup"},
+              "benchmark_selection": frozen,
+
               "contract": {
                   "input": "hidden states, shared flat parameters and per-loop matrix/convolution cache",
                   "prewarm": "once per unchanged parameter allocation/version; setup excluded from steady range",
@@ -112,7 +143,8 @@ def main(argv=None):
                   "timing": "instrumentation may perturb timings; use unprofiled benchmark.py for speed conclusions",
                   "memory": "HBM tape plus chunk recompute; no zero-HBM claim"}}
     try:
-        missing = [name for name in ("torch", "shared_gdn_cuda._C") if importlib.util.find_spec(name) is None]
+        required = ("torch", "fla") if is_fla else ("torch", "shared_gdn_cuda._C")
+        missing = [name for name in required if importlib.util.find_spec(name) is None]
         if missing:
             result.update(status="unavailable", missing_dependencies=missing,
                           reason="Required local packages/extension missing. Nothing installed or built.")
@@ -131,7 +163,7 @@ def main(argv=None):
         from shared_gdn.core import Config
         from .module import WeightCacheSession, cache_shape, load_extension, make_flat_parameters, native_forward
         try:
-            load_extension()
+            if not is_fla: load_extension()
         except RuntimeError as exc:
             result.update(status="unavailable", reason=str(exc))
             report_result(args, result)
@@ -146,15 +178,23 @@ def main(argv=None):
         training = args.phase in ("backward", "forward_backward")
         rng = torch.Generator(device=device).manual_seed(args.seed)
         params = make_flat_parameters(cfg, device=device, dtype=dtype, seed=args.seed).requires_grad_(training)
-        xshape = (args.length,cfg.dim) if args.batch_size == 1 else (args.batch_size,args.length,cfg.dim)
-        cshape = cache_shape(cfg) if args.batch_size == 1 else cache_shape(cfg,args.batch_size)
-        x = (torch.randn(xshape, device=device, dtype=dtype, generator=rng)*.3).requires_grad_(training)
-        state_dtype = torch.float32 if dtype==torch.bfloat16 else dtype
-        initial = torch.zeros(cshape, device=device, dtype=state_dtype, requires_grad=training)
-        dy = torch.randn(x.shape, device=device, dtype=dtype, generator=rng)*.1
-        ds = torch.randn(initial.shape, device=device, dtype=state_dtype, generator=rng)*.05
-        dshape = (args.decode_steps,cfg.dim) if args.batch_size == 1 else (args.batch_size,args.decode_steps,cfg.dim)
-        decode_tokens = torch.randn(dshape, device=device, dtype=dtype, generator=rng)*.3
+        # The benchmark uses one generator across its B,N grid. Advance it in
+        # the same order so a selected later row receives the identical operands.
+        grid = [(args.batch_size,args.length)] if frozen is None else [
+            (b,n) for b in frozen["arguments"]["batch_sizes"] for n in frozen["arguments"]["lengths"]]
+        for bb,nn in grid:
+            xshape = (nn,cfg.dim) if bb == 1 else (bb,nn,cfg.dim)
+            cshape = cache_shape(cfg) if bb == 1 else cache_shape(cfg,bb)
+            x = torch.randn(xshape,device=device,dtype=dtype,generator=rng)*.3
+            state_dtype = torch.float32 if dtype==torch.bfloat16 else dtype
+            initial = torch.zeros(cshape,device=device,dtype=state_dtype)
+            dy = torch.randn(xshape,device=device,dtype=dtype,generator=rng)*.1
+            ds = torch.randn(cshape,device=device,dtype=state_dtype,generator=rng)*.05
+            dshape = (args.decode_steps,cfg.dim) if bb == 1 else (bb,args.decode_steps,cfg.dim)
+            decode_tokens = torch.randn(dshape,device=device,dtype=dtype,generator=rng)*.3
+            if (bb,nn)==(args.batch_size,args.length): break
+            del x,initial,dy,ds,decode_tokens
+        x.requires_grad_(training); initial.requires_grad_(training)
         token_axis = 0 if args.batch_size == 1 else 1
         options = dict(recurrence=args.recurrence, wy_chunk_size=args.wy_chunk_size,
                        wy_precision=args.wy_precision, wy_core_precision=args.wy_core_precision, parallel_param_grads=args.parallel_param_grads,
@@ -168,19 +208,30 @@ def main(argv=None):
                        prewarm_weights=args.prewarm_weights, stage_weights=args.stage_weights,
                        overlap=args.overlap, l2_fraction=args.l2_fraction,
                        l2_window_bytes=args.l2_window_bytes, l2_offset_bytes=args.l2_offset_bytes)
+        if is_fla:
+            from .fla_reference import fla_loop, fla_metadata
+            options = None
+            result["contract"]["implementation"] = "ordinary official FLA core + identical benchmark shell/autograd; no native checkpoint pipeline"
+            result["contract"]["precision"] = "same installed FLA BF16/FP32 policy as benchmark; no native WY precision controls"
+            result["contract"]["memory"] = "ordinary FLA/PyTorch autograd and internal FLA recomputation"
+        elif frozen:
+            # Options are taken verbatim from the measured row, never retuned.
+            options = dict(frozen["row"]["native_options"])
         result.update(configuration=asdict(cfg), native_options=options,
                       environment={"torch": torch.__version__, "torch_cuda": torch.version.cuda,
                                    "gpu": torch.cuda.get_device_name(device),
                                    "capability": list(torch.cuda.get_device_capability(device))})
+        if is_fla:
+            result["environment"]["fla"] = fla_metadata(dtype=args.dtype)
+        if frozen:
+            from .native_traffic import verify_runtime
+            verify_runtime(frozen,result["environment"],None if is_fla else load_extension())
         torch.cuda.synchronize(device)
         session = None
         prompt_cache = None
         try:
             def run(input_, state, decode=False):
-                return native_forward(input_, params, cfg, initial=state,
-                                      chunk_size=1 if decode else args.chunk_size,
-                                      window_size=1 if decode else args.window_size,
-                                      batch_tile=args.batch_tile, state_stride=args.state_stride, session=session, **options)
+                return execute_forward(native_forward,fla_loop if is_fla else None,args,input_,params,cfg,state,session,options,decode=decode)
 
             def prepare():
                 if args.phase == "backward":
@@ -202,7 +253,7 @@ def main(argv=None):
                 return inference
 
             with nvtx_range(torch, "gdn_setup", args.profile_setup):
-                session = WeightCacheSession(params, **options)
+                session = None if is_fla else WeightCacheSession(params, **options)
                 if args.phase == "decode":
                     with torch.no_grad():
                         prompt_output, prompt_cache = run(x, initial)
@@ -217,7 +268,7 @@ def main(argv=None):
                 outputs = call()
                 torch.cuda.synchronize(device)
                 del outputs, call
-            result["stats_before_steady"] = session.stats()
+            result["stats_before_steady"] = session.stats() if session is not None else None
             event_ms, wall_ms = [], []
             for _ in range(args.repeats):
                 outputs = None  # release the previous repeat before constructing its replacement
@@ -225,23 +276,27 @@ def main(argv=None):
                 torch.cuda.synchronize(device)
                 start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
                 began = time.perf_counter()
-                with nvtx_range(torch, "gdn_steady"):
+                with nvtx_range(torch, range_name):
                     start.record()
                     outputs = call()
                     end.record()
+                    # Keep the host NVTX interval open until all phase work and
+                    # joined transfer streams finish. This makes timeline clipping
+                    # exact; these instrumented times are never benchmark latency.
+                    torch.cuda.synchronize(device)
                 torch.cuda.synchronize(device)
                 wall_ms.append((time.perf_counter()-began)*1e3)
                 event_ms.append(start.elapsed_time(end))
                 del call
-            result["stats_after_steady"] = session.stats()
-            launches = result["stats_after_steady"]["prewarm_launches"]-result["stats_before_steady"]["prewarm_launches"]
+            result["stats_after_steady"] = session.stats() if session is not None else None
+            launches = (result["stats_after_steady"]["prewarm_launches"]-result["stats_before_steady"]["prewarm_launches"]) if session is not None else 0
             result["prewarm_launches_during_steady_and_backward_preparation"] = launches
             if launches:
                 raise RuntimeError("Unchanged weights unexpectedly re-warmed during steady execution")
             result["outputs_finite"] = all(torch.isfinite(t).all().item() for t in outputs)
             if not result["outputs_finite"]:
                 raise RuntimeError("Nonfinite outputs/gradients; run official FLA accuracy tests before profiling")
-            result.update(status="completed", samples_event_ms=event_ms, samples_host_ms=wall_ms,
+            result.update(status="completed", steady_samples=args.repeats, samples_event_ms=event_ms, samples_host_ms=wall_ms,
                           median_event_ms=statistics.median(event_ms), median_host_ms=statistics.median(wall_ms))
         finally:
             if session is not None:

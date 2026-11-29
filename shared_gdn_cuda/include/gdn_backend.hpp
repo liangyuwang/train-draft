@@ -34,6 +34,9 @@ struct BackendOptions {
     std::size_t l2_window_bytes=0, l2_offset_bytes=0;
 };
 struct WeightCacheStats {
+    // Device capabilities, not the chosen set-aside/window and not residency.
+    std::size_t device_l2_capacity_bytes=0,device_persisting_l2_max_bytes=0;
+    std::size_t device_access_policy_max_window_bytes=0;
     std::size_t total_bytes=0, offset_bytes=0, window_bytes=0;
     std::size_t l2_budget_bytes=0, persisting_bytes=0, prewarmed_bytes=0;
     std::uint64_t prewarm_launches=0, prepare_calls=0, version=0;

@@ -50,14 +50,60 @@ class Runner:
         return row
 
 
-def search(runner=None, *, base=None, spec=None, key=None, path=None, cap=1000, count=56, tc=True, policy='strict'):
+def search(runner=None, *, base=None, spec=None, key=None, path=None, cap=1000, count=56, tc=True, policy='strict', tune_overlap=False, fixed_window=False):
     return tuning._search(runner or Runner(),BASE if base is None else base,SPEC if spec is None else spec,
         {'unique':object.__repr__(runner)} if key is None else key,budget_bytes=cap,max_candidates=count,
-        warmup=1,repeats=3,cache_path=path,allow_tensor_core=tc,accuracy_policy=policy)
+        warmup=1,repeats=3,cache_path=path,allow_tensor_core=tc,accuracy_policy=policy,
+        tune_overlap=tune_overlap,fixed_window=fixed_window)
 
 
 class SearchContracts(unittest.TestCase):
     def setUp(self): tuning._MEMORY_CACHE.clear()
+    def test_overlap_is_measured_after_kernel_plan_and_respects_capacity(self):
+        base=BASE|dict(overlap=False)
+        runner=Runner(score=lambda o: 1. if o['overlap'] else 10.)
+        plan=search(runner,base=base,tune_overlap=True)
+        self.assertTrue(plan.options['overlap'])
+        self.assertTrue(any(r['search_stage']=='activation_overlap' for r in plan.report['candidates']))
+        self.assertLessEqual(len(plan.report['candidates']),56)
+        rejected=Runner(score=lambda o: 1. if o['overlap'] else 10.,
+                        estimate=lambda o:2000 if o['overlap'] else 10)
+        plan=search(rejected,base=base,tune_overlap=True)
+        self.assertFalse(plan.options['overlap'])
+        self.assertTrue(any(r['options']['overlap'] and r.get('reason')=='estimated_capacity' for r in plan.report['candidates']))
+
+    def test_fixed_overlap_and_fixed_window_survive_search(self):
+        base=BASE|dict(overlap=False,state_stride=2)
+        runner=Runner(score=lambda o:1. if o['overlap'] or o['window_size']!=2048 or o['state_stride']!=2 else 10.)
+        plan=search(runner,base=base,spec=SPEC|dict(shape=[8,8192,64]),fixed_window=True)
+        self.assertTrue(all(not o['overlap'] and o['window_size']==2048 and o['state_stride']==2 for o,*_ in runner.calls))
+        self.assertEqual(plan.options['window_size'],2048)
+
+    def test_overlap_search_does_not_apply_to_inference(self):
+        for phase in ('prefill','decode'):
+            runner=Runner(score=lambda o:1. if o['overlap'] else 10.)
+            plan=search(runner,base=BASE|dict(overlap=False),spec=SPEC|dict(phase=phase),tune_overlap=True)
+            self.assertFalse(plan.options['overlap'])
+            self.assertFalse(any(r['search_stage']=='activation_overlap' for r in plan.report['candidates']))
+
+    def test_search_contract_has_separate_cache_key(self):
+        base=BASE|dict(overlap=False)
+        key={'case':'policy-separated'}
+        a=search(Runner(),base=base,key=key)
+        b=search(Runner(),base=base,key=key,tune_overlap=True)
+        c=search(Runner(),base=base,key=key,fixed_window=True)
+        self.assertEqual(len({a.key,b.key,c.key}),3)
+        self.assertFalse(b.report['cache_hit'] or c.report['cache_hit'])
+
+    def test_direct_core_large_chunk_joint_probe(self):
+        def score(o):
+            if o['wy_tensor_backward'] and o['wy_core_precision']=='bf16':
+                return 1. if o['wy_chunk_size']==64 and o['wy_tensor_warps']==2 else 1000.
+            return 100.
+        plan=search(Runner(score=score),spec=SPEC|dict(dtype='torch.bfloat16'))
+        self.assertTrue(plan.options['wy_tensor_backward'])
+        self.assertEqual((plan.options['wy_core_precision'],plan.options['wy_chunk_size']),('bf16',64))
+
     def test_joint_chunk_tensor_core_does_not_get_stuck_at_losing_c32(self):
         def score(o):
             if o['wy_precision']=='bf16x6': return 20. if o['wy_chunk_size']==64 and o['wy_tensor_warps']==4 else 140.

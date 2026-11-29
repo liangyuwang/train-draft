@@ -219,3 +219,27 @@ FLA fused recurrent decode is inference only; FLA training VJPs use chunk.
 Strict diagnostics remain in the new-policy report. Per-element FLA envelopes
 and per-parameter RMSE prevent a global relative-L2 score hiding local errors.
 Failure is not converted to a pass or an increased tolerance.
+
+
+## Activation IO, frozen A/B plans and staged size experiments
+
+```bash
+bash shared_gdn_cuda/build.sh activation-io-check
+python3 tests/check_activation_io.py
+python3 tests/check_binding_schedule.py
+python3 tests/check_batch_binding_schedule.py
+python3 tests/check_mixed_binding_schedule.py
+python3 tests/check_autotune.py
+python3 tests/check_benchmark_accuracy.py
+python3 tests/check_experiment_matrix.py
+python3 tests/check_native_traffic.py
+```
+
+These check real binding bodies, deferred copy lifetimes, capacity planning,
+accuracy/measurement gates and synthetic profiler schemas on the host. They
+cannot validate CUDA execution, actual copy overlap or hardware traffic.
+The new native activation routing requires rebuilding the extension even though
+the public binding ABI remains 10. Run `test_activation_io` on the GPU before
+[the staged matrix](../shared_gdn_cuda/torch/EXPERIMENT_MATRIX.md).
+[Profiler replay](../shared_gdn_cuda/torch/NATIVE_PROFILE.md) uses the measured
+FLA/native row, with source/runtime checks and separate uninstrumented timings.
