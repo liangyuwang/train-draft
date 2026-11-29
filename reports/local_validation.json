@@ -1793,5 +1793,223 @@
       "tests/check_fla_schedule_traffic.py": "8776c883448e8f302568354deb31484328cf2bf124148c69ea65ba70dc5ee679"
     },
     "scope": "Host scheduling/AD control flow, checkpoint invocation contract, timing/report control and synthetic counter-parser/provenance tests only; actual FLA/CUDA/NCU unvalidated."
+  },
+  "fla_schedule_multiwindow_gradients_v2": {
+    "validated_at_utc": "2026-11-29T04:57:20.201278+00:00",
+    "base_commit": "fb6ff46134ca87db90603a38bc7f6d21213c5b43",
+    "platform": "macOS-26.5.1-arm64-arm-64bit",
+    "python": "3.9.6 (default, May 22 2026, 11:13:45) \n[Clang 21.0.0 (clang-2100.1.1.101)]",
+    "dependencies": {
+      "torch": false,
+      "fla": false,
+      "numpy": false,
+      "triton": false
+    },
+    "tools": {
+      "nvcc": null,
+      "ncu": null
+    },
+    "packages_installed": false,
+    "host_tests": [
+      {
+        "file": "tests/check_fla_schedule_precision.py",
+        "tests": 14,
+        "exit_code": 0
+      },
+      {
+        "file": "tests/check_fla_schedule.py",
+        "tests": 10,
+        "exit_code": 0
+      },
+      {
+        "file": "tests/check_fla_schedule_experiment.py",
+        "tests": 31,
+        "exit_code": 0
+      },
+      {
+        "file": "tests/check_fla_schedule_traffic.py",
+        "tests": 22,
+        "exit_code": 0
+      },
+      {
+        "file": "tests/check_accuracy_metrics.py",
+        "tests": 41,
+        "exit_code": 0
+      },
+      {
+        "file": "tests/check_benchmark_accuracy.py",
+        "tests": 34,
+        "exit_code": 0
+      },
+      {
+        "file": "tests/check_fla_precision_contract.py",
+        "tests": 10,
+        "exit_code": 0
+      },
+      {
+        "file": "tests/check_decode_vjp_contract.py",
+        "tests": 3,
+        "exit_code": 0
+      },
+      {
+        "file": "tests/check_autotune.py",
+        "tests": 47,
+        "exit_code": 0
+      }
+    ],
+    "host_test_count": 212,
+    "ast_checked_files": [
+      "shared_gdn_cuda/torch/benchmark_fla_schedule.py",
+      "shared_gdn_cuda/torch/fla_reference.py",
+      "shared_gdn_cuda/torch/fla_schedule.py",
+      "shared_gdn_cuda/torch/fla_schedule_experiment.py",
+      "shared_gdn_cuda/torch/fla_schedule_traffic.py",
+      "shared_gdn_cuda/torch/profile_fla_schedule.py",
+      "tests/check_fla_precision_contract.py",
+      "tests/check_fla_schedule.py",
+      "tests/check_fla_schedule_experiment.py",
+      "tests/check_fla_schedule_traffic.py",
+      "shared_gdn_cuda/torch/fla_schedule_precision.py",
+      "shared_gdn_cuda/torch/test_fla_schedule_gradients.py",
+      "tests/check_fla_schedule_precision.py"
+    ],
+    "cli_help": [
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "-m",
+          "shared_gdn_cuda.torch.test_fla_schedule_gradients",
+          "--help"
+        ],
+        "exit_code": 0
+      },
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "-m",
+          "shared_gdn_cuda.torch.benchmark_fla_schedule",
+          "--help"
+        ],
+        "exit_code": 0
+      },
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "-m",
+          "shared_gdn_cuda.torch.profile_fla_schedule",
+          "--help"
+        ],
+        "exit_code": 0
+      },
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "-m",
+          "shared_gdn_cuda.torch.fla_schedule_traffic",
+          "--help"
+        ],
+        "exit_code": 0
+      }
+    ],
+    "unavailable_probes": [
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "-m",
+          "shared_gdn_cuda.torch.test_fla_schedule_gradients",
+          "--report",
+          "reports/fla_schedule_gradients_unavailable.json"
+        ],
+        "exit_code": 2,
+        "output": "UNAVAILABLE: No module named 'torch'\n"
+      },
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "-m",
+          "shared_gdn_cuda.torch.benchmark_fla_schedule",
+          "--report",
+          "reports/fla_schedule_v2_unavailable.json"
+        ],
+        "exit_code": 2,
+        "output": "UNAVAILABLE: No module named 'torch'\n"
+      },
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "-m",
+          "shared_gdn_cuda.torch.profile_fla_schedule",
+          "--report",
+          "reports/fla_schedule_v2_profile_unavailable.json"
+        ],
+        "exit_code": 2,
+        "output": "{\"status\": \"unavailable\", \"report\": \"reports/fla_schedule_v2_profile_unavailable.json\", \"gpu_executed\": false, \"nvtx_range\": \"gdn_fla_schedule_steady\", \"reason\": \"Required local packages absent; nothing installed or built.\"}\n"
+      },
+      {
+        "command": [
+          "/Library/Developer/CommandLineTools/usr/bin/python3",
+          "-m",
+          "shared_gdn_cuda.torch.fla_schedule_traffic",
+          "collect",
+          "--output-prefix",
+          "/tmp/fla_schedule_v2_probe_unavailable",
+          "--",
+          "--loops",
+          "1"
+        ],
+        "exit_code": 2,
+        "output": "{\"status\": \"unavailable\", \"reason\": \"Nsight Compute is not installed/on PATH; nothing installed.\", \"traffic_measured\": false}\n"
+      }
+    ],
+    "unchanged_schedule_budgets": {
+      "forward": {
+        "atol": 0.02,
+        "rtol": 0.05
+      },
+      "gradient": {
+        "atol": 0.03,
+        "rtol": 0.1
+      }
+    },
+    "primary_gpu_grid": {
+      "length": 8192,
+      "window_size": 2048,
+      "loops": [
+        1,
+        4,
+        16
+      ],
+      "batch_sizes": [
+        1,
+        8
+      ],
+      "checkpoint_modes": [
+        "none",
+        "module"
+      ]
+    },
+    "official_fla_executed": false,
+    "gpu_accuracy_executed": false,
+    "gpu_benchmark_executed": false,
+    "gpu_traffic_measured": false,
+    "source_sha256": {
+      "README.md": "3eaf0d9a871334badbd23f9da731ed0ba639bdee606a09f71e77da0fbcd9abac",
+      "shared_gdn_cuda/torch/FLA_SCHEDULE_EXPERIMENT.md": "dd15cf0e1e511a2a579038152cd26c2dc013473065482cefe2b370ebf71f52ee",
+      "shared_gdn_cuda/torch/FLA_SCHEDULE_PROFILE.md": "a1d2b59f504c99518ae484bdf52a6452380d83b8f5efb6844333fa5471f8bd77",
+      "shared_gdn_cuda/torch/benchmark_fla_schedule.py": "c6ccb958247b0c84a25b1b3012646faab85235addbdf647e49d1e1de3a627dae",
+      "shared_gdn_cuda/torch/fla_reference.py": "afeac8d45d1773a1be817a6dd3ae0410d1b332ee46424e37c8e1dc59c83f4261",
+      "shared_gdn_cuda/torch/fla_schedule.py": "b2f8927e0d7744807e9f584a5f93b10174830fd6137cc8b2d953f53cb7470c64",
+      "shared_gdn_cuda/torch/fla_schedule_experiment.py": "ed918bb995210b124eecacd7174d89bb282a9521865fc39224026ec38ab4b640",
+      "shared_gdn_cuda/torch/fla_schedule_traffic.py": "f829eca70cc793122c6106f38ef238cf65b0e8bf58037caf6f80bf7422de5efe",
+      "shared_gdn_cuda/torch/profile_fla_schedule.py": "753fe138d9cf394badf7b87ead8596a606ccdfaa00815c6094744e5a7ccc5c55",
+      "tests/check_fla_precision_contract.py": "427d5242d050cee0c05879908024f6cf67e299c8f7da980384ec57f955c38db1",
+      "tests/check_fla_schedule.py": "fbc3da18c5a09c9b3c36588a3b04acdde921af8db174809c0b073561cf85b984",
+      "tests/check_fla_schedule_experiment.py": "0212077bbd618af469c4c13eb76a5629988603e5ed79c987d5e4467fdfa63e75",
+      "tests/check_fla_schedule_traffic.py": "7c1d6eaffc0312275c1128d4a513984221ab85d4d6d99860d5cc0f921223be18",
+      "shared_gdn_cuda/torch/fla_schedule_precision.py": "caade0f02c5c10acc222ff455277d47f9e074763bc2507dcc78f4fa9d5712ea4",
+      "shared_gdn_cuda/torch/test_fla_schedule_gradients.py": "c955e796562aed90144d2bc51f6e3eb9b47f600863f942fd17f86af25b39bdcf",
+      "tests/check_fla_schedule_precision.py": "44a66f09b599edc977744bf3bba1e606fb23b5a8f8d15a01d7a5d45f7cfe410b"
+    },
+    "scope": "212 stdlib/fake-runtime tests passed in this local session. BF16 projection rounding witnesses, actual autograd wiring with host doubles, schedule/checkpoint graph, report gates, and synthetic counter parsing only. Actual official FLA BF16 CUDA forward/backward, N8192 W2048 L1/4/16 numerical agreement, timing, GPU memory, and DRAM/L2 counters remain unvalidated pending GPU execution."
   }
 }

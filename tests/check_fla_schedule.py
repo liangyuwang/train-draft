@@ -232,6 +232,30 @@ class ScheduleContracts(unittest.TestCase):
             self.assertNotEqual(x.data[0].grad, 0.)
             self.assertNotEqual(s.data[0].grad, 0.)
 
+    def test_fp32_gradient_policy_reuses_storage_and_rejects_stale_checkpoint_replay(self):
+        x,p,initial=inputs(self.cfg)
+        p.dtype='fp32'
+        storage=Tensor(p.data,p.shape,'bf16')
+        storage.requires_grad=False
+        storage._version=0
+        module,recorder=ToyModule(),CheckpointRecorder()
+        def projected(*args,**kwargs):
+            self.assertEqual(kwargs.pop('gradient_policy'),'fp32')
+            self.assertIs(kwargs.pop('weight_storage'),storage)
+            self.assertIs(args[1],p)
+            return module(*args,**kwargs)
+        with patch.object(scheduling,'_runtime',return_value=Runtime()), \
+             patch.object(scheduling,'fla_loop',side_effect=projected), \
+             patch.object(scheduling,'_checkpoint_api',return_value=(recorder.checkpoint,recorder.context)):
+            scheduling.fla_schedule(x,p,self.cfg,initial,schedule='window_major',window_size=3,
+                checkpoint_mode='module',gradient_policy='fp32',weight_storage=storage)
+            self.assertEqual(len(recorder.calls),self.cfg.loops*3)
+            function,args,_=recorder.calls[0]
+            function(*args)
+            storage._version+=1
+            with self.assertRaisesRegex(RuntimeError,'storage changed'):
+                function(*args)
+
     def test_no_grad_bypasses_checkpoint_import(self):
         *_, record, api_calls = self.run_schedule(self.cfg, schedule="window_major",
             checkpoint_mode="module", grad_enabled=False)

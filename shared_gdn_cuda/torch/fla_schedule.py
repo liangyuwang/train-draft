@@ -96,7 +96,7 @@ def _checkpoint_api():
 
 
 def fla_schedule(x, params, cfg, initial=None, *, schedule="loop_major", window_size=2048,
-                 checkpoint_mode="none", chunk_size=64):
+                 checkpoint_mode="none", chunk_size=64, gradient_policy="bf16", weight_storage=None):
     """Run [T,D] or [B,T,D] through shared full GDN loops, returning (y, cache).
 
     Cache is FP32 [L,S] or [L,B,S], exactly as in ``fla_reference.fla_loop``.
@@ -122,8 +122,13 @@ def fla_schedule(x, params, cfg, initial=None, *, schedule="loop_major", window_
     torch = _runtime()
     if not x.is_cuda or not params.is_cuda or x.device != params.device:
         raise ValueError("FLA schedules require input/parameters on the same CUDA device")
-    if x.dtype not in (torch.float32, torch.bfloat16) or params.dtype != x.dtype:
-        raise ValueError("FLA schedules require matching FP32 or BF16 input/weights")
+    if gradient_policy == 'fp32':
+        if (x.dtype != torch.bfloat16 or params.dtype != torch.float32 or weight_storage is None or
+                weight_storage.dtype != torch.bfloat16 or weight_storage.shape != params.shape or
+                weight_storage.device != x.device or weight_storage.requires_grad):
+            raise ValueError('FP32 gradient policy requires matching FP32 master and fixed BF16 storage')
+    elif gradient_policy != 'bf16' or x.dtype not in (torch.float32,torch.bfloat16) or params.dtype != x.dtype:
+        raise ValueError("FLA schedules require a supported gradient policy and matching storage")
     if params.ndim != 1 or params.numel() != parameter_count(cfg):
         raise ValueError("flat parameter shape does not match configuration")
     batch = x.shape[0] if batched else 1
@@ -143,11 +148,16 @@ def fla_schedule(x, params, cfg, initial=None, *, schedule="loop_major", window_
     if checkpoint_mode == "module" and torch.is_grad_enabled():
         checkpoint, early_stop = _checkpoint_api()
 
+    precision_options = (dict(gradient_policy=gradient_policy,weight_storage=weight_storage)
+                         if gradient_policy == 'fp32' else {})
+    storage_version = weight_storage._version if gradient_policy == 'fp32' else None
     # The replay closure captures immutable configuration only. In particular it
     # never reads the mutable states/windows lists during a backward recompute.
     def one_loop(tokens, shared_params, entry_state):
+        if storage_version is not None and weight_storage._version != storage_version:
+            raise RuntimeError('BF16 shared weight storage changed before execution/checkpoint replay')
         output, last = fla_loop(tokens, shared_params, one_cfg, entry_state.unsqueeze(0),
-                                mode="chunk", chunk_size=chunk_size)
+                                mode="chunk", chunk_size=chunk_size, **precision_options)
         return output, last[0]
 
     def unit(tokens, entry_state):

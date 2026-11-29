@@ -13,7 +13,7 @@ from pathlib import Path
 import re
 import traceback
 
-from .fla_schedule_traffic import RANGE_PREFIX
+from .fla_schedule_traffic import RANGE_PREFIX, workload_role
 
 
 def main(argv=None):
@@ -30,6 +30,8 @@ def main(argv=None):
     parser.add_argument('--value-dim', type=int, default=96)
     parser.add_argument('--conv-size', type=int, default=4)
     parser.add_argument('--window-size', type=int, default=2048)
+    parser.add_argument('--gradient-policy', choices=('fp32','bf16'), default='fp32',
+                        help='common precision for all schedules: FP32 accumulated dW or diagnostic legacy BF16')
     parser.add_argument('--chunk-size', type=int, choices=(16,32,64), default=64)
     parser.add_argument('--warmup', type=int, default=3)
     parser.add_argument('--seed', type=int, default=2027)
@@ -45,23 +47,25 @@ def main(argv=None):
     from shared_gdn.core import Config
     from .fla_schedule import schedule_plan
     from .fla_schedule_experiment import (make_workload, prepare_phase, source_identity,
-                                         workload_metadata, runtime_metadata, configure_runtime, write_report)
+                                         workload_metadata, runtime_metadata, configure_runtime, configure_precision, write_report)
     cfg = Config(args.dim,args.heads,args.key_dim,args.value_dim,args.loops,args.conv_size)
     range_name = RANGE_PREFIX + ('_'+args.run_id if args.run_id else '')
-    result = {'schema_version': 1, 'status': 'starting', 'gpu_executed': False,
+    workload_description = workload_metadata(cfg,args.batch_size,args.length,args.seed,args.window_size,args.chunk_size,
+                                             gradient_policy=args.gradient_policy)
+    result = {'schema_version': 2, 'status': 'starting', 'gpu_executed': False,
               'run_id': args.run_id, 'nvtx_range': range_name, 'steady_samples': 0,
               'schedule': args.schedule, 'checkpoint': args.checkpoint, 'phase': args.phase,
               'effective_checkpoint': 'none' if args.phase == 'prefill' else args.checkpoint,
               'accuracy_status': 'not_evaluated_by_profiler; match identity to a passing benchmark row',
               'arguments': {key: str(value) if isinstance(value,Path) else value for key,value in vars(args).items()},
-              'workload': workload_metadata(cfg,args.batch_size,args.length,args.seed,args.window_size,args.chunk_size),
+              'workload': workload_description, **workload_role(workload_description),
               'source_identity': source_identity(),
               'plan': schedule_plan(cfg,args.length,args.window_size,args.schedule,args.checkpoint,chunk_size=args.chunk_size),
               'contract': {'counter_scope': 'one warmed phase; setup, warmup, and backward graph preparation excluded',
                            'backward': 'checkpoint recomputation is inside backward range; fresh forward graph is outside',
-                           'weights': 'same shared BF16 parameter leaf reused by all loops; no native extension',
+                           'weights': 'same shared BF16 forward storage for all loops; gradient policy is explicit in workload/runtime',
                            'state': 'FP32 recurrent/convolution cache; normal PyTorch/FLA autograd across windows',
-                           'gradients': 'official BF16 parameter-leaf gradient semantics; no native FP32 dW claim',
+                           'gradients': 'FP32 per-use projection dW and cross-window/loop accumulation by default; bf16 diagnostic only',
                            'latency': 'use unprofiled benchmark_fla_schedule; no profiler-derived speed result',
                            'storage': 'ordinary CUDA tensors; no guaranteed SRAM/L2 residency or zero-HBM claim'}}
     try:
@@ -81,8 +85,9 @@ def main(argv=None):
                     raise ValueError('This experiment requires a CUDA device')
                 with torch.cuda.device(device):
                     configure_runtime(torch)
-                    result['runtime'] = runtime_metadata(torch,device)
-                    workload = make_workload(torch,cfg,args.batch_size,args.length,args.seed,device)
+                    configure_precision(torch,device,args.gradient_policy)
+                    result['runtime'] = runtime_metadata(torch,device,gradient_policy=args.gradient_policy)
+                    workload = make_workload(torch,cfg,args.batch_size,args.length,args.seed,device,gradient_policy=args.gradient_policy)
                     options = dict(schedule=args.schedule,window_size=args.window_size,
                                    checkpoint_mode=args.checkpoint,chunk_size=args.chunk_size,phase=args.phase)
                     for _ in range(args.warmup):

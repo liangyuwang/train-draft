@@ -232,10 +232,39 @@ def _run_checked(argv):
 
 
 
+def workload_role(workload):
+    """Classify order effects without confusing a one-window control with evidence."""
+    length, window = workload.get("length"), workload.get("window_size")
+    count = (length + window - 1) // window if length and window else None
+    loops = workload.get("config", {}).get("loops")
+    degenerate = count is None or count <= 1 or loops is None or loops <= 1
+    return {"case_role": "unknown" if count is None else
+            "single_window_control" if count <= 1 else "multi_window_experiment",
+            "window_count": count, "order_effect_degenerate": degenerate,
+            "schedule_order_evidence_eligible": not degenerate}
+
+
+def _benchmark_measurement(row):
+    keys = ("host_ms_median", "host_ms_min", "host_ms_max", "event_ms_median",
+            "resident_allocated_bytes", "resident_reserved_bytes", "peak_allocated_bytes",
+            "peak_reserved_bytes", "incremental_peak_allocated_bytes", "accuracy_scope",
+            "accuracy_passed", "full_vjp_passed", "timing_classification")
+    return {key: row.get(key) for key in keys}
+
+
 def benchmark_profile_jobs(report, *, loops=None, phases=None, schedules=None):
-    """Plan only measured accuracy-qualified rows, preserving the full identity."""
+    """Plan qualified rows and retain every selected missing/failed row explicitly.
+
+    A case that failed before producing any result is not silently dropped. It
+    cannot supply counters, and prevents the selected sweep being called complete.
+    """
     if report.get("experiment") != "same_official_fla_bf16_shared_weight_schedule":
         raise TrafficError("Not an official-FLA scheduling benchmark report")
+    status = report.get("status")
+    if status is not None and status not in ("passed", "failed"):
+        raise TrafficError("Benchmark must be finished (passed or failed), not " + str(status))
+    if report.get("schema_version", 1) >= 2 and status not in ("passed", "failed"):
+        raise TrafficError("Schema 2 benchmark is missing its finished status; partial reports cannot establish coverage")
     if not report.get("source") or not report.get("runtime"):
         raise TrafficError("Benchmark report lacks source/runtime identity (possibly unavailable)")
     jobs, skipped = [], []
@@ -243,7 +272,13 @@ def benchmark_profile_jobs(report, *, loops=None, phases=None, schedules=None):
         workload = case["workload"]
         if loops is not None and workload["config"]["loops"] not in loops:
             continue
-        for row_index, row in enumerate(case.get("results", [])):
+        if not case.get("results"):
+            skipped.append({"case_index": case_index, "result_index": None,
+                            "workload": workload, **workload_role(workload),
+                            "status": "skipped_case_without_results", "traffic": None,
+                            "reason": case.get("error", "Benchmark produced no phase results")})
+            continue
+        for row_index, row in enumerate(case["results"]):
             if phases is not None and row["phase"] not in phases:
                 continue
             if schedules is not None and row["schedule"] not in schedules:
@@ -251,12 +286,81 @@ def benchmark_profile_jobs(report, *, loops=None, phases=None, schedules=None):
             identity = {"source": report["source"], "runtime": report["runtime"], "workload": workload,
                         "schedule": row["schedule"], "checkpoint_mode": row["checkpoint_mode"], "phase": row["phase"]}
             key = hashlib.sha256(json.dumps(identity, sort_keys=True, allow_nan=False).encode()).hexdigest()
-            job = {"case_index": case_index, "result_index": row_index, "identity": identity, "key": key}
-            if row.get("status") != "measured" or row.get("accuracy_passed") is not True:
-                skipped.append(dict(job, status="skipped_accuracy_or_unmeasured", traffic=None))
+            job = {"case_index": case_index, "result_index": row_index, "identity": identity, "key": key,
+                   **workload_role(workload), "benchmark": _benchmark_measurement(row)}
+            if (row.get("status") != "measured" or row.get("accuracy_passed") is not True
+                    or row.get("measurement_complete") is False):
+                skipped.append(dict(job, status="skipped_accuracy_or_unmeasured", traffic=None,
+                                    reason=row.get("error", row.get("status", "accuracy not qualified"))))
             else:
                 jobs.append(job)
     return jobs, skipped
+
+
+def sweep_comparisons(rows):
+    """Join qualified unprofiled latency/capacity with independently measured traffic.
+
+    Rows only become measured after exact source/runtime/workload matching. Ratios
+    remain null when either side is absent; zero traffic denominator stays null.
+    The matched one-window or one-loop comparison is explicitly a control.
+    """
+    index = {(r["case_index"], r["identity"]["schedule"], r["identity"]["checkpoint_mode"],
+              r["identity"]["phase"]): r for r in rows if "identity" in r}
+    result = []
+    def ratio(a, b):
+        return a / b if isinstance(a, (int, float)) and isinstance(b, (int, float)) and b > 0 else None
+    for (case, schedule, checkpoint, phase), candidate in index.items():
+        if schedule != "window_major":
+            continue
+        for baseline, effect in (("loop_major", "total_windowing_and_order_effect"),
+                                 ("loop_major_windowed", "matched_window_order_effect")):
+            other = index.get((case, baseline, checkpoint, phase))
+            measured = candidate["status"] == "measured" and other is not None and other["status"] == "measured"
+            row = {"case_index": case, "workload": candidate["identity"]["workload"],
+                   **workload_role(candidate["identity"]["workload"]),
+                   "candidate": schedule, "baseline": baseline, "checkpoint_mode": checkpoint,
+                   "phase": phase, "effect": effect, "status": "measured" if measured else "incomplete",
+                   "candidate_key": candidate["key"], "baseline_key": other["key"] if other else None,
+                   "speedup_host": None, "speedup_event": None, "peak_allocated_saving_bytes": None,
+                   "traffic_ratios_baseline_over_candidate": None, "traffic_savings_bytes": None}
+            # L=1 still changes granularity vs full sequence, but not window order.
+            row["comparison_order_effect_degenerate"] = row["order_effect_degenerate"]
+            if measured:
+                a, b = other["benchmark"], candidate["benchmark"]
+                row["speedup_host"] = ratio(a.get("host_ms_median"), b.get("host_ms_median"))
+                row["speedup_event"] = ratio(a.get("event_ms_median"), b.get("event_ms_median"))
+                if a.get("peak_allocated_bytes") is not None and b.get("peak_allocated_bytes") is not None:
+                    row["peak_allocated_saving_bytes"] = a["peak_allocated_bytes"] - b["peak_allocated_bytes"]
+                traffic_fields = ("dram_read_bytes", "dram_write_bytes", "dram_read_write_bytes",
+                                  "l2_read_bytes", "l2_write_bytes", "l2_read_write_bytes")
+                row["traffic_ratios_baseline_over_candidate"] = {key: ratio(other["traffic"][key], candidate["traffic"][key])
+                                                                  for key in traffic_fields}
+                row["traffic_savings_bytes"] = {key: other["traffic"][key] - candidate["traffic"][key] for key in traffic_fields}
+                row["traffic_note"] = "Independent warmed Nsight replay; do not interpret as identical cache states to latency samples"
+            result.append(row)
+    return result
+
+
+def sweep_coverage(rows, *, require_primary=False):
+    """Expose skipped primary measurements, including failed cases without rows."""
+    def workload(row):
+        return row.get("identity", {}).get("workload", row.get("workload", {}))
+    primary = [r for r in rows if workload(r).get("length") == 8192 and workload(r).get("window_size") == 2048]
+    measured = [r for r in rows if r.get("status") == "measured"]
+    skipped = [r for r in rows if r.get("status") != "measured"]
+    primary_loops = sorted({workload(r).get("config", {}).get("loops") for r in primary})
+    primary_measured_loops = sorted({workload(r).get("config", {}).get("loops") for r in primary if r.get("status") == "measured"})
+    missing = [n for n in (1, 4, 16) if n not in primary_measured_loops]
+    primary_failed = [r for r in primary if r.get("status") != "measured"]
+    primary_complete = not missing and not primary_failed
+    return {"selected_rows": len(rows), "measured_rows": len(measured), "unmeasured_rows": len(skipped),
+            "selected_grid_complete": bool(rows) and not skipped,
+            "primary_definition": "N=8192,W=2048,loops=1/4/16; every selected phase/schedule/checkpoint must be measured",
+            "primary_loop_counts_present": primary_loops, "primary_loop_counts_measured": primary_measured_loops,
+            "primary_loop_counts_missing_measurement": missing,
+            "primary_unmeasured_rows": len(primary_failed), "primary_complete": primary_complete,
+            "require_primary": require_primary,
+            "passed": bool(rows) and not skipped and (primary_complete or not require_primary)}
 
 
 def validate_profile_identity(profile, job):
@@ -280,7 +384,7 @@ def _sweep(args):
     if summary_path.exists():
         raise TrafficError("traffic_summary.json already exists; use a new output directory")
     output_dir.mkdir(parents=True, exist_ok=True)
-    summary = {"schema_version": 1, "status": "running", "benchmark_report": str(args.benchmark_report.resolve()),
+    summary = {"schema_version": 2, "status": "running", "benchmark_report": str(args.benchmark_report.resolve()),
                "benchmark_sha256": _sha(args.benchmark_report), "rows": skipped, "selected_jobs": len(jobs),
                "contract": "Counters attach only after full source/runtime/workload/schedule/phase/checkpoint identity match; no inferred traffic"}
     _write_json(summary_path, summary)
@@ -298,7 +402,8 @@ def _sweep(args):
                  workload["window_size"], identity["schedule"], identity["checkpoint_mode"], identity["phase"], job["key"][:12])
         prefix = output_dir / name
         profile_args = ["--schedule", identity["schedule"], "--checkpoint", identity["checkpoint_mode"],
-                        "--phase", identity["phase"], "--warmup", str(warmup)]
+                        "--phase", identity["phase"], "--warmup", str(warmup),
+                        "--gradient-policy", workload.get("gradient_policy", "bf16")]
         for option, value in (("loops", cfg["loops"]), ("dim", cfg["dim"]), ("heads", cfg["heads"]),
                               ("key-dim", cfg["key_dim"]), ("value-dim", cfg["value_dim"]), ("conv-size", cfg["conv_size"]),
                               ("batch-size", workload["batch_size"]), ("length", workload["length"]),
@@ -325,13 +430,16 @@ def _sweep(args):
             except (TrafficError, OSError, ValueError, KeyError) as exc:
                 row.update(status="failed_identity_or_import", reason=str(exc))
         summary["rows"].append(row)
+        summary["comparisons"] = sweep_comparisons(summary["rows"])
+        summary["coverage"] = sweep_coverage(summary["rows"], require_primary=getattr(args, "require_primary", False))
         _write_json(summary_path, summary)
-    failures = [row for row in summary["rows"] if row["status"] not in ("measured", "skipped_accuracy_or_unmeasured")]
-    summary["status"] = "incomplete" if failures else "complete" if jobs else "no_qualified_cases"
-    summary["measured_cases"] = sum(row["status"] == "measured" for row in summary["rows"])
+    summary["comparisons"] = sweep_comparisons(summary["rows"])
+    summary["coverage"] = sweep_coverage(summary["rows"], require_primary=getattr(args, "require_primary", False))
+    summary["status"] = "complete" if summary["coverage"]["passed"] else "incomplete"
+    summary["measured_cases"] = summary["coverage"]["measured_rows"]
     _write_json(summary_path, summary)
     print(json.dumps({"status": summary["status"], "report": str(summary_path), "measured_cases": summary["measured_cases"]}))
-    return 1 if failures else 0
+    return 0 if summary["coverage"]["passed"] else 1
 
 
 def main(argv=None):
@@ -349,6 +457,7 @@ def main(argv=None):
     sweep.add_argument("--output-dir", type=Path, required=True)
     sweep.add_argument("--ncu", default="ncu")
     sweep.add_argument("--warmup", type=int)
+    sweep.add_argument("--require-primary", action="store_true", help="require measured N=8192,W=2048 rows for all loops=1/4/16; controls alone cannot pass")
     sweep.add_argument("--loops", type=int, nargs="+")
     sweep.add_argument("--phases", choices=("prefill", "backward", "forward_backward"), nargs="+")
     sweep.add_argument("--schedules", choices=("loop_major", "loop_major_windowed", "window_major"), nargs="+")

@@ -1,9 +1,9 @@
 """Shared workload/phase contract for the FLA-only scheduling experiment.
 
 No torch/FLA import at module import time, native extension, or automatic install.
-A workload owns one BF16 parameter leaf, reused by every schedule and loop.
-This intentionally uses official PyTorch/FLA autograd, including BF16 leaf dW;
-it does not claim the native backend's FP32 parameter-gradient accumulation.
+A workload owns one BF16 forward weight buffer and a matching FP32 master leaf.
+The default uses FP32 local dW and FP32 shared accumulation for EVERY control.
+The legacy BF16-gradient policy remains explicit for diagnosing the old error.
 """
 from __future__ import annotations
 
@@ -17,15 +17,19 @@ import time
 from shared_gdn.core import make_parameters
 from .fla_reference import parameter_shapes, parameter_count, state_size
 from .fla_schedule import fla_schedule
+from .fla_reference import fla_loop
+from .fla_schedule_precision import configure_precision, precision_metadata, GRADIENT_POLICIES
 
 PHASES = ('prefill', 'backward', 'forward_backward')
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 def source_identity():
     root = Path(__file__).resolve().parents[2]
     names = ('shared_gdn/core.py', 'shared_gdn_cuda/torch/fla_reference.py',
              'shared_gdn_cuda/torch/fla_schedule.py',
+             'shared_gdn_cuda/torch/fla_schedule_precision.py',
+             'shared_gdn_cuda/torch/test_fla_schedule_gradients.py',
              'shared_gdn_cuda/torch/fla_schedule_experiment.py',
              'shared_gdn_cuda/torch/accuracy_metrics.py',
              'shared_gdn_cuda/torch/benchmark_fla_schedule.py',
@@ -36,7 +40,7 @@ def source_identity():
         json.dumps(hashes, sort_keys=True).encode()).hexdigest()}
 
 
-def workload_metadata(cfg, batch_size, length, seed, window_size, chunk_size):
+def workload_metadata(cfg, batch_size, length, seed, window_size, chunk_size, *, gradient_policy="fp32"):
     return {'schema_version': SCHEMA_VERSION, 'config': asdict(cfg),
             'batch_size': batch_size, 'length': length, 'seed': seed,
             'window_size': window_size, 'chunk_size': chunk_size,
@@ -46,12 +50,17 @@ def workload_metadata(cfg, batch_size, length, seed, window_size, chunk_size):
             'initial_state_bytes': cfg.loops*batch_size*state_size(cfg)*4,
             'hidden_bytes': batch_size*length*cfg.dim*2,
             'data_generation': 'independent CPU generators; x=randn/4; initial=randn/100; dy,dstate=unit-RMS randn (unscaled)',
-            'shared_parameter_gradient_dtype': 'bfloat16 (official autograd leaf contract)',
+            'gradient_policy': gradient_policy,
+            'shared_parameter_gradient_dtype': 'float32' if gradient_policy=='fp32' else 'bfloat16 (legacy autograd leaf)',
+            'master_parameter_bytes': parameter_count(cfg)*4 if gradient_policy=='fp32' else 0,
+            'projection_dweight_dtype': 'float32' if gradient_policy=='fp32' else 'bfloat16',
             'state_gradient_dtype': 'float32', 'weight_copies_per_workload': 1}
 
 
-def make_workload(torch, cfg, batch_size, length, seed, device):
+def make_workload(torch, cfg, batch_size, length, seed, device, *, gradient_policy="fp32"):
     """Same x/W for every loop count; no candidate-specific/random loss scaling."""
+    if gradient_policy not in GRADIENT_POLICIES:
+        raise ValueError('unknown gradient policy')
     if batch_size < 1 or length < 1:
         raise ValueError('batch_size and length must be positive')
     def normal(shape, offset, dtype, scale=1.):
@@ -60,13 +69,41 @@ def make_workload(torch, cfg, batch_size, length, seed, device):
             device=device, dtype=dtype)
     weights = make_parameters(cfg, seed=seed)
     flat = [value for name in parameter_shapes(cfg) for value in weights[name]]
+    storage = torch.tensor(flat, device=device, dtype=torch.bfloat16)
+    params = (storage.float() if gradient_policy=='fp32' else storage).requires_grad_(True)
+    storage = storage.detach()
     return {
+        'gradient_policy': gradient_policy, 'weight_storage': storage,
+        'parameter_versions': (params._version,storage._version),
         'x': normal((batch_size,length,cfg.dim), 11, torch.bfloat16, .25).requires_grad_(True),
-        'params': torch.tensor(flat, device=device, dtype=torch.bfloat16).requires_grad_(True),
+        'params': params,
         'initial': normal((cfg.loops,batch_size,state_size(cfg)), 23, torch.float32, .01).requires_grad_(True),
         'dy': normal((batch_size,length,cfg.dim), 37, torch.bfloat16),
         'dstate': normal((cfg.loops,batch_size,state_size(cfg)), 41, torch.float32),
     }
+
+
+def _precision_options(workload):
+    policy = workload.get('gradient_policy','bf16')
+    if policy == 'bf16':
+        return {}
+    params,storage = workload['params'],workload['weight_storage']
+    if workload['parameter_versions'] != (params._version,storage._version):
+        raise RuntimeError('Shared master/storage changed; recreate the workload after a parameter update')
+    return dict(gradient_policy=policy,weight_storage=storage)
+
+
+def reference_forward(torch, workload, cfg, chunk_size):
+    """Full-sequence reference with precisely the same gradient arithmetic."""
+    return fla_loop(workload['x'],workload['params'],cfg,workload['initial'],
+                    mode='chunk',chunk_size=chunk_size,**_precision_options(workload))
+
+
+def schedule_forward(torch, workload, cfg, *, schedule, window_size, checkpoint_mode, chunk_size):
+    return fla_schedule(workload['x'],workload['params'],cfg,workload['initial'],
+                        schedule=schedule,window_size=window_size,
+                        checkpoint_mode=checkpoint_mode,chunk_size=chunk_size,
+                        **_precision_options(workload))
 
 
 def prepare_phase(torch, workload, cfg, *, schedule, window_size,
@@ -81,9 +118,9 @@ def prepare_phase(torch, workload, cfg, *, schedule, window_size,
         raise ValueError('unknown phase: '+str(phase))
     x, params, initial = (workload[k] for k in ('x','params','initial'))
     def forward():
-        return fla_schedule(x, params, cfg, initial, schedule=schedule,
-                            window_size=window_size, checkpoint_mode=checkpoint_mode,
-                            chunk_size=chunk_size)
+        return schedule_forward(torch,workload,cfg,schedule=schedule,
+                                window_size=window_size,checkpoint_mode=checkpoint_mode,
+                                chunk_size=chunk_size)
     def backward(outputs):
         return torch.autograd.grad(outputs, (x,params,initial),
                                    (workload['dy'],workload['dstate']))
@@ -143,9 +180,11 @@ def configure_runtime(torch):
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     torch.set_float32_matmul_precision('highest')
+    if hasattr(torch.backends.cuda.matmul,'allow_bf16_reduced_precision_reduction'):
+        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
 
 
-def runtime_metadata(torch, device):
+def runtime_metadata(torch, device, gradient_policy="fp32"):
     from .fla_reference import fla_metadata
     props = torch.cuda.get_device_properties(device)
     return {'python': platform.python_version(), 'torch': torch.__version__,
@@ -158,7 +197,9 @@ def runtime_metadata(torch, device):
             'tf32_cudnn_allowed': bool(torch.backends.cudnn.allow_tf32),
             'float32_matmul_precision': torch.get_float32_matmul_precision(),
             'bf16_reduced_precision_reduction': getattr(torch.backends.cuda.matmul, 'allow_bf16_reduced_precision_reduction', None),
-            'precision_policy': 'unchanged official FLA BF16; same PyTorch backend flags for all schedules'}
+            'gradient_policy': precision_metadata(torch,device,gradient_policy),
+            'fla_metadata_scope': 'installed core provenance plus legacy baseline contract; selected shell gradient policy is recorded separately',
+            'precision_policy': 'official FLA BF16 core; shared shell gradient policy and backend identical across schedules'}
 
 
 def write_report(path, report):

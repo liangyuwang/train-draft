@@ -123,6 +123,15 @@ class PrecisionContractTest(unittest.TestCase):
             self.assertEqual(y.shape, shape)
             self.assertEqual(self.calls[0][0], label)
 
+    def test_fp32_decode_preserves_existing_dispatch(self):
+        for shape,label in (((5,4),'legacy'),((1,5,4),'legacy'),((3,5,4),'batch')):
+            self.calls.clear()
+            y,state=self.execute('float32',shape,mode='decode')
+            self.assertEqual(y.shape,shape)
+            self.assertEqual(len(self.calls),5)
+            self.assertTrue(all(row[0]==label and row[1] is self.recurrent and row[-1]
+                                for row in self.calls))
+
     def test_empty_inputs_do_not_call_operator(self):
         for shape in ((0, 4), (3, 0, 4), (0, 7, 4)):
             y, state = self.execute('bfloat16', shape)

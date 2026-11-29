@@ -19,6 +19,7 @@ sys.path.insert(0,str(ROOT))
 from shared_gdn_cuda.torch.fla_schedule_traffic import (
     RANGE_PREFIX, REQUIRED_METRICS, TrafficError, build_ncu_command,
     discover_metrics, import_collection, parse_ncu_csv, benchmark_profile_jobs, validate_profile_identity, _sweep,
+    workload_role, sweep_comparisons, sweep_coverage,
 )
 
 HEADER = ('ID','Process ID','Kernel Name','Context','Stream','Device','Metric Name','Metric Unit','Metric Value')
@@ -158,6 +159,27 @@ class CounterParserTests(unittest.TestCase):
         self.assertFalse(skipped)
         self.assertEqual(jobs[0]['identity']['checkpoint_mode'],'module')
 
+    def test_unfinished_benchmark_cannot_claim_primary_coverage(self):
+        report = {'experiment':'same_official_fla_bf16_shared_weight_schedule','schema_version':2,
+                  'source':{'sha256':'abc'},'runtime':{'device':'cuda:0'},'cases':[
+                      {'workload':{'config':{'loops':n},'length':8192,'window_size':2048},
+                       'results':[{'schedule':'window_major','checkpoint_mode':'module','phase':'backward',
+                                   'status':'measured','accuracy_passed':True}]} for n in (1,4,16)]}
+        for status in ('running','unavailable','starting',None):
+            with self.subTest(status=status),self.assertRaisesRegex(TrafficError,'finished'):
+                benchmark_profile_jobs(dict(report,status=status))
+        for status in ('passed','failed'):
+            jobs,skipped=benchmark_profile_jobs(dict(report,status=status))
+            self.assertEqual(len(jobs),3)
+            self.assertFalse(skipped)
+        # Even an inconsistent measured label cannot hide a partial timing run.
+        report['status']='failed'
+        report['cases'][0]['results'][0]['measurement_complete']=False
+        jobs,skipped=benchmark_profile_jobs(report)
+        self.assertEqual(len(jobs),2)
+        self.assertEqual(len(skipped),1)
+        self.assertIsNone(skipped[0]['traffic'])
+
     def test_profile_join_checks_full_identity(self):
         identity = {'source':{'sha256':'abc'},'runtime':{'device':'cuda:0','fla':'same'},
                     'workload':{'config':{'loops':4},'seed':2027},'schedule':'window_major',
@@ -194,6 +216,73 @@ class CounterParserTests(unittest.TestCase):
             self.assertEqual(result['rows'][0]['status'],'unavailable')
             self.assertIsNone(result['rows'][0]['traffic'])
             self.assertEqual(result['measured_cases'],0)
+
+    def test_single_window_is_control_for_all_loop_counts(self):
+        for loops in (1,4,16):
+            role = workload_role({'config':{'loops':loops},'length':2048,'window_size':2048})
+            self.assertEqual(role['case_role'],'single_window_control')
+            self.assertTrue(role['order_effect_degenerate'])
+            self.assertFalse(role['schedule_order_evidence_eligible'])
+        role = workload_role({'config':{'loops':1},'length':8192,'window_size':2048})
+        self.assertEqual(role['case_role'],'multi_window_experiment')
+        self.assertTrue(role['order_effect_degenerate'])
+        self.assertTrue(workload_role({'config':{'loops':4},'length':8192,'window_size':2048})['schedule_order_evidence_eligible'])
+
+    def test_failed_case_without_results_is_retained(self):
+        report = {'experiment':'same_official_fla_bf16_shared_weight_schedule',
+                  'source':{'sha256':'abc'},'runtime':{'device':'cuda:0'},'cases':[
+                      {'workload':{'config':{'loops':16},'length':8192,'window_size':2048},
+                       'status':'failed','error':'accuracy failed before timings'}]}
+        jobs, skipped = benchmark_profile_jobs(report)
+        self.assertFalse(jobs)
+        self.assertEqual(skipped[0]['status'],'skipped_case_without_results')
+        self.assertIsNone(skipped[0]['traffic'])
+        self.assertFalse(sweep_coverage(skipped)['passed'])
+
+    def test_selected_accuracy_skips_prevent_complete_sweep(self):
+        workload = {'config':{'loops':4},'length':8192,'window_size':2048}
+        rows = [{'identity':{'workload':workload},'status':'measured'},
+                {'identity':{'workload':workload},'status':'skipped_accuracy_or_unmeasured'}]
+        coverage = sweep_coverage(rows)
+        self.assertEqual(coverage['measured_rows'],1)
+        self.assertEqual(coverage['unmeasured_rows'],1)
+        self.assertFalse(coverage['selected_grid_complete'])
+        self.assertFalse(coverage['passed'])
+
+    def test_primary_coverage_requires_all_requested_loop_counts(self):
+        def row(loops,length=8192):
+            return {'identity':{'workload':{'config':{'loops':loops},'length':length,'window_size':2048}},'status':'measured'}
+        self.assertFalse(sweep_coverage([row(n,2048) for n in (1,4,16)],require_primary=True)['passed'])
+        coverage=sweep_coverage([row(n) for n in (1,4)],require_primary=True)
+        self.assertEqual(coverage['primary_loop_counts_missing_measurement'],[16])
+        self.assertFalse(coverage['passed'])
+        self.assertTrue(sweep_coverage([row(n) for n in (1,4,16)],require_primary=True)['passed'])
+        self.assertFalse(sweep_coverage([])['passed'])
+
+    def test_joined_comparisons_use_unprofiled_times_and_real_counter_fields(self):
+        workload = {'config':{'loops':4},'length':8192,'window_size':2048}
+        def row(schedule,host,peak,factor):
+            return {'case_index':0,'key':schedule,'identity':{'workload':workload,'schedule':schedule,
+                    'checkpoint_mode':'module','phase':'backward'},'status':'measured',
+                    'benchmark':{'host_ms_median':host,'event_ms_median':host*.9,'peak_allocated_bytes':peak},
+                    'traffic':{key:factor*(i+1) for i,key in enumerate(('dram_read_bytes','dram_write_bytes',
+                         'dram_read_write_bytes','l2_read_bytes','l2_write_bytes','l2_read_write_bytes'))}}
+        rows=[row('loop_major',20,1000,100),row('loop_major_windowed',15,800,80),row('window_major',10,500,50)]
+        comparisons=sweep_comparisons(rows)
+        total,matched=comparisons
+        self.assertEqual(total['speedup_host'],2)
+        self.assertEqual(total['peak_allocated_saving_bytes'],500)
+        self.assertEqual(total['traffic_ratios_baseline_over_candidate']['dram_read_bytes'],2)
+        self.assertEqual(matched['speedup_host'],1.5)
+        self.assertTrue(matched['schedule_order_evidence_eligible'])
+        # The same counters with only one window are a control, never order evidence.
+        workload['length']=2048
+        self.assertFalse(sweep_comparisons(rows)[1]['schedule_order_evidence_eligible'])
+        rows[0]['status']='unavailable'; rows[0]['traffic']=None
+        failed=sweep_comparisons(rows)[0]
+        self.assertEqual(failed['status'],'incomplete')
+        self.assertIsNone(failed['speedup_host'])
+        self.assertIsNone(failed['traffic_ratios_baseline_over_candidate'])
 
     def test_cli_help_does_not_require_torch_or_ncu(self):
         for module in ('profile_fla_schedule','fla_schedule_traffic'):

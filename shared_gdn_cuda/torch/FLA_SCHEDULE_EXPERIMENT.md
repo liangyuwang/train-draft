@@ -17,26 +17,46 @@
 - `total_windowing_and_order_effect`：`loop_major / window_major`，包含计算块大小、checkpoint 粒度和顺序的共同影响。
 - `matched_window_order_effect`：`loop_major_windowed / window_major`，调用数量、形状及 checkpoint 单元相同，隔离执行顺序的影响。
 
-loops=1 时两个窗口组是同一计算顺序，输出、状态及梯度要求精确相等；此时测速的差异应作为噪声检查。若只有第一个比值改善，不能把收益全部归于跨 loop 复用。即使总访存下降，也不能仅凭总量判断下降全部来自权重：activation/state 的复用同时发生。
+**N≤W 时，不论 loops 是 1、4 还是 16，两个窗口组都是同一执行顺序；loops=1 时也没有跨 loop 顺序变化。** 这些配置标记为退化对照，输出、状态及梯度要求精确相等，不能据此判断真正多窗口的收益。默认先测 N=8192、W=2048、loops=1/4/16，再测 N=2048 单窗口对照。若只有第一个比值改善，不能把收益全部归于跨 loop 复用。即使总访存下降，也不能仅凭总量判断下降全部来自权重：activation/state 的复用同时发生。
 
 ## 精度与 checkpoint 合同
 
-本实验的 BF16 数值合同完全沿用官方 FLA 对照：输入、权重、输出为 BF16，recurrent/conv cache 为 FP32，普通 PyTorch autograd 的参数 leaf 梯度为 BF16。**它不混入原生实现的 FP32 共享 dW 累加，也不修改原生实现的 FP32 state/dW 合同。** 两组使用同一个参数对象；不会每轮复制或重新随机初始化权重。
+本版修复两个由代码明确确认的低精度累加问题：旧版每个投影的 dW 先舍入到 BF16，然后各窗口/loop 的贡献又在 BF16 leaf 中累加。切窗口改变了舍入次数和顺序；不能把最后的结果转成 FP32 就当作修复。
+
+默认 `--gradient-policy fp32` 在**所有组及完整序列参考**中统一使用：
+
+- 输入、输出、前向投影权重、FLA 核心 Q/K/V 仍为 BF16；官方 FLA chunk 核心没有替换。
+- 一份 BF16 前向权重存储和一份由该存储提升得到的 FP32 master leaf；各轮复用同一存储，绝不每轮转换整份权重。
+- 投影 custom backward 直接产生 FP32 dW，再由 FP32 master 汇总所有窗口/loop 的梯度。归一化、卷积、标量门控参数也在 FP32 中接收并累加梯度。
+- recurrent/conv cache 与其梯度保持 FP32；激活及 dX 的既有 BF16 边界保留。
+- 在运行前探测现有 PyTorch 是否支持 [`torch.mm(BF16, BF16, out_dtype=torch.float32)`](https://docs.pytorch.org/docs/stable/generated/torch.mm.html)；不支持时明确记录 `fp32_gemm_fallback`。fallback 的转换与 FP32 GEMM 开销仍计入反向测速，不能把它说成 Tensor Core 速度。探针算错或 OOM 会失败，不静默换路线。实验统一禁用 PyTorch BF16 reduced-precision reduction，实际 flags 记录在报告中。
+
+此修复改变的是所有组共同的反向计算精度，不改变 GDN 公式、前向量化位置或模型结构。原生 CUDA 实现保持不变。`--gradient-policy bf16` 保留旧累加路径作显式诊断；两种 policy 的结果不能冒充仅调度不同的 A/B。FP32 master 额外占用 `4×parameter_count` 字节，已纳入容量报告；不能称为零额外存储。master 和 BF16 buffer 在实验期间不可变，更新任一 tensor 后必须重建 workload，不能使用过期的 BF16 副本。
+
+标准库回归用例能复现这两种误差：窗口贡献 `[256,1,-256,1]` 的 BF16 顺序累加得到 1，FP32 得到 2；贡献 `[256.75,-256,0,0]` 若每块先舍入 BF16，即使后续 FP32 累加仍得到 0，保留 FP32 局部 dW 才得到 0.75。这证明了修复针对的具体机制，**不等于已经证明真实 GPU 上全部误差都来自它**。
 
 `none` 保存普通 autograd 所需中间结果。`module` 对每个完整 module 单元使用非重入 checkpoint，明确 `use_reentrant=False`，并通过 `set_checkpoint_early_stop(False)` 要求整单元重放。两个窗口组的 checkpoint 边界完全相同；整序列组的单元为整序列，这一粒度区别会写入报告。FLA 内部自带的重算同样保留在所有组中。[PyTorch checkpoint 文档](https://docs.pytorch.org/docs/stable/checkpoint.html) 描述了非重入和 early-stop 的差异。
 
-每个 case 在测速前使用相同的非零 initial cache、输出 cotangent 和最终 cache cotangent，对比：output、完整 final cache、dX、共享 dW、dInitial。参考是直接逐 loop 的 `fla_loop`。checkpoint 还与同调度的无 checkpoint 结果比较；两个窗口顺序彼此比较。这些验证不依赖 CLI 选项顺序，即使只选择 `window_major`，也会构造必要的参考。
+每个 case 在测速前使用相同的非零 initial cache、输出 cotangent 和最终 cache cotangent，对比：output、完整 final cache、dX、共享 dW、dInitial。参考是采用相同 FP32 dW 策略、直接逐 loop 的 `fla_loop`。独立诊断另外检查修复前后 forward/cache 精确相等、投影 dW 对 FP64 点积，以及 FLA 核心窗口边界的所有 VJP，避免仅更换参考就宣称问题解决。checkpoint 还与同调度的无 checkpoint 结果比较；两个窗口顺序彼此比较。这些验证不依赖 CLI 选项顺序，即使只选择 `window_major`，也会构造必要的参考。
 
-固定 schedule agreement 预算为 output/cache `atol=.02, rtol=.05`，梯度 `atol=.03, rtol=.10`；不随 B/N/loops 膨胀，不根据本次误差校准。它们检验调度一致性，不是 FP64 真值精度认证。浮点归约或参数梯度累加顺序可能导致不一致；失败位置、relative L2、逐元素误差及失败参数组都会保留。默认失败候选不测速，继续其它 case，最终退出 1。`--diagnostic-timing` 可显式收集有限但未通过的候选时间，仍退出 1，仍不输出合格加速比；它不会放宽门槛。
+固定 schedule agreement 预算为 output/cache `atol=.02, rtol=.05`，梯度 `atol=.03, rtol=.10`；不随 B/N/loops 膨胀，不根据本次误差校准。它们检验调度一致性，不是 FP64 真值精度认证。浮点归约或参数梯度累加顺序可能导致不一致；失败位置、relative L2、逐元素误差及每个参数组都会保留。有限的梯度数值不一致不会掩盖独立通过的 prefill，但 backward/完整训练仍跳过（若验收执行本身抛出异常，则 case 明确失败），整个 case 仍失败并退出 1。单个测速任务失败也不会丢弃其它已经完成的结果；不完整的重复采样不进入合格比值。`--diagnostic-timing` 可显式收集有限但未通过的候选时间，仍退出 1，仍不输出合格加速比；它不会放宽门槛。
 
 ## 在 GPU 上运行
 
-从仓库根目录运行；使用已经安装好的 torch/FLA 环境，必要时沿用已有的 `PYTHONPATH`。**不用 build 原生扩展。**
+从仓库根目录运行；使用已经安装好的 torch/FLA 环境，必要时沿用已有的 `PYTHONPATH`。**不用 build 原生扩展，也不需要改容差。** 先跑三层梯度诊断：
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python3 -m shared_gdn_cuda.torch.test_fla_schedule_gradients \
+  --length 8192 --window-size 2048 --loops 1 4 16 --batch-sizes 1 8 \
+  --report reports/fla_schedule_gradients.json
+```
+
+报告按 projection/core/full 区分失败阶段。旧 BF16 梯度只作诊断，不要求它通过；修复后的投影、核心边界和完整模块仍必须通过固定门槛。该诊断不输出速度。然后测速：
 
 ```bash
 PYTHONDONTWRITEBYTECODE=1 python3 -m shared_gdn_cuda.torch.benchmark_fla_schedule \
-  --loops 1 4 16 --batch-sizes 1 8 --lengths 2048 8192 \
-  --window-sizes 2048 --checkpoint-modes none module \
+  --loops 1 4 16 --batch-sizes 1 8 --lengths 8192 2048 \
+  --window-sizes 2048 --checkpoint-modes none module --gradient-policy fp32 \
   --warmup 3 --repeats 10 --report reports/fla_schedule.json
 ```
 
@@ -61,7 +81,15 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m shared_gdn_cuda.torch.benchmark_fla_schedul
 
 显存报告区分 resident allocated、absolute peak allocated、incremental peak allocated 和 reserved。backward 的 absolute peak 包含进入 backward 前已存在的 graph。基础 workload/cotangents 属于共同 resident 开销。PyTorch reserved 受整个 sweep 的 allocator 历史影响，不能独立当作调度所需显存；allocator 统计也不包含所有 CUDA/FLA 外部分配。
 
-报告中的 `traffic` 默认是 **unmeasured/null**；不能把 tensor 大小或显存峰值当作 DRAM 访问量。真实 DRAM read/write 和 L2 read/write 来自已安装 Nsight Compute 的独立采集。可用一个命令按通过验收的 benchmark 行采集完整网格，或先选择小子集；详见 [FLA_SCHEDULE_PROFILE.md](FLA_SCHEDULE_PROFILE.md)。采集会核对工作负载、源码、运行环境并保留原始 counter 文件；缺工具或权限时如实失败，不安装、不填估计数字。
+报告中的 `traffic` 默认是 **unmeasured/null**；不能把 tensor 大小或显存峰值当作 DRAM 访问量。真实 DRAM read/write 和 L2 read/write 来自已安装 Nsight Compute 的独立采集。可用一个命令按通过验收的 benchmark 行采集完整网格，或先选择小子集；详见 [FLA_SCHEDULE_PROFILE.md](FLA_SCHEDULE_PROFILE.md)。采集会核对工作负载、源码、运行环境并保留原始 counter 文件；缺工具或权限时如实失败，不安装、不填估计数字。完整主实验采集命令：
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python3 -m shared_gdn_cuda.torch.fla_schedule_traffic collect-sweep \
+  --benchmark-report reports/fla_schedule.json --output-dir reports/fla_schedule_traffic \
+  --require-primary
+```
+
+`traffic_summary.json` 同时关联未 instrument 的 host/event 速度、显存峰值与真实 DRAM/L2 计数，给出基线/候选比值。`--require-primary` 要求 N=8192、W=2048、loops=1/4/16 的选定项目完成；精度跳过、采集失败、缺失结果不能被单窗口成功覆盖。默认完整 sweep 采集所有选定阶段，可用 `--phases forward_backward` 先检查较小子集。
 
 普通张量和 Python/FLA 调用仍使用 global memory。本实验没有 persistent fused kernel、L2 锁定、零 DRAM 保证或独立 weight-cache hint；它检验这种调度在同一核心上的实际净收益。Nsight 的序列化/replay 也可能改变缓存，必须把计数与未 instrument 的时间结合看。
 
@@ -70,6 +98,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 -m shared_gdn_cuda.torch.benchmark_fla_schedul
 ## 本机验证边界
 
 ```bash
+PYTHONDONTWRITEBYTECODE=1 python3 tests/check_fla_schedule_precision.py
 PYTHONDONTWRITEBYTECODE=1 python3 tests/check_fla_schedule.py
 PYTHONDONTWRITEBYTECODE=1 python3 tests/check_fla_schedule_experiment.py
 PYTHONDONTWRITEBYTECODE=1 python3 tests/check_fla_schedule_traffic.py

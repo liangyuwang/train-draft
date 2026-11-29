@@ -10,9 +10,14 @@ First run the benchmark and check numerical agreement. Match configuration,
 seed, source identity, FLA installation, device, checkpoint mode and schedule
 before comparing profiles. The profiler does not independently validate
 numerical agreement. Both paths use the same official FLA BF16 forward/backward
-core, BF16 parameter leaf and FP32 recurrent/convolution cache. Parameter-leaf
-gradients retain official autograd semantics; this experiment does not claim the
-native backend's FP32 accumulated-parameter-gradient contract.
+core and FP32 recurrent/convolution cache. The common gradient policy is now
+explicit: `fp32` uses the same BF16 forward weights with FP32 per-use projection
+dW and FP32 cross-window/loop accumulation for every schedule; `bf16`
+retains the old BF16 leaf-gradient behavior only as a diagnostic control. The
+selected dW arithmetic implementation (including an explicit FP32 GEMM fallback
+when the installed torch lacks BF16-input/FP32-output matmul) is part of the
+runtime identity. Benchmark and profiler must select exactly the same policy.
+These shell-gradient changes do not replace the official FLA BF16 core.
 
 ## Collect one workload
 
@@ -22,7 +27,7 @@ Nsight Compute:
 ```bash
 PYTHONDONTWRITEBYTECODE=1 python3 -m shared_gdn_cuda.torch.fla_schedule_traffic collect \
   --device-index 0 --output-prefix shared_gdn_cuda/build/fla_schedule_L4_window_bwd \
-  -- --schedule window_major --checkpoint module --phase backward \
+  -- --schedule window_major --checkpoint module --phase backward --gradient-policy fp32 \
   --loops 4 --length 8192 --batch-size 1 --window-size 2048 --chunk-size 64 --warmup 3
 ```
 
@@ -72,8 +77,14 @@ kernel names/counter numbers are accepted. SI prefixes use 1000; IEC prefixes us
 PYTHONDONTWRITEBYTECODE=1 python3 -m shared_gdn_cuda.torch.fla_schedule_traffic collect-sweep \
   --benchmark-report reports/fla_schedule.json \
   --output-dir shared_gdn_cuda/build/fla_schedule_counters \
-  --loops 1 4 16 --phases prefill backward forward_backward
+  --loops 1 4 16 --phases prefill backward forward_backward --require-primary
 ```
+
+The benchmark report must have finished with status `passed` or `failed`.
+A live/interrupted `running` report is rejected, even if the rows written so far
+happen to include all three loop counts: unstarted batch/phase cases would
+otherwise disappear from the coverage claim. A finished `failed` report can
+still supply individually qualified rows while keeping incomplete coverage visible.
 
 The sweep takes exact shapes, weights/input seed, device, window/chunk size,
 loops, schedule and checkpoint mode from each benchmark row. Only measured rows
@@ -89,6 +100,37 @@ must match before any measured totals attach to the row. Unavailable, failed and
 mismatched captures retain `traffic: null` with a reason. A successful timing row
 is never reclassified using fabricated traffic. The summary includes the input
 benchmark digest, per-case report links and the actual collector commands.
+
+## Complete multiwindow reporting
+
+The sweep summary joins **unprofiled** host/event latency and allocator peaks
+from the original benchmark with identity-checked DRAM/L2 measurements. For each
+same-checkpoint/same-phase pair it provides `loop_major / window_major` and
+`loop_major_windowed / window_major` time ratios, peak-allocation savings, and
+separate measured DRAM/L2 ratios and byte savings. Profiling durations are never
+substituted for benchmark times, and allocated bytes never become traffic.
+
+`N=2048,W=2048` is a **single-window control for every loop count**, including
+L=4/16. `N=8192,W=2048,L=1` has four windows but still no loop-order difference
+between the two windowed schedules. Both are labeled degenerate for order-effect
+attribution. Genuine cross-loop/window order evidence requires multiple windows
+and multiple loops. Counter changes alone do not identify whether weights,
+activations, or states caused them.
+
+`--require-primary` requires measured `N=8192,W=2048` rows for loops **1/4/16**;
+all selected phase/schedule/checkpoint rows must complete. The summary includes
+primary-loop coverage, selected and measured row counts, and missing/failed rows.
+An accuracy skip, a partially measured job, or a case that failed before producing
+results makes the selected sweep **incomplete** and returns exit 1. Valid prefill
+rows can still be collected when the same case failed its training-gradient gate,
+but that does not qualify missing backward results. Filters such as
+`--phases prefill` intentionally narrow the coverage claim to those selected rows.
+A single-window-only report cannot pass `--require-primary`.
+
+The gradient budget is not changed by either collector or profiler. Re-run the
+benchmark after any source or arithmetic-policy update; stale reports are rejected
+before profiling. Repeat profiles into distinct output directories to investigate
+counter variance rather than interpreting one replay as exact cache behavior.
 
 ## Scope and replay
 

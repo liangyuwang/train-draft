@@ -6,16 +6,24 @@
 
 ## 同一官方 FLA 核心的调度隔离实验
 
-新增独立实验，不使用原生扩展，也不需要 rebuild。三组使用同一官方 FLA BF16 核心和同一份共享权重，比较 `loop_major`、同窗口粒度的 `loop_major_windowed`、以及 `window_major`；覆盖 loops=1/4/16、普通 autograd/module checkpoint、prefill/backward/完整训练的时间和显存峰值。真实 DRAM/L2 访问由独立 Nsight 采集，不用容量估计代替。
+独立实验不使用原生扩展，无需 rebuild。三组使用同一官方 FLA BF16 核心和同一份共享权重：`loop_major`、同窗口粒度的 `loop_major_windowed`、`window_major`。主实验为 **N=8192、W=2048、loops=1/4/16**；N=2048 单窗口只作退化对照。
+
+本版修复旧实验的 BF16 局部 dW 舍入和 BF16 跨窗口/loop 累加：**三组及参考统一 BF16 forward、FP32 局部 dW 与共享累加**。state/dstate 仍为 FP32；官方 FLA 核心和 GDN 数学不变。FP32 master 的额外存储及旧 PyTorch 的显式 FP32 GEMM fallback 均写入报告，容差未放宽。
 
 ```bash
+python3 -m shared_gdn_cuda.torch.test_fla_schedule_gradients \
+  --length 8192 --window-size 2048 --loops 1 4 16 --batch-sizes 1 8 \
+  --report reports/fla_schedule_gradients.json
 python3 -m shared_gdn_cuda.torch.benchmark_fla_schedule \
-  --loops 1 4 16 --batch-sizes 1 8 --lengths 2048 8192 \
-  --window-sizes 2048 --checkpoint-modes none module \
+  --loops 1 4 16 --batch-sizes 1 8 --lengths 8192 2048 \
+  --window-sizes 2048 --checkpoint-modes none module --gradient-policy fp32 \
   --warmup 3 --repeats 10 --report reports/fla_schedule.json
+python3 -m shared_gdn_cuda.torch.fla_schedule_traffic collect-sweep \
+  --benchmark-report reports/fla_schedule.json --output-dir reports/fla_schedule_traffic \
+  --require-primary
 ```
 
-[实验合同、尾块验证与结果解释](shared_gdn_cuda/torch/FLA_SCHEDULE_EXPERIMENT.md)；[Nsight 流量采集](shared_gdn_cuda/torch/FLA_SCHEDULE_PROFILE.md)。先验证全部输出/cache/VJP；门槛未放宽。此实验沿用官方 BF16 参数 leaf 梯度，原生实现的 FP32 dW 合同保持不变。GPU 结果尚未在本机验证。
+[梯度修复、验证与结果解释](shared_gdn_cuda/torch/FLA_SCHEDULE_EXPERIMENT.md)；[Nsight 流量采集](shared_gdn_cuda/torch/FLA_SCHEDULE_PROFILE.md)。分别检查投影的 FP64 点积参考、FLA 状态边界 VJP 和完整模型；记录 prefill/backward/完整训练时间、显存及独立测得的 DRAM/L2。缺失或失败的多窗口项会显示 incomplete，不能由单窗口对照替代。本机无 GPU/torch/FLA，真实验收仍待 GPU 执行。
 
 ## BF16 吞吐路径与 FLA 相近精度策略（ABI 10）
 

@@ -356,7 +356,7 @@ def _batch_loop(torch, functional, function, x, weights, cfg, initial, chunk_siz
         final.append(torch.cat([last.reshape(b, -1)]+[history.reshape(b, -1) for history in next_history],dim=-1))
     return x, torch.stack(final)
 
-def _mixed_loop(torch, functional, function, x, weights, cfg, initial, chunk_size, decode):
+def _mixed_loop(torch, functional, function, x, weights, cfg, initial, chunk_size, decode, precision=None):
     """Real BF16 FLA, with explicit FP32 scalar work and BF16 tensor boundaries.
 
     The native mixed backend keeps projection results/QKV/readout in FP32.
@@ -364,13 +364,19 @@ def _mixed_loop(torch, functional, function, x, weights, cfg, initial, chunk_siz
     BF16 boundaries are disclosed by fla_precision_contract instead of hidden.
     """
     b, n, h, k, v = x.shape[0], x.shape[1], cfg.heads, cfg.key_dim, cfg.value_dim
+    def project(values, name):
+        if precision is None:
+            return functional.linear(values, weights[name])
+        from .fla_schedule_precision import linear_fp32_dweight
+        storage, backend = precision
+        return linear_fp32_dweight(values, weights[name], storage[name], backend)
     final = []
     for loop in range(cfg.loops):
         recurrent, histories = _batch_state_parts(initial[loop], cfg)
         xf = x.float()
         normalized = xf * torch.rsqrt(xf.square().mean(-1, keepdim=True)+cfg.norm_epsilon) * weights["in_norm"].float()
         operands = normalized.to(torch.bfloat16)
-        raw = [functional.linear(operands, weights[name]).float() for name in ("q", "k", "v")]
+        raw = [project(operands, name).float() for name in ("q", "k", "v")]
         projected, next_history = [], []
         for values, history, name in zip(raw, histories, ("conv_q", "conv_k", "conv_v")):
             convolved, following = _batch_shortconv(torch, functional, values, history, weights[name].float())
@@ -380,23 +386,30 @@ def _mixed_loop(torch, functional, function, x, weights, cfg, initial, chunk_siz
         key = (key * torch.rsqrt(key.square().sum(-1, keepdim=True)+1e-6)).to(torch.bfloat16).contiguous()
         value = value.to(torch.bfloat16).contiguous()
         log_decay = -weights["A_log"].float().exp() * functional.softplus(
-            functional.linear(operands, weights["dt_proj"]).float()+weights["dt_bias"].float(), beta=1, threshold=20)
-        beta = (functional.linear(operands, weights["beta"]).float()+weights["beta_bias"].float()).sigmoid()
+            project(operands, "dt_proj").float()+weights["dt_bias"].float(), beta=1, threshold=20)
+        beta = (project(operands, "beta").float()+weights["beta_bias"].float()).sigmoid()
         readout, last = _operator_call(function, q, key, value,
                                       log_decay.contiguous(), beta.contiguous(),
                                       recurrent, cfg, chunk_size, decode)
         readout = readout.float().reshape(b, n, h, v)
         scaled = readout * torch.rsqrt(readout.square().mean(-1, keepdim=True)+cfg.norm_epsilon) * weights["out_norm"].float()
-        gate = functional.silu(functional.linear(operands, weights["gate"]).float()).reshape(b, n, h, v)
+        gate = functional.silu(project(operands, "gate").float()).reshape(b, n, h, v)
         mixed = (scaled*gate).reshape(b, n, h*v).to(torch.bfloat16)
-        projected_output = functional.linear(mixed, weights["out"])
+        projected_output = project(mixed, "out")
         x = (xf + projected_output.float()).to(torch.bfloat16)
         final.append(torch.cat([last.reshape(b, -1)]+[history.reshape(b, -1) for history in next_history],dim=-1))
     return x, torch.stack(final)
 
 
-def fla_loop(x, params, cfg, initial=None, mode="chunk", chunk_size=64):
+def fla_loop(x, params, cfg, initial=None, mode="chunk", chunk_size=64, *,
+             gradient_policy="bf16", weight_storage=None):
     """FP32/BF16 full module: [T,D]/[L,S] or [B,T,D]/[L,B,S].
+
+    gradient_policy='fp32' is the scheduling experiment's explicit common shell:
+    forward uses a once-prepared BF16 weight_storage, projection dW and shared
+    accumulation use a matching FP32 params leaf. No per-loop weight casts.
+    Caller owns immutable matching master/storage values for this workload.
+    Default 'bf16' retains all existing baseline behavior.
 
     BF16 input/weights/output use FP32 caches. See fla_precision_contract for
     the intentional rounding differences from the native mixed backend.
@@ -418,7 +431,18 @@ def fla_loop(x, params, cfg, initial=None, mode="chunk", chunk_size=64):
     expected_cache = (cfg.loops, batch, state_size(cfg)) if batched else (cfg.loops, state_size(cfg))
     if not x.is_cuda or not params.is_cuda or x.device != params.device:
         raise ValueError("official FLA comparison requires input/parameters on the same CUDA device")
-    if x.dtype not in (torch.float32, torch.bfloat16) or params.dtype != x.dtype:
+    precision = None
+    if gradient_policy not in ('bf16','fp32'):
+        raise ValueError('unknown gradient policy')
+    if gradient_policy == 'fp32':
+        if (x.dtype != torch.bfloat16 or params.dtype != torch.float32 or weight_storage is None or
+                weight_storage.dtype != torch.bfloat16 or weight_storage.device != x.device or
+                weight_storage.shape != params.shape or weight_storage.requires_grad):
+            raise ValueError('FP32 dW policy requires BF16 input/storage, non-grad storage and FP32 master')
+        from .fla_schedule_precision import precision_metadata
+        precision = (unpack_parameters(weight_storage,cfg),
+                     precision_metadata(torch,x.device)['projection_dweight'])
+    elif x.dtype not in (torch.float32, torch.bfloat16) or params.dtype != x.dtype:
         raise ValueError("official FLA comparison requires matching FP32 or BF16 input/weights")
     if initial is None:
         initial = x.new_zeros(expected_cache, dtype=torch.float32)
@@ -432,12 +456,13 @@ def fla_loop(x, params, cfg, initial=None, mode="chunk", chunk_size=64):
     if x.dtype == torch.bfloat16:
         # The mixed shell uses an explicit B axis, including legacy 2D input.
         xx, cache = (x, initial) if batched else (x.unsqueeze(0), initial.unsqueeze(1))
+        precision_options = {} if precision is None else {"precision":precision}
         if mode == "chunk":
-            y, cache = _mixed_loop(torch, functional, chunk, xx, weights, cfg, cache, chunk_size, False)
+            y, cache = _mixed_loop(torch, functional, chunk, xx, weights, cfg, cache, chunk_size, False, **precision_options)
         else:
             outputs = []
             for token in xx.split(1, dim=1):
-                y, cache = _mixed_loop(torch, functional, recurrent, token, weights, cfg, cache, chunk_size, True)
+                y, cache = _mixed_loop(torch, functional, recurrent, token, weights, cfg, cache, chunk_size, True, **precision_options)
                 outputs.append(y)
             y = torch.cat(outputs, dim=1)
         return (y, cache) if batched else (y.squeeze(0), cache.squeeze(1))
