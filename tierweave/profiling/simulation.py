@@ -31,6 +31,11 @@ def simulate(graph: TaskGraph, capacities: Mapping[str, int] | None = None) -> S
     """
     graph = graph.copy()
     graph.validate()
+    if graph.scheduling is not None:
+        if capacities is None:
+            capacities = graph.scheduling.capacities
+        elif dict(capacities) != dict(graph.scheduling.capacities):
+            raise ValueError("Simulation capacities differ from the graph scheduling policy")
     capacities = dict(capacities or {})
     for name, value in capacities.items():
         if (not isinstance(name, str) or not name or isinstance(value, bool) or
@@ -42,7 +47,9 @@ def simulate(graph: TaskGraph, capacities: Mapping[str, int] | None = None) -> S
                 raise ValueError(f"Insufficient capacity for {key} in {task.id}")
     scores = graph.critical_paths()
     dependencies = graph.effective_dependencies()
+    launch_dependencies = graph.launch_dependencies()
     pending = set(graph.tasks)
+    submitted: set[str] = set()
     finished: set[str] = set()
     running: dict[str, SimulatedSpan] = {}
     occupied: set[Lane] = set()
@@ -62,7 +69,11 @@ def simulate(graph: TaskGraph, capacities: Mapping[str, int] | None = None) -> S
         launched = False
         for key in sorted(pending, key=lambda x: (-graph.tasks[x].priority, -scores[x], x)):
             task = graph.tasks[key]
+            if graph.scheduling is not None and len(running) >= graph.scheduling.max_in_flight:
+                break
             if not set(dependencies[key]) <= finished or task.lane in occupied:
+                continue
+            if not set(launch_dependencies[key]) <= submitted:
                 continue
             if task.communication_order is not None and comm[next_comm] != key:
                 continue
@@ -76,12 +87,17 @@ def simulate(graph: TaskGraph, capacities: Mapping[str, int] | None = None) -> S
             spans.append(span)
             running[key] = span
             pending.remove(key)
+            submitted.add(key)
             occupied.add(task.lane)
             for resource, amount in task.resources.items():
                 used[resource] += amount
             if task.communication_order is not None:
                 next_comm += 1
             launched = True
+        # Newly submitted predecessors may unlock an earlier-sorted task at
+        # this same modeled time; do not advance to a completion prematurely.
+        if launched:
+            continue
         if running:
             now = min(span.end for span in running.values())
         elif pending and not launched:

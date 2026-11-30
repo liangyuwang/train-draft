@@ -7,6 +7,8 @@ from enum import Enum
 from types import MappingProxyType
 from typing import Any, Callable, Mapping, Protocol, Sequence
 
+from .fused import FusedOpContract, SchedulingPolicy, ordered_completion_predecessors
+
 
 class Lane(str, Enum):
     CPU = "cpu"
@@ -33,6 +35,7 @@ class TaskContext:
     communication_order: int | None = None
     works: list[Any] = field(default_factory=list)
     retained: list[Any] = field(default_factory=list)
+    fused: FusedOpContract | None = None
 
     def get(self, task_id: str) -> Any:
         return self.values[task_id]
@@ -56,6 +59,7 @@ class Task:
     resources: Mapping[str, int] = field(default_factory=dict)
     # Ordered distributed calls must carry a unique, predetermined local order.
     communication_order: int | None = None
+    fused: FusedOpContract | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.id, str) or not self.id:
@@ -82,11 +86,18 @@ class Task:
             if (not isinstance(name, str) or not name or isinstance(amount, bool) or
                     not isinstance(amount, int) or amount <= 0):
                 raise ValueError("Resource requests require nonempty names and positive integers")
+        if self.fused is not None:
+            if not isinstance(self.fused, FusedOpContract):
+                raise TypeError("Task fused contract must be a FusedOpContract")
+            if self.communication_order is None:
+                raise ValueError("Fused operations require an explicit communication_order")
+            if self.lane not in {Lane.COMPUTE, Lane.OPTIMIZER, Lane.COMM}:
+                raise ValueError("Fused operations require a compute, optimizer or communication lane")
         if self.communication_order is not None:
             if (isinstance(self.communication_order, bool) or
                     not isinstance(self.communication_order, int) or self.communication_order < 0):
                 raise ValueError("Communication order must be a nonnegative integer")
-            if self.lane is not Lane.COMM:
+            if self.fused is None and self.lane is not Lane.COMM:
                 raise ValueError("Ordered communication must execute on the COMM lane")
         object.__setattr__(self, "dependencies", dependencies)
         object.__setattr__(self, "resources", MappingProxyType(resources))
@@ -115,16 +126,48 @@ class Backend(Protocol):
     def close(self) -> None: ...
 
 
+def _topological_order(dependencies: Mapping[str, Sequence[str]]) -> tuple[str, ...]:
+    """Deterministic task order without calling graph dependency construction."""
+    import heapq
+
+    indegree = {key: len(set(deps)) for key, deps in dependencies.items()}
+    successors: dict[str, list[str]] = {key: [] for key in dependencies}
+    for key, deps in dependencies.items():
+        for dep in set(deps):
+            if dep not in dependencies:
+                raise ValueError(f"Task {key!r} depends on missing task {dep!r}")
+            successors[dep].append(key)
+    ready = [key for key, count in indegree.items() if count == 0]
+    heapq.heapify(ready)
+    order: list[str] = []
+    while ready:
+        key = heapq.heappop(ready)
+        order.append(key)
+        for successor in successors[key]:
+            indegree[successor] -= 1
+            if indegree[successor] == 0:
+                heapq.heappush(ready, successor)
+    if len(order) != len(dependencies):
+        blocked = sorted(key for key, degree in indegree.items() if degree)
+        raise ValueError(f"Dependency cycle: {blocked}")
+    return tuple(order)
+
+
 class TaskGraph:
     """A deterministic DAG. No distributed communication is inferred from timing."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, scheduling: SchedulingPolicy | None = None) -> None:
+        if scheduling is not None and not isinstance(scheduling, SchedulingPolicy):
+            raise TypeError("Graph scheduling must be a SchedulingPolicy")
         self.tasks: dict[str, Task] = {}
+        self.scheduling = scheduling
+        self.fused_certificate: tuple[Any, ...] | None = None
 
     def add(self, task: Task) -> str:
         if not task.id or task.id in self.tasks:
             raise ValueError(f"Duplicate or empty task id: {task.id!r}")
         self.tasks[task.id] = task
+        self.fused_certificate = None
         return task.id
 
     def communication_sequence(self) -> tuple[str, ...]:
@@ -138,51 +181,126 @@ class TaskGraph:
         return tuple(key for _, key in communication)
 
     def effective_dependencies(self) -> dict[str, tuple[str, ...]]:
-        """Explicit data dependencies plus the deterministic communication chain."""
+        """Completion dependencies, including certified physical admission gates.
+
+        Launch ordering remains separate: it cannot supply task values or turn
+        a launch-only cohort into an implicit completion barrier. A scheduling
+        policy makes physical lane FIFO and capacity gates explicit so global
+        certification sees dependencies that the device and executor impose.
+        """
+        if any(task.fused is not None for task in self.tasks.values()) and self.scheduling is None:
+            raise ValueError("Fused operations require an explicit SchedulingPolicy")
+        if self.scheduling is not None and not isinstance(self.scheduling, SchedulingPolicy):
+            raise TypeError("Graph scheduling must be a SchedulingPolicy")
         result = {key: task.dependencies for key, task in self.tasks.items()}
         sequence = self.communication_sequence()
-        for previous, current in zip(sequence, sequence[1:]):
-            result[current] = tuple(dict.fromkeys((*result[current], previous)))
+        predecessors = ordered_completion_predecessors(tuple(self.tasks[key].fused for key in sequence))
+        for index, current in enumerate(sequence):
+            result[current] = tuple(dict.fromkeys(
+                (*result[current], *(sequence[previous] for previous in predecessors[index]))
+            ))
+        policy = self.scheduling
+        if policy is None:
+            return result
+
+        launches = self.launch_dependencies()
+        combined = {key: tuple(dict.fromkeys((*deps, *launches[key]))) for key, deps in result.items()}
+        order = _topological_order(combined)
+        previous_lane: dict[Lane, str] = {}
+        for key in order:
+            task = self.tasks[key]
+            previous = previous_lane.get(task.lane)
+            if previous is not None:
+                result[key] = tuple(dict.fromkeys((*result[key], previous)))
+            previous_lane[task.lane] = key
+            for resource, amount in task.resources.items():
+                if resource not in policy.capacities:
+                    raise ValueError(f"No scheduling capacity configured for {resource!r}")
+                if amount > policy.capacities[resource]:
+                    raise ValueError(f"Task {key!r} exceeds scheduling capacity of {resource!r}")
+
+        # One deterministic wave accounts for every declared resource plus one
+        # in-flight slot per task. Capacity is never assumed to return merely
+        # because a launch completed. This deliberately sacrifices concurrency
+        # to make admission-induced waits visible to cross-rank validation.
+        previous_wave: tuple[str, ...] = ()
+        current_wave: list[str] = []
+        used = {resource: 0 for resource in policy.capacities}
+        for key in order:
+            resources = self.tasks[key].resources
+            if (len(current_wave) >= policy.max_in_flight or any(
+                used[resource] + amount > policy.capacities[resource]
+                for resource, amount in resources.items()
+            )):
+                previous_wave = tuple(current_wave)
+                current_wave = []
+                used = {resource: 0 for resource in policy.capacities}
+            result[key] = tuple(dict.fromkeys((*result[key], *previous_wave)))
+            current_wave.append(key)
+            for resource, amount in resources.items():
+                used[resource] += amount
         return result
+
+    def launch_dependencies(self) -> dict[str, tuple[str, ...]]:
+        """Host submission order only; these edges never carry input values."""
+        result: dict[str, tuple[str, ...]] = {key: () for key in self.tasks}
+        sequence = self.communication_sequence()
+        for previous, current in zip(sequence, sequence[1:]):
+            result[current] = (previous,)
+        return result
+
+    def execution_signature(self) -> tuple[Any, ...]:
+        """Immutable declared execution identity, excluding Python action identity.
+
+        A certificate attests to metadata and dependencies, not to arbitrary
+        callback code. Fused adapter implementations have separate protocol
+        registration obligations. Direct task/policy replacement is detected
+        by comparing this signature again before execution.
+        """
+        policy = self.scheduling
+        if policy is not None and not isinstance(policy, SchedulingPolicy):
+            raise TypeError("Graph scheduling must be a SchedulingPolicy")
+        scheduling = None if policy is None else (
+            tuple(sorted(policy.capacities.items())), policy.max_in_flight,
+        )
+        tasks = []
+        for key, task in sorted(self.tasks.items()):
+            if key != task.id:
+                raise ValueError(f"Task graph key {key!r} does not match task id {task.id!r}")
+            contract = task.fused
+            fused = None if contract is None else (
+                contract.protocol, contract.group, contract.signature, contract.ordering,
+                contract.launch_domain, contract.completion, contract.progress,
+            )
+            tasks.append((
+                key, task.lane.value, task.dependencies, tuple(sorted(task.resources.items())),
+                task.priority, task.estimated_seconds, task.communication_order, fused,
+            ))
+        return ("tierweave.execution.v1", scheduling, tuple(tasks))
 
     def copy(self) -> TaskGraph:
         """Snapshot graph membership; immutable task descriptors can be shared."""
-        result = TaskGraph()
+        result = TaskGraph(scheduling=self.scheduling)
         for key, task in self.tasks.items():
             if key != task.id:
                 raise ValueError(f"Task graph key {key!r} does not match task id {task.id!r}")
             result.add(task)
+        result.fused_certificate = self.fused_certificate
         return result
 
     def topological_order(self, *, include_communication: bool = False) -> tuple[str, ...]:
-        import heapq
-
         dependencies = (self.effective_dependencies() if include_communication else
                         {key: task.dependencies for key, task in self.tasks.items()})
-        indegree = {key: len(deps) for key, deps in dependencies.items()}
-        successors: dict[str, list[str]] = {key: [] for key in self.tasks}
-        for key, deps in dependencies.items():
-            for dep in deps:
-                if dep not in self.tasks:
-                    raise ValueError(f"Task {key!r} depends on missing task {dep!r}")
-                successors[dep].append(key)
-        ready = [key for key, count in indegree.items() if count == 0]
-        heapq.heapify(ready)
-        order: list[str] = []
-        while ready:
-            key = heapq.heappop(ready)
-            order.append(key)
-            for successor in successors[key]:
-                indegree[successor] -= 1
-                if indegree[successor] == 0:
-                    heapq.heappush(ready, successor)
-        if len(order) != len(self.tasks):
-            blocked = sorted(key for key, degree in indegree.items() if degree)
-            raise ValueError(f"Dependency cycle: {blocked}")
-        return tuple(order)
+        if include_communication:
+            launches = self.launch_dependencies()
+            dependencies = {key: tuple(dict.fromkeys((*deps, *launches[key])))
+                            for key, deps in dependencies.items()}
+        return _topological_order(dependencies)
 
     def validate(self) -> None:
         self.topological_order()
+        if any(task.fused is not None for task in self.tasks.values()) and self.scheduling is None:
+            raise ValueError("Fused operations require an explicit SchedulingPolicy")
         # Validate the actual graph used by both backends and the simulator,
         # rather than maintaining a second approximation of implicit ordering.
         self.communication_sequence()
@@ -192,8 +310,13 @@ class TaskGraph:
             raise ValueError(f"Communication order conflicts with dependencies: {error}") from error
 
     def critical_paths(self) -> dict[str, float]:
-        order = self.topological_order(include_communication=True)
         dependencies = self.effective_dependencies()
+        launches = self.launch_dependencies()
+        # Check the full issue order, but do not charge a predecessor's entire
+        # duration to a launch-only edge. These scores omit host issue costs.
+        order = _topological_order({
+            key: tuple(dict.fromkeys((*deps, *launches[key]))) for key, deps in dependencies.items()
+        })
         successors: dict[str, list[str]] = {key: [] for key in order}
         for key in order:
             for dep in dependencies[key]:

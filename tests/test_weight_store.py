@@ -101,6 +101,53 @@ class WeightStoreTests(unittest.TestCase):
         store.prepare_publication("weight", self.torch.full((2, 2), 2.0), 1)
         self.assertEqual(store.pool.used_bytes, 0)
 
+    def test_local_publication_commits_prepared_backing_without_a_d2h_copy(self):
+        torch = self.torch
+        for residency in self.Residency:
+            with self.subTest(residency=residency):
+                store = self.make_store(residency=residency)
+                entry = store.entries["weight"]
+                for version in (1, 2):
+                    value = torch.full((2, 2), version + 1.0)
+                    store.prepare_publication("weight", value, version)
+                    tensor = None
+                    if residency == self.Residency.RESIDENT:
+                        staged = store.publication_stage("weight", version)
+                        tensor = store.load_publication(staged, self.ctx)
+                        staged.release()
+                    with self.assertRaises(RuntimeError):
+                        store.require_version(version)
+                    self.assertEqual(store.commit_local_publication("weight", version, tensor), version)
+                    store.require_version(version)
+                    torch.testing.assert_close(entry.backing, value.to(torch.bfloat16))
+                    self.assertEqual(entry.backing_version, version)
+                    self.assertEqual(store.pool.used_bytes, 0)
+                    self.assertIsNone(entry.pending_version)
+                    if tensor is not None:
+                        self.assertIs(entry.gpu_weight, tensor)
+                        self.assertEqual(entry.gpu_version, version)
+                    else:
+                        self.assertIsNone(entry.gpu_weight)
+                        self.assertEqual(store.pool.peak_bytes, 0)
+                    with self.assertRaises(RuntimeError):
+                        store.commit_local_publication("weight", version, tensor)
+
+    def test_local_publication_rejects_missing_preparation_or_resident_device_value(self):
+        store = self.make_store(residency=self.Residency.RESIDENT)
+        with self.assertRaises(RuntimeError):
+            store.commit_local_publication("weight", 1)
+        original = store.entries["weight"].gpu_weight
+        store.prepare_publication("weight", self.torch.full((2, 2), 2.0), 1)
+        for invalid in (None, self.torch.ones(3, 3, dtype=self.torch.bfloat16),
+                        self.torch.ones(2, 2, dtype=self.torch.float32)):
+            with self.assertRaises(ValueError):
+                store.commit_local_publication("weight", 1, invalid)
+            self.assertEqual(store.entries["weight"].version, 0)
+            self.assertIs(store.entries["weight"].gpu_weight, original)
+        replica = self.make_store(rank=1)
+        with self.assertRaises(RuntimeError):
+            replica.commit_local_publication("weight", 1)
+
     def test_restore_requires_drained_transfers_and_resets_pending_version(self):
         store = self.make_store()
         initial = store.entries["weight"].backing.clone()
@@ -178,6 +225,29 @@ class TrainingStorageCompositionTests(unittest.TestCase):
         staged.release()
         host = store.copy_publication_to_cpu("weight", 1, tensor, self.ctx)
         store.commit_publication(host)
+
+    def test_local_commit_keeps_master_optimizer_and_backing_versions_aligned(self):
+        for residency in self.Residency:
+            with self.subTest(residency=residency):
+                store = self.make_store(residency=residency)
+                for version in (1, 2):
+                    with self.assertRaises(RuntimeError):
+                        store.commit_local_publication("weight", version)
+                    host = self.tentative_update(store)
+                    store.apply_update(host)
+                    tensor = None
+                    if residency == self.Residency.RESIDENT:
+                        staged = store.publication_stage("weight", version)
+                        tensor = store.load_publication(staged, self.ctx)
+                        staged.release()
+                    store.commit_local_publication("weight", version, tensor)
+                    entry = store.entries["weight"]
+                    self.assertEqual((entry.version, entry.master_version, entry.optimizer_step),
+                                     (version, version, version))
+                    self.torch.testing.assert_close(entry.backing, entry.master.to(entry.backing.dtype))
+                    checkpoint = store.state_dict()
+                    self.assertEqual(checkpoint["parameters"]["weight"]["version"], version)
+                    self.assertEqual(store.pool.used_bytes, 0)
 
     def test_training_facade_shares_weight_storage_lock_and_staging_budget(self):
         owner = self.make_store()

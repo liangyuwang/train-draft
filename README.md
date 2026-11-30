@@ -25,6 +25,7 @@ counted once, while each use contributes computation, activations and gradients.
 | Placement | Profile-driven contiguous stage partitioning under memory constraints, shared-parameter affinity and whole-parameter owner balancing |
 | Profiling | Measured-cost database, resource simulator and host-observed execution traces |
 | Configuration and inspection | Registered controls, declared capabilities, structured candidate validation and immutable plan previews |
+| Fused operation interface | Declared distributed protocols, registered completion adapters and certified whole-task resource admission; no bundled fused kernels |
 | Recovery primitives | Drained-boundary owner-sharded state serialization and validated restore |
 
 Separate streams permit overlap; they do not create bandwidth or guarantee that
@@ -171,3 +172,10 @@ See [integrated training](docs/integrated_training.md),
 [architecture](docs/architecture.md), [package structure](docs/package_structure.md),
 [placement](docs/planning.md), and
 [pipeline integration](docs/pipeline.md) for contracts and extension points.
+
+Custom compute/communication kernels can use the
+[fused operation contract](docs/fused_operations.md). Launch order, task stream
+and full completion are represented separately, with explicit backend support
+and cross-rank certification required before execution. This interface and its
+regression definitions have only been inspected and statically compiled in this
+development environment; no fused kernel or runtime test has been executed.

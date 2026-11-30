@@ -319,6 +319,15 @@ class ParameterStore:
                 raise RuntimeError("Owner master and publication versions disagree")
             return self.weights.commit_publication(publication)
 
+    def commit_local_publication(self, key: str, version: int, tensor: Any = None) -> int:
+        """CPU commit for an owner with no remote parameter replicas."""
+        with self.lock:
+            entry = self.entries[key]
+            self._require_owner(entry)
+            if entry.master_version != version:
+                raise RuntimeError("Owner master and local publication versions disagree")
+            return self.weights.commit_local_publication(key, version, tensor)
+
     def state_dict(self) -> dict[str, Any]:
         """CPU checkpoint at a drained step boundary; no implicit CUDA sync."""
         with self.lock:

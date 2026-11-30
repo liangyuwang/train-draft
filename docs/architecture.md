@@ -81,6 +81,14 @@ Both residency policies share this update path. New GPU momentum returns to CPU
 and is committed with the master. Ownership distributes complete matrices or
 registered matrix groups, rather than independently orthogonalizing flat slices.
 
+When a parameter's replica group has one rank (or no communicator is used),
+publication does not broadcast or copy the owner's backing back through D2H.
+Streamed weights commit the CPU backing prepared by the master update directly.
+Resident weights stage that backing and perform one H2D transfer, then commit
+the completed device tensor. Version checks, old-reader retirement, finite
+acceptance and optimizer-window release still apply. The staging admission
+formula remains a conservative bound and does not discount this fast path.
+
 `PinnedPool` bounds weight/optimizer staging bytes and fails explicitly when the
 budget is insufficient. It currently allocates bounded leases, not a recycled
 allocation cache. CPU authoritative state is pageable. The block engine limits
@@ -126,10 +134,22 @@ NCCL before recording its completion event. CPU actions must remain CPU-only.
 Custom adapters own external tensor stream handoffs and storage lifetimes.
 
 One communication stream provides a conservative ordered NCCL path while
-communication overlaps compute, copies and optimizer kernels. Multiple NCCL
-streams require a stronger global ordering proof. See
+communication overlaps compute, copies and optimizer kernels. Steady-state
+1F1B boundary exchanges submit the forward activation and backward gradient in
+one P2P batch before waiting for either direction. Warmup and drain preserve
+the stage's send-before-next-receive order. Multiple NCCL streams require a
+stronger global ordering proof. See
 [PyTorch CUDA semantics](https://docs.pytorch.org/docs/stable/notes/cuda.html) and
 [process-group semantics](https://docs.pytorch.org/docs/stable/distributed.html).
+
+Custom fused distributed tasks can opt into a separate declared launch-order
+contract on COMPUTE, OPTIMIZER or COMM. Their registered backend finalizer must
+join all internal work into whole-task completion. The complete graph also
+certifies deterministic lane FIFO and finite resource admission; enabling
+launch order does not silently remove those physical constraints. The existing
+PP/offload path keeps its conservative default. See
+[fused operation contracts](fused_operations.md) for registration, certification
+and the limits of this extension.
 
 ## Distributed topology and normalization
 
@@ -157,11 +177,13 @@ the topology, microbatch count or dependency windows requires rebuilding and
 certifying all engines together. Initial numerical weights must agree across replicas;
 metadata validation does not compare all parameter bytes.
 
-Preflight entries describe sequential communication completions. The PP builder
-uses one matching transfer per entry. A custom atomic multi-transfer P2P batch
-needs a corresponding compound graph/manifest representation; listing its
-transfers as independent sequential entries can conservatively reject a valid
-batch. The raw batched-P2P primitive does not override this scheduling contract.
+Preflight entries describe sequential communication completions. A `batch_p2p`
+entry represents one atomic same-peer exchange with ordered `P2PMessage`
+signatures. Its two endpoints are collapsed as a whole when certifying the
+combined rank graphs; the messages are not modeled as sequential completions.
+Both peers must agree on batch boundaries and complementary message order.
+Arbitrary multi-peer batches need a separate graph/manifest contract; the raw
+batched-P2P primitive does not override this scheduling contract.
 
 Roots and peers use global ranks. All reductions use SUM. For token-sum loss,
 pass `loss_scale=1/global_valid_tokens`. Dense and expert group sizes differ, but

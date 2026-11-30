@@ -13,6 +13,7 @@ from typing import Any, Callable, Mapping, Protocol, Sequence
 
 from ..core.communication import CommunicationCall
 from ..runtime.distributed import Communicator
+from ..runtime.weights import Residency
 from ..core.graph import Lane, Task, TaskContext, TaskGraph
 from .state import ParameterStore
 
@@ -131,17 +132,22 @@ class UpdateGraphBuilder:
         if len(set(values)) != len(values):
             raise ValueError("Local communication order IDs must be unique")
         self.orders = MappingProxyType(orders)
+        local_publications = set()
         for key in self.keys:
             owner = store.entries[key].spec.owner_rank
             if communicator is None:
                 if owner != store.rank:
                     raise ValueError("Remote owners require a communicator")
+                local_publications.add(key)
             else:
                 if key not in self.parameter_groups:
                     raise ValueError(f"Missing replica group for {key}")
                 group, _ = communicator.groups.resolve(self.parameter_groups[key])
                 if store.rank not in group.ranks or owner not in group.ranks:
                     raise ValueError(f"Parameter {key} owner and local rank must belong to its replica group")
+                if len(group.ranks) == 1:
+                    local_publications.add(key)
+        self.local_publications = frozenset(local_publications)
 
     def build(
         self, graph: TaskGraph, *, begin_id: str, last_backward: Mapping[str, str],
@@ -282,9 +288,18 @@ class UpdateGraphBuilder:
             elif acceptance_id is not None:
                 update_deps = (*slot_deps, acceptance_id)
 
+            publication_deps = (*update_deps, *releases[key], *commit_dependencies)
+            if key in self.local_publications and entry.spec.residency == Residency.STREAMED:
+                committed = add(f"publish/{key}/commit", Lane.CPU,
+                                lambda ctx, key=key: self.store.commit_local_publication(key, self.version + 1),
+                                publication_deps)
+                publications[key] = committed
+                commits.append(committed)
+                continue
+
             staged_pub = add(f"publish/{key}/stage", Lane.CPU,
                              lambda ctx, key=key: self.store.publication_stage(key, self.version + 1),
-                             (*update_deps, *releases[key], *commit_dependencies))
+                             publication_deps)
             loaded_pub = add(f"publish/{key}/load", Lane.H2D,
                              lambda ctx, source=staged_pub: self.store.load_publication(ctx.get(source), ctx),
                              (staged_pub,))
@@ -292,6 +307,15 @@ class UpdateGraphBuilder:
                               lambda ctx, source=staged_pub: ctx.get(source).release(),
                               (staged_pub, loaded_pub), priority=20)
             cleanup.append(pub_release)
+
+            if key in self.local_publications:
+                committed = add(f"publish/{key}/commit", Lane.CPU,
+                                lambda ctx, key=key, source=loaded_pub: self.store.commit_local_publication(
+                                    key, self.version + 1, ctx.get(source)),
+                                (loaded_pub, pub_release))
+                publications[key] = committed
+                commits.append(committed)
+                continue
 
             def publish(ctx: TaskContext, key: str = key, source: str = loaded_pub) -> Any:
                 tensor = ctx.get(source)

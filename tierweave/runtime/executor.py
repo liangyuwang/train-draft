@@ -12,6 +12,7 @@ from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
 from ..core.graph import Backend, Completion, Task, TaskContext, TaskGraph
+from .fused import _ExecutionLease
 
 
 @dataclass(frozen=True)
@@ -70,11 +71,38 @@ class Executor:
     def run(self, graph: TaskGraph, *, outputs: Sequence[str] = ()) -> ExecutionResult:
         if not self._run_lock.acquire(blocking=False):
             raise RuntimeError("Executor.run is not reentrant")
+        acquired_backend = False
+        execution_started = False
+        failed = False
+        release_backend = None
         try:
+            acquire_backend = getattr(self.backend, "acquire_execution", None)
+            release_backend = getattr(self.backend, "release_execution", None)
+            has_lease = callable(acquire_backend) and callable(release_backend)
+            if callable(acquire_backend) != callable(release_backend):
+                raise ValueError("Backend execution ownership requires both acquire and release hooks")
+            if has_lease:
+                acquire_backend()
+                acquired_backend = True
             # An action may close over the original graph. Its subsequent
             # edits must not change the in-flight run or its liveness counts.
             graph = graph.copy()
             graph.validate()
+            fused = any(task.fused is not None for task in graph.tasks.values())
+            if fused and graph.fused_certificate != graph.execution_signature():
+                raise ValueError("Fused execution requires certification of the current graph")
+            if graph.scheduling is not None and (
+                dict(graph.scheduling.capacities) != dict(self.capacities)
+                or graph.scheduling.max_in_flight != self.max_in_flight
+            ):
+                raise ValueError("Executor capacities/max_in_flight differ from the certified scheduling policy")
+            validate_backend = getattr(self.backend, "validate_graph", None)
+            if fused and not callable(validate_backend):
+                raise ValueError("Backend must explicitly validate fused operation support")
+            if fused and not has_lease:
+                raise ValueError("Fused execution requires backend execution ownership hooks")
+            if callable(validate_backend):
+                validate_backend(graph)
             wanted = set(outputs)
             if wanted - graph.tasks.keys():
                 raise ValueError(f"Unknown output tasks: {sorted(wanted - graph.tasks.keys())}")
@@ -84,14 +112,28 @@ class Executor:
                         raise ValueError(f"No capacity configured for {resource!r}")
                     if amount > self.capacities[resource]:
                         raise ValueError(f"Task {task.id!r} exceeds capacity of {resource!r}")
+            execution_started = True
             return self._run(graph, wanted)
+        except BaseException:
+            failed = True
+            raise
         finally:
-            self._run_lock.release()
+            try:
+                if acquired_backend:
+                    try:
+                        release_backend(failed=failed and execution_started)
+                    except BaseException:
+                        # Ownership cleanup must not replace the training error.
+                        if not failed:
+                            raise
+            finally:
+                self._run_lock.release()
 
     def _run(self, graph: TaskGraph, wanted: set[str]) -> ExecutionResult:
         scores = graph.critical_paths()
         communication = graph.communication_sequence()
         dependencies = graph.effective_dependencies()
+        launch_dependencies = graph.launch_dependencies()
         consumers = {key: 0 for key in graph.tasks}
         for deps in dependencies.values():
             for dep in deps:
@@ -133,6 +175,10 @@ class Executor:
                         break
                     task = graph.tasks[key]
                     if any(dep not in handles for dep in dependencies[key]):
+                        continue
+                    # A launch edge orders host submission only. It is not a
+                    # tensor input, a completion wait, or a lifetime consumer.
+                    if any(dep not in handles for dep in launch_dependencies[key]):
                         continue
                     if task.communication_order is not None:
                         if communication[next_communication] != key:
@@ -226,19 +272,43 @@ class ThreadBackend:
         self._pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="train-cpu")
         self._pending: list[_FutureCompletion] = []
         self._closed = False
+        self._execution_lease = _ExecutionLease()
+
+    def acquire_execution(self) -> None:
+        self._execution_lease.acquire()
+        try:
+            if any(not completion.done() for completion in self._pending):
+                raise RuntimeError("Cannot start a graph while prior backend work is unfinished")
+        except BaseException:
+            self._execution_lease.release()
+            raise
+
+    def release_execution(self, *, failed: bool = False) -> None:
+        self._execution_lease.release(failed=failed)
+
+    def validate_graph(self, graph: TaskGraph) -> None:
+        if any(task.fused is not None for task in graph.tasks.values()):
+            raise ValueError("ThreadBackend does not implement fused distributed protocols")
 
     def can_submit(self, task: Task, dependencies: Sequence[Completion]) -> bool:
         if self._closed:
             raise RuntimeError("Backend is closed")
+        if task.fused is not None:
+            raise ValueError("ThreadBackend does not implement fused distributed protocols")
         return all(dep.done() for dep in dependencies)
 
     def submit(self, task: Task, dependencies: Mapping[str, Completion]) -> Completion:
+        with self._execution_lease.submission():
+            return self._submit(task, dependencies)
+
+    def _submit(self, task: Task, dependencies: Mapping[str, Completion]) -> Completion:
         if not self.can_submit(task, tuple(dependencies.values())):
             raise RuntimeError(f"Task {task.id!r} has unfinished dependencies")
         self._pending = [completion for completion in self._pending if not completion.done()]
         context = TaskContext(
             task.id, {key: dep.value() for key, dep in dependencies.items()}, self,
             lane=task.lane, communication_order=task.communication_order,
+            fused=task.fused,
         )
 
         def run() -> Any:
@@ -254,6 +324,7 @@ class ThreadBackend:
     def close(self) -> None:
         if self._closed:
             return
+        self._execution_lease.close()
         self._closed = True
         first_error: BaseException | None = None
         for completion in self._pending:

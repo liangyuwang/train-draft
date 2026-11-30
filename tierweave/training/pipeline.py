@@ -11,7 +11,7 @@ from dataclasses import dataclass, field, replace
 import heapq
 from typing import Any, Callable, Mapping, Protocol, Sequence
 
-from ..core.communication import CommunicationCall, P2PTransfer, ParallelMesh
+from ..core.communication import CommunicationCall, P2PMessage, P2PTransfer, ParallelMesh
 from ..runtime.distributed import Communicator
 from ..core.graph import Lane, Task, TaskContext, TaskGraph
 from ..core.tensors import TensorSpec
@@ -108,6 +108,10 @@ def _operation_id(stage: int, microbatch: int, phase: Phase) -> str:
 
 def _transfer_id(source_stage: int, microbatch: int, phase: Phase) -> str:
     return f"pipeline.transfer.stage{source_stage}.mb{microbatch}.{phase.value}"
+
+
+def _exchange_id(source_stage: int, microbatch: int) -> str:
+    return f"pipeline.exchange.stage{source_stage}.mb{microbatch}"
 
 
 def _topological_order(dependencies: Mapping[str, Sequence[str]]) -> tuple[str, ...]:
@@ -254,8 +258,60 @@ class PipelineGraphBuilder:
                                  gradients[stage, operation.microbatch]))
                 dependencies[key] = tuple(dict.fromkeys(deps))
                 previous = key
+        # A steady-state boundary exchange must post both directions before
+        # waiting for either. Separate recv/send tasks on the ordered COMM
+        # stream would make an early receive block an independently ready send.
+        # At boundary s, upstream F(m + warmup) pairs with downstream B(m).
+        # Warmup forwards and cooldown backwards remain individual transfers.
+        exchanges: dict[str, tuple[_Transfer, _Transfer]] = {}
+        exchange_for_transfer: dict[str, str] = {}
+        exchange_dependencies: dict[str, tuple[str, ...]] = {}
+        for stage in range(stages - 1):
+            warmup = min(stages - stage - 1, microbatches)
+            for microbatch in range(microbatches - warmup):
+                forward = transfers[_transfer_id(stage, microbatch + warmup, Phase.FORWARD)]
+                backward = transfers[_transfer_id(stage + 1, microbatch, Phase.BACKWARD)]
+                exchange = _exchange_id(stage, microbatch)
+                exchanges[exchange] = (forward, backward)
+                exchange_dependencies[exchange] = tuple(dict.fromkeys(
+                    (*dependencies[forward.id], *dependencies[backward.id])
+                ))
+                exchange_for_transfer[forward.id] = exchange
+                exchange_for_transfer[backward.id] = exchange
+        dependencies = {
+            key: tuple(dict.fromkeys(exchange_for_transfer.get(dep, dep) for dep in deps))
+            for key, deps in {**dependencies, **exchange_dependencies}.items()
+            if key not in exchange_for_transfer
+        }
+        # Preserve each stage's standard receive/compute/send order explicitly.
+        # A lexical topological tie-break can otherwise put recv F(m+1) before
+        # send F(m) during warmup, blocking a ready downstream send. Steady
+        # send-forward/recv-backward and send-backward/recv-forward are the same
+        # exchange node, so adjacent duplicates must not create self-edges.
+        for stage, operations in enumerate(schedule.per_stage):
+            previous_communication = None
+            for operation in operations:
+                local_transfers = []
+                microbatch = operation.microbatch
+                if operation.phase is Phase.FORWARD:
+                    if stage > 0:
+                        local_transfers.append(inputs[stage, microbatch])
+                    if stage + 1 < stages:
+                        local_transfers.append(_transfer_id(stage, microbatch, Phase.FORWARD))
+                else:
+                    if stage + 1 < stages:
+                        local_transfers.append(gradients[stage, microbatch])
+                    if stage > 0:
+                        local_transfers.append(_transfer_id(stage, microbatch, Phase.BACKWARD))
+                for transfer_id in local_transfers:
+                    current = exchange_for_transfer.get(transfer_id, transfer_id)
+                    if previous_communication is not None and previous_communication != current:
+                        dependencies[current] = tuple(dict.fromkeys(
+                            (*dependencies[current], previous_communication)
+                        ))
+                    previous_communication = current
         order = _topological_order(dependencies)
-        communication = tuple(key for key in order if key in transfers)
+        communication = tuple(key for key in order if key in transfers or key in exchanges)
         transfer_order = {key: index for index, key in enumerate(communication)}
         groups_per_mesh = self.mesh.expert_dp_degree * self.mesh.gpus_per_node
 
@@ -264,15 +320,31 @@ class PipelineGraphBuilder:
 
         manifests: dict[int, list[CommunicationCall]] = {rank: [] for rank in range(self.mesh.world_size)}
         for key in communication:
-            transfer = transfers[key]
+            members = exchanges[key] if key in exchanges else (transfers[key],)
+            transfer = members[0]
             for replica in range(self.mesh.expert_dp_degree):
                 for local_rank in range(self.mesh.gpus_per_node):
                     source = self.mesh.rank(replica, transfer.source_stage, local_rank)
                     destination = self.mesh.rank(replica, transfer.destination_stage, local_rank)
                     group = self.mesh.group_for_rank("pp", source).name
                     serial = ordinal(key, replica, local_rank)
-                    manifests[source].append(CommunicationCall(serial, group, "send", transfer.spec.shape, transfer.spec.dtype, peer=destination))
-                    manifests[destination].append(CommunicationCall(serial, group, "recv", transfer.spec.shape, transfer.spec.dtype, peer=source))
+                    if key in exchanges:
+                        forward, backward = members
+                        manifests[source].append(CommunicationCall(
+                            serial, group, "batch_p2p", (), "batch", transfers=(
+                                P2PMessage("send", destination, forward.spec.shape, forward.spec.dtype),
+                                P2PMessage("recv", destination, backward.spec.shape, backward.spec.dtype),
+                            ),
+                        ))
+                        manifests[destination].append(CommunicationCall(
+                            serial, group, "batch_p2p", (), "batch", transfers=(
+                                P2PMessage("recv", source, forward.spec.shape, forward.spec.dtype),
+                                P2PMessage("send", source, backward.spec.shape, backward.spec.dtype),
+                            ),
+                        ))
+                    else:
+                        manifests[source].append(CommunicationCall(serial, group, "send", transfer.spec.shape, transfer.spec.dtype, peer=destination))
+                        manifests[destination].append(CommunicationCall(serial, group, "recv", transfer.spec.shape, transfer.spec.dtype, peer=source))
 
         graph = TaskGraph()
         if lowerer is not None:
@@ -287,6 +359,8 @@ class PipelineGraphBuilder:
         local_backward = {mb: _operation_id(self.stage, mb, Phase.BACKWARD) for mb in range(microbatches)}
 
         def localize(key: str) -> str:
+            if key in exchange_for_transfer:
+                return exchange_for_transfer[key]
             if key in transfers:
                 transfer = transfers[key]
                 suffix = "send" if transfer.source_stage == self.stage else "recv"
@@ -303,6 +377,43 @@ class PipelineGraphBuilder:
             if key in gate_stage:
                 if gate_stage[key] == self.stage:
                     graph.add(Task(key, Lane.CPU, lambda ctx: None, dependencies[key]))
+                continue
+            if key in exchanges:
+                members = exchanges[key]
+                forward, _ = members
+                if self.stage not in (forward.source_stage, forward.destination_stage):
+                    continue
+                peer_stage = (forward.destination_stage if self.stage == forward.source_stage
+                              else forward.source_stage)
+                peer = self.mesh.rank(self.replica, peer_stage, self.local_rank)
+                group = self.mesh.group_for_rank("pp", self.rank).name
+                send_transfer = next(member for member in members if member.source_stage == self.stage)
+                receive_transfer = next(member for member in members if member.destination_stage == self.stage)
+                deps = (send_transfer.source_task,)
+                if receive_transfer.receiver_gate is not None:
+                    deps += (receive_transfer.receiver_gate,)
+
+                def exchange(ctx, members=members, peer=peer, group=group):
+                    operations = []
+                    received = None
+                    # Canonical wire order is forward then backward on both
+                    # endpoints, even though their send/recv roles are opposite.
+                    for member in members:
+                        if member.source_stage == self.stage:
+                            tensor = ctx.get(member.source_task)
+                            member.spec.check(tensor)
+                            direction = "send"
+                        else:
+                            tensor = member.spec.allocate(ctx)
+                            received = tensor
+                            direction = "recv"
+                        operations.append(P2PTransfer(direction, tensor, peer))
+                    self.communicator.batch_p2p(ctx, tuple(operations), group=group)
+                    return received
+
+                graph.add(Task(key, Lane.COMM, exchange, deps,
+                               communication_order=ordinal(key, self.replica, self.local_rank)))
+                generated_communication.add(key)
                 continue
             if key in transfers:
                 transfer = transfers[key]

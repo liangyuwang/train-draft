@@ -157,6 +157,64 @@ class PipelineOffloadGraphTests(unittest.TestCase):
                             self.assertIn(release_id, dependencies)
                             self.assertIs(plan.graph.tasks[release_id].lane, Lane.CPU)
 
+    def test_paired_pipeline_exchanges_and_singleton_updates_certify_together(self):
+        for stages, microbatches in ((2, 1), (2, 5), (3, 5), (4, 2), (4, 5)):
+            mesh = ParallelMesh(stages, 1, stages)
+            for window in (1, 2):
+                with self.subTest(stages=stages, microbatches=microbatches, window=window):
+                    config = EngineConfig(prefetch_depth=window, optimizer_window=window,
+                                          max_grad_norm=0.5)
+                    compiled = {rank: compile_rank(mesh, rank, microbatches, config=config)
+                                for rank in range(mesh.world_size)}
+                    manifests = {rank: plan.manifest for rank, (_, plan) in compiled.items()}
+                    validate_joint_graphs(mesh,
+                        {rank: describe_rank_graph(plan.graph) for rank, (_, plan) in compiled.items()},
+                        manifests)
+                    pairs = set()
+                    for rank, (engine, plan) in compiled.items():
+                        for call in plan.manifest:
+                            if call.operation == "batch_p2p":
+                                pairs.add(call.order)
+                                self.assertEqual(len(call.transfers), 2)
+                                tasks = [task for task in plan.graph.tasks.values()
+                                         if task.communication_order == call.order]
+                                self.assertEqual(len(tasks), 1)
+                        for key, entry in engine.store.entries.items():
+                            prefix = f"step0/publish/{key}/"
+                            publication = {task_id: task for task_id, task in plan.graph.tasks.items()
+                                           if task_id.startswith(prefix)}
+                            self.assertIn(prefix + "commit", publication)
+                            self.assertNotIn(prefix + "broadcast", publication)
+                            self.assertFalse(any(task.lane in {Lane.COMM, Lane.D2H}
+                                                 for task in publication.values()))
+                            expected_h2d = int(entry.spec.residency is Residency.RESIDENT)
+                            self.assertEqual(sum(task.lane is Lane.H2D for task in publication.values()),
+                                             expected_h2d)
+                            self.assertIn(prefix + "commit", ancestors(plan.graph, "step0/commit_fence"))
+                            if entry.spec.residency is Residency.STREAMED:
+                                self.assertEqual(set(publication), {prefix + "commit"})
+                    expected_pairs = sum(microbatches - min(stages - stage - 1, microbatches)
+                                         for stage in range(stages - 1))
+                    self.assertEqual(len(pairs), expected_pairs)
+
+    def test_downstream_exchange_posts_forward_before_local_backward(self):
+        # Stage 1's F1 and stage 2's B0 cross in one exchange. Stage 2 can then
+        # start F1 without waiting for B0 to propagate onward through stage 1.
+        mesh = ParallelMesh(3, 1, 3)
+        _, plan = compile_rank(mesh, 1, 5)
+        graph = plan.graph
+        pipeline = plan.pipeline_plan
+        gradient_ancestors = ancestors(graph, pipeline.grad_ids[0]) | {pipeline.grad_ids[0]}
+        batches = {call.order: call for call in plan.manifest
+                   if call.operation == "batch_p2p" and call.transfers[0].peer == 2}
+        exchanges = [task for task in graph.tasks.values()
+                     if task.communication_order in batches and task.id in gradient_ancestors]
+        self.assertEqual(len(exchanges), 1)
+        exchange_dependencies = ancestors(graph, exchanges[0].id)
+        self.assertIn(pipeline.forward_ids[1], exchange_dependencies)
+        self.assertNotIn(pipeline.backward_ids[0], exchange_dependencies)
+        self.assertIn(exchanges[0].id, ancestors(graph, pipeline.backward_ids[0]))
+
     def test_commit_fence_waits_for_cpu_publication_and_microbatch_retirement(self):
         mesh = ParallelMesh(4, 1, 2)
         for rank in range(mesh.world_size):

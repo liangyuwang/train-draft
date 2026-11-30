@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import unittest
 
 from tierweave.core import Lane, Task, TaskGraph
+from tierweave.runtime import Residency
 from tierweave.training import UpdateGraphBuilder
 
 
@@ -27,7 +28,7 @@ def graph_fixture(keys=("right", "left"), *, owner=0):
         rank=0,
         device=SimpleNamespace(type="cpu"),
         entries={key: SimpleNamespace(
-            spec=SimpleNamespace(owner_rank=owner, dtype="bfloat16"),
+            spec=SimpleNamespace(owner_rank=owner, dtype="bfloat16", residency=Residency.RESIDENT),
             gradient=SimpleNamespace(shape=(3, 4)),
             backing=SimpleNamespace(shape=(3, 4)),
         ) for key in keys},
@@ -47,13 +48,12 @@ class UpdateGraphTests(unittest.TestCase):
             {key: "dense_dp/0" for key in keys}, 0, communication_orders=orders,
         )
 
-    def test_default_orders_and_backward_compatibility_task_names(self):
+    def test_local_updates_keep_reduction_order_without_publication_collectives(self):
         graph, store, backward, releases = graph_fixture()
         result = self.builder(store).build(graph, begin_id="begin", last_backward=backward,
                                           reader_releases=releases)
         self.assertEqual(graph.communication_sequence(), (
             "step0/reduce/right", "step0/reduce/left", "step0/global_statistics",
-            "step0/publish/right/broadcast", "step0/publish/left/broadcast",
         ))
         self.assertEqual(result.statistics_id, "step0/global_statistics")
         self.assertEqual(result.acceptance_id, "step0/accept_gradients")
@@ -121,6 +121,52 @@ class UpdateGraphTests(unittest.TestCase):
             graph, begin_id="begin", last_backward=backward, reader_releases=releases)
         self.assertEqual(graph.tasks["step0/optimizer/left/stage"].dependencies,
                          ("step0/publish/right/commit",))
+
+    def test_singleton_publication_omits_collective_and_roundtrip_for_both_policies(self):
+        singleton = SimpleNamespace(groups=SimpleNamespace(
+            resolve=lambda name: (SimpleNamespace(ranks=(0,)), None)))
+        for communicator in (None, singleton):
+            for residency in Residency:
+                with self.subTest(distributed=communicator is not None, residency=residency):
+                    graph, store, backward, releases = graph_fixture()
+                    for entry in store.entries.values():
+                        entry.spec.residency = residency
+                    result = self.builder(store, config=settings(window=1), communicator=communicator).build(
+                        graph, begin_id="begin", last_backward=backward, reader_releases=releases,
+                        commit_dependencies=("pipeline_ready",))
+                    self.assertFalse(any(call.operation == "broadcast" for call in result.manifest))
+                    for key in store.entries:
+                        prefix = f"step0/publish/{key}"
+                        commit = graph.tasks[f"{prefix}/commit"]
+                        self.assertEqual(result.publication_ids[key], commit.id)
+                        self.assertNotIn(f"{prefix}/broadcast", graph.tasks)
+                        self.assertNotIn(f"{prefix}/copy", graph.tasks)
+                        if residency == Residency.STREAMED:
+                            self.assertEqual({name for name in graph.tasks if name.startswith(prefix + "/")},
+                                             {commit.id})
+                            self.assertIn(f"step0/optimizer/{key}/apply", commit.dependencies)
+                            self.assertIn("pipeline_ready", commit.dependencies)
+                            self.assertTrue(set(releases[key]) <= set(commit.dependencies))
+                        else:
+                            self.assertEqual(commit.dependencies, (f"{prefix}/load", f"{prefix}/input_release"))
+                            self.assertEqual(graph.tasks[f"{prefix}/load"].lane, Lane.H2D)
+                            self.assertIn("pipeline_ready", graph.tasks[f"{prefix}/stage"].dependencies)
+                    self.assertEqual(graph.tasks["step0/optimizer/left/stage"].dependencies,
+                                     ("step0/publish/right/commit",))
+                    graph.validate()
+
+    def test_multi_replica_owner_retains_broadcast_and_replica_backing_refresh(self):
+        graph, store, backward, releases = graph_fixture()
+        communicator = SimpleNamespace(groups=SimpleNamespace(
+            resolve=lambda name: (SimpleNamespace(ranks=(0, 1)), None)))
+        result = self.builder(store, communicator=communicator).build(
+            graph, begin_id="begin", last_backward=backward, reader_releases=releases)
+        self.assertEqual(sum(call.operation == "broadcast" for call in result.manifest), len(store.entries))
+        for key in store.entries:
+            prefix = f"step0/publish/{key}"
+            self.assertEqual(result.publication_ids[key], f"{prefix}/broadcast")
+            self.assertEqual(graph.tasks[f"{prefix}/copy"].lane, Lane.D2H)
+            self.assertEqual(graph.tasks[f"{prefix}/commit"].dependencies, (f"{prefix}/copy",))
 
     def test_settings_and_custom_orders_are_snapshotted(self):
         graph, store, backward, releases = graph_fixture()

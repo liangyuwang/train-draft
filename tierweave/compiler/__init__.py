@@ -2,6 +2,8 @@
 
 from .validation import (
     RankGraphDescription,
+    certify_distributed_graphs,
+    certify_rank_graph,
     describe_rank_graph,
     deterministic_topological_order,
     validate_joint_graphs,
@@ -13,6 +15,8 @@ from .preview import (
 
 __all__ = [
     "RankGraphDescription",
+    "certify_distributed_graphs",
+    "certify_rank_graph",
     "describe_rank_graph",
     "deterministic_topological_order",
     "validate_joint_graphs",

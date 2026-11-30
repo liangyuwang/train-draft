@@ -1,6 +1,8 @@
 """Offline PP dependency/matching tests. These do not emulate NCCL kernels."""
 from dataclasses import replace
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from tierweave.runtime import Communicator, ProcessGroups
 from tierweave.core import ParallelMesh, validate_manifests
@@ -133,6 +135,95 @@ class PipelineTests(unittest.TestCase):
         self.assertIs(gate.lane, Lane.CPU)
         self.assertEqual(gate.dependencies, (plan.backward_ids[0],))
 
+    def test_steady_state_posts_both_directions_as_one_completion(self):
+        mesh = ParallelMesh(4, 1, 4)
+        upstream = _plan(mesh, 1, 6, synchronize_step=False)
+        downstream = _plan(mesh, 2, 6, synchronize_step=False)
+        exchange = "pipeline.exchange.stage1.mb0"
+        sent_forward = "pipeline.transfer.stage1.mb2.forward"
+        sent_backward = "pipeline.transfer.stage2.mb0.backward"
+        self.assertEqual(upstream.grad_ids[0], exchange)
+        self.assertEqual(downstream.input_ids[2], exchange)
+        self.assertIn(upstream.forward_ids[2], upstream.graph.tasks[exchange].dependencies)
+        self.assertIn(downstream.backward_ids[0], downstream.graph.tasks[exchange].dependencies)
+        self.assertIn("pipeline.stage2.mb2.activation_slot", downstream.graph.tasks[exchange].dependencies)
+        for plan in (upstream, downstream):
+            self.assertIs(plan.graph.tasks[exchange].lane, Lane.COMM)
+            self.assertIn(exchange, plan.global_communication)
+            for member in (sent_forward, sent_backward):
+                self.assertNotIn(member, plan.global_dependencies)
+                self.assertNotIn(member + ".send", plan.graph.tasks)
+                self.assertNotIn(member + ".recv", plan.graph.tasks)
+        ordinal = upstream.graph.tasks[exchange].communication_order
+        self.assertEqual(ordinal, downstream.graph.tasks[exchange].communication_order)
+        source = next(call for call in upstream.manifests[1] if call.order == ordinal)
+        destination = next(call for call in upstream.manifests[2] if call.order == ordinal)
+        self.assertEqual(source.operation, "batch_p2p")
+        self.assertEqual(destination.operation, "batch_p2p")
+        self.assertEqual([message.direction for message in source.transfers], ["send", "recv"])
+        self.assertEqual([message.direction for message in destination.transfers], ["recv", "send"])
+        self.assertEqual([message.dtype for message in source.transfers], ["bfloat16", "float32"])
+        self.assertEqual([message.shape for message in source.transfers], [(2, 5), (2, 5)])
+
+    def test_exchange_action_calls_one_batch_and_returns_its_receive(self):
+        mesh = ParallelMesh(2, 1, 2)
+        for rank, send_dtype, expected in ((0, "bfloat16", ("send", "recv")),
+                                          (1, "float32", ("recv", "send"))):
+            with self.subTest(rank=rank):
+                plan = _plan(mesh, rank, 2, synchronize_step=False)
+                task = plan.graph.tasks["pipeline.exchange.stage0.mb0"]
+                sent = SimpleNamespace(shape=(2, 4), dtype=f"torch.{send_dtype}")
+                received = object()
+                context = SimpleNamespace(get=lambda _: sent)
+                with patch.object(TensorSpec, "allocate", return_value=received), \
+                     patch.object(Communicator, "batch_p2p", return_value=()) as batch:
+                    output = task.action(context)
+                self.assertIs(output, received)
+                batch.assert_called_once()
+                operations = batch.call_args.args[1]
+                self.assertEqual(tuple(operation.direction for operation in operations), expected)
+                self.assertTrue(all(operation.peer == 1 - rank for operation in operations))
+                for operation in operations:
+                    self.assertIs(operation.tensor, sent if operation.direction == "send" else received)
+
+    def test_warmup_and_cooldown_remain_single_transfers(self):
+        for stages, microbatches in ((2, 1), (2, 4), (4, 2), (4, 7)):
+            with self.subTest(stages=stages, microbatches=microbatches):
+                plan = _plan(ParallelMesh(stages, 1, stages), 0, microbatches,
+                             synchronize_step=False)
+                expected = sum(max(0, microbatches - (stages - stage - 1))
+                               for stage in range(stages - 1))
+                exchanges = [key for key in plan.global_communication
+                             if key.startswith("pipeline.exchange.")]
+                self.assertEqual(len(exchanges), expected)
+                self.assertEqual(len(plan.global_communication),
+                                 2 * (stages - 1) * microbatches - expected)
+                self.assertIn("pipeline.transfer.stage0.mb0.forward", plan.global_communication)
+                self.assertIn(f"pipeline.transfer.stage1.mb{microbatches - 1}.backward",
+                              plan.global_communication)
+
+    def test_middle_stage_sends_before_its_next_receive(self):
+        plan = _plan(ParallelMesh(3, 1, 3), 1, 4, synchronize_step=False)
+        self.assertEqual(plan.graph.communication_sequence(), (
+            "pipeline.transfer.stage0.mb0.forward.recv",
+            "pipeline.transfer.stage1.mb0.forward.send",
+            "pipeline.transfer.stage0.mb1.forward.recv",
+            "pipeline.exchange.stage1.mb0",
+            "pipeline.exchange.stage0.mb0",
+            "pipeline.exchange.stage1.mb1",
+            "pipeline.exchange.stage0.mb1",
+            "pipeline.exchange.stage1.mb2",
+            "pipeline.transfer.stage1.mb2.backward.send",
+            "pipeline.transfer.stage2.mb3.backward.recv",
+            "pipeline.transfer.stage1.mb3.backward.send",
+        ))
+        # These constraints also survive the integrated joint planner's
+        # topological reorder, rather than relying on a local ordinal tie-break.
+        self.assertIn("pipeline.transfer.stage1.mb0.forward",
+                      plan.global_dependencies["pipeline.transfer.stage0.mb1.forward"])
+        self.assertIn("pipeline.transfer.stage1.mb2.backward",
+                      plan.global_dependencies["pipeline.transfer.stage2.mb3.backward"])
+
     def test_fence_does_not_keep_all_activation_outputs_alive(self):
         plan = _plan(ParallelMesh(4, 1, 4), 2, 6)
         fence = plan.graph.tasks["pipeline.stage2.step_fence"]
@@ -157,10 +248,13 @@ class PipelineTests(unittest.TestCase):
     def test_boundary_shapes_may_differ_between_stages(self):
         mesh = ParallelMesh(3, 1, 3)
         plan = _plan(mesh, 1, 2)
-        calls = plan.manifests[1]
+        calls = [message for call in plan.manifests[1]
+                 for message in (call.transfers if call.operation == "batch_p2p" else (call,))]
         self.assertTrue(any(call.shape == (2, 4) for call in calls))
         self.assertTrue(any(call.shape == (2, 5) for call in calls))
-        self.assertTrue(any(call.dtype == "float32" and call.operation == "recv" for call in calls))
+        self.assertTrue(any(call.dtype == "float32" and
+                            getattr(call, "direction", getattr(call, "operation", None)) == "recv"
+                            for call in calls))
 
     def test_missing_endpoint_hooks_rejected(self):
         mesh = ParallelMesh(2, 1, 2)
@@ -206,6 +300,20 @@ class PipelineLoweringTests(unittest.TestCase):
             self.assertIn(plan.retirement_ids[0], gate.dependencies)
         final = plan.graph.tasks[plan.completion_id]
         self.assertTrue(set(plan.retirement_ids.values()) <= set(final.dependencies))
+
+    def test_exchange_preserves_both_receive_window_retirement_gates(self):
+        mesh = ParallelMesh(4, 1, 4)
+        upstream = _lowered_plan(mesh, 1, 7)
+        downstream = _lowered_plan(mesh, 2, 7)
+        exchange = "pipeline.exchange.stage1.mb2"
+        for plan, gate_id, retired_microbatch in (
+            (upstream, "pipeline.stage1.mb2.gradient_slot", 0),
+            (downstream, "pipeline.stage2.mb4.activation_slot", 2),
+        ):
+            self.assertIn(gate_id, plan.graph.tasks[exchange].dependencies)
+            gate = plan.graph.tasks[gate_id]
+            self.assertIs(gate.lane, Lane.CPU)
+            self.assertIn(plan.retirement_ids[retired_microbatch], gate.dependencies)
 
     def test_lowered_rank_graphs_remain_acyclic_after_matching_transfers(self):
         for stages, microbatches in ((1, 1), (2, 1), (3, 2), (4, 7)):

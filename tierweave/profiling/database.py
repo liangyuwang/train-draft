@@ -238,7 +238,9 @@ class ProfileDatabase:
             if binding.source is MeasurementSource.HOST_OBSERVED and not allow_host_observed:
                 raise ValueError("Host-observed spans are not device service times; opt in explicitly")
             estimates[task_id] = self.estimate(binding.key, source=binding.source).ewma_seconds
-        result = TaskGraph()
+        # Preserve physical admission metadata. New estimates intentionally
+        # require recertification rather than retaining a stale execution stamp.
+        result = TaskGraph(scheduling=snapshot.scheduling)
         for task_id, task in snapshot.tasks.items():
             result.add(replace(task, estimated_seconds=estimates[task_id])
                        if task_id in estimates else task)

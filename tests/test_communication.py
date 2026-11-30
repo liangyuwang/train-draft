@@ -1,7 +1,7 @@
 """Pure-Python communication-plan validation; no PyTorch installation needed."""
 import unittest
 
-from tierweave.core import CommunicationCall, GroupSpec, ParallelMesh, validate_manifests
+from tierweave.core import CommunicationCall, GroupSpec, P2PMessage, ParallelMesh, validate_manifests
 
 
 class MeshTests(unittest.TestCase):
@@ -78,6 +78,43 @@ class ManifestTests(unittest.TestCase):
         validate_manifests(self.groups, {0: (send,), 1: (receive,)})
         with self.assertRaisesRegex(ValueError, "P2P signature"):
             validate_manifests(self.groups, {0: (send,), 1: (self.call(operation="recv", peer=0, shape=(8,)),)})
+
+    def test_bidirectional_exchange_is_one_atomic_completion(self):
+        left = CommunicationCall(3, "world", "batch_p2p", (), "batch", transfers=(
+            P2PMessage("send", 1, (2, 8), "bfloat16"),
+            P2PMessage("recv", 1, (2, 8), "float32"),
+        ))
+        right = CommunicationCall(7, "world", "batch_p2p", (), "batch", transfers=(
+            P2PMessage("recv", 0, (2, 8), "bfloat16"),
+            P2PMessage("send", 0, (2, 8), "float32"),
+        ))
+        # Manifest preflight permits peer-local ordinal numbering, as for
+        # individual P2P. Joint graph certification additionally aligns ordinals.
+        validate_manifests(self.groups, {0: (left,), 1: (right,)})
+        from dataclasses import replace
+
+        for bad in (
+            replace(right, transfers=right.transfers[::-1]),
+            replace(right, transfers=(right.transfers[0], replace(right.transfers[1], shape=(4, 8)))),
+            self.call(7, operation="recv", peer=0, shape=(2, 8), dtype="bfloat16"),
+        ):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "P2P batch"):
+                validate_manifests(self.groups, {0: (left,), 1: (bad,)})
+
+    def test_atomic_batch_declarations_reject_ambiguous_signatures(self):
+        messages = [P2PMessage("send", 1, (4,), "float32"), P2PMessage("recv", 1, (4,), "float32")]
+        call = CommunicationCall(0, "world", "batch_p2p", (), "batch", transfers=messages)
+        messages.clear()
+        self.assertEqual(len(call.transfers), 2)
+        for transfers in ((), call.transfers[:1], (
+            P2PMessage("send", 1, (4,), "float32"), P2PMessage("recv", 2, (4,), "float32"),
+        )):
+            with self.assertRaises(ValueError):
+                CommunicationCall(0, "world", "batch_p2p", (), "batch", transfers=transfers)
+        with self.assertRaisesRegex(ValueError, "Only batch_p2p"):
+            CommunicationCall(0, "world", "send", (4,), "float32", peer=1, transfers=call.transfers)
+        with self.assertRaisesRegex(ValueError, "signatures belong"):
+            CommunicationCall(0, "world", "batch_p2p", (4,), "float32", transfers=call.transfers)
 
 
 if __name__ == "__main__":
