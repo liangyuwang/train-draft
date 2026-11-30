@@ -44,7 +44,7 @@ class ProcessGroups:
         rank = dist.get_rank()
         handles: dict[str, Any] = {"world": dist.group.WORLD}
         for spec in mesh.groups():
-            if spec.kind == "world":
+            if spec.name == "world":
                 continue
             kwargs: dict[str, Any] = {"ranks": list(spec.ranks), "backend": backend}
             if timeout is not None:
@@ -94,7 +94,7 @@ class ProcessGroups:
         import torch.distributed as dist
 
         for spec in reversed(tuple(self.specs.values())):
-            if spec.kind != "world" and self.rank in spec.ranks:
+            if spec.name != "world" and self.rank in spec.ranks:
                 dist.destroy_process_group(self.handles[spec.name])
         self._closed = True
 

@@ -7,12 +7,14 @@ parameter replica collectives, then projects one topological order onto ranks.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import math
 import re
 from types import MappingProxyType
 from typing import Mapping, Protocol, Sequence
 
 from ..core.communication import CommunicationCall, ParallelMesh, validate_manifests
 from ..core.parameters import ParameterPlacement
+from ..core.layout import BucketLayout, ParameterRegion
 from ..compiler.validation import deterministic_topological_order as _topological
 
 
@@ -51,6 +53,7 @@ def plan_joint_communication(
     *, microbatches: int,
     parameter_order: Sequence[str],
     statistics: bool = True,
+    buckets: Sequence[BucketLayout] | None = None,
 ) -> JointCommunicationPlan:
     """Interleave stage-ready reductions with the PP drain without a global barrier.
 
@@ -62,7 +65,8 @@ def plan_joint_communication(
 
     A paired pipeline exchange occupies one ordinal: its constituent transfers
     are posted together and must not acquire sequential completion edges here.
-    Publication order follows ``parameter_order``. This is also the order used
+    Publication order follows the supplied bucket order (legacy parameters are
+    singleton buckets). This is also the order used
     for bounded optimizer windows, avoiding a cycle in which an early slot is
     held waiting for a later slot's publication. The final commit collective
     follows all publications and all old-version PP calls. Its actual local
@@ -91,6 +95,26 @@ def plan_joint_communication(
             mesh.coordinates(rank)[1] != placement.stage for rank in group.ranks
         ):
             raise ValueError(f"Parameter {placement.key} spans pipeline stages")
+
+    if buckets is None:
+        buckets = tuple(BucketLayout(
+            key, (key,), registry[key].group, registry[key].stage, registry[key].owner_rank,
+            registry[key].dtype, "resident", math.prod(registry[key].shape),
+            (ParameterRegion(key, 0, math.prod(registry[key].shape), registry[key].shape),),
+        ) for key in parameter_order)
+    else:
+        buckets = tuple(buckets)
+    if (any(not isinstance(bucket, BucketLayout) for bucket in buckets)
+            or len({bucket.id for bucket in buckets}) != len(buckets)
+            or tuple(key for bucket in buckets for key in bucket.keys) != parameter_order):
+        raise ValueError("Buckets must cover the global parameter order exactly once")
+    for bucket in buckets:
+        for region in bucket.regions:
+            placement = registry[region.key]
+            if (placement.group, placement.stage, placement.owner_rank, placement.dtype, placement.shape) != (
+                bucket.group, bucket.stage, bucket.owner_rank, bucket.dtype, region.shape
+            ):
+                raise ValueError(f"Bucket {bucket.id} differs from member placement {region.key}")
 
     logical = dict(pipeline_plan.global_dependencies)
     operations = {node for node in logical
@@ -145,17 +169,23 @@ def plan_joint_communication(
 
     update_nodes: dict[str, str] = {}
     previous_publication: str | None = None
-    for index, key in enumerate(parameter_order):
-        placement = registry[key]
+    for index, bucket in enumerate(buckets):
+        key = bucket.id
         reduction = f"reduce/{key}"
-        dependencies[reduction] = tuple(last_backward(rank) for rank in groups[placement.group].ranks)
+        # The abstract PP graph exposes stage boundaries. Every bucket member
+        # contributes a prerequisite here; the lowered rank graph additionally
+        # certifies its actual final gradient contribution and reader releases.
+        dependencies[reduction] = tuple(dict.fromkeys(
+            last_backward(rank) for member in bucket.keys for rank in groups[registry[member].group].ranks
+        ))
         priority[reduction] = (1, index)
         update_nodes[reduction] = reduction
     if statistics:
-        dependencies["statistics"] = tuple(f"reduce/{key}" for key in parameter_order)
+        dependencies["statistics"] = tuple(f"reduce/{bucket.id}" for bucket in buckets)
         priority["statistics"] = (3, 0)
         update_nodes["statistics"] = "statistics"
-    for index, key in enumerate(parameter_order):
+    for index, bucket in enumerate(buckets):
+        key = bucket.id
         publication = f"publish/{key}"
         deps = [f"reduce/{key}"]
         if statistics:
@@ -167,7 +197,7 @@ def plan_joint_communication(
         update_nodes[publication] = publication
         previous_publication = publication
     dependencies["commit"] = tuple(dict.fromkeys(
-        [*(f"publish/{key}" for key in parameter_order),
+        [*(f"publish/{bucket.id}" for bucket in buckets),
          *(last_backward(rank) for rank in range(mesh.world_size))]
     ))
     priority["commit"] = (4, 0)
@@ -183,18 +213,18 @@ def plan_joint_communication(
         rank: [replace(call, order=pp_orders[call.order]) for call in calls]
         for rank, calls in pipeline_plan.manifests.items()
     }
-    for key in parameter_order:
-        placement = registry[key]
-        group = groups[placement.group]
+    for bucket in buckets:
+        key = bucket.id
+        group = groups[bucket.group]
         for rank in group.ranks:
             manifests[rank].append(CommunicationCall(
-                update_orders[f"reduce/{key}"], placement.group, "reduce",
-                placement.shape, "float32", root=placement.owner_rank,
+                update_orders[f"reduce/{key}"], bucket.group, "reduce",
+                (bucket.numel,), "float32", root=bucket.owner_rank,
             ))
             if group.size > 1:
                 manifests[rank].append(CommunicationCall(
-                    update_orders[f"publish/{key}"], placement.group, "broadcast",
-                    placement.shape, placement.dtype, root=placement.owner_rank,
+                    update_orders[f"publish/{key}"], bucket.group, "broadcast",
+                    (bucket.numel,), bucket.dtype, root=bucket.owner_rank,
                 ))
     for calls in manifests.values():
         if statistics:

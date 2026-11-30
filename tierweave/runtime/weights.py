@@ -70,6 +70,7 @@ class WeightLease:
     keys: tuple[str, ...]
     version: int
     released: bool = False
+    buffers: HostBatch | None = None
 
 
 @dataclass
@@ -106,9 +107,13 @@ class WeightStore:
         if isinstance(rank, bool) or not isinstance(rank, int) or rank < 0:
             raise ValueError("rank must be a nonnegative integer")
         self.device = torch.device(device)
+        if self.device.type == "cuda" and self.device.index is None:
+            self.device = torch.device("cuda", torch.cuda.current_device())
         self.rank = rank
         self.entries: dict[str, WeightEntry] = {}
         self.pool = PinnedPool(max_pinned_bytes, pin=self.device.type == "cuda")
+        self.device_pool: PinnedPool | None = None
+        self.slots_configured = False
         self.lock = RLock()
 
     def register(self, spec: WeightSpec, initial: Any) -> WeightEntry:
@@ -123,7 +128,7 @@ class WeightStore:
                 raise ValueError("Register floating CPU tensors before device execution starts")
             if initial.numel() == 0:
                 raise ValueError("Empty weights are unsupported")
-            backing = initial.detach().to(dtype=getattr(torch, spec.dtype)).clone()
+            backing = initial.detach().to(dtype=getattr(torch, spec.dtype)).clone(memory_format=torch.contiguous_format)
             entry = WeightEntry(
                 spec, backing,
                 gpu_weight=backing.to(self.device, copy=True) if spec.residency == Residency.RESIDENT else None,
@@ -142,7 +147,8 @@ class WeightStore:
     def require_drained(self) -> None:
         """Check transfer/reader retirement without implicitly synchronizing CUDA."""
         with self.lock:
-            if self.pool.used_bytes or any(entry.active_leases for entry in self.entries.values()):
+            if (self.pool.active_leases or (self.device_pool is not None and self.device_pool.active_leases)
+                    or any(entry.active_leases for entry in self.entries.values())):
                 raise RuntimeError("Weight operation requires a drained runtime and no staging leases")
 
     def stage_weights(self, keys: Iterable[str], version: int) -> WeightStaging:
@@ -159,14 +165,20 @@ class WeightStore:
                 key: self.entries[key].backing for key in keys
                 if self.entries[key].spec.residency == Residency.STREAMED
             }
-            return WeightStaging(keys, version, self.pool.allocate(templates, copy=True))
+            return WeightStaging(keys, version, self.pool.allocate(
+                templates, copy=True, group="weights" if self.slots_configured and templates else None))
 
     def load_weights(self, staging: WeightStaging, ctx: TaskContext) -> WeightLease:
         """H2D task: create a lease usable after this task's completion event."""
         if staging.host.released:
             raise RuntimeError("Weight staging has already been released")
         tensors: dict[str, Any] = {}
+        buffers = None
         with self.lock:
+            streamed = {key: staging.host.tensors[key] for key in staging.keys
+                        if self.entries[key].spec.residency == Residency.STREAMED}
+            if streamed and self.device_pool is not None:
+                buffers = self.device_pool.allocate(streamed, group="weights")
             for key in staging.keys:
                 entry = self.entries[key]
                 if (entry.version != staging.version or entry.backing_version != staging.version
@@ -177,10 +189,14 @@ class WeightStore:
                         raise RuntimeError(f"GPU publication not committed for {key}")
                     tensors[key] = entry.gpu_weight
                 else:
-                    tensors[key] = staging.host.tensors[key].to(self.device, non_blocking=True, copy=True)
+                    if buffers is None:
+                        tensors[key] = staging.host.tensors[key].to(self.device, non_blocking=True, copy=True)
+                    else:
+                        tensors[key] = buffers.tensors[key]
+                        tensors[key].copy_(staging.host.tensors[key], non_blocking=True)
             for key in staging.keys:
                 self.entries[key].active_leases += 1
-        lease = WeightLease(tensors, staging.keys, staging.version)
+        lease = WeightLease(tensors, staging.keys, staging.version, buffers=buffers)
         ctx.retain(staging, lease)
         return lease
 
@@ -194,6 +210,8 @@ class WeightStore:
             for key in lease.keys:
                 self.entries[key].active_leases -= 1
             lease.tensors.clear()
+            if lease.buffers is not None:
+                lease.buffers.release()
             lease.released = True
 
     def prepare_publication(self, key: str, value: Any, version: int) -> None:
@@ -244,10 +262,14 @@ class WeightStore:
             entry = self.entries[staging.key]
             if staging.version != entry.version + 1 or entry.pending_version != staging.version:
                 raise RuntimeError("Publication staging has a stale version")
-            if self.rank == entry.spec.owner_rank:
-                tensor = staging.host.tensors[staging.key].to(self.device, non_blocking=True, copy=True)
+            if entry.active_leases:
+                raise RuntimeError("Publication must wait for old readers to retire")
+            if entry.spec.residency is Residency.RESIDENT:
+                tensor = entry.gpu_weight
             else:
                 tensor = torch.empty(entry.backing.shape, dtype=entry.backing.dtype, device=self.device)
+            if self.rank == entry.spec.owner_rank:
+                tensor.copy_(staging.host.tensors[staging.key], non_blocking=True)
         ctx.retain(staging, tensor)
         return tensor
 
@@ -261,6 +283,8 @@ class WeightStore:
                 raise RuntimeError("Source backing does not match the publication version")
             if tuple(tensor.shape) != tuple(entry.backing.shape) or tensor.dtype != entry.backing.dtype:
                 raise ValueError("Published tensor shape/dtype differs from the registered weight")
+            if entry.spec.residency is Residency.RESIDENT and tensor is not entry.gpu_weight:
+                raise ValueError("Resident publication must use the registered device storage")
             host = self.pool.allocate({key: tensor})
             host.tensors[key].copy_(tensor, non_blocking=True)
             entry.pending_version = version
@@ -283,7 +307,6 @@ class WeightStore:
                 raise RuntimeError("Source backing and publication versions disagree")
             entry.backing.copy_(publication.host.tensors[publication.key])
             if entry.spec.residency == Residency.RESIDENT:
-                entry.gpu_weight = publication.tensor
                 entry.gpu_version = publication.version
             entry.version = publication.version
             entry.backing_version = publication.version
@@ -312,9 +335,9 @@ class WeightStore:
                 raise RuntimeError("Local publication conflicts with readers or version ordering")
             if entry.spec.residency == Residency.RESIDENT:
                 if (not isinstance(tensor, torch.Tensor) or tensor.device != entry.gpu_weight.device
-                        or tensor.shape != entry.backing.shape or tensor.dtype != entry.backing.dtype):
+                        or tensor.shape != entry.backing.shape or tensor.dtype != entry.backing.dtype
+                        or tensor is not entry.gpu_weight):
                     raise ValueError("Resident publication requires its matching completed device tensor")
-                entry.gpu_weight = tensor
                 entry.gpu_version = version
             elif tensor is not None:
                 raise ValueError("Streamed local publication does not require a device tensor")
@@ -352,5 +375,5 @@ class WeightStore:
                 entry.backing_version = version
                 entry.pending_version = None
                 if entry.spec.residency == Residency.RESIDENT:
-                    entry.gpu_weight = entry.backing.to(self.device, copy=True)
+                    entry.gpu_weight.copy_(entry.backing)
                     entry.gpu_version = version

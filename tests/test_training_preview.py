@@ -117,7 +117,8 @@ class TrainingPreviewTests(unittest.TestCase):
         self.assertEqual(owner["compiler_required_staging_bytes"], 832)
         self.assertEqual(replica["cpu_owner_master_bytes"], 0)
         self.assertEqual(replica["cpu_owner_optimizer_state_bytes"], 0)
-        self.assertEqual(replica["compiler_required_staging_bytes"], 320)
+        # Nonowners reserve weight/publication slots, never optimizer packets.
+        self.assertEqual(replica["compiler_required_staging_bytes"], 192)
         for resource in (owner, replica):
             self.assertEqual(resource["pinned_staging_budget_bytes"], 4096)
             self.assertTrue(all(value is None for value in resource["unknown_bytes"].values()))

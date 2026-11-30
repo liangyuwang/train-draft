@@ -11,16 +11,16 @@ from ..core.communication import CommunicationCall
 from ..runtime.distributed import Communicator
 from ..core.graph import Lane, Task, TaskContext, TaskGraph
 from ..runtime.executor import Executor, ExecutionResult
-from ..runtime.weights import Residency
 from .state import ParameterStore
 from .lowering import FunctionalStageLowerer
-from .updates import UpdateGraphBuilder
+from .updates import UpdateGraphBuilder, describe_local_buckets
 from ..core.tensors import TensorSpec
 from .pipeline import PipelineGraphBuilder, PipelineGraphPlan
 from ..core.parameters import ParameterPlacement
 from ..compiler.validation import describe_rank_graph, validate_joint_graphs
 from .joint_schedule import JointCommunicationPlan, plan_joint_communication
 from .options import engine_option_default, validate_engine_options
+from .buffers import buffer_slot_bytes, buffer_slot_layouts
 
 
 def suggested_parameter_order(invocations: Sequence[Invocation]) -> tuple[str, ...]:
@@ -155,6 +155,18 @@ class TrainingEngine:
         self.config = config
         self.communicator = communicator
         self.pipeline = pipeline
+        if (communicator is not None and hasattr(communicator.groups, "rank")
+                and communicator.groups.rank != store.rank):
+            raise ValueError("Store and communicator global ranks differ")
+        self.layout_plan = getattr(store, "layout_plan", None)
+        if self.layout_plan is not None:
+            if parameter_order is None:
+                parameter_order = self.layout_plan.parameter_order
+            elif tuple(parameter_order) != self.layout_plan.parameter_order:
+                raise ValueError("Parameter order must match the immutable bucket layout plan")
+            if parameter_groups is None:
+                parameter_groups = {placement.key: placement.group for placement in self.layout_plan.placements
+                                    if placement.key in store.entries}
         if pipeline is not None:
             if communicator is None:
                 raise ValueError("Pipeline execution requires an explicit communicator")
@@ -175,6 +187,11 @@ class TrainingEngine:
         if len(set(self.parameter_order)) != len(self.parameter_order) or referenced - set(self.parameter_order):
             raise ValueError("Global parameter order must contain unique keys and every local parameter")
         self.keys = tuple(key for key in self.parameter_order if key in store.entries)
+        if hasattr(store, "bind_bucket_groups"):
+            store.bind_bucket_groups(self.parameter_groups)
+        self.buckets = describe_local_buckets(store, self.keys, self.parameter_groups)
+        self.bucket_order = (self.layout_plan.bucket_ids if self.layout_plan is not None
+                             else self.parameter_order)
         for key in self.keys:
             spec = store.entries[key].spec
             if communicator is None:
@@ -197,25 +214,50 @@ class TrainingEngine:
         self._validated_certificate: tuple[Any, ...] | None = None
         if pipeline is not None:
             self._validate_pipeline_registry()
+        if self.layout_plan is not None:
+            layout_groups = {group.name: group for group in self.layout_plan.groups}
+            mesh = None if communicator is None else getattr(communicator.groups, "mesh", None)
+            if mesh is not None:
+                for bucket in self.layout_plan.buckets:
+                    if (bucket.stage >= mesh.pp_degree or any(
+                            mesh.coordinates(rank)[1] != bucket.stage
+                            for rank in layout_groups[bucket.group].ranks)):
+                        raise ValueError("Bucket layout stage differs from the communicator mesh")
+            for bucket in self.buckets:
+                declared = layout_groups[bucket.group]
+                if communicator is None and len(declared.ranks) != 1:
+                    raise ValueError("Multi-rank bucket replicas require a communicator")
+                if communicator is not None:
+                    actual, _ = communicator.groups.resolve(bucket.group)
+                    if actual.ranks != declared.ranks:
+                        raise ValueError("Bucket layout replica membership differs from the communicator")
+            expected = {placement.key: placement for placement in self.layout_plan.placements}
+            for key in self.keys:
+                placement = expected[key]
+                entry = store.entries[key]
+                if (placement.owner_rank != entry.spec.owner_rank or placement.dtype != entry.spec.dtype
+                        or placement.shape != tuple(entry.backing.shape)
+                        or self.parameter_groups.get(key, placement.group) != placement.group):
+                    raise ValueError(f"Local parameter metadata differs from its bucket layout: {key}")
         self._validate_staging_budget()
+        if hasattr(store, "configure_slots"):
+            store.configure_slots(self.config.prefetch_depth, self.config.optimizer_window,
+                                  invocation_keys=tuple(call.block.parameter_keys for call in self.invocations))
+
+    def slot_layouts(self) -> tuple[dict[str, Any], dict[str, Any]]:
+        """The same pure slot-capacity description used by ParameterStore."""
+        parameters = {
+            key: (entry.backing.numel(), entry.spec.dtype, entry.spec.residency.value,
+                  tuple(entry.optimizer_state)) for key, entry in self.store.entries.items()
+        }
+        return buffer_slot_layouts(
+            parameters, self.buckets, self.store.rank, self.config.prefetch_depth,
+            self.config.optimizer_window, tuple(call.block.parameter_keys for call in self.invocations),
+        )
 
     def required_staging_bytes(self) -> int:
-        """Conservative weight/update staging bound; excludes inputs and activations."""
-        entries = self.store.entries
-        max_weights = max(sum(
-            entries[key].backing.numel() * entries[key].backing.element_size()
-            for key in call.block.parameter_keys
-            if entries[key].spec.residency is Residency.STREAMED
-        ) for call in self.invocations)
-        max_update = max((
-            2 * sum(state.numel() * state.element_size() for state in entry.optimizer_state.values())
-            + entry.gradient.numel() * 4
-            + 2 * entry.backing.numel() * entry.backing.element_size()
-            for entry in entries.values()
-        ), default=0)
-        # Conservative upper bound, since input/output staging can briefly
-        # coexist until their CPU cleanup events execute.
-        return self.config.prefetch_depth * max_weights + self.config.optimizer_window * max_update
+        """Reserved host slot bytes; excludes inputs, activations and workspace."""
+        return buffer_slot_bytes(self.slot_layouts()[0])
 
     def _validate_staging_budget(self) -> None:
         needed = self.required_staging_bytes()
@@ -225,8 +267,6 @@ class TrainingEngine:
     def _validate_pipeline_registry(self) -> None:
         assert self.pipeline is not None and self.communicator is not None
         mesh = self.communicator.groups.mesh
-        if self.communicator.groups.rank != self.store.rank:
-            raise ValueError("Store and communicator global ranks differ")
         _, stage, _ = mesh.coordinates(self.store.rank)
         if len(self.pipeline.boundaries) != mesh.pp_degree - 1:
             raise ValueError("Boundary count must equal PP degree minus one")
@@ -289,7 +329,10 @@ class TrainingEngine:
         )
         pipeline_plan = None
         joint_plan = None
-        certificate: tuple[Any, ...] = ()
+        certificate: tuple[Any, ...] = (() if self.layout_plan is None else (
+            self.layout_plan.signature, self.parameter_order, len(batches),
+            self.config.check_finite, self.config.max_grad_norm,
+        ))
         if self.pipeline is None:
             graph = TaskGraph()
             lowerer.setup(graph)
@@ -317,6 +360,7 @@ class TrainingEngine:
                 mesh, pipeline_plan, self.pipeline.parameters, microbatches=len(batches),
                 parameter_order=self.parameter_order,
                 statistics=self.config.check_finite or self.config.max_grad_norm is not None,
+                buckets=self.layout_plan.buckets if self.layout_plan is not None else None,
             )
             graph = TaskGraph()
             for task in pipeline_plan.graph.tasks.values():
@@ -327,6 +371,7 @@ class TrainingEngine:
             certificate = (
                 mesh, self.pipeline, self.parameter_order, len(batches),
                 self.config.check_finite, self.config.max_grad_norm,
+                None if self.layout_plan is None else self.layout_plan.signature,
             )
         updates = UpdateGraphBuilder(
             self.store, self.keys, self.parameter_order, self.config, self.communicator,
@@ -356,7 +401,10 @@ class TrainingEngine:
                 raise ValueError("Lowered communication differs from the global joint plan")
 
         def summarize(ctx: TaskContext) -> float:
-            if self.store.pool.used_bytes or any(entry.active_leases for entry in self.store.entries.values()):
+            device_pool = getattr(getattr(self.store, "weights", None), "device_pool", None)
+            if (self.store.pool.used_bytes or getattr(self.store.pool, "active_leases", 0)
+                    or (device_pool is not None and (device_pool.used_bytes or device_pool.active_leases))
+                    or any(entry.active_leases for entry in self.store.entries.values())):
                 raise RuntimeError("Step ended with outstanding parameter or staging leases")
             if any(entry.version != version + 1 for entry in self.store.entries.values()):
                 raise RuntimeError("Step ended before every local parameter publication committed")
@@ -385,15 +433,15 @@ class TrainingEngine:
 
         return canonical((dict(description.dependencies), dict(description.communication_tasks),
                           dict(description.launch_dependencies), dict(description.fused_tasks),
-                          description.scheduling))
+                          description.scheduling, self.slot_layouts()))
 
     def _certify_pipeline(self, plan: CompiledStep, control_group: Any) -> None:
-        """One Gloo setup exchange certifies the actual combined rank graphs."""
+        """One Gloo setup exchange certifies lowered graphs and bucket layouts."""
         import torch.distributed as dist
 
         mesh = self.communicator.groups.mesh
         if str(dist.get_backend(control_group)).lower() != "gloo" or dist.get_world_size(control_group) != mesh.world_size:
-            raise ValueError("Pipeline certification requires a world-sized Gloo control group")
+            raise ValueError("Distributed graph certification requires a world-sized Gloo control group")
         packet = (self.store.rank, self.version, plan.certificate, plan.manifest, describe_rank_graph(plan.graph))
         packets: list[Any] = [None] * mesh.world_size
         dist.all_gather_object(packets, packet, group=control_group)
@@ -424,7 +472,7 @@ class TrainingEngine:
                 if self._validated_manifest is None:
                     if control_group is None:
                         raise ValueError("First distributed train_step requires a Gloo control_group for plan preflight")
-                    if plan.joint_plan is not None:
+                    if plan.joint_plan is not None or getattr(self, "layout_plan", None) is not None:
                         self._certify_pipeline(plan, control_group)
                         self._validated_graph = self._graph_signature(plan)
                         self._validated_certificate = plan.certificate
@@ -436,7 +484,7 @@ class TrainingEngine:
                         "Communication manifest changed after preflight; rebuild and validate "
                         "the engine collectively before issuing more distributed work"
                     )
-                if plan.joint_plan is not None and (
+                if (plan.joint_plan is not None or getattr(self, "layout_plan", None) is not None) and (
                     plan.certificate != self._validated_certificate or self._graph_signature(plan) != self._validated_graph
                 ):
                     raise RuntimeError("Certified pipeline graph changed; rebuild and certify collectively")

@@ -17,7 +17,8 @@ counted once, while each use contributes computation, activations and gradients.
 | Streamed weights (scheme 2) | Per-parameter policy, bounded pinned staging, weight leases, forward/backward reload under one version |
 | Mixed residency | Both policies in the same store and training step |
 | Optimizer offload | CPU state staging → GPU Muon/AdamW → D2H direction/state → CPU master update → weight publication |
-| Distributed ownership | Complete parameter/matrix units, SUM reduction to owner and broadcast from owner; dense and expert replica groups are distinct |
+| Bucketized ZeRO-1 | Whole-parameter buckets, SUM reduction and broadcast per bucket; owner-only optimizer shards with dense/expert load balancing |
+| Planned memory layout | Shared contiguous replica arenas, compact owner state arenas and bounded reusable host/device transfer slots |
 | CPU/GPU overlap | Dedicated compute, H2D, D2H, communication and optimizer CUDA streams, plus CPU workers |
 | Dependency safety | Device event waits, actual completion before CPU consumers, bounded windows and explicit versions |
 | Distributed safety | Deterministic group creation and joint communication ordering; preflight validates actual cross-rank task dependencies |
@@ -44,7 +45,7 @@ tierweave/
   configuration/      Option schemas, validation and capability metadata
   modeling/           Functional/recomputing PyTorch block adapter
   training/           State, optimizers, engine, offload lowering and 1F1B/PP
-  planning/           Heterogeneous placement and complete-parameter ownership
+  planning/           Heterogeneous placement, bucket ownership and storage layout
   profiling/          Measured-cost database and resource simulation
 examples/             Planning, single-device, DP, PP and integrated offload examples
 tests/                Dependency, storage, planning and optional numerical tests
@@ -130,7 +131,7 @@ python -m examples.train_toy --device cuda --residency resident --dtype bfloat16
 python -m examples.train_toy --device cuda --residency streamed --dtype bfloat16
 python -m examples.train_toy --device cuda --residency mixed --trace trace.json
 
-# Two local GPUs, dense DP and complete-parameter optimizer owners
+# Two local GPUs, dense DP and bucket optimizer owners
 torchrun --standalone --nproc-per-node=2 -m examples.train_distributed --gpus-per-node 2
 
 # PP + owner-sharded updates, with a residency policy for each stage
@@ -165,8 +166,12 @@ but there is no bundled MoE router or specialized grouped-GEMM kernel.
 
 Placement chooses contiguous partitions and keeps all uses of a shared parameter
 in one stage; cross-stage parameter replicas are not automatically synthesized.
-Optimizer communication uses complete-unit reduce/broadcast. Packed
-reduce-scatter/all-gather buckets are a future performance optimization.
+Optimizer communication uses contiguous whole-parameter buckets with
+reduce/broadcast; reduce-scatter/all-gather is not implemented. Build a
+`BucketLayoutPlan` before `ParameterStore.from_plan` to allocate final arenas and
+derive optimizer ownership together. Incremental registration retains singleton
+buckets. See [bucket layout and ZeRO-1](docs/bucket_layout.md) for allocation,
+copy boundaries and arbitrary named module-internal group interfaces.
 
 See [integrated training](docs/integrated_training.md),
 [architecture](docs/architecture.md), [package structure](docs/package_structure.md),

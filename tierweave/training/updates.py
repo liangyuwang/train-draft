@@ -15,6 +15,7 @@ from ..core.communication import CommunicationCall
 from ..runtime.distributed import Communicator
 from ..runtime.weights import Residency
 from ..core.graph import Lane, Task, TaskContext, TaskGraph
+from ..core.layout import BucketLayout, ParameterRegion
 from .state import ParameterStore
 
 
@@ -66,6 +67,35 @@ def _task_ids(values: Sequence[str], label: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(result))
 
 
+def describe_local_buckets(
+    store: Any, keys: Sequence[str], parameter_groups: Mapping[str, str],
+) -> tuple[BucketLayout, ...]:
+    """Use planned storage buckets, or describe legacy singleton registrations.
+
+    The fallback only reads tensor metadata, so compile-only adapters need not
+    construct a numerical store. Legacy keys remain their bucket identifiers.
+    """
+    registered = getattr(store, "buckets", None)
+    if registered:
+        plan = getattr(store, "layout_plan", None)
+        order = plan.bucket_ids if plan is not None else tuple(keys)
+        buckets = tuple(registered[key] for key in order if key in registered)
+        if {key for bucket in buckets for key in bucket.keys} != set(keys):
+            raise ValueError("Update keys must cover complete local storage buckets")
+        return buckets
+    result = []
+    for key in keys:
+        entry = store.entries[key]
+        shape = tuple(entry.backing.shape)
+        size = math.prod(shape)
+        result.append(BucketLayout(
+            key, (key,), parameter_groups.get(key, "world"), 0,
+            entry.spec.owner_rank, entry.spec.dtype, entry.spec.residency.value, size,
+            (ParameterRegion(key, 0, size, shape),),
+        ))
+    return tuple(result)
+
+
 class UpdateGraphBuilder:
     """Compile reduction, offloaded updates and replica publication together.
 
@@ -76,7 +106,7 @@ class UpdateGraphBuilder:
     work. Reduction dependencies can add a shared prerequisite when required.
 
     A caller integrating P2P and collectives supplies globally agreed order IDs
-    under ``reduce/{key}``, ``statistics`` and ``publish/{key}``. Otherwise the
+    under ``reduce/{bucket_id}``, ``statistics`` and ``publish/{bucket_id}``. Otherwise the
     default ordering is all reductions, optional statistics, then publications.
     Only local keys (and statistics when enabled) need custom entries. Keys are
     processed in the supplied order to bound optimizer/publication windows;
@@ -112,14 +142,18 @@ class UpdateGraphBuilder:
         self.parameter_groups = MappingProxyType(dict(parameter_groups))
         self.version = version
         self.prefix = prefix
-        index = {key: position for position, key in enumerate(self.parameter_order)}
-        required = [token for key in self.keys for token in (f"reduce/{key}", f"publish/{key}")]
+        self.buckets = describe_local_buckets(store, self.keys, self.parameter_groups)
+        layout = getattr(store, "layout_plan", None)
+        self.bucket_order = layout.bucket_ids if layout is not None else self.parameter_order
+        index = {key: position for position, key in enumerate(self.bucket_order)}
+        required = [token for bucket in self.buckets
+                    for token in (f"reduce/{bucket.id}", f"publish/{bucket.id}")]
         if self.settings.check_finite or self.settings.max_grad_norm is not None:
             required.append("statistics")
         if communication_orders is None:
             orders = {
-                **{f"reduce/{key}": index[key] for key in self.keys},
-                **{f"publish/{key}": len(index) + 1 + index[key] for key in self.keys},
+                **{f"reduce/{bucket.id}": index[bucket.id] for bucket in self.buckets},
+                **{f"publish/{bucket.id}": len(index) + 1 + index[bucket.id] for bucket in self.buckets},
                 "statistics": len(index),
             }
         else:
@@ -133,20 +167,22 @@ class UpdateGraphBuilder:
             raise ValueError("Local communication order IDs must be unique")
         self.orders = MappingProxyType(orders)
         local_publications = set()
-        for key in self.keys:
-            owner = store.entries[key].spec.owner_rank
+        for bucket in self.buckets:
+            owner = bucket.owner_rank
+            if any(store.entries[key].spec.owner_rank != owner for key in bucket.keys):
+                raise ValueError("All bucket members must share one optimizer owner")
             if communicator is None:
                 if owner != store.rank:
                     raise ValueError("Remote owners require a communicator")
-                local_publications.add(key)
+                local_publications.add(bucket.id)
             else:
-                if key not in self.parameter_groups:
-                    raise ValueError(f"Missing replica group for {key}")
-                group, _ = communicator.groups.resolve(self.parameter_groups[key])
+                if any(self.parameter_groups.get(key) != bucket.group for key in bucket.keys):
+                    raise ValueError(f"Bucket {bucket.id} members must share its replica group")
+                group, _ = communicator.groups.resolve(bucket.group)
                 if store.rank not in group.ranks or owner not in group.ranks:
-                    raise ValueError(f"Parameter {key} owner and local rank must belong to its replica group")
+                    raise ValueError(f"Bucket {bucket.id} owner and local rank must belong to its replica group")
                 if len(group.ranks) == 1:
-                    local_publications.add(key)
+                    local_publications.add(bucket.id)
         self.local_publications = frozenset(local_publications)
 
     def build(
@@ -182,24 +218,24 @@ class UpdateGraphBuilder:
         reductions: dict[str, str] = {}
         publications: dict[str, str] = {}
         cleanup: list[str] = []
-        for key in self.keys:
-            entry = self.store.entries[key]
+        for bucket in self.buckets:
+            key = bucket.id
 
-            def reduce(ctx: TaskContext, key: str = key) -> Any:
-                gradient = self.store.gradient(key)
+            def reduce(ctx: TaskContext, bucket: BucketLayout = bucket) -> Any:
+                gradient = self.store.bucket_gradient(bucket.id)
                 if self.communicator is not None:
                     return self.communicator.reduce_to_owner(
-                        ctx, gradient, group=self.parameter_groups[key],
-                        owner=self.store.entries[key].spec.owner_rank,
+                        ctx, gradient, group=bucket.group, owner=bucket.owner_rank,
                     )
                 return gradient
 
             order = self.orders[f"reduce/{key}"]
             reductions[key] = add(f"reduce/{key}", Lane.COMM, reduce,
-                                  (last_backward[key], *reduction_dependencies), order=order)
+                                  (*(last_backward[member] for member in bucket.keys),
+                                   *reduction_dependencies), order=order)
             if self.communicator is not None:
-                manifest.append(CommunicationCall(order, self.parameter_groups[key], "reduce",
-                    tuple(entry.gradient.shape), "float32", root=entry.spec.owner_rank))
+                manifest.append(CommunicationCall(order, bucket.group, "reduce",
+                    (bucket.numel,), "float32", root=bucket.owner_rank))
 
         norm_id: str | None = None
         acceptance_id: str | None = None
@@ -245,18 +281,21 @@ class UpdateGraphBuilder:
             acceptance_id = add("accept_gradients", Lane.CPU, accept, (host_stats,))
 
         commits: list[str] = []
-        for position, key in enumerate(self.keys):
-            entry = self.store.entries[key]
+        for position, bucket in enumerate(self.buckets):
+            key = bucket.id
+            bucket_releases = tuple(dict.fromkeys(
+                task for member in bucket.keys for task in releases[member]
+            ))
             slot_deps = (
                 (commits[position - self.settings.optimizer_window],)
                 if position >= self.settings.optimizer_window else (begin_id,)
             )
             update_deps: tuple[str, ...] = slot_deps
-            if entry.spec.owner_rank == self.store.rank:
+            if bucket.owner_rank == self.store.rank:
                 staged = add(f"optimizer/{key}/stage", Lane.CPU,
-                             lambda ctx, key=key: self.store.stage_optimizer(key), slot_deps)
+                             lambda ctx, key=key: self.store.stage_optimizer_bucket(key), slot_deps)
                 loaded = add(f"optimizer/{key}/load", Lane.H2D,
-                             lambda ctx, source=staged: self.store.load_optimizer(ctx.get(source), ctx), (staged,))
+                             lambda ctx, source=staged: self.store.load_optimizer_bucket(ctx.get(source), ctx), (staged,))
                 input_release = add(f"optimizer/{key}/input_release", Lane.CPU,
                                     lambda ctx, source=staged: ctx.get(source).release(),
                                     (loaded, staged), priority=20)
@@ -272,36 +311,40 @@ class UpdateGraphBuilder:
                         coefficient = (
                             self.settings.max_grad_norm / (ctx.get(norm_id)[0].sqrt() + 1e-12)
                         ).clamp(max=1)
-                        self.store.gradient(key).mul_(coefficient.to(torch.float32))
-                    return self.store.compute_update(key, ctx.get(source), ctx)
+                        self.store.bucket_gradient(key).mul_(coefficient.to(torch.float32))
+                    return self.store.compute_bucket_update(key, ctx.get(source), ctx)
 
                 computed = add(f"optimizer/{key}/compute", Lane.OPTIMIZER, compute, gpu_deps)
                 copied = add(f"optimizer/{key}/copy", Lane.D2H,
-                             lambda ctx, source=computed: self.store.copy_update_to_cpu(ctx.get(source), ctx),
+                             lambda ctx, source=computed: self.store.copy_bucket_update_to_cpu(ctx.get(source), ctx),
                              (computed, input_release))
-                apply_deps = [copied, *releases[key], *commit_dependencies]
+                device_release = add(f"optimizer/{key}/device_release", Lane.CPU,
+                    lambda ctx, update=computed, state=loaded: self.store.release_bucket_update(
+                        ctx.get(update), ctx.get(state)), (computed, loaded, copied), priority=20)
+                cleanup.append(device_release)
+                apply_deps = [copied, device_release, *bucket_releases, *commit_dependencies]
                 if acceptance_id is not None:
                     apply_deps.append(acceptance_id)
                 applied = add(f"optimizer/{key}/apply", Lane.CPU,
-                              lambda ctx, source=copied: self.store.apply_update(ctx.get(source)), apply_deps)
+                              lambda ctx, source=copied: self.store.apply_bucket_update(ctx.get(source)), apply_deps)
                 update_deps = (applied,)
             elif acceptance_id is not None:
                 update_deps = (*slot_deps, acceptance_id)
 
-            publication_deps = (*update_deps, *releases[key], *commit_dependencies)
-            if key in self.local_publications and entry.spec.residency == Residency.STREAMED:
+            publication_deps = (*update_deps, *bucket_releases, *commit_dependencies)
+            if key in self.local_publications and bucket.residency == Residency.STREAMED.value:
                 committed = add(f"publish/{key}/commit", Lane.CPU,
-                                lambda ctx, key=key: self.store.commit_local_publication(key, self.version + 1),
+                                lambda ctx, key=key: self.store.commit_local_bucket_publication(key, self.version + 1),
                                 publication_deps)
                 publications[key] = committed
                 commits.append(committed)
                 continue
 
             staged_pub = add(f"publish/{key}/stage", Lane.CPU,
-                             lambda ctx, key=key: self.store.publication_stage(key, self.version + 1),
+                             lambda ctx, key=key: self.store.publication_stage_bucket(key, self.version + 1),
                              publication_deps)
             loaded_pub = add(f"publish/{key}/load", Lane.H2D,
-                             lambda ctx, source=staged_pub: self.store.load_publication(ctx.get(source), ctx),
+                             lambda ctx, source=staged_pub: self.store.load_publication_bucket(ctx.get(source), ctx),
                              (staged_pub,))
             pub_release = add(f"publish/{key}/input_release", Lane.CPU,
                               lambda ctx, source=staged_pub: ctx.get(source).release(),
@@ -310,32 +353,36 @@ class UpdateGraphBuilder:
 
             if key in self.local_publications:
                 committed = add(f"publish/{key}/commit", Lane.CPU,
-                                lambda ctx, key=key, source=loaded_pub: self.store.commit_local_publication(
+                                lambda ctx, key=key, source=loaded_pub: self.store.commit_local_bucket_publication(
                                     key, self.version + 1, ctx.get(source)),
                                 (loaded_pub, pub_release))
                 publications[key] = committed
                 commits.append(committed)
                 continue
 
-            def publish(ctx: TaskContext, key: str = key, source: str = loaded_pub) -> Any:
+            def publish(ctx: TaskContext, bucket: BucketLayout = bucket, source: str = loaded_pub) -> Any:
                 tensor = ctx.get(source)
                 if self.communicator is not None:
-                    self.communicator.broadcast(ctx, tensor, group=self.parameter_groups[key],
-                                                owner=self.store.entries[key].spec.owner_rank)
+                    self.communicator.broadcast(ctx, tensor, group=bucket.group, owner=bucket.owner_rank)
                 return tensor
 
             order = self.orders[f"publish/{key}"]
             published = add(f"publish/{key}/broadcast", Lane.COMM, publish, (loaded_pub,), order=order)
             publications[key] = published
             if self.communicator is not None:
-                manifest.append(CommunicationCall(order, self.parameter_groups[key], "broadcast",
-                    tuple(entry.backing.shape), entry.spec.dtype, root=entry.spec.owner_rank))
+                manifest.append(CommunicationCall(order, bucket.group, "broadcast",
+                    (bucket.numel,), bucket.dtype, root=bucket.owner_rank))
+            if bucket.owner_rank == self.store.rank:
+                commits.append(add(f"publish/{key}/commit", Lane.CPU,
+                    lambda ctx, key=key, source=published: self.store.commit_owner_bucket_publication(
+                        key, self.version + 1, ctx.get(source)), (published, pub_release)))
+                continue
             copied_pub = add(f"publish/{key}/copy", Lane.D2H,
-                            lambda ctx, key=key, source=published: self.store.copy_publication_to_cpu(
+                            lambda ctx, key=key, source=published: self.store.copy_bucket_publication_to_cpu(
                                 key, self.version + 1, ctx.get(source), ctx),
                             (published, pub_release))
             commits.append(add(f"publish/{key}/commit", Lane.CPU,
-                               lambda ctx, source=copied_pub: self.store.commit_publication(ctx.get(source)),
+                               lambda ctx, source=copied_pub: self.store.commit_bucket_publication(ctx.get(source)),
                                (copied_pub,)))
 
         combined = graph.copy()

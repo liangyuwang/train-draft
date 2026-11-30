@@ -17,8 +17,10 @@ for dependency rules and import migration.
 - `ParameterProfile` describes unique storage; `InvocationProfile` describes
   each call's work, temporary memory and retained activations.
 - `PlacementPlan` chooses stage boundaries and reports modeled memory/cost.
-  `ParameterSpec` selects residency and a global optimizer owner. Communication
-  groups identify actual parameter replicas.
+  `BucketLayoutPlan` groups compatible parameters, assigns bucket owners and
+  specifies arena regions before allocation. `ParameterSpec` selects numerical
+  optimizer settings; its owner is derived from the layout for planned stores.
+  Communication groups identify actual parameter replicas.
 - `TaskGraph` states dependencies, resource claims and a fixed communication
   order. Backends implement the asynchronous completion contracts.
 
@@ -43,8 +45,9 @@ within a stage share one key and one optimizer update.
 `plan_joint_communication` expands the logical pipeline across all replica lanes,
 then inserts reductions, owner-norm statistics, publications and a final world
 commit fence. Reductions can overlap the earlier stages' backward drain. Ready
-pipeline transfers take precedence; publications follow the global parameter
-order, also used by bounded optimizer slots. Graph ordering is deterministic,
+pipeline transfers take precedence; publications follow the global bucket
+order, also used by bounded optimizer slots. Legacy registrations have singleton
+buckets. Graph ordering is deterministic,
 not a function of which rank happens to become ready first.
 
 ## Parameter states
@@ -89,10 +92,13 @@ the completed device tensor. Version checks, old-reader retirement, finite
 acceptance and optimizer-window release still apply. The staging admission
 formula remains a conservative bound and does not discount this fast path.
 
-`PinnedPool` bounds weight/optimizer staging bytes and fails explicitly when the
-budget is insufficient. It currently allocates bounded leases, not a recycled
-allocation cache. CPU authoritative state is pageable. The block engine limits
-prefetch and optimizer windows and checks a conservative staging budget.
+`PinnedPool` bounds transfer bytes and fails explicitly when the budget is
+insufficient. Engine initialization preallocates typed host/device slots; leases
+recycle them only after actual consumer completion. Generation counters are
+separate from numerical versions. CPU authoritative state is pageable. Planned
+stores allocate persistent shared arenas once and bind parameter/bucket views.
+The block engine limits prefetch and optimizer windows and checks the same
+conservative slot budget exposed in previews. See [bucket layout](bucket_layout.md).
 Input pinning and small scalar/statistics buffers are separate from that pool.
 Activations, gradients and kernel workspaces also require a GPU memory budget.
 

@@ -1,7 +1,8 @@
 # Placement and scheduling
 
 `tierweave.planning` provides the public placement and owner-assignment
-API; its implementation lives in `planning/placement.py`. It separates
+API; placement lives in `planning/placement.py`, and bucket/storage planning in
+`planning/buckets.py`. It separates
 unique parameter storage from execution invocations. There are no built-in
 assumptions about layer count, model size, expert count, or a named model family.
 
@@ -196,6 +197,12 @@ caller lowers cross-stage edges into matched send/receive actions; this API
 alone does not launch distributed communication or mutate weights.
 
 ## Optimizer ownership
+
+For planned training storage, use `plan_bucket_layout` to form compatible
+whole-parameter buckets first, balance bucket owners across replica domains,
+and assign contiguous arena regions. Its immutable result supplies placements
+and allocation metadata to `ParameterStore.from_plan`. Details and the explicit
+capacity-rejection policy are in [bucket layout](bucket_layout.md).
 
 `assign_optimizer_owners(parameters, ranks, ...)` assigns complete parameter
 optimization units to explicit **global ranks** using deterministic

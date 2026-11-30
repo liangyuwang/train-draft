@@ -43,6 +43,9 @@ class ParallelMesh:
     nodes: int
     gpus_per_node: int
     pp_degree: int = 1
+    # Explicit module-owned groups share the same registry and validation as
+    # built-in groups. Their names/kinds do not implement parallel algorithms.
+    extra_groups: tuple[GroupSpec, ...] = ()
 
     def __post_init__(self) -> None:
         for name in ("nodes", "gpus_per_node", "pp_degree"):
@@ -51,6 +54,19 @@ class ParallelMesh:
             raise ValueError("Mesh dimensions must be positive")
         if self.nodes % self.pp_degree:
             raise ValueError("pp_degree must divide the number of nodes")
+        extra = tuple(self.extra_groups)
+        if any(not isinstance(group, GroupSpec) for group in extra):
+            raise TypeError("extra_groups must contain GroupSpec values")
+        if any(rank >= self.world_size for group in extra for rank in group.ranks):
+            raise ValueError("Extra group contains a rank outside the mesh")
+        # The supported process-group creation path uses ascending global-rank
+        # order. Split vectors and peer metadata must describe that same order.
+        if any(group.ranks != tuple(sorted(group.ranks)) for group in extra):
+            raise ValueError("Extra group ranks must be in ascending global-rank order")
+        object.__setattr__(self, "extra_groups", tuple(sorted(extra, key=lambda group: group.name)))
+        names = [group.name for group in self.groups()]
+        if len(names) != len(set(names)):
+            raise ValueError("Group names must be unique, including built-in groups")
 
     @property
     def world_size(self) -> int:
@@ -105,7 +121,7 @@ class ParallelMesh:
                     f"pp/{replica}/{local_rank}", "pp",
                     tuple(self.rank(replica, stage, local_rank) for stage in range(self.pp_degree)),
                 ))
-        return tuple(result)
+        return (*result, *self.extra_groups)
 
     def group_for_rank(self, kind: str, rank: int) -> GroupSpec:
         self.coordinates(rank)

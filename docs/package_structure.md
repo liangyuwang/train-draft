@@ -14,12 +14,13 @@ tierweave/
     tensors.py             TensorSpec boundary metadata
     communication.py       Mesh, group/call contracts and manifest validation
     parameters.py          ParameterPlacement registry metadata
+    layout.py              Immutable buckets, optimizer shards and arena regions
     schedules.py           Schedule-view protocols
   runtime/
     executor.py            DAG submission, traces and ThreadBackend
     backends/torch.py      PyTorch stream/event backend
     distributed.py         ProcessGroups and Communicator execution
-    memory.py              PinnedPool and host staging leases
+    memory.py              Bounded typed host/device slots and retirement leases
     weights.py             Compute-weight storage, leases and publication
   compiler/
     validation.py          Generic topology and complete rank-graph validation
@@ -33,6 +34,7 @@ tierweave/
   training/
     engine.py              Unified training orchestration
     state.py               Gradients, owner state and training checkpoints
+    buffers.py             Shared pure transfer-slot sizing for runtime/preview
     optim.py               Functional Muon and AdamW update kernels
     lowering.py            Block/offload graph construction and retirement
     updates.py             Reduction, owner update and publication tasks
@@ -45,6 +47,7 @@ tierweave/
     configuration.py       Candidate validation with training-plan context
   planning/
     placement.py           Profile-driven placement and owner assignment
+    buckets.py             Bucket-first ownership and persistent arena planning
   profiling/
     database.py            Measured cost database and graph estimates
     simulation.py          Lane/resource timing simulation

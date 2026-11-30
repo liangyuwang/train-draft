@@ -19,6 +19,14 @@ Static architecture validation establishes source and dependency consistency.
 It does not establish tensor correctness, distributed liveness or measured
 overlap. The test cases and examples below remain definitions for later use.
 
+The bucketized ZeRO-1/layout change follows the same boundary: planner coverage,
+owner balancing, arena aliases, slot generations, bucket dependencies,
+publication and checkpoint regression definitions were added or updated, but
+not executed. The toy, distributed and pipeline examples now construct planned
+storage. The metadata-only bucket inspection example was also not invoked.
+Static checks cannot confirm runtime address stability, numerical equivalence,
+CUDA buffer lifetimes or any reduction in measured copies or communication time.
+
 The fused distributed-operation interface also has static-only validation in
 this environment. Contract, resource-admission, certification, backend-finalizer
 and preview regression definitions are provided, together with the inert

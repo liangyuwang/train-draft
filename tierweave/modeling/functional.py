@@ -74,6 +74,23 @@ class FunctionalBlock:
         }
         return {name: unique[key] for name, key in self.parameter_names.items()}, unique
 
+    @staticmethod
+    def _preserve_weight_alias(value: Any, lease: WeightView) -> Any:
+        """Keep an escaping view alive after its weight slot is recycled.
+
+        Ordinary activations and input gradients already own independent
+        storage. Only a result sharing injected weight storage needs a copy.
+        """
+        import torch
+
+        if value.layout == torch.strided:
+            pointer = value.untyped_storage().data_ptr()
+            if any(weight.device == value.device and weight.layout == torch.strided
+                   and weight.untyped_storage().data_ptr() == pointer
+                   for weight in lease.tensors.values()):
+                return value.clone()
+        return value
+
     def forward(self, input: Any, lease: WeightView, version: int) -> ForwardRecord:
         import torch
 
@@ -91,6 +108,7 @@ class FunctionalBlock:
             )
         if not isinstance(output, torch.Tensor):
             raise TypeError("FunctionalBlock expects one Tensor output")
+        output = self._preserve_weight_alias(output.detach(), lease)
         return ForwardRecord(input.detach(), output.detach(), version, cpu_rng, cuda_rng, training)
 
     def backward(
@@ -147,4 +165,5 @@ class FunctionalBlock:
             return None
         # An otherwise differentiable block may ignore its input. Its upstream
         # derivative is zero, not a missing gradient that breaks the chain.
-        return gradients[-1] if gradients[-1] is not None else torch.zeros_like(input)
+        result = gradients[-1] if gradients[-1] is not None else torch.zeros_like(input)
+        return self._preserve_weight_alias(result, lease)
