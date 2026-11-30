@@ -1,0 +1,189 @@
+"""Bucket-first whole-unit ownership and packed persistent-storage planning."""
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+import math
+
+from ..core.communication import GroupSpec
+from ..core.layout import (
+    BucketLayout, BucketLayoutPlan, OptimizerShardLayout, ParameterLayoutSpec,
+    ParameterRegion, PersistentBufferSpec,
+)
+from .placement import InfeasiblePlacementError
+
+
+def _integer(value: int, name: str, *, positive: bool = False) -> None:
+    if type(value) is not int or value < int(positive):
+        raise ValueError(f"{name} must be a {'positive' if positive else 'nonnegative'} integer")
+
+
+def _regions(parameters: Sequence[ParameterLayoutSpec]) -> tuple[ParameterRegion, ...]:
+    result, offset = [], 0
+    for parameter in parameters:
+        result.append(ParameterRegion(parameter.key, offset, parameter.numel, parameter.shape))
+        offset += parameter.numel
+    return tuple(result)
+
+
+def plan_bucket_layout(
+    parameters: Sequence[ParameterLayoutSpec], groups: Sequence[GroupSpec], *,
+    rank_stages: Mapping[int, int], bucket_target_bytes: int,
+    state_memory_limits: Mapping[int, int] | None = None,
+    balance_by: str = "state_bytes",
+) -> BucketLayoutPlan:
+    """Pack compatible whole parameters, assign whole buckets, then lay out arenas.
+
+    The soft bucket target counts FP32 gradient bytes. Oversized parameters stay
+    intact. Every referenced replica group must lie in the declared PP stage;
+    group names/kinds carry no implicit dense/expert semantics. Smaller replica
+    domains are assigned first and all domains share global-rank load counters.
+
+    Owner limits include FP32 masters and all declared state tensors. Allocation
+    is a deterministic greedy heuristic: failure is explicit and does not prove
+    no alternative packing exists. Reduce the target to retry smaller whole-unit
+    buckets; no parameter or matrix is silently split. Timing balance requires
+    an explicit finite estimate for every parameter.
+    """
+    _integer(bucket_target_bytes, "bucket_target_bytes", positive=True)
+    if balance_by not in {"state_bytes", "compute_seconds"}:
+        raise ValueError("balance_by must be 'state_bytes' or 'compute_seconds'")
+    if isinstance(parameters, (str, bytes)) or not isinstance(parameters, Sequence):
+        raise TypeError("parameters must be an ordered sequence")
+    if isinstance(groups, (str, bytes)) or not isinstance(groups, Sequence):
+        raise TypeError("groups must be an ordered sequence")
+    parameters, groups = tuple(parameters), tuple(groups)
+    if not parameters or any(not isinstance(item, ParameterLayoutSpec) for item in parameters):
+        raise ValueError("Provide nonempty ParameterLayoutSpec entries")
+    if any(not isinstance(item, GroupSpec) for item in groups):
+        raise TypeError("groups must contain GroupSpec values")
+    by_key = {item.key: item for item in parameters}
+    by_group = {item.name: item for item in groups}
+    if len(by_key) != len(parameters) or len(by_group) != len(groups):
+        raise ValueError("Parameter keys and group names must be unique")
+    if not isinstance(rank_stages, Mapping):
+        raise TypeError("rank_stages must map global ranks to PP stages")
+    for rank, stage in rank_stages.items():
+        _integer(rank, "rank")
+        _integer(stage, "stage")
+    used_groups = {}
+    for parameter in parameters:
+        group = by_group.get(parameter.group)
+        if group is None:
+            raise ValueError(f"Unknown replica group for {parameter.key!r}")
+        if any(rank_stages.get(rank) != parameter.stage for rank in group.ranks):
+            raise ValueError(f"Replica group for {parameter.key!r} must stay within its PP stage")
+        if parameter.owner_rank is not None and parameter.owner_rank not in group.ranks:
+            raise ValueError(f"Owner constraint for {parameter.key!r} is outside its replica group")
+        if balance_by == "compute_seconds" and parameter.optimizer_seconds is None:
+            raise ValueError("Timing balance requires optimizer_seconds for every parameter")
+        used_groups[group.name] = group
+    ranks = sorted({rank for group in used_groups.values() for rank in group.ranks})
+    limits = None
+    if state_memory_limits is not None:
+        if not isinstance(state_memory_limits, Mapping) or set(state_memory_limits) != set(ranks):
+            raise ValueError("State memory limits must cover exactly the participating global ranks")
+        limits = dict(state_memory_limits)
+        for limit in limits.values():
+            _integer(limit, "state memory limit")
+
+    # Domains establish legal communication/storage compatibility. Explicitly
+    # constrained units can share a bucket with unconstrained units, but two
+    # conflicting owner constraints always start separate buckets.
+    domains: dict[tuple[int, str, str, str], list[ParameterLayoutSpec]] = {}
+    for parameter in parameters:
+        domain = (parameter.stage, parameter.group, parameter.dtype, parameter.residency)
+        domains.setdefault(domain, []).append(parameter)
+    candidates: list[tuple[tuple[int, str, str, str], tuple[ParameterLayoutSpec, ...], int | None]] = []
+    for domain, items in sorted(domains.items()):
+        current: list[ParameterLayoutSpec] = []
+        owner: int | None = None
+        size = 0
+        for item in sorted(items, key=lambda value: (value.ready_order, value.key)):
+            conflict = owner is not None and item.owner_rank is not None and owner != item.owner_rank
+            if current and (size + item.numel * 4 > bucket_target_bytes or conflict):
+                candidates.append((domain, tuple(current), owner))
+                current, owner, size = [], None, 0
+            current.append(item)
+            size += item.numel * 4
+            if item.owner_rank is not None:
+                owner = item.owner_rank
+        if current:
+            candidates.append((domain, tuple(current), owner))
+    # The eventual collective order is independent of the order used to balance
+    # owners. It is fixed globally before any rank starts runtime execution.
+    candidates.sort(key=lambda item: (max(value.ready_order for value in item[1]),
+                                      item[0], tuple(value.key for value in item[1])))
+    state_bytes = {rank: 0 for rank in ranks}
+    seconds = {rank: 0.0 for rank in ranks}
+    unknown_seconds: set[int] = set()
+    owners: dict[int, int] = {}
+
+    def weight(index: int) -> float | int:
+        items = candidates[index][1]
+        return (sum(item.owner_state_bytes for item in items) if balance_by == "state_bytes"
+                else sum(item.optimizer_seconds for item in items if item.optimizer_seconds is not None))
+
+    assignment_order = sorted(range(len(candidates)), key=lambda index: (
+        1 if candidates[index][2] is not None else len(used_groups[candidates[index][0][1]].ranks),
+        -weight(index), candidates[index][0], index,
+    ))
+    for index in assignment_order:
+        domain, items, constraint = candidates[index]
+        members = used_groups[domain[1]].ranks
+        possible = (constraint,) if constraint is not None else members
+        required = sum(item.owner_state_bytes for item in items)
+        elapsed = sum(item.optimizer_seconds for item in items if item.optimizer_seconds is not None)
+        feasible = [rank for rank in possible if limits is None or state_bytes[rank] + required <= limits[rank]]
+        if not feasible:
+            raise InfeasiblePlacementError(
+                f"No legal owner can fit bucket {[item.key for item in items]} ({required} state bytes); "
+                "try a smaller bucket_target_bytes or larger owner budget; complete parameters are never split")
+        owner = min(feasible, key=lambda rank: (
+            state_bytes[rank] if balance_by == "state_bytes" else seconds[rank], state_bytes[rank], rank,
+        ))
+        owners[index] = owner
+        state_bytes[owner] += required
+        seconds[owner] += elapsed
+        if not math.isfinite(seconds[owner]):
+            raise ValueError("Aggregate optimizer duration must remain finite")
+        if any(item.optimizer_seconds is None for item in items):
+            unknown_seconds.add(owner)
+    buckets = tuple(BucketLayout(
+        f"bucket{index}", tuple(item.key for item in items), domain[1], domain[0], owners[index],
+        domain[2], domain[3], sum(item.numel for item in items), _regions(items),
+    ) for index, (domain, items, _) in enumerate(candidates))
+
+    shard_buckets: dict[tuple[int, str, int], list[BucketLayout]] = {}
+    for bucket in buckets:
+        shard_buckets.setdefault((bucket.stage, bucket.group, bucket.owner_rank), []).append(bucket)
+    shards = tuple(OptimizerShardLayout(f"shard{index}", group, stage, owner,
+                                        tuple(bucket.id for bucket in members))
+                   for index, ((stage, group, owner), members) in enumerate(sorted(shard_buckets.items())))
+
+    buffers: list[PersistentBufferSpec] = []
+    for index, domain in enumerate(sorted(domains)):
+        items = [by_key[key] for bucket in buckets
+                 if (bucket.stage, bucket.group, bucket.dtype, bucket.residency) == domain for key in bucket.keys]
+        regions = _regions(items)
+        numel = sum(item.numel for item in items)
+        members = used_groups[domain[1]].ranks
+        for kind in ("backing", "gradient", *(("resident",) if domain[3] == "resident" else ())):
+            buffers.append(PersistentBufferSpec(f"domain{index}/{kind}", kind,
+                "float32" if kind == "gradient" else domain[2], numel, members, regions))
+    by_bucket = {bucket.id: bucket for bucket in buckets}
+    for shard in shards:
+        items = [by_key[key] for identifier in shard.bucket_ids for key in by_bucket[identifier].keys]
+        buffers.append(PersistentBufferSpec(f"{shard.id}/master", "master", "float32",
+            sum(item.numel for item in items), (shard.owner_rank,), _regions(items)))
+        for name in sorted({name for item in items for name in item.state_names}):
+            states = [item for item in items if name in item.state_names]
+            buffers.append(PersistentBufferSpec(f"{shard.id}/state/{name}", "state", "float32",
+                sum(item.numel for item in states), (shard.owner_rank,), _regions(states), name))
+    return BucketLayoutPlan(
+        tuple(by_key[key] for bucket in buckets for key in bucket.keys),
+        tuple(used_groups[name] for name in sorted(used_groups)), buckets, shards, tuple(buffers),
+        state_bytes, {rank: None if rank in unknown_seconds else seconds[rank] for rank in ranks},
+    )
+
+
+__all__ = ["plan_bucket_layout"]

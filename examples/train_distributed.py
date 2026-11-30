@@ -1,4 +1,4 @@
-"""Dense DP reference: whole-parameter owners and explicit global normalization.
+"""Dense DP reference: planned bucket owners and explicit global normalization.
 
 Existing GPU environment:
   torchrun --standalone --nproc-per-node=2 -m examples.train_distributed --gpus-per-node 2
@@ -25,7 +25,7 @@ def main() -> None:
     import torch.distributed as dist
     from tierweave.runtime import Communicator, ProcessGroups
     from tierweave.core import ParallelMesh
-    from tierweave.training import EngineConfig, TrainingEngine, suggested_parameter_order
+    from tierweave.training import EngineConfig, TrainingEngine
     from tierweave.runtime import Executor
     from tierweave.runtime import TorchBackend
     from .toy_model import loss_sum, make_batches, make_blocks
@@ -45,11 +45,12 @@ def main() -> None:
         control = dist.new_group(backend="gloo")
         groups = ProcessGroups.create(mesh, backend="nccl" if args.device == "cuda" else "gloo")
         width, batch_size = 32, 4
-        store, calls = make_blocks(device=device, rank=rank, owners=tuple(range(world)),
-                                   width=width, residency=args.residency)
+        group = mesh.group_for_rank("dense_dp", rank)
+        store, calls = make_blocks(device=device, rank=rank, owners=group.ranks,
+                                   width=width, residency=args.residency, replica_group=group)
         # This dense example has the same global invocation registry on every
         # rank. Expert-sharded models must agree on one global registry first.
-        parameter_order = suggested_parameter_order(calls)
+        parameter_order = store.layout_plan.parameter_order
         reduction_groups = {key: mesh.group_for_rank("dense_dp", rank).name for key in parameter_order}
         with TorchBackend(device) as backend:
             engine = TrainingEngine(store, calls, Executor(backend), config=EngineConfig(max_grad_norm=1.0),

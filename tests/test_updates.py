@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import unittest
 
 from tierweave.core import Lane, Task, TaskGraph
+from tierweave.core.layout import BucketLayout, ParameterRegion
 from tierweave.runtime import Residency
 from tierweave.training import UpdateGraphBuilder
 
@@ -155,7 +156,7 @@ class UpdateGraphTests(unittest.TestCase):
                                      ("step0/publish/right/commit",))
                     graph.validate()
 
-    def test_multi_replica_owner_retains_broadcast_and_replica_backing_refresh(self):
+    def test_multi_replica_owner_broadcasts_without_copying_back_its_own_backing(self):
         graph, store, backward, releases = graph_fixture()
         communicator = SimpleNamespace(groups=SimpleNamespace(
             resolve=lambda name: (SimpleNamespace(ranks=(0, 1)), None)))
@@ -165,8 +166,35 @@ class UpdateGraphTests(unittest.TestCase):
         for key in store.entries:
             prefix = f"step0/publish/{key}"
             self.assertEqual(result.publication_ids[key], f"{prefix}/broadcast")
-            self.assertEqual(graph.tasks[f"{prefix}/copy"].lane, Lane.D2H)
-            self.assertEqual(graph.tasks[f"{prefix}/commit"].dependencies, (f"{prefix}/copy",))
+            self.assertNotIn(f"{prefix}/copy", graph.tasks)
+            self.assertEqual(graph.tasks[f"{prefix}/commit"].dependencies,
+                             (f"{prefix}/broadcast", f"{prefix}/input_release"))
+
+    def test_bucket_reduction_and_update_cover_every_parameter_member(self):
+        graph, store, backward, releases = graph_fixture()
+        bucket = BucketLayout("packed", ("right", "left"), "dense_dp/0", 0, 0,
+            "bfloat16", "resident", 24,
+            (ParameterRegion("right", 0, 12, (3, 4)), ParameterRegion("left", 12, 12, (3, 4))))
+        store.buckets = {bucket.id: bucket}
+        store.layout_plan = SimpleNamespace(bucket_ids=(bucket.id,))
+        communicator = SimpleNamespace(groups=SimpleNamespace(
+            resolve=lambda name: (SimpleNamespace(ranks=(0, 1)), None)))
+        result = self.builder(store, communicator=communicator).build(
+            graph, begin_id="begin", last_backward=backward, reader_releases=releases)
+        self.assertEqual(set(result.reduction_ids), {"packed"})
+        reduction = graph.tasks[result.reduction_ids["packed"]]
+        self.assertEqual(set(reduction.dependencies), set(backward.values()))
+        apply = graph.tasks["step0/optimizer/packed/apply"]
+        self.assertTrue({release for values in releases.values() for release in values}
+                        <= set(apply.dependencies))
+        self.assertIn("step0/optimizer/packed/device_release", apply.dependencies)
+        calls = [call for call in result.manifest if call.operation in {"reduce", "broadcast"}]
+        self.assertEqual([call.operation for call in calls], ["reduce", "broadcast"])
+        self.assertTrue(all(call.shape == (24,) for call in calls))
+        self.assertEqual(sum(name.endswith("/compute") for name in graph.tasks), 1)
+        with self.assertRaisesRegex(ValueError, "complete local storage buckets"):
+            UpdateGraphBuilder(store, ("right",), ("right", "left"), settings(), communicator,
+                               {"right": "dense_dp/0", "left": "dense_dp/0"}, 0)
 
     def test_settings_and_custom_orders_are_snapshotted(self):
         graph, store, backward, releases = graph_fixture()

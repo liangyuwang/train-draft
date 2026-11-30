@@ -118,6 +118,7 @@ class TrainingConfigurationTests(unittest.TestCase):
         for name in ("inference", "distillation", "parallel.cp", "parallel.sp", "parallel.tp", "tuning.automatic"):
             self.assertEqual(catalog.get(name).status, "unsupported")
         for name in ("training.residency", "training.pipeline", "training.optimizer_offload",
+                     "training.bucket_layout",
                      "modeling.functional_blocks", "inspection.training_plan", "planning.placement"):
             capability = catalog.get(name)
             self.assertEqual(capability.status, "implemented")

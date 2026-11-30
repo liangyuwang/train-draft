@@ -43,7 +43,13 @@ stay inside one pipeline stage; their optimizer owners must be actual group
 members. A shared parameter has one key and may be used repeatedly within that
 stage. Sharing one parameter across pipeline stages is currently rejected.
 
-The registry order is the default global parameter order. A caller can supply
+With a `BucketLayoutPlan`, use `layout.placements` for this registry; the engine
+derives parameter and bucket orders from the plan and rejects conflicting
+orders. Bucket dependencies include every member's last backward contribution
+and old-version readers. See [bucket layout](bucket_layout.md).
+
+For legacy singleton registration, the registry order is the default global
+parameter order. A caller can supply
 `parameter_order` explicitly, containing every registry key exactly once. For a
 chain, reverse the order of each parameter's earliest forward use: this reflects
 when its last backward contribution arrives, including repeated uses. Local
@@ -164,8 +170,10 @@ changing microbatch counts, placement or graph structure requires collective
 reconstruction and certification.
 
 `examples/train_pipeline_offload.py` constructs unequal-width local stages with
-deterministically identical replica initialization. Full parameters receive
-round-robin owners drawn from their actual stage DP group. `--residency` accepts
+deterministically identical replica initialization. Whole-parameter buckets
+receive balanced owners drawn from their actual stage DP group before arena
+allocation. `--bucket-kib` sets the FP32 gradient-byte target; zero selects a
+small target appropriate for this example. `--residency` accepts
 one policy or one comma-separated policy per stage; `mixed` keeps alternate
 blocks resident and streams the others. The example holds global batch size
 fixed across topology choices and derives the local microbatch size from DP.

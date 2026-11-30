@@ -25,7 +25,7 @@ whether each resolved value was supplied explicitly or defaulted.
 | Option | Default | Accepted values | Meaning |
 | --- | --- | --- | --- |
 | `engine.prefetch_depth` | `2` | Integer ≥ 1 | Concurrent block-weight staging/use window |
-| `engine.optimizer_window` | `2` | Integer ≥ 1 | Concurrent local update/publication slots |
+| `engine.optimizer_window` | `2` | Integer ≥ 1 | Concurrent local bucket update/publication slots |
 | `engine.check_finite` | `true` | Boolean | Global finite-gradient acceptance |
 | `engine.max_grad_norm` | `null` | Finite number > 0, or null | Optional global gradient clipping |
 | `runtime.max_pinned_bytes` | `1073741824` | Integer ≥ 1 | Shared weight/update/publication staging budget |
@@ -96,7 +96,7 @@ a test-definition reference is not a passing result. The training catalog labels
 its referenced runtime tests `not_run`. Queries never probe installed packages,
 hardware or free memory; availability is `not_probed`.
 
-Residency, PP, optimizer offload, functional blocks, placement and inspection are
+Residency, PP, bucketized optimizer offload/layout, functional blocks, placement and inspection are
 declared implemented. Inference orchestration, distillation, CP/SP/TP operator
 adapters and automatic tuning are explicitly unsupported.
 

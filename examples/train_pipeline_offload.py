@@ -35,6 +35,8 @@ def _arguments() -> argparse.Namespace:
                         help="Global owner-only clipping bound; zero disables clipping")
     parser.add_argument("--prefetch-depth", type=int, default=2)
     parser.add_argument("--optimizer-window", type=int, default=2)
+    parser.add_argument("--bucket-kib", type=int, default=0,
+                        help="Target FP32 gradient bucket KiB; zero sizes this tiny model automatically")
     parser.add_argument("--pinned-mib", type=int, default=64)
     parser.add_argument("--seed", type=int, default=1234)
     parser.add_argument("--verify", action="store_true",
@@ -42,7 +44,7 @@ def _arguments() -> argparse.Namespace:
     args = parser.parse_args()
     counts = (args.gpus_per_node, args.pp, args.global_batch_size, args.microbatches,
               args.steps, args.prefetch_depth, args.optimizer_window, args.pinned_mib)
-    if min(counts) < 1 or args.blocks_per_stage < 2:
+    if min(counts) < 1 or args.blocks_per_stage < 2 or args.bucket_kib < 0:
         parser.error("Counts must be positive, with at least two blocks per stage")
     if args.seed < 0 or args.seed >= 2**32:
         parser.error("Seed must be in [0, 2**32)")
@@ -86,34 +88,43 @@ def _make_block(torch: Any, args: argparse.Namespace, stage: int, block: int) ->
         return torch.nn.Sequential(torch.nn.Linear(in_width, out_width), torch.nn.Tanh())
 
 
-def _registry(args: argparse.Namespace, mesh: Any) -> tuple[Any, ...]:
-    from tierweave.core import ParameterPlacement
+def _registry(args: argparse.Namespace, mesh: Any) -> Any:
+    from tierweave.core import ParameterLayoutSpec
+    from tierweave.planning import plan_bucket_layout
 
-    placements = []
+    parameters = []
     # Reverse earliest use is the gradient-ready order for this simple chain.
     # It is one globally agreed order, including keys absent from this rank.
     for stage in reversed(range(args.pp)):
         group = mesh.group_for_rank("dense_dp", mesh.rank(0, stage, 0))
         for block in reversed(range(args.blocks_per_stage)):
             in_width, out_width = _dimensions(args, stage, block)
-            for index, (name, shape) in enumerate((("0.weight", (out_width, in_width)),
-                                                    ("0.bias", (out_width,)))):
-                owner = group.ranks[(2 * block + index) % len(group.ranks)]
-                placements.append(ParameterPlacement(_key(stage, block, name), stage,
-                                                     group.name, owner, shape, args.dtype))
-    return tuple(placements)
+            policy = args.stage_policies[stage]
+            residency = "streamed" if policy == "streamed" or (policy == "mixed" and block % 2) else "resident"
+            for name, shape in (("0.weight", (out_width, in_width)), ("0.bias", (out_width,))):
+                states = ("momentum",) if args.optimizer == "muon" and len(shape) >= 2 else (
+                    "first_moment", "second_moment")
+                parameters.append(ParameterLayoutSpec(
+                    _key(stage, block, name), shape, stage, group.name,
+                    dtype=args.dtype, residency=residency, state_names=states,
+                    ready_order=len(parameters),
+                ))
+    target = args.bucket_kib * 1024 or max(1, sum(math.prod(item.shape) * 4 for item in parameters) // mesh.world_size)
+    return plan_bucket_layout(parameters, mesh.groups(),
+                              rank_stages={rank: mesh.coordinates(rank)[1] for rank in range(mesh.world_size)},
+                              bucket_target_bytes=target)
 
 
 def _local_stage(torch: Any, args: argparse.Namespace, rank: int, stage: int,
-                 device: str, placements: tuple[Any, ...]) -> tuple[Any, tuple[Any, ...]]:
+                 device: str, layout_plan: Any) -> tuple[Any, tuple[Any, ...]]:
     from tierweave.modeling import FunctionalBlock
     from tierweave.core import Invocation
     from tierweave.training import OptimizerConfig
     from tierweave.training import ParameterSpec, ParameterStore
     from tierweave.runtime import Residency
 
-    registry = {placement.key: placement for placement in placements}
-    store = ParameterStore(device=device, rank=rank, max_pinned_bytes=args.pinned_mib << 20)
+    specs = {}
+    initial_values = {}
     calls = []
     for block in range(args.blocks_per_stage):
         module = _make_block(torch, args, stage, block)
@@ -128,10 +139,12 @@ def _local_stage(torch: Any, args: argparse.Namespace, rank: int, stage: int,
                 kind="muon" if args.optimizer == "muon" and parameter.ndim >= 2 else "adamw",
                 lr=args.lr, weight_decay=args.weight_decay,
             )
-            store.register(ParameterSpec(key, registry[key].owner_rank, residency, optimizer, args.dtype),
-                           parameter.detach())
+            specs[key] = ParameterSpec(key, residency=residency, optimizer=optimizer, dtype=args.dtype)
+            initial_values[key] = parameter.detach()
         module.to("meta")  # ParameterStore owns every numerical weight.
         calls.append(Invocation(f"stage{stage}.block{block}", FunctionalBlock(module, names)))
+    store = ParameterStore.from_plan(layout_plan, specs, initial_values, device=device, rank=rank,
+                                     max_pinned_bytes=args.pinned_mib << 20)
     return store, tuple(calls)
 
 
@@ -249,10 +262,11 @@ def main() -> None:
         args.batch_size = args.global_batch_size // divisor
         args.loss_scale = 1 / (args.global_batch_size * args.widths[-1])
         data_rank = replica * mesh.gpus_per_node + mesh_local_rank
-        placements = _registry(args, mesh)
+        layout_plan = _registry(args, mesh)
+        placements = layout_plan.placements
         control = dist.new_group(backend="gloo")
         groups = ProcessGroups.create(mesh, backend=backend_name)
-        store, calls = _local_stage(torch, args, rank, stage, device, placements)
+        store, calls = _local_stage(torch, args, rank, stage, device, layout_plan)
         boundaries = tuple(TensorSpec((args.batch_size, args.widths[index + 1]), args.dtype)
                            for index in range(args.pp - 1))
         with TorchBackend(device) as backend:

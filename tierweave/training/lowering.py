@@ -116,6 +116,9 @@ class FunctionalStageLowerer:
         self._copy_payload(f"mb{microbatch}/input", payload, dependencies, output_id=task_id)
 
     def _weights(self, name: str, keys: tuple[str, ...]) -> tuple[str, str]:
+        # The working set is the invocation's complete key set, which may span
+        # multiple buckets. Weight views keep parameter identity and shape;
+        # bucket layout only changes their backing storage and transfer slots.
         dependencies = [self.begin_id]
         if len(self._operation_releases) >= self.prefetch_depth:
             dependencies.append(self._operation_releases[-self.prefetch_depth])

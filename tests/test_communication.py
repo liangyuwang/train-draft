@@ -5,6 +5,25 @@ from tierweave.core import CommunicationCall, GroupSpec, P2PMessage, ParallelMes
 
 
 class MeshTests(unittest.TestCase):
+    def test_explicit_module_groups_have_deterministic_creation_order(self):
+        first = GroupSpec("module/a", "module_internal", (0, 2))
+        second = GroupSpec("module/b", "module_internal", (1, 3))
+        mesh = ParallelMesh(4, 1, 2, extra_groups=(second, first))
+        self.assertEqual(mesh.extra_groups, (first, second))
+        self.assertEqual(mesh.groups()[-2:], (first, second))
+        call = CommunicationCall(0, first.name, "all_reduce_sum", (4,), "float32")
+        validate_manifests(mesh.groups(), {0: (call,), 1: (), 2: (call,), 3: ()})
+
+    def test_explicit_groups_reject_collisions_and_outside_ranks(self):
+        for groups in ((GroupSpec("world", "custom", (0,)),),
+                       (GroupSpec("module/a", "custom", (2,)),),
+                       (GroupSpec("module/a", "custom", (1, 0)),),
+                       (GroupSpec("a", "custom", (0,)), GroupSpec("a", "custom", (1,)))):
+            with self.subTest(groups=groups), self.assertRaises(ValueError):
+                ParallelMesh(2, 1, extra_groups=groups)
+        with self.assertRaises(TypeError):
+            ParallelMesh(2, 1, extra_groups=("not a GroupSpec",))
+
     def test_ep_edp_dense_and_pipeline_are_distinct(self):
         mesh = ParallelMesh(nodes=8, gpus_per_node=8, pp_degree=2)
         self.assertEqual(mesh.expert_dp_degree, 4)

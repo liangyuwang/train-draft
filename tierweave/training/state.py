@@ -6,15 +6,17 @@ versions; it can be used without constructing any of this training state.
 """
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
-from typing import Any, Iterable, Mapping
+from dataclasses import asdict, dataclass, field, replace
+from typing import Any, Iterable, Mapping, Sequence
 
 from ..core import TaskContext
+from ..core.layout import BucketLayout, BucketLayoutPlan, ParameterRegion
 from ..runtime.memory import HostBatch, PinnedPool
 from ..runtime.weights import (
     DEFAULT_MAX_PINNED_BYTES, HostPublication, PublicationStaging, Residency, WeightEntry, WeightLease,
     WeightSpec, WeightStaging, WeightStore,
 )
+from .buffers import buffer_slot_bytes, buffer_slot_layouts
 from .optim import OptimizerConfig, initial_state, update_direction
 
 
@@ -105,10 +107,13 @@ class DeviceOptimizerState:
     version: int
     step: int
     states: dict[str, Any]
+    buffers: HostBatch | None = None
 
     def release(self) -> None:
         """CPU cleanup after the optimizer kernel no longer uses these states."""
         self.states.clear()
+        if self.buffers is not None:
+            self.buffers.release()
 
 
 @dataclass
@@ -118,11 +123,14 @@ class DeviceUpdate:
     step: int
     direction: Any
     states: dict[str, Any]
+    buffers: HostBatch | None = None
 
     def release(self) -> None:
         """CPU cleanup after D2H copies finish."""
         self.direction = None
         self.states.clear()
+        if self.buffers is not None:
+            self.buffers.release()
 
 
 @dataclass
@@ -146,6 +154,103 @@ class ParameterStore:
     def __init__(self, device: Any = "cuda", rank: int = 0, max_pinned_bytes: int = DEFAULT_MAX_PINNED_BYTES) -> None:
         self.weights = WeightStore(device=device, rank=rank, max_pinned_bytes=max_pinned_bytes)
         self.entries: dict[str, ParameterEntry] = {}
+        self.layout_plan: BucketLayoutPlan | None = None
+        self.buckets: dict[str, BucketLayout] = {}
+        self.bucket_order: tuple[str, ...] = ()
+        self.arenas: dict[str, Any] = {}
+        self._bucket_backings: dict[str, Any] = {}
+        self._bucket_gradients: dict[str, Any] = {}
+        self._bucket_residents: dict[str, Any] = {}
+        self._publication_buffers: dict[str, HostBatch] = {}
+        self._slot_signature: Any = None
+
+    @classmethod
+    def from_plan(
+        cls, plan: BucketLayoutPlan, parameter_specs: Mapping[str, ParameterSpec],
+        initial_values: Mapping[str, Any], *, device: Any = "cuda", rank: int = 0,
+        max_pinned_bytes: int = DEFAULT_MAX_PINNED_BYTES,
+    ) -> ParameterStore:
+        """Allocate final arenas once; the plan is authoritative for ownership.
+
+        Initial FP32 masters are copied from the original CPU values, never
+        reconstructed from rounded compute backing. Nonlocal values are ignored.
+        """
+        import torch
+
+        if not isinstance(plan, BucketLayoutPlan):
+            raise TypeError("plan must be a BucketLayoutPlan")
+        store = cls(device=device, rank=rank, max_pinned_bytes=max_pinned_bytes)
+        local_buffers = tuple(plan.buffers_for_rank(rank))
+        local_keys = {region.key for buffer in local_buffers if buffer.kind == "backing"
+                      for region in buffer.regions}
+        if local_keys - parameter_specs.keys() or local_keys - initial_values.keys():
+            raise ValueError("Every local planned parameter needs a specification and initial value")
+        specs: dict[str, ParameterSpec] = {}
+        declared_parameters = {parameter.key: parameter for parameter in plan.parameters}
+        for key in local_keys:
+            spec, initial = parameter_specs[key], initial_values[key]
+            bucket = plan.bucket_for_parameter(key)
+            _, region = plan.region(key, "backing")
+            if not isinstance(spec, ParameterSpec) or spec.key != key:
+                raise ValueError("Parameter specification identity differs from its map key")
+            if (not isinstance(initial, torch.Tensor) or initial.device.type != "cpu"
+                    or not initial.is_floating_point() or tuple(initial.shape) != region.shape):
+                raise ValueError(f"Initial value must be a matching floating CPU tensor: {key}")
+            if spec.dtype != bucket.dtype or spec.residency.value != bucket.residency:
+                raise ValueError(f"Parameter dtype/residency differs from the layout: {key}")
+            if spec.optimizer.kind == "muon" and initial.ndim < 2:
+                raise ValueError("Muon parameters must consist of complete matrices")
+            expected_states = ({"momentum"} if spec.optimizer.kind == "muon"
+                               else {"first_moment", "second_moment"})
+            declared = declared_parameters[key]
+            if set(declared.state_names) != expected_states:
+                raise ValueError(f"Optimizer state schema differs from the layout: {key}")
+            specs[key] = replace(spec, owner_rank=bucket.owner_rank)
+        with torch.no_grad():
+            for buffer in local_buffers:
+                where = store.device if buffer.kind in {"gradient", "resident"} else "cpu"
+                store.arenas[buffer.id] = torch.empty(buffer.numel, dtype=getattr(torch, buffer.dtype), device=where)
+                if buffer.kind in {"gradient", "state"}:
+                    store.arenas[buffer.id].zero_()
+
+            def view(key: str, kind: str, state_name: str | None = None) -> Any:
+                buffer, region = plan.region(key, kind, state_name)
+                return store.arenas[buffer.id].narrow(0, region.offset_elements, region.numel).view(region.shape)
+
+            for key in (key for key in plan.parameter_order if key in local_keys):
+                spec, initial = specs[key], initial_values[key]
+                backing = view(key, "backing")
+                backing.copy_(initial)
+                resident = view(key, "resident") if spec.residency is Residency.RESIDENT else None
+                if resident is not None:
+                    resident.copy_(backing)
+                weight = WeightEntry(spec.weight_spec(), backing, gpu_weight=resident)
+                master, states = None, {}
+                if spec.owner_rank == rank:
+                    master = view(key, "master")
+                    master.copy_(initial)
+                    names = ("momentum",) if spec.optimizer.kind == "muon" else ("first_moment", "second_moment")
+                    states = {name: view(key, "state", name) for name in names}
+                store.weights.entries[key] = weight
+                store.entries[key] = ParameterEntry(spec, weight, view(key, "gradient"), master, states)
+            for bucket in plan.buckets:
+                if not set(bucket.keys).issubset(local_keys):
+                    continue
+                store.buckets[bucket.id] = bucket
+                for kind, target in (("backing", store._bucket_backings),
+                                     ("gradient", store._bucket_gradients),
+                                     ("resident", store._bucket_residents)):
+                    if kind == "resident" and bucket.residency != Residency.RESIDENT.value:
+                        continue
+                    buffer, first = plan.region(bucket.keys[0], kind)
+                    for relative in bucket.regions:
+                        other_buffer, absolute = plan.region(relative.key, kind)
+                        if other_buffer.id != buffer.id or absolute.offset_elements != first.offset_elements + relative.offset_elements:
+                            raise ValueError("Bucket parameters must occupy one contiguous arena range")
+                    target[bucket.id] = store.arenas[buffer.id].narrow(0, first.offset_elements, bucket.numel)
+        store.layout_plan = plan
+        store.bucket_order = tuple(store.buckets)
+        return store
 
     @property
     def device(self) -> Any:
@@ -168,6 +273,8 @@ class ParameterStore:
         import torch
 
         with self.lock, torch.no_grad():
+            if self.layout_plan is not None or self._slot_signature is not None:
+                raise RuntimeError("Registration is closed after layout or slot configuration")
             if not isinstance(spec, ParameterSpec):
                 raise TypeError("spec must be a ParameterSpec")
             if spec.key in self.entries or spec.key in self.weights.entries:
@@ -186,7 +293,87 @@ class ParameterStore:
             weight = self.weights.register(spec.weight_spec(), initial)
             entry = ParameterEntry(spec, weight, gradient, master, optimizer_state)
             self.entries[spec.key] = entry
+            region = ParameterRegion(spec.key, 0, initial.numel(), tuple(initial.shape))
+            self.buckets[spec.key] = BucketLayout(
+                id=spec.key, keys=(spec.key,), group=f"local/{self.rank}", stage=0,
+                owner_rank=spec.owner_rank, dtype=spec.dtype, residency=spec.residency.value,
+                numel=initial.numel(), regions=(region,),
+            )
+            self._bucket_backings[spec.key] = weight.backing.view(-1)
+            self._bucket_gradients[spec.key] = gradient.view(-1)
+            if weight.gpu_weight is not None:
+                self._bucket_residents[spec.key] = weight.gpu_weight.view(-1)
+            self.bucket_order = tuple(self.buckets)
             return entry
+
+    def bind_bucket_groups(self, parameter_groups: Mapping[str, str]) -> None:
+        """Bind legacy singleton buckets; planned groups cannot be changed."""
+        with self.lock:
+            for bucket_id, bucket in tuple(self.buckets.items()):
+                groups = {parameter_groups[key] for key in bucket.keys if key in parameter_groups}
+                if not groups:
+                    continue
+                if len(groups) != 1:
+                    raise ValueError("A bucket cannot span different replica groups")
+                group = next(iter(groups))
+                if self.layout_plan is not None and group != bucket.group:
+                    raise ValueError("Runtime replica group differs from the planned bucket")
+                if self.layout_plan is None:
+                    self.buckets[bucket_id] = replace(bucket, group=group)
+
+    def bucket_gradient(self, bucket_id: str) -> Any:
+        """Return the persistent flat gradient view; never pack a temporary."""
+        return self._bucket_gradients[bucket_id]
+
+    def _slot_layouts(
+        self, prefetch_depth: int, optimizer_window: int,
+        invocation_keys: Sequence[Sequence[str]],
+    ) -> tuple[dict[str, tuple[dict[str, int], int]], dict[str, tuple[dict[str, int], int]]]:
+        parameters = {
+            key: (entry.backing.numel(), entry.spec.dtype, entry.spec.residency.value,
+                  tuple(entry.optimizer_state))
+            for key, entry in self.entries.items()
+        }
+        return buffer_slot_layouts(parameters, tuple(self.buckets.values()), self.rank,
+                                   prefetch_depth, optimizer_window, invocation_keys)
+
+    @staticmethod
+    def _slot_bytes(layouts: Mapping[str, tuple[Mapping[str, int], int]]) -> int:
+        return buffer_slot_bytes(layouts)
+
+    def required_staging_bytes(
+        self, prefetch_depth: int, optimizer_window: int, *,
+        invocation_keys: Sequence[Sequence[str]] = (),
+    ) -> int:
+        host, _ = self._slot_layouts(prefetch_depth, optimizer_window, invocation_keys)
+        return self._slot_bytes(host)
+
+    def configure_slots(
+        self, prefetch_depth: int, optimizer_window: int, *,
+        invocation_keys: Sequence[Sequence[str]] = (),
+    ) -> None:
+        """Prewarm bounded transfer slots before execution, including CPU fallback.
+
+        Persistent gradients/resident weights and optimizer kernel workspaces
+        are additional device memory; these slots do not bound total GPU peak.
+        """
+        host, device = self._slot_layouts(prefetch_depth, optimizer_window, invocation_keys)
+        signature = (host, device)
+        with self.lock:
+            self.weights.require_drained()
+            if self._slot_signature is not None:
+                if self._slot_signature != signature:
+                    raise ValueError("Rebuild the store to change preallocated slot windows")
+                return
+            if self._slot_bytes(host) > self.pool.capacity_bytes:
+                raise ValueError("Pinned staging budget is smaller than the preallocated slot layout")
+            for group, (capacities, count) in host.items():
+                self.pool.prepare(group, capacities, count)
+            self.weights.device_pool = PinnedPool(max(1, self._slot_bytes(device)), pin=False, device=self.device)
+            for group, (capacities, count) in device.items():
+                self.weights.device_pool.prepare(group, capacities, count)
+            self.weights.slots_configured = True
+            self._slot_signature = signature
 
     def begin_step(self, version: int) -> None:
         """Call on the compute lane before gradient writes for this step."""
@@ -299,6 +486,125 @@ class ParameterStore:
             update.host.release()
             return entry.master_version if commit else entry.version
 
+    def stage_optimizer_bucket(self, bucket_id: str) -> OptimizerStaging:
+        """Stage owner state into a reusable flat packet, preserving unit shapes."""
+        with self.lock:
+            bucket = self.buckets[bucket_id]
+            entries = [self.entries[key] for key in bucket.keys]
+            for entry in entries:
+                self._require_owner(entry)
+                if entry.master_version != entry.version or entry.weight.pending_version is not None:
+                    raise RuntimeError("Finish publication before staging another bucket update")
+            versions = {entry.version for entry in entries}
+            steps = {entry.optimizer_step for entry in entries}
+            if len(versions) != 1 or len(steps) != 1:
+                raise RuntimeError("Bucket members must have matching versions and optimizer steps")
+            names = sorted(set().union(*(entry.optimizer_state for entry in entries)))
+            template = self.bucket_gradient(bucket_id)
+            host = self.pool.allocate({name: template for name in names},
+                                      group="optimizer_in" if self.weights.slots_configured else None)
+            for tensor in host.tensors.values():
+                tensor.zero_()
+            for region in bucket.regions:
+                for name, state in self.entries[region.key].optimizer_state.items():
+                    host.tensors[name].narrow(0, region.offset_elements, region.numel).view(region.shape).copy_(state)
+            return OptimizerStaging(bucket_id, next(iter(versions)), next(iter(steps)) + 1, host)
+
+    def load_optimizer_bucket(self, staging: OptimizerStaging, ctx: TaskContext) -> DeviceOptimizerState:
+        if staging.host.released:
+            raise RuntimeError("Optimizer staging has already been released")
+        buffers = None
+        if self.weights.device_pool is not None:
+            buffers = self.weights.device_pool.allocate(staging.host.tensors, group="optimizer_in")
+            states = dict(buffers.tensors)
+            for name, tensor in states.items():
+                tensor.copy_(staging.host.tensors[name], non_blocking=True)
+        else:
+            states = {name: tensor.to(self.device, non_blocking=True, copy=True)
+                      for name, tensor in staging.host.tensors.items()}
+        result = DeviceOptimizerState(staging.key, staging.version, staging.step, states, buffers)
+        ctx.retain(staging, result)
+        return result
+
+    def compute_bucket_update(self, bucket_id: str, loaded: DeviceOptimizerState, ctx: TaskContext) -> DeviceUpdate:
+        import torch
+
+        bucket = self.buckets[bucket_id]
+        if loaded.key != bucket_id:
+            raise RuntimeError("Optimizer state belongs to another bucket")
+        template = self.bucket_gradient(bucket_id)
+        templates = {"direction": template, **{f"state:{name}": template for name in loaded.states}}
+        buffers = None
+        if self.weights.device_pool is not None:
+            buffers = self.weights.device_pool.allocate(templates, group="optimizer_out")
+            tensors = buffers.tensors
+        else:
+            tensors = {name: torch.empty_like(template) for name in templates}
+        states = {name: tensors[f"state:{name}"] for name in loaded.states}
+        # Unused fields in heterogeneous state-schema packets are deterministic.
+        for tensor in states.values():
+            tensor.zero_()
+        for region in bucket.regions:
+            entry = self.entries[region.key]
+            self._require_owner(entry)
+            if loaded.version != entry.version or loaded.step != entry.optimizer_step + 1:
+                raise RuntimeError("Optimizer state does not match parameter/version")
+            inputs = {name: loaded.states[name].narrow(0, region.offset_elements, region.numel).view(region.shape)
+                      for name in entry.optimizer_state}
+            # No flat-bucket Muon: every update sees its original complete shape.
+            direction, new_states = update_direction(entry.gradient, inputs, entry.spec.optimizer, loaded.step)
+            tensors["direction"].narrow(0, region.offset_elements, region.numel).view(region.shape).copy_(direction)
+            for name, value in new_states.items():
+                states[name].narrow(0, region.offset_elements, region.numel).view(region.shape).copy_(value)
+        result = DeviceUpdate(bucket_id, loaded.version, loaded.step, tensors["direction"], states, buffers)
+        ctx.retain(loaded, result, template)
+        return result
+
+    def copy_bucket_update_to_cpu(self, update: DeviceUpdate, ctx: TaskContext) -> HostUpdate:
+        templates = {"direction": update.direction, **{f"state:{name}": tensor for name, tensor in update.states.items()}}
+        host = self.pool.allocate(templates, group="optimizer_out" if self.weights.slots_configured else None)
+        for name, tensor in templates.items():
+            host.tensors[name].copy_(tensor, non_blocking=True)
+        result = HostUpdate(update.key, update.version, update.step, host)
+        ctx.retain(update, result)
+        return result
+
+    def release_bucket_update(self, update: DeviceUpdate, loaded: DeviceOptimizerState) -> None:
+        """CPU retirement after the optimizer and its output DMA have completed."""
+        update.release()
+        loaded.release()
+
+    def apply_bucket_update(self, update: HostUpdate, *, commit: bool = True) -> int:
+        import torch
+
+        with self.lock, torch.no_grad():
+            if update.consumed or update.host.released:
+                raise RuntimeError("Bucket update has already been consumed")
+            bucket = self.buckets[update.key]
+            for key in bucket.keys:
+                entry = self.entries[key]
+                self._require_owner(entry)
+                if (entry.active_leases or update.version != entry.version
+                        or update.step != entry.optimizer_step + 1 or entry.master_version != entry.version
+                        or entry.weight.backing_version != entry.version or entry.weight.pending_version is not None):
+                    raise RuntimeError("Bucket update conflicts with readers or version ordering")
+            if commit:
+                for region in bucket.regions:
+                    entry = self.entries[region.key]
+                    config = entry.spec.optimizer
+                    direction = update.host.tensors["direction"].narrow(0, region.offset_elements, region.numel).view(region.shape)
+                    entry.master.mul_(1 - config.lr * config.weight_decay)
+                    entry.master.add_(direction, alpha=-config.lr)
+                    for name, state in entry.optimizer_state.items():
+                        state.copy_(update.host.tensors[f"state:{name}"].narrow(
+                            0, region.offset_elements, region.numel).view(region.shape))
+                    entry.optimizer_step = update.step
+                    entry.master_version = update.version + 1
+                    self.weights.prepare_publication(region.key, entry.master, entry.master_version)
+            update.host.release()
+            update.consumed = True
+            return update.version + int(commit)
+
     def publication_stage(self, key: str, version: int) -> PublicationStaging:
         with self.lock:
             entry = self.entries[key]
@@ -327,6 +633,134 @@ class ParameterStore:
             if entry.master_version != version:
                 raise RuntimeError("Owner master and local publication versions disagree")
             return self.weights.commit_local_publication(key, version, tensor)
+
+    def publication_stage_bucket(self, bucket_id: str, version: int) -> PublicationStaging:
+        with self.lock:
+            bucket = self.buckets[bucket_id]
+            for key in bucket.keys:
+                entry = self.entries[key]
+                if (entry.active_leases or version != entry.version + 1
+                        or entry.weight.pending_version not in (None, version)):
+                    raise RuntimeError("Bucket publication conflicts with readers or version ordering")
+                if bucket.owner_rank == self.rank and (
+                        entry.master_version != version or entry.weight.backing_version != version
+                        or entry.weight.pending_version != version):
+                    raise RuntimeError("Owner update must precede bucket publication")
+            templates = {"payload": self._bucket_backings[bucket_id]} if bucket.owner_rank == self.rank else {}
+            host = self.pool.allocate(templates, copy=True,
+                                      group="publication_in" if self.weights.slots_configured and templates else None)
+            for key in bucket.keys:
+                self.entries[key].weight.pending_version = version
+            return PublicationStaging(bucket_id, version, host)
+
+    def load_publication_bucket(self, staging: PublicationStaging, ctx: TaskContext) -> Any:
+        import torch
+
+        with self.lock:
+            bucket = self.buckets[staging.key]
+            if staging.host.released:
+                raise RuntimeError("Publication staging has already been released")
+            for key in bucket.keys:
+                entry = self.entries[key]
+                if entry.active_leases or entry.weight.pending_version != staging.version or entry.version + 1 != staging.version:
+                    raise RuntimeError("Publication staging has stale readers or versions")
+            if bucket.residency == Residency.RESIDENT.value:
+                # Persistent storage remains fixed; never adopt a recycled slot.
+                tensor = self._bucket_residents[bucket.id]
+            elif self.weights.device_pool is not None:
+                if bucket.id in self._publication_buffers:
+                    raise RuntimeError("A publication slot is already leased for this bucket")
+                buffers = self.weights.device_pool.allocate(
+                    {"payload": self._bucket_backings[bucket.id]}, group="publication")
+                self._publication_buffers[bucket.id] = buffers
+                tensor = buffers.tensors["payload"]
+            else:
+                tensor = torch.empty(bucket.numel, dtype=getattr(torch, bucket.dtype), device=self.device)
+            if bucket.owner_rank == self.rank:
+                tensor.copy_(staging.host.tensors["payload"], non_blocking=True)
+        ctx.retain(staging, tensor)
+        return tensor
+
+    def copy_bucket_publication_to_cpu(
+        self, bucket_id: str, version: int, tensor: Any, ctx: TaskContext,
+    ) -> HostPublication:
+        with self.lock:
+            bucket = self.buckets[bucket_id]
+            if bucket.owner_rank == self.rank:
+                raise RuntimeError("Owners already have current CPU backing; commit without D2H")
+            if (tuple(tensor.shape) != (bucket.numel,) or tensor.dtype != self._bucket_backings[bucket_id].dtype
+                    or tensor.device != self.device):
+                raise ValueError("Bucket publication payload has the wrong shape, dtype or device")
+            if bucket.residency == Residency.RESIDENT.value and tensor is not self._bucket_residents[bucket_id]:
+                raise ValueError("Resident publication must use the fixed resident arena")
+            for key in bucket.keys:
+                entry = self.entries[key]
+                if entry.version + 1 != version or entry.weight.pending_version != version:
+                    raise RuntimeError("Bucket publication has a stale version")
+            host = self.pool.allocate({"payload": tensor},
+                                      group="publication_out" if self.weights.slots_configured else None)
+            host.tensors["payload"].copy_(tensor, non_blocking=True)
+            result = HostPublication(bucket_id, version, tensor, host)
+            ctx.retain(result)
+            return result
+
+    def _finish_bucket_publication(self, bucket_id: str, version: int) -> int:
+        bucket = self.buckets[bucket_id]
+        for key in bucket.keys:
+            entry = self.entries[key]
+            entry.weight.version = version
+            entry.weight.backing_version = version
+            entry.weight.pending_version = None
+            if entry.spec.residency is Residency.RESIDENT:
+                entry.weight.gpu_version = version
+        buffers = self._publication_buffers.pop(bucket_id, None)
+        if buffers is not None:
+            buffers.release()
+        return version
+
+    def _validate_bucket_commit(self, bucket_id: str, version: int) -> None:
+        for key in self.buckets[bucket_id].keys:
+            entry = self.entries[key]
+            if (entry.active_leases or entry.version + 1 != version
+                    or entry.weight.pending_version != version):
+                raise RuntimeError("Bucket commit conflicts with readers or version ordering")
+
+    def commit_bucket_publication(self, publication: HostPublication) -> int:
+        with self.lock:
+            if publication.consumed or publication.host.released:
+                raise RuntimeError("Bucket publication has already been consumed")
+            bucket = self.buckets[publication.key]
+            if bucket.owner_rank == self.rank:
+                raise RuntimeError("Use the owner publication commit without D2H")
+            self._validate_bucket_commit(bucket.id, publication.version)
+            self._bucket_backings[bucket.id].copy_(publication.host.tensors["payload"])
+            result = self._finish_bucket_publication(bucket.id, publication.version)
+            publication.host.release()
+            publication.tensor = None
+            publication.consumed = True
+            return result
+
+    def commit_owner_bucket_publication(self, bucket_id: str, version: int, tensor: Any = None) -> int:
+        """CPU task after H2D/broadcast completion; owner backing needs no D2H."""
+        with self.lock:
+            bucket = self.buckets[bucket_id]
+            if bucket.owner_rank != self.rank:
+                raise RuntimeError("Only the owner can commit its authoritative backing")
+            self._validate_bucket_commit(bucket_id, version)
+            for key in bucket.keys:
+                entry = self.entries[key]
+                if entry.master_version != version or entry.weight.backing_version != version:
+                    raise RuntimeError("Owner master and publication versions disagree")
+            if bucket.residency == Residency.RESIDENT.value and tensor is not self._bucket_residents[bucket_id]:
+                raise ValueError("Resident publication must use the fixed resident arena")
+            buffers = self._publication_buffers.get(bucket_id)
+            if buffers is not None and tensor is not buffers.tensors["payload"]:
+                raise ValueError("Streamed publication must commit its active slot payload")
+            return self._finish_bucket_publication(bucket_id, version)
+
+    def commit_local_bucket_publication(self, bucket_id: str, version: int, tensor: Any = None) -> int:
+        """Singleton streamed buckets publish CPU backing without a device trip."""
+        return self.commit_owner_bucket_publication(bucket_id, version, tensor)
 
     def state_dict(self) -> dict[str, Any]:
         """CPU checkpoint at a drained step boundary; no implicit CUDA sync."""
@@ -397,6 +831,11 @@ class ParameterStore:
                     if (not isinstance(source, torch.Tensor) or source.device.type != "cpu"
                             or source.shape != target.shape or source.dtype != target.dtype):
                         raise ValueError(f"Checkpoint tensor shape, dtype, or device mismatch for {key}")
+            for bucket in self.buckets.values():
+                versions = {parameters[key]["version"] for key in bucket.keys}
+                steps = {parameters[key]["optimizer_step"] for key in bucket.keys}
+                if len(versions) != 1 or len(steps) != 1:
+                    raise ValueError("Checkpoint bucket members must have matching versions and optimizer steps")
             self.weights.restore_many({
                 key: (saved["backing"], saved["version"]) for key, saved in parameters.items()
             })

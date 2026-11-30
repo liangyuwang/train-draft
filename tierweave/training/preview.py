@@ -16,12 +16,14 @@ from ..compiler.preview import ExecutionPlanPreview, describe_execution_plan
 from ..core.blocks import Invocation
 from ..core.communication import ParallelMesh
 from ..core.parameters import ParameterPlacement
+from ..core.layout import BucketLayout, BucketLayoutPlan, ParameterRegion
 from ..core.tensors import TensorSpec
 from ..runtime.distributed import Communicator, ProcessGroups
 from ..runtime.weights import DEFAULT_MAX_PINNED_BYTES, Residency
 from .engine import EngineConfig, Microbatch, PipelineConfig, TrainingEngine
 from .optim import OptimizerConfig
 from .state import ParameterSpec
+from .buffers import buffer_slot_bytes
 
 
 def _integer(value: int, name: str, *, positive: bool = False) -> None:
@@ -120,6 +122,7 @@ class TrainingDescription:
     gradient_boundaries: tuple[TensorSpec, ...] | None = None
     parameter_order: tuple[str, ...] | None = None
     device_type: str = "cuda"
+    layout_plan: BucketLayoutPlan | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.mesh, ParallelMesh):
@@ -139,6 +142,23 @@ class TrainingDescription:
         if len(ranks) != self.mesh.world_size or {item.rank for item in ranks} != set(range(self.mesh.world_size)):
             raise ValueError("Describe every global rank exactly once")
         placements = tuple(item.placement for item in parameters)
+        if self.layout_plan is not None:
+            if not isinstance(self.layout_plan, BucketLayoutPlan):
+                raise TypeError("layout_plan must be a BucketLayoutPlan")
+            planned = {placement.key: placement for placement in self.layout_plan.placements}
+            if {placement.key: placement for placement in placements} != planned:
+                raise ValueError("Parameter descriptions must match the bucket layout placements")
+            plan_groups = {group.name: group for group in self.layout_plan.groups}
+            mesh_groups = {group.name: group for group in self.mesh.groups()}
+            if any(mesh_groups.get(name) != group for name, group in plan_groups.items()):
+                raise ValueError("Bucket layout groups differ from the training mesh")
+            specifications = {spec.key: spec for spec in self.layout_plan.parameters}
+            for parameter in parameters:
+                spec = specifications[parameter.placement.key]
+                state_names = (("momentum",) if parameter.optimizer.kind == "muon"
+                               else ("first_moment", "second_moment"))
+                if spec.residency != parameter.residency.value or set(spec.state_names) != set(state_names):
+                    raise ValueError("Bucket layout residency/state names differ from optimizer descriptions")
         # Reuse the real adapter's boundary dtype/shape and registry constraints.
         PipelineConfig(boundaries, placements, gradients)
         if len(boundaries) != self.mesh.pp_degree - 1:
@@ -165,11 +185,14 @@ class TrainingDescription:
                 raise ValueError(f"Rank {rank.rank} parameter uses differ from its replicas: "
                                  f"missing={sorted(missing)}, unexpected={sorted(unexpected)}")
         order = (_tuple(self.parameter_order, "parameter_order") if self.parameter_order is not None
+                 else self.layout_plan.parameter_order if self.layout_plan is not None
                  else tuple(placement.key for placement in placements))
         if any(not isinstance(key, str) or not key for key in order):
             raise ValueError("Parameter order must contain nonempty string keys")
         if len(set(order)) != len(order) or set(order) != set(registry):
             raise ValueError("Parameter order must contain every global parameter key exactly once")
+        if self.layout_plan is not None and order != self.layout_plan.parameter_order:
+            raise ValueError("Parameter order must match the bucket layout order")
         object.__setattr__(self, "parameters", parameters)
         object.__setattr__(self, "ranks", tuple(sorted(ranks, key=lambda item: item.rank)))
         object.__setattr__(self, "boundaries", boundaries)
@@ -219,6 +242,9 @@ class _StoreMetadata:
     device: _DeviceMetadata
     pool: _PoolMetadata
     entries: Mapping[str, _ParameterMetadata]
+    buckets: Mapping[str, BucketLayout]
+    bucket_order: tuple[str, ...]
+    layout_plan: BucketLayoutPlan | None = None
 
 
 @dataclass(frozen=True)
@@ -257,21 +283,46 @@ def _describe_store(description: TrainingDescription, rank: int, budget: int) ->
         entries[placement.key] = _ParameterMetadata(
             spec, backing, fp32, MappingProxyType(state), fp32 if rank == placement.owner_rank else None,
         )
+    if description.layout_plan is not None:
+        buckets = tuple(bucket for bucket in description.layout_plan.buckets
+                        if rank in groups[bucket.group].ranks)
+    else:
+        placements = {parameter.placement.key: parameter.placement for parameter in description.parameters}
+        buckets = tuple(BucketLayout(
+            key, (key,), placements[key].group, placements[key].stage, placements[key].owner_rank,
+            placements[key].dtype, entries[key].spec.residency.value, entries[key].backing.numel(),
+            (ParameterRegion(key, 0, entries[key].backing.numel(), placements[key].shape),),
+        ) for key in description.parameter_order if key in entries)
     return _StoreMetadata(rank, _DeviceMetadata(description.device_type), _PoolMetadata(budget),
-                          MappingProxyType(entries))
+                          MappingProxyType(entries), MappingProxyType({bucket.id: bucket for bucket in buckets}),
+                          tuple(bucket.id for bucket in buckets), description.layout_plan)
 
 
-def _resource_metadata(store: _StoreMetadata, required_staging_bytes: int) -> dict[str, Any]:
+def _resource_metadata(
+    store: _StoreMetadata, required_staging_bytes: int,
+    slot_layouts: tuple[dict[str, Any], dict[str, Any]],
+) -> dict[str, Any]:
     backing = sum(entry.backing.nbytes for entry in store.entries.values())
     masters = sum(entry.master.nbytes for entry in store.entries.values() if entry.master is not None)
     states = sum(value.nbytes for entry in store.entries.values() for value in entry.optimizer_state.values())
     resident = sum(entry.backing.nbytes for entry in store.entries.values()
                    if entry.spec.residency is Residency.RESIDENT)
     gradients = sum(entry.gradient.nbytes for entry in store.entries.values())
+    buffers = () if store.layout_plan is None else store.layout_plan.buffers_for_rank(store.rank)
+    if store.layout_plan is not None:
+        # Count allocated arena capacities, including any explicitly reserved
+        # gaps/tail, rather than only the bytes visible through parameter views.
+        backing, masters, states, resident, gradients = (
+            sum(buffer.nbytes for buffer in buffers if buffer.kind == kind)
+            for kind in ("backing", "master", "state", "resident", "gradient")
+        )
     return {
         "rank": store.rank,
         "compute_device_type": store.device.type,
         "local_parameter_keys": tuple(store.entries),
+        "local_bucket_ids": store.bucket_order,
+        "buckets": [asdict(bucket) for bucket in store.buckets.values()],
+        "persistent_buffers": [asdict(buffer) for buffer in buffers],
         "cpu_backing_bytes": backing,
         "cpu_owner_master_bytes": masters,
         "cpu_owner_optimizer_state_bytes": states,
@@ -280,7 +331,21 @@ def _resource_metadata(store: _StoreMetadata, required_staging_bytes: int) -> di
         "known_persistent_compute_bytes": resident + gradients,
         "pinned_staging_budget_bytes": store.pool.capacity_bytes,
         "compiler_required_staging_bytes": required_staging_bytes,
-        "staging_requirement_scope": "conservative weight/optimizer/publication admission bound; not measured peak memory",
+        "reserved_device_transfer_slot_bytes": buffer_slot_bytes(slot_layouts[1]),
+        "transfer_slots": {
+            location: {name: {"count": count, "element_capacity_by_dtype": capacities}
+                       for name, (capacities, count) in layouts.items()}
+            for location, layouts in zip(("host", "device"), slot_layouts)
+        },
+        "staging_requirement_scope": "preallocated reusable transfer slot capacity; not total peak memory",
+        "copy_policy": {
+            "gradient_bucket_pack": "none; parameter gradients are bucket views",
+            "optimizer_units": "original shapes and per-parameter optimizer settings",
+            "owner_publication_d2h": "omitted; owner CPU backing is authoritative",
+            "replica_publication_d2h": "required for pageable CPU backing",
+            "resident_publication_h2d": "required to refresh resident compute weights",
+            "streamed_weight_h2d": "required per bounded invocation working set",
+        },
         "unknown_bytes": {
             "saved_activations": None,
             "input_target_staging": None,
@@ -333,7 +398,7 @@ def compile_training_preview(
         compiled = engine.compile_step(batches, _loss_metadata if stage == mesh.pp_degree - 1 else None,
                                        capture_external_stream=False)
         graphs[rank.rank], manifests[rank.rank] = compiled.graph, compiled.manifest
-        resources.append(_resource_metadata(store, engine.required_staging_bytes()))
+        resources.append(_resource_metadata(store, engine.required_staging_bytes(), engine.slot_layouts()))
     configuration = {
         "engine.prefetch_depth": config.prefetch_depth,
         "engine.optimizer_window": config.optimizer_window,
@@ -345,6 +410,9 @@ def compile_training_preview(
         "adapter": "sequential-functional-training",
         "microbatches": description.microbatches,
         "parameter_order": description.parameter_order,
+        "bucket_layout": None if description.layout_plan is None else description.layout_plan.to_dict(),
+        "bucket_layout_signature": None if description.layout_plan is None else description.layout_plan.signature,
+        "optimizer_window_unit": "buckets",
         "parameters": [{**asdict(parameter.placement), "residency": parameter.residency.value,
                         "optimizer": asdict(parameter.optimizer)} for parameter in description.parameters],
         "invocations": [{"rank": rank.rank, "calls": [asdict(call) for call in rank.invocations]}

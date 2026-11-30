@@ -13,6 +13,7 @@ from .placement import (
     partition_pipeline,
     search_pipeline_plans,
 )
+from .buckets import plan_bucket_layout
 
 __all__ = [
     "BandwidthProfile",
@@ -26,4 +27,5 @@ __all__ = [
     "assign_optimizer_owners",
     "partition_pipeline",
     "search_pipeline_plans",
+    "plan_bucket_layout",
 ]

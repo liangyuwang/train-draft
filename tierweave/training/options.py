@@ -45,10 +45,10 @@ _ENGINE_OPTIONS = (
     ),
     OptionSpec(
         "engine.optimizer_window", int, 2,
-        description="Number of local parameter update/publication slots allowed concurrently.",
-        unit="parameters", minimum=1, scope="rank", change_timing="rebuild_engine_collectively",
+        description="Number of local bucket update/publication slots allowed concurrently.",
+        unit="buckets", minimum=1, scope="rank", change_timing="rebuild_engine_collectively",
         effects=_scheduling_effects(
-            "Larger windows increase the bound on optimizer and publication staging.",
+            "Larger windows reserve more optimizer and publication bucket staging.",
             "Can overlap owner state transfers, updates and publication within the fixed communication order.",
         ),
     ),
