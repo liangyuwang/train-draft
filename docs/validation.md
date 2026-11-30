@@ -19,6 +19,12 @@ Static architecture validation establishes source and dependency consistency.
 It does not establish tensor correctness, distributed liveness or measured
 overlap. The test cases and examples below remain definitions for later use.
 
+Per-block recompute/retain, saved-graph reader lifetimes, independent streamed
+weight caches and retained-state admission also have source-only validation.
+Their added graph and numerical regression definitions have not been executed.
+No claim of CUDA lifetime correctness, numerical equivalence or throughput
+improvement follows from their static compilation.
+
 The bucketized ZeRO-1/layout change follows the same boundary: planner coverage,
 owner balancing, arena aliases, slot generations, bucket dependencies,
 publication and checkpoint regression definitions were added or updated, but

@@ -79,6 +79,7 @@ GPU peak memory is budgeted as:
 unique resident weights
 + unique accumulated gradients
 + streamed weight windows
++ unique streamed weights cached for retain blocks
 + all live microbatches' retained activations
 + compute workspace
 + optimizer workspace windows
@@ -86,7 +87,8 @@ unique resident weights
 ```
 
 Streamed weight windows are conservatively bounded by the largest invocation's
-streamed working set times `streaming_slots`. Slots include the current working
+uncached streamed working set times `streaming_slots`. Streamed keys used by
+any retain block occupy a separate deduplicated step cache. Slots include the current working
 set and prefetched windows. This bound assumes the runtime actually limits the
 number of simultaneously held windows. The optimizer uses an analogous
 `optimizer_slots` bound. Both compute and optimizer workspace are included
@@ -105,12 +107,16 @@ memory need separate limits.
 
 ## Communication cost model
 
-Streamed weights are charged one H2D load for forward and one for backward per
-invocation. The model assumes forward weights can be released and backward
-recomputed under the same version; an adapter retaining weights through autograd
-must use a different profile/policy. Each load counts even when parameters are
-shared across invocation sites. The runtime can improve on this conservative
-model through reuse, but the planner does not assume a cache hit.
+Set `InvocationProfile.activation_policy` to `recompute` or `retain`. Uncached
+streamed weights are charged one H2D load for forward and one for backward per
+invocation, even when shared across recomputed invocation sites. Streamed keys
+used by retain blocks are cached once per step and shared by every invocation
+using those keys. `h2d_bytes_per_microbatch` reports recurring uncached traffic;
+`retained_weight_bytes` reports both cache capacity and the once-per-step load.
+Its estimated time is amortized across microbatches on the forward side. Supply
+forward/backward service times and activation storage for the selected policy;
+the planner does not derive replay cost from module types. See
+[activation policies](activation_policy.md) for runtime admission boundaries.
 
 PP boundary cost assumes equal activation and activation-gradient byte sizes.
 Traffic at both stage boundaries is charged, and both participating stage

@@ -52,7 +52,7 @@ class TrainingConfigurationTests(unittest.TestCase):
             self.assertEqual(inspect.signature(store.__init__).parameters["max_pinned_bytes"].default, expected)
         self.assertEqual(set(resolved.resolved), {
             "engine.prefetch_depth", "engine.optimizer_window", "engine.check_finite",
-            "engine.max_grad_norm", "runtime.max_pinned_bytes",
+            "engine.max_grad_norm", "engine.max_retained_bytes", "runtime.max_pinned_bytes",
         })
 
     def test_options_describe_all_effects_and_collective_reconfiguration(self):
@@ -90,6 +90,7 @@ class TrainingConfigurationTests(unittest.TestCase):
         self.assertIs(type(config.max_grad_norm), float)
         self.assertEqual(config.max_grad_norm, resolved.resolved["engine.max_grad_norm"])
         for settings in ({"prefetch_depth": True}, {"optimizer_window": 0},
+                         {"max_retained_bytes": -1}, {"max_retained_bytes": True},
                          {"max_grad_norm": 0}, {"max_grad_norm": float("inf")},
                          {"check_finite": 1}):
             with self.subTest(settings=settings), self.assertRaises((TypeError, ValueError)):
@@ -119,6 +120,7 @@ class TrainingConfigurationTests(unittest.TestCase):
             self.assertEqual(catalog.get(name).status, "unsupported")
         for name in ("training.residency", "training.pipeline", "training.optimizer_offload",
                      "training.bucket_layout",
+                     "training.activation_policy",
                      "modeling.functional_blocks", "inspection.training_plan", "planning.placement"):
             capability = catalog.get(name)
             self.assertEqual(capability.status, "implemented")

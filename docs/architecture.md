@@ -105,15 +105,20 @@ Activations, gradients and kernel workspaces also require a GPU memory budget.
 ## True streaming and recomputation
 
 Deleting a module's weight reference does not release tensors saved by autograd.
-`FunctionalBlock` runs forward without grad, retains input/output plus RNG state,
-and recomputes under the same weight version in backward. Shared uses contribute
+The default `FunctionalBlock` policy runs forward without grad, retains input/output plus RNG state,
+and recomputes under the same weight version in backward. Its `retain` policy
+keeps the original graph and forward weight lease through backward. Streamed
+keys used by retain blocks occupy a separate step cache, leaving transient
+prefetch slots free to progress. Shared uses contribute
 to the same FP32 buffer; the update waits for **all** backward uses and old-version
 lease releases.
 
 The adapter replays default-generator dropout and restores the outer CPU/CUDA
 RNG state. It rejects registered buffers and changes to training mode. Modules
 must not mutate parameters, inputs or Python state. External generators need a
-custom replay contract. Retained activations still need a memory budget.
+custom replay contract. Declared activation bounds and cache capacity feed the
+retained-state admission budget. See [activation policies](activation_policy.md)
+for retirement gates, shared-arena publication fences and budget exclusions.
 
 FP32 accumulation describes the persistent buffer. With BF16 functional weights,
 autograd first produces a BF16 weight gradient before this implementation adds

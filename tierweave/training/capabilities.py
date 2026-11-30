@@ -51,11 +51,20 @@ _CAPABILITIES = CapabilityCatalog((
     ),
     CapabilitySpec(
         "modeling.functional_blocks", "implemented",
-        "Repeated invocations share parameter identities and use same-version backward recomputation.",
+        "Blocks select recompute or retain; repeated invocations share same-version parameter identities.",
         conditions=("Modules are pure and buffer-free; no hidden collectives or external RNG generators.",),
         limitations=("Automatic model tracing and arbitrary Python control-flow lowering are not implemented.",
                      "BF16/FP16 functional gradients are converted to FP32 after autograd produces them."),
         evidence=_tests("tests/test_torch_state.py"),
+    ),
+    CapabilitySpec(
+        "training.activation_policy", "implemented",
+        "Per-block recompute/retain policies compose with resident and streamed weights.",
+        conditions=("Saved graphs hold their weight readers through backward retirement.",),
+        limitations=("Streamed keys used by retain blocks occupy a deduplicated device cache for the step.",
+                     "Activation admission uses declared per-invocation byte bounds; unknown sizes cannot satisfy a configured budget.",
+                     "Saved activations remain on the compute device; activation offload and selective operator recomputation are not implemented."),
+        evidence=_tests("tests/test_activation_schedule.py"),
     ),
     CapabilitySpec(
         "inspection.training_plan", "implemented",

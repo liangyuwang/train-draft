@@ -28,12 +28,19 @@ whether each resolved value was supplied explicitly or defaulted.
 | `engine.optimizer_window` | `2` | Integer ≥ 1 | Concurrent local bucket update/publication slots |
 | `engine.check_finite` | `true` | Boolean | Global finite-gradient acceptance |
 | `engine.max_grad_norm` | `null` | Finite number > 0, or null | Optional global gradient clipping |
+| `engine.max_retained_bytes` | `null` | Integer ≥ 0, or null | Saved forward state plus the unique streamed retain-weight cache |
 | `runtime.max_pinned_bytes` | `1073741824` | Integer ≥ 1 | Shared weight/update/publication staging budget |
 
 Effects describe update semantics, numerics, reproducibility, memory and
 performance as unchanged, changed, conditional or unknown. Conditions accompany
 claims that depend on adapter/runtime behavior. Larger windows can expose more
 overlap and consume more memory; they do not guarantee throughput.
+
+Per-block policy is supplied through `FunctionalBlock.activation_policy`, or
+`InvocationDescription.activation_policy` in metadata previews. Both accept
+`recompute`/`retain`. `Invocation.activation_bytes` and the corresponding
+description field declare saved-state bytes per microbatch; unknown sizes cannot
+pass an explicit retained-state budget. See [activation policy](activation_policy.md).
 
 Clipping requires finite acceptance even with `check_finite=false`. Validation
 reports a warning, and candidate reports expose the effective behavior without

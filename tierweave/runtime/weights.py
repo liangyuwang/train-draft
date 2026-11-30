@@ -114,6 +114,10 @@ class WeightStore:
         self.pool = PinnedPool(max_pinned_bytes, pin=self.device.type == "cuda")
         self.device_pool: PinnedPool | None = None
         self.slots_configured = False
+        self.retained_keys: tuple[str, ...] = ()
+        self._retained_key_set: frozenset[str] = frozenset()
+        self._retained_buffers: HostBatch | None = None
+        self._retained_version: int | None = None
         self.lock = RLock()
 
     def register(self, spec: WeightSpec, initial: Any) -> WeightEntry:
@@ -163,7 +167,7 @@ class WeightStore:
                     raise RuntimeError(f"Cannot read {key} while a new publication is pending")
             templates = {
                 key: self.entries[key].backing for key in keys
-                if self.entries[key].spec.residency == Residency.STREAMED
+                if self.entries[key].spec.residency == Residency.STREAMED and key not in self._retained_key_set
             }
             return WeightStaging(keys, version, self.pool.allocate(
                 templates, copy=True, group="weights" if self.slots_configured and templates else None))
@@ -176,7 +180,11 @@ class WeightStore:
         buffers = None
         with self.lock:
             streamed = {key: staging.host.tensors[key] for key in staging.keys
-                        if self.entries[key].spec.residency == Residency.STREAMED}
+                        if self.entries[key].spec.residency == Residency.STREAMED
+                        and key not in self._retained_key_set}
+            if any(key in self._retained_key_set for key in staging.keys) and (
+                    self._retained_buffers is None or self._retained_version != staging.version):
+                raise RuntimeError("Load retained weights for this version before acquiring a reader")
             if streamed and self.device_pool is not None:
                 buffers = self.device_pool.allocate(streamed, group="weights")
             for key in staging.keys:
@@ -188,6 +196,8 @@ class WeightStore:
                     if entry.gpu_version != staging.version:
                         raise RuntimeError(f"GPU publication not committed for {key}")
                     tensors[key] = entry.gpu_weight
+                elif key in self._retained_key_set:
+                    tensors[key] = self._retained_buffers.tensors[key]
                 else:
                     if buffers is None:
                         tensors[key] = staging.host.tensors[key].to(self.device, non_blocking=True, copy=True)
@@ -199,6 +209,66 @@ class WeightStore:
         lease = WeightLease(tensors, staging.keys, staging.version, buffers=buffers)
         ctx.retain(staging, lease)
         return lease
+
+    def configure_retained_weights(self, keys: Iterable[str]) -> None:
+        """Bind the preallocated cache's identity at a drained setup boundary."""
+        if isinstance(keys, (str, bytes)):
+            raise ValueError("Retained weight keys must be a sequence of parameter keys")
+        keys = tuple(dict.fromkeys(keys))
+        with self.lock:
+            self.require_drained()
+            if any(key not in self.entries for key in keys):
+                raise ValueError("Retained weight keys must identify local parameters")
+            retained = tuple(key for key in keys if self.entries[key].spec.residency is Residency.STREAMED)
+            if self.slots_configured and retained != self.retained_keys:
+                raise ValueError("Rebuild the store to change retained weight keys")
+            self.retained_keys = retained
+            self._retained_key_set = frozenset(self.retained_keys)
+
+    def stage_retained_weights(self, version: int) -> WeightStaging:
+        """Stage the unique streamed weights needed by retained graphs once per step."""
+        with self.lock:
+            if not self.slots_configured or self.device_pool is None or not self.retained_keys:
+                raise RuntimeError("Retained weights require a configured nonempty cache")
+            if self._retained_buffers is not None:
+                raise RuntimeError("Retire the previous retained cache before staging another version")
+            for key in self.retained_keys:
+                entry = self.entries[key]
+                if (entry.active_leases or entry.version != version or entry.backing_version != version
+                        or entry.pending_version is not None):
+                    raise RuntimeError("Retained weight staging conflicts with readers or versions")
+            host = self.pool.allocate({key: self.entries[key].backing for key in self.retained_keys},
+                                      copy=True, group="retained_weights")
+            return WeightStaging(self.retained_keys, version, host)
+
+    def load_retained_weights(self, staging: WeightStaging, ctx: TaskContext) -> None:
+        """H2D once; every cache consumer must depend on this task's completion."""
+        with self.lock:
+            if staging.host.released or staging.keys != self.retained_keys:
+                raise RuntimeError("Retained staging is released or belongs to a different cache")
+            if self._retained_buffers is not None or self.device_pool is None:
+                raise RuntimeError("Retained cache is unavailable or still in use")
+            for key in staging.keys:
+                entry = self.entries[key]
+                if (entry.active_leases or entry.version != staging.version
+                        or entry.backing_version != staging.version or entry.pending_version is not None):
+                    raise RuntimeError("Retained weights changed while staging")
+            buffers = self.device_pool.allocate(staging.host.tensors, group="retained_weights")
+            for key, tensor in buffers.tensors.items():
+                tensor.copy_(staging.host.tensors[key], non_blocking=True)
+            self._retained_buffers = buffers
+            self._retained_version = staging.version
+        ctx.retain(staging, buffers)
+
+    def release_retained_weights(self) -> None:
+        """CPU retirement after all cache consumers and their reader leases finish."""
+        with self.lock:
+            if any(self.entries[key].active_leases for key in self.retained_keys):
+                raise RuntimeError("Retained weights still have active readers")
+            if self._retained_buffers is not None:
+                self._retained_buffers.release()
+                self._retained_buffers = None
+            self._retained_version = None
 
     def release_weights(self, lease: WeightLease) -> None:
         """CPU task after all consumers complete, including saved-tensor users."""

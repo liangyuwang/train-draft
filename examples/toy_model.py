@@ -8,6 +8,7 @@ def make_blocks(
     *, device: str, rank: int = 0, owners: tuple[int, ...] = (0,),
     width: int = 32, depth: int = 3, residency: str = "mixed", dtype: str = "float32",
     replica_group: Any = None,
+    activation_policy: str = "recompute",
 ) -> tuple[Any, list[Any]]:
     import torch
     from tierweave.modeling import FunctionalBlock
@@ -19,6 +20,11 @@ def make_blocks(
 
     if width < 1 or depth < 1 or not owners:
         raise ValueError("Width, depth, and owners must be nonempty/positive")
+    activation_policies = tuple(value.strip() for value in activation_policy.split(","))
+    if len(activation_policies) == 1:
+        activation_policies *= depth
+    if len(activation_policies) != depth or any(value not in {"recompute", "retain"} for value in activation_policies):
+        raise ValueError("Activation policy must be one policy or one recompute/retain entry per block")
     torch.manual_seed(1234)  # All replicas start with the same CPU weights.
     group = replica_group or GroupSpec("world", "dp", owners)
     if tuple(group.ranks) != tuple(owners):
@@ -44,7 +50,8 @@ def make_blocks(
             ))
         # Keep only a module blueprint: the store owns the numerical weights.
         module.to("meta")
-        calls.append(Invocation(f"block{index}", FunctionalBlock(module, names)))
+        calls.append(Invocation(f"block{index}", FunctionalBlock(
+            module, names, activation_policy=activation_policies[index])))
     # Use a small target for this tiny model, so automatic owner assignment has
     # several complete-parameter buckets to distribute. No rank is selected by
     # parameter-count round robin and no training storage precedes this plan.
