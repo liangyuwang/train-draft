@@ -36,6 +36,21 @@ from .joint_schedule import (
     JointCommunicationPlan,
     plan_joint_communication,
 )
+from .options import get_training_registry
+from .capabilities import get_training_capabilities
+from .preview import (
+    InvocationDescription,
+    ParameterDescription,
+    RankDescription,
+    TrainingDescription,
+    compile_training_preview,
+)
+from .configuration import (
+    CandidateValidation,
+    InvalidCandidateError,
+    preview_training_candidate,
+    validate_training_candidate,
+)
 
 __all__ = [
     "CompiledStep",
@@ -60,4 +75,15 @@ __all__ = [
     "UpdateGraphPlan",
     "JointCommunicationPlan",
     "plan_joint_communication",
+    "get_training_registry",
+    "get_training_capabilities",
+    "InvocationDescription",
+    "ParameterDescription",
+    "RankDescription",
+    "TrainingDescription",
+    "compile_training_preview",
+    "CandidateValidation",
+    "InvalidCandidateError",
+    "preview_training_candidate",
+    "validate_training_candidate",
 ]

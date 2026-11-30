@@ -2,8 +2,8 @@
 
 TierWeave separates shared contracts and execution mechanisms from
 training policy. These are implemented modules, not placeholders for future
-subsystems. There are no inference, workflows or configuration packages in this
-refactor.
+subsystems. `configuration` now implements registration, validation and declared
+capability metadata. There are no inference or workflow packages.
 
 ```text
 tierweave/
@@ -23,6 +23,11 @@ tierweave/
     weights.py             Compute-weight storage, leases and publication
   compiler/
     validation.py          Generic topology and complete rank-graph validation
+    preview.py             Immutable, action-free execution-plan descriptions
+  configuration/
+    models.py              Option, constraint, effect and validation contracts
+    registry.py            Registration, freeze, schema, CLI and JSON parsing
+    capabilities.py        Declared support and separate validation evidence
   modeling/
     functional.py          Concrete functional/recomputing PyTorch adapter
   training/
@@ -34,6 +39,10 @@ tierweave/
     schedules.py           Synchronous 1F1B policy
     pipeline.py            Stage lowering and matched PP transfers
     joint_schedule.py      Combined PP/reduction/publication ordering
+    options.py             Single schema for implemented launch controls
+    capabilities.py        Training implementation conditions and limitations
+    preview.py             Explicit metadata adapter to the existing compiler
+    configuration.py       Candidate validation with training-plan context
   planning/
     placement.py           Profile-driven placement and owner assignment
   profiling/
@@ -51,10 +60,11 @@ one layer are permitted. Standard-library imports are omitted.
 | `core` | None | Shared protocols, descriptors and pure contract validation |
 | `runtime` | `core` | Execute graphs, communicate and manage weight storage |
 | `compiler` | `core` | Validate graph composition without executing actions |
+| `configuration` | `core` | Describe/validate options and capabilities without runtime probes |
 | `modeling` | `core` | Implement model adapters against contracts |
 | `planning` | `core` | Plan from explicit profiles and a supplied schedule policy |
 | `profiling` | `core` | Store measured costs and simulate core graphs |
-| `training` | `core`, `runtime`, `compiler`, `modeling`, `planning` | Compose training state, schedules and execution |
+| `training` | `core`, `runtime`, `compiler`, `modeling`, `planning`, `configuration` | Compose training state, schedules, execution and contextual validation |
 
 The root `tierweave` initializer exports only `Lane`, `Task`, `TaskContext`
 and `TaskGraph`. Public APIs for the other components are explicit exports of
@@ -68,6 +78,14 @@ metadata, merges matching communication endpoints and checks the complete graph.
 It does not decide when backward, clipping or publication should occur. Those
 decisions belong to `training.schedules`, `training.pipeline` and
 `training.joint_schedule`.
+
+Generic configuration code has no training dependency. `training.options`
+registers the engine's actual controls, and `EngineConfig` consumes that schema's
+defaults and rules. `training.configuration` resolves candidates and delegates
+to `training.preview`, which constructs metadata stores and invokes the existing
+engine compiler. The engine never imports the preview/candidate adapter. Generic
+`compiler.preview` strips executable actions and validates complete rank graphs;
+it does not infer training policy or perform runtime measurements.
 
 `planning.partition_pipeline` and `search_pipeline_plans` require a
 `schedule_factory` keyword argument. The factory returns the core
@@ -142,6 +160,21 @@ description = describe_rank_graph(compiled_step.graph)
 # simulate(compiled_step.graph, capacities=resource_capacities)
 ```
 
+Configuration and inspection use explicit public APIs:
+
+```python
+from tierweave.configuration import ConfigRegistry, OptionSpec, CapabilityCatalog
+from tierweave.compiler import ExecutionPlanPreview, describe_execution_plan
+from tierweave.training import (
+    TrainingDescription, compile_training_preview, get_training_registry,
+    get_training_capabilities, validate_training_candidate,
+)
+```
+
+See [public interfaces](public_interfaces.md) for registry extension, structured
+candidate reports and metadata-only PP/offload preview examples. Configuration
+registration does not introduce an experiment runner or autotuner.
+
 These snippets describe imports and composition; they were not executed during
 the source-only refactor. Constructing tensor stores or a PyTorch backend still
 requires an existing PyTorch environment.
@@ -196,7 +229,8 @@ python3 scripts/check_structure.py
 
 It parses and compiles source without executing it, resolves internal modules
 and names, checks exports and dependency cycles, enforces the layer table and
-detects eager PyTorch imports. It also checks source/text whitespace. No
+detects eager PyTorch imports and undefined global references. It also checks
+source/text whitespace. No
 framework module, test, example or training action is imported or run. Runtime
 and numerical validation require a later
 provisioned environment as described in [validation](validation.md).

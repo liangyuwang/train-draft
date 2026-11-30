@@ -24,6 +24,7 @@ counted once, while each use contributes computation, activations and gradients.
 | Pipeline parallelism | 1F1B, per-block resident/streamed offload, owner updates and P2P compiled into one graph and one executor |
 | Placement | Profile-driven contiguous stage partitioning under memory constraints, shared-parameter affinity and whole-parameter owner balancing |
 | Profiling | Measured-cost database, resource simulator and host-observed execution traces |
+| Configuration and inspection | Registered controls, declared capabilities, structured candidate validation and immutable plan previews |
 | Recovery primitives | Drained-boundary owner-sharded state serialization and validated restore |
 
 Separate streams permit overlap; they do not create bandwidth or guarantee that
@@ -38,7 +39,8 @@ The Python package and distribution name are `tierweave`.
 tierweave/
   core/               Graph/block contracts, tensor and placement metadata
   runtime/            Executor, CUDA backend, process groups, memory and weights
-  compiler/           Generic rank-graph and communication certification
+  compiler/           Generic rank-graph certification and inert plan descriptions
+  configuration/      Option schemas, validation and capability metadata
   modeling/           Functional/recomputing PyTorch block adapter
   training/           State, optimizers, engine, offload lowering and 1F1B/PP
   planning/           Heterogeneous placement and complete-parameter ownership
@@ -69,6 +71,30 @@ The top-level `tierweave` package exposes only the small graph API. See
 [package structure and import migration](docs/package_structure.md) for module
 ownership, dependencies and replacements for the former flat imports.
 
+## Configuration and plan inspection
+
+Five registered controls cover prefetch depth, optimizer window, finite checks,
+gradient clipping and the pinned staging budget. Defaults and validation are
+shared with the existing engine/store; the registry exports schema, CLI and JSON
+interfaces. Declared capability status is separate from validation evidence and
+does not probe installed hardware or runtime dependencies.
+
+```python
+from tierweave.training import get_training_registry, validate_training_candidate
+
+schema = get_training_registry().describe()
+report = validate_training_candidate({"engine.prefetch_depth": 1})
+# report.status is "needs_context" until a TrainingDescription is supplied.
+```
+
+With explicit rank/parameter/boundary metadata, candidate validation compiles the
+same PP/offload graph and returns an immutable plan preview with a stable ID,
+effective dependencies and communication order. Its storage bounds and supplied
+duration estimates do not establish actual peak memory or throughput. No
+automatic tuning or training execution occurs. See
+[public interfaces](docs/public_interfaces.md) for a mixed-residency PP example,
+custom registries and capability/validation contracts.
+
 ## Static validation without a training environment
 
 Use an existing Python interpreter to inspect source without importing the
@@ -82,8 +108,10 @@ The script uses the standard library to parse and compile source without
 executing it, resolve internal imports and exported names, reject dependency
 cycles and layer violations, and detect eager PyTorch imports. It does not run
 tests, examples or training, install dependencies, or create an environment.
-Validation of the package refactor is static only. Test definitions and examples remain available for a provisioned
-runtime, but were not executed for this refactor.
+Validation of this change is static only. Configuration/preview APIs and their
+examples also remain unexecuted in this development session; their availability
+does not imply they were exercised. Test definitions remain available for later
+validation in the appropriate environment.
 
 Python 3.10+ is the supported package target; PyTorch 2.5+ is an optional runtime
 dependency. API compatibility, numerical correctness and performance still need

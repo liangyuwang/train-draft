@@ -2,7 +2,7 @@
 
 Development is source-only with respect to the training environment. No PyTorch,
 CUDA, NCCL, virtual environment or other dependency is downloaded. For the
-current package refactor, source-only validation uses:
+current implementation change, source-only validation uses:
 
 ```sh
 python3 scripts/check_structure.py
@@ -10,14 +10,41 @@ python3 scripts/check_structure.py
 
 This standard-library script parses source with AST and compiles it in memory
 without executing compiled code. It checks internal module/import-name
-resolution, public exports, import cycles, package dependency boundaries and
-eager PyTorch imports. It does not import the framework, run test suites or
-examples, launch training, or exercise a backend. Documentation and source
+resolution, public exports, import cycles, package dependency boundaries,
+undefined global references and eager PyTorch imports. It does not import the
+framework, run test suites or examples, launch training, or exercise a backend. Documentation and source
 inspection accompany these checks.
 
 Static architecture validation establishes source and dependency consistency.
 It does not establish tensor correctness, distributed liveness or measured
 overlap. The test cases and examples below remain definitions for later use.
+
+## Inspection APIs have separate validation meanings
+
+Configuration and plan inspection are implemented APIs, described in
+[public interfaces](public_interfaces.md). They were not invoked for this change;
+neither their examples nor their regression tests were executed. Reading source
+and compiling its syntax is distinct from calling a metadata graph compiler.
+
+When invoked later, the registry validates registered types, ranges, defaults
+and constraints. A training candidate without a model/placement description is
+`needs_context`; with that description, `valid` means the actual compiled rank
+graphs, manifests, replica metadata and conservative staging admission checks
+passed. It does not mean a runtime is installed, tensors are correct or a GPU
+has sufficient total memory.
+
+An execution preview contains no executable actions. Its stable identifier covers
+declared metadata, not kernel equivalence. Effective dependencies and joint
+communication order are structural information. Critical-path estimates use
+supplied durations and omit contention; default zero durations are not measured
+zero cost. Known persistent storage and staging bounds exclude unknown saved
+activations, input staging, temporaries, workspace and allocator overhead, so
+total peak memory is not certified.
+
+Capability catalogs distinguish implementation status from evidence. Runtime
+test references are currently marked `not_run`, and availability is `not_probed`.
+Neither capability queries nor candidate previews run hardware probes or tuning
+experiments.
 
 ## Tests to run later
 
@@ -39,6 +66,15 @@ stages, mixed residency, repeated parameter keys, windows of 1/2, owner and
 nonowner ranks, clipping, whole-graph dependency certification and step-version
 signature stability. An optional CPU numerical definition compares all three
 residency modes with a serial reference. Their outcomes remain unverified.
+
+Additional definitions cover registry registration/freeze, scalar/constraint
+validation, CLI/JSON parsing, capability evidence, inert plan serialization and
+stable IDs. Training-preview cases include mixed residency, repeated keys,
+complete rank/replica membership, owner-only Muon/AdamW state accounting,
+dtype-aware staging bounds and rejection of tensor/runtime initialization.
+These definitions have not been run. The metadata-only
+[inspection example](../examples/inspect_configuration.py) is also for later use;
+it requires an existing compatible Python interpreter but no tensor runtime.
 
 Synthetic planner inputs are not measurements. Execution traces record host-
 observed intervals; CUDA events/device profilers measure kernel/transfer service

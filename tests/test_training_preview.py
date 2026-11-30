@@ -1,0 +1,211 @@
+"""Training-preview regression specifications; not executed during development."""
+import builtins
+from dataclasses import replace
+import json
+import unittest
+from unittest.mock import patch
+
+from tierweave.core.communication import ParallelMesh
+from tierweave.core.parameters import ParameterPlacement
+from tierweave.core.tensors import TensorSpec
+from tierweave.runtime.distributed import ProcessGroups
+from tierweave.runtime.weights import Residency
+from tierweave.training.engine import EngineConfig, TrainingEngine
+from tierweave.training.optim import OptimizerConfig
+from tierweave.training.preview import (
+    InvocationDescription, ParameterDescription, RankDescription, TrainingDescription,
+    compile_training_preview,
+)
+
+
+def description(stages=2, *, replicas=2, microbatches=3, device_type="cuda"):
+    mesh = ParallelMesh(stages * replicas, 1, stages)
+    parameters = []
+    for stage in range(stages):
+        for name, residency, kind in (("weight", Residency.RESIDENT, "muon"),
+                                       ("other", Residency.STREAMED, "adamw")):
+            parameters.append(ParameterDescription(
+                ParameterPlacement(f"stage{stage}.{name}", stage, f"dense_dp/{stage}",
+                                   mesh.rank(0, stage, 0), (4, 4), "float16"),
+                residency, OptimizerConfig(kind=kind),
+            ))
+    ranks = []
+    for rank in range(mesh.world_size):
+        stage = mesh.coordinates(rank)[1]
+        ranks.append(RankDescription(rank, (
+            InvocationDescription("first", (f"stage{stage}.weight", f"stage{stage}.other"), 0.1, 0.2),
+            InvocationDescription("shared_again", (f"stage{stage}.weight",), 0.03, 0.04),
+        )))
+    return TrainingDescription(mesh, parameters, ranks,
+        tuple(TensorSpec((2, 4), "float16") for _ in range(stages - 1)),
+        microbatches=microbatches, device_type=device_type)
+
+
+class TrainingPreviewTests(unittest.TestCase):
+    def test_pp_offload_preview_contains_only_inert_serializable_metadata(self):
+        for stages, microbatches in ((1, 3), (2, 5), (4, 1), (4, 3)):
+            with self.subTest(stages=stages, microbatches=microbatches):
+                model = description(stages, microbatches=microbatches)
+                preview = compile_training_preview(model)
+                payload = preview.to_dict()
+                self.assertEqual(json.loads(preview.to_json()), payload)
+                self.assertEqual(len(payload["ranks"]), model.mesh.world_size)
+                self.assertFalse(payload["metadata"]["runtime_verified"])
+                self.assertTrue(payload["metadata"]["limitations"])
+                for rank in payload["ranks"]:
+                    stage = model.mesh.coordinates(rank["rank"])[1]
+                    ids = {task["id"] for task in rank["tasks"]}
+                    self.assertIn(f"pipeline.stage{stage}.mb0.forward", ids)
+                    self.assertIn("step0/mb0/f0/load", ids)
+                    self.assertIn("step0/mb0/b0/release", ids)
+                    self.assertIn("step0/commit_fence", ids)
+                    for parameter in model.parameters:
+                        apply_id = f"step0/optimizer/{parameter.placement.key}/apply"
+                        self.assertEqual(apply_id in ids, parameter.placement.owner_rank == rank["rank"])
+                pending = [payload]
+                while pending:
+                    value = pending.pop()
+                    self.assertFalse(callable(value))
+                    if isinstance(value, dict):
+                        self.assertNotIn("action", value)
+                        pending.extend(value.values())
+                    elif isinstance(value, list):
+                        pending.extend(value)
+                    else:
+                        self.assertIsInstance(value, (str, int, float, bool, type(None)))
+
+    def test_same_compiler_is_used_without_importing_torch_or_creating_groups(self):
+        model = description(4, microbatches=1)
+        original_compile = TrainingEngine.compile_step
+        original_import = builtins.__import__
+        calls = []
+
+        def checked_compile(engine, batches, loss_fn, **kwargs):
+            calls.append((engine.store.rank, batches, loss_fn, kwargs))
+            return original_compile(engine, batches, loss_fn, **kwargs)
+
+        def no_torch(name, *args, **kwargs):
+            if name == "torch" or name.startswith("torch."):
+                raise AssertionError("Offline CUDA preview must not import PyTorch")
+            return original_import(name, *args, **kwargs)
+
+        with patch.object(TrainingEngine, "compile_step", checked_compile), \
+                patch.object(ProcessGroups, "create", side_effect=AssertionError("No process groups")), \
+                patch("builtins.__import__", no_torch):
+            compile_training_preview(model)
+        self.assertEqual(len(calls), model.mesh.world_size)
+        for rank, batches, loss_fn, arguments in calls:
+            stage = model.mesh.coordinates(rank)[1]
+            self.assertIs(arguments["capture_external_stream"], False)
+            self.assertEqual(callable(loss_fn), stage == model.mesh.pp_degree - 1)
+            for batch in batches:
+                self.assertEqual(batch.input is None, stage != 0)
+                self.assertEqual(batch.target is None, stage != model.mesh.pp_degree - 1)
+
+    def test_resource_metadata_uses_real_state_counts_dtypes_and_admission_bound(self):
+        preview = compile_training_preview(description(1), max_pinned_bytes=4096)
+        payload = preview.to_dict()
+        owner, replica = payload["metadata"]["resources"]
+        # Two 4x4 FP16 backing tensors; FP32 master/gradients; one Muon
+        # momentum tensor plus AdamW's first and second moment tensors.
+        self.assertEqual(owner["cpu_backing_bytes"], 64)
+        self.assertEqual(owner["cpu_owner_master_bytes"], 128)
+        self.assertEqual(owner["cpu_owner_optimizer_state_bytes"], 192)
+        self.assertEqual(owner["resident_compute_weight_bytes"], 32)
+        self.assertEqual(owner["compute_gradient_bytes"], 128)
+        self.assertEqual(owner["known_persistent_compute_bytes"], 160)
+        self.assertEqual(owner["compiler_required_staging_bytes"], 832)
+        self.assertEqual(replica["cpu_owner_master_bytes"], 0)
+        self.assertEqual(replica["cpu_owner_optimizer_state_bytes"], 0)
+        self.assertEqual(replica["compiler_required_staging_bytes"], 320)
+        for resource in (owner, replica):
+            self.assertEqual(resource["pinned_staging_budget_bytes"], 4096)
+            self.assertTrue(all(value is None for value in resource["unknown_bytes"].values()))
+        with self.assertRaisesRegex(ValueError, "Pinned staging budget"):
+            compile_training_preview(description(1), max_pinned_bytes=831)
+
+    def test_effective_configuration_is_reported_and_plan_identity_is_stable(self):
+        model = description(2)
+        config = EngineConfig(prefetch_depth=1, optimizer_window=2, check_finite=False, max_grad_norm=0.5)
+        first = compile_training_preview(model, config=config, max_pinned_bytes=8192)
+        second = compile_training_preview(model, config=config, max_pinned_bytes=8192)
+        self.assertEqual(first.plan_id, second.plan_id)
+        self.assertEqual(first.to_dict()["configuration"], {
+            "engine.prefetch_depth": 1,
+            "engine.optimizer_window": 2,
+            "engine.check_finite": False,
+            "engine.max_grad_norm": 0.5,
+            "runtime.max_pinned_bytes": 8192,
+        })
+        changed = compile_training_preview(model, config=replace(config, prefetch_depth=2), max_pinned_bytes=8192)
+        self.assertNotEqual(first.plan_id, changed.plan_id)
+
+    def test_replica_membership_selects_dense_and_local_expert_keys(self):
+        mesh = ParallelMesh(4, 2, 2)
+        parameters = []
+        ranks = []
+        for stage in range(2):
+            parameters.append(ParameterDescription(ParameterPlacement(
+                f"dense{stage}", stage, f"dense_dp/{stage}", mesh.rank(0, stage, 0), (4, 4))))
+            for local in range(2):
+                parameters.append(ParameterDescription(ParameterPlacement(
+                    f"expert{stage}.{local}", stage, f"expert_dp/{stage}/{local}",
+                    mesh.rank(0, stage, local), (4, 4)), Residency.STREAMED))
+        for rank in range(mesh.world_size):
+            _, stage, local = mesh.coordinates(rank)
+            ranks.append(RankDescription(rank, (InvocationDescription(
+                "block", (f"dense{stage}", f"expert{stage}.{local}")),)))
+        model = TrainingDescription(mesh, parameters, ranks, (TensorSpec((2, 4)),), microbatches=3)
+        payload = compile_training_preview(model).to_dict()
+        for resource in payload["metadata"]["resources"]:
+            _, stage, local = mesh.coordinates(resource["rank"])
+            self.assertEqual(set(resource["local_parameter_keys"]), {f"dense{stage}", f"expert{stage}.{local}"})
+
+    def test_descriptors_snapshot_mutable_input_sequences(self):
+        keys = ["stage0.weight", "stage0.other"]
+        call = InvocationDescription("block", keys)
+        keys.clear()
+        self.assertEqual(call.parameter_keys, ("stage0.weight", "stage0.other"))
+        model = description(1, replicas=1)
+        ranks = [RankDescription(0, [call])]
+        parameters = list(model.parameters)
+        copied = TrainingDescription(model.mesh, parameters, ranks, [])
+        parameters.clear()
+        ranks.clear()
+        self.assertEqual(len(copied.parameters), 2)
+        self.assertEqual(len(copied.ranks), 1)
+
+    def test_invalid_aliases_ranks_parameter_membership_and_registry_are_rejected(self):
+        model = description(2)
+        with self.assertRaisesRegex(ValueError, "unique parameter key"):
+            InvocationDescription("alias", ("weight", "weight"))
+        with self.assertRaisesRegex(ValueError, "exactly once"):
+            replace(model, ranks=(model.ranks[0],) * model.mesh.world_size)
+        with self.assertRaisesRegex(ValueError, "parameter uses differ"):
+            bad = RankDescription(0, (InvocationDescription("unknown", ("missing",)),))
+            replace(model, ranks=(bad, *model.ranks[1:]))
+        with self.assertRaisesRegex(ValueError, "every global parameter"):
+            replace(model, parameter_order=(model.parameters[0].placement.key,))
+        with self.assertRaisesRegex(ValueError, "unique"):
+            replace(model, parameters=(*model.parameters, model.parameters[0]))
+        with self.assertRaisesRegex(ValueError, "span pipeline stages"):
+            changed = replace(model.parameters[0], placement=replace(model.parameters[0].placement, group="world"))
+            replace(model, parameters=(changed, *model.parameters[1:]))
+
+    def test_optimizer_shape_and_primitive_types_are_validated(self):
+        vector = ParameterPlacement("vector", 0, "dense_dp/0", 0, (4,))
+        with self.assertRaisesRegex(ValueError, "complete matrices"):
+            ParameterDescription(vector)
+        ParameterDescription(vector, optimizer=OptimizerConfig(kind="adamw"))
+        with self.assertRaises(TypeError):
+            ParameterDescription(vector, residency="streamed", optimizer=OptimizerConfig(kind="adamw"))
+        for invalid in (True, 0, -1, 2.5):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                compile_training_preview(description(1), max_pinned_bytes=invalid)
+        for invalid in (True, -1, float("inf")):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                InvocationDescription("invalid", (), forward_seconds=invalid)
+
+
+if __name__ == "__main__":
+    unittest.main()

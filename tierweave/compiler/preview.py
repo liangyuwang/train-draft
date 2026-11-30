@@ -1,0 +1,286 @@
+"""Immutable execution-plan descriptions built only from graph metadata.
+
+Actions, tensors and process-group handles are neither inspected nor serialized.
+The identifier describes the declared plan, not numerical kernel equivalence.
+"""
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+import hashlib
+import json
+import math
+from types import MappingProxyType
+from typing import Any
+
+from ..core.communication import CommunicationCall, ParallelMesh
+from ..core.graph import Lane, TaskGraph
+from .validation import describe_rank_graph, validate_joint_graphs
+
+
+_SCHEMA_VERSION = 1
+
+
+def _freeze(value: Any, path: str = "document", active: set[int] | None = None) -> Any:
+    """Copy JSON values into immutable containers, without stringifying objects."""
+    if value is None or type(value) in (str, bool, int):
+        return value
+    if type(value) is float:
+        if not math.isfinite(value):
+            raise ValueError(f"{path} must contain only finite numbers")
+        return 0.0 if value == 0 else value
+    if not isinstance(value, (Mapping, list, tuple)):
+        raise TypeError(f"{path} contains unsupported JSON value type {type(value).__name__}")
+    active = set() if active is None else active
+    identity = id(value)
+    if identity in active:
+        raise ValueError(f"{path} contains a circular container")
+    active.add(identity)
+    try:
+        if isinstance(value, Mapping):
+            if any(type(key) is not str for key in value):
+                raise TypeError(f"{path} mapping keys must be strings")
+            return MappingProxyType({
+                key: _freeze(value[key], f"{path}.{key}", active) for key in sorted(value)
+            })
+        return tuple(_freeze(item, f"{path}[{index}]", active) for index, item in enumerate(value))
+    finally:
+        active.remove(identity)
+
+
+def _thaw(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {key: _thaw(item) for key, item in value.items()}
+    if isinstance(value, tuple):
+        return [_thaw(item) for item in value]
+    return value
+
+
+def _json(value: Any, *, indent: int | None = None) -> str:
+    return json.dumps(value, sort_keys=True, ensure_ascii=True, allow_nan=False,
+                      separators=(",", ":") if indent is None else None, indent=indent)
+
+
+@dataclass(frozen=True, init=False, repr=False, slots=True)
+class ExecutionPlanPreview:
+    """A versioned, defensive snapshot with a canonical SHA256 identifier.
+
+    Use :func:`describe_execution_plan` to construct a validated plan. The
+    identifier includes graph descriptors, manifests and supplied JSON metadata,
+    but excludes actions and the identifier field itself. Returned dictionaries
+    are independent copies; mutating them cannot alter this snapshot.
+    """
+
+    _document: Mapping[str, Any]
+
+    def __init__(self, document: Mapping[str, Any]) -> None:
+        if not isinstance(document, Mapping):
+            raise TypeError("Preview document must be a mapping")
+        if document.get("schema_version") != _SCHEMA_VERSION or type(document.get("schema_version")) is not int:
+            raise ValueError("Unsupported execution-plan preview schema version")
+        if document.get("schema") != "tierweave.execution_plan" or "plan_id" in document:
+            raise ValueError("Preview requires an execution-plan document without an assigned plan_id")
+        snapshot = _freeze(document)
+        digest = hashlib.sha256(_json(_thaw(snapshot)).encode("utf-8")).hexdigest()
+        object.__setattr__(self, "_document", MappingProxyType({**snapshot, "plan_id": digest}))
+
+    @property
+    def schema_version(self) -> int:
+        return self._document["schema_version"]
+
+    @property
+    def plan_id(self) -> str:
+        return self._document["plan_id"]
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return an independent JSON-compatible document, including plan_id."""
+        return _thaw(self._document)
+
+    def to_json(self, *, indent: int | None = None) -> str:
+        """Serialize deterministically; formatting does not change plan_id."""
+        if indent is not None and (type(indent) is not int or indent < 0):
+            raise ValueError("JSON indent must be a nonnegative integer or None")
+        return _json(self.to_dict(), indent=indent)
+
+
+def _rank(rank: Any) -> None:
+    if type(rank) is not int or rank < 0:
+        raise ValueError("Graph and manifest ranks must be nonnegative integers")
+
+
+def _manifest(call: CommunicationCall) -> dict[str, Any]:
+    return {
+        "order": call.order,
+        "group": call.group,
+        "operation": call.operation,
+        "shape": call.shape,
+        "dtype": call.dtype,
+        "root": call.root,
+        "peer": call.peer,
+        "input_splits": call.input_splits,
+        "output_splits": call.output_splits,
+    }
+
+
+def _rank_preview(
+    rank: int, graph: TaskGraph, manifest: tuple[CommunicationCall, ...] | None,
+) -> dict[str, Any]:
+    effective = graph.effective_dependencies()
+    topological = graph.topological_order(include_communication=True)
+    critical_paths = graph.critical_paths()
+    if any(not math.isfinite(value) for value in critical_paths.values()):
+        raise ValueError("Aggregate duration estimates must remain finite")
+    unspecified = sorted(key for key, task in graph.tasks.items() if task.estimated_seconds == 0)
+    lane_counts = {lane.value: sum(task.lane is lane for task in graph.tasks.values()) for lane in Lane}
+    tasks = []
+    for key in sorted(graph.tasks):
+        task = graph.tasks[key]
+        tasks.append({
+            "id": key,
+            "lane": task.lane.value,
+            "dependencies": tuple(sorted(task.dependencies)),
+            "effective_dependencies": tuple(sorted(effective[key])),
+            "communication_order": task.communication_order,
+            "priority": task.priority,
+            "resources": dict(task.resources),
+            "estimated_seconds": float(task.estimated_seconds),
+            "duration_status": "unspecified_or_zero" if task.estimated_seconds == 0 else "estimated",
+            "remaining_critical_path_estimated_seconds": float(critical_paths[key]),
+        })
+    return {
+        "rank": rank,
+        "tasks": tasks,
+        "topological_order": topological,
+        "communication_sequence": graph.communication_sequence(),
+        "manifest": None if manifest is None else [_manifest(call) for call in manifest],
+        "counts": {
+            "tasks": len(tasks),
+            "tasks_by_lane": lane_counts,
+            "explicit_edges": sum(len(task.dependencies) for task in graph.tasks.values()),
+            "effective_edges": sum(len(dependencies) for dependencies in effective.values()),
+            "communication_tasks": len(graph.communication_sequence()),
+            "positive_duration_estimates": len(tasks) - len(unspecified),
+            "unspecified_or_zero_durations": len(unspecified),
+        },
+        "critical_path_estimate": {
+            "seconds": float(max(critical_paths.values(), default=0.0)),
+            "basis": "effective_dependencies",
+            "status": "empty" if not tasks else "incomplete" if unspecified else "estimated",
+            "unspecified_or_zero_tasks": unspecified,
+        },
+    }
+
+
+def describe_execution_plan(
+    graphs: Mapping[int, TaskGraph], *,
+    manifests: Mapping[int, Sequence[CommunicationCall]] | None = None,
+    mesh: ParallelMesh | None = None,
+    configuration: Mapping[str, Any] | None = None,
+    metadata: Mapping[str, Any] | None = None,
+) -> ExecutionPlanPreview:
+    """Describe validated graphs without calling or retaining their actions.
+
+    Rank IDs, task IDs, dependency sets, resource names and communication calls
+    are ordered deterministically. IDs retain their original spelling; distinct
+    task names are never merged. Manifests, when supplied, must cover exactly the
+    provided graphs and match their local communication ordinals. Supplying both
+    mesh and manifests additionally requires and validates every world rank.
+
+    Configuration and metadata accept string-keyed mappings, lists/tuples and
+    built-in JSON scalar values. Unsupported objects, cycles and nonfinite
+    numbers are rejected rather than converted to object representations.
+
+    Task durations have no built-in measurement provenance. In particular, the
+    default zero is not evidence of measured zero cost. Critical-path estimates
+    use only effective dependencies and supplied durations; they are neither
+    lane/resource simulations nor measured step times or throughput claims.
+    """
+    if not isinstance(graphs, Mapping) or not graphs:
+        raise ValueError("An execution-plan preview requires at least one rank graph")
+    for rank in graphs:
+        _rank(rank)
+    if mesh is not None and not isinstance(mesh, ParallelMesh):
+        raise TypeError("mesh must be a ParallelMesh")
+    snapshots = {}
+    for rank in sorted(graphs):
+        if mesh is not None:
+            mesh.coordinates(rank)
+        if not isinstance(graphs[rank], TaskGraph):
+            raise TypeError("Graph values must be TaskGraph instances")
+        graph = graphs[rank].copy()
+        graph.validate()
+        snapshots[rank] = graph
+    for name, values in (("configuration", configuration), ("metadata", metadata)):
+        if values is not None and not isinstance(values, Mapping):
+            raise TypeError(f"{name} must be a string-keyed mapping")
+    frozen_configuration = _freeze({} if configuration is None else configuration, "configuration")
+    frozen_metadata = _freeze({} if metadata is None else metadata, "metadata")
+
+    ordered_manifests = None
+    if manifests is not None:
+        if not isinstance(manifests, Mapping):
+            raise TypeError("manifests must be a rank mapping")
+        for rank in manifests:
+            _rank(rank)
+        if set(manifests) != set(snapshots):
+            raise ValueError("Manifests must cover exactly the provided rank graphs")
+        ordered_manifests = {}
+        for rank, calls in manifests.items():
+            if isinstance(calls, (str, bytes)) or not isinstance(calls, Sequence):
+                raise TypeError("Each manifest must be a sequence of CommunicationCall values")
+            if any(not isinstance(call, CommunicationCall) for call in calls):
+                raise TypeError("Each manifest must contain CommunicationCall values")
+            calls = tuple(sorted(calls, key=lambda call: call.order))
+            orders = [call.order for call in calls]
+            graph_orders = [snapshots[rank].tasks[key].communication_order
+                            for key in snapshots[rank].communication_sequence()]
+            if orders != graph_orders:
+                raise ValueError("Graph communication tasks differ from its declared manifest")
+            ordered_manifests[rank] = calls
+        if mesh is not None:
+            validate_joint_graphs(mesh, {rank: describe_rank_graph(graph) for rank, graph in snapshots.items()},
+                                  ordered_manifests)
+
+    ranks = [_rank_preview(rank, graph, None if ordered_manifests is None else ordered_manifests[rank])
+             for rank, graph in snapshots.items()]
+    mesh_description = None if mesh is None else {
+        "nodes": mesh.nodes,
+        "gpus_per_node": mesh.gpus_per_node,
+        "pp_degree": mesh.pp_degree,
+        "world_size": mesh.world_size,
+        "groups": [{"name": group.name, "kind": group.kind, "ranks": group.ranks}
+                   for group in sorted(mesh.groups(), key=lambda group: group.name)],
+    }
+    return ExecutionPlanPreview({
+        "schema": "tierweave.execution_plan",
+        "schema_version": _SCHEMA_VERSION,
+        "configuration": frozen_configuration,
+        "metadata": frozen_metadata,
+        "mesh": mesh_description,
+        "validation": {
+            "local_graphs": "passed",
+            "manifest_task_orders": "not_provided" if manifests is None else "passed",
+            "joint_graphs": "passed" if mesh is not None and manifests is not None else "not_checked",
+            "joint_graphs_requires": "complete_mesh_and_manifests",
+        },
+        "ranks": ranks,
+        "summary": {
+            "ranks": len(ranks),
+            "tasks": sum(rank["counts"]["tasks"] for rank in ranks),
+            "effective_edges": sum(rank["counts"]["effective_edges"] for rank in ranks),
+            "communication_task_endpoints": sum(rank["counts"]["communication_tasks"] for rank in ranks),
+            "tasks_by_lane": {lane.value: sum(rank["counts"]["tasks_by_lane"][lane.value] for rank in ranks)
+                              for lane in Lane},
+            "unspecified_or_zero_durations": sum(rank["counts"]["unspecified_or_zero_durations"] for rank in ranks),
+            "max_rank_critical_path_estimated_seconds": max(rank["critical_path_estimate"]["seconds"] for rank in ranks),
+        },
+        "estimate_policy": {
+            "source": "Task.estimated_seconds",
+            "provenance": "caller_supplied_unverified",
+            "zero_duration": "unspecified_or_zero_not_measured_zero",
+            "unknown_costs": "contribute_zero_to_structural_estimates",
+            "critical_path_excludes": ("lane_serialization", "resource_contention", "cross_rank_wait_times"),
+            "performance_claim": False,
+            "plan_id_covers_action_semantics": False,
+        },
+    })

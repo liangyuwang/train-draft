@@ -20,6 +20,7 @@ from .pipeline import PipelineGraphBuilder, PipelineGraphPlan
 from ..core.parameters import ParameterPlacement
 from ..compiler.validation import describe_rank_graph, validate_joint_graphs
 from .joint_schedule import JointCommunicationPlan, plan_joint_communication
+from .options import engine_option_default, validate_engine_options
 
 
 def suggested_parameter_order(invocations: Sequence[Invocation]) -> tuple[str, ...]:
@@ -46,23 +47,20 @@ class Microbatch:
 
 @dataclass(frozen=True)
 class EngineConfig:
-    prefetch_depth: int = 2
-    optimizer_window: int = 2
-    check_finite: bool = True
-    max_grad_norm: float | None = None
+    prefetch_depth: int = engine_option_default("prefetch_depth")
+    optimizer_window: int = engine_option_default("optimizer_window")
+    check_finite: bool = engine_option_default("check_finite")
+    max_grad_norm: float | None = engine_option_default("max_grad_norm")
 
     def __post_init__(self) -> None:
-        if any(isinstance(value, bool) or not isinstance(value, int) or value < 1
-               for value in (self.prefetch_depth, self.optimizer_window)):
-            raise ValueError("Prefetch and optimizer windows must be positive integers")
-        if not isinstance(self.check_finite, bool):
-            raise TypeError("check_finite must be a bool")
-        if self.max_grad_norm is not None and (
-            isinstance(self.max_grad_norm, bool)
-            or not isinstance(self.max_grad_norm, (int, float))
-            or not math.isfinite(self.max_grad_norm) or self.max_grad_norm <= 0
-        ):
-            raise ValueError("Gradient norm bound must be finite and positive")
+        values = validate_engine_options({
+            "prefetch_depth": self.prefetch_depth,
+            "optimizer_window": self.optimizer_window,
+            "check_finite": self.check_finite,
+            "max_grad_norm": self.max_grad_norm,
+        })
+        for name, value in values.items():
+            object.__setattr__(self, name, value)
 
 
 @dataclass(frozen=True)
@@ -201,7 +199,8 @@ class TrainingEngine:
             self._validate_pipeline_registry()
         self._validate_staging_budget()
 
-    def _validate_staging_budget(self) -> None:
+    def required_staging_bytes(self) -> int:
+        """Conservative weight/update staging bound; excludes inputs and activations."""
         entries = self.store.entries
         max_weights = max(sum(
             entries[key].backing.numel() * entries[key].backing.element_size()
@@ -216,7 +215,10 @@ class TrainingEngine:
         ), default=0)
         # Conservative upper bound, since input/output staging can briefly
         # coexist until their CPU cleanup events execute.
-        needed = self.config.prefetch_depth * max_weights + self.config.optimizer_window * max_update
+        return self.config.prefetch_depth * max_weights + self.config.optimizer_window * max_update
+
+    def _validate_staging_budget(self) -> None:
+        needed = self.required_staging_bytes()
         if self.store.pool.capacity_bytes < needed:
             raise ValueError(f"Pinned staging budget requires at least {needed} bytes for these windows")
 
@@ -253,9 +255,16 @@ class TrainingEngine:
 
     def compile_step(
         self, batches: Sequence[Microbatch], loss_fn: Callable[[Any, Any], Any] | None,
-        *, loss_scale: float = 1.0,
+        *, loss_scale: float = 1.0, capture_external_stream: bool = True,
     ) -> CompiledStep:
-        """Compile one integrated DAG; no tensor kernels or communication run."""
+        """Compile one integrated DAG; no tensor kernels or communication run.
+
+        CUDA execution captures the caller's current stream by default. Metadata
+        preview passes ``capture_external_stream=False`` to avoid touching any
+        device. Such preview graphs are descriptions, not executable artifacts.
+        """
+        if not isinstance(capture_external_stream, bool):
+            raise TypeError("capture_external_stream must be a bool")
         if (not batches or isinstance(loss_scale, bool) or not isinstance(loss_scale, (int, float))
                 or not math.isfinite(loss_scale) or loss_scale <= 0):
             raise ValueError("Nonempty microbatches and a positive finite loss_scale are required")
@@ -276,6 +285,7 @@ class TrainingEngine:
         lowerer = FunctionalStageLowerer(
             self.store, self.invocations, batches, version=version,
             prefetch_depth=self.config.prefetch_depth, loss_fn=loss_fn, loss_scale=loss_scale,
+            capture_external_stream=capture_external_stream,
         )
         pipeline_plan = None
         joint_plan = None

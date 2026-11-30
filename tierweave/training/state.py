@@ -12,7 +12,7 @@ from typing import Any, Iterable, Mapping
 from ..core import TaskContext
 from ..runtime.memory import HostBatch, PinnedPool
 from ..runtime.weights import (
-    HostPublication, PublicationStaging, Residency, WeightEntry, WeightLease,
+    DEFAULT_MAX_PINNED_BYTES, HostPublication, PublicationStaging, Residency, WeightEntry, WeightLease,
     WeightSpec, WeightStaging, WeightStore,
 )
 from .optim import OptimizerConfig, initial_state, update_direction
@@ -143,7 +143,7 @@ class ParameterStore:
     device gradient buffer, independent of its compute-weight residency.
     """
 
-    def __init__(self, device: Any = "cuda", rank: int = 0, max_pinned_bytes: int = 1 << 30) -> None:
+    def __init__(self, device: Any = "cuda", rank: int = 0, max_pinned_bytes: int = DEFAULT_MAX_PINNED_BYTES) -> None:
         self.weights = WeightStore(device=device, rank=rank, max_pinned_bytes=max_pinned_bytes)
         self.entries: dict[str, ParameterEntry] = {}
 
