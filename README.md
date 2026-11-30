@@ -27,7 +27,7 @@ counted once, while each use contributes computation, activations and gradients.
 | Placement | Profile-driven contiguous stage partitioning under memory constraints, shared-parameter affinity and whole-parameter owner balancing |
 | Profiling | Measured-cost database, resource simulator and host-observed execution traces |
 | Configuration and inspection | Registered controls, declared capabilities, structured candidate validation and immutable plan previews |
-| Fused operation interface | Declared distributed protocols, registered completion adapters and certified whole-task resource admission; no bundled fused kernels |
+| Fused operation interface | Block phase contracts join PP/update planning, with registered completion adapters and certified resource admission; no bundled fused kernels |
 | Recovery primitives | Drained-boundary owner-sharded state serialization and validated restore |
 
 Separate streams permit overlap; they do not create bandwidth or guarantee that
@@ -162,7 +162,9 @@ restricted to this adapter.
 that extension to emit offload and compute tasks into the same graph as P2P,
 then adds updates using a joint communication order. It never runs a nested
 executor inside a callback. Arbitrary MoE routing still requires an explicit
-adapter and graph lowering; callbacks may not hide collectives. Existing
+adapter; its `Invocation.communication` declares whole forward/backward protocols
+for the joint planner, including replay when selected. The global block registry
+and scheduling policy are explicit; callbacks may not hide collectives. Existing
 primitives include variable-split all-to-all, reduce, broadcast and batched P2P,
 but there is no bundled MoE router or specialized grouped-GEMM kernel.
 

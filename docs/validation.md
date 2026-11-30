@@ -25,6 +25,17 @@ Their added graph and numerical regression definitions have not been executed.
 No claim of CUDA lifetime correctness, numerical equivalence or throughput
 improvement follows from their static compilation.
 
+Block phase communication declarations now feed the same joint planner and
+metadata preview. Added definitions cover custom groups, phase manifests,
+resource policy, missing participants and incompatible replay policies. RNG
+isolation and input-version guards have regression definitions for stochastic
+backward and mutation. These definitions were not executed, including their
+metadata-only cases; no native module-parallel kernel was implemented or tested.
+The [engine definitions](../tests/test_block_training_engine.py) also cover the
+initial collective setup/error exchange, backend support and executor policy
+checks; [preview definitions](../tests/test_block_training_preview.py) inspect
+serialized contracts without tensor allocation when run later.
+
 The bucketized ZeRO-1/layout change follows the same boundary: planner coverage,
 owner balancing, arena aliases, slot generations, bucket dependencies,
 publication and checkpoint regression definitions were added or updated, but

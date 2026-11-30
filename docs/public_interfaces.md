@@ -42,6 +42,15 @@ Per-block policy is supplied through `FunctionalBlock.activation_policy`, or
 description field declare saved-state bytes per microbatch; unknown sizes cannot
 pass an explicit retained-state budget. See [activation policy](activation_policy.md).
 
+Module communication is described by `Invocation.communication` or
+`InvocationDescription.communication`, using `BlockCommunication` with whole
+forward/backward contracts and resource requirements. Executable engines take a
+global `block_plans` registry plus an explicit `SchedulingPolicy`; descriptions
+carry the policy in `TrainingDescription.scheduling` and derive the registry
+from their rank entries. Groups come from `ParallelMesh.extra_groups`. These are
+adapter interfaces, not TP/CP/SP implementations. See
+[block communication](fused_operations.md#block-communication-in-training-plans).
+
 Clipping requires finite acceptance even with `check_finite=false`. Validation
 reports a warning, and candidate reports expose the effective behavior without
 rewriting the supplied value. Distributed changes require coordinated engine

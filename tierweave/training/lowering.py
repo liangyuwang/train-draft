@@ -5,10 +5,12 @@ single-stage engine and the PP 1F1B compiler use the same implementation.
 """
 from __future__ import annotations
 
-from typing import Any, Callable, Sequence
+from dataclasses import replace
+from typing import Any, Callable, Mapping, Sequence
 
 from ..core.graph import Lane, Task, TaskContext, TaskGraph
 from ..core.blocks import Invocation
+from ..core.communication import CommunicationCall
 from .state import ParameterStore
 
 
@@ -58,6 +60,31 @@ class FunctionalStageLowerer:
         self._retained_leases: dict[tuple[int, int], str] = {}
         self._retained_load: str | None = None
         self._retained_input_release: str | None = None
+        self._phase_tasks: dict[tuple[int, str, str], str] = {}
+
+    def bind_communication(
+        self, graph: TaskGraph, orders: Mapping[tuple[int, int, str, str], int],
+    ) -> tuple[CommunicationCall, ...]:
+        """Attach globally planned contracts after PP has lowered its own tasks.
+
+        The unbound graph is only an intermediate compiler result. Fused phases
+        remain whole actions; a backward contract includes any replay it does.
+        """
+        calls = []
+        for call in self.invocations:
+            for phase in ("forward", "backward"):
+                contract = call.plan.contract(phase)
+                if contract is None:
+                    continue
+                resources = getattr(call.communication, f"{phase}_resources")
+                for microbatch in range(len(self.batches)):
+                    order = orders[self.store.rank, microbatch, call.id, phase]
+                    task_id = self._phase_tasks[microbatch, call.id, phase]
+                    graph.tasks[task_id] = replace(graph.tasks[task_id], fused=contract,
+                                                  resources=resources, communication_order=order)
+                    calls.append(CommunicationCall(order, contract.group, "fused", (), "fused", fused=contract))
+        graph.fused_certificate = None
+        return tuple(sorted(calls, key=lambda call: call.order))
 
     def _add(
         self, name: str, lane: Lane, action: Callable[[TaskContext], Any],
@@ -192,12 +219,15 @@ class FunctionalStageLowerer:
             staged, loaded = self._weights(name, call.block.parameter_keys)
             source = input_id if index == 0 else records[-1]
 
-            def forward(ctx: TaskContext, block=call.block, src=source, load=loaded, first=index == 0) -> Any:
+            def forward(ctx: TaskContext, block=call.block, src=source, load=loaded, first=index == 0,
+                        declared=call.plan.contract("forward") is not None) -> Any:
                 value = ctx.get(src)
-                return block.forward(value if first else value.output, ctx.get(load), self.version)
+                kwargs = {"context": ctx} if declared else {}
+                return block.forward(value if first else value.output, ctx.get(load), self.version, **kwargs)
 
             deps = (loaded, source, *(dependencies if index == 0 else ()))
             computed = self._add(name, Lane.COMPUTE, forward, deps, seconds=call.forward_seconds)
+            self._phase_tasks[microbatch, call.id, "forward"] = computed
             records.append(computed)
             if call.activation_policy == "retain":
                 self._retained_leases[microbatch, index] = loaded
@@ -259,12 +289,15 @@ class FunctionalStageLowerer:
                 staged, loaded = self._weights(name, call.block.parameter_keys)
             record = self._records[microbatch][index]
 
-            def backward(ctx: TaskContext, block=call.block, rid=record, load=loaded, grad=upstream) -> Any:
-                return block.backward(ctx.get(rid), ctx.get(grad), ctx.get(load), self.store)
+            def backward(ctx: TaskContext, block=call.block, rid=record, load=loaded, grad=upstream,
+                         declared=call.plan.contract("backward") is not None) -> Any:
+                kwargs = {"context": ctx} if declared else {}
+                return block.backward(ctx.get(rid), ctx.get(grad), ctx.get(load), self.store, **kwargs)
 
             deps = (loaded, record, upstream,
                     *(dependencies if index == len(self.invocations) - 1 else ()))
             computed = self._add(name, Lane.COMPUTE, backward, deps, seconds=call.backward_seconds)
+            self._phase_tasks[microbatch, call.id, "backward"] = computed
             upstream = computed
             for key in call.block.parameter_keys:
                 self.last_backward[key] = computed

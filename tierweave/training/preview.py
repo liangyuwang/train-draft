@@ -13,8 +13,9 @@ from types import MappingProxyType
 from typing import Any, Mapping
 
 from ..compiler.preview import ExecutionPlanPreview, describe_execution_plan
-from ..core.blocks import Invocation
+from ..core.blocks import BlockCommunication, BlockPlan, Invocation
 from ..core.communication import ParallelMesh
+from ..core.fused import SchedulingPolicy
 from ..core.parameters import ParameterPlacement
 from ..core.layout import BucketLayout, BucketLayoutPlan, ParameterRegion
 from ..core.tensors import TensorSpec
@@ -68,6 +69,7 @@ class InvocationDescription:
     backward_seconds: float = 0.0
     activation_policy: str = "recompute"
     activation_bytes: int | None = None
+    communication: BlockCommunication | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.id, str) or not self.id:
@@ -76,6 +78,7 @@ class InvocationDescription:
             raise ValueError("activation_policy must be 'recompute' or 'retain'")
         if self.activation_bytes is not None:
             _integer(self.activation_bytes, "activation_bytes")
+        BlockPlan(self.id, self.activation_policy, self.communication)
         keys = _tuple(self.parameter_keys, "parameter_keys")
         if any(not isinstance(key, str) or not key for key in keys):
             raise ValueError("Parameter keys must be nonempty strings")
@@ -129,10 +132,13 @@ class TrainingDescription:
     parameter_order: tuple[str, ...] | None = None
     device_type: str = "cuda"
     layout_plan: BucketLayoutPlan | None = None
+    scheduling: SchedulingPolicy | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.mesh, ParallelMesh):
             raise TypeError("mesh must be a ParallelMesh")
+        if self.scheduling is not None and not isinstance(self.scheduling, SchedulingPolicy):
+            raise TypeError("scheduling must be a SchedulingPolicy or None")
         _integer(self.microbatches, "microbatches", positive=True)
         if self.device_type not in {"cpu", "cuda"}:
             raise ValueError("device_type must be 'cpu' or 'cuda'")
@@ -147,6 +153,8 @@ class TrainingDescription:
             raise TypeError("ranks must contain RankDescription values")
         if len(ranks) != self.mesh.world_size or {item.rank for item in ranks} != set(range(self.mesh.world_size)):
             raise ValueError("Describe every global rank exactly once")
+        if any(call.communication is not None for rank in ranks for call in rank.invocations) and self.scheduling is None:
+            raise ValueError("Block communication requires an explicit SchedulingPolicy")
         placements = tuple(item.placement for item in parameters)
         if self.layout_plan is not None:
             if not isinstance(self.layout_plan, BucketLayoutPlan):
@@ -274,6 +282,22 @@ def _loss_metadata(*args: Any) -> Any:
     raise RuntimeError("Training previews must never evaluate a loss")
 
 
+def _describe_invocation(call: InvocationDescription) -> dict[str, Any]:
+    # Communication resource maps are immutable views, not deepcopy targets.
+    communication = call.communication
+    return {
+        "id": call.id, "parameter_keys": call.parameter_keys,
+        "forward_seconds": call.forward_seconds, "backward_seconds": call.backward_seconds,
+        "activation_policy": call.activation_policy, "activation_bytes": call.activation_bytes,
+        "communication": None if communication is None else {
+            "forward": None if communication.forward is None else asdict(communication.forward),
+            "backward": None if communication.backward is None else asdict(communication.backward),
+            "forward_resources": dict(communication.forward_resources),
+            "backward_resources": dict(communication.backward_resources),
+        },
+    }
+
+
 def _describe_store(description: TrainingDescription, rank: int, budget: int) -> _StoreMetadata:
     groups = {group.name: group for group in description.mesh.groups()}
     entries = {}
@@ -387,6 +411,10 @@ def compile_training_preview(
     mesh = description.mesh
     pipeline = PipelineConfig(description.boundaries,
         tuple(parameter.placement for parameter in description.parameters), description.gradient_boundaries)
+    block_plans = None
+    if any(call.communication is not None for rank in description.ranks for call in rank.invocations):
+        block_plans = {rank.rank: tuple(BlockPlan(call.id, call.activation_policy, call.communication)
+                                      for call in rank.invocations) for rank in description.ranks}
     graphs, manifests, resources = {}, {}, []
     for rank in description.ranks:
         store = _describe_store(description, rank.rank, max_pinned_bytes)
@@ -396,9 +424,11 @@ def compile_training_preview(
                                "nccl" if description.device_type == "cuda" else "gloo")
         invocations = tuple(Invocation(call.id, _BlockMetadata(call.parameter_keys, call.activation_policy),
                                        call.forward_seconds, call.backward_seconds,
-                                       activation_bytes=call.activation_bytes) for call in rank.invocations)
+                                       activation_bytes=call.activation_bytes,
+                                       communication=call.communication) for call in rank.invocations)
         engine = TrainingEngine(store, invocations, _NoExecution(), config=config,
-            communicator=Communicator(groups), pipeline=pipeline, parameter_order=description.parameter_order)
+            communicator=Communicator(groups), pipeline=pipeline, parameter_order=description.parameter_order,
+            block_plans=block_plans, scheduling=description.scheduling)
         stage = mesh.coordinates(rank.rank)[1]
         # These objects carry no tensors or model values and cannot leave this
         # compiler adapter. Only the endpoint that consumes a value gets one.
@@ -427,8 +457,12 @@ def compile_training_preview(
         "optimizer_window_unit": "buckets",
         "parameters": [{**asdict(parameter.placement), "residency": parameter.residency.value,
                         "optimizer": asdict(parameter.optimizer)} for parameter in description.parameters],
-        "invocations": [{"rank": rank.rank, "calls": [asdict(call) for call in rank.invocations]}
+        "invocations": [{"rank": rank.rank, "calls": [_describe_invocation(call) for call in rank.invocations]}
                         for rank in description.ranks],
+        "scheduling": None if description.scheduling is None else {
+            "capacities": dict(description.scheduling.capacities),
+            "max_in_flight": description.scheduling.max_in_flight,
+        },
         "boundaries": [asdict(boundary) for boundary in description.boundaries],
         "gradient_boundaries": [asdict(boundary) for boundary in description.gradient_boundaries],
         "resources": resources,
