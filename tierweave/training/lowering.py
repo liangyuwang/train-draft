@@ -24,10 +24,12 @@ class FunctionalStageLowerer:
     def __init__(
         self, store: ParameterStore, invocations: Sequence[Invocation], batches: Sequence[Any],
         *, version: int, prefetch_depth: int, loss_fn: Callable[[Any, Any], Any] | None,
-        loss_scale: float = 1.0, prefix: str | None = None,
+        loss_scale: float = 1.0, prefix: str | None = None, capture_external_stream: bool = True,
     ) -> None:
         if prefetch_depth < 1:
             raise ValueError("Prefetch depth must be positive")
+        if not isinstance(capture_external_stream, bool):
+            raise TypeError("capture_external_stream must be a bool")
         self.store = store
         self.invocations = tuple(invocations)
         self.batches = tuple(batches)
@@ -35,6 +37,7 @@ class FunctionalStageLowerer:
         self.prefetch_depth = prefetch_depth
         self.loss_fn = loss_fn
         self.loss_scale = loss_scale
+        self.capture_external_stream = capture_external_stream
         self.prefix = prefix or f"step{version}"
         self.begin_id = f"{self.prefix}/begin"
         self.graph: TaskGraph | None = None
@@ -70,7 +73,7 @@ class FunctionalStageLowerer:
             raise RuntimeError("A stage lowerer cannot be compiled twice")
         self.graph = graph
         external_event = None
-        if self.store.device.type == "cuda":
+        if self.capture_external_stream and self.store.device.type == "cuda":
             import torch
 
             external_event = torch.cuda.current_stream(self.store.device).record_event()

@@ -25,8 +25,9 @@ LAYERS = {
     "compiler": frozenset({"core", "compiler"}),
     "planning": frozenset({"core", "planning"}),
     "modeling": frozenset({"core", "modeling"}),
-    "training": frozenset({"core", "runtime", "compiler", "planning", "modeling", "training"}),
+    "training": frozenset({"core", "runtime", "compiler", "planning", "modeling", "training", "configuration"}),
     "profiling": frozenset({"core", "profiling"}),
+    "configuration": frozenset({"core", "configuration"}),
 }
 IGNORED_DIRECTORIES = frozenset({
     ".git", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache",

@@ -14,6 +14,8 @@ from typing import Any, Iterable, Mapping
 from ..core import TaskContext
 from .memory import HostBatch, PinnedPool
 
+DEFAULT_MAX_PINNED_BYTES = 1 << 30
+
 
 class Residency(str, Enum):
     RESIDENT = "resident"
@@ -98,7 +100,7 @@ class WeightStore:
     publication blocks new readers on sources and receiving replicas alike.
     """
 
-    def __init__(self, device: Any = "cuda", rank: int = 0, max_pinned_bytes: int = 1 << 30) -> None:
+    def __init__(self, device: Any = "cuda", rank: int = 0, max_pinned_bytes: int = DEFAULT_MAX_PINNED_BYTES) -> None:
         import torch
 
         if isinstance(rank, bool) or not isinstance(rank, int) or rank < 0:

@@ -1,0 +1,78 @@
+"""Declared training capabilities; querying does not probe devices or packages."""
+from __future__ import annotations
+
+from ..configuration import CapabilityCatalog, CapabilitySpec, ValidationEvidence
+
+
+def _tests(path: str) -> tuple[ValidationEvidence, ...]:
+    return (ValidationEvidence(
+        "runtime_tests", "not_run",
+        "Test definitions are provided; numerical, device and distributed behavior require an existing environment.",
+        path,
+    ),)
+
+
+_CAPABILITIES = CapabilityCatalog((
+    CapabilitySpec(
+        "training.residency", "implemented",
+        "Resident, streamed and per-parameter mixed compute-weight policies share one update path.",
+        conditions=("Every old-version reader completes before update and publication.",),
+        limitations=("FP32 gradient buffers remain resident on the device.",
+                     "Pinned staging excludes inputs, activations and optimizer kernel workspace."),
+        evidence=_tests("tests/test_weight_store.py"),
+    ),
+    CapabilitySpec(
+        "training.pipeline", "implemented",
+        "Synchronous 1F1B pipeline scheduling composes with offload and owner-sharded updates.",
+        conditions=("All ranks use compatible boundary/registry metadata and a certified communication plan.",),
+        limitations=("Boundary payloads have explicit fixed shapes and dtypes.",
+                     "The functional adapter has one Tensor input/output per block.",
+                     "Cross-stage shared parameter replicas are not synthesized.",
+                     "The next step starts after the global version fence."),
+        evidence=_tests("tests/test_pipeline_offload.py"),
+    ),
+    CapabilitySpec(
+        "training.optimizer_offload", "implemented",
+        "Complete parameter units use owner-only CPU masters/state, GPU update kernels and replica publication.",
+        conditions=("Replica groups and global owners match each parameter's placement.",),
+        limitations=("Muon and AdamW are implemented with the documented formulas.",
+                     "Muon requires complete matrices, including batched matrices.",
+                     "This is whole-parameter reduce/broadcast, not packed reduce-scatter/all-gather."),
+        evidence=_tests("tests/test_torch_state.py"),
+    ),
+    CapabilitySpec(
+        "modeling.functional_blocks", "implemented",
+        "Repeated invocations share parameter identities and use same-version backward recomputation.",
+        conditions=("Modules are pure and buffer-free; no hidden collectives or external RNG generators.",),
+        limitations=("Automatic model tracing and arbitrary Python control-flow lowering are not implemented.",
+                     "BF16/FP16 functional gradients are converted to FP32 after autograd produces them."),
+        evidence=_tests("tests/test_torch_state.py"),
+    ),
+    CapabilitySpec(
+        "inspection.training_plan", "implemented",
+        "Explicit metadata can compile and inspect the same PP/offload dependency graph without tensor allocation.",
+        limitations=("A validated description is not numerical, hardware-availability or throughput validation.",
+                     "Input/activation memory and kernel workspace may remain unknown.",
+                     "Preview returns immutable descriptions, never executable actions."),
+        evidence=_tests("tests/test_training_preview.py"),
+    ),
+    CapabilitySpec(
+        "planning.placement", "implemented",
+        "Contiguous stage partitioning and whole-parameter owner balancing consume caller-supplied profiles.",
+        conditions=("The schedule factory and cost inputs describe the same training workload.",),
+        limitations=("Search ranks caller-supplied candidates; the framework does not propose or run experiments.",
+                     "An optimum of the cost model is not a measured throughput guarantee."),
+        evidence=_tests("tests/test_planning.py"),
+    ),
+    CapabilitySpec("inference", "unsupported", "Inference request scheduling and prefill/decode orchestration are not implemented."),
+    CapabilitySpec("distillation", "unsupported", "Teacher/student distillation workflows are not implemented."),
+    CapabilitySpec("parallel.cp", "unsupported", "Context-parallel attention algorithms are not implemented."),
+    CapabilitySpec("parallel.sp", "unsupported", "Sequence-parallel operator/layout adapters are not implemented."),
+    CapabilitySpec("parallel.tp", "unsupported", "Tensor-parallel operator adapters are not implemented."),
+    CapabilitySpec("tuning.automatic", "unsupported", "Automatic calibration, experiment selection and tuning loops are not implemented."),
+), name="tierweave.training").freeze()
+
+
+def get_training_capabilities() -> CapabilityCatalog:
+    """Return declared code support; installed runtime/device availability is unknown."""
+    return _CAPABILITIES
