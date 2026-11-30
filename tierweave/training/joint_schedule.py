@@ -32,6 +32,7 @@ class JointCommunicationPlan:
     # Original PP ordinal -> ordinal in the combined schedule.
     pp_orders: Mapping[int, int]
     # Tokens accepted by UpdateGraphBuilder, plus the final "commit" fence.
+    # Singleton publications retain reserved slots but emit no collective.
     update_orders: Mapping[str, int]
     manifests: Mapping[int, tuple[CommunicationCall, ...]]
     global_dependencies: Mapping[str, tuple[str, ...]]
@@ -59,11 +60,15 @@ def plan_joint_communication(
     precedence, so reduction ordering does not deliberately delay an already
     ready upstream activation gradient.
 
+    A paired pipeline exchange occupies one ordinal: its constituent transfers
+    are posted together and must not acquire sequential completion edges here.
     Publication order follows ``parameter_order``. This is also the order used
     for bounded optimizer windows, avoiding a cycle in which an early slot is
     held waiting for a later slot's publication. The final commit collective
     follows all publications and all old-version PP calls. Its actual local
     task must additionally depend on CPU commits and buffer retirement.
+    A singleton parameter group publishes locally; its publication token stays
+    reserved for deterministic window ordering but has no broadcast manifest.
 
     The input pipeline must be built with ``synchronize_step=False``. The
     integrated optimizer statistics and final commit fence replace that fence.
@@ -103,7 +108,7 @@ def plan_joint_communication(
     expected_ranks = set(range(mesh.world_size))
     if set(pipeline_plan.manifests) != expected_ranks:
         raise ValueError("Pipeline manifest must describe every rank")
-    if any(call.operation not in {"send", "recv"}
+    if any(call.operation not in {"send", "recv", "batch_p2p"}
            for calls in pipeline_plan.manifests.values() for call in calls):
         raise ValueError("Joint planner requires a pipeline without its own step fence")
     validate_manifests(mesh.groups(), pipeline_plan.manifests)
@@ -180,13 +185,17 @@ def plan_joint_communication(
     }
     for key in parameter_order:
         placement = registry[key]
-        for rank in groups[placement.group].ranks:
-            manifests[rank].extend((
-                CommunicationCall(update_orders[f"reduce/{key}"], placement.group, "reduce",
-                                  placement.shape, "float32", root=placement.owner_rank),
-                CommunicationCall(update_orders[f"publish/{key}"], placement.group, "broadcast",
-                                  placement.shape, placement.dtype, root=placement.owner_rank),
+        group = groups[placement.group]
+        for rank in group.ranks:
+            manifests[rank].append(CommunicationCall(
+                update_orders[f"reduce/{key}"], placement.group, "reduce",
+                placement.shape, "float32", root=placement.owner_rank,
             ))
+            if group.size > 1:
+                manifests[rank].append(CommunicationCall(
+                    update_orders[f"publish/{key}"], placement.group, "broadcast",
+                    placement.shape, placement.dtype, root=placement.owner_rank,
+                ))
     for calls in manifests.values():
         if statistics:
             calls.append(CommunicationCall(update_orders["statistics"], "world", "all_reduce_sum", (2,), "float64"))

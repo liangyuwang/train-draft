@@ -293,6 +293,35 @@ class WeightStore:
             publication.consumed = True
             return entry.version
 
+    def commit_local_publication(self, key: str, version: int, tensor: Any = None) -> int:
+        """Commit the source backing when the caller proved it has no replicas.
+
+        Streamed weights need no device publication. Resident weights supply
+        the completed H2D tensor; the CPU task must wait for that transfer before
+        calling this method. Neither path reads a redundant D2H copy of the
+        source backing that ``prepare_publication`` already updated.
+        """
+        import torch
+
+        with self.lock:
+            entry = self.entries[key]
+            if self.rank != entry.spec.owner_rank:
+                raise RuntimeError("Only the publication source may commit a local publication")
+            if (entry.active_leases or version != entry.version + 1
+                    or entry.pending_version != version or entry.backing_version != version):
+                raise RuntimeError("Local publication conflicts with readers or version ordering")
+            if entry.spec.residency == Residency.RESIDENT:
+                if (not isinstance(tensor, torch.Tensor) or tensor.device != entry.gpu_weight.device
+                        or tensor.shape != entry.backing.shape or tensor.dtype != entry.backing.dtype):
+                    raise ValueError("Resident publication requires its matching completed device tensor")
+                entry.gpu_weight = tensor
+                entry.gpu_version = version
+            elif tensor is not None:
+                raise ValueError("Streamed local publication does not require a device tensor")
+            entry.version = version
+            entry.pending_version = None
+            return entry.version
+
     def restore(self, key: str, backing: Any, version: int) -> None:
         """Restore one weight at an explicitly drained initialization boundary."""
         self.restore_many({key: (backing, version)})

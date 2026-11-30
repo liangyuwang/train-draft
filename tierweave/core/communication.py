@@ -8,6 +8,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
+from .fused import FusedOpContract, ordered_completion_predecessors
+
 
 def _rank_value(value: Any, name: str = "rank") -> None:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
@@ -114,13 +116,36 @@ class ParallelMesh:
 
 
 @dataclass(frozen=True)
+class P2PMessage:
+    """One tensor transfer inside an atomic, same-peer P2P batch."""
+
+    direction: str
+    peer: int
+    shape: tuple[int, ...]
+    dtype: str
+
+    def __post_init__(self) -> None:
+        if self.direction not in {"send", "recv"}:
+            raise ValueError("P2P direction must be send or recv")
+        _rank_value(self.peer, "P2P peer")
+        for dimension in self.shape:
+            _rank_value(dimension, "tensor dimension")
+        object.__setattr__(self, "shape", tuple(self.shape))
+        if not isinstance(self.dtype, str) or not self.dtype:
+            raise ValueError("P2P dtype must be a nonempty string")
+
+
+@dataclass(frozen=True)
 class CommunicationCall:
     """A preflight declaration, not an implicit runtime communication.
 
     ``order`` is a globally assigned collective identifier; a rank may skip
     identifiers for groups it does not belong to. P2P calls use local sequence
     order; matching peer sequences are checked separately. Split lengths are
-    measured along dimension zero, in group rank order.
+    measured along dimension zero, in group rank order. ``batch_p2p`` describes
+    one atomic completion with ordered ``transfers`` to one peer, not several
+    sequential communication completions. Both peers must use matching batch
+    boundaries and complementary transfer order.
     """
 
     order: int
@@ -132,6 +157,8 @@ class CommunicationCall:
     peer: int | None = None
     input_splits: tuple[int, ...] | None = None
     output_splits: tuple[int, ...] | None = None
+    transfers: tuple[P2PMessage, ...] = ()
+    fused: FusedOpContract | None = None
 
     def __post_init__(self) -> None:
         _rank_value(self.order, "communication order")
@@ -151,6 +178,26 @@ class CommunicationCall:
                 for value in values:
                     _rank_value(value, name)
                 object.__setattr__(self, name, tuple(values))
+        transfers = tuple(self.transfers)
+        if any(not isinstance(message, P2PMessage) for message in transfers):
+            raise TypeError("P2P batch transfers must be P2PMessage values")
+        if self.operation == "batch_p2p":
+            if len(transfers) < 2 or len({message.peer for message in transfers}) != 1:
+                raise ValueError("Atomic P2P batches require at least two transfers to one peer")
+            if (self.shape or self.dtype != "batch" or self.root is not None or self.peer is not None
+                    or self.input_splits is not None or self.output_splits is not None):
+                raise ValueError("P2P batch tensor signatures belong in transfers")
+        elif transfers:
+            raise ValueError("Only batch_p2p declarations can contain transfers")
+        object.__setattr__(self, "transfers", transfers)
+        if self.operation == "fused":
+            if not isinstance(self.fused, FusedOpContract) or self.fused.group != self.group:
+                raise ValueError("Fused calls require a matching group contract")
+            if (self.shape or self.dtype != "fused" or self.root is not None or self.peer is not None
+                    or self.input_splits is not None or self.output_splits is not None or transfers):
+                raise ValueError("Fused signatures belong in the operation contract")
+        elif self.fused is not None:
+            raise ValueError("Only fused calls can contain a fused contract")
 
 
 @dataclass(frozen=True)
@@ -176,13 +223,13 @@ def validate_splits(splits: Sequence[int] | None, count: int, size: int) -> None
 def validate_manifests(
     groups: Sequence[GroupSpec], manifests: Mapping[int, Sequence[CommunicationCall]],
 ) -> None:
-    """Check signatures, peer matching and global COMM completion ordering.
+    """Check signatures, peer matching, launch order and completion barriers.
 
-    Each manifest entry represents one sequentially ordered communication
-    completion. Matched P2P endpoints and collective participants are collapsed
-    into a single node; every rank's local order adds dependency edges. A cycle
-    is rejected even if every pairwise tensor signature matches. This catches
-    send-first rings and collective/P2P order inversions before device launch.
+    Legacy calls and atomic same-peer P2P batches are completion-ordered.
+    Adjacent launch-ordered fused contracts in one domain share a cohort;
+    their local launches remain ordered without an inter-member completion
+    barrier. Matched completions are collapsed, while launch nodes stay local.
+    Cycles are rejected even if every pairwise tensor signature matches.
 
     This check covers communication dependencies, not arbitrary model callback
     dependencies or unreported communication inside an action.
@@ -202,7 +249,8 @@ def validate_manifests(
     # the same number to their send and receive. Pair-index matching below is
     # valid even when peer-local order numbers differ or a pair is reused.
     completion_nodes: dict[tuple[int, int], tuple[Any, ...]] = {}
-    supported = {"reduce", "broadcast", "all_reduce_sum", "all_reduce_max", "all_to_all", "send", "recv"}
+    p2p_operations = {"send", "recv", "batch_p2p"}
+    supported = {"reduce", "broadcast", "all_reduce_sum", "all_reduce_max", "all_to_all", "fused", *p2p_operations}
     for rank, calls in manifests.items():
         orders = [call.order for call in calls]
         if orders != sorted(set(orders)):
@@ -217,10 +265,14 @@ def validate_manifests(
                 raise ValueError("Collective root is not in its group")
             if call.operation in {"send", "recv"} and (call.peer not in spec.ranks or call.peer == rank):
                 raise ValueError("P2P peer must be another member of its group")
+            if call.operation == "batch_p2p" and any(
+                message.peer not in spec.ranks or message.peer == rank for message in call.transfers
+            ):
+                raise ValueError("P2P batch peer must be another member of its group")
     for spec in groups:
         sequences = {
             rank: [call for call in manifests[rank]
-                   if call.group == spec.name and call.operation not in {"send", "recv"}]
+                   if call.group == spec.name and call.operation not in p2p_operations]
             for rank in spec.ranks
         }
         first = sequences[spec.ranks[0]]
@@ -235,6 +287,8 @@ def validate_manifests(
                 expected = (reference.order, reference.operation, reference.dtype, reference.root)
                 if signature != expected:
                     raise ValueError(f"Collective signature/order mismatch for {spec.name}")
+                if call.fused != reference.fused:
+                    raise ValueError(f"Fused protocol/signature mismatch for {spec.name}")
                 if call.operation != "all_to_all" and call.shape != reference.shape:
                     raise ValueError(f"Collective shape mismatch for {spec.name}")
                 if call.operation == "all_to_all":
@@ -255,13 +309,24 @@ def validate_manifests(
         for first_index, source in enumerate(spec.ranks):
             for destination in spec.ranks[first_index + 1:]:
                 left = [call for call in manifests[source]
-                        if call.group == spec.name and call.peer == destination and call.operation in {"send", "recv"}]
+                        if call.group == spec.name and call.operation in p2p_operations
+                        and (call.transfers[0].peer if call.transfers else call.peer) == destination]
                 right = [call for call in manifests[destination]
-                         if call.group == spec.name and call.peer == source and call.operation in {"send", "recv"}]
+                         if call.group == spec.name and call.operation in p2p_operations
+                         and (call.transfers[0].peer if call.transfers else call.peer) == source]
                 if len(left) != len(right):
                     raise ValueError(f"Unmatched P2P count: {source}, {destination}")
                 for index, (send, receive) in enumerate(zip(left, right)):
-                    if {send.operation, receive.operation} != {"send", "recv"} or (send.shape, send.dtype) != (receive.shape, receive.dtype):
+                    if send.operation == "batch_p2p" or receive.operation == "batch_p2p":
+                        if (send.operation != receive.operation or len(send.transfers) != len(receive.transfers)
+                                or any(
+                                    {a.direction, b.direction} != {"send", "recv"}
+                                    or (a.shape, a.dtype) != (b.shape, b.dtype)
+                                    for a, b in zip(send.transfers, receive.transfers)
+                                )):
+                            raise ValueError(f"P2P batch signature/order mismatch: {source}, {destination}")
+                    elif ({send.operation, receive.operation} != {"send", "recv"}
+                          or (send.shape, send.dtype) != (receive.shape, receive.dtype)):
                         raise ValueError(f"P2P signature mismatch: {source}, {destination}")
                     node = ("p2p", spec.name, source, destination, index)
                     completion_nodes[source, send.order] = node
@@ -277,9 +342,19 @@ def _validate_completion_order(
         node: set() for node in completion_nodes.values()
     }
     for rank, calls in manifests.items():
-        sequence = [completion_nodes[rank, call.order] for call in calls]
-        for previous, current in zip(sequence, sequence[1:]):
-            dependencies[current].add(previous)
+        completion_predecessors = ordered_completion_predecessors([call.fused for call in calls])
+        previous_launch = None
+        for index, call in enumerate(calls):
+            launch = ("launch", rank, call.order)
+            done = completion_nodes[rank, call.order]
+            dependencies[launch] = {
+                completion_nodes[rank, calls[previous].order]
+                for previous in completion_predecessors[index]
+            }
+            if previous_launch is not None:
+                dependencies[launch].add(previous_launch)
+            dependencies[done].add(launch)
+            previous_launch = launch
     successors: dict[tuple[Any, ...], list[tuple[Any, ...]]] = {node: [] for node in dependencies}
     indegrees = {node: len(deps) for node, deps in dependencies.items()}
     for node, deps in dependencies.items():

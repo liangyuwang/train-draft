@@ -18,6 +18,7 @@ from .blocks import (
 from .communication import (
     CommunicationCall,
     GroupSpec,
+    P2PMessage,
     P2PTransfer,
     ParallelMesh,
     validate_manifests,
@@ -29,6 +30,7 @@ from .tensors import (
     TensorSpec,
 )
 from .schedules import PipelineScheduleView, ScheduledOperation
+from .fused import FusedOpContract, SchedulingPolicy, ordered_completion_predecessors
 
 __all__ = [
     "Backend",
@@ -44,6 +46,7 @@ __all__ = [
     "WeightView",
     "CommunicationCall",
     "GroupSpec",
+    "P2PMessage",
     "P2PTransfer",
     "ParallelMesh",
     "validate_manifests",
@@ -51,4 +54,7 @@ __all__ = [
     "TensorSpec",
     "PipelineScheduleView",
     "ScheduledOperation",
+    "FusedOpContract",
+    "SchedulingPolicy",
+    "ordered_completion_predecessors",
 ]

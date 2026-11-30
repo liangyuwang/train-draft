@@ -5,7 +5,7 @@ import json
 import unittest
 
 from tierweave.compiler import ExecutionPlanPreview, describe_execution_plan
-from tierweave.core import CommunicationCall, Lane, ParallelMesh, Task, TaskGraph
+from tierweave.core import CommunicationCall, Lane, P2PMessage, ParallelMesh, Task, TaskGraph
 
 
 class ActionMustNotRun:
@@ -150,6 +150,36 @@ class PlanPreviewTests(unittest.TestCase):
             describe_execution_plan(graphs, manifests=bad)
         with self.assertRaisesRegex(ValueError, "cover exactly"):
             describe_execution_plan(graphs, manifests={0: manifests[0]})
+
+    def test_atomic_exchange_certification_and_preview_cover_every_message(self):
+        mesh, graphs, _ = paired_graphs()
+        group = mesh.group_for_rank("pp", 0).name
+
+        def manifests(width):
+            return {
+                rank: (CommunicationCall(7, group, "batch_p2p", (), "batch", transfers=(
+                    P2PMessage("send" if rank == 0 else "recv", 1 - rank, (2, width), "bfloat16"),
+                    P2PMessage("recv" if rank == 0 else "send", 1 - rank, (2, width), "float32"),
+                )),)
+                for rank in (0, 1)
+            }
+
+        calls = manifests(3)
+        preview = describe_execution_plan(graphs, mesh=mesh, manifests=calls)
+        document = preview.to_dict()
+        batch = document["ranks"][0]["manifest"][0]
+        self.assertEqual(batch["operation"], "batch_p2p")
+        self.assertEqual([message["direction"] for message in batch["transfers"]], ["send", "recv"])
+        self.assertEqual(batch["transfers"][1]["dtype"], "float32")
+        self.assertEqual(document["summary"]["communication_task_endpoints"], 2)
+        changed = describe_execution_plan(graphs, mesh=mesh, manifests=manifests(4))
+        self.assertNotEqual(preview.plan_id, changed.plan_id)
+        # Both the graph and manifest can be locally consistent while the two
+        # peers disagree on the joint atomic operation's ordinal.
+        graphs[1].tasks["recv"] = replace(graphs[1].tasks["recv"], communication_order=8)
+        calls[1] = (replace(calls[1][0], order=8),)
+        with self.assertRaisesRegex(ValueError, "same joint ordinal"):
+            describe_execution_plan(graphs, mesh=mesh, manifests=calls)
 
     def test_invalid_graphs_and_rank_ids_are_rejected(self):
         graph = TaskGraph()

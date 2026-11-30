@@ -172,17 +172,34 @@ entries, rather than letting a local adapter issue them opportunistically.
 
 ## Why communication does not circularly wait
 
-The compiler first builds a **global logical graph** in which a transfer is one
-matched send/receive event. It contains local 1F1B order, forward dependencies,
-backward dependencies, and receive-window gates. A deterministic topological
-order assigns transfer identifiers before projection to each rank.
+The compiler first builds a **global logical graph** containing local 1F1B
+order, forward/backward dependencies and receive-window gates. At boundary
+`s -> s+1`, let `W = min(PP - s - 1, microbatches)`. Steady-state forward
+transfer `F(m + W)` and backward transfer `B(m)` become one atomic exchange.
+The upstream rank submits `(send F, recv B)` and the downstream rank submits
+`(recv F, send B)` in one `batch_isend_irecv` call. Both directions are posted
+before the backend inserts completion waits on its communication stream.
+
+Warmup forwards and drain backwards remain individual transfers. The compiler
+also preserves each stage's local communication sequence, so a future receive
+cannot be ordered ahead of the preceding outgoing send. A deterministic
+topological order assigns communication identifiers before rank projection.
 
 The rank-local graphs use those identifiers as their `communication_order`.
 The executor orders COMM tasks on one communication stream and inserts event
 dependencies between them. Because those extra edges follow the global DAG's
 topological order, the local projection cannot introduce a cycle among matching
-PP operations. The regression suite includes checks that merge rank-local
-sends/receives for both short and long microbatch schedules.
+PP operations. `CommunicationCall(operation="batch_p2p", transfers=...)` keeps
+each exchange atomic during preflight and joint PP/update ordering. Each
+`P2PMessage` declares direction, peer, shape and dtype; mismatched message order
+or batch boundaries are rejected. Regression definitions cover short and long
+microbatch schedules and batch dependencies on actual CPU slot retirement.
+
+This removes a serialized wait between the two directions of an exchange. It
+does not make all P2P traffic independent: an exchange still waits for its local
+send tensor, receive slot and preceding ordered communication. Hardware overlap
+and throughput require measurement in the target environment. See the
+[NCCL grouped P2P contract](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/api/p2p.html).
 
 `ProcessGroups.create(warmup=True)` initializes the process-group communicators
 at setup. This allows later `batch_isend_irecv` calls by the two ranks participating

@@ -383,7 +383,9 @@ class TrainingEngine:
                 return tuple(canonical(item) for item in value)
             return value
 
-        return canonical((dict(description.dependencies), dict(description.communication_tasks)))
+        return canonical((dict(description.dependencies), dict(description.communication_tasks),
+                          dict(description.launch_dependencies), dict(description.fused_tasks),
+                          description.scheduling))
 
     def _certify_pipeline(self, plan: CompiledStep, control_group: Any) -> None:
         """One Gloo setup exchange certifies the actual combined rank graphs."""

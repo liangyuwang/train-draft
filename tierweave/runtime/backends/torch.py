@@ -7,9 +7,50 @@ backend does not initialize distributed state, select ranks, or install torch.
 from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
+from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
-from ...core.graph import Completion, Lane, Task, TaskContext
+from ...core.graph import Completion, Lane, Task, TaskContext, TaskGraph
+from ..fused import FusedImplementation, _ExecutionLease
+
+
+def _run_action(
+    task: Task, context: TaskContext, implementation: FusedImplementation | None,
+) -> tuple[Any, BaseException | None]:
+    """Launch, join tracked work, and finalize even if an earlier phase fails.
+
+    CUDA Work waits join the current stream; CPU waits complete before return.
+    Preserve the originating exception while attempting every registered join.
+    A finalizer may register additional work, which is joined before the event.
+    """
+    result = None
+    error: BaseException | None = None
+    try:
+        result = task.action(context)
+    except BaseException as exc:
+        error = exc
+    joined = 0
+
+    def join_work() -> None:
+        nonlocal joined, error
+        while joined < len(context.works):
+            work = context.works[joined]
+            joined += 1
+            try:
+                work.wait()
+            except BaseException as exc:
+                if error is None:
+                    error = exc
+
+    join_work()
+    if implementation is not None:
+        try:
+            implementation.finalize(context)
+        except BaseException as exc:
+            if error is None:
+                error = exc
+    join_work()
+    return result, error
 
 
 class _FutureCompletion:
@@ -114,9 +155,20 @@ class TorchBackend:
     does not simulate CUDA overlap. PyTorch is imported only on construction.
     """
 
-    def __init__(self, device: str | Any = "cuda", *, cpu_workers: int = 2) -> None:
+    def __init__(
+        self, device: str | Any = "cuda", *, cpu_workers: int = 2,
+        fused_implementations: Sequence[FusedImplementation] = (),
+    ) -> None:
         if cpu_workers < 1:
             raise ValueError("cpu_workers must be positive")
+        implementations: dict[str, FusedImplementation] = {}
+        for implementation in tuple(fused_implementations):
+            if not isinstance(implementation, FusedImplementation):
+                raise TypeError("Fused registrations must be FusedImplementation values")
+            if implementation.protocol in implementations:
+                raise ValueError(f"Duplicate fused implementation protocol: {implementation.protocol}")
+            implementations[implementation.protocol] = implementation
+        self._fused_implementations = MappingProxyType(implementations)
         import torch
 
         self.torch = torch
@@ -139,6 +191,46 @@ class TorchBackend:
         self._pending: list[Completion] = []
         self._last_cpu_communication: Completion | None = None
         self._closed = False
+        self._execution_lease = _ExecutionLease()
+
+    def acquire_execution(self) -> None:
+        self._execution_lease.acquire()
+        try:
+            if any(not completion.done() for completion in self._pending):
+                raise RuntimeError("Cannot start a graph while prior backend work is unfinished")
+        except BaseException:
+            self._execution_lease.release()
+            raise
+
+    def release_execution(self, *, failed: bool = False) -> None:
+        self._execution_lease.release(failed=failed)
+
+    @property
+    def fused_implementations(self) -> Mapping[str, FusedImplementation]:
+        return self._fused_implementations
+
+    def _implementation(self, task: Task) -> FusedImplementation | None:
+        if task.fused is None:
+            return None
+        contract = task.fused
+        implementation = self.fused_implementations.get(contract.protocol)
+        if implementation is None:
+            raise ValueError(f"Backend has no registered fused implementation for {contract.protocol!r}")
+        if task.lane not in implementation.lanes:
+            raise ValueError(f"Fused implementation {contract.protocol!r} does not support lane {task.lane.value}")
+        if contract.ordering == "launch":
+            if self.device.type != "cuda":
+                raise ValueError("Launch-ordered fused operations require synchronous CUDA host submission")
+            if implementation.launch_domain != contract.launch_domain:
+                raise ValueError("Fused launch domain is not supported by the registered implementation")
+        return implementation
+
+    def validate_graph(self, graph: TaskGraph) -> None:
+        """Reject unsupported protocols for the entire graph before any action."""
+        if self._closed:
+            raise RuntimeError("Backend is closed")
+        for task in graph.tasks.values():
+            self._implementation(task)
 
     def stream(self, lane: Lane) -> Any:
         """Expose a lane stream for integration; CPU lanes have no CUDA stream."""
@@ -149,7 +241,8 @@ class TorchBackend:
     def can_submit(self, task: Task, dependencies: Sequence[Completion]) -> bool:
         if self._closed:
             raise RuntimeError("Backend is closed")
-        if (self.device.type == "cpu" and task.lane is Lane.COMM
+        self._implementation(task)
+        if (task.communication_order is not None
                 and self._last_cpu_communication is not None
                 and not self._last_cpu_communication.done()):
             # CPU collectives run on workers; submission order alone would not
@@ -171,26 +264,32 @@ class TorchBackend:
         self._pending = [completion for completion in self._pending if not completion.done()]
 
     def submit(self, task: Task, dependencies: Mapping[str, Completion]) -> Completion:
+        with self._execution_lease.submission():
+            return self._submit(task, dependencies)
+
+    def _submit(self, task: Task, dependencies: Mapping[str, Completion]) -> Completion:
         if task.lane is Lane.COMM and task.communication_order is None:
             raise ValueError("COMM tasks require an explicit communication_order")
         if not self.can_submit(task, tuple(dependencies.values())):
             raise RuntimeError(f"Task {task.id!r} has unavailable CPU dependencies")
+        implementation = self._implementation(task)
         self._prune()
         values = {name: completion.value() for name, completion in dependencies.items()}
         context = TaskContext(
             task.id, values, self, lane=task.lane,
             communication_order=task.communication_order,
+            fused=task.fused,
         )
         if task.lane is Lane.CPU or self.device.type == "cpu":
             def run() -> Any:
-                result = task.action(context)
-                for work in context.works:
-                    work.wait()
+                result, error = _run_action(task, context, implementation)
+                if error is not None:
+                    raise error
                 return result
 
             completion: Completion = _FutureCompletion(self._pool.submit(run))
             self._pending.append(completion)
-            if task.lane is Lane.COMM:
+            if task.communication_order is not None:
                 self._last_cpu_communication = completion
             return completion
 
@@ -203,15 +302,9 @@ class TorchBackend:
             for dependency in dependencies.values():
                 if isinstance(dependency, _CudaCompletion):
                     stream.wait_event(dependency.event)
-            try:
-                result = task.action(context)
-                for work in context.works:
-                    # NCCL Work.wait orders the current CUDA stream after the
-                    # communicator's stream; it is not a device-wide barrier.
-                    # Gloo Work.wait is a host completion boundary as required.
-                    work.wait()
-            except BaseException as exc:
-                error = exc
+            # Finalization joins internal streams and remote completion before
+            # the event that controls consumers, leases, and resource release.
+            result, error = _run_action(task, context, implementation)
             event = torch.cuda.Event()
             event.record(stream)
         # Pinned CPU output storage also needs protection until a D2H copy ends.
@@ -229,6 +322,7 @@ class TorchBackend:
         """Drain this backend's work before releasing buffers and worker threads."""
         if self._closed:
             return
+        self._execution_lease.close()
         self._closed = True
         first_error: BaseException | None = None
         for completion in self._pending:

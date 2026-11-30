@@ -19,6 +19,13 @@ Static architecture validation establishes source and dependency consistency.
 It does not establish tensor correctness, distributed liveness or measured
 overlap. The test cases and examples below remain definitions for later use.
 
+The fused distributed-operation interface also has static-only validation in
+this environment. Contract, resource-admission, certification, backend-finalizer
+and preview regression definitions are provided, together with the inert
+`examples.inspect_fused` metadata example. None of these definitions or examples
+has been executed here. No native fused implementation is bundled or certified
+by the presence of the interface; see [its integration contract](fused_operations.md).
+
 ## Inspection APIs have separate validation meanings
 
 Configuration and plan inspection are implemented APIs, described in
@@ -99,6 +106,24 @@ normalization and Newton–Schulz coefficients. Comparing Muon implementations
 requires matching these conventions and shape scaling, not only learning rate.
 
 ## Existing distributed environment
+
+The grouped-P2P and single-replica-publication changes have source inspection
+and AST/compile validation only in this development environment. Their added
+regression definitions have not been executed; no dependency was installed.
+In an existing target environment, run the suite before measuring performance.
+For these changes specifically, compare PP degrees 2/3/4 with both fewer
+microbatches than stages and several steady-state iterations. Device traces
+should show paired forward/backward P2P launches and sends preceding the next
+warmup/drain receive. Repeat with skewed stage compute times to expose ordering
+stalls. Check several optimizer steps, not only the examples' first-step
+reference comparison.
+
+For each residency policy, compare parameter groups of size one and greater
+than one. Single-replica streamed publication should have no publication H2D,
+broadcast or D2H; resident publication retains its H2D but has no broadcast or
+D2H. Check master/backing/device versions, numerical updates, zero outstanding
+leases, bounded memory and drained checkpoint restoration. Global PP commit
+and finite/norm collectives remain even when each parameter has one replica.
 
 Begin with two ranks, then validate the intended mesh:
 

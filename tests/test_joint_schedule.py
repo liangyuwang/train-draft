@@ -72,6 +72,47 @@ class JointScheduleTests(unittest.TestCase):
                         plan.update_orders[f"publish/{order[1]}"])
         self.assertIn(f"publish/{order[0]}", plan.global_dependencies[f"publish/{order[1]}"])
 
+    def test_paired_exchanges_keep_one_ordinal_when_updates_are_interleaved(self):
+        mesh = ParallelMesh(8, 1, 4)
+        microbatches = 5
+        metadata = pipeline_metadata(mesh, microbatches)
+        parameters = registry(mesh)
+        plan = plan_joint_communication(mesh, metadata, parameters,
+            microbatches=microbatches, parameter_order=tuple(p.key for p in reversed(parameters)))
+        paired_orders = set()
+        for rank, calls in metadata.manifests.items():
+            remapped = {call.order: call for call in plan.manifests[rank]}
+            for call in calls:
+                compiled = remapped[plan.pp_orders[call.order]]
+                self.assertEqual(compiled.operation, call.operation)
+                self.assertEqual(compiled.transfers, call.transfers)
+                if call.operation == "batch_p2p":
+                    paired_orders.add(call.order)
+                    self.assertEqual(len(call.transfers), 2)
+                    self.assertEqual({transfer.direction for transfer in call.transfers}, {"send", "recv"})
+                    self.assertEqual(len({transfer.peer for transfer in call.transfers}), 1)
+        pairs_per_lane = sum(microbatches - min(mesh.pp_degree - stage - 1, microbatches)
+                             for stage in range(mesh.pp_degree - 1))
+        self.assertEqual(len(paired_orders), pairs_per_lane * mesh.expert_dp_degree * mesh.gpus_per_node)
+        self.assertEqual(len(plan.pp_orders), len(metadata.global_communication)
+                         * mesh.expert_dp_degree * mesh.gpus_per_node)
+        validate_manifests(mesh.groups(), plan.manifests)
+
+    def test_singleton_publication_keeps_window_token_without_broadcast(self):
+        mesh = ParallelMesh(3, 1, 3)
+        parameters = registry(mesh)
+        plan = plan_joint_communication(mesh, pipeline_metadata(mesh, 5), parameters,
+            microbatches=5, parameter_order=tuple(p.key for p in parameters))
+        for parameter in parameters:
+            manifest = plan.manifests[parameter.owner_rank]
+            orders = {call.order for call in manifest}
+            self.assertIn(plan.update_orders[f"reduce/{parameter.key}"], orders)
+            self.assertNotIn(plan.update_orders[f"publish/{parameter.key}"], orders)
+            self.assertIn(f"publish/{parameter.key}", plan.global_dependencies["commit"])
+        self.assertFalse(any(call.operation == "broadcast"
+                             for manifest in plan.manifests.values() for call in manifest))
+        validate_manifests(mesh.groups(), plan.manifests)
+
     def test_registry_rejects_cross_stage_aliases_wrong_owner_and_missing_keys(self):
         mesh = ParallelMesh(4, 1, 2)
         metadata = pipeline_metadata(mesh)

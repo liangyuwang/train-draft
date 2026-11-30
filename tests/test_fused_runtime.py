@@ -1,0 +1,431 @@
+"""Fused scheduling/completion contract definitions, without numerical kernels.
+
+These tests use explicit event and worker fixtures. They do not establish CUDA
+or remote-protocol correctness and are not executed by source-only validation.
+"""
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import nullcontext
+from dataclasses import replace
+from threading import Event
+from types import MappingProxyType, ModuleType, SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from tierweave.compiler import certify_distributed_graphs
+from tierweave.core import (
+    CommunicationCall, FusedOpContract, Lane, ParallelMesh, SchedulingPolicy, Task, TaskGraph,
+)
+from tierweave.profiling import simulate
+from tierweave.runtime import Executor, FusedImplementation, ThreadBackend, TorchBackend
+from tierweave.runtime.backends.torch import _FutureCompletion
+from tierweave.runtime.fused import _ExecutionLease
+
+
+def contract(*, ordering="completion", protocol="test.fused.v1", domain="test.domain"):
+    return FusedOpContract(protocol, "world", "float32[4]",
+                           ordering=ordering, launch_domain=domain if ordering == "launch" else None)
+
+
+def certified(tasks, *, capacities=None, max_in_flight=64):
+    graph = TaskGraph(scheduling=SchedulingPolicy(capacities or {}, max_in_flight))
+    for task in tasks:
+        graph.add(task)
+    manifest = tuple(CommunicationCall(task.communication_order, "world", "fused", (), "fused",
+                                       fused=task.fused)
+                     for task in sorted(tasks, key=lambda task: task.communication_order))
+    return certify_distributed_graphs(ParallelMesh(1, 1), {0: graph}, {0: manifest})[0]
+
+
+class _Event:
+    def __init__(self, log, remaining=0):
+        self.log = log
+        self.remaining = remaining
+        self.ready = remaining == 0
+
+    def record(self, stream):
+        self.log.append(("record", stream.lane))
+
+    def query(self):
+        if self.remaining is not None and self.remaining > 0:
+            self.remaining -= 1
+            self.ready = self.remaining == 0
+        return self.ready
+
+    def synchronize(self):
+        self.log.append(("synchronize",))
+        self.ready = True
+
+
+class _Stream:
+    def __init__(self, lane, log):
+        self.lane, self.log = lane, log
+
+    def wait_event(self, event):
+        self.log.append(("wait_event", self.lane, event))
+
+
+class _Cuda:
+    def __init__(self, log, delays=()):
+        self.log, self.delays = log, list(delays)
+        self.events = []
+
+    def device(self, device):
+        return nullcontext()
+
+    def stream(self, stream):
+        return nullcontext()
+
+    def Event(self):
+        event = _Event(self.log, self.delays.pop(0) if self.delays else 0)
+        self.events.append(event)
+        return event
+
+
+def backend_fixture(implementations=(), *, device="cuda", delays=()):
+    """Build the backend's control-plane state without importing torch."""
+    backend = object.__new__(TorchBackend)
+    log = []
+    cuda = _Cuda(log, delays)
+    backend.torch = SimpleNamespace(cuda=cuda)
+    backend.device = SimpleNamespace(type=device)
+    backend._streams = {lane: _Stream(lane, log) for lane in Lane if lane is not Lane.CPU}
+    backend._pool = ThreadPoolExecutor(max_workers=2)
+    backend._pending = []
+    backend._last_cpu_communication = None
+    backend._closed = False
+    backend._execution_lease = _ExecutionLease()
+    backend._fused_implementations = MappingProxyType({item.protocol: item for item in implementations})
+    return backend, cuda, log
+
+
+class FusedRuntimeTests(unittest.TestCase):
+    def test_backend_ownership_rejects_parallel_executors_and_foreign_submissions(self):
+        started, finish = Event(), Event()
+        seen = []
+
+        def action(ctx):
+            seen.append("first")
+            started.set()
+            if not finish.wait(5):
+                raise AssertionError("Test did not release its blocked action")
+
+        implementation = FusedImplementation("test.fused.v1", lambda ctx: None)
+        graph = certified([Task("first", Lane.COMPUTE, action,
+                                communication_order=0, fused=contract())])
+        other = certified([Task("other", Lane.COMPUTE, lambda ctx: seen.append("other"),
+                                communication_order=0, fused=contract())])
+        with backend_fixture((implementation,))[0] as backend:
+            with ThreadPoolExecutor(max_workers=1) as callers:
+                running = callers.submit(Executor(backend).run, graph)
+                try:
+                    self.assertTrue(started.wait(5))
+                    with self.assertRaisesRegex(RuntimeError, "active execution"):
+                        Executor(backend).run(other)
+                    with self.assertRaisesRegex(RuntimeError, "execution owner"):
+                        backend.submit(other.tasks["other"], {})
+                finally:
+                    finish.set()
+                running.result(timeout=5)
+            Executor(backend).run(other)
+        self.assertEqual(seen, ["first", "other"])
+
+    def test_nested_executor_is_rejected_without_disrupting_owner(self):
+        implementation = FusedImplementation("test.fused.v1", lambda ctx: None)
+
+        def action(ctx):
+            with self.assertRaisesRegex(RuntimeError, "active execution"):
+                Executor(ctx.backend).run(TaskGraph())
+            return 3
+
+        graph = certified([Task("first", Lane.COMPUTE, action,
+                                communication_order=0, fused=contract())])
+        with backend_fixture((implementation,))[0] as backend:
+            for _ in range(2):
+                self.assertEqual(Executor(backend).run(graph, outputs=("first",)).outputs["first"], 3)
+
+    def test_validation_rejection_releases_backend_ownership(self):
+        seen = []
+        implementation = FusedImplementation("test.fused.v1", lambda ctx: None)
+        graph = certified([Task("first", Lane.COMPUTE, lambda ctx: seen.append(True),
+                                communication_order=0, fused=contract())])
+        invalid = graph.copy()
+        invalid.fused_certificate = None
+        with backend_fixture((implementation,))[0] as backend:
+            executor = Executor(backend)
+            with self.assertRaisesRegex(ValueError, "certification"):
+                executor.run(invalid)
+            with self.assertRaisesRegex(ValueError, "Unknown output"):
+                executor.run(graph, outputs=("missing",))
+            executor.run(graph)
+        self.assertEqual(seen, [True])
+
+    def test_execution_failure_blocks_new_graphs_until_close_drains_pending(self):
+        seen = []
+
+        def fail(ctx):
+            raise ArithmeticError("original failure")
+
+        implementation = FusedImplementation("test.fused.v1", lambda ctx: None)
+        failed = certified([Task("failure", Lane.COMPUTE, fail,
+                                 communication_order=0, fused=contract())])
+        later = certified([Task("later", Lane.COMPUTE, lambda ctx: seen.append(True),
+                                communication_order=0, fused=contract())])
+        backend, cuda, log = backend_fixture((implementation,), delays=(None,))
+        with backend:
+            with self.assertRaisesRegex(ArithmeticError, "original failure"):
+                Executor(backend).run(failed)
+            self.assertFalse(cuda.events[0].ready)
+            self.assertTrue(backend._pending[0]._retained)
+            with self.assertRaisesRegex(RuntimeError, "Backend execution failed"):
+                Executor(backend).run(later)
+            with self.assertRaisesRegex(RuntimeError, "Backend execution failed"):
+                backend.submit(later.tasks["later"], {})
+            self.assertEqual(seen, [])
+        self.assertTrue(cuda.events[0].ready)
+        self.assertIn(("synchronize",), log)
+
+    def test_prior_direct_work_must_finish_before_executor_takes_ownership(self):
+        backend, cuda, _ = backend_fixture(delays=(None,))
+        with backend:
+            backend.submit(Task("direct", Lane.COMPUTE, lambda ctx: None), {})
+            with self.assertRaisesRegex(RuntimeError, "prior backend work is unfinished"):
+                Executor(backend).run(TaskGraph())
+            cuda.events[0].ready = True
+            Executor(backend).run(TaskGraph())
+
+    def test_cpu_worker_can_read_stream_but_cannot_start_another_executor(self):
+        backend, _, _ = backend_fixture()
+
+        def worker(ctx):
+            self.assertIs(ctx.backend.stream(Lane.COMPUTE), backend._streams[Lane.COMPUTE])
+            with self.assertRaisesRegex(RuntimeError, "active execution"):
+                Executor(ctx.backend).run(TaskGraph())
+
+        graph = TaskGraph()
+        graph.add(Task("worker", Lane.CPU, worker))
+        with backend:
+            Executor(backend).run(graph)
+
+    def test_thread_backend_also_rejects_another_executor_inside_its_worker(self):
+        graph = TaskGraph()
+
+        def worker(ctx):
+            with self.assertRaisesRegex(RuntimeError, "active execution"):
+                Executor(ctx.backend).run(TaskGraph())
+
+        graph.add(Task("worker", Lane.CPU, worker))
+        with ThreadBackend(workers=1) as backend:
+            Executor(backend).run(graph)
+            Executor(backend).run(TaskGraph())
+
+    def test_fused_custom_backend_must_provide_execution_ownership_hooks(self):
+        graph = certified([Task("first", Lane.COMPUTE, lambda ctx: self.fail("must not run"),
+                                communication_order=0, fused=contract())])
+        backend = SimpleNamespace(validate_graph=lambda graph: None)
+        with self.assertRaisesRegex(ValueError, "execution ownership hooks"):
+            Executor(backend).run(graph)
+
+    def test_registrations_are_snapshotted_and_duplicate_protocols_are_rejected(self):
+        lanes = [Lane.COMPUTE]
+        implementation = FusedImplementation("test.fused.v1", lambda ctx: None, lanes=lanes)
+        lanes.append(Lane.COMM)
+        self.assertEqual(implementation.lanes, (Lane.COMPUTE,))
+        registrations = [implementation]
+        tensor_module = ModuleType("torch")
+        tensor_module.device = lambda name: SimpleNamespace(type="cpu")
+        with patch.dict("sys.modules", {"torch": tensor_module}):
+            with TorchBackend("cpu", fused_implementations=registrations) as backend:
+                registrations.clear()
+                self.assertIs(backend.fused_implementations[implementation.protocol], implementation)
+                with self.assertRaises(TypeError):
+                    backend.fused_implementations["other"] = implementation
+            with self.assertRaisesRegex(ValueError, "Duplicate"):
+                TorchBackend("cpu", fused_implementations=(implementation, implementation))
+
+    def test_backend_support_is_checked_for_the_entire_graph_before_actions(self):
+        seen = []
+        supported = FusedImplementation("test.fused.v1", lambda ctx: None)
+        tasks = [
+            Task("first", Lane.COMPUTE, lambda ctx: seen.append("first"), communication_order=0, fused=contract()),
+            Task("missing", Lane.OPTIMIZER, lambda ctx: seen.append("missing"), communication_order=1,
+                 fused=contract(protocol="missing.v1")),
+        ]
+        with backend_fixture((supported,))[0] as backend:
+            with self.assertRaisesRegex(ValueError, "no registered fused implementation"):
+                Executor(backend).run(certified(tasks))
+        self.assertEqual(seen, [])
+
+    def test_absent_or_stale_certificate_rejects_before_action(self):
+        seen = []
+        task = Task("fused", Lane.COMPUTE, lambda ctx: seen.append(True),
+                    communication_order=0, fused=contract())
+        implementation = FusedImplementation("test.fused.v1", lambda ctx: None)
+        for mutate in (lambda graph: setattr(graph, "fused_certificate", None),
+                       lambda graph: graph.tasks.update(fused=replace(task, priority=9))):
+            graph = certified([task])
+            mutate(graph)
+            with backend_fixture((implementation,))[0] as backend:
+                with self.assertRaisesRegex(ValueError, "certification"):
+                    Executor(backend).run(graph)
+        self.assertEqual(seen, [])
+
+    def test_certified_admission_limits_must_match_executor(self):
+        seen = []
+        task = Task("fused", Lane.COMPUTE, lambda ctx: seen.append(True),
+                    resources={"network": 1}, communication_order=0, fused=contract())
+        graph = certified([task], capacities={"network": 1}, max_in_flight=2)
+        implementation = FusedImplementation("test.fused.v1", lambda ctx: None)
+        for capacities, limit in (({"network": 2}, 2), ({"network": 1}, 1)):
+            with backend_fixture((implementation,))[0] as backend:
+                with self.assertRaisesRegex(ValueError, "scheduling policy"):
+                    Executor(backend, capacities=capacities, max_in_flight=limit).run(graph)
+        self.assertEqual(seen, [])
+
+    def test_unknown_backend_and_thread_backend_cannot_run_fused_actions(self):
+        task = Task("fused", Lane.COMPUTE, lambda ctx: self.fail("must not run"),
+                    communication_order=0, fused=contract())
+        graph = certified([task])
+        with self.assertRaisesRegex(ValueError, "explicitly validate"):
+            Executor(SimpleNamespace()).run(graph)
+        with ThreadBackend() as backend:
+            with self.assertRaisesRegex(ValueError, "does not implement"):
+                Executor(backend).run(graph)
+
+    def test_launch_domain_and_cpu_launch_support_require_explicit_registration(self):
+        task = Task("fused", Lane.COMPUTE, lambda ctx: self.fail("must not run"),
+                    communication_order=0, fused=contract(ordering="launch"))
+        graph = certified([task])
+        for device, domain in (("cuda", None), ("cuda", "different"), ("cpu", "test.domain")):
+            implementation = FusedImplementation("test.fused.v1", lambda ctx: None, launch_domain=domain)
+            with backend_fixture((implementation,), device=device)[0] as backend:
+                with self.assertRaises(ValueError):
+                    Executor(backend).run(graph)
+
+    def test_registered_lane_is_enforced(self):
+        task = Task("fused", Lane.OPTIMIZER, lambda ctx: self.fail("must not run"),
+                    communication_order=0, fused=contract())
+        implementation = FusedImplementation("test.fused.v1", lambda ctx: None, lanes=(Lane.COMPUTE,))
+        with backend_fixture((implementation,))[0] as backend:
+            with self.assertRaisesRegex(ValueError, "does not support lane"):
+                Executor(backend).run(certified([task]))
+
+    def test_launch_edge_is_not_a_value_or_device_completion_wait(self):
+        implementation = FusedImplementation("test.fused.v1", lambda ctx: None, launch_domain="test.domain")
+        backend, cuda, log = backend_fixture((implementation,), delays=(None, 0))
+
+        def second(ctx):
+            self.assertEqual(dict(ctx.values), {})
+            self.assertFalse(cuda.events[0].ready)
+            cuda.events[0].ready = True
+            return 2
+
+        tasks = [
+            Task("first", Lane.COMPUTE, lambda ctx: 1, communication_order=0, fused=contract(ordering="launch")),
+            Task("second", Lane.OPTIMIZER, second, communication_order=1, fused=contract(ordering="launch")),
+        ]
+        with backend:
+            result = Executor(backend, poll_seconds=0).run(certified(tasks), outputs=("second",))
+        self.assertEqual(result.outputs["second"], 2)
+        self.assertFalse(any(item[0] == "wait_event" for item in log))
+
+    def test_same_lane_launches_still_join_the_predecessor_event(self):
+        implementation = FusedImplementation("test.fused.v1", lambda ctx: None, launch_domain="test.domain")
+        tasks = [Task(name, Lane.COMPUTE, lambda ctx: None, communication_order=index,
+                      fused=contract(ordering="launch")) for index, name in enumerate(("first", "second"))]
+        backend, cuda, log = backend_fixture((implementation,))
+        with backend:
+            Executor(backend).run(certified(tasks))
+        self.assertIn(("wait_event", Lane.COMPUTE, cuda.events[0]), log)
+
+    def test_resource_reservation_lasts_until_actual_event_completion(self):
+        implementation = FusedImplementation("test.fused.v1", lambda ctx: None, launch_domain="test.domain")
+        backend, cuda, _ = backend_fixture((implementation,), delays=(8, 0))
+
+        def second(ctx):
+            self.assertTrue(cuda.events[0].ready)
+
+        tasks = [
+            Task("first", Lane.COMPUTE, lambda ctx: None, resources={"network": 1},
+                 communication_order=0, fused=contract(ordering="launch")),
+            Task("second", Lane.OPTIMIZER, second, resources={"network": 1},
+                 communication_order=1, fused=contract(ordering="launch")),
+        ]
+        with backend:
+            Executor(backend, capacities={"network": 1}, poll_seconds=0).run(
+                certified(tasks, capacities={"network": 1}))
+
+    def test_finalizer_and_all_work_joins_precede_event_including_action_failure(self):
+        for fail in (False, True):
+            log = []
+
+            class Work:
+                def __init__(self, name):
+                    self.name = name
+
+                def wait(self):
+                    log.append(self.name)
+
+            def action(ctx):
+                log.append("action")
+                ctx.track_work(Work("action_work"))
+                if fail:
+                    raise ArithmeticError("original action failure")
+                return 7
+
+            def finalize(ctx):
+                self.assertIsNotNone(ctx.fused)
+                log.append("finalize")
+                ctx.track_work(Work("finalizer_work"))
+                if fail:
+                    raise ValueError("later cleanup failure")
+
+            implementation = FusedImplementation("test.fused.v1", finalize)
+            backend, cuda, _ = backend_fixture((implementation,))
+            cuda.log = log
+            task = Task("fused", Lane.COMPUTE, action, communication_order=0, fused=contract())
+            with backend:
+                if fail:
+                    with self.assertRaisesRegex(ArithmeticError, "original action failure"):
+                        backend.submit(task, {})
+                    self.assertTrue(backend._pending[0]._retained)
+                else:
+                    self.assertEqual(backend.submit(task, {}).wait(), 7)
+            self.assertEqual(log[:5], ["action", "action_work", "finalize", "finalizer_work",
+                                      ("record", Lane.COMPUTE)])
+
+    def test_cpu_completion_finalizes_before_future_becomes_ready(self):
+        seen = []
+        implementation = FusedImplementation("test.fused.v1", lambda ctx: seen.append("finalized"))
+        task = Task("fused", Lane.COMPUTE, lambda ctx: seen.append("action"),
+                    communication_order=0, fused=contract())
+        with backend_fixture((implementation,), device="cpu")[0] as backend:
+            backend.submit(task, {}).wait()
+        self.assertEqual(seen, ["action", "finalized"])
+
+    def test_cpu_compute_lane_communication_waits_for_previous_worker_completion(self):
+        implementation = FusedImplementation("test.fused.v1", lambda ctx: None)
+        task = Task("fused", Lane.COMPUTE, lambda ctx: self.fail("must not run"),
+                    communication_order=1, fused=contract())
+        with backend_fixture((implementation,), device="cpu")[0] as backend:
+            previous = Future()
+            backend._last_cpu_communication = _FutureCompletion(previous)
+            self.assertFalse(backend.can_submit(task, ()))
+            previous.set_result(None)
+            self.assertTrue(backend.can_submit(task, ()))
+
+    def test_simulation_observes_launch_edges_without_inventing_completion_edges(self):
+        tasks = [
+            Task("first", Lane.COMPUTE, lambda ctx: None, estimated_seconds=5,
+                 communication_order=0, fused=contract(ordering="launch")),
+            Task("second", Lane.OPTIMIZER, lambda ctx: None, estimated_seconds=3, priority=100,
+                 communication_order=1, fused=contract(ordering="launch")),
+        ]
+        result = simulate(certified(tasks))
+        self.assertEqual(result.makespan, 5)
+        self.assertEqual({span.start for span in result.spans}, {0})
+        serial = simulate(certified([tasks[0], replace(tasks[1], lane=Lane.COMPUTE)]))
+        self.assertEqual(serial.makespan, 8)
+
+
+if __name__ == "__main__":
+    unittest.main()

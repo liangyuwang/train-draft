@@ -6,6 +6,7 @@ from .executor import (
     ThreadBackend,
     TraceSpan,
 )
+from .fused import FusedImplementation
 from .backends.torch import (
     TorchBackend,
 )
@@ -30,6 +31,7 @@ __all__ = [
     "Executor",
     "ThreadBackend",
     "TraceSpan",
+    "FusedImplementation",
     "TorchBackend",
     "Communicator",
     "ProcessGroups",

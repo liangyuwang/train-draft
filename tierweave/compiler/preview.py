@@ -6,7 +6,7 @@ The identifier describes the declared plan, not numerical kernel equivalence.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import hashlib
 import json
 import math
@@ -109,7 +109,7 @@ def _rank(rank: Any) -> None:
 
 
 def _manifest(call: CommunicationCall) -> dict[str, Any]:
-    return {
+    result = {
         "order": call.order,
         "group": call.group,
         "operation": call.operation,
@@ -120,12 +120,22 @@ def _manifest(call: CommunicationCall) -> dict[str, Any]:
         "input_splits": call.input_splits,
         "output_splits": call.output_splits,
     }
+    if call.transfers:
+        result["transfers"] = [
+            {"direction": message.direction, "peer": message.peer,
+             "shape": message.shape, "dtype": message.dtype}
+            for message in call.transfers
+        ]
+    if call.fused is not None:
+        result["fused"] = asdict(call.fused)
+    return result
 
 
 def _rank_preview(
     rank: int, graph: TaskGraph, manifest: tuple[CommunicationCall, ...] | None,
 ) -> dict[str, Any]:
     effective = graph.effective_dependencies()
+    launches = graph.launch_dependencies()
     topological = graph.topological_order(include_communication=True)
     critical_paths = graph.critical_paths()
     if any(not math.isfinite(value) for value in critical_paths.values()):
@@ -141,6 +151,8 @@ def _rank_preview(
             "dependencies": tuple(sorted(task.dependencies)),
             "effective_dependencies": tuple(sorted(effective[key])),
             "communication_order": task.communication_order,
+            "launch_dependencies": tuple(sorted(launches[key])),
+            "fused": None if task.fused is None else asdict(task.fused),
             "priority": task.priority,
             "resources": dict(task.resources),
             "estimated_seconds": float(task.estimated_seconds),
@@ -152,6 +164,11 @@ def _rank_preview(
         "tasks": tasks,
         "topological_order": topological,
         "communication_sequence": graph.communication_sequence(),
+        "scheduling": None if graph.scheduling is None else {
+            "capacities": dict(graph.scheduling.capacities),
+            "max_in_flight": graph.scheduling.max_in_flight,
+            "admission": "deterministic_whole_task_waves_and_lane_fifo",
+        },
         "manifest": None if manifest is None else [_manifest(call) for call in manifest],
         "counts": {
             "tasks": len(tasks),
@@ -183,8 +200,9 @@ def describe_execution_plan(
     Rank IDs, task IDs, dependency sets, resource names and communication calls
     are ordered deterministically. IDs retain their original spelling; distinct
     task names are never merged. Manifests, when supplied, must cover exactly the
-    provided graphs and match their local communication ordinals. Supplying both
-    mesh and manifests additionally requires and validates every world rank.
+    provided graphs and match their local communication ordinals and fused
+    contracts. Supplying both mesh and manifests additionally requires and
+    validates every world rank.
 
     Configuration and metadata accept string-keyed mappings, lists/tuples and
     built-in JSON scalar values. Unsupported objects, cycles and nonfinite
@@ -192,8 +210,10 @@ def describe_execution_plan(
 
     Task durations have no built-in measurement provenance. In particular, the
     default zero is not evidence of measured zero cost. Critical-path estimates
-    use only effective dependencies and supplied durations; they are neither
-    lane/resource simulations nor measured step times or throughput claims.
+    use effective dependencies and supplied durations, including any declared
+    scheduling policy's lane FIFO and admission barriers. They do not model
+    additional dynamic contention, host issue costs or cross-rank wait times,
+    and are not measured step times or throughput claims.
     """
     if not isinstance(graphs, Mapping) or not graphs:
         raise ValueError("An execution-plan preview requires at least one rank graph")
@@ -232,10 +252,13 @@ def describe_execution_plan(
                 raise TypeError("Each manifest must contain CommunicationCall values")
             calls = tuple(sorted(calls, key=lambda call: call.order))
             orders = [call.order for call in calls]
-            graph_orders = [snapshots[rank].tasks[key].communication_order
-                            for key in snapshots[rank].communication_sequence()]
+            ordered_tasks = [snapshots[rank].tasks[key]
+                             for key in snapshots[rank].communication_sequence()]
+            graph_orders = [task.communication_order for task in ordered_tasks]
             if orders != graph_orders:
                 raise ValueError("Graph communication tasks differ from its declared manifest")
+            if any(task.fused != call.fused for task, call in zip(ordered_tasks, calls)):
+                raise ValueError("Graph fused contract differs from its declared manifest")
             ordered_manifests[rank] = calls
         if mesh is not None:
             validate_joint_graphs(mesh, {rank: describe_rank_graph(graph) for rank, graph in snapshots.items()},
@@ -262,6 +285,8 @@ def describe_execution_plan(
             "manifest_task_orders": "not_provided" if manifests is None else "passed",
             "joint_graphs": "passed" if mesh is not None and manifests is not None else "not_checked",
             "joint_graphs_requires": "complete_mesh_and_manifests",
+            "fused_kernel_semantics": "declared_not_verified",
+            "fused_backend_support": "not_probed",
         },
         "ranks": ranks,
         "summary": {
@@ -279,7 +304,10 @@ def describe_execution_plan(
             "provenance": "caller_supplied_unverified",
             "zero_duration": "unspecified_or_zero_not_measured_zero",
             "unknown_costs": "contribute_zero_to_structural_estimates",
-            "critical_path_excludes": ("lane_serialization", "resource_contention", "cross_rank_wait_times"),
+            "critical_path_includes": ("effective_completion_dependencies", "declared_lane_fifo",
+                                       "declared_admission_barriers"),
+            "critical_path_excludes": ("unmodeled_lane_serialization", "dynamic_resource_contention",
+                                       "host_issue_costs", "cross_rank_wait_times"),
             "performance_claim": False,
             "plan_id_covers_action_semantics": False,
         },
