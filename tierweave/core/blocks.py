@@ -5,9 +5,94 @@ trace models, add parallel operators, or prescribe a future inference API.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import math
+from types import MappingProxyType
 from typing import Any, Mapping, Protocol
+
+from .fused import FusedOpContract
+
+
+@dataclass(frozen=True)
+class BlockCommunication:
+    """External contracts for a block's whole forward and backward actions.
+
+    A backward action includes any activation replay. It is one self-contained
+    protocol, not a list of hidden collectives. The adapter receives the task
+    context and must join all its internal work through the registered backend.
+    Each phase has one participant group; a multi-group algorithm must expose a
+    self-contained protocol over a group containing all of its participants.
+    """
+
+    forward: FusedOpContract | None = None
+    backward: FusedOpContract | None = None
+    forward_resources: Mapping[str, int] = field(default_factory=dict)
+    backward_resources: Mapping[str, int] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.forward is None and self.backward is None:
+            raise ValueError("Block communication needs at least one phase contract")
+        for phase in ("forward", "backward"):
+            contract = getattr(self, phase)
+            if contract is not None and not isinstance(contract, FusedOpContract):
+                raise TypeError("Block phase contracts must be FusedOpContract values")
+            resources = getattr(self, f"{phase}_resources")
+            if not isinstance(resources, Mapping):
+                raise TypeError("Block phase resources must be a mapping")
+            resources = dict(resources)
+            if resources and contract is None:
+                raise ValueError("Block phase resources require a communication contract")
+            for name, amount in resources.items():
+                if (not isinstance(name, str) or not name or isinstance(amount, bool)
+                        or not isinstance(amount, int) or amount <= 0):
+                    raise ValueError("Block resources require names and positive integers")
+            object.__setattr__(self, f"{phase}_resources", MappingProxyType(resources))
+
+    @property
+    def signature(self) -> tuple[Any, ...]:
+        """Plain immutable metadata, safe for a control-plane object exchange."""
+        return (self.forward, self.backward, tuple(sorted(self.forward_resources.items())),
+                tuple(sorted(self.backward_resources.items())))
+
+
+@dataclass(frozen=True)
+class BlockPlan:
+    """One rank's ordered invocation metadata, without a module or tensors."""
+
+    id: str
+    activation_policy: str = "recompute"
+    communication: BlockCommunication | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.id, str) or not self.id:
+            raise ValueError("Block plan id must be a nonempty string")
+        if self.activation_policy not in ("recompute", "retain"):
+            raise ValueError("Activation policy must be 'recompute' or 'retain'")
+        communication = self.communication
+        if communication is not None and not isinstance(communication, BlockCommunication):
+            raise TypeError("Block communication must be a BlockCommunication value")
+        if (communication is not None and self.activation_policy == "recompute"
+                and communication.forward is not None):
+            if communication.backward is None:
+                raise ValueError("Recomputed forward communication needs a whole-backward contract including replay")
+            if communication.backward.group != communication.forward.group:
+                raise ValueError("Recomputed forward and whole-backward contracts must use the same participant group")
+
+    def contract(self, phase: str) -> FusedOpContract | None:
+        """Bind invocation/phase identity and replay policy to the wire signature."""
+        if phase not in ("forward", "backward"):
+            raise ValueError("Block phase must be forward or backward")
+        contract = None if self.communication is None else getattr(self.communication, phase)
+        if contract is None:
+            return None
+        signature = (self.id, phase, self.activation_policy if phase == "backward" else None,
+                     contract.signature)
+        return replace(contract, signature=repr(signature))
+
+    @property
+    def signature(self) -> tuple[Any, ...]:
+        return (self.id, self.activation_policy,
+                None if self.communication is None else self.communication.signature)
 
 
 class WeightView(Protocol):
@@ -47,7 +132,12 @@ class ForwardState(Protocol):
 
 
 class Block(Protocol):
-    """One callable unit; several invocations may share its parameter keys."""
+    """One callable unit; several invocations may share its parameter keys.
+
+    A phase with an Invocation communication contract additionally accepts
+    keyword ``context=TaskContext`` and honors its registered backend protocol.
+    Pure adapters keep the original signatures below.
+    """
 
     @property
     def parameter_keys(self) -> tuple[str, ...]: ...
@@ -75,6 +165,7 @@ class Invocation:
     backward_seconds: float = 0.0
     activation_bytes: int | None = None
     activation_policy: str = field(init=False)
+    communication: BlockCommunication | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.id, str) or not self.id:
@@ -83,6 +174,8 @@ class Invocation:
         if policy not in ("recompute", "retain"):
             raise ValueError("Activation policy must be 'recompute' or 'retain'")
         object.__setattr__(self, "activation_policy", policy)
+        # Reuse the inert registry validation, including replay obligations.
+        self.plan
         if self.activation_bytes is not None and (
             isinstance(self.activation_bytes, bool) or not isinstance(self.activation_bytes, int)
             or self.activation_bytes < 0
@@ -92,3 +185,7 @@ class Invocation:
             if (isinstance(value, bool) or not isinstance(value, (int, float))
                     or not math.isfinite(value) or value < 0):
                 raise ValueError("Invocation costs must be finite nonnegative seconds")
+
+    @property
+    def plan(self) -> BlockPlan:
+        return BlockPlan(self.id, self.activation_policy, self.communication)

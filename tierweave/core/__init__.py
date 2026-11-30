@@ -10,6 +10,8 @@ from .graph import (
 )
 from .blocks import (
     Block,
+    BlockCommunication,
+    BlockPlan,
     ForwardState,
     GradientSink,
     Invocation,
@@ -44,6 +46,8 @@ __all__ = [
     "TaskContext",
     "TaskGraph",
     "Block",
+    "BlockCommunication",
+    "BlockPlan",
     "ForwardState",
     "GradientSink",
     "Invocation",

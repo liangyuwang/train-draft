@@ -67,6 +67,16 @@ _CAPABILITIES = CapabilityCatalog((
         evidence=_tests("tests/test_activation_schedule.py"),
     ),
     CapabilitySpec(
+        "training.block_communication", "implemented",
+        "Declared whole-block forward/backward communication joins PP and bucket-update planning.",
+        conditions=("Every rank supplies the same complete BlockPlan registry and an explicit SchedulingPolicy.",
+                    "Registered adapters accept TaskContext and honor the declared participant, progress and completion protocol."),
+        limitations=("Each atomic phase has one participant group; recompute backward declarations include the replay protocol.",
+                     "Arbitrary hidden collectives and kernel semantics cannot be inferred from Python modules.",
+                     "TP/CP/SP and other module-parallel algorithms are not implemented."),
+        evidence=_tests("tests/test_block_training_engine.py"),
+    ),
+    CapabilitySpec(
         "inspection.training_plan", "implemented",
         "Explicit metadata can compile and inspect the same PP/offload dependency graph without tensor allocation.",
         limitations=("A validated description is not numerical, hardware-availability or throughput validation.",

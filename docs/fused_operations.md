@@ -158,11 +158,81 @@ raises if any task action is executed. Plan previews include contracts, launch
 dependencies and resource policy in their stable identifier, while leaving
 kernel correctness and backend support unverified.
 
-The existing `FunctionalBlock` and integrated `TrainingEngine` still use their
-explicit PP/offload lowering. A TP/CP/SP/MoE adapter must construct and certify
-the enclosing graph with its fused declarations; calling a hidden collective
-inside `FunctionalBlock.forward` remains unsupported. This interface does not
-automatically add tensor-parallel model implementations to the training engine.
+## Block communication in training plans
+
+`Invocation.communication` accepts a `BlockCommunication` containing optional
+`forward` and `backward` `FusedOpContract` values and per-phase resource maps.
+These declarations join the existing PP transfers and bucket updates in the
+same global communication order. They preserve whole-block execution: backward
+under `recompute` declares the entire replay-plus-backward protocol, without
+requiring the framework to split a fused kernel.
+
+```python
+from tierweave.core import BlockCommunication, FusedOpContract, Invocation, SchedulingPolicy
+from tierweave.training import TrainingEngine
+
+communication = BlockCommunication(
+    forward=FusedOpContract("app.block.forward.v1", "module/group0", "layout=v1;dtype=bfloat16"),
+    backward=FusedOpContract("app.block.backward.v1", "module/group0", "layout=v1;dtype=bfloat16"),
+    forward_resources={"nic/0": 1},
+    backward_resources={"nic/0": 1},
+)
+calls = (Invocation("distributed_block", adapter, communication=communication),)
+# Every rank receives the same complete registry, including pure local blocks.
+# Build each tuple from that rank's intended ordered Invocation metadata.
+block_plans = {rank: tuple(call.plan for call in rank_calls)
+               for rank, rank_calls in calls_by_rank.items()}
+engine = TrainingEngine(
+    store, calls, executor, communicator=communicator, pipeline=pipeline,
+    block_plans=block_plans,
+    scheduling=SchedulingPolicy({"nic/0": 1}, max_in_flight=64),
+)
+```
+
+This is an adapter integration sketch, not an implementation of a distributed
+module. Declared phase methods accept the task context as a keyword argument:
+`forward(input, weights, version, *, context)` and
+`backward(record, output_gradient, weights, gradients, *, context)`. The adapter
+uses that context to retain temporary storage and register asynchronous work;
+the registered backend finalizer completes the declared native protocol. An
+ordinary `FunctionalBlock` does not acquire a communication implementation by
+attaching metadata to it. Use an adapter with these explicit phase methods.
+
+The registry is a mapping from every world rank to its full ordered tuple of
+`BlockPlan` values. The engine verifies its local invocation metadata against
+that registry. The planner matches group participants, invocation identities,
+phase contracts and call order. Backward signatures include the activation
+policy, so a participant cannot silently omit another participant's replay.
+Pure local blocks may use different policies on different ranks. A recompute
+block with forward communication must declare its replay in the whole backward
+contract over the same participant group. Each atomic phase has one participant
+group; an adapter spanning several native contexts must expose one
+self-contained protocol over a group containing all of its participants.
+
+Group names resolve through `ParallelMesh.extra_groups` and the existing process
+group registry. Their names and kinds are application-defined; they do not add
+TP, CP, SP, expert routing or another module-parallel algorithm. The global
+parameter registry comes from the bucket layout or an explicit `PipelineConfig`,
+including when PP degree is one. The scheduling policy is explicit and must
+match the executor's capacities and in-flight limit. Joint validation includes
+the actual lowered weight, activation, retirement and resource dependencies.
+
+The first distributed `train_step` uses its existing world-sized Gloo setup
+exchange to report local compilation failures, validate registered backend
+protocols and execution ownership, and check executor policy compatibility
+before numerical tasks launch. All ranks must enter that exchange with a valid
+control group. Failures during engine construction or earlier application setup
+still require caller-coordinated error handling.
+
+Hidden collectives remain unsupported. A declaration is an adapter obligation,
+not inspection of Python/native code or proof of a kernel's physical progress.
+Custom kernels must honor the registered protocol and whole-task completion
+semantics. Resource budgets do not reserve physical SMs or network bandwidth.
+
+Metadata-only inspection uses the same contracts through
+`InvocationDescription.communication` and `TrainingDescription.scheduling`.
+Previews report the effective phase contracts, assigned ordinals and resource
+policy without launching the adapter or allocating tensors.
 
 ## External validation
 

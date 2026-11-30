@@ -118,6 +118,133 @@ class FunctionalActivationTests(unittest.TestCase):
         record.release()
         store.release_weights(lease)
 
+    def test_stochastic_backward_consumes_current_rng_after_replay(self):
+        torch = self.torch
+
+        class StochasticGradient(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, value):
+                return value.clone()
+
+            @staticmethod
+            def backward(ctx, gradient):
+                return gradient * torch.rand_like(gradient)
+
+        class Module(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.ones(2, 2))
+
+            def forward(self, value):
+                result = StochasticGradient.apply(value * self.weight)
+                return torch.nn.functional.dropout(result, p=0.4, training=self.training)
+
+        value = torch.ones(2, 2)
+        reference = Module()
+        reference_input = value.clone().requires_grad_(True)
+        torch.manual_seed(317)
+        expected_output = reference(reference_input)
+        torch.rand(7)  # Other forward work may consume RNG before this backward.
+        before_backward = torch.get_rng_state().clone()
+        expected_weight, expected_input = torch.autograd.grad(
+            expected_output, (reference.weight, reference_input), torch.ones_like(expected_output),
+        )
+        expected_rng = torch.get_rng_state().clone()
+        self.assertFalse(torch.equal(before_backward, expected_rng))
+        for policy in ("recompute", "retain"):
+            with self.subTest(policy=policy):
+                store, block = self.setup_block(Module(), policy, self.Residency.STREAMED)
+                lease = self.lease(store, block)
+                torch.manual_seed(317)
+                record = block.forward(value, lease, 0)
+                torch.rand(7)
+                if policy == "recompute":
+                    store.release_weights(lease)
+                    lease = self.lease(store, block)
+                actual_input = block.backward(record, torch.ones_like(record.output), lease, store)
+                torch.testing.assert_close(record.output, expected_output.detach())
+                torch.testing.assert_close(store.gradient("weight"), expected_weight)
+                torch.testing.assert_close(actual_input, expected_input)
+                self.assertTrue(torch.equal(torch.get_rng_state(), expected_rng))
+                record.release()
+                store.release_weights(lease)
+
+    def test_saved_input_mutation_is_rejected_without_copying_input(self):
+        torch = self.torch
+        for policy in ("recompute", "retain"):
+            with self.subTest(policy=policy):
+                store, block = self.setup_block(torch.nn.Linear(2, 2), policy, self.Residency.RESIDENT)
+                lease = self.lease(store, block)
+                value = torch.ones(2, 2)
+                record = block.forward(value, lease, 0)
+                self.assertEqual(record.input.data_ptr(), value.data_ptr())
+                with torch.no_grad():
+                    value.add_(1)
+                with self.assertRaisesRegex(RuntimeError, "modified in place between forward and backward"):
+                    block.backward(record, torch.ones_like(record.output), lease, store)
+                self.assertFalse(record.consumed)
+
+    def test_mutation_during_original_forward_is_rejected_for_both_policies(self):
+        torch = self.torch
+
+        class MutatingModule(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.ones(2, 2))
+
+            def forward(self, value):
+                with torch.no_grad():
+                    value.add_(1)
+                return value * self.weight
+
+        for policy in ("recompute", "retain"):
+            with self.subTest(policy=policy):
+                store, block = self.setup_block(MutatingModule(), policy, self.Residency.STREAMED)
+                lease = self.lease(store, block)
+                with self.assertRaisesRegex(RuntimeError, "modified in place during forward"):
+                    block.forward(torch.ones(2, 2), lease, 0)
+
+    def test_mutation_only_during_replay_is_rejected(self):
+        torch = self.torch
+
+        class MutatingReplay(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.ones(2, 2))
+
+            def forward(self, value):
+                if torch.is_grad_enabled():
+                    with torch.no_grad():
+                        value.add_(1)
+                return value * self.weight
+
+        store, block = self.setup_block(MutatingReplay(), "recompute", self.Residency.STREAMED)
+        lease = self.lease(store, block)
+        record = block.forward(torch.ones(2, 2), lease, 0)
+        with self.assertRaisesRegex(RuntimeError, "modified in place during recomputation"):
+            block.backward(record, torch.ones_like(record.output), lease, store)
+        self.assertFalse(record.consumed)
+
+    def test_training_rejects_inference_tensors_and_inference_mode(self):
+        torch = self.torch
+        with torch.inference_mode():
+            inference_input = torch.ones(2, 2)
+        for policy in ("recompute", "retain"):
+            with self.subTest(policy=policy):
+                store, block = self.setup_block(torch.nn.Linear(2, 2), policy, self.Residency.RESIDENT)
+                lease = self.lease(store, block)
+                with self.assertRaisesRegex(RuntimeError, "input version tracking"):
+                    block.forward(inference_input, lease, 0)
+                value = torch.ones(2, 2)
+                with torch.inference_mode(), self.assertRaisesRegex(RuntimeError, "under inference_mode"):
+                    block.forward(value, lease, 0)
+                record = block.forward(value, lease, 0)
+                with torch.inference_mode(), self.assertRaisesRegex(RuntimeError, "under inference_mode"):
+                    block.backward(record, torch.ones_like(record.output), lease, store)
+                block.backward(record, torch.ones_like(record.output), lease, store)
+                record.release()
+                store.release_weights(lease)
+
     def test_retain_rejects_replacement_or_released_forward_lease(self):
         torch = self.torch
         store, block = self.setup_block(torch.nn.Linear(2, 2), "retain", self.Residency.STREAMED)

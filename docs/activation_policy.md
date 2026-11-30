@@ -30,8 +30,12 @@ construct separate block adapters sharing the same parameter keys.
 
 Recompute forward runs without an autograd graph, saving block inputs/outputs
 and default CPU/CUDA RNG state. Backward reloads the same parameter version,
-replays the forward and differentiates that graph. RNG replay restores the
-caller's RNG state afterward.
+replays the forward and differentiates that graph. RNG isolation covers only
+the replayed forward. Its exit restores the caller's current RNG state before
+the actual backward, so a custom backward that samples the default generators
+advances them normally. Default CPU and the input CUDA device's generators are
+covered; Python/NumPy, explicit generators, other devices and kernel-owned RNG
+need an explicit adapter contract.
 
 Retain forward builds an autograd graph with unique injected parameter leaves
 and a detached input leaf. Its public output is detached so the training engine
@@ -45,6 +49,22 @@ contributions and protect escaping weight aliases. Modules must remain pure and
 buffer-free. Retain uses the original forward's stochastic results and does not
 capture or replay RNG. This interface does not implement activation offload,
 selective operator recomputation or arbitrary stateful module semantics.
+
+Saved inputs share storage instead of making a defensive copy. Version-counter
+checks reject ordinary in-place input changes during forward, between forward
+and backward, and during replay/backward. Inference tensors without version
+counters and training under inference mode are rejected. These checks do not
+inspect data or detect native writes that bypass PyTorch version tracking;
+input/parameter mutation, persistent Python state changes and replay-dependent
+mathematical behavior remain adapter contract violations. Tensor dtypes and
+casts remain explicit; this feature does not enable autocast.
+
+Communicating adapters declare `Invocation.communication` for their whole
+forward and backward phases. For recompute, the backward contract covers replay
+as well as differentiation; its signature includes the activation policy.
+The joint planner checks matching participants and phase sequences before
+execution. A fused replay-plus-backward kernel can remain one task. See
+[block communication contracts](fused_operations.md#block-communication-in-training-plans).
 
 ## Weight lifetime and prefetch safety
 
@@ -130,4 +150,5 @@ or a stage-major list of `pp * blocks-per-stage` entries. Defaults remain
 Source checks and review are the only validation performed for this change.
 Added definitions cover graph liveness at prefetch depth one, PP live windows,
 shared caches, arena publication fences, budget admission, RNG/lease behavior,
-and serial numerical comparisons. No project code, test or example was executed.
+input mutation, stochastic backward and serial numerical comparisons. No
+project code, test or example was executed.

@@ -6,7 +6,7 @@ parameter replica collectives, then projects one topological order onto ranks.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import math
 import re
 from types import MappingProxyType
@@ -15,6 +15,7 @@ from typing import Mapping, Protocol, Sequence
 from ..core.communication import CommunicationCall, ParallelMesh, validate_manifests
 from ..core.parameters import ParameterPlacement
 from ..core.layout import BucketLayout, ParameterRegion
+from ..core.blocks import BlockPlan
 from ..compiler.validation import deterministic_topological_order as _topological
 
 
@@ -40,10 +41,51 @@ class JointCommunicationPlan:
     global_dependencies: Mapping[str, tuple[str, ...]]
     global_order: tuple[str, ...]
     communication_nodes: tuple[str, ...]
+    block_orders: Mapping[tuple[int, int, str, str], int] = field(default_factory=dict)
 
     @property
     def commit_order(self) -> int:
         return self.update_orders["commit"]
+
+
+def normalize_block_plans(
+    mesh: ParallelMesh, block_plans: Mapping[int, Sequence[BlockPlan]],
+) -> Mapping[int, tuple[BlockPlan, ...]]:
+    """Freeze the complete rank registry and match every declared participant.
+
+    Invocation IDs identify the same communication site within its group. Pure
+    blocks and rank-local resource demands may differ; actual phase protocols
+    must match. The backward signature includes the activation replay policy.
+    """
+    if (not isinstance(block_plans, Mapping) or set(block_plans) != set(range(mesh.world_size))
+            or any(isinstance(rank, bool) or not isinstance(rank, int) for rank in block_plans)):
+        raise ValueError("Block plans must describe every global rank exactly once")
+    groups = {group.name: group for group in mesh.groups()}
+    result: dict[int, tuple[BlockPlan, ...]] = {}
+    sites: dict[tuple[str, str, str], dict[int, object]] = {}
+    for rank in range(mesh.world_size):
+        plans = tuple(block_plans[rank])
+        if not plans or any(not isinstance(plan, BlockPlan) for plan in plans):
+            raise ValueError("Each rank needs a nonempty ordered sequence of BlockPlan values")
+        if len({plan.id for plan in plans}) != len(plans):
+            raise ValueError("Block plan ids must be unique on each rank")
+        result[rank] = plans
+        for plan in plans:
+            for phase in ("forward", "backward"):
+                contract = plan.contract(phase)
+                if contract is None:
+                    continue
+                group = groups.get(contract.group)
+                if group is None or rank not in group.ranks:
+                    raise ValueError(f"Block {plan.id!r} uses an unknown group or a nonparticipant rank")
+                sites.setdefault((contract.group, plan.id, phase), {})[rank] = contract
+    for (group, invocation, phase), participants in sites.items():
+        if set(participants) != set(groups[group].ranks):
+            raise ValueError(f"Block {invocation!r} {phase} is missing a participant of {group!r}")
+        reference = next(iter(participants.values()))
+        if any(contract != reference for contract in participants.values()):
+            raise ValueError(f"Block {invocation!r} {phase} protocol or replay policy differs across participants")
+    return MappingProxyType(result)
 
 
 def plan_joint_communication(
@@ -54,6 +96,7 @@ def plan_joint_communication(
     parameter_order: Sequence[str],
     statistics: bool = True,
     buckets: Sequence[BucketLayout] | None = None,
+    block_plans: Mapping[int, Sequence[BlockPlan]] | None = None,
 ) -> JointCommunicationPlan:
     """Interleave stage-ready reductions with the PP drain without a global barrier.
 
@@ -76,10 +119,14 @@ def plan_joint_communication(
 
     The input pipeline must be built with ``synchronize_step=False``. The
     integrated optimizer statistics and final commit fence replace that fence.
+    Optional block plans insert whole forward/backward protocols into their
+    stage operation, including replay inside the backward contract. They do not
+    split a fused kernel or introduce inferred communication calls.
     """
     _integer(microbatches, "microbatches", positive=True)
     if not isinstance(statistics, bool):
         raise TypeError("statistics must be a bool")
+    blocks = None if block_plans is None else normalize_block_plans(mesh, block_plans)
     registry = {placement.key: placement for placement in placements}
     if len(registry) != len(placements):
         raise ValueError("Parameter placement keys must be globally unique")
@@ -159,6 +206,32 @@ def plan_joint_communication(
     if seen_pp_orders != set(pp_nodes):
         raise ValueError("Pipeline transfer ordinals do not match its global logical graph")
 
+    block_nodes: dict[tuple[int, int, str, str], str] = {}
+    block_contracts = {}
+    if blocks is not None:
+        for rank, plans in blocks.items():
+            replica, stage, local = mesh.coordinates(rank)
+            for microbatch in range(microbatches):
+                for phase in ("forward", "backward"):
+                    stage_node = lane_node(replica, local, f"pipeline.stage{stage}.mb{microbatch}.{phase}")
+                    previous = dependencies[stage_node]
+                    sequence = plans if phase == "forward" else tuple(reversed(plans))
+                    for plan in sequence:
+                        contract = plan.contract(phase)
+                        if contract is None:
+                            continue
+                        # A shared node joins every participant's input and
+                        # stage-order dependencies. Reversed per-rank protocol
+                        # order therefore becomes a visible dependency cycle.
+                        node = f"block/{(contract.group, plan.id, microbatch, phase)!r}"
+                        dependencies[node] = tuple(dict.fromkeys((*dependencies.get(node, ()), *previous)))
+                        if node not in block_contracts:
+                            priority[node] = (0, len(pp_nodes) + len(block_contracts))
+                            block_contracts[node] = contract
+                        block_nodes[rank, microbatch, plan.id, phase] = node
+                        previous = (node,)
+                    dependencies[stage_node] = previous
+
     def last_backward(rank: int) -> str:
         replica, stage, local = mesh.coordinates(rank)
         logical_id = f"pipeline.stage{stage}.mb{microbatches - 1}.backward"
@@ -204,15 +277,21 @@ def plan_joint_communication(
     update_nodes["commit"] = "commit"
 
     order = _topological(dependencies, priority)
-    comm_set = set(pp_nodes.values()) | set(update_nodes.values())
+    comm_set = set(pp_nodes.values()) | set(update_nodes.values()) | set(block_contracts)
     communication = tuple(node for node in order if node in comm_set)
     assigned = {node: index for index, node in enumerate(communication)}
     pp_orders = {old: assigned[node] for old, node in pp_nodes.items()}
     update_orders = {token: assigned[node] for token, node in update_nodes.items()}
+    block_orders = {site: assigned[node] for site, node in block_nodes.items()}
     manifests = {
         rank: [replace(call, order=pp_orders[call.order]) for call in calls]
         for rank, calls in pipeline_plan.manifests.items()
     }
+    for (rank, _, _, _), node in block_nodes.items():
+        contract = block_contracts[node]
+        manifests[rank].append(CommunicationCall(
+            assigned[node], contract.group, "fused", (), "fused", fused=contract,
+        ))
     for bucket in buckets:
         key = bucket.id
         group = groups[bucket.group]
@@ -234,5 +313,5 @@ def plan_joint_communication(
     validate_manifests(mesh.groups(), frozen_manifests)
     return JointCommunicationPlan(
         MappingProxyType(pp_orders), MappingProxyType(update_orders), MappingProxyType(frozen_manifests),
-        MappingProxyType(dependencies), order, communication,
+        MappingProxyType(dependencies), order, communication, MappingProxyType(block_orders),
     )

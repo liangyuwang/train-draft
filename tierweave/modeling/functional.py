@@ -27,6 +27,7 @@ class ForwardRecord:
     graph_output: Any = None
     parameters: dict[str, Any] | None = None
     weight_lease: WeightView | None = None
+    input_version: int | None = None
 
     def release(self) -> None:
         """CPU cleanup task after backward completion and output consumption."""
@@ -48,6 +49,8 @@ class FunctionalBlock:
     ParameterStore key. Shared aliases must map to the same key. Modules must
     not mutate parameters, inputs, Python state, or use external RNG generators.
     The default CPU/CUDA generators and ordinary dropout are replayed exactly.
+    Input mutation checks use tensor version counters without copying storage;
+    raw writes bypassing those counters remain outside this contract.
     ``recompute`` is the default; ``retain`` differentiates the original graph
     and requires the forward weight lease to remain valid through backward.
     CUDA actions are submitted from one host thread by the backend.
@@ -109,13 +112,29 @@ class FunctionalBlock:
                 return value.clone()
         return value
 
+    @staticmethod
+    def _input_version(input: Any) -> int:
+        try:
+            return input._version
+        except RuntimeError as error:
+            raise RuntimeError(
+                "FunctionalBlock requires input version tracking; inference tensors are unsupported"
+            ) from error
+
+    def _check_input(self, input: Any, version: int | None, phase: str) -> None:
+        if self._input_version(input) != version:
+            raise RuntimeError(f"Block input was modified in place {phase}")
+
     def forward(self, input: Any, lease: WeightView, version: int) -> ForwardRecord:
         import torch
 
         if not isinstance(input, torch.Tensor):
             raise TypeError("FunctionalBlock expects one Tensor input")
+        if torch.is_inference_mode_enabled():
+            raise RuntimeError("FunctionalBlock training cannot run under inference_mode")
         if lease.version != version:
             raise RuntimeError("Forward weight version mismatch")
+        input_version = self._input_version(input)
         retain = self.activation_policy == "retain"
         parameters, unique = self._parameters(lease, grad=retain)
         cpu_rng = torch.get_rng_state() if not retain else None
@@ -129,6 +148,7 @@ class FunctionalBlock:
             output = torch.func.functional_call(
                 self.module, parameters, (graph_input if retain else input,), tie_weights=True, strict=True
             )
+        self._check_input(graph_input, input_version, "during forward")
         if not isinstance(output, torch.Tensor):
             raise TypeError("FunctionalBlock expects one Tensor output")
         visible_output = self._preserve_weight_alias(output.detach(), lease)
@@ -136,6 +156,7 @@ class FunctionalBlock:
             graph_input, visible_output.detach(), version, cpu_rng, cuda_rng, training,
             activation_policy=self.activation_policy, graph_output=output if retain else None,
             parameters=unique if retain else None, weight_lease=lease if retain else None,
+            input_version=input_version,
         )
 
     def backward(
@@ -152,6 +173,8 @@ class FunctionalBlock:
         """
         import torch
 
+        if torch.is_inference_mode_enabled():
+            raise RuntimeError("FunctionalBlock training cannot run under inference_mode")
         if record.consumed:
             raise RuntimeError("A forward invocation can be differentiated only once")
         if record.activation_policy != self.activation_policy:
@@ -165,6 +188,7 @@ class FunctionalBlock:
         for key in self.parameter_keys:
             if store.parameter_version(key) != record.version:
                 raise RuntimeError(f"Parameter {key} was updated before all backward uses completed")
+        self._check_input(record.input, record.input_version, "between forward and backward")
         retain = self.activation_policy == "retain"
         if retain:
             if record.weight_lease is not lease or record.parameters is None or record.graph_output is None:
@@ -192,7 +216,8 @@ class FunctionalBlock:
             gradients = differentiate(record.graph_output)
         else:
             devices = [input.device.index] if input.device.type == "cuda" else []
-            # Replay restores the caller's RNG after forward and backward.
+            # Only replay is invisible to the caller's RNG. A custom backward
+            # may sample randomness and must consume the current state normally.
             with torch.random.fork_rng(devices=devices), torch.enable_grad():
                 torch.set_rng_state(record.cpu_rng)
                 if record.cuda_rng is not None:
@@ -200,7 +225,9 @@ class FunctionalBlock:
                 output = torch.func.functional_call(
                     self.module, parameters, (input,), tie_weights=True, strict=True
                 )
-                gradients = differentiate(output)
+                self._check_input(input, record.input_version, "during recomputation")
+            gradients = differentiate(output)
+        self._check_input(input, record.input_version, "during backward")
         for key, gradient in zip(unique, gradients):
             store.accumulate(key, gradient)
         record.consumed = True
