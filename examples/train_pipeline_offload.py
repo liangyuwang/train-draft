@@ -22,6 +22,8 @@ def _arguments() -> argparse.Namespace:
     parser.add_argument("--residency", default="mixed",
                         help="resident, streamed, mixed, or a comma-separated policy for each stage")
     parser.add_argument("--blocks-per-stage", type=int, default=2)
+    parser.add_argument("--activation-policy", default="recompute",
+                        help="recompute, retain, or one comma-separated entry per block in stage-major order")
     parser.add_argument("--widths", help="Comma-separated input width followed by each stage output width")
     parser.add_argument("--global-batch-size", type=int, default=64)
     parser.add_argument("--microbatches", type=int, default=4)
@@ -57,6 +59,13 @@ def _arguments() -> argparse.Namespace:
     if len(policies) != args.pp or any(value not in {"resident", "streamed", "mixed"} for value in policies):
         parser.error("Residency must be one valid policy or exactly one valid policy per stage")
     args.stage_policies = policies
+    activation_policies = tuple(value.strip() for value in args.activation_policy.split(","))
+    if len(activation_policies) == 1:
+        activation_policies *= args.pp * args.blocks_per_stage
+    if (len(activation_policies) != args.pp * args.blocks_per_stage
+            or any(value not in {"recompute", "retain"} for value in activation_policies)):
+        parser.error("Activation policy must be one policy or pp * blocks-per-stage recompute/retain entries")
+    args.activation_policies = activation_policies
     try:
         widths = tuple(int(value) for value in args.widths.split(",")) if args.widths else tuple(
             16 + 4 * stage for stage in range(args.pp + 1)
@@ -142,7 +151,8 @@ def _local_stage(torch: Any, args: argparse.Namespace, rank: int, stage: int,
             specs[key] = ParameterSpec(key, residency=residency, optimizer=optimizer, dtype=args.dtype)
             initial_values[key] = parameter.detach()
         module.to("meta")  # ParameterStore owns every numerical weight.
-        calls.append(Invocation(f"stage{stage}.block{block}", FunctionalBlock(module, names)))
+        calls.append(Invocation(f"stage{stage}.block{block}", FunctionalBlock(
+            module, names, activation_policy=args.activation_policies[stage * args.blocks_per_stage + block])))
     store = ParameterStore.from_plan(layout_plan, specs, initial_values, device=device, rank=rank,
                                      max_pinned_bytes=args.pinned_mib << 20)
     return store, tuple(calls)

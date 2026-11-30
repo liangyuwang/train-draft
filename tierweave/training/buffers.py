@@ -9,7 +9,7 @@ from ..core.layout import BucketLayout
 def buffer_slot_layouts(
     parameters: Mapping[str, tuple[int, str, str, tuple[str, ...]]],
     buckets: Sequence[BucketLayout], rank: int, prefetch_depth: int, optimizer_window: int,
-    invocation_keys: Sequence[Sequence[str]] = (),
+    invocation_keys: Sequence[Sequence[str]] = (), *, retained_keys: Sequence[str] = (),
 ) -> tuple[dict[str, tuple[dict[str, int], int]], dict[str, tuple[dict[str, int], int]]]:
     """Parameter values are (numel, compute dtype, residency, owner state names).
 
@@ -18,17 +18,29 @@ def buffer_slot_layouts(
     These are transfer buffers, excluding persistent tensors and kernel workspace.
     Publication slots conservatively cover both directions on every rank even
     when an owner or singleton path skips one or both transfers.
+    Streamed keys needed by retained autograd graphs share one step-long cache,
+    independently of the transient prefetch window and microbatch count.
     """
     for count in (prefetch_depth, optimizer_window):
         if isinstance(count, bool) or not isinstance(count, int) or count < 1:
             raise ValueError("Slot windows must be positive integers")
+    if isinstance(retained_keys, (str, bytes)):
+        raise ValueError("Retained weight keys must identify local parameters")
+    retained_keys = tuple(retained_keys)
+    if any(key not in parameters for key in retained_keys):
+        raise ValueError("Retained weight keys must identify local parameters")
+    retained = {key for key in retained_keys if parameters[key][2] == "streamed"}
+    retained_sizes: dict[str, int] = {}
+    for key in retained:
+        numel, dtype, _, _ = parameters[key]
+        retained_sizes[dtype] = retained_sizes.get(dtype, 0) + numel
     calls = tuple(tuple(dict.fromkeys(keys)) for keys in invocation_keys) or (tuple(parameters),)
     weights: dict[str, int] = {}
     for keys in calls:
         sizes: dict[str, int] = {}
         for key in keys:
             numel, dtype, residency, _ = parameters[key]
-            if residency == "streamed":
+            if residency == "streamed" and key not in retained:
                 sizes[dtype] = sizes.get(dtype, 0) + numel
         for dtype, numel in sizes.items():
             weights[dtype] = max(weights.get(dtype, 0), numel)
@@ -47,6 +59,8 @@ def buffer_slot_layouts(
         "publication_in": (publications, optimizer_window),
         "publication_out": (publications, optimizer_window),
     }
+    if retained_sizes:
+        host["retained_weights"] = (retained_sizes, 1)
     device = {name: value for name, value in host.items() if name != "publication_out"}
     device["publication"] = device.pop("publication_in")
     return host, device

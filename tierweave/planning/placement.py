@@ -63,10 +63,11 @@ class InvocationProfile:
     """One execution site; repeated sites may reference the same parameters.
 
     ``activation_bytes`` is the retained storage per outstanding microbatch
-    under the selected recompute policy. ``workspace_bytes`` excludes retained
+    under the selected activation policy. ``workspace_bytes`` excludes retained
     activations. Times include the block's measured computation and any local
     communication that cannot overlap with it. ``output_bytes`` sizes a PP
     boundary; its backward gradient is assumed the same size in this model.
+    Backward duration includes replay only when activation_policy="recompute".
     """
 
     id: str
@@ -76,10 +77,13 @@ class InvocationProfile:
     activation_bytes: int = 0
     workspace_bytes: int = 0
     output_bytes: int = 0
+    activation_policy: str = "recompute"
 
     def __post_init__(self) -> None:
         if not self.id:
             raise ValueError("Invocation id cannot be empty")
+        if self.activation_policy not in ("recompute", "retain"):
+            raise ValueError("activation_policy must be 'recompute' or 'retain'")
         if len(set(self.parameters)) != len(self.parameters):
             raise ValueError(f"Invocation {self.id!r} repeats a parameter id")
         for name in ("forward_seconds", "backward_seconds"):
@@ -149,6 +153,12 @@ class PlacementConfig:
 
 @dataclass(frozen=True)
 class StagePlacement:
+    """Modeled stage capacity and recurring traffic.
+
+    retained_weight_bytes is also the one-time cache H2D size per step;
+    h2d_bytes_per_microbatch counts only uncached recurring transfers.
+    """
+
     stage: int
     start: int
     stop: int
@@ -166,11 +176,13 @@ class StagePlacement:
     backward_seconds: float
     h2d_bytes_per_microbatch: int
     pipeline_bytes_per_microbatch: int
+    retained_weight_bytes: int = 0
 
     @property
     def peak_gpu_bytes(self) -> int:
         return (self.resident_weight_bytes + self.gradient_bytes +
-                self.streaming_buffer_bytes + self.activation_bytes + self.workspace_bytes)
+                self.streaming_buffer_bytes + self.retained_weight_bytes +
+                self.activation_bytes + self.workspace_bytes)
 
     @property
     def service_seconds(self) -> float:
@@ -256,11 +268,16 @@ def partition_pipeline(
         operations = invocations[start:stop]
         keys = tuple(sorted({key for operation in operations for key in operation.parameters}))
         streamed = {key for key in keys if config.residency.get(key, "resident") == "streamed"}
+        cached = {key for operation in operations if operation.activation_policy == "retain"
+                  for key in operation.parameters if key in streamed}
+        retained_weights = sum(parameter_map[key].weight_bytes for key in cached)
         resident_bytes = sum(parameter_map[key].weight_bytes for key in keys if key not in streamed)
         streamed_working_sets = [sum(parameter_map[key].weight_bytes for key in operation.parameters
-                                    if key in streamed) for operation in operations]
+                                    if key in streamed - cached) for operation in operations]
         stream_buffer = max(streamed_working_sets, default=0) * config.streaming_slots
-        h2d_bytes = 2 * sum(streamed_working_sets)  # F and recomputed B each load once.
+        # Recurring transfers reload uncached streamed weights for F and B.
+        # The shared retained cache loads once per step, not per microbatch.
+        h2d_bytes = 2 * sum(streamed_working_sets)
         peak_live = schedule.max_live_microbatches(stage)
         activation = peak_live * sum(operation.activation_bytes for operation in operations)
         workspace = (config.fixed_workspace_bytes +
@@ -272,12 +289,13 @@ def partition_pipeline(
         boundary_bytes = ((invocations[start - 1].output_bytes if start else 0) +
                           (operations[-1].output_bytes if stop < count else 0))
         pipeline_bytes = 2 * boundary_bytes
-        h2d_seconds = pipeline_seconds = 0.0
-        if h2d_bytes:
+        h2d_seconds = cache_seconds = pipeline_seconds = 0.0
+        if h2d_bytes or retained_weights:
             bandwidth = config.bandwidth.h2d_bytes_per_second
             if bandwidth is None:
                 raise ValueError("Streamed parameters require a measured H2D bandwidth")
             h2d_seconds = h2d_bytes / bandwidth * (1 - config.h2d_overlap_fraction)
+            cache_seconds = retained_weights / config.microbatches / bandwidth * (1 - config.h2d_overlap_fraction)
         if pipeline_bytes:
             bandwidth = config.bandwidth.pipeline_bytes_per_second
             if bandwidth is None:
@@ -290,9 +308,9 @@ def partition_pipeline(
             stream_buffer, activation, workspace,
             sum(parameter_map[key].weight_bytes for key in streamed),
             sum(parameter_map[key].optimizer_state_bytes for key in keys), peak_live,
-            sum(operation.forward_seconds for operation in operations) + transfer_half,
+            sum(operation.forward_seconds for operation in operations) + transfer_half + cache_seconds,
             sum(operation.backward_seconds for operation in operations) + transfer_half,
-            h2d_bytes, pipeline_bytes,
+            h2d_bytes, pipeline_bytes, retained_weight_bytes=retained_weights,
         )
 
     # State: (number of placed stages, consumed invocation prefix). The tuple of

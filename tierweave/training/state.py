@@ -327,7 +327,7 @@ class ParameterStore:
 
     def _slot_layouts(
         self, prefetch_depth: int, optimizer_window: int,
-        invocation_keys: Sequence[Sequence[str]],
+        invocation_keys: Sequence[Sequence[str]], *, retained_keys: Sequence[str] = (),
     ) -> tuple[dict[str, tuple[dict[str, int], int]], dict[str, tuple[dict[str, int], int]]]:
         parameters = {
             key: (entry.backing.numel(), entry.spec.dtype, entry.spec.residency.value,
@@ -335,7 +335,8 @@ class ParameterStore:
             for key, entry in self.entries.items()
         }
         return buffer_slot_layouts(parameters, tuple(self.buckets.values()), self.rank,
-                                   prefetch_depth, optimizer_window, invocation_keys)
+                                   prefetch_depth, optimizer_window, invocation_keys,
+                                   retained_keys=retained_keys)
 
     @staticmethod
     def _slot_bytes(layouts: Mapping[str, tuple[Mapping[str, int], int]]) -> int:
@@ -343,22 +344,27 @@ class ParameterStore:
 
     def required_staging_bytes(
         self, prefetch_depth: int, optimizer_window: int, *,
-        invocation_keys: Sequence[Sequence[str]] = (),
+        invocation_keys: Sequence[Sequence[str]] = (), retained_keys: Sequence[str] = (),
     ) -> int:
-        host, _ = self._slot_layouts(prefetch_depth, optimizer_window, invocation_keys)
+        host, _ = self._slot_layouts(prefetch_depth, optimizer_window, invocation_keys,
+                                   retained_keys=retained_keys)
         return self._slot_bytes(host)
 
     def configure_slots(
         self, prefetch_depth: int, optimizer_window: int, *,
-        invocation_keys: Sequence[Sequence[str]] = (),
+        invocation_keys: Sequence[Sequence[str]] = (), retained_keys: Sequence[str] = (),
     ) -> None:
         """Prewarm bounded transfer slots before execution, including CPU fallback.
 
         Persistent gradients/resident weights and optimizer kernel workspaces
         are additional device memory; these slots do not bound total GPU peak.
         """
-        host, device = self._slot_layouts(prefetch_depth, optimizer_window, invocation_keys)
-        signature = (host, device)
+        if isinstance(retained_keys, (str, bytes)):
+            raise ValueError("Retained weight keys must be a sequence of parameter keys")
+        retained_keys = tuple(dict.fromkeys(retained_keys))
+        host, device = self._slot_layouts(prefetch_depth, optimizer_window, invocation_keys,
+                                        retained_keys=retained_keys)
+        signature = (host, device, retained_keys)
         with self.lock:
             self.weights.require_drained()
             if self._slot_signature is not None:
@@ -372,6 +378,7 @@ class ParameterStore:
             self.weights.device_pool = PinnedPool(max(1, self._slot_bytes(device)), pin=False, device=self.device)
             for group, (capacities, count) in device.items():
                 self.weights.device_pool.prepare(group, capacities, count)
+            self.weights.configure_retained_weights(retained_keys)
             self.weights.slots_configured = True
             self._slot_signature = signature
 
@@ -410,6 +417,20 @@ class ParameterStore:
 
     def release_weights(self, lease: WeightLease) -> None:
         self.weights.release_weights(lease)
+
+    def stage_retained_weights(self, version: int) -> WeightStaging:
+        with self.lock:
+            for key in self.weights.retained_keys:
+                entry = self.entries[key]
+                if entry.master is not None and entry.master_version != version:
+                    raise RuntimeError("Cannot cache a weight while a new publication is pending")
+            return self.weights.stage_retained_weights(version)
+
+    def load_retained_weights(self, staging: WeightStaging, ctx: TaskContext) -> None:
+        self.weights.load_retained_weights(staging, ctx)
+
+    def release_retained_weights(self) -> None:
+        self.weights.release_retained_weights()
 
     def stage_optimizer(self, key: str) -> OptimizerStaging:
         """CPU task: stage owner states only, never authoritative master weights."""

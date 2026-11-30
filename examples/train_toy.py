@@ -8,6 +8,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--residency", choices=("resident", "streamed", "mixed"), default="mixed")
+    parser.add_argument("--activation-policy", default="recompute",
+                        help="recompute, retain, or a comma-separated policy per block")
     parser.add_argument("--dtype", choices=("float32", "bfloat16"), default="float32")
     parser.add_argument("--width", type=int, default=32)
     parser.add_argument("--depth", type=int, default=3)
@@ -24,7 +26,8 @@ def main() -> None:
     from .toy_model import loss_sum, make_batches, make_blocks
 
     store, calls = make_blocks(device=args.device, width=args.width, depth=args.depth,
-                               residency=args.residency, dtype=args.dtype)
+                               residency=args.residency, dtype=args.dtype,
+                               activation_policy=args.activation_policy)
     with TorchBackend(args.device) as backend:
         engine = TrainingEngine(store, calls, Executor(backend),
                                 config=EngineConfig(max_grad_norm=1.0))

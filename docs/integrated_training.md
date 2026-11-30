@@ -65,7 +65,10 @@ placement is validated and scheduled; automatic model partition search is a
 separate planning concern.
 
 `FunctionalBlock` adapts pure, buffer-free, single-input/single-output Tensor
-modules and recomputes their forward pass during backward. The module is a
+modules with per-block `recompute` or `retain` policies. The default recomputes
+forward during backward; retain consumes the saved graph with a protected weight
+lease. See [activation policy](activation_policy.md) for memory admission and
+streamed-cache behavior. The module is a
 blueprint. `ParameterStore` composes runtime `WeightStore` storage with training
 gradients and owner state. The adapter receives a core `WeightView` and uses the
 `GradientSink` protocol for version checks and accumulation; it does not import

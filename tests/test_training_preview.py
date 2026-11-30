@@ -136,10 +136,60 @@ class TrainingPreviewTests(unittest.TestCase):
             "engine.optimizer_window": 2,
             "engine.check_finite": False,
             "engine.max_grad_norm": 0.5,
+            "engine.max_retained_bytes": None,
             "runtime.max_pinned_bytes": 8192,
         })
         changed = compile_training_preview(model, config=replace(config, prefetch_depth=2), max_pinned_bytes=8192)
         self.assertNotEqual(first.plan_id, changed.plan_id)
+
+    def test_per_block_policy_reports_cache_and_saved_state_budget(self):
+        model = description(1)
+        model = replace(model, ranks=tuple(replace(rank, invocations=(
+            replace(rank.invocations[0], activation_policy="retain", activation_bytes=128),
+            replace(rank.invocations[1], activation_bytes=64),
+        )) for rank in model.ranks))
+        original_import = builtins.__import__
+
+        def no_torch(name, *args, **kwargs):
+            if name == "torch" or name.startswith("torch."):
+                raise AssertionError("Policy preview must not allocate tensors")
+            return original_import(name, *args, **kwargs)
+
+        with patch("builtins.__import__", no_torch):
+            payload = compile_training_preview(model, config=EngineConfig(max_retained_bytes=224)).to_dict()
+        for resource in payload["metadata"]["resources"]:
+            memory = resource["retained_memory"]
+            self.assertEqual(memory["retained_weight_bytes"], 32)
+            self.assertEqual(memory["saved_activation_bytes"], 192)
+            self.assertEqual(memory["required_retained_bytes"], 224)
+            self.assertEqual(resource["transfer_slots"]["device"]["retained_weights"]["count"], 1)
+            self.assertNotIn("saved_activations", resource["unknown_bytes"])
+        for rank in payload["ranks"]:
+            ids = {task["id"] for task in rank["tasks"]}
+            self.assertIn("step0/retained_weights/load", ids)
+            self.assertNotIn("step0/mb0/b0/load", ids)
+            self.assertIn("step0/mb0/b1/load", ids)
+        with self.assertRaisesRegex(ValueError, "[Rr]etained"):
+            compile_training_preview(model, config=EngineConfig(max_retained_bytes=223))
+
+    def test_unknown_saved_state_is_explicit_and_cannot_pass_a_budget(self):
+        model = description(1)
+        model = replace(model, ranks=tuple(replace(rank, invocations=tuple(
+            replace(call, activation_policy="retain") for call in rank.invocations
+        )) for rank in model.ranks))
+        payload = compile_training_preview(model).to_dict()
+        for resource in payload["metadata"]["resources"]:
+            self.assertIsNone(resource["retained_memory"]["saved_activation_bytes"])
+            self.assertIsNone(resource["retained_memory"]["required_retained_bytes"])
+            self.assertIn("saved_activations", resource["unknown_bytes"])
+        with self.assertRaisesRegex(ValueError, "activation_bytes"):
+            compile_training_preview(model, config=EngineConfig(max_retained_bytes=1024))
+
+    def test_activation_metadata_rejects_invalid_policies_and_byte_bounds(self):
+        for keywords in ({"activation_policy": "automatic"}, {"activation_bytes": -1},
+                         {"activation_bytes": True}, {"activation_bytes": 1.5}):
+            with self.subTest(keywords=keywords), self.assertRaises(ValueError):
+                InvocationDescription("bad", ("weight",), **keywords)
 
     def test_replica_membership_selects_dense_and_local_expert_keys(self):
         mesh = ParallelMesh(4, 2, 2)

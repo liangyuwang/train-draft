@@ -66,10 +66,16 @@ class InvocationDescription:
     parameter_keys: tuple[str, ...]
     forward_seconds: float = 0.0
     backward_seconds: float = 0.0
+    activation_policy: str = "recompute"
+    activation_bytes: int | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.id, str) or not self.id:
             raise ValueError("Invocation id must be a nonempty string")
+        if self.activation_policy not in ("recompute", "retain"):
+            raise ValueError("activation_policy must be 'recompute' or 'retain'")
+        if self.activation_bytes is not None:
+            _integer(self.activation_bytes, "activation_bytes")
         keys = _tuple(self.parameter_keys, "parameter_keys")
         if any(not isinstance(key, str) or not key for key in keys):
             raise ValueError("Parameter keys must be nonempty strings")
@@ -250,6 +256,7 @@ class _StoreMetadata:
 @dataclass(frozen=True)
 class _BlockMetadata:
     parameter_keys: tuple[str, ...]
+    activation_policy: str = "recompute"
 
     def forward(self, *args: Any, **kwargs: Any) -> Any:
         raise RuntimeError("Metadata-only preview blocks cannot execute")
@@ -301,6 +308,7 @@ def _describe_store(description: TrainingDescription, rank: int, budget: int) ->
 def _resource_metadata(
     store: _StoreMetadata, required_staging_bytes: int,
     slot_layouts: tuple[dict[str, Any], dict[str, Any]],
+    retained_memory: Mapping[str, Any],
 ) -> dict[str, Any]:
     backing = sum(entry.backing.nbytes for entry in store.entries.values())
     masters = sum(entry.master.nbytes for entry in store.entries.values() if entry.master is not None)
@@ -329,6 +337,7 @@ def _resource_metadata(
         "resident_compute_weight_bytes": resident,
         "compute_gradient_bytes": gradients,
         "known_persistent_compute_bytes": resident + gradients,
+        "retained_memory": dict(retained_memory),
         "pinned_staging_budget_bytes": store.pool.capacity_bytes,
         "compiler_required_staging_bytes": required_staging_bytes,
         "reserved_device_transfer_slot_bytes": buffer_slot_bytes(slot_layouts[1]),
@@ -344,10 +353,10 @@ def _resource_metadata(
             "owner_publication_d2h": "omitted; owner CPU backing is authoritative",
             "replica_publication_d2h": "required for pageable CPU backing",
             "resident_publication_h2d": "required to refresh resident compute weights",
-            "streamed_weight_h2d": "required per bounded invocation working set",
+            "streamed_weight_h2d": "retain-block keys load once per step into a shared cache; other keys load per bounded invocation working set",
         },
         "unknown_bytes": {
-            "saved_activations": None,
+            **({"saved_activations": None} if retained_memory["saved_activation_bytes"] is None else {}),
             "input_target_staging": None,
             "parameter_transfer_temporaries": None,
             "recomputation_workspace": None,
@@ -385,8 +394,9 @@ def compile_training_preview(
         # process-group handle, communicator warmup or distributed I/O occurs.
         groups = ProcessGroups(mesh, rank.rank, {group.name: None for group in mesh.groups()},
                                "nccl" if description.device_type == "cuda" else "gloo")
-        invocations = tuple(Invocation(call.id, _BlockMetadata(call.parameter_keys),
-                                       call.forward_seconds, call.backward_seconds) for call in rank.invocations)
+        invocations = tuple(Invocation(call.id, _BlockMetadata(call.parameter_keys, call.activation_policy),
+                                       call.forward_seconds, call.backward_seconds,
+                                       activation_bytes=call.activation_bytes) for call in rank.invocations)
         engine = TrainingEngine(store, invocations, _NoExecution(), config=config,
             communicator=Communicator(groups), pipeline=pipeline, parameter_order=description.parameter_order)
         stage = mesh.coordinates(rank.rank)[1]
@@ -398,12 +408,14 @@ def compile_training_preview(
         compiled = engine.compile_step(batches, _loss_metadata if stage == mesh.pp_degree - 1 else None,
                                        capture_external_stream=False)
         graphs[rank.rank], manifests[rank.rank] = compiled.graph, compiled.manifest
-        resources.append(_resource_metadata(store, engine.required_staging_bytes(), engine.slot_layouts()))
+        resources.append(_resource_metadata(store, engine.required_staging_bytes(), engine.slot_layouts(),
+                                            engine.retained_memory(description.microbatches)))
     configuration = {
         "engine.prefetch_depth": config.prefetch_depth,
         "engine.optimizer_window": config.optimizer_window,
         "engine.check_finite": config.check_finite,
         "engine.max_grad_norm": config.max_grad_norm,
+        "engine.max_retained_bytes": config.max_retained_bytes,
         "runtime.max_pinned_bytes": max_pinned_bytes,
     }
     metadata = {

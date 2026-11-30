@@ -91,6 +91,11 @@ skip their use. The same pure sizing helper serves runtime admission and plan
 previews. Persistent tensors, activations, input/target staging, statistics and
 kernel temporaries are outside this transfer-slot budget.
 
+With per-block `retain`, streamed keys used by saved graphs have a separate
+deduplicated cache slot loaded once per step. Their long-lived readers do not
+occupy the transient prefetch window. See [activation policies](activation_policy.md)
+for saved-state admission, cache accounting and shared-arena publication fences.
+
 ## Step and publication semantics
 
 Every bucket waits for all member parameters' final gradient contributions,

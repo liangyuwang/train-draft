@@ -17,14 +17,16 @@ class FunctionalStageLowerer:
 
     Inputs and targets are supplied only where consumed: first-stage inputs,
     last-stage targets. Intermediate ranks may supply microbatch placeholders.
-    Every block has a separate stage/load/compute/release path, irrespective of
-    whether its parameters are resident, streamed or a mixture.
+    Recomputed blocks use temporary weight windows. Retained graphs keep their
+    weight leases through backward; their streamed keys use a separate shared
+    step cache, so saved graphs cannot hold up the prefetch window.
     """
 
     def __init__(
         self, store: ParameterStore, invocations: Sequence[Invocation], batches: Sequence[Any],
         *, version: int, prefetch_depth: int, loss_fn: Callable[[Any, Any], Any] | None,
         loss_scale: float = 1.0, prefix: str | None = None, capture_external_stream: bool = True,
+        retained_keys: Sequence[str] = (),
     ) -> None:
         if prefetch_depth < 1:
             raise ValueError("Prefetch depth must be positive")
@@ -38,11 +40,13 @@ class FunctionalStageLowerer:
         self.loss_fn = loss_fn
         self.loss_scale = loss_scale
         self.capture_external_stream = capture_external_stream
+        self.retained_keys = tuple(dict.fromkeys(retained_keys))
         self.prefix = prefix or f"step{version}"
         self.begin_id = f"{self.prefix}/begin"
         self.graph: TaskGraph | None = None
         self.last_backward: dict[str, str] = {}
         self.reader_releases: dict[str, list[str]] = {key: [] for key in store.entries}
+        self.retained_reader_releases: list[str] = []
         self.cleanup: list[str] = []
         self.loss_copies: list[str] = []
         self.first_forward_ids: dict[int, str] = {}
@@ -51,6 +55,9 @@ class FunctionalStageLowerer:
         self._targets: dict[int, str] = {}
         self._operation_releases: list[str] = []
         self._microbatch_cleanup: dict[int, list[str]] = {}
+        self._retained_leases: dict[tuple[int, int], str] = {}
+        self._retained_load: str | None = None
+        self._retained_input_release: str | None = None
 
     def _add(
         self, name: str, lane: Lane, action: Callable[[TaskContext], Any],
@@ -84,6 +91,14 @@ class FunctionalStageLowerer:
             self.store.begin_step(self.version)
 
         self._add(self.begin_id, Lane.COMPUTE, begin, public=True)
+        if self.retained_keys:
+            staged = self._add("retained_weights/stage", Lane.CPU,
+                               lambda ctx: self.store.stage_retained_weights(self.version), (self.begin_id,))
+            self._retained_load = self._add("retained_weights/load", Lane.H2D,
+                lambda ctx: self.store.load_retained_weights(ctx.get(staged), ctx), (staged,))
+            self._retained_input_release = self._add("retained_weights/input_release", Lane.CPU,
+                lambda ctx: ctx.get(staged).release(), (staged, self._retained_load), priority=20)
+            self.cleanup.append(self._retained_input_release)
 
     def _copy_payload(
         self, name: str, payload: Any, dependencies: Sequence[str], *, output_id: str | None = None,
@@ -125,8 +140,22 @@ class FunctionalStageLowerer:
         staged = self._add(f"{name}/stage", Lane.CPU,
                            lambda ctx: self.store.stage_weights(keys, self.version), dependencies)
         loaded = self._add(f"{name}/load", Lane.H2D,
-                           lambda ctx: self.store.load_weights(ctx.get(staged), ctx), (staged,))
+                           lambda ctx: self.store.load_weights(ctx.get(staged), ctx),
+                           (staged, *((self._retained_load,) if any(key in self.retained_keys for key in keys) else ())))
         return staged, loaded
+
+    def _release_staging(self, name: str, microbatch: int, staged: str, loaded: str, computed: str) -> str:
+        """Retire a retain forward's transfer window, without ending its reader.
+
+        All its weights are resident or in the separate step cache. No transient
+        device-weight slot survives this forward operation.
+        """
+        released = self._add(f"{name}/input_release", Lane.CPU,
+                             lambda ctx: ctx.get(staged).release(), (staged, loaded, computed), priority=20)
+        self._operation_releases.append(released)
+        self.cleanup.append(released)
+        self._microbatch_cleanup.setdefault(microbatch, []).append(released)
+        return released
 
     def _release(
         self, name: str, microbatch: int, keys: tuple[str, ...], staged: str, loaded: str, computed: str,
@@ -170,7 +199,11 @@ class FunctionalStageLowerer:
             deps = (loaded, source, *(dependencies if index == 0 else ()))
             computed = self._add(name, Lane.COMPUTE, forward, deps, seconds=call.forward_seconds)
             records.append(computed)
-            self._release(name, microbatch, call.block.parameter_keys, staged, loaded, computed)
+            if call.activation_policy == "retain":
+                self._retained_leases[microbatch, index] = loaded
+                self._release_staging(name, microbatch, staged, loaded, computed)
+            else:
+                self._release(name, microbatch, call.block.parameter_keys, staged, loaded, computed)
         self._records[microbatch] = records
         self.first_forward_ids[microbatch] = records[0]
         self._add(task_id, Lane.COMPUTE, lambda ctx: ctx.get(records[-1]).output,
@@ -219,7 +252,11 @@ class FunctionalStageLowerer:
         for index in reversed(range(len(self.invocations))):
             call = self.invocations[index]
             name = f"mb{microbatch}/b{index}"
-            staged, loaded = self._weights(name, call.block.parameter_keys)
+            retained = call.activation_policy == "retain"
+            if retained:
+                loaded = self._retained_leases[microbatch, index]
+            else:
+                staged, loaded = self._weights(name, call.block.parameter_keys)
             record = self._records[microbatch][index]
 
             def backward(ctx: TaskContext, block=call.block, rid=record, load=loaded, grad=upstream) -> Any:
@@ -231,14 +268,29 @@ class FunctionalStageLowerer:
             upstream = computed
             for key in call.block.parameter_keys:
                 self.last_backward[key] = computed
-            self._release(name, microbatch, call.block.parameter_keys, staged, loaded, computed)
             released = self._add(f"{name}/record_release", Lane.CPU,
                                  lambda ctx, rid=record: ctx.get(rid).release(), (record, computed), priority=20)
             self.cleanup.append(released)
             self._microbatch_cleanup[microbatch].append(released)
+            if retained:
+                reader_release = self._add(f"{name}/release", Lane.CPU,
+                    lambda ctx, load=loaded: self.store.release_weights(ctx.get(load)),
+                    (loaded, computed, released), priority=20)
+                self.cleanup.append(reader_release)
+                self._microbatch_cleanup[microbatch].append(reader_release)
+                self.retained_reader_releases.append(reader_release)
+                for key in call.block.parameter_keys:
+                    self.reader_releases[key].append(reader_release)
+            else:
+                self._release(name, microbatch, call.block.parameter_keys, staged, loaded, computed)
         self._add(task_id, Lane.COMPUTE, lambda ctx: ctx.get(upstream), (upstream,), public=True)
         retired = self._add(f"mb{microbatch}/retired", Lane.CPU, lambda ctx: None,
                             (task_id, *self._microbatch_cleanup[microbatch]), priority=20)
         self.retirement_ids[microbatch] = retired
         self.cleanup.append(retired)
+        if self.retained_keys and len(self.retirement_ids) == len(self.batches):
+            readers = tuple(task for key in self.retained_keys for task in self.reader_releases[key])
+            self.cleanup.append(self._add("retained_weights/release", Lane.CPU,
+                lambda ctx: self.store.release_retained_weights(),
+                (self._retained_load, self._retained_input_release, *readers), priority=20))
         return retired

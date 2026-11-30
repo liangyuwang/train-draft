@@ -19,6 +19,7 @@ counted once, while each use contributes computation, activations and gradients.
 | Optimizer offload | CPU state staging → GPU Muon/AdamW → D2H direction/state → CPU master update → weight publication |
 | Bucketized ZeRO-1 | Whole-parameter buckets, SUM reduction and broadcast per bucket; owner-only optimizer shards with dense/expert load balancing |
 | Planned memory layout | Shared contiguous replica arenas, compact owner state arenas and bounded reusable host/device transfer slots |
+| Activation policy | Per-block recompute/retain, with separate streamed-weight caches, reader retirement and declared saved-state budgets |
 | CPU/GPU overlap | Dedicated compute, H2D, D2H, communication and optimizer CUDA streams, plus CPU workers |
 | Dependency safety | Device event waits, actual completion before CPU consumers, bounded windows and explicit versions |
 | Distributed safety | Deterministic group creation and joint communication ordering; preflight validates actual cross-rank task dependencies |
@@ -75,8 +76,8 @@ ownership, dependencies and replacements for the former flat imports.
 
 ## Configuration and plan inspection
 
-Five registered controls cover prefetch depth, optimizer window, finite checks,
-gradient clipping and the pinned staging budget. Defaults and validation are
+Six registered controls cover prefetch depth, optimizer window, finite checks,
+gradient clipping, retained-state admission and the pinned staging budget. Defaults and validation are
 shared with the existing engine/store; the registry exports schema, CLI and JSON
 interfaces. Declared capability status is separate from validation evidence and
 does not probe installed hardware or runtime dependencies.
@@ -150,9 +151,10 @@ publication. Adding `PipelineConfig` selects the integrated 1F1B path. A global
 `ParameterPlacement` registry defines each unique key's stage, replica group and
 owner; each rank supplies only its local blocks and store. `FunctionalBlock`
 accepts one Tensor input and
-output and pure buffer-free modules. It always recomputes in backward so streamed
-weights are not accidentally retained by autograd. Other model graphs, mutable
-buffers and activation policies need another adapter; the task runtime is not
+output and pure buffer-free modules. Each block selects `recompute` or `retain`;
+retained graphs use resident weights or a separate shared streamed-weight cache.
+See [activation policies and budgets](docs/activation_policy.md). Other model graphs,
+mutable buffers and activation offload need another adapter; the task runtime is not
 restricted to this adapter.
 
 `PipelineGraphBuilder` supports explicit forward/backward callbacks and a

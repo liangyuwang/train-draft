@@ -53,6 +53,18 @@ _ENGINE_OPTIONS = (
         ),
     ),
     OptionSpec(
+        "engine.max_retained_bytes", int, None,
+        description="Optional admission limit for saved forward state plus the streamed weight cache used by retain blocks.",
+        unit="bytes", minimum=0, nullable=True, scope="rank", change_timing="rebuild_engine_collectively",
+        effects=(
+            EffectSpec("update_semantics", "unchanged", "Rejects over-budget plans before execution."),
+            EffectSpec("numerics", "unchanged", "Does not change accepted arithmetic."),
+            EffectSpec("reproducibility", "unchanged", "Does not change accepted task ordering."),
+            EffectSpec("memory", "conditional", "Requires explicit per-invocation activation byte bounds; excludes persistent weights, gradients and workspace."),
+            EffectSpec("performance", "unchanged", "Admission only; does not select a policy or run measurements."),
+        ),
+    ),
+    OptionSpec(
         "engine.check_finite", bool, True,
         description="Require global finite-gradient acceptance before CPU master updates; clipping also requires it.",
         scope="global", change_timing="rebuild_engine_collectively",

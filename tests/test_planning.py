@@ -8,6 +8,7 @@ import unittest
 from tierweave.planning import (
     BandwidthProfile,
     InvocationProfile,
+    InfeasiblePlacementError,
     ParameterProfile,
     PlacementConfig,
     assign_optimizer_owners,
@@ -120,6 +121,28 @@ class PlacementTests(unittest.TestCase):
         plan = partition_pipeline(parameters, invocations,
                                   PlacementConfig((10_000,) * 4, microbatches=8), schedule_factory=make_1f1b_schedule)
         self.assertEqual([stage.activation_bytes for stage in plan.stages], [40, 30, 20, 10])
+
+    def test_retain_streamed_weights_use_one_shared_step_cache(self) -> None:
+        parameters = [ParameterProfile("shared", 100, 200), ParameterProfile("other", 40, 80)]
+        calls = [InvocationProfile("save", ("shared",), 1, 1, 60, activation_policy="retain"),
+                 InvocationProfile("replay", ("shared", "other"), 1, 2, 20)]
+        config = PlacementConfig((1000,), 4, residency={"shared": "streamed", "other": "streamed"},
+                                 streaming_slots=2, bandwidth=BandwidthProfile(h2d_bytes_per_second=100))
+        stage = partition_pipeline(parameters, calls, config, schedule_factory=make_1f1b_schedule).stages[0]
+        self.assertEqual(stage.retained_weight_bytes, 100)
+        self.assertEqual(stage.streaming_buffer_bytes, 80)
+        self.assertEqual(stage.activation_bytes, 80)
+        self.assertEqual(stage.peak_gpu_bytes, 540)
+        self.assertEqual(stage.h2d_bytes_per_microbatch, 80)
+        self.assertAlmostEqual(stage.service_seconds, 5 + .8 + .25)
+
+    def test_retain_cache_is_included_in_placement_capacity(self) -> None:
+        parameters = [ParameterProfile("weight", 100, 200)]
+        calls = [InvocationProfile("save", ("weight",), 1, 1, 60, activation_policy="retain")]
+        config = PlacementConfig((359,), 2, residency={"weight": "streamed"},
+                                 bandwidth=BandwidthProfile(h2d_bytes_per_second=100))
+        with self.assertRaises(InfeasiblePlacementError):
+            partition_pipeline(parameters, calls, config, schedule_factory=make_1f1b_schedule)
 
     def test_memory_constraints_are_enforced(self) -> None:
         parameters, invocations = model([1, 1])

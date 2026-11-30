@@ -16,6 +16,8 @@ def main() -> None:
     parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
     parser.add_argument("--gpus-per-node", type=int, required=True)
     parser.add_argument("--residency", choices=("resident", "streamed", "mixed"), default="mixed")
+    parser.add_argument("--activation-policy", default="recompute",
+                        help="recompute, retain, or a comma-separated policy per block")
     parser.add_argument("--microbatches", type=int, default=4)
     parser.add_argument("--steps", type=int, default=3)
     args = parser.parse_args()
@@ -47,7 +49,8 @@ def main() -> None:
         width, batch_size = 32, 4
         group = mesh.group_for_rank("dense_dp", rank)
         store, calls = make_blocks(device=device, rank=rank, owners=group.ranks,
-                                   width=width, residency=args.residency, replica_group=group)
+                                   width=width, residency=args.residency, replica_group=group,
+                                   activation_policy=args.activation_policy)
         # This dense example has the same global invocation registry on every
         # rank. Expert-sharded models must agree on one global registry first.
         parameter_order = store.layout_plan.parameter_order
