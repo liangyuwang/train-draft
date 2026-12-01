@@ -119,7 +119,7 @@ validation in the appropriate environment.
 Python 3.10+ is the supported package target; PyTorch 2.5+ is an optional runtime
 dependency. API compatibility, numerical correctness and performance still need
 validation against the selected PyTorch/CUDA/NCCL versions. Nothing here downloads
-PyTorch or the unrelated dataloader submodule.
+PyTorch.
 
 ## Run later in an existing training environment
 
