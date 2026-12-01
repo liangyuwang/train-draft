@@ -67,14 +67,16 @@ protocols. Backward asks `parameter_version(key)` and calls
 Every local replica accesses a CPU low-precision backing value and an FP32
 gradient accumulator. Device-gradient placement keeps that accumulator on GPU;
 CPU-gradient placement shares backing and accumulator within each replica-group
-and CPU-memory-domain intersection. Resident parameters additionally keep GPU
+and selected accumulation-group intersection inside a coherent memory domain.
+Resident parameters additionally keep GPU
 compute weights. Streamed parameters acquire transient leases. Only the owner
 holds CPU FP32 master and momentum/Adam state.
 
 Logical parallel coordinates, physical hosts and CPU memory domains are separate
 contracts. `ResourceTopology` supplies sharing capabilities and optional path
 metadata; `ParallelMesh` supplies logical groups and rank mapping. The bucket
-plan uses domains for sharing, capacity and representative selection. The
+plan uses domains for capacity, accumulation groups for sharing, and declared
+access costs for placement and balanced owner/representative preferences. The
 runtime's shared-memory backend must implement the declared domain, so physical
 host identity alone is no longer the universal sharing boundary. See
 [resource topology](resource_topology.md).

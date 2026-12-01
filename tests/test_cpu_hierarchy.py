@@ -1,5 +1,6 @@
 """External-only distributed CPU hierarchy regressions; not executed here."""
 from datetime import timedelta
+from dataclasses import replace
 import importlib.util
 from pathlib import Path
 import tempfile
@@ -17,10 +18,11 @@ def _hierarchy_worker(rank, world_size, rendezvous):
 
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=world_size,
                             timeout=timedelta(seconds=30))
-    # Two independent memory domains on one physical test machine exercise
-    # both hierarchy levels without requiring CUDA or an external network.
+    # Two accumulation partitions inside one coherent domain exercise both
+    # hierarchy levels without requiring CUDA or an external network.
     topology = ResourceTopology(dict.fromkeys(range(4), 0),
-                                (MemoryDomain("left", (0, 1)), MemoryDomain("right", (2, 3))))
+                                (MemoryDomain("shared", (0, 1, 2, 3)),),
+                                accumulation_groups=((0, 1), (2, 3)))
     mesh = ParallelMesh(1, 4, topology=topology)
     groups = ProcessGroups.create(mesh, backend="gloo", warmup=False)
     communicator = Communicator(groups)
@@ -32,6 +34,12 @@ def _hierarchy_worker(rank, world_size, rendezvous):
     ) for key, owner in (("a", 0), ("b", 3)))
     layout = plan_bucket_layout(declarations, mesh.groups(), rank_stages=dict.fromkeys(range(4), 0),
                                 topology=topology, bucket_target_bytes=16)
+    # The merged backing/gradient arenas use targets distinct from at least
+    # one initializer/optimizer owner while every bucket remains contiguous.
+    layout = replace(layout, buffers=tuple(
+        replace(buffer, cpu_locations=(1, 1, 3, 3))
+        if buffer.kind in {"backing", "gradient"} else buffer for buffer in layout.buffers
+    ))
     specifications = {item.key: ParameterSpec(
         item.key, residency=Residency.STREAMED, optimizer=config, gradient_residency="cpu",
     ) for item in declarations}

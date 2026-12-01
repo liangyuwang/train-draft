@@ -26,6 +26,7 @@ from .options import engine_option_default, validate_engine_options
 from .buffers import buffer_slot_bytes, buffer_slot_layouts
 from .schedules import make_1f1b_schedule
 from .step_bindings import StepBindings, bind_step_graph, require_step_bindings
+from .topology import bind_topology_resources
 from ..runtime.weights import Residency
 
 
@@ -698,6 +699,11 @@ class TrainingEngine:
         result_id = f"{prefix}/result"
         graph.add(Task(result_id, Lane.CPU, summarize,
                        tuple(dict.fromkeys((*final_dependencies, *lowerer.loss_copies)))))
+        bind_topology_resources(
+            graph, rank=self.store.rank, mesh=distributed_mesh, layout=self.layout_plan, manifest=manifest,
+            cpu_buckets={task: bucket for identifiers in (updates.reduction_ids, updates.publication_ids)
+                         for bucket, task in identifiers.items()}, device_type=self.store.device.type,
+        )
         graph.validate()
         return CompiledStep(graph, result_id, tuple(sorted(manifest, key=lambda call: call.order)),
                             pipeline_plan, joint_plan, certificate)

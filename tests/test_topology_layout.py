@@ -21,6 +21,99 @@ def plan(parameters, topology, *, groups=None, **kwargs):
 
 
 class TopologyLayoutTests(unittest.TestCase):
+    def test_coherent_domain_can_preserve_smaller_accumulation_partials(self):
+        topology = ResourceTopology({0: 0, 1: 0, 2: 1, 3: 1}, (
+            MemoryDomain("fabric", (0, 1, 2, 3), backend="fabric", capacity_bytes=320),
+        ), accumulation_groups=((0, 1), (2, 3)))
+        result = plan((parameter(owner=0),), topology)
+        self.assertEqual(tuple(group.ranks for group in result.hierarchies[0].local_groups), ((0, 1), (2, 3)))
+        self.assertEqual(result.region("weight", "backing")[0].cpu_locations, (0, 0, 2, 2))
+        self.assertEqual(result.shared_cpu_bytes_by_domain, {"fabric": 192})
+        self.assertEqual(result.cpu_bytes_by_domain, {"fabric": 320})
+        self.assertEqual(result.cpu_bytes_by_location, {0: 224, 2: 96})
+        limited = replace(topology, cpu_domains=(replace(topology.cpu_domains[0], capacity_bytes=319),))
+        with self.assertRaises(InfeasiblePlacementError):
+            plan((parameter(owner=0),), limited)
+
+    def test_complete_costs_choose_one_shared_target_for_the_entire_merged_arena(self):
+        links = tuple(TopologyLink("cpu", source, target, 1000 if 2 in (source, target) else 1)
+                      for source in range(4) for target in range(4) if source != target)
+        topology = ResourceTopology({}, (MemoryDomain("fabric", (0, 1, 2, 3), backend="fabric"),), links)
+        result = plan((parameter("a", owner=0), parameter("b", owner=0)), topology)
+        first, region = result.region("a", "backing")
+        second, next_region = result.region("b", "backing")
+        self.assertEqual(first.id, second.id)
+        self.assertEqual(first.numel, 32)
+        self.assertEqual(next_region.offset_elements, region.offset_elements + region.numel)
+        self.assertEqual(first.cpu_locations, (2, 2, 2, 2))
+        self.assertEqual(result.region("a", "gradient")[0].cpu_locations, first.cpu_locations)
+        self.assertEqual(result.buckets[0].owner_rank, 0)
+        self.assertEqual(result.hierarchies[0].representative(2), 0)
+        self.assertEqual(result.cpu_bytes_by_location, {0: 256, 2: 192})
+        self.assertEqual(result.to_dict()["cpu_bytes_by_location"], {"0": 256, "2": 192})
+
+    def test_partial_costs_do_not_bias_target_selection_against_unknown_paths(self):
+        links = tuple(TopologyLink("cpu", source, target, 1000 if 2 in (source, target) else 1)
+                      for source in range(4) for target in range(4) if source != target and (source, target) != (0, 3))
+        topology = ResourceTopology({}, (MemoryDomain("fabric", (0, 1, 2, 3), backend="fabric"),), links)
+        result = plan((parameter(owner=0),), topology)
+        self.assertEqual(result.region("weight", "backing")[0].cpu_locations, (0, 0, 0, 0))
+
+    def test_overflowed_transfer_estimates_disable_cost_comparison(self):
+        links = tuple(TopologyLink("cpu", source, target,
+                                   1e-308 if (source, target) == (0, 3) else 1000 if 2 in (source, target) else 1)
+                      for source in range(4) for target in range(4) if source != target)
+        topology = ResourceTopology({}, (MemoryDomain("fabric", (0, 1, 2, 3), backend="fabric"),), links)
+        result = plan((parameter(owner=0),), topology)
+        self.assertEqual(result.region("weight", "backing")[0].cpu_locations, (0, 0, 0, 0))
+
+    def test_device_owner_costs_break_balanced_ties_without_overriding_load(self):
+        topology = ResourceTopology.from_hosts({rank: rank for rank in range(4)})
+        links = tuple(TopologyLink("device", source, target, 1000 if 2 in (source, target) else 1)
+                      for source in range(4) for target in range(4) if source != target)
+        result = plan((parameter("a", gradient="device"), parameter("b", gradient="device")),
+                      replace(topology, links=links))
+        self.assertEqual([bucket.owner_rank for bucket in result.buckets], [2, 0])
+        partial = replace(topology, links=tuple(link for link in links if (link.source, link.target) != (0, 3)))
+        fallback = plan((parameter(gradient="device"),), partial)
+        self.assertEqual(fallback.buckets[0].owner_rank, 0)
+
+    def test_cpu_owner_costs_use_only_selected_accumulation_representatives(self):
+        links = tuple(TopologyLink("cpu", source, target, 1000 if 2 in (source, target) else 1)
+                      for source in range(4) for target in range(4) if source != target)
+        topology = ResourceTopology({}, (MemoryDomain("fabric", (0, 1, 2, 3), backend="fabric"),),
+                                    links, accumulation_groups=((0,), (1,), (2,), (3,)))
+        result = plan((parameter(),), topology)
+        self.assertEqual(result.buckets[0].owner_rank, 2)
+        self.assertEqual(result.hierarchies[0].representatives, (0, 1, 2, 3))
+        self.assertEqual(result.region("weight", "backing")[0].cpu_locations, (0, 1, 2, 3))
+        self.assertEqual(result.cpu_bytes_by_domain, {"fabric": 512})
+
+    def test_representative_costs_preserve_work_balancing_and_owner_membership(self):
+        links = tuple(TopologyLink("cpu", source, target, 1000 if 2 in (source, target) else 1)
+                      for source in range(4) for target in range(4) if source != target)
+        topology = ResourceTopology({}, (MemoryDomain("fabric", (0, 1, 2, 3), backend="fabric"),),
+                                    links, accumulation_groups=((0,), (1, 2, 3)))
+        result = plan((parameter("a", owner=0), parameter("b", owner=0)), topology)
+        self.assertEqual([hierarchy.representatives for hierarchy in result.hierarchies], [(0, 2), (0, 1)])
+        self.assertEqual(result.region("a", "backing")[0].cpu_locations, (0, 2, 2, 2))
+
+    def test_allocation_vectors_are_checked_and_legacy_omissions_are_normalized(self):
+        topology = ResourceTopology.from_hosts({0: 0, 1: 0, 2: 1, 3: 1})
+        result = plan((parameter(),), topology)
+        backing, _ = result.region("weight", "backing")
+        with self.assertRaisesRegex(ValueError, "allocation target"):
+            replace(result, buffers=tuple(replace(buffer, cpu_locations=(2, 2, 2, 2)) if buffer.id == backing.id
+                                          else buffer for buffer in result.buffers))
+        with self.assertRaisesRegex(ValueError, "same CPU locations"):
+            replace(result, buffers=tuple(replace(buffer, cpu_locations=(1, 1, 2, 2)) if buffer.id == backing.id
+                                          else buffer for buffer in result.buffers))
+        legacy = replace(result, buffers=tuple(replace(buffer, cpu_locations=()) for buffer in result.buffers))
+        self.assertEqual(legacy.signature, result.signature)
+        self.assertEqual(legacy.region("weight", "gradient")[0].cpu_location(1), 0)
+        with self.assertRaises(KeyError):
+            backing.cpu_location(4)
+
     def test_cross_host_domain_shares_one_partial_and_preserves_global_owner(self):
         topology = ResourceTopology({0: 0, 1: 0, 2: 1, 3: 1}, (
             MemoryDomain("supernode", (0, 1, 2, 3), backend="coherent_fabric"),

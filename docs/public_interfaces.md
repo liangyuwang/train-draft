@@ -120,9 +120,12 @@ adapter interfaces, not TP/CP/SP implementations. See
 
 Resource topology is structural plan input: `ParallelMesh.from_logical_shape`
 describes logical parallel coordinates and rank order, while `ResourceTopology`
-describes physical hosts, CPU memory domains and optional transfer paths. Supply
+describes physical hosts, coherent CPU memory domains, selected accumulation
+groups, optional strict CPU locality labels and transfer paths. Supply
 the topology to the mesh and `plan_bucket_layout`; previews include both
-descriptions, domain memory accounting and declared capacities. These are not
+descriptions, planned CPU allocation targets, domain memory accounting and
+declared capacities. Link resources join task admission through an explicit
+`SchedulingPolicy`; link costs can break balanced placement ties. These are not
 scalar launch options. Changing topology requires rebuilding storage/groups and
 certifying the resulting plans. A backend must support the selected domains;
 metadata cannot establish shared-memory capability. See

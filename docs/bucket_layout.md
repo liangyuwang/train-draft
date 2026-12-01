@@ -79,17 +79,24 @@ bucket view directly. Offset units are **elements of the containing buffer's
 dtype**, with explicit byte sizes available in plan metadata.
 
 For CPU-gradient buckets, the runtime uses one shared backing and accumulator
-per replica-group/shared-memory-domain intersection. `PersistentBufferSpec.ranks` lists logical
+per replica-group/accumulation-group intersection. `PersistentBufferSpec.ranks` lists logical
 view users, not independent physical allocations. `location` explicitly records
 the buffer's CPU/device placement. Do not multiply a shared buffer by its rank
 count to estimate memory. `shared_cpu_bytes_by_domain` counts each CPU-gradient
-bucket's FP32 accumulator and compute backing once per domain; it excludes owner
+bucket's FP32 accumulator and compute backing once per selected sharing intersection,
+aggregated into its coherent domain; it excludes owner
 master/state arenas, private device-path backings, pinned transfer windows and
 optimizer temporaries. Owner master/state accounting remains in
 `state_bytes_by_rank`. `cpu_bytes_by_domain` includes all persistent CPU tensor
 payload, including owner state and each rank's private device-path backing.
 It is unavailable without topology. `MemoryDomain.capacity_bytes` bounds that
 persistent tensor total, not allocator metadata or the complete process peak.
+`cpu_bytes_by_location` additionally reports payload at each planned CPU endpoint;
+it does not measure OS page placement. `PersistentBufferSpec.cpu_locations`
+records that endpoint per consumer rank. Shared consumers select one common
+target inside their accumulation intersection; private buffers select self.
+Backing and gradient arenas share the location vector, and merged buckets keep
+one consistent vector to preserve contiguous regions.
 
 The legacy `shared_cpu_bytes_by_host` report is available only when every used
 domain has unambiguous physical-host attribution. For cross-host domains or
@@ -100,21 +107,30 @@ labels do not redefine which allocations are shared.
 ## Shared-memory hierarchy
 
 `plan_bucket_layout(..., topology=...)` partitions each CPU-gradient bucket's
-actual replica group by its selected CPU memory domain. A domain can span
+actual replica group by its selected accumulation groups inside coherent CPU
+memory domains. A domain can span
 physical hosts or occupy only part of one host. Logical dense/expert/TP/CP/SP
 membership never follows from a hardware label. Replicated CPU gradients
 require explicit topology or the compatible `rank_hosts` form; singleton
 groups may omit it. `ResourceTopology.from_hosts(...)` creates the existing
 one-POSIX-domain-per-host arrangement. When both forms are supplied, physical
 metadata must agree. Plans include topology in their certified signature.
+`ResourceTopology.accumulation_groups` can refine a domain into smaller groups
+without changing that domain's coherent capability or total capacity. Omitting
+it retains one group per domain. Selection is explicit, and all ranks must be
+covered exactly once.
 
 Each `BucketHierarchy` records a sharing group and accumulation representative
-for every participating domain. The API name `local_groups` is retained for
-compatibility; it no longer means physical-machine locality. The domain
+for every participating accumulation intersection. The API name `local_groups`
+is retained for compatibility; it no longer means physical-machine locality. The group
 containing the optimizer owner uses that owner as its representative; other
-domains assign representatives by accumulated
-gradient bytes. This balances local responsibilities without changing optimizer
-ownership or splitting any matrix. Sharing groups and inter-domain representative
+groups assign representatives by accumulated gradient bytes, using complete
+declared path costs to break balanced ties. Owner selection also preserves its
+existing state/compute balance and capacity constraints before considering
+transfer costs. Shared arena targets minimize complete declared access costs;
+missing paths/bandwidth disable cost comparison for the candidate set. These
+are endpoint-transfer heuristics, not actual collective-tree or throughput
+predictions. Sharing groups and representative
 groups are reused by membership and created in deterministic order.
 
 Local contributors write through bounded D2H staging windows into one FP32
@@ -122,12 +138,13 @@ accumulator. Shared storage is explicit; separate ranks do not automatically
 share CPU tensors. D2H sources retire after the transfer, staging windows after
 CPU accumulation, and communicated accumulators after actual collective
 completion. Each bucket waits for all local microbatch and shared-parameter
-contributions before its domain partial sum is reduced to the global owner.
-All reductions use SUM; domain count does not change loss normalization.
+contributions before its group partial sum is reduced to the global owner.
+All reductions use SUM; group count does not change loss normalization, although
+changing the accumulation partition can change floating-point association.
 
 An expert with one local replica skips redundant local gradient reduction; its
-other-domain EDP replicas still participate. A group contained in one domain
-skips inter-domain reduction. A declared domain requires a matching runtime
+other-group EDP replicas still participate. A replica group contained in one
+accumulation group skips representative-to-representative reduction. A declared domain requires a matching runtime
 shared-memory backend; a fast transfer link alone does not supply coherent
 shared storage. PP and module-internal communication retain their own
 semantics. CPU DP uses a separate communication domain from GPU PP; domains
@@ -189,7 +206,7 @@ An owner-to-local-GPU transfer alone is not a publication to all replicas.
 
 Optimizer ownership remains ZeRO-1 with whole-bucket reduce/broadcast. Device
 gradients remain replicated; CPU gradients additionally share one local partial
-sum per memory domain. Master/optimizer state remains globally owner-sharded. This is not
+sum per accumulation intersection. Master/optimizer state remains globally owner-sharded. This is not
 a standard element-wise reduce-scatter/all-gather or parameter-splitting scheme.
 
 The layout removes communication-time parameter concatenation and allocation

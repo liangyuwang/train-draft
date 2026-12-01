@@ -55,6 +55,16 @@ capacity accounting, backend admission and immutable control-plane serialization
 executed. No custom cross-host shared-memory backend was implemented or measured;
 declarations do not establish hardware coherence or communication overlap.
 
+Locality/resource extensions also received source-only checks. Definitions
+cover splitting accumulation within a coherent domain, contiguous arena targets,
+complete-cost selection and unknown-cost fallback, planned endpoint accounting,
+strict backend placement admission and initialization first-touch. The
+[resource-envelope definitions](../tests/test_topology_resources.py) cover PP/DP,
+local pinned transfers, CPU allocation accesses, fused contract preservation,
+missing path/capacity rejection and preview integration. None was executed.
+No NUMA binding, actual NVLink/IB route, distributed liveness or throughput claim
+follows from these static checks; admission capacities remain per executor.
+
 The [offload component lists](cpu_offload.md) have source-only validation as
 well. [Policy definitions](../tests/test_cpu_grad_lowering.py) cover the five
 component names, complete-list/default semantics, shared-parameter conflicts,

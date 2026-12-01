@@ -384,7 +384,7 @@ def _resource_metadata(
         "cpu_shared_bucket_bytes_attributed": sum(bucket.numel * (4 + widths[bucket.dtype])
                                                   for bucket in attributed),
         "cpu_shared_gradient_bytes_attributed": sum(bucket.numel * 4 for bucket in attributed),
-        "cpu_shared_storage_accounting": "counted once per memory domain at each bucket's representative; rank views alias this storage",
+        "cpu_shared_storage_accounting": "counted once per accumulation intersection at its bucket representative; allocation targets are recorded separately",
         "known_persistent_compute_bytes": resident + gradients,
         "retained_memory": dict(retained_memory),
         "pinned_staging_budget_bytes": store.pool.capacity_bytes,

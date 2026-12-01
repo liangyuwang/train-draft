@@ -67,7 +67,7 @@ _CAPABILITIES = CapabilityCatalog((
     ),
     CapabilitySpec(
         "training.cpu_gradients", "implemented",
-        "CPU FP32 accumulation shares memory-domain storage and reduces through domain representatives.",
+        "CPU FP32 accumulation shares storage within selected accumulation groups and reduces through representatives.",
         conditions=("Distributed CPU placement uses a common bucket layout, resource topology and communicator setup.",
                     "Each sharing domain has a supported backend; CPU collectives use configured Gloo groups."),
         limitations=("D2H receive slots and H2D weight staging remain bounded private pinned buffers.",
@@ -77,14 +77,26 @@ _CAPABILITIES = CapabilityCatalog((
     ),
     CapabilitySpec(
         "planning.resource_topology", "implemented",
-        "Logical ranks, physical hosts, CPU memory domains and declared transfer paths are independent metadata.",
+        "Logical ranks, coherent domains, accumulation partitions and CPU allocation targets have independent contracts.",
         conditions=("CPU sharing requires a backend implementing coherent allocations for the declared domain.",
                     "Topology changes require rebuilding and collective agreement on the layout and mesh."),
         limitations=("The bundled POSIX backend supports physical-host-local sharing; cross-host sharing needs a custom backend.",
                      "Domain capacity bounds persistent tensor payload, excluding staging, workspace and backend overhead.",
-                     "Link costs are caller-supplied metadata; automatic routing and remote CPU task migration are not implemented."),
+                     "Complete declared link costs guide shared placement and balanced owner/representative tie-breaks; unknown costs retain deterministic defaults.",
+                     "POSIX placement is rank-process first-touch, not NUMA binding; strict locality labels need a capable custom backend.",
+                     "Automatic network routing, hardware discovery and remote CPU task migration are not implemented."),
         evidence=(_tests("tests/test_resource_topology.py") + _tests("tests/test_topology_mesh.py")
                   + _tests("tests/test_topology_layout.py") + _tests("tests/test_shared_memory_backend.py")),
+    ),
+    CapabilitySpec(
+        "training.topology_resources", "implemented",
+        "Declared path resources join existing task admission and graph certification for communication and CPU memory accesses.",
+        conditions=("Resource claims have an explicit SchedulingPolicy and matching executor capacities.",
+                    "Caller-declared envelopes cover backend traffic; automatic collective claims require complete path declarations."),
+        limitations=("Admission is per rank executor, not a distributed bandwidth lease or system-wide contention controller.",
+                     "CPU memory claims conservatively cover all local persistent buffers and may restrict lightweight CPU tasks.",
+                     "Pinned staging and backend routes retain their existing implementations; transport labels do not force NVLink or IB."),
+        evidence=_tests("tests/test_topology_resources.py"),
     ),
     CapabilitySpec(
         "training.bucket_layout", "implemented",
