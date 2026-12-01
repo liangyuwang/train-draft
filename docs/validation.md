@@ -44,6 +44,23 @@ storage. The metadata-only bucket inspection example was also not invoked.
 Static checks cannot confirm runtime address stability, numerical equivalence,
 CUDA buffer lifetimes or any reduction in measured copies or communication time.
 
+The [offload component lists](cpu_offload.md) have source-only validation as
+well. [Policy definitions](../tests/test_cpu_grad_lowering.py) cover the five
+component names, complete-list/default semantics, shared-parameter conflicts,
+the one-way `weight` → `master_weight` and `grad` → `master_grad` dependency
+rules, and rejection of unsupported placements before allocation. Device-resident
+master weights/optimizer states and master-grad-only offload are not implemented;
+the latter is a valid dependency configuration. These definitions were not executed; the schema change
+does not establish new tensor-placement or optimizer execution capabilities.
+The [offload registry definitions](../tests/test_offload_configuration.py) also
+cover all 32 boolean combinations for agreement between registered constraints,
+typed policies and complete component lists. They check default values, strict
+types, init-time scope and exported numerical-effect declarations. They were
+not executed; declaring FP32 accumulation does not establish bitwise agreement,
+accuracy improvement or final training-quality equivalence across backends.
+Definitions also distinguish mathematically equivalent update metadata and its
+nonfatal rounding warning from unsupported-placement and dependency errors.
+
 The fused distributed-operation interface also has static-only validation in
 this environment. Contract, resource-admission, certification, backend-finalizer
 and preview regression definitions are provided, together with the inert

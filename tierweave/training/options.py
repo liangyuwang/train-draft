@@ -1,11 +1,13 @@
 """Registered controls for the implemented training engine, without engine imports.
 
-EngineConfig uses these defaults and validation rules. The public registry adds
-the weight store's shared pinned-memory limit. Model/mesh metadata is supplied
-separately; the registry does not invent architecture or hardware settings.
+EngineConfig uses these defaults and validation rules. Its public registry adds
+the weight store's shared pinned-memory limit. A separate per-block offload
+registry supplies OffloadPolicy defaults, support constraints and effects.
+Model/mesh metadata is supplied separately; neither registry invents it.
 """
 from __future__ import annotations
 
+import warnings
 from typing import Any, Mapping
 
 from ..configuration import (
@@ -134,6 +136,151 @@ _TRAINING_REGISTRY = ConfigRegistry(
     )),
     (_CLIPPING_CONSTRAINT,), name="tierweave.training",
 ).freeze()
+
+
+def _offload_effects(
+    numerics: EffectSpec, memory: str, performance: str,
+) -> tuple[EffectSpec, ...]:
+    return (
+        EffectSpec("update_semantics", "unchanged", "Supported placements are mathematically equivalent training updates.",
+                   ("The placement passes the registered dependency and implementation constraints.",
+                    "Model, data, loss normalization, configured dtypes and optimizer formulas remain the same.",
+                    "Shared parameters, version dependencies and buffer retirement obey the declared plan.")),
+        numerics,
+        EffectSpec("reproducibility", "unknown", "Bitwise equivalence and training-quality equivalence have not been validated."),
+        EffectSpec("memory", "changes", memory),
+        EffectSpec("performance", "conditional", performance,
+                   ("Only supported placements can execute; benefit depends on bandwidth, contention and overlap.",)),
+    )
+
+
+_OFFLOAD_OPTIONS = (
+    OptionSpec(
+        "offload.master_weight", bool, True,
+        description="Keep authoritative FP32 master weights on the optimizer owner's CPU; currently required.",
+        scope="block", change_timing="recreate_store_and_rebuild_engine_collectively",
+        effects=_offload_effects(
+            EffectSpec("numerics", "unknown", "The device-resident master-weight alternative is not implemented or compared."),
+            "Authoritative master storage is owner-only CPU memory; replica compute weights have separate placement.",
+            "CPU master commits remain part of the update/publication path; a device-resident alternative is unavailable.",
+        ),
+    ),
+    OptionSpec(
+        "offload.master_grad", bool, False,
+        description="Accumulate and reduce persistent FP32 master gradients on CPU; currently requires grad offload too.",
+        scope="block", change_timing="recreate_store_and_rebuild_engine_collectively",
+        effects=_offload_effects(
+            EffectSpec("numerics", "changes", "Both paths accumulate in FP32; CPU hierarchy and optimizer preparation change association/backend, without requesting lower precision or implying worse accuracy."),
+            "Moves persistent FP32 accumulators to CPU arenas with host-local sharing and bounded receive slots.",
+            "Replaces device gradient reduction with CPU hierarchy work and may overlap remaining backward computation.",
+        ),
+    ),
+    OptionSpec(
+        "offload.weight", bool, False,
+        description="Stream compute-precision weights from CPU backing instead of keeping device-resident replicas.",
+        scope="block", change_timing="recreate_store_and_rebuild_engine_collectively",
+        effects=_offload_effects(
+            EffectSpec("numerics", "conditional", "Weight transport requests no dtype or arithmetic change.",
+                       ("Identical committed weight values, compute dtype, layouts and numerical kernels are used.",
+                        "Every reader observes its declared version and transfer completion.")),
+            "Replaces persistent device weights with bounded prefetch slots and any required retained-weight cache.",
+            "Adds H2D transfers and staging work that may overlap computation within the admitted windows.",
+        ),
+    ),
+    OptionSpec(
+        "offload.grad", bool, False,
+        description="Transfer each backward gradient contribution to CPU before accumulation into master_grad.",
+        scope="block", change_timing="recreate_store_and_rebuild_engine_collectively",
+        effects=_offload_effects(
+            EffectSpec("numerics", "changes", "Transfer preserves the produced dtype and accumulation remains FP32; changed reduction order/backend can change rounding, without implying worse accuracy."),
+            "Bounds transient device gradient lifetime through private pinned D2H slots before CPU accumulation.",
+            "Adds D2H and host accumulation while allowing GPU sources to retire after the transfer completes.",
+        ),
+    ),
+    OptionSpec(
+        "offload.optim_state", bool, True,
+        description="Keep authoritative optimizer state on its owner's CPU; currently required.",
+        scope="block", change_timing="recreate_store_and_rebuild_engine_collectively",
+        effects=_offload_effects(
+            EffectSpec("numerics", "unknown", "The device-resident optimizer-state alternative is not implemented or compared."),
+            "Persistent owner state uses CPU memory; supported optimizers may still use bounded device staging and workspace.",
+            "State placement alone does not select CPU or GPU computation; that also depends on the supported gradient path.",
+        ),
+    ),
+)
+
+
+def _offload_placement(values: Mapping[str, Any]) -> tuple[ValidationIssue, ...]:
+    issues = []
+    for component, master in (("weight", "master_weight"), ("grad", "master_grad")):
+        if values[f"offload.{component}"] and not values[f"offload.{master}"]:
+            issues.append(ValidationIssue(
+                f"offload.{component}", "offload_dependency",
+                f"Offloading {component} requires offloading {master}",
+            ))
+    if issues:
+        return tuple(issues)
+    for component in ("master_weight", "optim_state"):
+        if not values[f"offload.{component}"]:
+            issues.append(ValidationIssue(
+                f"offload.{component}", "unsupported_placement",
+                f"Device-resident {component} is not implemented; include it in the offload list",
+            ))
+    if values["offload.master_grad"] and not values["offload.grad"]:
+        issues.append(ValidationIssue(
+            "offload.master_grad", "unsupported_placement",
+            "Offloading master_grad while keeping grad on device is valid but not implemented; "
+            "the current CPU accumulation path requires offloading both",
+        ))
+    if not issues and values["offload.master_grad"]:
+        issues.append(ValidationIssue(
+            "offload.master_grad", "offload_rounding_difference",
+            "CPU gradient offload is mathematically equivalent at the same configured dtypes and optimizer formulas; "
+            "changed accumulation/reduction order or backend arithmetic may change floating-point rounding. "
+            "Bitwise equality is not guaranteed; this does not imply reduced precision or worse accuracy.",
+            severity="warning",
+        ))
+    return tuple(issues)
+
+
+_OFFLOAD_REGISTRY = ConfigRegistry(
+    _OFFLOAD_OPTIONS, (ConstraintSpec(
+        "offload_placement", tuple(option.name for option in _OFFLOAD_OPTIONS),
+        "Offloaded weight/grad requires its master; current execution additionally needs CPU master weights/state "
+        "and paired grad/master_grad offload. These requirements do not imply reverse logical dependencies.",
+        _offload_placement,
+    ),), name="tierweave.training.offload",
+).freeze()
+
+
+def offload_option_default(name: str) -> bool:
+    """Internal constructor bridge to per-block registered defaults."""
+    return _OFFLOAD_REGISTRY.get(f"offload.{name}").default
+
+
+def validate_offload_options(values: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Use registered constraints for both typed policies and inspection."""
+    result = _OFFLOAD_REGISTRY.validate({f"offload.{key}": value for key, value in values.items()})
+    if not result.valid:
+        message = "; ".join(issue.message for issue in result.errors)
+        if any(issue.code in {"type", "null"} for issue in result.errors):
+            raise TypeError(message)
+        if any(issue.code != "unsupported_placement" for issue in result.errors):
+            raise ValueError(message)
+        raise NotImplementedError(message)
+    for issue in result.warnings:
+        warnings.warn(issue.message, RuntimeWarning, stacklevel=2)
+    return {name.removeprefix("offload."): value for name, value in result.resolved.items()}
+
+
+def get_offload_registry() -> ConfigRegistry:
+    """Describe and validate one block's init-time placement choices and effects.
+
+    This registry shares ConfigRegistry's inspection/CLI/JSON APIs. Apply the
+    resolved policy before layout planning; engine candidates do not implicitly
+    change an existing parameter layout or store.
+    """
+    return _OFFLOAD_REGISTRY
 
 
 def engine_option_default(name: str) -> Any:

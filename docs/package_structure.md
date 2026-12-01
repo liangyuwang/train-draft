@@ -36,7 +36,7 @@ tierweave/
     engine.py              Training phases, template cache and orchestration
     step_bindings.py       Per-execution inputs/version for unbound templates
     state.py               Gradients, owner state and training checkpoints
-    offload.py             Init-time block weight/gradient placement resolution
+    offload.py             Init-time block component placement resolution
     buffers.py             Shared pure transfer-slot sizing for runtime/preview
     optim.py               Functional Muon and AdamW update kernels
     lowering.py            Block/offload graph construction and retirement
@@ -44,7 +44,7 @@ tierweave/
     schedules.py           Synchronous 1F1B policy
     pipeline.py            Stage lowering and matched PP transfers
     joint_schedule.py      Combined PP/reduction/publication ordering
-    options.py             Single schema for implemented launch controls
+    options.py             Launch/offload schemas, effects and shared validation
     capabilities.py        Training implementation conditions and limitations
     preview.py             Explicit metadata adapter to the existing compiler
     configuration.py       Candidate validation with training-plan context
@@ -191,7 +191,7 @@ Configuration and inspection use explicit public APIs:
 from tierweave.configuration import ConfigRegistry, OptionSpec, CapabilityCatalog
 from tierweave.compiler import ExecutionPlanPreview, describe_execution_plan
 from tierweave.training import (
-    TrainingDescription, compile_training_preview, get_training_registry,
+    TrainingDescription, compile_training_preview, get_training_registry, get_offload_registry,
     get_training_capabilities, validate_training_candidate,
 )
 ```
