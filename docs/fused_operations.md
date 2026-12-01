@@ -4,12 +4,12 @@ TierWeave can describe a whole operation that computes and communicates inside
 one task. It does not inspect kernel code, split that kernel into primitives,
 infer topology, or supply a TP/CP/SP/MoE implementation. A kernel adapter declares
 its external contract and the backend explicitly registers support for it.
-The new tests and metadata example have not been executed in this development
-environment; validation here is source inspection and AST/compile only.
+Structural tests and metadata previews validate these declarations. Numerical
+correctness and physical progress require the native target backend.
 
 ## Declaration and ordering
 
-`FusedOpContract` identifies a versioned `protocol`, a replica `group`, and a
+`FusedOpContract` identifies a versioned `protocol`, a participant `group`, and a
 common `signature`. The signature must cover the algorithm's relevant global
 tensor layouts, dtypes, roles and numerical operation; it is an opaque exact-match
 string, not a parser or proof of kernel equivalence. Group membership supplies
@@ -233,6 +233,77 @@ Metadata-only inspection uses the same contracts through
 `InvocationDescription.communication` and `TrainingDescription.scheduling`.
 Previews report the effective phase contracts, assigned ordinals and resource
 policy without launching the adapter or allocating tensors.
+
+## Parameter identity and gradient contributions
+
+A module communication group and a parameter replica group serve different
+purposes. `ParameterPlacement.key` identifies one complete local optimization
+unit. Every member of its replica group holds the same logical unit or slice;
+equal shapes alone do not make two tensors replicas. Different TP shards need
+different keys. Copies of a replicated parameter and shared aliases use one
+key, one owner and one stage. The engine updates that owner and counts its
+gradient once in the global norm. It cannot recognize duplicate logical
+parameters registered under different keys.
+
+For example, with TP lanes `(0, 1)` and `(2, 3)` forming two data replicas,
+`W.tp0` can use replica group `(0, 2)` and `W.tp1` group `(1, 3)`. Each shard can
+independently place its master weight and optimizer state on CPU or device.
+A parameter replicated across all four ranks instead has one key and a replica
+group containing all four. The adapter defines the global tensor, slices,
+initialization and checkpoint mapping; the placement registry has no implicit
+tensor-parallel partitioning or slice-equivalence check.
+
+`GradientSink.accumulate(key, gradient)` submits a local contribution. The engine
+later uses SUM over the key's replica group, with explicit application loss
+scaling. Contributions must collectively count each intended derivative once.
+For a parameter replicated across sequence partitions, disjoint token-gradient
+contributions can be submitted directly and summed by that update path. If the
+adapter has already all-reduced a contribution over a subset of replicas, only
+one canonical rank of that subset may submit that complete result; the others
+submit `None` for it. Other explicitly derived scaling schemes are adapter
+responsibilities. Submitting the same already-reduced result on every rank
+multiplies it again. The runtime does not infer prior reductions, deduplicate
+values or choose a normalization factor. `None` contributes zero; it does not
+skip the shared parameter's optimizer update or publication.
+
+The contribution must match the local unit's shape and device. Device sinks
+accept FP16, BF16 or FP32 contributions; the CPU offload receive path accepts the
+compute-weight dtype or FP32. Accumulation storage is a separate choice: CPU
+accumulation is FP32, and device storage can be FP32 or BF16. BF16 storage applies
+`s_next = BF16(FP32(s) + FP32(contribution))` at each sink addition. This does not
+specify a kernel's GEMM accumulation, activation/input-gradient dtype, or the
+arithmetic inside a collective. Bucket gradient reduction uses the declared
+gradient-storage dtype on the wire. Native module protocols declare their own
+wire and numerical contract in `FusedOpContract.signature`; internal FP8/FP4 or
+other mixed-precision algorithms remain the adapter's responsibility.
+
+A device sink immediately enqueues its addition on the current task stream.
+If a kernel or collective produces the contribution on another stream, insert
+the producer dependency into the consuming stream **before** calling
+`accumulate`. This can be a stream dependency; it need not block the CPU.
+Joining the producer only in `FusedImplementation.finalize`, after the action
+returns, is too late to order a read already enqueued by the sink. Do not mutate
+or recycle submitted gradient storage: CPU offload may retain that tensor after
+the backward task completes until its separate D2H task finishes. Submit an
+independently owned tensor if an internal workspace will be reused.
+
+Backward still declares the complete protocol, including replay communication
+under `recompute`, all gradient producers and their cleanup. Register internal
+Work objects and retain buffers through their last use. The finalizer joins
+those streams and remote completion before downstream tasks consume outputs
+or release weights. Whole-task completion does not expose partial input-gradient
+readiness or allow this operation to wait for a later undeclared task. Such
+overlap needs explicit task decomposition or a separate runtime extension.
+
+These interfaces can represent TP/SP adapters while keeping storage placement
+independent. They do not make every optimizer shard-local: AdamW's elementwise
+update can operate on a correctly registered shard, whereas current Muon uses
+normalization and Gram operations over each complete matrix. Applying Muon
+separately to row/column TP shards changes its algorithm. Preserving full-matrix
+Muon requires gathering the complete optimization unit or implementing a
+distributed optimizer protocol; neither follows from selecting CPU/GPU state
+placement. Whole matrices in a batch, such as independently owned expert
+matrices, remain complete optimization units.
 
 ## External validation
 

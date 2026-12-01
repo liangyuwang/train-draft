@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import Any, Mapping
 
 from ..core.blocks import GradientSink, WeightView
+from ..core.precision import AdapterPrecisionProfile
 
 
 @dataclass
@@ -54,13 +55,19 @@ class FunctionalBlock:
     ``recompute`` is the default; ``retain`` differentiates the original graph
     and requires the forward weight lease to remain valid through backward.
     CUDA actions are submitted from one host thread by the backend.
+    Optional ``precision_profile`` records the module author's recipe and
+    guarantees. It does not change autocast, choose kernels, or prove internal
+    arithmetic; changing the recipe requires constructing a new adapter/plan.
     """
 
     def __init__(
         self, module: Any, parameter_names: Mapping[str, str], *, activation_policy: str = "recompute",
+        precision_profile: AdapterPrecisionProfile | None = None,
     ) -> None:
         if activation_policy not in ("recompute", "retain"):
             raise ValueError("Activation policy must be 'recompute' or 'retain'")
+        if precision_profile is not None and not isinstance(precision_profile, AdapterPrecisionProfile):
+            raise TypeError("precision_profile must be an AdapterPrecisionProfile or None")
         parameters = dict(module.named_parameters(remove_duplicate=False))
         if set(parameters) != set(parameter_names):
             raise ValueError("parameter_names must cover every module parameter name, including aliases")
@@ -79,10 +86,15 @@ class FunctionalBlock:
         self.parameter_names = dict(parameter_names)
         self.parameter_keys = tuple(dict.fromkeys(parameter_names.values()))
         self._activation_policy = activation_policy
+        self._precision_profile = precision_profile
 
     @property
     def activation_policy(self) -> str:
         return self._activation_policy
+
+    @property
+    def precision_profile(self) -> AdapterPrecisionProfile | None:
+        return self._precision_profile
 
     def _parameters(self, lease: WeightView, *, grad: bool) -> tuple[dict[str, Any], dict[str, Any]]:
         if lease.released:
@@ -166,10 +178,12 @@ class FunctionalBlock:
 
         Returns the input gradient, or None for nondifferentiable inputs. The
         caller owns gradient normalization, loss scaling, and cross-rank SUM.
-        Accumulation buffers are FP32, but each functional parameter gradient
-        has the parameter's dtype before conversion. True FP32 GEMM weight-
-        gradient production requires a kernel-specific adapter; this reference
-        adapter does not claim to provide it for BF16/FP16 parameters.
+        The sink selects accumulation storage, independently of each functional
+        parameter gradient's initial parameter dtype. FP32 accumulation does
+        not make BF16/FP16 GEMM weight-gradient production FP32; that requires a
+        kernel-specific adapter. BF16 accumulation storage rounds each submitted
+        contribution back to BF16 after the local FP32 addition. Input-gradient
+        and collective precision are separate from accumulation storage.
         """
         import torch
 

@@ -28,7 +28,7 @@ class OffloadConfigurationTests(unittest.TestCase):
         signature = inspect.signature(OffloadPolicy)
         for name, value in expected.items():
             self.assertEqual(signature.parameters[name].default,
-                             None if name == "master_grad" else value)
+                             None if name in {"master_grad", "grad_storage_dtype"} else value)
             self.assertEqual(result.origins[f"offload.{name}"], "default")
         self.assertTrue(registry.frozen)
         self.assertIs(registry, get_offload_registry())
@@ -156,7 +156,9 @@ class OffloadConfigurationTests(unittest.TestCase):
         self.assertEqual(result.warnings, ())
         with self.assertRaisesRegex(ValueError, "CPU gradient offload requires"):
             OffloadPolicy(grad=True, grad_storage_dtype="bfloat16")
-        for dtype in (None, True, 32):
+        self.assertFalse(OffloadPolicy(grad_storage_dtype=None).has_explicit_gradient_dtype)
+        self.assertTrue(OffloadPolicy(grad_storage_dtype="float32").has_explicit_gradient_dtype)
+        for dtype in (True, 32):
             with self.subTest(dtype=dtype), self.assertRaises(TypeError):
                 OffloadPolicy(grad_storage_dtype=dtype)
         for dtype in ("float16", "float64", "bf16"):

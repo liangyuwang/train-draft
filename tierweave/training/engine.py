@@ -23,6 +23,7 @@ from ..core.parameters import ParameterPlacement
 from ..compiler.validation import describe_rank_graph, validate_joint_graphs
 from .joint_schedule import JointCommunicationPlan, normalize_block_plans, plan_joint_communication
 from .options import engine_option_default, validate_engine_options
+from .precision import resolve_invocation_precision
 from .buffers import buffer_slot_bytes, buffer_slot_layouts
 from .schedules import make_1f1b_schedule
 from .step_bindings import StepBindings, bind_step_graph, require_step_bindings
@@ -44,6 +45,25 @@ def suggested_parameter_order(invocations: Sequence[Invocation]) -> tuple[str, .
         for key in invocation.block.parameter_keys:
             first_use.setdefault(key, index)
     return tuple(sorted(first_use, key=lambda key: -first_use[key]))
+
+
+def _matches_block_plans(local: Sequence[BlockPlan], declared: Sequence[BlockPlan]) -> bool:
+    """Legacy registries may omit parameter precision, never adapter protocols.
+
+    The global registry must stay identical on every rank. Filling only its
+    local row would change certification metadata depending on the observer.
+    Every invocation still retains its independently resolved local record.
+    """
+    if len(local) != len(declared):
+        return False
+    for actual, expected in zip(local, declared):
+        if expected.precision is None:
+            if actual.precision is not None and actual.precision.adapter is not None:
+                return False
+            actual = replace(actual, precision=None)
+        if actual != expected:
+            return False
+    return True
 
 
 @dataclass(frozen=True)
@@ -188,7 +208,9 @@ class TrainingEngine:
         if referenced != set(store.entries):
             raise ValueError("Store keys must exactly match the invocations' unique parameter keys")
         self.store = store
-        self.invocations = tuple(invocations)
+        self.invocations = resolve_invocation_precision(
+            invocations, {key: entry.spec for key, entry in store.entries.items()}, rank=store.rank,
+        )
         self._local_block_plans = tuple(call.plan for call in self.invocations)
         self._activation_signature = tuple(
             (call.id, call.activation_policy, call.activation_bytes) for call in self.invocations
@@ -227,7 +249,9 @@ class TrainingEngine:
         self._block_plans = None if block_plans is None else normalize_block_plans(mesh, block_plans)
         if self.block_plans is None and any(call.communication is not None for call in self.invocations):
             raise ValueError("Declared block communication requires global block_plans")
-        if self.block_plans is not None and tuple(call.plan for call in self.invocations) != self.block_plans[store.rank]:
+        if self.block_plans is not None and not _matches_block_plans(
+            self._local_block_plans, self.block_plans[store.rank],
+        ):
             raise ValueError("Local invocations differ from the global block communication plan")
         self._block_signature = (() if self.block_plans is None else tuple(
             (rank, tuple(plan.signature for plan in plans)) for rank, plans in self.block_plans.items()
@@ -320,6 +344,7 @@ class TrainingEngine:
         self._storage_signature = self._current_storage_signature()
         if pipeline is not None:
             self._validate_pipeline_registry()
+            self._validate_precision_boundaries(self.invocations)
         if self.layout_plan is not None:
             layout_groups = {group.name: group for group in self.layout_plan.groups}
             mesh = None if communicator is None else getattr(communicator.groups, "mesh", None)
@@ -378,6 +403,7 @@ class TrainingEngine:
                       getattr(entry.spec, "master_weight_residency", "cpu"),
                       getattr(entry.spec, "optimizer_state_residency", "cpu"),
                       getattr(entry.spec, "grad_storage_dtype", "float32"),
+                      entry.spec.optimizer.orthogonal_dtype if entry.spec.optimizer.kind == "muon" else None,
                       tuple(entry.optimizer_state))
                      for key, entry in sorted(self.store.entries.items()))
 
@@ -414,6 +440,9 @@ class TrainingEngine:
             raise ValueError("Phase invocations must have unique ids and cannot be empty")
         if {key for call in calls for key in call.block.parameter_keys} != set(self.keys):
             raise ValueError("A phase must reference exactly the existing store keys")
+        calls = resolve_invocation_precision(
+            calls, {key: entry.spec for key, entry in self.store.entries.items()}, rank=self.store.rank,
+        )
         selected_config = self.config if config is None else config
         if not isinstance(selected_config, EngineConfig):
             raise TypeError("config must be an EngineConfig")
@@ -428,7 +457,7 @@ class TrainingEngine:
         plans = (self.block_plans if block_plans is None
                  else normalize_block_plans(mesh, block_plans))
         local_plans = tuple(call.plan for call in calls)
-        if plans is not None and local_plans != plans[self.store.rank]:
+        if plans is not None and not _matches_block_plans(local_plans, plans[self.store.rank]):
             raise ValueError("Phase invocations differ from the global block communication plan")
         if plans is None and any(call.communication is not None for call in calls):
             raise ValueError("Declared phase communication requires global block_plans")
@@ -442,6 +471,7 @@ class TrainingEngine:
                             inspect.signature(getattr(call.block, phase, None)).bind(*([None] * arity), context=None)
                         except (TypeError, ValueError) as error:
                             raise TypeError(f"Communicating block {call.id!r} {phase} must accept context=") from error
+        self._validate_precision_boundaries(calls)
         self._phases[name] = _Phase(
             tuple(calls), selected_config, plans, local_plans,
             tuple((call.id, call.activation_policy, call.activation_bytes) for call in calls),
@@ -539,6 +569,34 @@ class TrainingEngine:
         if set(self.parameter_order) != {spec.key for spec in self.pipeline.parameters}:
             raise ValueError("Parameter order must cover the global pipeline registry exactly")
 
+    def _validate_precision_boundaries(self, calls: Sequence[Invocation]) -> None:
+        """Match declared endpoint dtypes to the functional stage's PP wires."""
+        if self.pipeline is None:
+            return
+        stage = self.communicator.groups.mesh.coordinates(self.store.rank)[1]
+
+        def check(call: Invocation, phase: str, port_kind: str, port: str, expected: str) -> None:
+            adapter = call.precision.adapter
+            description = None if adapter is None else adapter.phases.get(phase)
+            if description is None:
+                return
+            role = adapter.rank_roles.get(self.store.rank)
+            compute = (description.roles.get(role) if role is not None else
+                       next(iter(description.roles.values())) if len(description.roles) == 1 else None)
+            if compute is None:
+                return  # Role coverage is checked by precision/protocol resolution.
+            actual = getattr(compute, port_kind).get(port)
+            if actual is not None and actual != expected:
+                raise ValueError(f"Adapter precision {call.id!r} {phase} {port_kind}.{port} "
+                                 f"differs from the pipeline boundary dtype {expected}")
+
+        if stage > 0:
+            check(calls[0], "forward", "inputs", "activation", self.pipeline.boundaries[stage - 1].dtype)
+            check(calls[0], "backward", "outputs", "input_gradient",
+                  self.pipeline.gradient_boundaries[stage - 1].dtype)
+        if stage < len(self.pipeline.boundaries):
+            check(calls[-1], "forward", "outputs", "activation", self.pipeline.boundaries[stage].dtype)
+
     def _validate_step(
         self, batches: Sequence[Microbatch], loss_fn: Callable[[Any, Any], Any] | None,
         loss_scale: float, phase: str,
@@ -557,11 +615,17 @@ class TrainingEngine:
                  for call in selected.invocations) != selected.activation_signature:
             raise ValueError("Activation policies changed; rebuild the engine and its storage collectively")
         if tuple(call.plan for call in selected.invocations) != selected.local_plans:
-            raise ValueError("Block communication changed; rebuild and certify the engine collectively")
+            raise ValueError("Block communication or precision changed; rebuild and certify the engine collectively")
         if tuple(tuple(call.block.parameter_keys) for call in selected.invocations) != selected.parameter_keys:
             raise ValueError("Block parameter keys changed; register a phase or rebuild storage and engine")
         if self._current_storage_signature() != self._storage_signature:
             raise ValueError("Parameter placement or optimizer state schema changed; rebuild storage and engine")
+        # Adapter acknowledgments are mutable model attributes. Recheck them
+        # even when graph structure comes from an already certified cache entry.
+        resolve_invocation_precision(
+            selected.invocations, {key: entry.spec for key, entry in self.store.entries.items()},
+            rank=self.store.rank,
+        )
         memory = self.retained_memory(len(batches), phase=phase)
         if selected.config.max_retained_bytes is not None:
             required = memory["required_retained_bytes"]
@@ -650,6 +714,7 @@ class TrainingEngine:
                 mesh, pipeline_plan, self.pipeline.parameters, microbatches=len(batches),
                 parameter_order=self.parameter_order,
                 statistics=selected.config.check_finite or selected.config.max_grad_norm is not None,
+                clipping=selected.config.max_grad_norm is not None,
                 buckets=self.layout_plan.buckets if self.layout_plan is not None else None,
                 block_plans=selected.block_plans,
             )

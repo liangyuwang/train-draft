@@ -14,6 +14,7 @@ from ..configuration import (
     ConfigRegistry, ConstraintSpec, EffectSpec, OptionSpec, ValidationIssue, ValidationResult,
 )
 from ..runtime.weights import DEFAULT_MAX_PINNED_BYTES
+from ..core.precision import DEFAULT_GRAD_STORAGE_DTYPE
 
 
 _SCHEDULING_CONDITIONS = (
@@ -95,7 +96,7 @@ _ENGINE_OPTIONS = (
         scope="global", change_timing="rebuild_engine_collectively",
         effects=(
             EffectSpec("update_semantics", "changes", "Clipping changes the gradient used by the optimizer."),
-            EffectSpec("numerics", "changes", "Computes an FP64 global norm and scales the configured reduced gradients."),
+            EffectSpec("numerics", "changes", "Uses FP32 sums of squared owner gradients for global L2 clipping; nonfinite gradients or statistics reject the update. Applies the accepted coefficient in FP32 optimizer math."),
             EffectSpec("reproducibility", "unknown", "Reduction rounding depends on the backend and collective algorithm."),
             EffectSpec("memory", "changes", "Requires global statistics and their host staging buffers."),
             EffectSpec("performance", "changes", "Optimizer computation waits for the global norm."),
@@ -208,8 +209,8 @@ _OFFLOAD_OPTIONS = (
         ),
     ),
     OptionSpec(
-        "offload.grad_storage_dtype", str, "float32", choices=("float32", "bfloat16"),
-        description="Persistent device gradient dtype; CPU offload always requires float32.",
+        "offload.grad_storage_dtype", str, DEFAULT_GRAD_STORAGE_DTYPE, choices=("float32", "bfloat16"),
+        description="Legacy alias for precision.grad_storage_dtype; persistent device gradient dtype, with CPU offload requiring float32.",
         scope="block", change_timing="recreate_store_and_rebuild_engine_collectively",
         effects=(
             EffectSpec("update_semantics", "changes", "Selects stored gradient precision, including BF16 rounding after each contribution."),

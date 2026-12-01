@@ -16,6 +16,7 @@ from typing import Any
 
 from .communication import GroupSpec
 from .parameters import ParameterPlacement
+from .precision import DEFAULT_WEIGHT_DTYPE, DEFAULT_GRAD_STORAGE_DTYPE
 from .topology import MemoryDomain, ResourceTopology
 
 
@@ -104,7 +105,7 @@ class ParameterLayoutSpec:
     shape: tuple[int, ...]
     stage: int
     group: str
-    dtype: str = "bfloat16"
+    dtype: str = DEFAULT_WEIGHT_DTYPE
     residency: str = "resident"
     state_names: tuple[str, ...] = ("momentum",)
     owner_rank: int | None = None
@@ -113,7 +114,7 @@ class ParameterLayoutSpec:
     gradient_residency: str = "device"
     master_weight_residency: str = "cpu"
     optimizer_state_residency: str = "cpu"
-    grad_storage_dtype: str = "float32"
+    grad_storage_dtype: str = DEFAULT_GRAD_STORAGE_DTYPE
 
     def __post_init__(self) -> None:
         _text(self.key, "parameter key")
@@ -280,7 +281,7 @@ class BucketLayout:
     gradient_residency: str = "device"
     master_weight_residency: str = "cpu"
     optimizer_state_residency: str = "cpu"
-    grad_storage_dtype: str = "float32"
+    grad_storage_dtype: str = DEFAULT_GRAD_STORAGE_DTYPE
 
     def __post_init__(self) -> None:
         _text(self.id, "bucket id")

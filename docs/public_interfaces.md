@@ -39,6 +39,13 @@ overlap and consume more memory; they do not guarantee throughput.
 
 ### Per-block offload controls
 
+New code can use `BlockConfig(offload=..., precision=PrecisionPolicy(...))` and
+`apply_block_config` to resolve placement and precision together. Each block
+then carries its effective `ResolvedBlockPrecision`; adapter computation and
+communication have explicit versioned declarations. See
+[block precision](precision.md) for this API and the fixed global FP32 norm
+policy. The offload-only APIs below remain compatibility entry points.
+
 The same configuration machinery exposes init-time placement through
 `get_offload_registry()`. Booleans select component CPU placement and a typed
 selector chooses device gradient storage precision. `OffloadPolicy` uses these

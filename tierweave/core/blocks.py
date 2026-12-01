@@ -11,6 +11,7 @@ from types import MappingProxyType
 from typing import Any, Mapping, Protocol
 
 from .fused import FusedOpContract
+from .precision import ResolvedBlockPrecision
 
 
 @dataclass(frozen=True)
@@ -22,6 +23,10 @@ class BlockCommunication:
     context and must join all its internal work through the registered backend.
     Each phase has one participant group; a multi-group algorithm must expose a
     self-contained protocol over a group containing all of its participants.
+    This communication group need not be a parameter's replica group. The
+    adapter owns internal reduction semantics and must submit each parameter
+    contribution exactly once under the GradientSink contract. Finalization
+    orders task completion; reads within the action need their own dependencies.
     """
 
     forward: FusedOpContract | None = None
@@ -62,6 +67,7 @@ class BlockPlan:
     id: str
     activation_policy: str = "recompute"
     communication: BlockCommunication | None = None
+    precision: ResolvedBlockPrecision | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.id, str) or not self.id:
@@ -71,6 +77,13 @@ class BlockPlan:
         communication = self.communication
         if communication is not None and not isinstance(communication, BlockCommunication):
             raise TypeError("Block communication must be a BlockCommunication value")
+        if self.precision is not None:
+            if not isinstance(self.precision, ResolvedBlockPrecision):
+                raise TypeError("Block precision must be a ResolvedBlockPrecision value")
+            if self.precision.adapter is not None:
+                for phase, description in self.precision.adapter.phases.items():
+                    if description.communication and (communication is None or getattr(communication, phase) is None):
+                        raise ValueError(f"Adapter {phase} communication precision requires its BlockCommunication contract")
         if (communication is not None and self.activation_policy == "recompute"
                 and communication.forward is not None):
             if communication.backward is None:
@@ -87,12 +100,18 @@ class BlockPlan:
             return None
         signature = (self.id, phase, self.activation_policy if phase == "backward" else None,
                      contract.signature)
+        if self.precision is not None and self.precision.adapter is not None:
+            adapter_signature = self.precision.adapter.phase_signature(
+                phase, replay=phase == "backward" and self.activation_policy == "recompute")
+            if adapter_signature is not None:
+                signature += (adapter_signature,)
         return replace(contract, signature=repr(signature))
 
     @property
     def signature(self) -> tuple[Any, ...]:
         return (self.id, self.activation_policy,
-                None if self.communication is None else self.communication.signature)
+                None if self.communication is None else self.communication.signature,
+                None if self.precision is None else self.precision.signature)
 
 
 class WeightView(Protocol):
@@ -109,7 +128,25 @@ class WeightView(Protocol):
 
 
 class GradientSink(Protocol):
-    """Version checks and accumulation; model adapters need no store internals."""
+    """Version checks and local contributions for the declared parameter key.
+
+    Each non-None contribution must have that optimization unit's shape and
+    device. The training engine later SUMs contributions over the parameter's
+    replica group; it does not detect already-reduced or duplicated gradients.
+    If an adapter has already reduced across replicas, it must arrange exactly
+    one contribution per covered set, for example with a canonical contributor.
+    None denotes no local contribution, not a request to skip the group's update.
+
+    A device sink may enqueue its read immediately on the current task stream.
+    Join asynchronous producers into that stream BEFORE calling accumulate;
+    joining only in the phase finalizer cannot order an earlier read. Submitted
+    storage must not be mutated or recycled by the adapter: an offloaded sink
+    may retain it after backward returns for D2H. Submit an independent tensor
+    when the producing workspace will be reused.
+
+    Contribution dtype and accumulator storage dtype are separate contracts.
+    Neither specifies activation/input-gradient dtype or collective arithmetic.
+    """
 
     def parameter_version(self, key: str) -> int: ...
 
@@ -166,6 +203,7 @@ class Invocation:
     activation_bytes: int | None = None
     activation_policy: str = field(init=False)
     communication: BlockCommunication | None = None
+    precision: ResolvedBlockPrecision | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.id, str) or not self.id:
@@ -188,4 +226,4 @@ class Invocation:
 
     @property
     def plan(self) -> BlockPlan:
-        return BlockPlan(self.id, self.activation_policy, self.communication)
+        return BlockPlan(self.id, self.activation_policy, self.communication, self.precision)

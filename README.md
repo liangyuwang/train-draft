@@ -27,6 +27,7 @@ counted once, while each use contributes computation, activations and gradients.
 | Placement | Profile-driven contiguous stage partitioning under memory constraints, shared-parameter affinity and whole-parameter owner balancing |
 | Profiling | Measured-cost database, resource simulator and host-observed execution traces |
 | Configuration and inspection | Registered controls, declared capabilities, structured candidate validation and immutable plan previews |
+| Precision contracts | Per-block storage policies and resolved records, adapter compute/communication recipes, FP32 global clipping statistics |
 | Fused operation interface | Block phase contracts join PP/update planning, with registered completion adapters and certified resource admission; no bundled fused kernels |
 | Recovery primitives | Drained-boundary owner-sharded state serialization and validated restore |
 
@@ -97,6 +98,12 @@ duration estimates do not establish actual peak memory or throughput. No
 automatic tuning or training execution occurs. See
 [public interfaces](docs/public_interfaces.md) for a mixed-residency PP example,
 custom registries and capability/validation contracts.
+
+Per-block placement and precision are resolved together by `BlockConfig` and
+`apply_block_config` before allocation. Plans record actual CPU/device storage,
+framework arithmetic and optional adapter compute/communication declarations.
+Global norm statistics use FP32 without requiring FP64 device support. See
+[precision configuration and adapter contracts](docs/precision.md).
 
 ## Static validation without a training environment
 

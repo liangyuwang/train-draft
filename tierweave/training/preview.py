@@ -18,6 +18,11 @@ from ..core.communication import ParallelMesh
 from ..core.fused import SchedulingPolicy
 from ..core.parameters import ParameterPlacement
 from ..core.layout import BucketLayout, BucketLayoutPlan, ParameterRegion
+from ..core.precision import (
+    AdapterPrecisionProfile, DEFAULT_GRAD_STORAGE_DTYPE, GRADIENT_ADD_DTYPE, GLOBAL_NORM_DTYPE,
+    MASTER_WEIGHT_DTYPE, OPTIMIZER_ELEMENTWISE_DTYPE, OPTIMIZER_STATE_DTYPE,
+    ParameterPrecision, ResolvedBlockPrecision,
+)
 from ..core.tensors import TensorSpec
 from ..runtime.distributed import Communicator, ProcessGroups
 from ..runtime.weights import DEFAULT_MAX_PINNED_BYTES, Residency
@@ -25,6 +30,7 @@ from .engine import EngineConfig, Microbatch, PipelineConfig, TrainingEngine
 from .optim import OptimizerConfig
 from .state import ParameterSpec
 from .buffers import buffer_slot_bytes
+from .precision import resolve_invocation_precision
 
 
 def _integer(value: int, name: str, *, positive: bool = False) -> None:
@@ -46,7 +52,7 @@ class ParameterDescription:
     gradient_residency: str = "device"
     master_weight_residency: str = "cpu"
     optimizer_state_residency: str = "cpu"
-    grad_storage_dtype: str = "float32"
+    grad_storage_dtype: str = DEFAULT_GRAD_STORAGE_DTYPE
 
     def __post_init__(self) -> None:
         if not isinstance(self.placement, ParameterPlacement):
@@ -82,6 +88,7 @@ class InvocationDescription:
     activation_policy: str = "recompute"
     activation_bytes: int | None = None
     communication: BlockCommunication | None = None
+    precision: ResolvedBlockPrecision | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.id, str) or not self.id:
@@ -90,7 +97,7 @@ class InvocationDescription:
             raise ValueError("activation_policy must be 'recompute' or 'retain'")
         if self.activation_bytes is not None:
             _integer(self.activation_bytes, "activation_bytes")
-        BlockPlan(self.id, self.activation_policy, self.communication)
+        BlockPlan(self.id, self.activation_policy, self.communication, self.precision)
         keys = _tuple(self.parameter_keys, "parameter_keys")
         if any(not isinstance(key, str) or not key for key in keys):
             raise ValueError("Parameter keys must be nonempty strings")
@@ -295,6 +302,7 @@ class _StoreMetadata:
 class _BlockMetadata:
     parameter_keys: tuple[str, ...]
     activation_policy: str = "recompute"
+    precision_profile: AdapterPrecisionProfile | None = None
 
     def forward(self, *args: Any, **kwargs: Any) -> Any:
         raise RuntimeError("Metadata-only preview blocks cannot execute")
@@ -312,13 +320,73 @@ def _loss_metadata(*args: Any) -> Any:
     raise RuntimeError("Training previews must never evaluate a loss")
 
 
-def _describe_invocation(call: InvocationDescription) -> dict[str, Any]:
+def _parameter_precision_report(parameter: ParameterPrecision, device: str) -> dict[str, Any]:
+    """Describe the implemented tensor paths without claiming kernel arithmetic."""
+    location = lambda residency: "cpu" if residency == "cpu" else device
+    cpu_optimizer = (parameter.gradient_residency == "cpu"
+                     and parameter.master_weight_residency == "cpu"
+                     and parameter.optimizer_state_residency == "cpu")
+    candidate_device = "cpu" if cpu_optimizer else device
+    roles = {
+        "weight": {
+            "storage": {"dtype": parameter.weight_dtype, "device": device,
+                        "residency": parameter.weight_residency},
+            "backing": {"dtype": parameter.weight_dtype, "device": "cpu"},
+            "math": {"tensor_dtype": "adapter_defined", "device": device},
+            "communication": {"publication_wire_dtype": parameter.weight_dtype},
+            "control": "configurable_storage_adapter_owned_math",
+        },
+        "gradient": {
+            "storage": {"dtype": parameter.grad_storage_dtype,
+                        "device": location(parameter.gradient_residency)},
+            "math": {"add_dtype": GRADIENT_ADD_DTYPE,
+                     "rounding_dtype": parameter.grad_storage_dtype,
+                     "device": location(parameter.gradient_residency),
+                     "produced_dtype": "adapter_defined"},
+            "communication": {"wire_dtype": parameter.grad_storage_dtype,
+                              "reduction_dtype": "backend_defined"},
+            "control": "configurable_device_storage_fixed_cpu_float32",
+        },
+        "master_weight": {
+            "storage": {"dtype": MASTER_WEIGHT_DTYPE, "device": location(parameter.master_weight_residency)},
+            "math": {"tensor_dtype": OPTIMIZER_ELEMENTWISE_DTYPE,
+                     "device": location(parameter.master_weight_residency)},
+            "owner_only": True, "control": "fixed_dtype",
+        },
+        "optimizer_state": {
+            "storage": {"dtype": OPTIMIZER_STATE_DTYPE,
+                        "device": location(parameter.optimizer_state_residency)},
+            "math": {"tensor_dtype": OPTIMIZER_ELEMENTWISE_DTYPE, "device": candidate_device},
+            "owner_only": True, "control": "fixed_dtype",
+        },
+        "update_direction": {
+            "math": {"tensor_dtype": OPTIMIZER_ELEMENTWISE_DTYPE, "device": candidate_device},
+            "owner_only": True, "control": "fixed_dtype",
+        },
+    }
+    if parameter.optimizer_kind == "muon":
+        # CPU-gradient/BOTHCPU keeps momentum preparation on CPU but runs the
+        # matrix iterations on the configured compute device.
+        roles["muon_orthogonalization"] = {
+            "math": {"tensor_dtype": parameter.muon_orthogonal_dtype, "device": device,
+                     "accumulation_dtype": "backend_defined"},
+            "owner_only": True, "control": "configurable_tensor_dtype",
+        }
+        roles["update_direction"]["math"]["device"] = device
+    return {**parameter.to_dict(), "roles": roles}
+
+
+def _describe_invocation(call: InvocationDescription, resolved: Invocation, device: str) -> dict[str, Any]:
     # Communication resource maps are immutable views, not deepcopy targets.
     communication = call.communication
     return {
         "id": call.id, "parameter_keys": call.parameter_keys,
         "forward_seconds": call.forward_seconds, "backward_seconds": call.backward_seconds,
         "activation_policy": call.activation_policy, "activation_bytes": call.activation_bytes,
+        "precision": {**resolved.precision.to_dict(),
+                      "parameters": [_parameter_precision_report(parameter, device)
+                                     for parameter in resolved.precision.parameters],
+                      "math_scope": "tensor dtypes; kernel accumulation and backend math modes are adapter/backend contracts"},
         "communication": None if communication is None else {
             "forward": None if communication.forward is None else asdict(communication.forward),
             "backward": None if communication.backward is None else asdict(communication.backward),
@@ -486,25 +554,35 @@ def compile_training_preview(
     mesh = description.mesh
     pipeline = PipelineConfig(description.boundaries,
         tuple(parameter.placement for parameter in description.parameters), description.gradient_boundaries)
+    stores = {rank.rank: _describe_store(description, rank.rank, max_pinned_bytes)
+              for rank in description.ranks}
+    resolved_invocations = {}
+    for rank in description.ranks:
+        calls = tuple(Invocation(
+            call.id, _BlockMetadata(call.parameter_keys, call.activation_policy,
+                                    None if call.precision is None else call.precision.adapter),
+            call.forward_seconds, call.backward_seconds, activation_bytes=call.activation_bytes,
+            communication=call.communication, precision=call.precision,
+        ) for call in rank.invocations)
+        resolved_invocations[rank.rank] = resolve_invocation_precision(
+            calls, {key: entry.spec for key, entry in stores[rank.rank].entries.items()}, rank=rank.rank,
+        )
     block_plans = None
     if any(call.communication is not None for rank in description.ranks for call in rank.invocations):
-        block_plans = {rank.rank: tuple(BlockPlan(call.id, call.activation_policy, call.communication)
-                                      for call in rank.invocations) for rank in description.ranks}
+        block_plans = {rank: tuple(call.plan for call in calls)
+                       for rank, calls in resolved_invocations.items()}
     graphs, manifests, resources = {}, {}, []
     local_cpu = (mesh.world_size == 1 and description.layout_plan is None and block_plans is None
                  and any(parameter.gradient_residency == "cpu" for parameter in description.parameters))
     for rank in description.ranks:
-        store = _describe_store(description, rank.rank, max_pinned_bytes)
+        store = stores[rank.rank]
         # ProcessGroups.__init__ stores metadata only. No create/preflight call,
         # process-group handle, communicator warmup or distributed I/O occurs.
         groups = ProcessGroups(mesh, rank.rank, {group.name: None for group in mesh.groups()},
                                "nccl" if description.device_type == "cuda" else "gloo")
         if description.layout_plan is not None and description.layout_plan.hierarchies:
             groups.configure_cpu(description.layout_plan, create=False)
-        invocations = tuple(Invocation(call.id, _BlockMetadata(call.parameter_keys, call.activation_policy),
-                                       call.forward_seconds, call.backward_seconds,
-                                       activation_bytes=call.activation_bytes,
-                                       communication=call.communication) for call in rank.invocations)
+        invocations = resolved_invocations[rank.rank]
         engine = TrainingEngine(store, invocations, _NoExecution(), config=config,
             communicator=None if local_cpu else Communicator(groups),
             pipeline=None if local_cpu else pipeline, parameter_order=description.parameter_order,
@@ -543,8 +621,38 @@ def compile_training_preview(
                         "optimizer_state_residency": parameter.optimizer_state_residency,
                         "grad_storage_dtype": parameter.grad_storage_dtype,
                         "optimizer": asdict(parameter.optimizer)} for parameter in description.parameters],
-        "invocations": [{"rank": rank.rank, "calls": [_describe_invocation(call) for call in rank.invocations]}
-                        for rank in description.ranks],
+        "invocations": [{"rank": rank.rank, "calls": [
+            _describe_invocation(call, resolved, description.device_type)
+            for call, resolved in zip(rank.invocations, resolved_invocations[rank.rank])
+        ]} for rank in description.ranks],
+        "gradient_statistics": {
+            "scope": "world", "parameter_counting": "owner_only",
+            "enabled": config.check_finite or config.max_grad_norm is not None,
+            "accumulation_dtype": GLOBAL_NORM_DTYPE, "wire_dtype": GLOBAL_NORM_DTYPE,
+            "check_finite": config.check_finite,
+            "norm": "l2" if config.max_grad_norm is not None else None,
+            "algorithm": "fp32_sum_of_squares" if config.max_grad_norm is not None else "finite_only",
+            "local_statistics": "on_gradient_storage_device_after_reduction",
+            "local_granularity": "bucket_and_final_contribution",
+            "device_statistics_lane": "optimizer",
+            "partials_by_rank": [{
+                "rank": rank,
+                "cpu": sum(task.lane.value == "cpu" for name, task in graph.tasks.items()
+                           if name.startswith("step0/gradient_statistics/part")),
+                "device": sum(task.lane.value == "optimizer" for name, task in graph.tasks.items()
+                              if name.startswith("step0/gradient_statistics/part")),
+                "task_ids": tuple(name for name in graph.tasks
+                                  if name.startswith("step0/gradient_statistics/part")),
+            } for rank, graph in sorted(graphs.items())],
+            "communication_domain": ("cpu" if any(parameter.gradient_residency == "cpu"
+                                                     for parameter in description.parameters) else "device"),
+            "summary_fields": (["sum_of_squares", "nonfinite_flag"]
+                               if config.max_grad_norm is not None else ["nonfinite_flag"]),
+            "clipping_epsilon": 1e-6 if config.max_grad_norm is not None else None,
+            "coefficient_application": "optimizer_fp32_math",
+            "max_grad_norm": config.max_grad_norm,
+            "control": "fixed_dtype",
+        },
         "scheduling": None if description.scheduling is None else {
             "capacities": dict(description.scheduling.capacities),
             "max_in_flight": description.scheduling.max_in_flight,

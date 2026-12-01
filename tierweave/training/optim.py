@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from typing import Any, Mapping
 import math
 
+from ..core.precision import DEFAULT_MUON_ORTHOGONAL_DTYPE
+
 
 @dataclass(frozen=True)
 class OptimizerConfig:
@@ -22,7 +24,7 @@ class OptimizerConfig:
     beta1: float = 0.9
     beta2: float = 0.999
     eps: float = 1e-8
-    orthogonal_dtype: str = "float32"
+    orthogonal_dtype: str = DEFAULT_MUON_ORTHOGONAL_DTYPE
 
     def __post_init__(self) -> None:
         if self.kind not in {"muon", "adamw"}:

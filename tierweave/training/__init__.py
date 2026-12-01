@@ -38,6 +38,7 @@ from .joint_schedule import (
 )
 from .options import get_offload_registry, get_training_registry
 from .offload import OffloadPolicy, apply_block_offload, resolve_block_offload
+from .precision import BlockConfig, AppliedBlockConfig, PrecisionPolicy, apply_block_config, get_precision_registry
 from .capabilities import get_training_capabilities
 from .preview import (
     InvocationDescription,
@@ -81,6 +82,11 @@ __all__ = [
     "OffloadPolicy",
     "apply_block_offload",
     "resolve_block_offload",
+    "BlockConfig",
+    "AppliedBlockConfig",
+    "PrecisionPolicy",
+    "apply_block_config",
+    "get_precision_registry",
     "get_training_capabilities",
     "InvocationDescription",
     "ParameterDescription",

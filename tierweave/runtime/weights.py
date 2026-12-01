@@ -12,6 +12,7 @@ from threading import RLock
 from typing import Any, Iterable, Mapping
 
 from ..core import TaskContext
+from ..core.precision import DEFAULT_WEIGHT_DTYPE
 from .memory import HostBatch, PinnedPool
 
 DEFAULT_MAX_PINNED_BYTES = 1 << 30
@@ -29,7 +30,7 @@ class WeightSpec:
     key: str
     owner_rank: int = 0
     residency: Residency = Residency.RESIDENT
-    dtype: str = "bfloat16"
+    dtype: str = DEFAULT_WEIGHT_DTYPE
 
     def __post_init__(self) -> None:
         if not isinstance(self.key, str) or not self.key:

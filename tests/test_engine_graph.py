@@ -107,7 +107,7 @@ class EngineGraphTests(unittest.TestCase):
         plan = self.build(owner=1)
         self.assertFalse(any("/optimizer/" in key for key in plan.graph.tasks))
         self.assertEqual([call.operation for call in plan.manifest],
-                         ["reduce", "reduce", "all_reduce_sum", "broadcast", "broadcast"])
+                         ["reduce", "reduce", "all_reduce_max", "broadcast", "broadcast"])
 
     def test_optional_finite_fence_is_explicit(self):
         plan = self.build(finite=False)

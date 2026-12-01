@@ -5,8 +5,9 @@ They are intended to run later in the validation environment.
 """
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
-from tierweave.core import Lane, Task, TaskGraph
+from tierweave.core import Lane, Task, TaskContext, TaskGraph
 from tierweave.core.layout import BucketLayout, ParameterRegion
 from tierweave.runtime import Residency
 from tierweave.training import UpdateGraphBuilder
@@ -97,16 +98,74 @@ class UpdateGraphTests(unittest.TestCase):
         for key in store.entries:
             self.assertIn("pipeline_ready", graph.tasks[f"step0/publish/{key}/stage"].dependencies)
         self.assertEqual([call.operation for call in result.manifest],
-                         ["reduce", "reduce", "all_reduce_sum", "broadcast", "broadcast"])
+                         ["reduce", "reduce", "all_reduce_max", "broadcast", "broadcast"])
         self.assertTrue(all(call.root == 1 for call in result.manifest if call.operation in {"reduce", "broadcast"}))
 
-    def test_clipping_reads_global_statistics_before_gpu_update(self):
+    def test_clipping_consumes_accepted_scalar_before_gpu_update(self):
         graph, store, backward, releases = graph_fixture()
         result = self.builder(store, config=settings(finite=False, clipping=1.0)).build(
             graph, begin_id="begin", last_backward=backward, reader_releases=releases)
         self.assertIsNotNone(result.acceptance_id)
         for key in store.entries:
-            self.assertIn(result.statistics_id, graph.tasks[f"step0/optimizer/{key}/compute"].dependencies)
+            task = graph.tasks[f"step0/optimizer/{key}/compute"]
+            self.assertIn(result.acceptance_id, task.dependencies)
+            self.assertNotIn(result.statistics_id, task.dependencies)
+            store.compute_bucket_update = lambda key, state, ctx, *, coefficient: coefficient
+            ctx = TaskContext(task.id, {result.acceptance_id: 0.125,
+                                       f"step0/optimizer/{key}/load": object()}, None)
+            self.assertEqual(task.action(ctx), 0.125)
+
+    def test_fp32_statistics_manifests_use_one_collective(self):
+        communicator = SimpleNamespace(groups=SimpleNamespace(
+            resolve=lambda name: (SimpleNamespace(ranks=(0, 1)), None)))
+        for clipping in (None, 1.0):
+            with self.subTest(clipping=clipping):
+                graph, store, backward, releases = graph_fixture()
+                result = self.builder(store, config=settings(clipping=clipping), communicator=communicator).build(
+                    graph, begin_id="begin", last_backward=backward, reader_releases=releases)
+                calls = [call for call in result.manifest if call.group == "world"]
+                expected = [("all_reduce_max", (1,), "float32")] if clipping is None else [
+                    ("all_reduce_sum", (2,), "float32")]
+                self.assertEqual([(call.operation, call.shape, call.dtype) for call in calls], expected)
+                self.assertNotIn("step0/normalized_gradient_statistics", graph.tasks)
+                self.assertNotIn("step0/global_gradient_scale", graph.tasks)
+                self.assertNotIn("step0/gradient_scale_device", graph.tasks)
+                self.assertEqual(graph.tasks["step0/statistics_host"].dependencies, (result.statistics_id,))
+
+    def test_only_final_owner_gradients_enter_norm(self):
+        graph, store, backward, releases = graph_fixture()
+        store.entries["left"].spec.owner_rank = 1
+        communicator = SimpleNamespace(groups=SimpleNamespace(
+            resolve=lambda name: (SimpleNamespace(ranks=(0, 1)), None)))
+        seen = []
+
+        def calculate(gradients, *, device):
+            seen.extend(gradients)
+            self.assertIs(device, store.device)
+            return "fp32-summary"
+
+        with patch("tierweave.training.updates.squared_norm_statistics", calculate):
+            result = self.builder(store, config=settings(clipping=1.0), communicator=communicator).build(
+                graph, begin_id="begin", last_backward=backward, reader_releases=releases)
+        self.assertEqual(set(result.local_statistics_ids), {"right"})
+        statistics = graph.tasks[result.local_statistics_ids["right"]]
+        self.assertEqual(statistics.action(TaskContext(statistics.id, {}, None)), "fp32-summary")
+        self.assertEqual(seen, [store.entries["right"].gradient])
+        self.assertEqual(statistics.dependencies, (result.reduction_ids["right"],))
+        self.assertEqual(statistics.lane, Lane.OPTIMIZER)
+        self.assertTrue(set(result.reduction_ids.values()) <= set(graph.tasks[result.statistics_id].dependencies))
+
+    def test_norm_overflow_and_nonfinite_values_reject_in_acceptance(self):
+        graph, store, backward, releases = graph_fixture()
+        result = self.builder(store, config=settings(clipping=1.0)).build(
+            graph, begin_id="begin", last_backward=backward, reader_releases=releases)
+        accept = graph.tasks[result.acceptance_id]
+        for values in ([float("inf"), 0.0], [float("nan"), 0.0], [1.0, 2.0]):
+            summary = SimpleNamespace(tolist=lambda values=values: values)
+            with self.subTest(values=values), self.assertRaises(FloatingPointError):
+                accept.action(TaskContext(accept.id, {"step0/statistics_host": summary}, None))
+        for key in store.entries:
+            self.assertIn(accept.id, graph.tasks[f"step0/optimizer/{key}/compute"].dependencies)
 
     def test_no_finite_or_clip_policy_omits_statistics(self):
         graph, store, backward, releases = graph_fixture()
@@ -114,6 +173,7 @@ class UpdateGraphTests(unittest.TestCase):
             graph, begin_id="begin", last_backward=backward, reader_releases=releases)
         self.assertIsNone(result.statistics_id)
         self.assertIsNone(result.acceptance_id)
+        self.assertFalse(result.local_statistics_ids)
         self.assertNotIn("step0/global_statistics", graph.tasks)
 
     def test_window_slots_wait_for_publication_commit(self):
