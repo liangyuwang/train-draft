@@ -7,10 +7,11 @@ versions; it can be used without constructing any of this training state.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field, replace
+import traceback
 from typing import Any, Iterable, Mapping, Sequence
 
 from ..core import TaskContext
-from ..core.layout import BucketLayout, BucketLayoutPlan, ParameterRegion
+from ..core.layout import BucketLayout, BucketLayoutPlan, ParameterRegion, PersistentBufferSpec
 from ..runtime.memory import HostBatch, PinnedPool
 from ..runtime.host_memory import PosixSharedMemoryBackend, SharedArena, SharedMemoryBackend
 from ..runtime.weights import (
@@ -211,6 +212,9 @@ class ParameterStore:
         The built-in POSIX provider supports single-host memory domains. Other
         domains require an explicitly supplied backend implementing coherent,
         locally CPU-addressable shared storage; no remote allocator is inferred.
+        Planned shared targets choose initialization/first-touch responsibility.
+        Strict locality labels require provider admission, including private CPU
+        backing/master/state; unlabelled private allocations retain torch.empty.
         """
         import torch
 
@@ -219,7 +223,13 @@ class ParameterStore:
         store = cls(device=device, rank=rank, max_pinned_bytes=max_pinned_bytes)
         store._communicator = communicator
         cpu_buckets = tuple(bucket for bucket in plan.buckets if bucket.gradient_residency == "cpu")
-        if cpu_buckets and communicator is not None:
+        explicit_placement = plan.topology is not None and any(
+            buffer.location == "cpu" and any(
+                plan.topology.cpu_locality(buffer.cpu_location(member)) is not None for member in buffer.ranks
+            ) for buffer in plan.buffers
+        )
+        cpu_setup = bool(cpu_buckets) or explicit_placement
+        if cpu_setup and communicator is not None:
             communicator.groups.configure_cpu(plan)
         if cpu_buckets and communicator is None and any(
                 len(group.ranks) > 1 for group in plan.groups
@@ -231,6 +241,25 @@ class ParameterStore:
         specs: dict[str, ParameterSpec] = {}
         backend: SharedMemoryBackend | None = None
         domain = None
+        allocations: dict[str, tuple[int, str | None, bool]] = {}
+
+        def finish_setup(failure: Exception | None, phase: str) -> None:
+            try:
+                if cpu_setup and communicator is not None:
+                    errors = communicator.groups.exchange_cpu_metadata(
+                        None if failure is None else f"{type(failure).__name__}: {failure}")
+                    if any(error is not None for error in errors):
+                        raise ValueError(f"CPU storage {phase} rejected: {errors}") from failure
+                elif failure is not None:
+                    raise failure
+            except BaseException:
+                if failure is not None:
+                    # Failed initializer frames may retain views into mmap arenas.
+                    # Clear those locals before closing the store's mappings.
+                    traceback.clear_frames(failure.__traceback__)
+                store.close()
+                raise
+
         failure = None
         try:
             providers: dict[str, SharedMemoryBackend] = {"posix": PosixSharedMemoryBackend()}
@@ -245,16 +274,32 @@ class ParameterStore:
                     if not all(callable(getattr(provider, method, None)) for method in ("validate", "create")):
                         raise TypeError("Shared-memory backends must implement validate() and create()")
                     providers[name] = provider
-            local_cpu = any(bucket.gradient_residency == "cpu" and set(bucket.keys).intersection(local_keys)
-                            for bucket in plan.buckets)
-            if local_cpu:
+            for buffer in local_buffers:
+                if buffer.location != "cpu":
+                    continue
+                target = buffer.cpu_location(rank)
+                locality = None if plan.topology is None else plan.topology.cpu_locality(target)
+                bucket = plan.bucket_for_parameter(buffer.regions[0].key)
+                shared = bucket.gradient_residency == "cpu" and buffer.kind in {"gradient", "backing"}
+                if not shared and locality is None:
+                    continue
                 if plan.topology is None:
-                    raise ValueError("CPU-gradient storage requires declared memory domains")
-                domain = plan.topology.cpu_domain(rank)
-                backend = providers.get(domain.backend)
+                    raise ValueError("CPU shared/placed storage requires declared memory domains")
                 if backend is None:
-                    raise ValueError(f"No shared-memory backend registered for {domain.backend!r}")
-                backend.validate(domain, plan.topology.rank_hosts)
+                    domain = plan.topology.cpu_domain(rank)
+                    backend = providers.get(domain.backend)
+                    if backend is None:
+                        raise ValueError(f"No shared-memory backend registered for {domain.backend!r}")
+                    backend.validate(domain, plan.topology.rank_hosts)
+                members = plan.hierarchy(bucket.id).local_group(rank).ranks if shared else (rank,)
+                validate_allocation = getattr(backend, "validate_allocation", None)
+                placed = callable(validate_allocation)
+                if placed:
+                    validate_allocation(domain, plan.topology.rank_hosts, ranks=members,
+                                        allocation_rank=target, locality=locality)
+                elif target != members[0] or locality is not None:
+                    raise ValueError("Shared-memory backend must implement validate_allocation() for CPU placement")
+                allocations[buffer.id] = target, locality, placed
             if communicator is not None and communicator.groups.rank != rank:
                 raise ValueError("Store rank differs from its communicator")
             mesh = None if communicator is None else getattr(communicator.groups, "mesh", None)
@@ -288,35 +333,32 @@ class ParameterStore:
                 specs[key] = replace(spec, owner_rank=bucket.owner_rank)
         except Exception as error:
             failure = error
-        if cpu_buckets and communicator is not None:
-            errors = communicator.groups.exchange_cpu_metadata(
-                None if failure is None else f"{type(failure).__name__}: {failure}")
-            if any(error is not None for error in errors):
-                raise ValueError(f"CPU storage setup rejected parameter metadata: {errors}") from failure
-        elif failure is not None:
-            raise failure
-        with torch.no_grad():
-            for buffer in local_buffers:
-                bucket = plan.bucket_for_parameter(buffer.regions[0].key)
-                shared = bucket.gradient_residency == "cpu" and buffer.kind in {"gradient", "backing"}
-                where = store.device if buffer.location == "device" else "cpu"
-                if shared:
-                    assert backend is not None and domain is not None
-                    hierarchy = plan.hierarchy(bucket.id)
-                    local = hierarchy.local_group(rank)
-                    handle = None if communicator is None else communicator.groups.cpu_local(bucket.id)[1]
-                    arena = backend.create(buffer.numel, buffer.dtype, domain=domain, rank=rank,
-                                           owner=local.ranks[0], group=handle)
-                    store._host_arenas[buffer.id] = arena
-                    store.arenas[buffer.id] = arena.tensor
-                    if buffer.kind == "gradient":
-                        for region in buffer.regions:
-                            store._gradient_arenas[region.key] = arena
-                else:
-                    store.arenas[buffer.id] = torch.empty(buffer.numel, dtype=getattr(torch, buffer.dtype), device=where)
-                if buffer.kind in {"gradient", "state"} and not shared:
-                    store.arenas[buffer.id].zero_()
+        finish_setup(failure, "setup")
 
+        def allocate(buffer: PersistentBufferSpec) -> None:
+            bucket = plan.bucket_for_parameter(buffer.regions[0].key)
+            shared = bucket.gradient_residency == "cpu" and buffer.kind in {"gradient", "backing"}
+            where = store.device if buffer.location == "device" else "cpu"
+            if buffer.id in allocations:
+                assert backend is not None and domain is not None
+                target, locality, placed = allocations[buffer.id]
+                owner = plan.hierarchy(bucket.id).local_group(rank).ranks[0] if shared else rank
+                handle = (communicator.groups.cpu_local(bucket.id)[1]
+                          if shared and communicator is not None else None)
+                placement = {"allocation_rank": target, "locality": locality} if placed else {}
+                arena = backend.create(buffer.numel, buffer.dtype, domain=domain, rank=rank,
+                                       owner=owner, group=handle, **placement)
+                store._host_arenas[buffer.id] = arena
+                store.arenas[buffer.id] = arena.tensor
+                if shared and buffer.kind == "gradient":
+                    for region in buffer.regions:
+                        store._gradient_arenas[region.key] = arena
+            else:
+                store.arenas[buffer.id] = torch.empty(buffer.numel, dtype=getattr(torch, buffer.dtype), device=where)
+            if buffer.kind in {"gradient", "state"} and not shared:
+                store.arenas[buffer.id].zero_()
+
+        def initialize() -> None:
             def view(key: str, kind: str, state_name: str | None = None) -> Any:
                 buffer, region = plan.region(key, kind, state_name)
                 return store.arenas[buffer.id].narrow(0, region.offset_elements, region.numel).view(region.shape)
@@ -324,8 +366,7 @@ class ParameterStore:
             for key in (key for key in plan.parameter_order if key in local_keys):
                 spec, initial = specs[key], initial_values[key]
                 backing = view(key, "backing")
-                if spec.gradient_residency != "cpu" or plan.hierarchy(
-                        plan.bucket_for_parameter(key).id).local_group(rank).ranks[0] == rank:
+                if spec.gradient_residency != "cpu" or plan.region(key, "backing")[0].cpu_location(rank) == rank:
                     backing.copy_(initial)
                 resident = view(key, "resident") if spec.residency is Residency.RESIDENT else None
                 if resident is not None and spec.gradient_residency != "cpu":
@@ -354,21 +395,34 @@ class ParameterStore:
                         if other_buffer.id != buffer.id or absolute.offset_elements != first.offset_elements + relative.offset_elements:
                             raise ValueError("Bucket parameters must occupy one contiguous arena range")
                     target[bucket.id] = store.arenas[buffer.id].narrow(0, first.offset_elements, bucket.numel)
+
+        def refresh_residents() -> None:
+            for bucket in store.buckets.values():
+                if bucket.gradient_residency == "cpu" and bucket.residency == Residency.RESIDENT.value:
+                    store._bucket_residents[bucket.id].copy_(store._bucket_backings[bucket.id])
+
+        with torch.no_grad():
+            # All ranks follow the same certified buffer order. A subgroup or
+            # private allocation failure cannot strand a later overlapping group.
+            for buffer in plan.buffers if cpu_setup and communicator is not None else local_buffers:
+                failure = None
+                try:
+                    if rank in buffer.ranks:
+                        allocate(buffer)
+                except Exception as error:
+                    failure = error
+                finish_setup(failure, f"allocation {buffer.id}")
+            for phase, action in (("initialization", initialize), ("resident refresh", refresh_residents)):
+                failure = None
+                try:
+                    action()
+                except Exception as error:
+                    failure = error
+                # The initialization exchange also fences all shared backing
+                # writes before any rank refreshes resident device weights.
+                finish_setup(failure, phase)
         store.layout_plan = plan
         store.bucket_order = tuple(store.buckets)
-        # Shared backing is initialized exactly once per memory-domain group. Every local
-        # reader must observe that initialization before its first H2D.
-        if cpu_buckets:
-            local_groups = set()
-            for bucket in store.buckets.values():
-                if bucket.gradient_residency != "cpu":
-                    continue
-                local = plan.hierarchy(bucket.id).local_group(rank)
-                if communicator is not None and local.name not in local_groups:
-                    communicator.groups.cpu_local_barrier(bucket.id)
-                    local_groups.add(local.name)
-                if bucket.residency == Residency.RESIDENT.value:
-                    store._bucket_residents[bucket.id].copy_(store._bucket_backings[bucket.id])
         return store
 
     @property
@@ -1208,8 +1262,7 @@ class ParameterStore:
                 if key not in self._gradient_arenas
             })
             for key in self._gradient_arenas:
-                bucket = self.layout_plan.bucket_for_parameter(key)
-                if self.layout_plan.hierarchy(bucket.id).local_group(self.rank).ranks[0] == self.rank:
+                if self.layout_plan.region(key, "backing")[0].cpu_location(self.rank) == self.rank:
                     self.entries[key].backing.copy_(parameters[key]["backing"])
             for key, entry in self.entries.items():
                 saved = parameters[key]

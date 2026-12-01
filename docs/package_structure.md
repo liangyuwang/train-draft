@@ -39,6 +39,7 @@ tierweave/
     state.py               Gradients, owner state and training checkpoints
     offload.py             Init-time block component placement resolution
     buffers.py             Shared pure transfer-slot sizing for runtime/preview
+    topology.py            Declared path/access envelopes for existing task admission
     optim.py               Functional Muon and AdamW update kernels
     lowering.py            Block/offload graph construction and retirement
     updates.py             Reduction, owner update and publication tasks
@@ -133,7 +134,7 @@ restore belongs to `runtime.weights`.
 
 CPU gradient offload keeps the same boundaries: `training.offload` resolves
 block choices to one placement per unique parameter before allocation;
-`planning.buckets` derives memory-domain intersections and representative ranks
+`planning.buckets` derives accumulation-group intersections and representative ranks
 from explicit replica groups. `core.topology` describes domains independently
 of physical hosts and logical parallel coordinates. `runtime.host_memory` owns
 the backend contract, shared mappings and locks,
@@ -143,6 +144,13 @@ checkpoint validation and publication dependencies. CPU and device update
 paths share these existing contracts rather than introducing another optimizer
 or parallelism framework. See [CPU offload](cpu_offload.md) and
 [resource topology](resource_topology.md).
+
+Locality planning keeps coherent capability domains separate from selected
+accumulation groups and records each persistent CPU arena's target endpoint.
+Backend admission decides whether that target/strict locality can be honored.
+`training.topology` binds declared path resources to the existing task graph;
+`runtime.executor` retains its per-rank capacity mechanism. It adds neither a
+network router nor a distributed resource-lock service.
 
 `modeling.FunctionalBlock` consumes `core.WeightView` rather than a concrete
 runtime lease type. Its backward method accepts `core.GradientSink`, using only

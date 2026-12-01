@@ -14,6 +14,9 @@ from ..core.topology import MemoryDomain, ResourceTopology
 from .placement import InfeasiblePlacementError
 
 
+_DTYPE_WIDTH = {"bfloat16": 2, "float16": 2, "float32": 4}
+
+
 def _integer(value: int, name: str, *, positive: bool = False) -> None:
     if type(value) is not int or value < int(positive):
         raise ValueError(f"{name} must be a {'positive' if positive else 'nonnegative'} integer")
@@ -25,6 +28,41 @@ def _regions(parameters: Sequence[ParameterLayoutSpec]) -> tuple[ParameterRegion
         result.append(ParameterRegion(parameter.key, offset, parameter.numel, parameter.shape))
         offset += parameter.numel
     return tuple(result)
+
+
+def _round_trip_cost(
+    topology: ResourceTopology | None, kind: str, source: int, target: int,
+    outbound_bytes: int, return_bytes: int,
+) -> float | None:
+    """Endpoint-transfer estimate; excludes local arithmetic and backend trees."""
+    if source == target:
+        return 0.0
+    if topology is None:
+        return None
+    forward, backward = topology.link(kind, source, target), topology.link(kind, target, source)
+    if forward is None or backward is None:
+        return None
+    try:
+        outward, inward = forward.transfer_seconds(outbound_bytes), backward.transfer_seconds(return_bytes)
+    except OverflowError:
+        return None
+    if outward is None or inward is None:
+        return None
+    total = outward + inward
+    return total if math.isfinite(total) else None
+
+
+def _complete_costs(values: Mapping[int, float | None]) -> Mapping[int, float] | None:
+    # Partial knowledge must not make an unknown path look cheaper. Callers
+    # disable the cost tie-break for the whole candidate set in this case.
+    return None if any(value is None or not math.isfinite(value) for value in values.values()) else {
+        rank: value for rank, value in values.items() if value is not None
+    }
+
+
+def _accumulation_groups(topology: ResourceTopology, members: Sequence[int]) -> tuple[tuple[int, ...], ...]:
+    return tuple(sorted({tuple(rank for rank in topology.accumulation_group(member) if rank in members)
+                         for member in members}))
 
 
 def plan_bucket_layout(
@@ -55,6 +93,12 @@ def plan_bucket_layout(
     the runtime must support its declared memory backend. Domain capacities
     bound persistent CPU tensor payload, excluding arena headers/backend
     bookkeeping and transfer/kernel workspaces.
+
+    Complete declared link costs break otherwise balanced owner/representative
+    ties and choose the shared arena's CPU endpoint. Missing paths or bandwidth
+    disable the cost tie-break for that candidate set. Costs estimate endpoint
+    transfers, not backend collective algorithms, memory arithmetic or measured
+    contention. Sharing partitions are explicit topology inputs.
     """
     _integer(bucket_target_bytes, "bucket_target_bytes", positive=True)
     if balance_by not in {"state_bytes", "compute_seconds"}:
@@ -172,14 +216,15 @@ def plan_bucket_layout(
     if topology is not None:
         domain_limits = {domain.id: domain.capacity_bytes for domain in topology.cpu_domains}
         # Backing and gradient memory is independent of optimizer ownership.
-        # Shared CPU paths allocate once per group/domain intersection; the
+        # Shared CPU paths allocate once per accumulation intersection; the
         # device-gradient path keeps a private CPU backing for each rank.
-        widths = {"bfloat16": 2, "float16": 2, "float32": 4}
         for parameter in parameters:
-            identifiers = [topology.cpu_domain(rank).id for rank in used_groups[parameter.group].ranks]
-            size = parameter.numel * widths[parameter.dtype]
+            members = used_groups[parameter.group].ranks
+            identifiers = [topology.cpu_domain(rank).id for rank in members]
+            size = parameter.numel * _DTYPE_WIDTH[parameter.dtype]
             if parameter.gradient_residency == "cpu":
-                identifiers = sorted(set(identifiers))
+                identifiers = [topology.cpu_domain(selected[0]).id
+                               for selected in _accumulation_groups(topology, members)]
                 size += parameter.numel * 4
             for identifier in identifiers:
                 domain_bytes[identifier] = domain_bytes.get(identifier, 0) + size
@@ -198,6 +243,29 @@ def plan_bucket_layout(
         1 if candidates[index][2] is not None else len(used_groups[candidates[index][0][1]].ranks),
         -weight(index), candidates[index][0], index,
     ))
+
+    def owner_cost(owner: int, domain: tuple[int, str, str, str, str],
+                   items: Sequence[ParameterLayoutSpec]) -> float | None:
+        members = used_groups[domain[1]].ranks
+        gradient_bytes = sum(item.numel * 4 for item in items)
+        backing_bytes = sum(item.numel * _DTYPE_WIDTH[item.dtype] for item in items)
+        if domain[4] == "cpu":
+            # Choose the least expensive possible representative in each
+            # remote accumulation group for this candidate owner.
+            selected_groups = _accumulation_groups(topology, members)
+        else:
+            selected_groups = tuple((rank,) for rank in members)
+        total = 0.0
+        for selected in sorted(selected_groups):
+            if owner in selected:
+                continue
+            costs = [_round_trip_cost(topology, "cpu" if domain[4] == "cpu" else "device",
+                                      rank, owner, gradient_bytes, backing_bytes) for rank in selected]
+            if any(cost is None for cost in costs):
+                return None
+            total += min(costs)
+        return total
+
     for index in assignment_order:
         domain, items, constraint = candidates[index]
         members = used_groups[domain[1]].ranks
@@ -218,8 +286,10 @@ def plan_bucket_layout(
             raise InfeasiblePlacementError(
                 f"No legal owner can fit bucket {[item.key for item in items]} ({required} state bytes); "
                 "try a smaller bucket_target_bytes or larger owner budget; complete parameters are never split")
+        costs = _complete_costs({rank: owner_cost(rank, domain, items) for rank in feasible})
         owner = min(feasible, key=lambda rank: (
-            state_bytes[rank] if balance_by == "state_bytes" else seconds[rank], state_bytes[rank], rank,
+            state_bytes[rank] if balance_by == "state_bytes" else seconds[rank], state_bytes[rank],
+            0.0 if costs is None else costs[rank], rank,
         ))
         owners[index] = owner
         state_bytes[owner] += required
@@ -236,22 +306,52 @@ def plan_bucket_layout(
         domain[2], domain[3], sum(item.numel for item in items), _regions(items), domain[4],
     ) for index, (domain, items, _) in enumerate(candidates))
 
-    # A memory domain shares one accumulated gradient per bucket. Distribute responsibility
-    # across its participating ranks without changing the global optimizer owner.
+    # A merged arena has one location vector for every bucket it contains.
+    # The initialization rank, reduction representative and optimizer owner
+    # have separate responsibilities and need not be the same rank.
+    locations: dict[tuple[int, str, str, str, str], tuple[int, ...]] = {}
+    for domain, items in domains.items():
+        if domain[4] != "cpu":
+            continue
+        members = used_groups[domain[1]].ranks
+        gradient_bytes = sum(item.numel * 4 for item in items)
+        backing_bytes = sum(item.numel * _DTYPE_WIDTH[item.dtype] for item in items)
+        by_rank = {}
+        for selected in _accumulation_groups(topology, members):
+            costs = {}
+            for target in selected:
+                accesses = [_round_trip_cost(topology, "cpu", source, target, gradient_bytes, backing_bytes)
+                            for source in selected]
+                costs[target] = None if any(cost is None for cost in accesses) else sum(accesses)
+            complete = _complete_costs(costs)
+            target = min(selected, key=lambda rank: (0.0 if complete is None else complete[rank], rank))
+            by_rank.update({rank: target for rank in selected})
+        locations[domain] = tuple(by_rank[rank] for rank in members)
+
+    # Each accumulation intersection shares one partial per bucket. Distribute
+    # representative work without changing the global optimizer owner.
     accumulated_bytes = {rank: 0 for rank in cpu_ranks}
     hierarchies: list[BucketHierarchy] = []
     for bucket in buckets:
         if bucket.gradient_residency != "cpu":
             continue
-        local_members: dict[str, list[int]] = {}
-        for rank in used_groups[bucket.group].ranks:
-            local_members.setdefault(topology.cpu_domain(rank).id, []).append(rank)
         local_groups: list[GroupSpec] = []
         representatives: list[int] = []
-        for identifier in sorted(local_members):
-            members = tuple(sorted(local_members[identifier]))
+        for members in _accumulation_groups(topology, used_groups[bucket.group].ranks):
+            domain = (bucket.stage, bucket.group, bucket.dtype, bucket.residency, bucket.gradient_residency)
+            replica_members = used_groups[bucket.group].ranks
+            target = locations[domain][replica_members.index(members[0])]
+            costs = {}
+            for rank in members:
+                storage = _round_trip_cost(topology, "cpu", target, rank,
+                                           bucket.numel * 4, bucket.numel * _DTYPE_WIDTH[bucket.dtype])
+                wire = _round_trip_cost(topology, "cpu", rank, bucket.owner_rank,
+                                        bucket.numel * 4, bucket.numel * _DTYPE_WIDTH[bucket.dtype])
+                costs[rank] = None if storage is None or wire is None else storage + wire
+            complete = _complete_costs(costs)
             representative = (bucket.owner_rank if bucket.owner_rank in members else
-                              min(members, key=lambda rank: (accumulated_bytes[rank], rank)))
+                              min(members, key=lambda rank: (accumulated_bytes[rank],
+                                                            0.0 if complete is None else complete[rank], rank)))
             accumulated_bytes[representative] += bucket.numel * 4
             local_groups.append(GroupSpec("cpu/local/" + ",".join(map(str, members)), "cpu_dp_local", members))
             representatives.append(representative)
@@ -275,7 +375,8 @@ def plan_bucket_layout(
         for kind in ("backing", "gradient", *(("resident",) if domain[3] == "resident" else ())):
             buffers.append(PersistentBufferSpec(f"domain{index}/{kind}", kind,
                 "float32" if kind == "gradient" else domain[2], numel, members, regions,
-                location=(domain[4] if kind == "gradient" else "device" if kind == "resident" else "cpu")))
+                location=(domain[4] if kind == "gradient" else "device" if kind == "resident" else "cpu"),
+                cpu_locations=locations[domain] if domain[4] == "cpu" and kind in {"backing", "gradient"} else ()))
     by_bucket = {bucket.id: bucket for bucket in buckets}
     for shard in shards:
         items = [by_key[key] for identifier in shard.bucket_ids for key in by_bucket[identifier].keys]

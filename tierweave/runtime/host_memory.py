@@ -43,17 +43,31 @@ class SharedMemoryBackend(Protocol):
     before any participant returns or raises. The result is a contiguous 1-D
     CPU tensor of the requested numel/dtype with SharedArena's coherence,
     locking and epoch semantics, locally accessible by every participant.
+
+    validate_allocation() additionally admits a target rank and optional strict
+    backend locality label before allocation. create() must honor that label or
+    reject it, and arrange initial payload placement at allocation_rank; owner
+    remains only the collective creation coordinator. A missing label uses the
+    backend's documented rank-local policy, which may be best-effort first-touch.
+    group=None creates a private singleton allocation for that rank. Legacy
+    providers without validate_allocation remain usable only at their original
+    owner target with no strict locality label.
     """
 
     def validate(self, domain: MemoryDomain, rank_hosts: Mapping[int, int]) -> None: ...
+    def validate_allocation(
+        self, domain: MemoryDomain, rank_hosts: Mapping[int, int], *,
+        ranks: tuple[int, ...], allocation_rank: int, locality: str | None,
+    ) -> None: ...
     def create(
         self, numel: int, dtype: Any, *, domain: MemoryDomain,
         rank: int, owner: int, group: Any,
+        allocation_rank: int | None = None, locality: str | None = None,
     ) -> SharedArena: ...
 
 
 class PosixSharedMemoryBackend:
-    """Ordinary single-host coherent memory, implemented by mmap and flock."""
+    """Single-host mmap/flock with allocation-rank first-touch, not NUMA binding."""
 
     def validate(self, domain: MemoryDomain, rank_hosts: Mapping[int, int]) -> None:
         if not isinstance(domain, MemoryDomain):
@@ -66,13 +80,27 @@ class PosixSharedMemoryBackend:
             if len({rank_hosts[rank] for rank in domain.ranks}) != 1:
                 raise ValueError("POSIX shared memory cannot span physical hosts; declare a capable custom backend")
 
+    def validate_allocation(
+        self, domain: MemoryDomain, rank_hosts: Mapping[int, int], *,
+        ranks: tuple[int, ...], allocation_rank: int, locality: str | None,
+    ) -> None:
+        self.validate(domain, rank_hosts)
+        if not ranks or set(ranks) - set(domain.ranks) or allocation_rank not in ranks:
+            raise ValueError("Allocation target must belong to its shared-memory participants")
+        if locality is not None:
+            raise ValueError("POSIX shared memory does not implement strict CPU locality placement")
+
     def create(
         self, numel: int, dtype: Any, *, domain: MemoryDomain,
         rank: int, owner: int, group: Any,
+        allocation_rank: int | None = None, locality: str | None = None,
     ) -> SharedArena:
-        if rank not in domain.ranks or owner not in domain.ranks:
+        if locality is not None:
+            raise ValueError("POSIX shared memory does not implement strict CPU locality placement")
+        target = owner if allocation_rank is None else allocation_rank
+        if rank not in domain.ranks or owner not in domain.ranks or target not in domain.ranks:
             raise ValueError("Shared allocation participants must belong to its memory domain")
-        return HostArena.create(numel, dtype, rank=rank, owner=owner, group=group)
+        return HostArena.create(numel, dtype, rank=rank, owner=owner, group=group, allocation_rank=target)
 
 
 class HostArena:
@@ -84,7 +112,7 @@ class HostArena:
     Callers must retire all tensor views before closing the arena.
     """
 
-    _HEADER_BYTES = 64
+    _HEADER_BYTES = mmap.PAGESIZE
 
     def __init__(self, tensor: Any, mapping: mmap.mmap, descriptor: int) -> None:
         self.tensor = tensor
@@ -97,12 +125,15 @@ class HostArena:
     @classmethod
     def create(
         cls, numel: int, dtype: Any, *, rank: int = 0, owner: int = 0, group: Any = None,
+        allocation_rank: int | None = None,
     ) -> HostArena:
         """Create one shared allocation; ``owner`` is a global rank in ``group``.
 
         ``group=None`` means a local singleton, never the default world group.
         Distributed groups must contain only ranks on the same physical host.
         File creation/mapping failures are exchanged before any member returns.
+        The allocation rank touches payload pages before that exchange completes.
+        This follows the process's OS memory policy; it does not bind NUMA pages.
         """
         import torch
 
@@ -114,7 +145,10 @@ class HostArena:
             dtype = getattr(torch, dtype)
         if dtype not in {torch.float16, torch.bfloat16, torch.float32, torch.float64}:
             raise ValueError("Shared host arenas require a supported floating dtype")
-        if group is None and rank != owner:
+        allocation_rank = owner if allocation_rank is None else allocation_rank
+        if type(allocation_rank) is not int or allocation_rank < 0:
+            raise ValueError("Allocation rank must be a nonnegative integer")
+        if group is None and (rank != owner or rank != allocation_rank):
             raise ValueError("A singleton host arena must be owned by its local rank")
         size = cls._HEADER_BYTES + numel * torch.empty((), dtype=dtype).element_size()
         dist = None
@@ -130,32 +164,37 @@ class HostArena:
             try:
                 descriptor, path = tempfile.mkstemp(prefix="tierweave-host-")
                 os.ftruncate(descriptor, size)
-                os.pwrite(descriptor, struct.pack("q", -1), 0)
             except Exception as error:
                 creation_error = f"{type(error).__name__}: {error}"
-        payload: list[Any] = [(path, creation_error, numel, str(dtype))]
+        payload: list[Any] = [(path, creation_error, numel, str(dtype), allocation_rank)]
         try:
             if dist is not None:
                 dist.broadcast_object_list(payload, src=owner, group=group)
-            path, creation_error, expected_numel, expected_dtype = payload[0]
+            path, creation_error, expected_numel, expected_dtype, expected_target = payload[0]
             if creation_error is not None:
                 raise RuntimeError(f"Cannot create shared host arena: {creation_error}")
             error_message = None
             try:
-                if (numel, str(dtype)) != (expected_numel, expected_dtype):
-                    raise ValueError("Local host arena size/dtype differs between ranks")
+                if (numel, str(dtype), allocation_rank) != (expected_numel, expected_dtype, expected_target):
+                    raise ValueError("Local host arena size/dtype/allocation target differs between ranks")
                 if descriptor < 0:
                     descriptor = os.open(path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
                 if os.fstat(descriptor).st_size != size:
                     raise ValueError("Local host arena size/dtype differs between ranks")
                 mapping = mmap.mmap(descriptor, size, access=mmap.ACCESS_WRITE)
                 tensor = torch.frombuffer(mapping, dtype=dtype, count=numel, offset=cls._HEADER_BYTES)
+                if rank == allocation_rank:
+                    struct.pack_into("q", mapping, 0, -1)
+                    tensor.zero_()
             except Exception as error:
                 error_message = f"{type(error).__name__}: {error}"
-            errors = [error_message]
+            reports = [(rank, error_message)]
             if dist is not None:
-                errors = [None] * dist.get_world_size(group)
-                dist.all_gather_object(errors, error_message, group=group)
+                reports = [None] * dist.get_world_size(group)
+                dist.all_gather_object(reports, (rank, error_message), group=group)
+            if allocation_rank not in {member for member, _ in reports}:
+                raise RuntimeError("Shared host allocation target is not a member of its process group")
+            errors = [error for _, error in reports]
             if any(error is not None for error in errors):
                 raise RuntimeError(f"Cannot map shared host arena on all local ranks: {errors}")
             return cls(tensor, mapping, descriptor)

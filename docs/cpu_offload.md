@@ -135,11 +135,12 @@ At the lower metadata layer, `gradient_residency` describes the persistent
 
 `ResourceTopology` separates physical `rank_hosts` from coherent CPU memory
 domains. A CPU-gradient bucket's logical replica group is intersected with each
-domain. Each intersection has one FP32 partial-sum arena and a representative;
+selected accumulation group inside a domain. Each intersection has one FP32
+partial-sum arena and a representative;
 representatives reduce to the existing global bucket owner. The owner alone
 retains master weights and optimizer state. A singleton intersection needs no
-local gradient collective; a replica group contained in one domain needs no
-inter-domain gradient transfer. Dense and expert groups use this same rule.
+local gradient collective; a replica group contained in one accumulation group
+needs no representative-to-representative gradient transfer. Dense and expert groups use this same rule.
 EP token exchanges and PP activation messages retain their module/pipeline
 contracts. The legacy `rank_hosts=` planner input creates one domain per host;
 explicit domains can split a host or span hosts with a suitable backend. See
@@ -148,6 +149,12 @@ explicit domains can split a host or span hosts with a suitable backend. See
 Shared CPU arenas are allocated through the domain's declared backend. The
 built-in POSIX backend uses file-backed `mmap` with process/thread write exclusion
 and requires a physically local domain. Its shared arena is **not pinned**.
+The plan records the arena's first-touch rank separately from its reduction
+representative and optimizer owner. Complete declared link costs can influence
+that placement while compatible buckets remain contiguous. Optional strict CPU
+locality labels require a backend that supports them; POSIX first-touch alone
+does not bind NUMA memory. A coherent domain can retain several accumulation
+groups to avoid having every contributor update one remote partial.
 Independent rank processes do not each allocate a full persistent copy of these
 gradient/backing arenas. Compatible buckets remain contiguous within their
 shared arena; parameter views retain their planned offsets.
@@ -202,7 +209,7 @@ arenas while external tensor views still exist.
 
 Restoring a store with a CPU hierarchy is collective across all world ranks:
 local checkpoint validation is exchanged first, each shared backing is written
-once per replica-group/domain intersection, and gradient epochs are reset before
+once per replica-group/accumulation-group intersection, and gradient epochs are reset before
 any rank resumes training.
 Recreate the engine at the restored version, as for the device-gradient path.
 

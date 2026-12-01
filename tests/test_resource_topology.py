@@ -2,11 +2,52 @@
 import json
 import pickle
 import unittest
+from dataclasses import replace
 
 from tierweave.core import MemoryDomain, ResourceTopology, TopologyLink
 
 
 class ResourceTopologyTests(unittest.TestCase):
+    def test_accumulation_partitions_refine_sharing_without_erasing_domain_capacity(self):
+        domain = MemoryDomain("coherent", (0, 1, 2, 3), "fabric", capacity_bytes=1024)
+        topology = ResourceTopology({0: 0, 1: 0, 2: 1, 3: 1}, (domain,),
+                                    accumulation_groups=((2, 3), (1, 0)))
+        self.assertIs(topology.cpu_domain(0), topology.cpu_domain(3))
+        self.assertEqual(topology.accumulation_group(0), (0, 1))
+        self.assertEqual(topology.accumulation_group(3), (2, 3))
+        self.assertEqual(topology.cpu_domain(0).capacity_bytes, 1024)
+        merged = ResourceTopology(topology.rank_hosts, (domain,))
+        self.assertEqual(merged.accumulation_group(0), (0, 1, 2, 3))
+        self.assertNotEqual(merged.signature, topology.signature)
+        for groups in (((0, 1), (1, 2, 3)), ((0, 1),), ((0, 1), (2, 4))):
+            with self.subTest(groups=groups), self.assertRaises(ValueError):
+                replace(topology, accumulation_groups=groups)
+        separate = ResourceTopology.from_hosts(topology.rank_hosts)
+        with self.assertRaisesRegex(ValueError, "cross coherent"):
+            replace(separate, accumulation_groups=((0, 1, 2, 3),))
+
+    def test_location_and_contention_metadata_survives_immutable_control_exchange(self):
+        labels = {0: "numa/0"}
+        link = TopologyLink("device", 0, 1, 1000, transport="nvlink", resources=("fabric", "pcie"))
+        topology = ResourceTopology({0: 0, 1: 1}, (MemoryDomain("cpu", (0, 1), "fabric"),),
+                                    (link,), ((0,), (1,)), labels)
+        labels[0] = "changed"
+        self.assertEqual(topology.cpu_locality(0), "numa/0")
+        self.assertIsNone(topology.cpu_locality(1))
+        restored = pickle.loads(pickle.dumps(topology))
+        self.assertEqual(topology, restored)
+        self.assertEqual(hash(topology), hash(restored))
+        self.assertEqual(restored.link("device", 0, 1).resources, ("fabric", "pcie"))
+        document = restored.to_dict()
+        self.assertEqual(document["cpu_localities"], {"0": "numa/0"})
+        self.assertEqual(document["accumulation_groups"], [[0], [1]])
+        self.assertEqual(document["links"][0]["transport"], "nvlink")
+        for resources in (("nic", "nic"), ("",), "nic"):
+            with self.subTest(resources=resources), self.assertRaises((TypeError, ValueError)):
+                replace(link, resources=resources)
+        with self.assertRaises(ValueError):
+            replace(topology, cpu_localities={2: "numa/0"})
+
     def test_shared_domain_membership_does_not_follow_machine_boundaries(self):
         merged = ResourceTopology({0: 0, 1: 1}, (MemoryDomain("pool", (0, 1), "coherent"),))
         self.assertIs(merged.cpu_domain(0), merged.cpu_domain(1))
