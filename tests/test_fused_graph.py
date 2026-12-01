@@ -64,7 +64,7 @@ class FusedContractTests(unittest.TestCase):
             Task("fused", Lane.COMPUTE, action, fused=declared)
         with self.assertRaises(TypeError):
             Task("fused", Lane.COMPUTE, action, communication_order=0, fused="protocol")
-        with self.assertRaisesRegex(ValueError, "COMM lane"):
+        with self.assertRaisesRegex(ValueError, "communication lane"):
             Task("legacy", Lane.COMPUTE, action, communication_order=0)
         legacy = Task("legacy", Lane.COMM, action, (), 0, 0.0, {}, 3)
         self.assertEqual(legacy.communication_order, 3)

@@ -176,7 +176,7 @@ class UpdateGraphTests(unittest.TestCase):
             "bfloat16", "resident", 24,
             (ParameterRegion("right", 0, 12, (3, 4)), ParameterRegion("left", 12, 12, (3, 4))))
         store.buckets = {bucket.id: bucket}
-        store.layout_plan = SimpleNamespace(bucket_ids=(bucket.id,))
+        store.layout_plan = SimpleNamespace(bucket_ids=(bucket.id,), buckets=(bucket,))
         communicator = SimpleNamespace(groups=SimpleNamespace(
             resolve=lambda name: (SimpleNamespace(ranks=(0, 1)), None)))
         result = self.builder(store, communicator=communicator).build(

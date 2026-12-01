@@ -143,6 +143,63 @@ class GraphTests(unittest.TestCase):
             result = Executor(backend).run(graph, outputs=("consumer",))
         self.assertEqual(result.outputs["consumer"], 7)
 
+    def test_failed_action_drains_all_work_and_preserves_original_error(self):
+        waited = []
+        action_error = ArithmeticError("action failed after launch")
+
+        class Work:
+            def __init__(self, name, error=None):
+                self.name = name
+                self.error = error
+
+            def wait(self):
+                waited.append(self.name)
+                if self.error is not None:
+                    raise self.error
+
+        def communicate(context):
+            context.track_work(Work("first", RuntimeError("cleanup failed")))
+            context.track_work(Work("second"))
+            raise action_error
+
+        graph = TaskGraph()
+        graph.add(Task("comm", Lane.CPU_COMM, communicate, communication_order=0))
+        graph.add(Task("consumer", Lane.CPU,
+                       lambda c: self.fail("failed work must not reach a consumer"), ("comm",)))
+        with ThreadBackend() as backend:
+            with self.assertRaises(ArithmeticError) as raised:
+                Executor(backend).run(graph)
+            self.assertIs(raised.exception, action_error)
+            self.assertEqual(waited, ["first", "second"])
+
+    def test_close_drains_remaining_work_after_a_wait_failure(self):
+        waited = []
+        first_error = RuntimeError("first wait failed")
+
+        class Work:
+            def __init__(self, name, error=None):
+                self.name = name
+                self.error = error
+
+            def wait(self):
+                waited.append(self.name)
+                if self.error is not None:
+                    raise self.error
+
+        def communicate(context):
+            context.track_work(Work("first", first_error))
+            context.track_work(Work("second", ValueError("second wait failed")))
+            context.track_work(Work("third"))
+            return 7
+
+        backend = ThreadBackend()
+        backend.submit(Task("comm", Lane.COMM, communicate, communication_order=0), {})
+        with self.assertRaises(RuntimeError) as raised:
+            backend.close()
+        self.assertIs(raised.exception, first_error)
+        self.assertEqual(waited, ["first", "second", "third"])
+        backend.close()
+
     def test_last_consumer_keeps_output_alive_until_action_finishes(self):
         import gc
         import weakref

@@ -1,13 +1,12 @@
 """Activation-policy graph definitions for later validation; never run here."""
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from tierweave.compiler import describe_rank_graph, validate_joint_graphs
 from tierweave.core import Invocation, ParameterPlacement, ParallelMesh, TensorSpec
 from tierweave.runtime import Communicator, ExecutionResult, ProcessGroups, Residency
-from tierweave.training import CompiledStep, EngineConfig, Microbatch, ParameterSpec, PipelineConfig, TrainingEngine
-from tierweave.core import TaskGraph
+from tierweave.training import EngineConfig, Microbatch, ParameterSpec, PipelineConfig, TrainingEngine
 
 
 class TensorMetadata:
@@ -169,27 +168,73 @@ class ActivationScheduleTests(unittest.TestCase):
             compile_engine(engine)
 
     def test_legacy_dp_uses_full_certification_independently_of_local_policy(self):
-        # Deliberately mock the control exchange and executor. This definition
-        # checks orchestration only, without invoking PyTorch or distributed I/O.
-        engine = object.__new__(TrainingEngine)
-        engine._running = engine._failed = False
-        engine._validated_manifest = None
-        engine.version = 0
-        engine.communicator = SimpleNamespace(groups=SimpleNamespace(
-            mesh=ParallelMesh(2, 1), preflight=Mock()))
-        engine._certify_pipeline = Mock()
-        engine._graph_signature = Mock(return_value=("retained-policy-and-cache",))
-        engine.executor = SimpleNamespace(run=Mock(return_value=ExecutionResult({"result": 1.0}, (), 0.0)))
-        plan = CompiledStep(TaskGraph(), "result", (), certificate=(None, ("key",), 3, True, None))
-        engine.compile_step = Mock(return_value=plan)
-        engine.train_step([], None, control_group=object())
-        engine.train_step([], None)
-        self.assertEqual(engine._certify_pipeline.call_count, 1)
-        engine.communicator.groups.preflight.assert_not_called()
-        engine._graph_signature.return_value = ("changed-policy-or-cache",)
-        with self.assertRaisesRegex(RuntimeError, "Certified pipeline graph changed"):
-            engine.train_step([], None)
-        self.assertEqual(engine.executor.run.call_count, 2)
+        # Compile real DP rank graphs without PipelineConfig. Only transport
+        # and execution are mocked; setup validation and certification run.
+        mesh = ParallelMesh(2, 1)
+        batches = (Microbatch(TensorMetadata(), TensorMetadata()),)
+        loss_fn = lambda *_: None
+        for policy in ("retain", "recompute"):
+            with self.subTest(policy=policy):
+                engines = []
+                for rank in range(mesh.world_size):
+                    store = SimpleNamespace(
+                        rank=rank, device=SimpleNamespace(type="cpu"),
+                        pool=SimpleNamespace(capacity_bytes=1 << 20),
+                        entries={"weight": SimpleNamespace(
+                            spec=ParameterSpec("weight", dtype="float32", residency=Residency.STREAMED),
+                            backing=TensorMetadata(), gradient=TensorMetadata(), version=0,
+                            optimizer_state={"momentum": TensorMetadata()} if rank == 0 else {},
+                        )},
+                    )
+                    block = SimpleNamespace(parameter_keys=("weight",), activation_policy=policy)
+                    groups = ProcessGroups(mesh, rank, {group.name: None for group in mesh.groups()}, "gloo")
+                    groups.preflight = Mock()
+                    executor = SimpleNamespace(run=Mock(), backend=SimpleNamespace(),
+                                               capacities={}, max_in_flight=64)
+                    executor.run.side_effect = lambda graph, outputs: ExecutionResult({outputs[0]: 1.0}, (), 0.0)
+                    engines.append(TrainingEngine(
+                        store, (Invocation("block", block, activation_bytes=32),), executor,
+                        communicator=Communicator(groups), parameter_order=("weight",),
+                        parameter_groups={"weight": "dense_dp/0"},
+                    ))
+                engine, peer = engines
+                self.assertIsNone(engine.pipeline)
+                peer_plan = peer._cached_step(batches, loss_fn, 1.0, "default").template
+                control, selections = object(), []
+                torch = ModuleType("torch")
+                distributed = ModuleType("torch.distributed")
+                distributed.get_backend = lambda _: "gloo"
+                distributed.get_world_size = lambda _: mesh.world_size
+
+                def gather(output, packet, *, group):
+                    self.assertIs(group, control)
+                    if isinstance(packet[2], str):
+                        selections.append(packet)
+                        other = (1, *packet[1:5], None)
+                    else:
+                        other = (1, packet[1], peer_plan.certificate, peer_plan.manifest,
+                                 describe_rank_graph(peer_plan.graph), None)
+                    output[:] = [packet, other]
+
+                distributed.all_gather_object = Mock(side_effect=gather)
+                torch.distributed = distributed
+                with patch.dict("sys.modules", {"torch": torch, "torch.distributed": distributed}), \
+                        patch.object(engine, "_compile_step", wraps=engine._compile_step) as compile_step, \
+                        patch.object(engine, "_certify_pipeline", wraps=engine._certify_pipeline) as certify:
+                    self.assertEqual(engine.train_step(batches, loss_fn, control_group=control).version, 1)
+                    self.assertEqual(engine.train_step(batches, loss_fn).version, 2)
+                    self.assertEqual(compile_step.call_count, 1)
+                    self.assertEqual(certify.call_count, 1)
+                    self.assertEqual([packet[4] for packet in selections], [None, 0])
+                    engine.invocations[0].block.activation_policy = (
+                        "recompute" if policy == "retain" else "retain")
+                    with self.assertRaisesRegex(RuntimeError, "Activation policies changed"):
+                        engine.train_step(batches, loss_fn)
+                    self.assertEqual(certify.call_count, 1)
+                    self.assertEqual(compile_step.call_count, 1)
+                engine.communicator.groups.preflight.assert_not_called()
+                self.assertEqual(engine.executor.run.call_count, 2)
+                self.assertEqual(len(selections), 3)
 
 
 if __name__ == "__main__":

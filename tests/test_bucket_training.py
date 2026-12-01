@@ -163,7 +163,8 @@ class BucketTrainingTests(unittest.TestCase):
             self.assertTrue(resource["persistent_buffers"])
             self.assertIn("weights", resource["transfer_slots"]["host"])
             self.assertEqual(resource["copy_policy"]["gradient_bucket_pack"],
-                             "none; parameter gradients are bucket views")
+                             "none at reduction; device gradients are bucket views, "
+                             "CPU gradients accumulate into shared bucket views")
 
     def test_preview_counts_allocated_arena_capacity_including_reserved_tail(self):
         model = fixture()

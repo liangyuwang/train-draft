@@ -378,9 +378,23 @@ class ThreadBackend:
         )
 
         def run() -> Any:
-            result = task.action(context)
+            result = None
+            error: BaseException | None = None
+            try:
+                result = task.action(context)
+            except BaseException as exc:
+                error = exc
+            # A failing action may already have launched asynchronous work.
+            # Drain every registered operation before the future completes,
+            # retaining its context and preserving the originating failure.
             for work in context.works:
-                work.wait()
+                try:
+                    work.wait()
+                except BaseException as exc:
+                    if error is None:
+                        error = exc
+            if error is not None:
+                raise error
             return result
 
         pool = self._communication_pool if task.lane is Lane.CPU_COMM else self._pool

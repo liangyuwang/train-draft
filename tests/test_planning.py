@@ -163,6 +163,18 @@ class PlacementTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "pipeline bandwidth"):
             partition_pipeline(parameters, calls, PlacementConfig((10000, 10000), 1), schedule_factory=make_1f1b_schedule)
 
+    def test_single_stage_needs_no_pipeline_bandwidth_for_internal_outputs(self) -> None:
+        parameters, _ = model([1, 1])
+        calls = [InvocationProfile("a", ("p0",), 1, 2, output_bytes=1024),
+                 InvocationProfile("b", ("p1",), 3, 4, output_bytes=2048)]
+        plan = partition_pipeline(parameters, calls, PlacementConfig((10000,), 2),
+                                  schedule_factory=make_1f1b_schedule)
+        self.assertEqual(len(plan.stages), 1)
+        stage = plan.stages[0]
+        self.assertEqual((stage.start, stage.stop, stage.invocations), (0, 2, ("a", "b")))
+        self.assertEqual(stage.pipeline_bytes_per_microbatch, 0)
+        self.assertEqual((stage.forward_seconds, stage.backward_seconds), (4, 6))
+
     def test_pipeline_bandwidth_is_charged_at_boundaries(self) -> None:
         parameters, _ = model([1, 1])
         calls = [InvocationProfile("a", ("p0",), 1, 1, output_bytes=100),

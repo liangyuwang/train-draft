@@ -319,7 +319,12 @@ def partition_pipeline(
         (0, 0): (0.0, (), ())
     }
     for stage in range(num_stages):
-        for stop in range(stage + 1, count - (num_stages - stage - 1) + 1):
+        # The last stage must consume the remaining invocations. Evaluating
+        # shorter prefixes invents outgoing PP boundaries that no complete
+        # placement can use, including when there is only one stage.
+        stops = ((count,) if stage == num_stages - 1 else
+                 range(stage + 1, count - (num_stages - stage - 1) + 1))
+        for stop in stops:
             if stop not in legal_cuts:
                 continue
             for start in range(stage, stop):

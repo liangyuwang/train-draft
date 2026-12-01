@@ -134,6 +134,7 @@ class TrainingPreviewTests(unittest.TestCase):
         self.assertEqual(first.to_dict()["configuration"], {
             "engine.prefetch_depth": 1,
             "engine.optimizer_window": 2,
+            "engine.grad_transfer_window": 2,
             "engine.check_finite": False,
             "engine.max_grad_norm": 0.5,
             "engine.max_retained_bytes": None,
