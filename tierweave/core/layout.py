@@ -60,6 +60,22 @@ def _gradient_residency(value: Any) -> str:
     return value
 
 
+def _component_storage(
+    residency: str, gradient_residency: str, master_weight_residency: str,
+    optimizer_state_residency: str, grad_storage_dtype: str,
+) -> None:
+    for name, value in (("master_weight_residency", master_weight_residency),
+                        ("optimizer_state_residency", optimizer_state_residency)):
+        if value not in {"cpu", "device"}:
+            raise ValueError(f"{name} must be 'cpu' or 'device'")
+    if master_weight_residency == "device" and residency != "resident":
+        raise ValueError("Device master weights require resident compute weights")
+    if grad_storage_dtype not in {"float32", "bfloat16"}:
+        raise ValueError("grad_storage_dtype must be 'float32' or 'bfloat16'")
+    if gradient_residency == "cpu" and grad_storage_dtype != "float32":
+        raise ValueError("CPU gradients require float32 storage")
+
+
 def _seconds(value: Any) -> float | None:
     if value is None:
         return None
@@ -95,6 +111,9 @@ class ParameterLayoutSpec:
     optimizer_seconds: float | None = None
     ready_order: int = 0
     gradient_residency: str = "device"
+    master_weight_residency: str = "cpu"
+    optimizer_state_residency: str = "cpu"
+    grad_storage_dtype: str = "float32"
 
     def __post_init__(self) -> None:
         _text(self.key, "parameter key")
@@ -115,6 +134,8 @@ class ParameterLayoutSpec:
         object.__setattr__(self, "residency", _residency(self.residency))
         object.__setattr__(self, "gradient_residency", _gradient_residency(self.gradient_residency))
         object.__setattr__(self, "optimizer_seconds", _seconds(self.optimizer_seconds))
+        _component_storage(self.residency, self.gradient_residency, self.master_weight_residency,
+                           self.optimizer_state_residency, self.grad_storage_dtype)
 
     @property
     def numel(self) -> int:
@@ -122,8 +143,18 @@ class ParameterLayoutSpec:
 
     @property
     def owner_state_bytes(self) -> int:
-        """FP32 master plus the declared FP32 optimizer states."""
+        """FP32 master plus declared FP32 optimizer states across both locations."""
         return self.numel * 4 * (1 + len(self.state_names))
+
+    @property
+    def owner_cpu_state_bytes(self) -> int:
+        """The owner storage charged to coherent CPU-domain capacity."""
+        return self.numel * 4 * (int(self.master_weight_residency == "cpu") +
+                                len(self.state_names) * int(self.optimizer_state_residency == "cpu"))
+
+    @property
+    def owner_device_state_bytes(self) -> int:
+        return self.owner_state_bytes - self.owner_cpu_state_bytes
 
 
 @dataclass(frozen=True)
@@ -193,8 +224,15 @@ class PersistentBufferSpec:
             location = "device" if self.kind in {"gradient", "resident"} else "cpu"
         if location not in {"cpu", "device"}:
             raise ValueError("Buffer location must be 'cpu' or 'device'")
-        if self.kind != "gradient" and location != ("device" if self.kind == "resident" else "cpu"):
-            raise ValueError("Only gradient buffers have configurable placement")
+        if self.kind not in {"gradient", "master", "state"} and location != (
+            "device" if self.kind == "resident" else "cpu"
+        ):
+            raise ValueError("Only gradient, master and state buffers have configurable placement")
+        if self.kind in {"master", "state"} and self.dtype != "float32":
+            raise ValueError("Master and optimizer state buffers require float32 storage")
+        if self.kind == "gradient" and (self.dtype not in {"float32", "bfloat16"}
+                                        or (location == "cpu" and self.dtype != "float32")):
+            raise ValueError("Gradient buffers require float32 storage on CPU or float32/bfloat16 on device")
         cpu_locations = _tuple(self.cpu_locations, "CPU allocation locations")
         if location == "cpu":
             if cpu_locations and len(cpu_locations) != len(ranks):
@@ -240,6 +278,9 @@ class BucketLayout:
     numel: int
     regions: tuple[ParameterRegion, ...]
     gradient_residency: str = "device"
+    master_weight_residency: str = "cpu"
+    optimizer_state_residency: str = "cpu"
+    grad_storage_dtype: str = "float32"
 
     def __post_init__(self) -> None:
         _text(self.id, "bucket id")
@@ -270,6 +311,8 @@ class BucketLayout:
         object.__setattr__(self, "regions", regions)
         object.__setattr__(self, "residency", _residency(self.residency))
         object.__setattr__(self, "gradient_residency", _gradient_residency(self.gradient_residency))
+        _component_storage(self.residency, self.gradient_residency, self.master_weight_residency,
+                           self.optimizer_state_residency, self.grad_storage_dtype)
 
     @property
     def shape(self) -> tuple[int, ...]:
@@ -399,8 +442,10 @@ class BucketLayoutPlan:
                     raise ValueError("A replica rank cannot span multiple PP stages")
             for region in bucket.regions:
                 spec = parameters[region.key]
-                if (spec.stage, spec.group, spec.dtype, spec.residency, spec.shape, spec.gradient_residency) != (
-                    bucket.stage, bucket.group, bucket.dtype, bucket.residency, region.shape, bucket.gradient_residency
+                if (spec.stage, spec.group, spec.dtype, spec.residency, spec.shape, spec.gradient_residency,
+                    spec.master_weight_residency, spec.optimizer_state_residency, spec.grad_storage_dtype) != (
+                    bucket.stage, bucket.group, bucket.dtype, bucket.residency, region.shape, bucket.gradient_residency,
+                    bucket.master_weight_residency, bucket.optimizer_state_residency, bucket.grad_storage_dtype
                 ) or spec.owner_rank not in (None, bucket.owner_rank):
                     raise ValueError("Bucket differs from a parameter's placement or owner constraint")
                 owners[spec.key] = bucket.owner_rank
@@ -437,10 +482,13 @@ class BucketLayoutPlan:
                     raise ValueError("A parameter cannot have duplicate persistent storage")
                 actual_regions.add(identity)
                 region_index[identity] = (buffer, region)
-                expected_dtype = spec.dtype if buffer.kind in {"backing", "resident"} else "float32"
+                expected_dtype = (spec.dtype if buffer.kind in {"backing", "resident"} else
+                                  spec.grad_storage_dtype if buffer.kind == "gradient" else "float32")
                 expected_ranks = ((owners[spec.key],) if buffer.kind in {"master", "state"}
                                   else groups[spec.group].ranks)
                 expected_location = (spec.gradient_residency if buffer.kind == "gradient" else
+                                     spec.master_weight_residency if buffer.kind == "master" else
+                                     spec.optimizer_state_residency if buffer.kind == "state" else
                                      "device" if buffer.kind == "resident" else "cpu")
                 if (buffer.dtype != expected_dtype or buffer.ranks != expected_ranks
                         or buffer.location != expected_location):
@@ -667,6 +715,16 @@ class BucketLayoutPlan:
         return MappingProxyType(result)
 
     @property
+    def device_bytes_by_rank(self) -> Mapping[int, int]:
+        """Persistent device tensors, including owner-only device master/state."""
+        result = {rank: 0 for rank in self.state_bytes_by_rank}
+        for buffer in self.buffers:
+            if buffer.location == "device":
+                for rank in buffer.ranks:
+                    result[rank] += buffer.nbytes
+        return MappingProxyType(result)
+
+    @property
     def shared_cpu_bytes_by_host(self) -> Mapping[int, int]:
         """Legacy report, available only for unambiguous physical attribution."""
         result: dict[int, int] = {}
@@ -695,18 +753,24 @@ class BucketLayoutPlan:
         except ValueError:
             by_host = None
         return {
-            "schema_version": 4, "kind": "tierweave.bucket_layout", "offset_unit": "elements",
+            "schema_version": 5, "kind": "tierweave.bucket_layout", "offset_unit": "elements",
             "parameters": [{"key": item.key, "shape": list(item.shape), "stage": item.stage,
                             "group": item.group, "dtype": item.dtype, "residency": item.residency,
                             "state_names": list(item.state_names), "owner_rank": item.owner_rank,
                             "optimizer_seconds": item.optimizer_seconds, "ready_order": item.ready_order,
-                            "gradient_residency": item.gradient_residency}
+                            "gradient_residency": item.gradient_residency,
+                            "master_weight_residency": item.master_weight_residency,
+                            "optimizer_state_residency": item.optimizer_state_residency,
+                            "grad_storage_dtype": item.grad_storage_dtype}
                            for item in self.parameters],
             "groups": [{"name": item.name, "kind": item.kind, "ranks": list(item.ranks)} for item in self.groups],
             "buckets": [{"id": item.id, "keys": list(item.keys), "group": item.group, "stage": item.stage,
                          "owner_rank": item.owner_rank, "dtype": item.dtype, "residency": item.residency,
                          "numel": item.numel, "regions": [region(value) for value in item.regions],
-                         "gradient_residency": item.gradient_residency}
+                         "gradient_residency": item.gradient_residency,
+                         "master_weight_residency": item.master_weight_residency,
+                         "optimizer_state_residency": item.optimizer_state_residency,
+                         "grad_storage_dtype": item.grad_storage_dtype}
                         for item in self.buckets],
             "shards": [{"id": item.id, "group": item.group, "stage": item.stage,
                         "owner_rank": item.owner_rank, "bucket_ids": list(item.bucket_ids)} for item in self.shards],
@@ -724,6 +788,7 @@ class BucketLayoutPlan:
             "shared_cpu_bytes_by_domain": dict(sorted(self.shared_cpu_bytes_by_domain.items())),
             "cpu_bytes_by_domain": (None if self.topology is None else dict(sorted(self.cpu_bytes_by_domain.items()))),
             "cpu_bytes_by_location": {str(rank): size for rank, size in sorted(self.cpu_bytes_by_location.items())},
+            "device_bytes_by_rank": {str(rank): size for rank, size in sorted(self.device_bytes_by_rank.items())},
             "state_bytes_by_rank": {str(rank): self.state_bytes_by_rank[rank] for rank in sorted(self.state_bytes_by_rank)},
             "seconds_by_rank": {str(rank): self.seconds_by_rank[rank] for rank in sorted(self.seconds_by_rank)},
             "parameter_order": list(self.parameter_order), "bucket_ids": list(self.bucket_ids),

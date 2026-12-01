@@ -35,9 +35,10 @@ store = ParameterStore.from_plan(
 )
 ```
 
-The target measures **FP32 gradient bytes** and is a soft maximum: an indivisible
+The target measures **gradient storage bytes** (FP32 by default) and is a soft maximum: an indivisible
 parameter may exceed it. Parameters are grouped by stage, actual replica group,
-compute dtype, weight residency and gradient residency, ordered by declared `ready_order`, then placed in
+compute dtype, weight/gradient/master/state residency and gradient storage dtype,
+ordered by declared `ready_order`, then placed in
 buckets. No parameter or Muon matrix is cut into element shards. Conflicting
 explicit owners force a bucket boundary. `ready_order` is an ordering hint, not
 permission to skip any runtime dependency.
@@ -53,7 +54,9 @@ therefore stage-local; PP groups connect stages and are separate communicators.
 
 State limits and declared CPU-domain capacities are checked during this greedy
 assignment. Domain admission counts persistent tensor payload: shared
-backing/gradients, private backing and owner master/state. It excludes arena
+backing/gradients, private backing and CPU-resident owner master/state. Owner
+state limits count both CPU and device components; CPU-domain capacities count
+only components located in that domain. Admission excludes arena
 headers/backend bookkeeping, staging and workspace.
 A bucket that cannot
 fit is rejected with a suggestion to reduce the target or change placement;
@@ -70,9 +73,14 @@ calls remain supported as singleton buckets; use `from_plan` for shared arenas.
 ## Persistent memory and transfer slots
 
 Each compatible replica domain has a flat CPU compute-weight backing arena,
-an FP32 gradient arena, and, for resident weights, a device compute-weight
+a gradient arena, and, for resident weights, a device compute-weight
 arena. `ParameterLayoutSpec.gradient_residency` independently selects `device`
 (the default) or `cpu`; `residency` continues to select `resident` or `streamed`
+compute weights. CPU gradients always use FP32 storage. Device gradient storage
+uses `grad_storage_dtype="float32"` or `"bfloat16"`; BF16 additions use FP32
+kernel arithmetic and round back to BF16 after each contribution.
+`master_weight_residency` and `optimizer_state_residency` independently select
+owner-only CPU or device FP32 storage. Device master weights require resident
 compute weights. Multiple buckets occupy consecutive regions in final bucket order.
 Parameters and buckets are views into those arenas; gradient reduction uses the
 bucket view directly. Offset units are **elements of the containing buffer's
@@ -87,7 +95,8 @@ bucket's FP32 accumulator and compute backing once per selected sharing intersec
 aggregated into its coherent domain; it excludes owner
 master/state arenas, private device-path backings, pinned transfer windows and
 optimizer temporaries. Owner master/state accounting remains in
-`state_bytes_by_rank`. `cpu_bytes_by_domain` includes all persistent CPU tensor
+`state_bytes_by_rank` across both locations. `device_bytes_by_rank` includes all
+persistent device buffers, including device master/state. `cpu_bytes_by_domain` includes all persistent CPU tensor
 payload, including owner state and each rank's private device-path backing.
 It is unavailable without topology. `MemoryDomain.capacity_bytes` bounds that
 persistent tensor total, not allocator metadata or the complete process peak.
@@ -152,7 +161,8 @@ share only declared data dependencies, not an implicit common FIFO. Host-memory,
 PCIe and network bandwidth can still limit real overlap.
 
 All buckets with the same stage, group and owner form an optimizer shard. Its
-owner alone allocates FP32 master and compact state arenas. Each state field
+owner alone allocates FP32 master and compact state arenas at their declared
+CPU/device locations. Each state field
 contains only parameters that use it; for example AdamW and Muon may share a
 bucket without allocating AdamW moments for Muon parameters. Optimizer kernels
 still receive each parameter's original shape and configuration.
@@ -166,7 +176,10 @@ Reuse follows CPU retirement tasks after actual transfer/consumer completion.
 Resident weight addresses remain stable through publication and restore.
 
 Reservation is conservative: each slot contains the per-dtype maximum, and
-mixed-optimizer packets reserve the union of state fields for the whole bucket.
+legacy mixed-optimizer packets reserve the union of state fields for the whole
+bucket. Component update packets reserve only actual per-parameter state fields
+and transfers required by their placements, including a compute-dtype CPU mirror
+for device master publication.
 Publication capacities are reserved even when a local singleton shortcut will
 skip their use. The same pure sizing helper serves runtime admission and plan
 previews. Persistent tensors, activations, input/target staging, statistics and
@@ -180,24 +193,32 @@ for saved-state admission, cache accounting and shared-arena publication fences.
 ## Step and publication semantics
 
 Every bucket waits for all member parameters' final gradient contributions,
-including repeated uses. Its FP32 gradient range is SUM-reduced to the owner.
-For device gradients, the owner stages optimizer state, computes complete-parameter
-directions on the device, and applies them to its CPU master. CPU mutation and publication wait
-for all old-version weight readers and global finite acceptance when enabled.
+including repeated uses. Its gradient range is SUM-reduced to the owner using
+its storage dtype. BF16 device storage therefore also selects BF16 communication;
+the local FP32 addition contract does not change the collective's precision.
+With the default CPU master/state placement, the owner stages optimizer state,
+computes complete-parameter directions on the device, and applies them to its
+CPU master. Device master/state components stay authoritative on the owner
+device and use the component update path. All authoritative mutations and
+publication wait for old-version readers and global finite acceptance when enabled.
 
 CPU-gradient buckets reduce their shared host partial sums directly between CPU
-representatives. AdamW can complete its update on the owner CPU. Muon prepares
+representatives. With CPU master/state, AdamW can complete its update on the owner CPU. Muon prepares
 momentum and the normalized orthogonalization input on the CPU; only the input
 needed for Newton–Schulz is staged to the GPU. These paths retain the same
 owner/version and finite-gradient acceptance rules as the device-gradient path.
+If either component is device-resident, only CPU inputs are staged for device
+optimizer computation; results are committed to the declared destinations.
 
-The owner casts directly into planned compute backing, then publishes one flat
+The owner refreshes planned compute backing, then publishes one flat
 bucket. For device gradients, resident publication targets the fixed resident arena. Streamed
 publication uses a reusable device slot. Nonowners copy the received bucket
 back to their CPU backing; the owner already has current backing and skips D2H.
 A singleton streamed bucket commits backing directly, with no publication
 staging, H2D, broadcast or D2H. A singleton resident bucket keeps the H2D needed
-to refresh resident weights. Global finite/norm and PP version fences remain.
+to refresh resident weights. Device-master owners currently stage a compute-dtype
+CPU mirror before publication, so GPU authority does not imply zero CPU copies.
+Global finite/norm and PP version fences remain.
 
 For CPU-gradient buckets, publication transfers compute-precision weights between
 CPU representatives, exposes the completed shared backing to local replicas,

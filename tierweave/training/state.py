@@ -7,7 +7,9 @@ versions; it can be used without constructing any of this training state.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field, replace
+import math
 import traceback
+import warnings
 from typing import Any, Iterable, Mapping, Sequence
 
 from ..core import TaskContext
@@ -30,6 +32,9 @@ class ParameterSpec:
     optimizer: OptimizerConfig = field(default_factory=OptimizerConfig)
     dtype: str = "bfloat16"
     gradient_residency: str = "device"
+    master_weight_residency: str = "cpu"
+    optimizer_state_residency: str = "cpu"
+    grad_storage_dtype: str = "float32"
 
     def __post_init__(self) -> None:
         WeightSpec(self.key, self.owner_rank, self.residency, self.dtype)
@@ -37,6 +42,16 @@ class ParameterSpec:
             raise TypeError("optimizer must be an OptimizerConfig")
         if self.gradient_residency not in {"device", "cpu"}:
             raise ValueError("gradient_residency must be device or cpu")
+        if self.master_weight_residency not in {"device", "cpu"}:
+            raise ValueError("master_weight_residency must be device or cpu")
+        if self.optimizer_state_residency not in {"device", "cpu"}:
+            raise ValueError("optimizer_state_residency must be device or cpu")
+        if self.grad_storage_dtype not in {"float32", "bfloat16"}:
+            raise ValueError("grad_storage_dtype must be float32 or bfloat16")
+        if self.gradient_residency == "cpu" and self.grad_storage_dtype != "float32":
+            raise ValueError("CPU gradients require float32 storage")
+        if self.master_weight_residency == "device" and self.residency is not Residency.RESIDENT:
+            raise ValueError("Device master weights require resident compute weights")
 
     def weight_spec(self) -> WeightSpec:
         return WeightSpec(self.key, self.owner_rank, self.residency, self.dtype)
@@ -169,15 +184,40 @@ class CpuOptimizerUpdate:
     consumed: bool = False
 
 
+@dataclass
+class ComponentOptimizerUpdate:
+    """Bounded candidate update when master weights or state live on device.
+
+    Authoritative tensors remain unchanged until commit_component_device and
+    apply_component_update run after global acceptance and old-reader retirement.
+    """
+
+    key: str
+    version: int
+    step: int
+    coefficient: float
+    host_input: HostBatch | None = None
+    device_input: HostBatch | None = None
+    device_output: HostBatch | None = None
+    host_output: HostBatch | None = None
+    inputs: dict[str, Any] = field(default_factory=dict)
+    outputs: dict[str, Any] = field(default_factory=dict)
+    loaded: bool = False
+    computed: bool = False
+    device_committed: bool = False
+    copied: bool = False
+    consumed: bool = False
+
+
 class ParameterStore:
     """One rank's training state, with weights delegated to WeightStore.
 
     Owner ranks are global ranks. Every replica must register the same initial
     value or explicitly synchronize before training. Only owners allocate FP32
-    master parameters and optimizer state. Every local parameter has an FP32
-    master-gradient buffer on its declared CPU/device placement, independent
-    of compute-weight residency. Backward gradients are transient inputs to
-    that accumulation buffer.
+    master parameters and optimizer state on their independently declared
+    CPU/device placements. CPU gradients use FP32 storage; device gradients
+    may use FP32 or BF16 storage with FP32 arithmetic in accumulation kernels.
+    Backward gradients are transient inputs to that accumulation buffer.
     """
 
     def __init__(self, device: Any = "cuda", rank: int = 0, max_pinned_bytes: int = DEFAULT_MAX_PINNED_BYTES) -> None:
@@ -196,6 +236,25 @@ class ParameterStore:
         self._gradient_arenas: dict[str, SharedArena] = {}
         self._gradient_version = -1
         self._communicator: Any = None
+        self._cpu_publication_mirrors: dict[str, tuple[int, HostBatch]] = {}
+        self._bf16_gradient_warning_emitted = False
+
+    def _warn_bf16_gradients(self, keys: Iterable[str]) -> None:
+        """Warn once during allocation setup, including callers without a policy."""
+        keys = tuple(sorted(set(keys)))
+        if not keys or self._bf16_gradient_warning_emitted:
+            return
+        shown = ", ".join(keys[:8])
+        if len(keys) > 8:
+            shown += f", ... ({len(keys)} parameters)"
+        warnings.warn(
+            f"BF16 gradient storage for {shown}: each FP32 addition rounds back to BF16. "
+            "Small contributions can be lost and later FP32 conversion cannot recover them; "
+            "validate convergence for the target training configuration. "
+            "Device gradient collectives also use the declared BF16 buffer dtype, not guaranteed FP32 arithmetic.",
+            RuntimeWarning, stacklevel=3,
+        )
+        self._bf16_gradient_warning_emitted = True
 
     @classmethod
     def from_plan(
@@ -321,7 +380,10 @@ class ParameterStore:
                         or not initial.is_floating_point() or tuple(initial.shape) != region.shape):
                     raise ValueError(f"Initial value must be a matching floating CPU tensor: {key}")
                 if (spec.dtype != bucket.dtype or spec.residency.value != bucket.residency
-                        or spec.gradient_residency != bucket.gradient_residency):
+                        or spec.gradient_residency != bucket.gradient_residency
+                        or spec.master_weight_residency != bucket.master_weight_residency
+                        or spec.optimizer_state_residency != bucket.optimizer_state_residency
+                        or spec.grad_storage_dtype != bucket.grad_storage_dtype):
                     raise ValueError(f"Parameter dtype/residency differs from the layout: {key}")
                 if spec.optimizer.kind == "muon" and initial.ndim < 2:
                     raise ValueError("Muon parameters must consist of complete matrices")
@@ -331,6 +393,10 @@ class ParameterStore:
                 if set(declared.state_names) != expected_states:
                     raise ValueError(f"Optimizer state schema differs from the layout: {key}")
                 specs[key] = replace(spec, owner_rank=bucket.owner_rank)
+            # Keep warning-as-error failures inside the collective setup error
+            # exchange before any rank starts allocating shared storage.
+            store._warn_bf16_gradients(key for key, spec in specs.items()
+                                       if spec.grad_storage_dtype == "bfloat16")
         except Exception as error:
             failure = error
         finish_setup(failure, "setup")
@@ -458,10 +524,15 @@ class ParameterStore:
                 raise ValueError("Empty parameters are unsupported")
             if spec.optimizer.kind == "muon" and initial.ndim < 2:
                 raise ValueError("Muon parameters must consist of complete matrices")
-            master = initial.detach().float().clone() if self.rank == spec.owner_rank else None
-            gradient = torch.zeros(initial.shape, dtype=torch.float32,
+            if spec.grad_storage_dtype == "bfloat16":
+                self._warn_bf16_gradients((spec.key,))
+            master_device = self.device if spec.master_weight_residency == "device" else "cpu"
+            state_device = self.device if spec.optimizer_state_residency == "device" else "cpu"
+            master = (initial.detach().to(device=master_device, dtype=torch.float32, copy=True)
+                      if self.rank == spec.owner_rank else None)
+            gradient = torch.zeros(initial.shape, dtype=getattr(torch, spec.grad_storage_dtype),
                                    device="cpu" if spec.gradient_residency == "cpu" else self.device)
-            optimizer_state = initial_state(master, spec.optimizer) if master is not None else {}
+            optimizer_state = initial_state(master, spec.optimizer, device=state_device) if master is not None else {}
             # Allocate training tensors before publishing the weight entry, so
             # a failed allocation cannot leave a half-registered parameter.
             weight = self.weights.register(spec.weight_spec(), initial)
@@ -473,6 +544,9 @@ class ParameterStore:
                 owner_rank=spec.owner_rank, dtype=spec.dtype, residency=spec.residency.value,
                 numel=initial.numel(), regions=(region,),
                 gradient_residency=spec.gradient_residency,
+                master_weight_residency=spec.master_weight_residency,
+                optimizer_state_residency=spec.optimizer_state_residency,
+                grad_storage_dtype=spec.grad_storage_dtype,
             )
             self._bucket_backings[spec.key] = weight.backing.view(-1)
             self._bucket_gradients[spec.key] = gradient.view(-1)
@@ -608,7 +682,18 @@ class ParameterStore:
         if self.entries[key].spec.gradient_residency == "cpu":
             raise RuntimeError("CPU gradients require the explicit D2H/accumulation path")
         if gradient is not None:
-            self.entries[key].gradient.add_(gradient.detach().float())
+            import torch
+
+            target = self.entries[key].gradient
+            if (not isinstance(gradient, torch.Tensor)
+                    or gradient.layout != torch.strided
+                    or gradient.dtype not in {torch.float16, torch.bfloat16, torch.float32}
+                    or gradient.shape != target.shape or gradient.device != target.device):
+                raise ValueError("Gradient contributions must be dense strided tensors matching shape/device "
+                                 "and use float16, bfloat16 or float32")
+            # TensorIterator's native add kernel uses FP32 opmath for BF16.
+            # Conversion happens in the kernel, not in a full-sized FP32 copy.
+            target.add_(gradient.detach())
 
     def reserve_gradient_transfer(self, keys: Sequence[str], version: int) -> GradientTransfer:
         """Reserve the receive window before backward allocates its outputs."""
@@ -688,6 +773,7 @@ class ParameterStore:
             for key in bucket.keys:
                 entry = self.entries[key]
                 self._require_owner(entry)
+                self._require_cpu_components(entry)
                 if entry.master_version != entry.version or entry.weight.pending_version is not None:
                     raise RuntimeError("CPU optimizer input has an unpublished version")
                 versions.add(entry.version)
@@ -777,15 +863,209 @@ class ParameterStore:
             update.consumed = True
             return update.version + 1
 
+    def stage_component_update(self, bucket_id: str, coefficient: float = 1.0) -> ComponentOptimizerUpdate:
+        """CPU task: stage only CPU-resident optimizer inputs after reduction."""
+        if (isinstance(coefficient, bool) or not isinstance(coefficient, (float, int))
+                or not math.isfinite(coefficient) or coefficient < 0):
+            raise ValueError("Gradient coefficient must be finite and nonnegative")
+        with self.lock:
+            bucket = self.buckets[bucket_id]
+            entries = [self.entries[key] for key in bucket.keys]
+            templates, versions, steps = {}, set(), set()
+            for entry in entries:
+                self._require_owner(entry)
+                if entry.master_version != entry.version or entry.weight.pending_version is not None:
+                    raise RuntimeError("Finish publication before staging another component update")
+                key = entry.spec.key
+                versions.add(entry.version)
+                steps.add(entry.optimizer_step + 1)
+                if entry.spec.gradient_residency == "cpu":
+                    templates[f"gradient:{key}"] = entry.gradient
+                if entry.spec.optimizer_state_residency == "cpu":
+                    templates.update({f"state:{key}:{name}": value
+                                      for name, value in entry.optimizer_state.items()})
+            if len(versions) != 1 or len(steps) != 1:
+                raise RuntimeError("Component bucket members must have matching versions and optimizer steps")
+            host = (self.pool.allocate(templates, copy=True,
+                    group="component_in" if self.weights.slots_configured else None) if templates else None)
+            return ComponentOptimizerUpdate(bucket_id, versions.pop(), steps.pop(), float(coefficient), host)
+
+    def _component_device_buffers(self, templates: Mapping[str, Any], group: str) -> tuple[HostBatch | None, dict[str, Any]]:
+        import torch
+
+        if self.weights.device_pool is not None:
+            batch = self.weights.device_pool.allocate(templates, group=group)
+            return batch, dict(batch.tensors)
+        return None, {name: torch.empty(tuple(value.shape), dtype=value.dtype, device=self.device)
+                      for name, value in templates.items()}
+
+    def load_component_update(self, update: ComponentOptimizerUpdate, ctx: TaskContext) -> ComponentOptimizerUpdate:
+        """H2D task: copy CPU inputs; device authoritative states stay in place."""
+        if update.loaded or update.consumed:
+            raise RuntimeError("Component inputs were already loaded or consumed")
+        if update.host_input is not None:
+            update.device_input, update.inputs = self._component_device_buffers(
+                update.host_input.tensors, "component_in")
+            for name, tensor in update.inputs.items():
+                tensor.copy_(update.host_input.tensors[name], non_blocking=True)
+        update.loaded = True
+        ctx.retain(update)
+        return update
+
+    def compute_component_update(self, update: ComponentOptimizerUpdate, ctx: TaskContext) -> ComponentOptimizerUpdate:
+        """Optimizer task: create candidates without changing authoritative state."""
+        import torch
+
+        if not update.loaded or update.computed or update.consumed:
+            raise RuntimeError("Component update requires fresh loaded inputs")
+        templates = {}
+        bucket = self.buckets[update.key]
+        for key in bucket.keys:
+            entry = self.entries[key]
+            template = torch.empty(tuple(entry.backing.shape), dtype=torch.float32, device="meta")
+            templates[f"direction:{key}"] = template
+            templates.update({f"state:{key}:{name}": template for name in entry.optimizer_state})
+            if entry.spec.master_weight_residency == "device":
+                templates[f"backing:{key}"] = entry.backing
+        update.device_output, update.outputs = self._component_device_buffers(templates, "component_out")
+        with torch.no_grad():
+            for key in bucket.keys:
+                entry = self.entries[key]
+                if update.version != entry.version or update.step != entry.optimizer_step + 1:
+                    raise RuntimeError("Component optimizer inputs have a stale version")
+                gradient = (update.inputs[f"gradient:{key}"] if entry.spec.gradient_residency == "cpu"
+                            else entry.gradient)
+                if update.coefficient != 1.0:
+                    # Scaling happens in FP32 optimizer math, never by rounding
+                    # an in-place clipping result into BF16 gradient storage.
+                    gradient = gradient.float() * update.coefficient
+                states = (entry.optimizer_state if entry.spec.optimizer_state_residency == "device"
+                          else {name: update.inputs[f"state:{key}:{name}"] for name in entry.optimizer_state})
+                direction, new_states = update_direction(gradient, states, entry.spec.optimizer, update.step)
+                update.outputs[f"direction:{key}"].copy_(direction)
+                for name, value in new_states.items():
+                    update.outputs[f"state:{key}:{name}"].copy_(value)
+        update.computed = True
+        ctx.retain(update)
+        return update
+
+    def _validate_component_commit(self, update: ComponentOptimizerUpdate) -> None:
+        if not update.computed or update.consumed:
+            raise RuntimeError("Component commit requires an unconsumed candidate update")
+        for key in self.buckets[update.key].keys:
+            entry = self.entries[key]
+            self._require_owner(entry)
+            if (entry.active_leases or update.version != entry.version
+                    or entry.master_version != entry.version or update.step != entry.optimizer_step + 1
+                    or entry.weight.backing_version != entry.version or entry.weight.pending_version is not None):
+                raise RuntimeError("Component update conflicts with readers or version ordering")
+
+    def commit_component_device(self, update: ComponentOptimizerUpdate, ctx: TaskContext) -> ComponentOptimizerUpdate:
+        """Optimizer task after acceptance/readers: commit only device components.
+
+        Version counters advance later, after these kernels and the required
+        D2H copies have actually completed and CPU components have committed.
+        """
+        import torch
+
+        with self.lock, torch.no_grad():
+            self._validate_component_commit(update)
+            if update.device_committed:
+                raise RuntimeError("Device components were already committed")
+            for key in self.buckets[update.key].keys:
+                entry = self.entries[key]
+                if entry.spec.master_weight_residency == "device":
+                    config = entry.spec.optimizer
+                    entry.master.mul_(1 - config.lr * config.weight_decay)
+                    entry.master.add_(update.outputs[f"direction:{key}"], alpha=-config.lr)
+                    update.outputs[f"backing:{key}"].copy_(entry.master)
+                if entry.spec.optimizer_state_residency == "device":
+                    for name, target in entry.optimizer_state.items():
+                        target.copy_(update.outputs[f"state:{key}:{name}"])
+            update.device_committed = True
+        ctx.retain(update)
+        return update
+
+    def copy_component_update(self, update: ComponentOptimizerUpdate, ctx: TaskContext) -> ComponentOptimizerUpdate:
+        """D2H task: copy CPU components and a device-master publication mirror."""
+        if not update.device_committed or update.copied or update.consumed:
+            raise RuntimeError("Component output copy requires a fresh device commit")
+        templates = {}
+        for key in self.buckets[update.key].keys:
+            entry = self.entries[key]
+            name = f"direction:{key}" if entry.spec.master_weight_residency == "cpu" else f"backing:{key}"
+            templates[name] = update.outputs[name]
+            if entry.spec.optimizer_state_residency == "cpu":
+                templates.update({f"state:{key}:{name}": update.outputs[f"state:{key}:{name}"]
+                                  for name in entry.optimizer_state})
+        update.host_output = self.pool.allocate(
+            templates, group="component_out" if self.weights.slots_configured else None)
+        for name, value in templates.items():
+            update.host_output.tensors[name].copy_(value, non_blocking=True)
+        update.copied = True
+        ctx.retain(update)
+        return update
+
+    def apply_component_update(self, update: ComponentOptimizerUpdate) -> int:
+        """CPU task after device/DMA completion: finish the accepted update."""
+        import torch
+
+        with self.lock, torch.no_grad():
+            self._validate_component_commit(update)
+            if not update.copied or update.host_output is None or update.host_output.released:
+                raise RuntimeError("Component commit requires completed host output")
+            bucket = self.buckets[update.key]
+            for key in bucket.keys:
+                entry = self.entries[key]
+                if entry.spec.master_weight_residency == "cpu":
+                    config = entry.spec.optimizer
+                    entry.master.mul_(1 - config.lr * config.weight_decay)
+                    entry.master.add_(update.host_output.tensors[f"direction:{key}"], alpha=-config.lr)
+                if entry.spec.optimizer_state_residency == "cpu":
+                    for name, target in entry.optimizer_state.items():
+                        target.copy_(update.host_output.tensors[f"state:{key}:{name}"])
+                entry.master_version = update.version + 1
+                entry.optimizer_step = update.step
+                if bucket.gradient_residency != "cpu":
+                    value = (entry.master if entry.spec.master_weight_residency == "cpu"
+                             else update.host_output.tensors[f"backing:{key}"])
+                    self.weights.prepare_publication(key, value, update.version + 1)
+            if bucket.gradient_residency == "cpu" and bucket.master_weight_residency == "device":
+                if bucket.id in self._cpu_publication_mirrors:
+                    raise RuntimeError("A CPU publication mirror is already pending")
+                # Shared backing must wait for every local rank's reader fence.
+                self._cpu_publication_mirrors[bucket.id] = update.version + 1, update.host_output
+                update.host_output = None
+            for name in ("host_input", "device_input", "device_output", "host_output"):
+                batch = getattr(update, name)
+                if batch is not None:
+                    batch.release()
+                    setattr(update, name, None)
+            update.inputs.clear()
+            update.outputs.clear()
+            update.consumed = True
+            return update.version + 1
+
     def prepare_cpu_publication(self, bucket_id: str, version: int) -> None:
         """Owner-only callback after the hierarchy's local old-reader barrier."""
         with self.lock:
+            mirror = self._cpu_publication_mirrors.get(bucket_id)
+            if mirror is not None and mirror[0] != version:
+                raise RuntimeError("CPU publication mirror has a stale version")
             for key in self.buckets[bucket_id].keys:
                 entry = self.entries[key]
                 self._require_owner(entry)
                 if entry.master_version != version or entry.active_leases:
                     raise RuntimeError("CPU publication precedes master update or reader retirement")
-                entry.backing.copy_(entry.master)
+                if entry.spec.master_weight_residency == "device":
+                    if mirror is None:
+                        raise RuntimeError("Device master publication requires its completed CPU mirror")
+                    entry.backing.copy_(mirror[1].tensors[f"backing:{key}"])
+                else:
+                    entry.backing.copy_(entry.master)
+            if mirror is not None:
+                mirror[1].release()
+                del self._cpu_publication_mirrors[bucket_id]
 
     def mark_cpu_publication(self, bucket_id: str, version: int) -> None:
         with self.lock:
@@ -848,6 +1128,7 @@ class ParameterStore:
         with self.lock:
             entry = self.entries[key]
             self._require_owner(entry)
+            self._require_cpu_components(entry)
             if entry.master_version != entry.version:
                 raise RuntimeError("Finish weight publication before staging another optimizer step")
             return OptimizerStaging(
@@ -920,11 +1201,14 @@ class ParameterStore:
 
     def stage_optimizer_bucket(self, bucket_id: str) -> OptimizerStaging:
         """Stage owner state into a reusable flat packet, preserving unit shapes."""
+        import torch
+
         with self.lock:
             bucket = self.buckets[bucket_id]
             entries = [self.entries[key] for key in bucket.keys]
             for entry in entries:
                 self._require_owner(entry)
+                self._require_cpu_components(entry)
                 if entry.master_version != entry.version or entry.weight.pending_version is not None:
                     raise RuntimeError("Finish publication before staging another bucket update")
             versions = {entry.version for entry in entries}
@@ -932,7 +1216,8 @@ class ParameterStore:
             if len(versions) != 1 or len(steps) != 1:
                 raise RuntimeError("Bucket members must have matching versions and optimizer steps")
             names = sorted(set().union(*(entry.optimizer_state for entry in entries)))
-            template = self.bucket_gradient(bucket_id)
+            # Optimizer state remains FP32 even if gradient storage is BF16.
+            template = torch.empty(bucket.numel, dtype=torch.float32, device="meta")
             host = self.pool.allocate({name: template for name in names},
                                       group="optimizer_in" if self.weights.slots_configured else None)
             for tensor in host.tensors.values():
@@ -958,20 +1243,22 @@ class ParameterStore:
         ctx.retain(staging, result)
         return result
 
-    def compute_bucket_update(self, bucket_id: str, loaded: DeviceOptimizerState, ctx: TaskContext) -> DeviceUpdate:
+    def compute_bucket_update(
+        self, bucket_id: str, loaded: DeviceOptimizerState, ctx: TaskContext, *, coefficient: Any = 1.0,
+    ) -> DeviceUpdate:
         import torch
 
         bucket = self.buckets[bucket_id]
         if loaded.key != bucket_id:
             raise RuntimeError("Optimizer state belongs to another bucket")
-        template = self.bucket_gradient(bucket_id)
+        template = torch.empty(bucket.numel, dtype=torch.float32, device="meta")
         templates = {"direction": template, **{f"state:{name}": template for name in loaded.states}}
         buffers = None
         if self.weights.device_pool is not None:
             buffers = self.weights.device_pool.allocate(templates, group="optimizer_out")
             tensors = buffers.tensors
         else:
-            tensors = {name: torch.empty_like(template) for name in templates}
+            tensors = {name: torch.empty_like(template, device=self.device) for name in templates}
         states = {name: tensors[f"state:{name}"] for name in loaded.states}
         # Unused fields in heterogeneous state-schema packets are deterministic.
         for tensor in states.values():
@@ -984,7 +1271,10 @@ class ParameterStore:
             inputs = {name: loaded.states[name].narrow(0, region.offset_elements, region.numel).view(region.shape)
                       for name in entry.optimizer_state}
             # No flat-bucket Muon: every update sees its original complete shape.
-            direction, new_states = update_direction(entry.gradient, inputs, entry.spec.optimizer, loaded.step)
+            gradient = entry.gradient
+            if not isinstance(coefficient, (int, float)) or coefficient != 1.0:
+                gradient = gradient.float() * coefficient
+            direction, new_states = update_direction(gradient, inputs, entry.spec.optimizer, loaded.step)
             tensors["direction"].narrow(0, region.offset_elements, region.numel).view(region.shape).copy_(direction)
             for name, value in new_states.items():
                 states[name].narrow(0, region.offset_elements, region.numel).view(region.shape).copy_(value)
@@ -1195,7 +1485,11 @@ class ParameterStore:
         return self.commit_owner_bucket_publication(bucket_id, version, tensor)
 
     def state_dict(self) -> dict[str, Any]:
-        """CPU checkpoint at a drained step boundary; no implicit CUDA sync."""
+        """CPU checkpoint at a drained step boundary.
+
+        Device-resident authoritative components are copied synchronously to
+        CPU here. Training must already be drained before checkpointing starts.
+        """
         with self.lock:
             self.weights.require_drained()
             if any(
@@ -1214,9 +1508,10 @@ class ParameterStore:
                         "optimizer": asdict(entry.spec.optimizer),
                         "version": entry.version,
                         "optimizer_step": entry.optimizer_step,
-                        "backing": entry.backing.clone(),
-                        "master": entry.master.clone() if entry.master is not None else None,
-                        "optimizer_state": {name: value.clone() for name, value in entry.optimizer_state.items()},
+                        "backing": entry.backing.detach().to(device="cpu", copy=True),
+                        "master": entry.master.detach().to(device="cpu", copy=True) if entry.master is not None else None,
+                        "optimizer_state": {name: value.detach().to(device="cpu", copy=True)
+                                            for name, value in entry.optimizer_state.items()},
                     }
                     for key, entry in self.entries.items()
                 },
@@ -1334,3 +1629,8 @@ class ParameterStore:
     def _require_owner(entry: ParameterEntry) -> None:
         if entry.master is None:
             raise RuntimeError(f"This rank does not own optimizer state for {entry.spec.key}")
+
+    @staticmethod
+    def _require_cpu_components(entry: ParameterEntry) -> None:
+        if entry.spec.master_weight_residency != "cpu" or entry.spec.optimizer_state_residency != "cpu":
+            raise ValueError("Device-resident components require the component update API")

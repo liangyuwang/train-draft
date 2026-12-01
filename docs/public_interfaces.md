@@ -40,9 +40,9 @@ overlap and consume more memory; they do not guarantee throughput.
 ### Per-block offload controls
 
 The same configuration machinery exposes init-time placement through
-`get_offload_registry()`. Each boolean describes whether a component belongs
-to one block's offload list; `OffloadPolicy` uses these registered defaults and
-constraints directly, so validation and the declared tuning space agree.
+`get_offload_registry()`. Booleans select component CPU placement and a typed
+selector chooses device gradient storage precision. `OffloadPolicy` uses these
+registered defaults and constraints directly.
 
 ```python
 from tierweave.training import OffloadPolicy, get_offload_registry
@@ -60,40 +60,62 @@ if candidate.valid:
 
 | Option | Default | Current placement choices | Numerical effect declaration |
 | --- | --- | --- | --- |
-| `offload.master_weight` | `true` | CPU only; GPU authority is not implemented | Unknown for the unimplemented alternative |
-| `offload.master_grad` | `false` | Device, or CPU together with `grad` | Changes accumulation/reduction grouping and backend |
+| `offload.master_weight` | `true` | CPU or device owner-only FP32 authority | CPU/device arithmetic can change rounding |
+| `offload.master_grad` | `null` | Optional compatibility alias, resolved to `grad` | No independent arithmetic or storage choice |
 | `offload.weight` | `false` | Resident or streamed | Conditional: no arithmetic/dtype change when versions and kernels match |
-| `offload.grad` | `false` | Device, or D2H together with `master_grad` | Changes accumulation/reduction grouping and backend |
-| `offload.optim_state` | `true` | CPU authority only; GPU authority is not implemented | Unknown for the unimplemented alternative |
+| `offload.grad` | `false` | Device accumulation, or D2H into CPU FP32 accumulation | Changes accumulation/reduction grouping and backend |
+| `offload.optim_state` | `true` | CPU or device owner-only FP32 state | CPU/device arithmetic can change rounding |
+| `offload.grad_storage_dtype` | `"float32"` | `"float32"` or device-only `"bfloat16"` | BF16 rounds after every FP32 addition |
 
-All five controls have block scope and require coordinated store recreation and
-engine rebuilding when changed. Shared-parameter uses must agree. The registry
-separates one-way master dependencies from current implementation limits;
-unsupported candidates are rejected even though the fields remain discoverable.
-The complete list form and supported combinations are documented in
-[CPU offload](cpu_offload.md).
+All controls have block scope and require coordinated store recreation and
+engine rebuilding when changed. Shared-parameter uses must agree on placements
+and gradient precision. `weight` still requires CPU `master_weight`; master
+weights and optimizer state otherwise select their location independently.
+`grad` alone requests CPU FP32 accumulation. The old paired `grad`/`master_grad`
+list is accepted, while a master-grad-only selection or a contradictory alias
+raises `ValueError`. An omitted/null alias resolves to the selected `grad` value.
+An empty list selects device authority and device FP32 gradients; CPU
+compute-weight mirrors may still exist for publication/checkpoints in this
+implementation. See the complete forms in [CPU offload](cpu_offload.md).
 
-For supported placements, these controls belong to the **mathematically
+For supported placements, the boolean placement controls belong to the **mathematically
 equivalent** group: their `update_semantics` effect is `unchanged` under the
 declared same-model, same-dtype, same-optimizer and lifecycle conditions. A
 consumer grouping tuning options should use that effect and still validate the
 candidate's support constraints. The separate `numerics` effect can be `changes`
 because it describes floating-point results rather than mathematical formulas.
-Clipping remains an update-semantic change and is not in this group.
+Clipping and `grad_storage_dtype` are update-semantic changes and are not in this group.
 
-Valid paired CPU gradient offload returns an `offload_rounding_difference`
+Valid CPU gradient offload returns an `offload_rounding_difference`
 warning in `ValidationResult.warnings` and its JSON `issues`; it remains valid.
 Constructing the equivalent `OffloadPolicy` or component list also emits a
 standard Python `RuntimeWarning`, subject to the caller's warning filters.
-Unsupported placements and missing-master dependencies remain errors, not
-warnings. Device-gradient and weight-only policies do not emit this warning.
+CPU-gradient BF16 storage, obsolete alias combinations and missing-master
+dependencies remain errors. Device-gradient and weight-only policies do not
+emit the CPU-rounding warning.
 
 The numerical declarations do not rank CPU versus GPU accuracy or promise final
-training quality. Both current gradient accumulation paths use FP32 buffers;
-switching placement does not request BF16 accumulation or automatically enable
-FP64 on CPU. Different association or backend arithmetic can change rounding
+training quality. Both default gradient paths use FP32 buffers; switching
+placement does not request BF16 accumulation or automatically enable FP64 on CPU.
+Different association or backend arithmetic can change rounding
 without establishing that either result is more accurate. Reproducibility is
-recorded as unknown, and no bitwise-equivalence test has been run.
+recorded as unknown.
+
+Selecting `offload.grad_storage_dtype="bfloat16"` with `offload.grad=false`
+reports a nonfatal `bf16_gradient_accumulation` issue. Constructing that typed
+policy emits a `RuntimeWarning` at configuration time, not every step. The
+persistent-store setup paths also warn once per store when direct specifications
+select BF16, including the affected keys. The
+persistent sum is BF16: each addition computes in FP32 and rounds back to BF16,
+including repeated shared-parameter contributions. Later conversion to FP32
+does not recover lost low bits. This is a precision tradeoff, distinct from
+placement-only rounding differences; convergence needs workload validation.
+The smaller persistent gradient does not eliminate temporary gradients,
+FP32 workspace or staging memory.
+Device gradient collectives use the configured buffer dtype, including BF16;
+the local FP32-addition contract does not assert FP32 reduction inside NCCL.
+Distributed use of device master/state placement or BF16 gradients requires an
+explicit bucket layout shared by all participants.
 
 The offload registry validates one block's placement policy, not a complete
 training plan. It is separate from `get_training_registry()`, whose candidate

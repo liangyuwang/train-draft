@@ -44,6 +44,9 @@ class ParameterDescription:
     residency: Residency = Residency.RESIDENT
     optimizer: OptimizerConfig = field(default_factory=OptimizerConfig)
     gradient_residency: str = "device"
+    master_weight_residency: str = "cpu"
+    optimizer_state_residency: str = "cpu"
+    grad_storage_dtype: str = "float32"
 
     def __post_init__(self) -> None:
         if not isinstance(self.placement, ParameterPlacement):
@@ -56,6 +59,12 @@ class ParameterDescription:
             raise ValueError("gradient_residency must be device or cpu")
         if self.optimizer.kind == "muon" and len(self.placement.shape) < 2:
             raise ValueError("Muon descriptions require complete matrices, as does ParameterStore")
+        ParameterSpec(self.placement.key, self.placement.owner_rank, self.residency,
+                      self.optimizer, self.placement.dtype,
+                      gradient_residency=self.gradient_residency,
+                      master_weight_residency=self.master_weight_residency,
+                      optimizer_state_residency=self.optimizer_state_residency,
+                      grad_storage_dtype=self.grad_storage_dtype)
 
 
 @dataclass(frozen=True)
@@ -124,6 +133,8 @@ class TrainingDescription:
     functional stage; every registered replica is used there. Cross-stage ties,
     tensor structures beyond one boundary tensor, and expert routing require
     other explicit graph lowerers and are not inferred by this description.
+    Nondefault master/state placement or gradient dtype requires an explicit
+    layout_plan, except for the single-rank local CPU-gradient path.
     """
 
     mesh: ParallelMesh
@@ -158,6 +169,15 @@ class TrainingDescription:
             raise ValueError("Describe every global rank exactly once")
         if any(call.communication is not None for rank in ranks for call in rank.invocations) and self.scheduling is None:
             raise ValueError("Block communication requires an explicit SchedulingPolicy")
+        local_cpu = (self.mesh.world_size == 1
+                     and any(parameter.gradient_residency == "cpu" for parameter in parameters)
+                     and not any(call.communication is not None for rank in ranks for call in rank.invocations))
+        if self.layout_plan is None and not local_cpu and any(
+            parameter.master_weight_residency != "cpu" or parameter.optimizer_state_residency != "cpu"
+            or parameter.grad_storage_dtype != "float32" for parameter in parameters
+        ):
+            raise ValueError("Nondefault component placement or gradient storage requires an explicit "
+                             "layout_plan (BucketLayoutPlan) for pipeline previews")
         placements = tuple(item.placement for item in parameters)
         if self.layout_plan is not None:
             if not isinstance(self.layout_plan, BucketLayoutPlan):
@@ -178,8 +198,11 @@ class TrainingDescription:
                 state_names = (("momentum",) if parameter.optimizer.kind == "muon"
                                else ("first_moment", "second_moment"))
                 if (spec.residency != parameter.residency.value or set(spec.state_names) != set(state_names)
-                        or spec.gradient_residency != parameter.gradient_residency):
-                    raise ValueError("Bucket layout residency/state names differ from optimizer descriptions")
+                        or spec.gradient_residency != parameter.gradient_residency
+                        or spec.master_weight_residency != parameter.master_weight_residency
+                        or spec.optimizer_state_residency != parameter.optimizer_state_residency
+                        or spec.grad_storage_dtype != parameter.grad_storage_dtype):
+                    raise ValueError("Bucket layout residency/state names or gradient storage differ from optimizer descriptions")
         # Reuse the real adapter's boundary dtype/shape and registry constraints.
         PipelineConfig(boundaries, placements, gradients)
         if len(boundaries) != self.mesh.pp_degree - 1:
@@ -314,13 +337,17 @@ def _describe_store(description: TrainingDescription, rank: int, budget: int) ->
             continue
         spec = ParameterSpec(placement.key, placement.owner_rank, parameter.residency,
                              parameter.optimizer, placement.dtype,
-                             gradient_residency=parameter.gradient_residency)
+                             gradient_residency=parameter.gradient_residency,
+                             master_weight_residency=parameter.master_weight_residency,
+                             optimizer_state_residency=parameter.optimizer_state_residency,
+                             grad_storage_dtype=parameter.grad_storage_dtype)
         backing = _TensorMetadata(placement.shape, placement.dtype)
         fp32 = _TensorMetadata(placement.shape, "float32")
+        gradient = _TensorMetadata(placement.shape, parameter.grad_storage_dtype)
         state_names = ("momentum",) if parameter.optimizer.kind == "muon" else ("first_moment", "second_moment")
         state = {name: fp32 for name in state_names} if rank == placement.owner_rank else {}
         entries[placement.key] = _ParameterMetadata(
-            spec, backing, fp32, MappingProxyType(state), fp32 if rank == placement.owner_rank else None,
+            spec, backing, gradient, MappingProxyType(state), fp32 if rank == placement.owner_rank else None,
         )
     if description.layout_plan is not None:
         buckets = tuple(bucket for bucket in description.layout_plan.buckets
@@ -332,6 +359,9 @@ def _describe_store(description: TrainingDescription, rank: int, budget: int) ->
             placements[key].dtype, entries[key].spec.residency.value, entries[key].backing.numel(),
             (ParameterRegion(key, 0, entries[key].backing.numel(), placements[key].shape),),
             gradient_residency=entries[key].spec.gradient_residency,
+            master_weight_residency=entries[key].spec.master_weight_residency,
+            optimizer_state_residency=entries[key].spec.optimizer_state_residency,
+            grad_storage_dtype=entries[key].spec.grad_storage_dtype,
         ) for key in description.parameter_order if key in entries)
     return _StoreMetadata(rank, _DeviceMetadata(description.device_type), _PoolMetadata(budget),
                           MappingProxyType(entries), MappingProxyType({bucket.id: bucket for bucket in buckets}),
@@ -344,8 +374,16 @@ def _resource_metadata(
     retained_memory: Mapping[str, Any],
 ) -> dict[str, Any]:
     backing = sum(entry.backing.nbytes for entry in store.entries.values())
-    masters = sum(entry.master.nbytes for entry in store.entries.values() if entry.master is not None)
-    states = sum(value.nbytes for entry in store.entries.values() for value in entry.optimizer_state.values())
+    cpu_masters, device_masters = (
+        sum(entry.master.nbytes for entry in store.entries.values()
+            if entry.master is not None and entry.spec.master_weight_residency == location)
+        for location in ("cpu", "device")
+    )
+    cpu_states, device_states = (
+        sum(value.nbytes for entry in store.entries.values() for value in entry.optimizer_state.values()
+            if entry.spec.optimizer_state_residency == location)
+        for location in ("cpu", "device")
+    )
     resident = sum(entry.backing.nbytes for entry in store.entries.values()
                    if entry.spec.residency is Residency.RESIDENT)
     gradients = sum(entry.gradient.nbytes for entry in store.entries.values()
@@ -356,9 +394,17 @@ def _resource_metadata(
     if store.layout_plan is not None:
         # Count allocated arena capacities, including any explicitly reserved
         # gaps/tail, rather than only the bytes visible through parameter views.
-        backing, masters, states, resident = (
+        backing, resident = (
             sum(buffer.nbytes for buffer in buffers if buffer.kind == kind)
-            for kind in ("backing", "master", "state", "resident")
+            for kind in ("backing", "resident")
+        )
+        cpu_masters, device_masters = (
+            sum(buffer.nbytes for buffer in buffers if buffer.kind == "master" and buffer.location == location)
+            for location in ("cpu", "device")
+        )
+        cpu_states, device_states = (
+            sum(buffer.nbytes for buffer in buffers if buffer.kind == "state" and buffer.location == location)
+            for location in ("cpu", "device")
         )
         gradients = sum(buffer.nbytes for buffer in buffers
                         if buffer.kind == "gradient" and buffer.location == "device")
@@ -376,8 +422,10 @@ def _resource_metadata(
         "buckets": [asdict(bucket) for bucket in store.buckets.values()],
         "persistent_buffers": [asdict(buffer) for buffer in buffers],
         "cpu_backing_bytes": backing,
-        "cpu_owner_master_bytes": masters,
-        "cpu_owner_optimizer_state_bytes": states,
+        "cpu_owner_master_bytes": cpu_masters,
+        "cpu_owner_optimizer_state_bytes": cpu_states,
+        "device_owner_master_bytes": device_masters,
+        "device_owner_optimizer_state_bytes": device_states,
         "resident_compute_weight_bytes": resident,
         "compute_gradient_bytes": gradients,
         "cpu_gradient_visible_bytes": cpu_gradients,
@@ -385,7 +433,7 @@ def _resource_metadata(
                                                   for bucket in attributed),
         "cpu_shared_gradient_bytes_attributed": sum(bucket.numel * 4 for bucket in attributed),
         "cpu_shared_storage_accounting": "counted once per accumulation intersection at its bucket representative; allocation targets are recorded separately",
-        "known_persistent_compute_bytes": resident + gradients,
+        "known_persistent_compute_bytes": resident + gradients + device_masters + device_states,
         "retained_memory": dict(retained_memory),
         "pinned_staging_budget_bytes": store.pool.capacity_bytes,
         "compiler_required_staging_bytes": required_staging_bytes,
@@ -400,6 +448,7 @@ def _resource_metadata(
             "gradient_bucket_pack": "none at reduction; device gradients are bucket views, CPU gradients accumulate into shared bucket views",
             "cpu_gradient_d2h": "produced compute dtype or FP32; bounded receives retire after CPU FP32 accumulation",
             "optimizer_units": "original shapes and per-parameter optimizer settings",
+            "device_master_backing_d2h": "device-master owners refresh CPU backing before publication",
             "owner_publication_d2h": "omitted; owner CPU backing is authoritative",
             "replica_publication_d2h": "device-gradient path only; CPU-gradient buckets publish CPU backing directly",
             "resident_publication_h2d": "required to refresh resident compute weights",
@@ -490,6 +539,9 @@ def compile_training_preview(
         "optimizer_window_unit": "buckets",
         "parameters": [{**asdict(parameter.placement), "residency": parameter.residency.value,
                         "gradient_residency": parameter.gradient_residency,
+                        "master_weight_residency": parameter.master_weight_residency,
+                        "optimizer_state_residency": parameter.optimizer_state_residency,
+                        "grad_storage_dtype": parameter.grad_storage_dtype,
                         "optimizer": asdict(parameter.optimizer)} for parameter in description.parameters],
         "invocations": [{"rank": rank.rank, "calls": [_describe_invocation(call) for call in rank.invocations]}
                         for rank in description.ranks],

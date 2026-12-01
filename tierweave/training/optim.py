@@ -1,6 +1,6 @@
-"""Functional optimizer kernels for the GPU part of an offloaded update.
+"""Functional optimizer kernels shared by CPU/device component update paths.
 
-These functions never modify gradients, parameters, or authoritative CPU state.
+These functions never modify gradients, parameters, or authoritative state.
 Muon uses EMA momentum, optional Nesterov interpolation, and independent
 Newton--Schulz iterations over the final two dimensions of each parameter.
 """
@@ -43,16 +43,16 @@ class OptimizerConfig:
             raise ValueError("Muon orthogonal_dtype must be float32 or bfloat16")
 
 
-def initial_state(master: Any, config: OptimizerConfig) -> dict[str, Any]:
+def initial_state(master: Any, config: OptimizerConfig, *, device: Any = None) -> dict[str, Any]:
     import torch
 
     if config.kind == "muon":
         if master.ndim < 2:
             raise ValueError("Muon requires complete matrices; use AdamW for vectors/scalars")
-        return {"momentum": torch.zeros_like(master, dtype=torch.float32)}
+        return {"momentum": torch.zeros_like(master, dtype=torch.float32, device=device)}
     return {
-        "first_moment": torch.zeros_like(master, dtype=torch.float32),
-        "second_moment": torch.zeros_like(master, dtype=torch.float32),
+        "first_moment": torch.zeros_like(master, dtype=torch.float32, device=device),
+        "second_moment": torch.zeros_like(master, dtype=torch.float32, device=device),
     }
 
 
@@ -63,7 +63,7 @@ def update_direction(
 
     A tensor shaped [experts, out, in] is a batch of complete matrices, never
     one flattened matrix. Weight decay and learning rate are applied to the
-    FP32 master on CPU after global step acceptance.
+    FP32 master on its declared CPU/device placement after global acceptance.
     """
     import torch
 

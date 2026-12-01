@@ -1,6 +1,7 @@
 """CPU offload policy/lifetime regression definitions; not executed here."""
 from types import SimpleNamespace
 import unittest
+import warnings
 
 from tierweave.core import Invocation, Lane, ParameterLayoutSpec, Task, TaskGraph
 from tierweave.runtime import Residency
@@ -77,6 +78,7 @@ class OffloadPolicyTests(unittest.TestCase):
     def test_weight_and_gradient_choices_update_both_metadata_registries(self):
         baseline = ["master_weight", "optim_state"]
         policies = {
+            "gpu": [],
             "baseline": baseline,
             "weight": [*baseline, "weight"],
             "gradients": [*baseline, "grad", "master_grad"],
@@ -92,6 +94,11 @@ class OffloadPolicyTests(unittest.TestCase):
             self.assertEqual(spec.gradient_residency, "cpu" if spec.key in {"gradients", "all"} else "device")
             self.assertEqual(stores[spec.key].residency, Residency(spec.residency))
             self.assertEqual(stores[spec.key].gradient_residency, spec.gradient_residency)
+            expected_owner = "device" if spec.key == "gpu" else "cpu"
+            for field in ("master_weight_residency", "optimizer_state_residency"):
+                self.assertEqual(getattr(spec, field), expected_owner)
+                self.assertEqual(getattr(stores[spec.key], field), expected_owner)
+            self.assertEqual(stores[spec.key].grad_storage_dtype, spec.grad_storage_dtype)
         self.assertTrue(all(spec.gradient_residency == "device" for spec in parameters))
         self.assertTrue(all(spec.residency == "resident" for spec in parameters))
         self.assertTrue(all(spec.gradient_residency == "device" for spec in specifications.values()))
@@ -120,18 +127,19 @@ class OffloadPolicyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             resolve_block_offload(blocks, {"first": ["weight"]}, default=baseline)
 
-    def test_unsupported_device_master_or_optimizer_state_is_rejected(self):
+    def test_device_master_and_optimizer_state_are_independent_choices(self):
         for components in ([], ["master_weight"], ["optim_state"], ["master_weight", "weight"]):
-            with self.subTest(components=components), self.assertRaises(NotImplementedError):
-                OffloadPolicy.from_components(components)
+            with self.subTest(components=components):
+                policy = OffloadPolicy.from_components(components)
+                self.assertEqual(policy.master_weight, "master_weight" in components)
+                self.assertEqual(policy.optim_state, "optim_state" in components)
         for field in ("master_weight", "optim_state"):
-            with self.subTest(field=field), self.assertRaises(NotImplementedError):
-                OffloadPolicy(**{field: False})
+            with self.subTest(field=field):
+                self.assertFalse(getattr(OffloadPolicy(**{field: False}), field))
 
-    def test_weight_and_grad_offload_require_their_master_components(self):
-        for components in (["optim_state", "weight"], ["master_weight", "optim_state", "grad"]):
-            with self.subTest(components=components), self.assertRaises(ValueError):
-                OffloadPolicy.from_components(components)
+    def test_weight_requires_cpu_master_and_explicit_gradient_alias_must_agree(self):
+        with self.assertRaises(ValueError):
+            OffloadPolicy.from_components(["optim_state", "weight"])
         for values in ({"weight": True, "master_weight": False},
                        {"grad": True, "master_grad": False}):
             with self.subTest(values=values), self.assertRaises(ValueError):
@@ -141,12 +149,35 @@ class OffloadPolicyTests(unittest.TestCase):
         baseline = OffloadPolicy.from_components(["master_weight", "optim_state"])
         self.assertTrue(baseline.master_weight)
         self.assertFalse(baseline.weight)
-        # This direction satisfies the dependency rule, but its separate
-        # device-gradient/CPU-master-gradient path has not been implemented.
-        with self.assertRaises(NotImplementedError):
+        # The obsolete separate master-gradient selector has one canonical
+        # replacement: grad selects CPU FP32 contribution accumulation.
+        with self.assertRaisesRegex(ValueError, "master_grad-only offload is obsolete"):
             OffloadPolicy.from_components(["master_weight", "optim_state", "master_grad"])
-        with self.assertRaises(NotImplementedError):
+        with self.assertRaisesRegex(ValueError, "compatibility alias"):
             OffloadPolicy(master_grad=True, grad=False)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            self.assertEqual(OffloadPolicy.from_components(["grad"]),
+                             OffloadPolicy(master_weight=False, optim_state=False, grad=True))
+
+    def test_gpu_gradient_dtype_and_owner_placements_reach_both_specifications(self):
+        with self.assertWarnsRegex(RuntimeWarning, "BF16"):
+            policy = OffloadPolicy(master_weight=False, optim_state=True, grad_storage_dtype="bfloat16")
+        layouts, stores = apply_block_offload(
+            (ParameterLayoutSpec("a", (2, 2), 0, "replicas"),), {"a": ParameterSpec("a")},
+            {"block": ("a",)}, {"block": policy})
+        for spec in (layouts[0], stores["a"]):
+            self.assertEqual(spec.master_weight_residency, "device")
+            self.assertEqual(spec.optimizer_state_residency, "cpu")
+            self.assertEqual(spec.gradient_residency, "device")
+            self.assertEqual(spec.grad_storage_dtype, "bfloat16")
+
+    def test_shared_aliases_must_agree_on_gradient_storage_dtype(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            bf16 = OffloadPolicy(grad_storage_dtype="bfloat16")
+        with self.assertRaisesRegex(ValueError, "Shared parameter"):
+            resolve_block_offload({"a": ("tied",), "b": ("tied",)}, {"a": bf16})
 
     def test_modes_invalid_components_and_nonboolean_fields_are_rejected(self):
         for components in ("none", "weight", "grad", "both", b"weight", None,

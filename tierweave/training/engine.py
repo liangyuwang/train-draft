@@ -202,8 +202,18 @@ class TrainingEngine:
             raise ValueError("Store and communicator global ranks differ")
         self.layout_plan = getattr(store, "layout_plan", None)
         self._offload_signature = tuple(
-            (key, entry.spec.residency.value, entry.spec.gradient_residency)
+            (key, entry.spec.residency.value, entry.spec.gradient_residency,
+             getattr(entry.spec, "master_weight_residency", "cpu"),
+             getattr(entry.spec, "optimizer_state_residency", "cpu"),
+             getattr(entry.spec, "grad_storage_dtype", "float32"))
             for key, entry in sorted(store.entries.items()))
+        if communicator is not None and self.layout_plan is None and any(
+            getattr(entry.spec, "master_weight_residency", "cpu") != "cpu"
+            or getattr(entry.spec, "optimizer_state_residency", "cpu") != "cpu"
+            or getattr(entry.spec, "grad_storage_dtype", "float32") != "float32"
+            for entry in store.entries.values()
+        ):
+            raise ValueError("Distributed component placement requires an explicit bucket layout")
         if communicator is not None and any(entry.spec.gradient_residency == "cpu" for entry in store.entries.values()):
             if self.layout_plan is None:
                 raise ValueError("Distributed CPU gradients require an explicit bucket layout with CPU memory domains")
@@ -334,10 +344,15 @@ class TrainingEngine:
             for key in self.keys:
                 placement = expected[key]
                 entry = store.entries[key]
+                bucket = self.layout_plan.bucket_for_parameter(key)
                 if (placement.owner_rank != entry.spec.owner_rank or placement.dtype != entry.spec.dtype
                         or placement.shape != tuple(entry.backing.shape)
                         or self.parameter_groups.get(key, placement.group) != placement.group
-                        or self.layout_plan.bucket_for_parameter(key).gradient_residency != entry.spec.gradient_residency):
+                        or bucket.gradient_residency != entry.spec.gradient_residency
+                        or bucket.residency != entry.spec.residency.value
+                        or bucket.master_weight_residency != getattr(entry.spec, "master_weight_residency", "cpu")
+                        or bucket.optimizer_state_residency != getattr(entry.spec, "optimizer_state_residency", "cpu")
+                        or bucket.grad_storage_dtype != getattr(entry.spec, "grad_storage_dtype", "float32")):
                     raise ValueError(f"Local parameter metadata differs from its bucket layout: {key}")
         self._validate_staging_budget()
         if (self.config.max_retained_bytes is not None
@@ -360,6 +375,9 @@ class TrainingEngine:
         return tuple((key, tuple(entry.backing.shape), entry.spec.dtype,
                       entry.spec.owner_rank, entry.spec.residency.value,
                       entry.spec.gradient_residency, entry.spec.optimizer.kind,
+                      getattr(entry.spec, "master_weight_residency", "cpu"),
+                      getattr(entry.spec, "optimizer_state_residency", "cpu"),
+                      getattr(entry.spec, "grad_storage_dtype", "float32"),
                       tuple(entry.optimizer_state))
                      for key, entry in sorted(self.store.entries.items()))
 
