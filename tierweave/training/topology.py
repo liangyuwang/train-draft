@@ -15,26 +15,80 @@ from ..core.layout import BucketLayoutPlan
 from ..core.topology import ResourceTopology
 
 
-def _path_resources(
-    topology: ResourceTopology | None, kind: str, pairs: Sequence[tuple[int, int]],
-    *, complete: bool, label: str,
-) -> set[str]:
-    if topology is None:
-        return set()
-    ranks = set(topology.ranks)
-    paths = {(source, target): (topology.link(kind, source, target)
-             if source in ranks and target in ranks else None) for source, target in pairs}
-    resources = {name for path in paths.values() if path is not None for name in path.resources}
-    if resources and complete:
-        missing = tuple(pair for pair, path in sorted(paths.items()) if path is None)
-        if missing:
-            raise ValueError(f"Topology resources for {label} require complete {kind} paths; missing {missing}")
-    return resources
+class _ResourceIndex:
+    """Binding-local path index and immutable query results; no runtime state."""
 
+    def __init__(self, topology: ResourceTopology | None) -> None:
+        links = () if topology is None else topology.links
+        self.claims: dict[str, dict[int, dict[int, tuple[str, ...]]]] = {}
+        for link in links:
+            if link.resources:
+                self.claims.setdefault(link.kind, {}).setdefault(link.source, {})[link.target] = link.resources
+        self.paths: dict[str, dict[int, dict[int, tuple[str, ...]]]] = {kind: {} for kind in self.claims}
+        for link in links if self.claims else ():
+            if link.kind in self.paths:
+                self.paths[link.kind].setdefault(link.source, {})[link.target] = link.resources
+        self._path_cache = {}
+        self._group_cache = {}
 
-def _group_pairs(groups: Sequence[Sequence[int]]) -> tuple[tuple[int, int], ...]:
-    return tuple(sorted({(source, target) for group in groups for source in group for target in group
-                         if source != target}))
+    def has(self, kind: str) -> bool:
+        return kind in self.claims
+
+    def path_resources(
+        self, kind: str, pairs: Sequence[tuple[int, int]], *, complete: bool, label: str,
+    ) -> frozenset[str]:
+        if not self.has(kind):
+            return frozenset()
+        key = kind, tuple(sorted(set(pairs))), complete
+        if key not in self._path_cache:
+            paths = self.paths[kind]
+            values = {pair: paths.get(pair[0], {}).get(pair[1]) for pair in key[1]}
+            resources = frozenset(name for value in values.values() if value is not None for name in value)
+            if resources and complete:
+                missing = tuple(pair for pair, value in values.items() if value is None)
+                if missing:
+                    raise ValueError(f"Topology resources for {label} require complete {kind} paths; missing {missing}")
+            self._path_cache[key] = resources
+        return self._path_cache[key]
+
+    def group_resources(
+        self, kind: str, groups: Sequence[Sequence[int]], *, label: str,
+    ) -> frozenset[str]:
+        if not self.has(kind):
+            return frozenset()
+        key = kind, tuple(sorted({tuple(members) for members in groups}))
+        if key not in self._group_cache:
+            self._group_cache[key] = self._collective_resources(kind, key[1], label=label)
+        return self._group_cache[key]
+
+    def _collective_resources(
+        self, kind: str, groups: tuple[tuple[int, ...], ...], *, label: str,
+    ) -> frozenset[str]:
+        members = tuple(frozenset(group) for group in groups)
+        resources = set()
+        for group in members:
+            if len(group) < 2:
+                continue
+            for source in group:
+                outgoing = self.claims[kind].get(source, {})
+                for target in group.intersection(outgoing):
+                    if source != target:
+                        resources.update(outgoing[target])
+        if not resources:
+            return frozenset()
+        # With unique topology edges, each source needs n-1 declared outgoing
+        # paths. Count existing adjacency instead of materializing n*(n-1)
+        # endpoint pairs; self links never stand in for a missing remote path.
+        paths = self.paths[kind]
+        for group in members:
+            for source in sorted(group):
+                outgoing = paths.get(source, {})
+                present = len(group.intersection(outgoing)) - int(source in outgoing)
+                if present != len(group) - 1:
+                    missing = tuple((source, target) for target in sorted(group.difference(outgoing, (source,)))[:8])
+                    raise ValueError(f"Topology resources for {label} require complete {kind} paths; "
+                                     f"missing {missing} (sample)")
+        return frozenset(resources)
 
 
 def bind_topology_resources(
@@ -62,49 +116,78 @@ def bind_topology_resources(
     Missing metadata is unknown rather than proof of no contention. This binds
     declared resources only; callers must provide an envelope covering actual
     backend traffic and use the same SchedulingPolicy in the executor.
+
+    Indexes/caches live only for this binding. No claims means no graph/group
+    traversal. Inactive kinds and groups skip endpoint analysis; repeated
+    participant sets reuse both resource-free and validated resource results.
     """
     device_topology = None if mesh is None else mesh.topology
     cpu_topology = layout.topology if layout is not None and layout.topology is not None else device_topology
-    groups = {} if mesh is None else {group.name: group.ranks for group in mesh.groups()}
-    if layout is not None:
-        groups.update((group.name, group.ranks) for group in layout.groups)
+    indexes: dict[int, _ResourceIndex] = {}
+
+    def index(topology: ResourceTopology | None) -> _ResourceIndex:
+        # ResourceTopology.__hash__ computes a full signature. Identity is
+        # sufficient inside one binding, which retains its topology objects.
+        key = id(topology)
+        if key not in indexes:
+            indexes[key] = _ResourceIndex(topology)
+        return indexes[key]
+
+    device_paths, cpu_paths = index(device_topology), index(cpu_topology)
+    transfer_paths = index(device_topology or cpu_topology)
+    if not (cpu_paths.has("cpu") or (device_type != "cpu" and device_paths.has("device"))
+            or (device_type == "cuda" and any(transfer_paths.has(kind) for kind in ("h2d", "d2h")))):
+        return
+
+    groups: dict[str, tuple[int, ...]] | None = None
+
+    def group_members(name: str) -> tuple[int, ...]:
+        nonlocal groups
+        if groups is None:
+            groups = {} if mesh is None else {group.name: group.ranks for group in mesh.groups()}
+            if layout is not None:
+                groups.update((group.name, group.ranks) for group in layout.groups)
+        return groups[name]
+
     calls = {call.order: call for call in manifest}
     accesses: set[str] = set()
-    if layout is not None:
+    if layout is not None and cpu_paths.has("cpu"):
         targets = {buffer.cpu_location(rank) for buffer in layout.buffers_for_rank(rank) if buffer.location == "cpu"}
         remote = tuple(sorted({pair for target in targets if target != rank
                                for pair in ((rank, target), (target, rank))}))
-        accesses.update(_path_resources(cpu_topology, "cpu", remote, complete=True, label="CPU allocation access"))
+        accesses.update(cpu_paths.path_resources("cpu", remote, complete=True, label="CPU allocation access"))
         if rank in targets:
-            accesses.update(_path_resources(cpu_topology, "cpu", ((rank, rank),), complete=False,
-                                            label="local CPU memory access"))
+            accesses.update(cpu_paths.path_resources("cpu", ((rank, rank),), complete=False,
+                                                    label="local CPU memory access"))
+    transfers = ({lane: transfer_paths.path_resources(lane.value, ((rank, rank),), complete=False,
+                                                      label="local pinned transfer")
+                  for lane in (Lane.H2D, Lane.D2H)} if device_type == "cuda" else {})
     replacements = {}
     for key, task in graph.tasks.items():
         claims = set(accesses) if device_type == "cpu" or task.lane in {Lane.CPU, Lane.CPU_COMM} else set()
-        if device_type == "cuda" and task.lane in {Lane.H2D, Lane.D2H}:
-            claims.update(_path_resources(device_topology or cpu_topology, task.lane.value, ((rank, rank),),
-                                          complete=False, label="local pinned transfer"))
+        claims.update(transfers.get(task.lane, ()))
         call = calls.get(task.communication_order)
         if call is not None:
             cpu = call.domain == "cpu" or device_type == "cpu"
-            topology = cpu_topology if cpu else device_topology
+            paths = cpu_paths if cpu else device_paths
             kind = "cpu" if cpu else "device"
-            if call.operation in {"send", "recv"}:
+            if not paths.has(kind):
+                pass
+            elif call.operation in {"send", "recv"}:
                 pairs = ((rank, call.peer),) if call.operation == "send" else ((call.peer, rank),)
-                complete = False
+                claims.update(paths.path_resources(kind, pairs, complete=False, label=f"{call.operation}/{call.group}"))
             elif call.operation == "batch_p2p":
                 pairs = tuple((rank, message.peer) if message.direction == "send" else (message.peer, rank)
                               for message in call.transfers)
-                complete = True
+                claims.update(paths.path_resources(kind, pairs, complete=True, label=f"{call.operation}/{call.group}"))
             else:
-                members = (groups[call.group],)
                 if call.domain == "cpu" and layout is not None and key in cpu_buckets:
                     hierarchy = layout.hierarchy(cpu_buckets[key])
                     members = (*tuple(group.ranks for group in hierarchy.local_groups),
                                hierarchy.representative_group.ranks)
-                pairs = _group_pairs(members)
-                complete = True
-            claims.update(_path_resources(topology, kind, pairs, complete=complete, label=f"{call.operation}/{call.group}"))
+                else:
+                    members = (group_members(call.group),)
+                claims.update(paths.group_resources(kind, members, label=f"{call.operation}/{call.group}"))
         if not claims:
             continue
         if graph.scheduling is None:

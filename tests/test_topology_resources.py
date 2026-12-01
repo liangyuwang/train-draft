@@ -1,11 +1,12 @@
 """Topology admission-envelope definitions; no runtime execution in development."""
 from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
 from tierweave.core import CommunicationCall, GroupSpec, Lane, MemoryDomain, ParallelMesh, ParameterPlacement, ResourceTopology, Task, TaskGraph, TopologyLink
 from tierweave.core.fused import FusedOpContract, SchedulingPolicy
 from tierweave.training import EngineConfig, InvocationDescription, ParameterDescription, RankDescription, TrainingDescription, compile_training_preview
-from tierweave.training.topology import bind_topology_resources
+from tierweave.training.topology import _ResourceIndex, bind_topology_resources
 
 
 def mesh_with_links(links=(), *, size=2):
@@ -159,6 +160,157 @@ class TopologyResourceTests(unittest.TestCase):
         transfers = [task for task in tasks if task["lane"] == "h2d"]
         self.assertTrue(transfers)
         self.assertTrue(all(task["resources"] == {"pcie": 1} for task in transfers))
+
+
+class NoTraversal:
+    """Fail if an inactive binding path enumerates supplied metadata."""
+
+    def __iter__(self):
+        raise AssertionError("Inactive topology binding must not enumerate metadata")
+
+    def items(self):
+        raise AssertionError("Inactive topology binding must not scan tasks")
+
+
+class TopologyBindingWorkTests(unittest.TestCase):
+    def test_repeated_collectives_and_group_aliases_analyze_membership_once_per_binding(self):
+        mesh = mesh_with_links(tuple(TopologyLink("device", a, b, resources=("fabric",))
+                                    for a in range(3) for b in range(3) if a != b), size=3)
+        calls = tuple(CommunicationCall(order, "world" if order % 2 == 0 else "dense_dp/0",
+                                        "all_reduce_sum", (4,), "float32") for order in range(12))
+        graph = task_graph(*((f"collective{call.order}", Lane.COMM, call.order, {}) for call in calls),
+                           capacities={"fabric": 1})
+        with patch.object(_ResourceIndex, "_collective_resources", autospec=True,
+                          side_effect=_ResourceIndex._collective_resources) as analyze:
+            bind(graph, mesh, calls)
+        self.assertEqual(analyze.call_count, 1)
+        self.assertTrue(all(dict(task.resources) == {"fabric": 1} for task in graph.tasks.values()))
+        # A new compilation owns its own cache, even when topology is immutable.
+        second = task_graph(("collective", Lane.COMM, 0, {}), capacities={"fabric": 1})
+        with patch.object(_ResourceIndex, "_collective_resources", autospec=True,
+                          side_effect=_ResourceIndex._collective_resources) as analyze:
+            bind(second, mesh, (calls[0],))
+        self.assertEqual(analyze.call_count, 1)
+
+    def test_unrelated_and_self_resource_edges_do_not_activate_collective_completeness(self):
+        topology = mesh_with_links((TopologyLink("device", 2, 3, resources=("elsewhere",)),
+                                    TopologyLink("device", 0, 0, resources=("self",))), size=4).topology
+        mesh = SimpleNamespace(topology=topology, groups=lambda: (GroupSpec("local", "module", (0, 1)),))
+        graph = task_graph(("collective", Lane.COMM, 0, {}))
+        original = graph.tasks["collective"]
+        bind(graph, mesh, (CommunicationCall(0, "local", "all_reduce_sum", (4,), "float32"),))
+        self.assertIs(graph.tasks["collective"], original)
+        self.assertFalse(original.resources)
+
+    def test_active_hierarchy_claim_checks_even_subgroups_without_resource_labels(self):
+        links = (TopologyLink("cpu", 0, 1), TopologyLink("cpu", 1, 0),
+                 TopologyLink("cpu", 0, 2, resources=("fabric",)),
+                 TopologyLink("cpu", 2, 0, resources=("fabric",)))
+        mesh = mesh_with_links(links, size=4)
+        hierarchy = SimpleNamespace(
+            local_groups=(GroupSpec("a", "cpu", (0, 1)), GroupSpec("b", "cpu", (2, 3))),
+            representative_group=GroupSpec("r", "cpu", (0, 2)))
+        layout = SimpleNamespace(topology=mesh.topology, groups=(), buffers_for_rank=lambda _: (), hierarchy=lambda _: hierarchy)
+        graph = task_graph(("collective", Lane.CPU_COMM, 0, {}), capacities={"fabric": 1})
+        original = graph.tasks["collective"]
+        with self.assertRaisesRegex(ValueError, "require complete cpu paths"):
+            bind(graph, mesh, (CommunicationCall(0, "world", "reduce", (4,), "float32", root=0, domain="cpu"),),
+                 layout=layout, cpu_buckets={"collective": "bucket"})
+        self.assertIs(graph.tasks["collective"], original)
+
+    def test_cost_only_topology_skips_graph_manifest_groups_and_buffer_work(self):
+        topology = mesh_with_links((TopologyLink("device", 0, 1, 1000),)).topology
+        certificate = object()
+        graph = SimpleNamespace(tasks=NoTraversal(), fused_certificate=certificate)
+        mesh = SimpleNamespace(topology=topology, groups=Mock(side_effect=AssertionError("groups scanned")))
+        layout = SimpleNamespace(topology=topology, groups=NoTraversal(),
+                                 buffers_for_rank=Mock(side_effect=AssertionError("buffers scanned")))
+        bind(graph, mesh, NoTraversal(), layout=layout)
+        mesh.groups.assert_not_called()
+        layout.buffers_for_rank.assert_not_called()
+        self.assertIs(graph.fused_certificate, certificate)
+
+    def test_fast_path_preserves_manual_fused_claims_and_certificate_identity(self):
+        mesh = mesh_with_links()
+        contract = FusedOpContract("adapter/v1", "world", "shape")
+        graph = TaskGraph(scheduling=SchedulingPolicy({"manual": 2}))
+        task = Task("fused", Lane.COMPUTE, lambda _: None, resources={"manual": 2},
+                    communication_order=0, fused=contract)
+        graph.add(task)
+        certificate = object()
+        graph.fused_certificate = certificate
+        bind(graph, mesh, (CommunicationCall(0, "world", "fused", (), "fused", fused=contract),))
+        self.assertIs(graph.tasks["fused"], task)
+        self.assertEqual(dict(task.resources), {"manual": 2})
+        self.assertIs(graph.fused_certificate, certificate)
+
+    def test_dma_only_claims_skip_inactive_collective_pairs_and_cpu_buffers(self):
+        topology = mesh_with_links((TopologyLink("h2d", 0, 0, resources=("pcie",)),)).topology
+        mesh = SimpleNamespace(topology=topology,
+                               groups=lambda: (SimpleNamespace(name="world", ranks=NoTraversal()),))
+        layout = SimpleNamespace(topology=topology, groups=(),
+                                 buffers_for_rank=Mock(side_effect=AssertionError("CPU buffers scanned")))
+        graph = task_graph(("load", Lane.H2D, None, {}), ("collective", Lane.COMM, 0, {}),
+                           capacities={"pcie": 1})
+        bind(graph, mesh, (CommunicationCall(0, "world", "all_reduce_sum", (4,), "float32"),), layout=layout)
+        self.assertEqual(dict(graph.tasks["load"].resources), {"pcie": 1})
+        self.assertEqual(dict(graph.tasks["collective"].resources), {})
+        layout.buffers_for_rank.assert_not_called()
+
+    def test_cpu_only_run_ignores_gpu_only_resource_metadata_without_scanning_tasks(self):
+        topology = mesh_with_links((TopologyLink("device", 0, 1, resources=("nvlink",)),
+                                    TopologyLink("h2d", 0, 0, resources=("pcie",)))).topology
+        mesh = SimpleNamespace(topology=topology, groups=Mock(side_effect=AssertionError("groups scanned")))
+        graph = SimpleNamespace(tasks=NoTraversal(), fused_certificate=None)
+        bind(graph, mesh, NoTraversal(), device_type="cpu")
+        mesh.groups.assert_not_called()
+
+    def test_distinct_cpu_representatives_do_not_share_a_group_name_cache_entry(self):
+        local_pairs = ((0, 1), (1, 0), (2, 3), (3, 2))
+        links = tuple(TopologyLink("cpu", a, b, resources=(resource,))
+                      for pairs, resource in ((local_pairs, "local"), (((0, 2), (2, 0)), "first"),
+                                               (((1, 3), (3, 1)), "second")) for a, b in pairs)
+        mesh = mesh_with_links(links, size=4)
+        local = (GroupSpec("a", "cpu", (0, 1)), GroupSpec("b", "cpu", (2, 3)))
+        hierarchies = {
+            "a": SimpleNamespace(local_groups=local, representative_group=GroupSpec("ra", "cpu", (0, 2))),
+            "b": SimpleNamespace(local_groups=local, representative_group=GroupSpec("rb", "cpu", (1, 3))),
+        }
+        layout = SimpleNamespace(topology=mesh.topology, groups=(), buffers_for_rank=lambda _: (),
+                                 hierarchy=hierarchies.__getitem__)
+        graph = task_graph(("a", Lane.CPU_COMM, 0, {}), ("b", Lane.CPU_COMM, 1, {}),
+                           capacities={"local": 1, "first": 1, "second": 1})
+        manifest = tuple(CommunicationCall(order, "world", "reduce", (4,), "float32", root=order, domain="cpu")
+                         for order in range(2))
+        bind(graph, mesh, manifest, layout=layout, cpu_buckets={"a": "a", "b": "b"})
+        self.assertEqual(dict(graph.tasks["a"].resources), {"local": 1, "first": 1})
+        self.assertEqual(dict(graph.tasks["b"].resources), {"local": 1, "second": 1})
+
+    def test_new_binding_rechecks_topology_and_capacity(self):
+        call = CommunicationCall(0, "world", "all_reduce_sum", (4,), "float32")
+        for name in ("first", "second"):
+            mesh = mesh_with_links(tuple(TopologyLink("device", a, b, resources=(name,))
+                                        for a, b in ((0, 1), (1, 0))))
+            graph = task_graph(("collective", Lane.COMM, 0, {}), capacities={name: 1})
+            bind(graph, mesh, (call,))
+            self.assertEqual(dict(graph.tasks["collective"].resources), {name: 1})
+            insufficient = task_graph(("collective", Lane.COMM, 0, {}), capacities={})
+            with self.assertRaisesRegex(ValueError, "scheduling capacity"):
+                bind(insufficient, mesh, (call,))
+
+    def test_late_incomplete_envelope_leaves_all_prior_tasks_and_certificate_unchanged(self):
+        mesh = mesh_with_links((TopologyLink("device", 0, 1, resources=("fabric",)),), size=3)
+        graph = task_graph(("send", Lane.COMM, 0, {}), ("collective", Lane.COMM, 1, {}),
+                           capacities={"fabric": 1})
+        originals = dict(graph.tasks)
+        certificate = object()
+        graph.fused_certificate = certificate
+        calls = (CommunicationCall(0, "world", "send", (4,), "float32", peer=1),
+                 CommunicationCall(1, "world", "all_reduce_sum", (4,), "float32"))
+        with self.assertRaisesRegex(ValueError, "require complete device paths"):
+            bind(graph, mesh, calls)
+        self.assertTrue(all(graph.tasks[key] is task for key, task in originals.items()))
+        self.assertIs(graph.fused_certificate, certificate)
 
 
 if __name__ == "__main__":

@@ -191,6 +191,18 @@ it; it does not invent a collective tree from partial links. Adapter-declared
 resources are preserved and merged without counting a name twice. The resulting
 graph undergoes the existing dependency/capacity and global liveness checks.
 
+Binding first scans declared links for resource claims. With none applicable to
+the selected backend, it returns without traversing tasks, buffers or groups.
+Inactive path kinds also skip group analysis. Each binding indexes applicable
+paths once and caches resource envelopes by actual participant sets, including
+resource-free results; CPU representative sets remain distinct. Active groups
+validate completeness by counting declared adjacency, without constructing a
+Cartesian endpoint table. This preserves missing-path rejection and manual
+adapter demands. Caches are discarded after binding; training templates retain
+the already-bound task metadata. Dense link declarations still take space and
+processing proportional to their declared edges, and participant-key lookups
+still inspect membership; this does not promise constant-time compilation.
+
 H2D/D2H use rank-local pinned staging endpoints. CPU allocation accesses have a
 conservative rank-local envelope over the planned persistent buffers, applied
 to CPU tasks; this can also restrict lightweight CPU work. With a CPU-only

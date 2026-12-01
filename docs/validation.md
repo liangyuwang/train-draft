@@ -65,6 +65,13 @@ missing path/capacity rejection and preview integration. None was executed.
 No NUMA binding, actual NVLink/IB route, distributed liveness or throughput claim
 follows from these static checks; admission capacities remain per executor.
 
+Topology-binding performance definitions additionally guard the no-claim fast
+path, inactive kinds, repeated-group analysis reuse, distinct CPU representative
+sets and binding-local cache lifetime. These use traversal guards and analysis
+call counts rather than timing thresholds. Missing-path/capacity rejection and
+transactional failure remain covered. They were not executed; removing repeated
+metadata work is not a measured startup or training speedup.
+
 The [offload component lists](cpu_offload.md) have source-only validation as
 well. [Policy definitions](../tests/test_cpu_grad_lowering.py) cover the five
 component names, complete-list/default semantics, shared-parameter conflicts,
