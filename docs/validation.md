@@ -1,8 +1,10 @@
 # Validation boundaries
 
-Development is source-only with respect to the training environment. No PyTorch,
-CUDA, NCCL, virtual environment or other dependency is downloaded. For the
-current implementation change, source-only validation uses:
+No PyTorch, CUDA, NCCL, virtual environment or other dependency is downloaded.
+The component-placement update runs metadata-only tests using an existing
+Python 3.12 interpreter. Optional tensor tests are skipped because PyTorch is
+absent, so CPU tensor arithmetic, CUDA and distributed training remain untested
+in this environment. Static validation additionally uses:
 
 ```sh
 python3 scripts/check_structure.py
@@ -17,7 +19,9 @@ inspection accompany these checks.
 
 Static architecture validation establishes source and dependency consistency.
 It does not establish tensor correctness, distributed liveness or measured
-overlap. The test cases and examples below remain definitions for later use.
+overlap. The source-only feature notes below record their original implementation
+validation; they do not establish numerical execution. Current metadata tests
+exercise imports, graph compilation and configuration without a tensor runtime.
 
 Per-block recompute/retain, saved-graph reader lifetimes, independent streamed
 weight caches and retained-state admission also have source-only validation.
@@ -72,22 +76,25 @@ call counts rather than timing thresholds. Missing-path/capacity rejection and
 transactional failure remain covered. They were not executed; removing repeated
 metadata work is not a measured startup or training speedup.
 
-The [offload component lists](cpu_offload.md) have source-only validation as
-well. [Policy definitions](../tests/test_cpu_grad_lowering.py) cover the five
-component names, complete-list/default semantics, shared-parameter conflicts,
-the one-way `weight` → `master_weight` and `grad` → `master_grad` dependency
-rules, and rejection of unsupported placements before allocation. Device-resident
-master weights/optimizer states and master-grad-only offload are not implemented;
-the latter is a valid dependency configuration. These definitions were not executed; the schema change
-does not establish new tensor-placement or optimizer execution capabilities.
-The [offload registry definitions](../tests/test_offload_configuration.py) also
-cover all 32 boolean combinations for agreement between registered constraints,
-typed policies and complete component lists. They check default values, strict
-types, init-time scope and exported numerical-effect declarations. They were
-not executed; declaring FP32 accumulation does not establish bitwise agreement,
-accuracy improvement or final training-quality equivalence across backends.
-Definitions also distinguish mathematically equivalent update metadata and its
-nonfatal rounding warning from unsupported-placement and dependency errors.
+The [offload component policies](cpu_offload.md) now independently select owner
+master/state CPU or device placement. `grad` selects CPU FP32 accumulation;
+`master_grad` is only its compatibility alias. Device gradients select FP32 or
+BF16 storage, with FP32 addition and BF16 rounding after each contribution when
+BF16 is selected. Metadata tests cover alias/dependency validation, mixed
+component arenas and accounting, bounded transfer slots, update dependencies,
+and preview serialization. See the [registry](../tests/test_offload_configuration.py),
+[layout](../tests/test_component_layout.py), [update graph](../tests/test_component_updates.py)
+and [preview](../tests/test_component_preview.py) tests.
+
+[Component-state numerical tests](../tests/test_component_state.py) cover
+independent allocations, CPU/device update routes, authoritative commit gates,
+CPU-normalized checkpoints, and native BF16 accumulation without a separate
+full-gradient FP32 cast. They require an existing PyTorch installation and were
+skipped here. CUDA variants additionally require an existing CUDA device.
+BF16 gradient storage changes numerical update semantics and uses BF16 wire
+storage for device reduction; it does not promise FP32 collective arithmetic.
+Neither metadata validation nor FP32 per-add arithmetic establishes bitwise
+equivalence, convergence quality, hardware memory peaks or throughput.
 
 The fused distributed-operation interface also has static-only validation in
 this environment. Contract, resource-admission, certification, backend-finalizer

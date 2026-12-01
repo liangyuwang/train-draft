@@ -15,6 +15,12 @@ from .placement import InfeasiblePlacementError
 
 
 _DTYPE_WIDTH = {"bfloat16": 2, "float16": 2, "float32": 4}
+_PlacementDomain = tuple[int, str, str, str, str, str, str, str]
+
+
+def _placement_domain(item: ParameterLayoutSpec | BucketLayout) -> _PlacementDomain:
+    return (item.stage, item.group, item.dtype, item.residency, item.gradient_residency,
+            item.master_weight_residency, item.optimizer_state_residency, item.grad_storage_dtype)
 
 
 def _integer(value: int, name: str, *, positive: bool = False) -> None:
@@ -75,12 +81,13 @@ def plan_bucket_layout(
 ) -> BucketLayoutPlan:
     """Pack compatible whole parameters, assign whole buckets, then lay out arenas.
 
-    The soft bucket target counts FP32 gradient bytes. Oversized parameters stay
+    The soft bucket target counts the declared gradient storage bytes. Oversized parameters stay
     intact. Every referenced replica group must lie in the declared PP stage;
     group names/kinds carry no implicit dense/expert semantics. Smaller replica
     domains are assigned first and all domains share global-rank load counters.
 
-    Owner limits include FP32 masters and all declared state tensors. Allocation
+    Owner limits include FP32 masters and all declared state tensors across CPU
+    and device locations; CPU-domain capacity counts only CPU allocations. Allocation
     is a deterministic greedy heuristic: failure is explicit and does not prove
     no alternative packing exists. Reduce the target to retry smaller whole-unit
     buckets; no parameter or matrix is silently split. Timing balance requires
@@ -183,22 +190,23 @@ def plan_bucket_layout(
     # Domains establish legal communication/storage compatibility. Explicitly
     # constrained units can share a bucket with unconstrained units, but two
     # conflicting owner constraints always start separate buckets.
-    domains: dict[tuple[int, str, str, str, str], list[ParameterLayoutSpec]] = {}
+    domains: dict[_PlacementDomain, list[ParameterLayoutSpec]] = {}
     for parameter in parameters:
-        domain = (parameter.stage, parameter.group, parameter.dtype, parameter.residency, parameter.gradient_residency)
+        domain = _placement_domain(parameter)
         domains.setdefault(domain, []).append(parameter)
-    candidates: list[tuple[tuple[int, str, str, str, str], tuple[ParameterLayoutSpec, ...], int | None]] = []
+    candidates: list[tuple[_PlacementDomain, tuple[ParameterLayoutSpec, ...], int | None]] = []
     for domain, items in sorted(domains.items()):
         current: list[ParameterLayoutSpec] = []
         owner: int | None = None
         size = 0
         for item in sorted(items, key=lambda value: (value.ready_order, value.key)):
             conflict = owner is not None and item.owner_rank is not None and owner != item.owner_rank
-            if current and (size + item.numel * 4 > bucket_target_bytes or conflict):
+            gradient_bytes = item.numel * _DTYPE_WIDTH[item.grad_storage_dtype]
+            if current and (size + gradient_bytes > bucket_target_bytes or conflict):
                 candidates.append((domain, tuple(current), owner))
                 current, owner, size = [], None, 0
             current.append(item)
-            size += item.numel * 4
+            size += gradient_bytes
             if item.owner_rank is not None:
                 owner = item.owner_rank
         if current:
@@ -244,10 +252,10 @@ def plan_bucket_layout(
         -weight(index), candidates[index][0], index,
     ))
 
-    def owner_cost(owner: int, domain: tuple[int, str, str, str, str],
+    def owner_cost(owner: int, domain: _PlacementDomain,
                    items: Sequence[ParameterLayoutSpec]) -> float | None:
         members = used_groups[domain[1]].ranks
-        gradient_bytes = sum(item.numel * 4 for item in items)
+        gradient_bytes = sum(item.numel * _DTYPE_WIDTH[item.grad_storage_dtype] for item in items)
         backing_bytes = sum(item.numel * _DTYPE_WIDTH[item.dtype] for item in items)
         if domain[4] == "cpu":
             # Choose the least expensive possible representative in each
@@ -271,6 +279,7 @@ def plan_bucket_layout(
         members = used_groups[domain[1]].ranks
         possible = (constraint,) if constraint is not None else members
         required = sum(item.owner_state_bytes for item in items)
+        required_cpu = sum(item.owner_cpu_state_bytes for item in items)
         elapsed = sum(item.optimizer_seconds for item in items if item.optimizer_seconds is not None)
         feasible = []
         for rank in possible:
@@ -279,7 +288,7 @@ def plan_bucket_layout(
             if topology is not None:
                 identifier = topology.cpu_domain(rank).id
                 limit = domain_limits[identifier]
-                if limit is not None and domain_bytes.get(identifier, 0) + required > limit:
+                if limit is not None and domain_bytes.get(identifier, 0) + required_cpu > limit:
                     continue
             feasible.append(rank)
         if not feasible:
@@ -295,7 +304,7 @@ def plan_bucket_layout(
         state_bytes[owner] += required
         if topology is not None:
             identifier = topology.cpu_domain(owner).id
-            domain_bytes[identifier] = domain_bytes.get(identifier, 0) + required
+            domain_bytes[identifier] = domain_bytes.get(identifier, 0) + required_cpu
         seconds[owner] += elapsed
         if not math.isfinite(seconds[owner]):
             raise ValueError("Aggregate optimizer duration must remain finite")
@@ -303,13 +312,14 @@ def plan_bucket_layout(
             unknown_seconds.add(owner)
     buckets = tuple(BucketLayout(
         f"bucket{index}", tuple(item.key for item in items), domain[1], domain[0], owners[index],
-        domain[2], domain[3], sum(item.numel for item in items), _regions(items), domain[4],
+        domain[2], domain[3], sum(item.numel for item in items), _regions(items),
+        domain[4], domain[5], domain[6], domain[7],
     ) for index, (domain, items, _) in enumerate(candidates))
 
     # A merged arena has one location vector for every bucket it contains.
     # The initialization rank, reduction representative and optimizer owner
     # have separate responsibilities and need not be the same rank.
-    locations: dict[tuple[int, str, str, str, str], tuple[int, ...]] = {}
+    locations: dict[_PlacementDomain, tuple[int, ...]] = {}
     for domain, items in domains.items():
         if domain[4] != "cpu":
             continue
@@ -338,7 +348,7 @@ def plan_bucket_layout(
         local_groups: list[GroupSpec] = []
         representatives: list[int] = []
         for members in _accumulation_groups(topology, used_groups[bucket.group].ranks):
-            domain = (bucket.stage, bucket.group, bucket.dtype, bucket.residency, bucket.gradient_residency)
+            domain = _placement_domain(bucket)
             replica_members = used_groups[bucket.group].ranks
             target = locations[domain][replica_members.index(members[0])]
             costs = {}
@@ -367,25 +377,34 @@ def plan_bucket_layout(
     buffers: list[PersistentBufferSpec] = []
     for index, domain in enumerate(sorted(domains)):
         items = [by_key[key] for bucket in buckets
-                 if (bucket.stage, bucket.group, bucket.dtype, bucket.residency, bucket.gradient_residency) == domain
+                 if _placement_domain(bucket) == domain
                  for key in bucket.keys]
         regions = _regions(items)
         numel = sum(item.numel for item in items)
         members = used_groups[domain[1]].ranks
         for kind in ("backing", "gradient", *(("resident",) if domain[3] == "resident" else ())):
             buffers.append(PersistentBufferSpec(f"domain{index}/{kind}", kind,
-                "float32" if kind == "gradient" else domain[2], numel, members, regions,
+                domain[7] if kind == "gradient" else domain[2], numel, members, regions,
                 location=(domain[4] if kind == "gradient" else "device" if kind == "resident" else "cpu"),
                 cpu_locations=locations[domain] if domain[4] == "cpu" and kind in {"backing", "gradient"} else ()))
     by_bucket = {bucket.id: bucket for bucket in buckets}
     for shard in shards:
         items = [by_key[key] for identifier in shard.bucket_ids for key in by_bucket[identifier].keys]
-        buffers.append(PersistentBufferSpec(f"{shard.id}/master", "master", "float32",
-            sum(item.numel for item in items), (shard.owner_rank,), _regions(items)))
+        master_locations = sorted({item.master_weight_residency for item in items})
+        for location in master_locations:
+            masters = [item for item in items if item.master_weight_residency == location]
+            suffix = f"/{location}" if len(master_locations) > 1 else ""
+            buffers.append(PersistentBufferSpec(f"{shard.id}/master{suffix}", "master", "float32",
+                sum(item.numel for item in masters), (shard.owner_rank,), _regions(masters), location=location))
         for name in sorted({name for item in items for name in item.state_names}):
             states = [item for item in items if name in item.state_names]
-            buffers.append(PersistentBufferSpec(f"{shard.id}/state/{name}", "state", "float32",
-                sum(item.numel for item in states), (shard.owner_rank,), _regions(states), name))
+            state_locations = sorted({item.optimizer_state_residency for item in states})
+            for location in state_locations:
+                selected = [item for item in states if item.optimizer_state_residency == location]
+                suffix = f"/{location}" if len(state_locations) > 1 else ""
+                buffers.append(PersistentBufferSpec(f"{shard.id}/state/{name}{suffix}", "state", "float32",
+                    sum(item.numel for item in selected), (shard.owner_rank,), _regions(selected), name,
+                    location=location))
     return BucketLayoutPlan(
         tuple(by_key[key] for bucket in buckets for key in bucket.keys),
         tuple(used_groups[name] for name in sorted(used_groups)), buckets, shards, tuple(buffers),

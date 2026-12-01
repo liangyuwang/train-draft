@@ -56,7 +56,7 @@ not a function of which rank happens to become ready first.
 weights, transient weight leases and versioned publication. It allocates no
 training gradients, FP32 masters or optimizer moments. `runtime.PinnedPool`
 provides bounded host staging. `training.ParameterStore` composes these runtime
-mechanisms with FP32 gradient accumulation, owner-only master/optimizer state,
+mechanisms with explicit gradient storage, owner-only master/optimizer state,
 updates and training checkpoint metadata; it remains the store passed to
 `TrainingEngine`.
 
@@ -64,13 +64,16 @@ updates and training checkpoint metadata; it remains the store passed to
 protocols. Backward asks `parameter_version(key)` and calls
 `accumulate(key, gradient)`, without reaching into a training store's entries.
 
-Every local replica accesses a CPU low-precision backing value and an FP32
-gradient accumulator. Device-gradient placement keeps that accumulator on GPU;
+Every local replica accesses a CPU compute-precision backing value and a
+gradient accumulator. Device-gradient placement keeps that accumulator on GPU,
+with FP32 storage by default or explicitly selected BF16 storage;
 CPU-gradient placement shares backing and accumulator within each replica-group
 and selected accumulation-group intersection inside a coherent memory domain.
 Resident parameters additionally keep GPU
 compute weights. Streamed parameters acquire transient leases. Only the owner
-holds CPU FP32 master and momentum/Adam state.
+holds FP32 master and momentum/Adam state, each independently placed on CPU or
+device. Both default to CPU; device master weights require resident compute
+weights. See [component placement](cpu_offload.md).
 
 Logical parallel coordinates, physical hosts and CPU memory domains are separate
 contracts. `ResourceTopology` supplies sharing capabilities and optional path
@@ -81,7 +84,7 @@ runtime's shared-memory backend must implement the declared domain, so physical
 host identity alone is no longer the universal sharing boundary. See
 [resource topology](resource_topology.md).
 
-The device-gradient path remains:
+The default device-gradient path, with CPU master and optimizer state, is:
 
 ```text
 committed version t
@@ -94,10 +97,15 @@ committed version t
   -> publication commit -> committed version t+1
 ```
 
-Both weight-residency policies share this update path. New GPU momentum returns
+Both weight-residency policies share this default update path. New GPU momentum returns
 to CPU and is committed with the master. CPU-gradient placement instead uses
 bounded D2H accumulation, domain-representative CPU reduction and CPU optimizer
 preparation, retaining GPU orthogonalization for Muon; see [CPU offload](cpu_offload.md).
+When either authoritative component lives on device, a component update stages
+only CPU inputs, computes device candidates, commits device components after
+acceptance, then transfers CPU-destined results. Device masters produce a
+compute-precision CPU mirror for the existing publication protocol; shared CPU
+backing still waits for every local reader before replacement.
 Ownership distributes complete matrices or registered matrix groups, rather
 than independently orthogonalizing flat slices.
 
@@ -127,7 +135,7 @@ and recomputes under the same weight version in backward. Its `retain` policy
 keeps the original graph and forward weight lease through backward. Streamed
 keys used by retain blocks occupy a separate step cache, leaving transient
 prefetch slots free to progress. Shared uses contribute
-to the same FP32 buffer; the update waits for **all** backward uses and old-version
+to the same declared gradient buffer; the update waits for **all** backward uses and old-version
 lease releases.
 
 The adapter replays default-generator dropout and restores the outer CPU/CUDA
@@ -137,10 +145,13 @@ custom replay contract. Declared activation bounds and cache capacity feed the
 retained-state admission budget. See [activation policies](activation_policy.md)
 for retirement gates, shared-arena publication fences and budget exclusions.
 
-FP32 accumulation describes the persistent buffer. With BF16 functional weights,
-autograd first produces a BF16 weight gradient before this implementation adds
-it to FP32. True FP32 weight-gradient GEMM output requires a specialized adapter;
-this implementation does not claim to provide that kernel.
+FP32 is the default persistent gradient dtype. With BF16 functional weights,
+autograd first produces a BF16 weight gradient. Native accumulation performs
+FP32 addition; selecting BF16 device storage rounds the sum back to BF16 after
+every contribution, rather than retaining an FP32 sum. CPU storage remains
+FP32. BF16 device reduction uses the declared BF16 wire dtype, without a claim
+of FP32 collective arithmetic. True FP32 weight-gradient GEMM output requires
+a specialized adapter; this implementation does not provide that kernel.
 
 ## Asynchronous completion
 
@@ -222,10 +233,13 @@ gradients that become ready first, including shared weights.
 
 ## Clipping, failure and step boundaries
 
-Finite checking introduces a global acceptance fence before CPU master commits.
+Finite checking introduces a global acceptance fence before authoritative CPU
+or device component commits.
 Owner gradients contribute once to FP64 norm statistics. Clipping, when enabled,
-scales reduced gradients before optimizer computation. Without clipping, GPU
-updates may be speculative while CPU authoritative state waits for acceptance.
+scales optimizer inputs in FP32 without rewriting BF16 gradient storage. On the
+default CPU-authoritative path, GPU candidate updates may be speculative while
+authoritative state waits for acceptance. Component updates with device-resident
+master/state wait for acceptance before preparing the update.
 Unused parameters have zero gradients, with consistent momentum/decay semantics.
 
 The engine drains publications at `train_step` return. In the integrated PP
@@ -246,3 +260,5 @@ In-memory rollback and distributed process-failure recovery are not implemented.
 matching keys, ownership, shapes, dtypes and optimizer settings. They do not
 reshard checkpoints across worlds. Production checkpoint IO must coordinate
 rank files and atomically publish a global manifest after every rank succeeds.
+Checkpoint export normalizes device master/state tensors to CPU through explicit
+blocking copies at the drained boundary; restore targets the configured placement.

@@ -94,6 +94,9 @@ def describe_local_buckets(
             entry.spec.owner_rank, entry.spec.dtype, entry.spec.residency.value, size,
             (ParameterRegion(key, 0, size, shape),),
             gradient_residency=getattr(entry.spec, "gradient_residency", "device"),
+            master_weight_residency=getattr(entry.spec, "master_weight_residency", "cpu"),
+            optimizer_state_residency=getattr(entry.spec, "optimizer_state_residency", "cpu"),
+            grad_storage_dtype=getattr(entry.spec, "grad_storage_dtype", "float32"),
         ))
     return tuple(result)
 
@@ -248,7 +251,8 @@ class UpdateGraphBuilder:
                                    *reduction_dependencies), order=order)
             if self.communicator is not None:
                 manifest.append(CommunicationCall(order, bucket.group, "reduce",
-                    (bucket.numel,), "float32", root=bucket.owner_rank, domain="cpu" if cpu else "device"))
+                    (bucket.numel,), bucket.grad_storage_dtype, root=bucket.owner_rank,
+                    domain="cpu" if cpu else "device"))
 
         norm_id: str | None = None
         acceptance_id: str | None = None
@@ -319,7 +323,7 @@ class UpdateGraphBuilder:
             def accept(ctx: TaskContext) -> float:
                 norm_square, bad = ctx.get(host_stats).tolist()
                 if bad or not math.isfinite(norm_square):
-                    raise FloatingPointError("Nonfinite global gradients; no CPU master update was committed")
+                    raise FloatingPointError("Nonfinite global gradients; no authoritative optimizer update was committed")
                 return (min(1.0, self.settings.max_grad_norm / (math.sqrt(norm_square) + 1e-12))
                         if self.settings.max_grad_norm is not None else 1.0)
 
@@ -336,8 +340,33 @@ class UpdateGraphBuilder:
                 if position >= self.settings.optimizer_window else (begin_id,)
             )
             update_deps: tuple[str, ...] = slot_deps
-            if bucket.gradient_residency == "cpu":
+            component_update = (bucket.master_weight_residency == "device"
+                                or bucket.optimizer_state_residency == "device")
+            if component_update:
                 if bucket.owner_rank == self.store.rank:
+                    def stage_component(ctx: TaskContext, key: str = key) -> Any:
+                        coefficient = ctx.get(acceptance_id) if acceptance_id is not None else 1.0
+                        return self.store.stage_component_update(key, coefficient)
+
+                    staged = add(f"optimizer/{key}/component_stage", Lane.CPU, stage_component,
+                        (*slot_deps, reductions[key],
+                         *((acceptance_id,) if acceptance_id is not None else ())))
+                    loaded = add(f"optimizer/{key}/component_load", Lane.H2D,
+                        lambda ctx, src=staged: self.store.load_component_update(ctx.get(src), ctx), (staged,))
+                    computed = add(f"optimizer/{key}/component_compute", Lane.OPTIMIZER,
+                        lambda ctx, src=loaded: self.store.compute_component_update(ctx.get(src), ctx), (loaded,))
+                    committed = add(f"optimizer/{key}/component_device_commit", Lane.OPTIMIZER,
+                        lambda ctx, src=computed: self.store.commit_component_device(ctx.get(src), ctx),
+                        (computed, *bucket_releases, *commit_dependencies))
+                    copied = add(f"optimizer/{key}/component_copy", Lane.D2H,
+                        lambda ctx, src=committed: self.store.copy_component_update(ctx.get(src), ctx), (committed,))
+                    applied = add(f"optimizer/{key}/component_apply", Lane.CPU,
+                        lambda ctx, src=copied: self.store.apply_component_update(ctx.get(src)), (copied,))
+                    update_deps = (applied,)
+                elif acceptance_id is not None:
+                    update_deps = (*slot_deps, acceptance_id)
+            if bucket.gradient_residency == "cpu":
+                if not component_update and bucket.owner_rank == self.store.rank:
                     prepare_deps = (*slot_deps, reductions[key],
                                     *((acceptance_id,) if acceptance_id is not None else ()))
 
@@ -366,7 +395,7 @@ class UpdateGraphBuilder:
                         lambda ctx, src=source: self.store.apply_cpu_update(ctx.get(src)),
                         (source, *retire_deps, *bucket_releases, *commit_dependencies))
                     update_deps = (applied,)
-                elif acceptance_id is not None:
+                elif not component_update and acceptance_id is not None:
                     update_deps = (*slot_deps, acceptance_id)
 
                 def publish_cpu(ctx: TaskContext, key: str = key) -> Any:
@@ -399,7 +428,7 @@ class UpdateGraphBuilder:
                 commits.append(add(f"publish/{key}/commit", Lane.CPU,
                     lambda ctx, key=key: self.store.commit_cpu_publication(key, self._version(ctx) + 1), publication_deps))
                 continue
-            if bucket.owner_rank == self.store.rank:
+            if not component_update and bucket.owner_rank == self.store.rank:
                 staged = add(f"optimizer/{key}/stage", Lane.CPU,
                              lambda ctx, key=key: self.store.stage_optimizer_bucket(key), slot_deps)
                 loaded = add(f"optimizer/{key}/load", Lane.H2D,
@@ -413,15 +442,13 @@ class UpdateGraphBuilder:
                     gpu_deps.append(acceptance_id if self.host_statistics else norm_id)
 
                 def compute(ctx: TaskContext, key: str = key, source: str = loaded) -> Any:
+                    coefficient = 1.0
                     if self.settings.max_grad_norm is not None:
-                        import torch
-
                         coefficient = ctx.get(acceptance_id) if self.host_statistics else (
                             self.settings.max_grad_norm / (ctx.get(norm_id)[0].sqrt() + 1e-12)
                         ).clamp(max=1)
-                        self.store.bucket_gradient(key).mul_(
-                            coefficient if self.host_statistics else coefficient.to(torch.float32))
-                    return self.store.compute_bucket_update(key, ctx.get(source), ctx)
+                    return self.store.compute_bucket_update(key, ctx.get(source), ctx,
+                                                            coefficient=coefficient)
 
                 computed = add(f"optimizer/{key}/compute", Lane.OPTIMIZER, compute, gpu_deps)
                 copied = add(f"optimizer/{key}/copy", Lane.D2H,
@@ -437,7 +464,7 @@ class UpdateGraphBuilder:
                 applied = add(f"optimizer/{key}/apply", Lane.CPU,
                               lambda ctx, source=copied: self.store.apply_bucket_update(ctx.get(source)), apply_deps)
                 update_deps = (applied,)
-            elif acceptance_id is not None:
+            elif not component_update and acceptance_id is not None:
                 update_deps = (*slot_deps, acceptance_id)
 
             publication_deps = (*update_deps, *bucket_releases, *commit_dependencies)

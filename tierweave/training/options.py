@@ -11,7 +11,7 @@ import warnings
 from typing import Any, Mapping
 
 from ..configuration import (
-    ConfigRegistry, ConstraintSpec, EffectSpec, OptionSpec, ValidationIssue,
+    ConfigRegistry, ConstraintSpec, EffectSpec, OptionSpec, ValidationIssue, ValidationResult,
 )
 from ..runtime.weights import DEFAULT_MAX_PINNED_BYTES
 
@@ -77,7 +77,7 @@ _ENGINE_OPTIONS = (
     ),
     OptionSpec(
         "engine.check_finite", bool, True,
-        description="Require global finite-gradient acceptance before CPU master updates; clipping also requires it.",
+        description="Require global finite-gradient acceptance before authoritative updates; clipping also requires it.",
         scope="global", change_timing="rebuild_engine_collectively",
         effects=(
             EffectSpec("update_semantics", "changes", "Controls rejection of nonfinite steps before master updates."),
@@ -95,7 +95,7 @@ _ENGINE_OPTIONS = (
         scope="global", change_timing="rebuild_engine_collectively",
         effects=(
             EffectSpec("update_semantics", "changes", "Clipping changes the gradient used by the optimizer."),
-            EffectSpec("numerics", "changes", "Computes an FP64 global norm and scales reduced FP32 gradients."),
+            EffectSpec("numerics", "changes", "Computes an FP64 global norm and scales the configured reduced gradients."),
             EffectSpec("reproducibility", "unknown", "Reduction rounding depends on the backend and collective algorithm."),
             EffectSpec("memory", "changes", "Requires global statistics and their host staging buffers."),
             EffectSpec("performance", "changes", "Optimizer computation waits for the global norm."),
@@ -157,22 +157,22 @@ def _offload_effects(
 _OFFLOAD_OPTIONS = (
     OptionSpec(
         "offload.master_weight", bool, True,
-        description="Keep authoritative FP32 master weights on the optimizer owner's CPU; currently required.",
+        description="Keep authoritative FP32 master weights on the optimizer owner's CPU, or on its device when false.",
         scope="block", change_timing="recreate_store_and_rebuild_engine_collectively",
         effects=_offload_effects(
-            EffectSpec("numerics", "unknown", "The device-resident master-weight alternative is not implemented or compared."),
-            "Authoritative master storage is owner-only CPU memory; replica compute weights have separate placement.",
-            "CPU master commits remain part of the update/publication path; a device-resident alternative is unavailable.",
+            EffectSpec("numerics", "changes", "Master weights remain FP32; the selected CPU/device update backend can change rounding."),
+            "Selects owner-only CPU or device authoritative master storage; compute-weight backing is separate.",
+            "Device master updates avoid their CPU commit transfer but require device capacity and compatible update staging.",
         ),
     ),
     OptionSpec(
-        "offload.master_grad", bool, False,
-        description="Accumulate and reduce persistent FP32 master gradients on CPU; currently requires grad offload too.",
+        "offload.master_grad", bool, None, nullable=True,
+        description="Compatibility alias for grad: omit it or provide the same value; master_grad-only offload is obsolete.",
         scope="block", change_timing="recreate_store_and_rebuild_engine_collectively",
         effects=_offload_effects(
-            EffectSpec("numerics", "changes", "Both paths accumulate in FP32; CPU hierarchy and optimizer preparation change association/backend, without requesting lower precision or implying worse accuracy."),
-            "Moves persistent FP32 accumulators to CPU arenas with domain sharing and bounded receive slots.",
-            "Replaces device gradient reduction with CPU hierarchy work and may overlap remaining backward computation.",
+            EffectSpec("numerics", "unchanged", "This alias cannot select a separate accumulator or arithmetic policy."),
+            "Canonicalized to grad; it does not allocate an additional gradient arena.",
+            "Uses the selected grad path without an independent master-gradient transfer.",
         ),
     ),
     OptionSpec(
@@ -189,22 +189,34 @@ _OFFLOAD_OPTIONS = (
     ),
     OptionSpec(
         "offload.grad", bool, False,
-        description="Transfer each backward gradient contribution to CPU before accumulation into master_grad.",
+        description="Transfer backward contributions to CPU FP32 accumulation; false keeps the accumulator on device.",
         scope="block", change_timing="recreate_store_and_rebuild_engine_collectively",
         effects=_offload_effects(
-            EffectSpec("numerics", "changes", "Transfer preserves the produced dtype and accumulation remains FP32; changed reduction order/backend can change rounding, without implying worse accuracy."),
+            EffectSpec("numerics", "changes", "CPU contributions retain their produced dtype and accumulate in FP32; device storage uses grad_storage_dtype."),
             "Bounds transient device gradient lifetime through private pinned D2H slots before CPU accumulation.",
             "Adds D2H and host accumulation while allowing GPU sources to retire after the transfer completes.",
         ),
     ),
     OptionSpec(
         "offload.optim_state", bool, True,
-        description="Keep authoritative optimizer state on its owner's CPU; currently required.",
+        description="Keep authoritative optimizer state on its owner's CPU, or on its device when false.",
         scope="block", change_timing="recreate_store_and_rebuild_engine_collectively",
         effects=_offload_effects(
-            EffectSpec("numerics", "unknown", "The device-resident optimizer-state alternative is not implemented or compared."),
-            "Persistent owner state uses CPU memory; supported optimizers may still use bounded device staging and workspace.",
-            "State placement alone does not select CPU or GPU computation; that also depends on the supported gradient path.",
+            EffectSpec("numerics", "changes", "Optimizer state remains FP32; CPU/device arithmetic and transfer paths can change rounding."),
+            "Selects owner-only CPU or device persistent optimizer state, separately from master weights.",
+            "Device state avoids repeated state transfers where the selected update path can consume it directly.",
+        ),
+    ),
+    OptionSpec(
+        "offload.grad_storage_dtype", str, "float32", choices=("float32", "bfloat16"),
+        description="Persistent device gradient dtype; CPU offload always requires float32.",
+        scope="block", change_timing="recreate_store_and_rebuild_engine_collectively",
+        effects=(
+            EffectSpec("update_semantics", "changes", "Selects stored gradient precision, including BF16 rounding after each contribution."),
+            EffectSpec("numerics", "changes", "BF16 storage uses FP32 addition followed by BF16 rounding on every accumulator write; later FP32 conversion cannot recover discarded bits."),
+            EffectSpec("reproducibility", "unknown", "Results depend on contribution order/count and the selected reduction backend."),
+            EffectSpec("memory", "changes", "BF16 halves persistent device-gradient bytes relative to FP32; temporary gradients and workspace remain."),
+            EffectSpec("performance", "conditional", "Changed storage and transfer sizes may affect performance; throughput and convergence require measurement."),
         ),
     ),
 )
@@ -212,48 +224,67 @@ _OFFLOAD_OPTIONS = (
 
 def _offload_placement(values: Mapping[str, Any]) -> tuple[ValidationIssue, ...]:
     issues = []
-    for component, master in (("weight", "master_weight"), ("grad", "master_grad")):
-        if values[f"offload.{component}"] and not values[f"offload.{master}"]:
-            issues.append(ValidationIssue(
-                f"offload.{component}", "offload_dependency",
-                f"Offloading {component} requires offloading {master}",
-            ))
+    if values["offload.weight"] and not values["offload.master_weight"]:
+        issues.append(ValidationIssue(
+            "offload.weight", "offload_dependency",
+            "Offloading weight requires offloading master_weight",
+        ))
+    alias = values["offload.master_grad"]
+    if alias is not None and alias != values["offload.grad"]:
+        issues.append(ValidationIssue(
+            "offload.master_grad", "obsolete_master_grad",
+            "master_grad is a compatibility alias and must match grad; master_grad-only offload "
+            "is obsolete. Use grad=True for CPU FP32 accumulation, or grad=False with grad_storage_dtype for device accumulation.",
+        ))
+    if values["offload.grad"] and values["offload.grad_storage_dtype"] != "float32":
+        issues.append(ValidationIssue(
+            "offload.grad_storage_dtype", "cpu_gradient_dtype",
+            "CPU gradient offload requires grad_storage_dtype='float32'; bfloat16 storage is device-only.",
+        ))
     if issues:
         return tuple(issues)
-    for component in ("master_weight", "optim_state"):
-        if not values[f"offload.{component}"]:
-            issues.append(ValidationIssue(
-                f"offload.{component}", "unsupported_placement",
-                f"Device-resident {component} is not implemented; include it in the offload list",
-            ))
-    if values["offload.master_grad"] and not values["offload.grad"]:
+    if values["offload.grad"]:
         issues.append(ValidationIssue(
-            "offload.master_grad", "unsupported_placement",
-            "Offloading master_grad while keeping grad on device is valid but not implemented; "
-            "the current CPU accumulation path requires offloading both",
-        ))
-    if not issues and values["offload.master_grad"]:
-        issues.append(ValidationIssue(
-            "offload.master_grad", "offload_rounding_difference",
+            "offload.grad", "offload_rounding_difference",
             "CPU gradient offload is mathematically equivalent at the same configured dtypes and optimizer formulas; "
             "changed accumulation/reduction order or backend arithmetic may change floating-point rounding. "
             "Bitwise equality is not guaranteed; this does not imply reduced precision or worse accuracy.",
             severity="warning",
         ))
+    elif values["offload.grad_storage_dtype"] == "bfloat16":
+        issues.append(ValidationIssue(
+            "offload.grad_storage_dtype", "bf16_gradient_accumulation",
+            "Device gradient accumulation stores BF16 and rounds back to BF16 after every FP32 addition. "
+            "Small contributions can be lost as the accumulated value grows; results depend on contribution order and count. "
+            "Later FP32 conversion cannot recover discarded bits. Validate the target training configuration's convergence.",
+            severity="warning",
+        ))
     return tuple(issues)
 
 
-_OFFLOAD_REGISTRY = ConfigRegistry(
+class _OffloadRegistry(ConfigRegistry):
+    """Resolve the optional legacy alias without changing generic registries."""
+
+    def validate(self, candidate: Mapping[str, Any]) -> ValidationResult:
+        result = super().validate(candidate)
+        resolved = dict(result.resolved)
+        if ("offload.master_grad" in resolved and resolved["offload.master_grad"] is None
+                and "offload.grad" in resolved):
+            resolved["offload.master_grad"] = resolved["offload.grad"]
+        return self._result(resolved, result.origins, result.issues)
+
+
+_OFFLOAD_REGISTRY = _OffloadRegistry(
     _OFFLOAD_OPTIONS, (ConstraintSpec(
         "offload_placement", tuple(option.name for option in _OFFLOAD_OPTIONS),
-        "Offloaded weight/grad requires its master; current execution additionally needs CPU master weights/state "
-        "and paired grad/master_grad offload. These requirements do not imply reverse logical dependencies.",
+        "Offloaded weight requires CPU master weights; master_grad is an optional alias for grad. "
+        "CPU gradients require FP32 storage; device gradients accept FP32 or BF16 storage.",
         _offload_placement,
     ),), name="tierweave.training.offload",
 ).freeze()
 
 
-def offload_option_default(name: str) -> bool:
+def offload_option_default(name: str) -> Any:
     """Internal constructor bridge to per-block registered defaults."""
     return _OFFLOAD_REGISTRY.get(f"offload.{name}").default
 
@@ -265,9 +296,7 @@ def validate_offload_options(values: Mapping[str, Any]) -> Mapping[str, Any]:
         message = "; ".join(issue.message for issue in result.errors)
         if any(issue.code in {"type", "null"} for issue in result.errors):
             raise TypeError(message)
-        if any(issue.code != "unsupported_placement" for issue in result.errors):
-            raise ValueError(message)
-        raise NotImplementedError(message)
+        raise ValueError(message)
     for issue in result.warnings:
         warnings.warn(issue.message, RuntimeWarning, stacklevel=2)
     return {name.removeprefix("offload."): value for name, value in result.resolved.items()}

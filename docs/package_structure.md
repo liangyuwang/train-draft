@@ -120,8 +120,11 @@ does not allocate gradient buffers, FP32 master weights or optimizer moments.
 
 `training.ParameterStore` owns a `weights: WeightStore` instance and a separate
 mapping of training entries. Each `ParameterEntry` references its `WeightEntry`
-and adds an FP32 gradient, owner-only FP32 master and optimizer state, optimizer
-step and master version. Its weight-related properties delegate to that entry;
+and adds a gradient accumulator, owner-only FP32 master and optimizer state,
+optimizer step and master version. CPU gradients always use FP32 storage;
+device gradients select FP32 or BF16 storage with FP32 arithmetic and rounding
+on each accumulation write. Master and optimizer state independently select
+CPU/device storage. Its weight-related properties delegate to that entry;
 backing tensors and published versions are not duplicated. The store's device,
 rank, pinned pool and lock delegate to the same runtime store, so weight and
 optimizer staging share one bounded pool and coordinated state protection.

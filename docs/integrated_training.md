@@ -3,9 +3,10 @@
 `TrainingEngine` composes parameter residency, optimizer ownership, pipeline
 parallelism and data parallelism. Resident weights (scheme 1), streamed weights
 (scheme 2), and mixtures of the two use the same stage compiler and update
-compiler. CPU FP32 master parameters and optimizer state belong to each
-parameter's designated owner in both residency modes. GPU optimizer work remains
-an explicit part of the graph.
+compiler. FP32 master parameters and optimizer state belong to each parameter's
+designated owner and independently select CPU/device storage, defaulting to CPU.
+Device masters require resident compute weights. GPU optimizer work remains an
+explicit part of the graph; see [component placement](cpu_offload.md).
 
 Pipeline degree one uses this same engine with an empty boundary list. Changing
 pipeline degree changes stage placement and the communication graph; it does not
@@ -93,8 +94,10 @@ inspection. These mechanisms share the same lowering and lifetime rules.
 
 `UpdateGraphBuilder` consumes each parameter's last backward producer and all
 of its old-version reader-release tasks. It adds owner reduction, optional global
-statistics, state prefetch, GPU optimizer work, D2H results, CPU application,
-weight publication and version commits. The same builder serves PP=1 and PP>1.
+statistics, required state transfers, optimizer computation, authoritative
+CPU/device commits, weight publication and version commits. The same builder
+serves PP=1 and PP>1. The following diagram shows the default CPU-master/state
+path with device gradient accumulation:
 
 ```mermaid
 flowchart LR
@@ -132,9 +135,11 @@ Prefetch depth and optimizer windows bound concurrency, and the host staging
 pool enforces a byte limit. They are scheduling constraints rather than a claim
 that all communication is hidden: achievable overlap depends on link bandwidth,
 kernel duration, device resources and the selected placement. With clipping,
-optimizer compute waits for the global norm. Without clipping, speculative GPU
-optimizer work may start earlier; authoritative CPU application still waits for
-finite acceptance, reader retirement and the step's commit dependencies.
+optimizer compute waits for the global norm. Without clipping, the default
+CPU-authoritative path may compute speculative GPU candidates; authoritative
+commits still wait for finite acceptance, reader retirement and the step's
+commit dependencies. Device-master/state component updates wait for acceptance
+before preparing their inputs.
 
 Every microbatch uses the same parameter version for that step. Publication
 waits for the necessary old-version readers even on nonowner replicas. The final
@@ -171,8 +176,9 @@ only the last stage receives a `loss_fn`.
 Global statistics count each reduced gradient on its unique optimizer owner.
 FP64 squared norms and finite indicators are combined across the world, so
 clipping covers all stages without counting DP replicas twice. The clipping
-coefficient is applied before computing an AdamW or Muon update. CPU master and
-optimizer-state mutations wait for global acceptance. A failed execution marks
+coefficient is applied in FP32 optimizer math before computing an AdamW or Muon
+update; BF16 gradient storage is not clipped in place. Authoritative CPU/device
+master and optimizer-state mutations wait for global acceptance. A failed execution marks
 the engine unusable; rebuilding/recovering collectively is required before
 issuing further communication.
 

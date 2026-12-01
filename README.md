@@ -13,10 +13,10 @@ counted once, while each use contributes computation, activations and gradients.
 
 | Component | Concrete implementation |
 | --- | --- |
-| Resident weights (scheme 1) | GPU compute weights and FP32 accumulated gradients; owner-only CPU FP32 master and optimizer state |
+| Resident weights (scheme 1) | GPU compute weights; device FP32/BF16 gradient storage or CPU FP32 accumulation; owner-only FP32 master/state independently placed on CPU or GPU |
 | Streamed weights (scheme 2) | Per-parameter policy, bounded pinned staging, weight leases, forward/backward reload under one version |
 | Mixed residency | Both policies in the same store and training step |
-| Optimizer offload | CPU state staging → GPU Muon/AdamW → D2H direction/state → CPU master update → weight publication |
+| Optimizer placement | CPU/GPU master and optimizer state choices, bounded component transfers, accepted owner updates and versioned weight publication |
 | Bucketized ZeRO-1 | Whole-parameter buckets, SUM reduction and broadcast per bucket; owner-only optimizer shards with dense/expert load balancing |
 | Planned memory layout | Shared contiguous replica arenas, compact owner state arenas and bounded reusable host/device transfer slots |
 | Activation policy | Per-block recompute/retain, with separate streamed-weight caches, reader retirement and declared saved-state budgets |

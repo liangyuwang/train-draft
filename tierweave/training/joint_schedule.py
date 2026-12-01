@@ -303,7 +303,7 @@ def plan_joint_communication(
         for rank in group.ranks:
             manifests[rank].append(CommunicationCall(
                 update_orders[f"reduce/{key}"], bucket.group, "reduce",
-                (bucket.numel,), "float32", root=bucket.owner_rank, domain=domain,
+                (bucket.numel,), bucket.grad_storage_dtype, root=bucket.owner_rank, domain=domain,
             ))
             if group.size > 1 or bucket.gradient_residency == "cpu":
                 manifests[rank].append(CommunicationCall(
