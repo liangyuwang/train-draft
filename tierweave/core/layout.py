@@ -7,7 +7,7 @@ neither defines a model block or changes a parameter's numerical shape.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import hashlib
 import json
 import math
@@ -16,6 +16,7 @@ from typing import Any
 
 from .communication import GroupSpec
 from .parameters import ParameterPlacement
+from .topology import MemoryDomain, ResourceTopology
 
 
 _DTYPE_BYTES = {"float16": 2, "bfloat16": 2, "float32": 4}
@@ -147,7 +148,7 @@ class PersistentBufferSpec:
     """One logical arena visible on the declared ranks.
 
     CPU gradient/backing arenas in a hierarchical plan are shared within each
-    physical host, rather than independently allocated by every rank.
+    declared memory domain, rather than independently allocated by every rank.
     """
 
     id: str
@@ -282,10 +283,12 @@ class OptimizerShardLayout:
 
 @dataclass(frozen=True)
 class BucketHierarchy:
-    """Host-local contributors and one representative per participating host.
+    """Shared-memory contributors and one representative per participating domain.
 
-    Representatives own the local accumulated partial sum, not necessarily the
-    optimizer state. The global bucket owner must be one representative.
+    ``local_groups`` retains its original API name but means the intersection
+    of the bucket's replica group and a CPU memory domain, not a physical host.
+    Representatives own its partial sum, not necessarily the optimizer state.
+    The global bucket owner must be one representative.
     """
 
     bucket_id: str
@@ -297,7 +300,7 @@ class BucketHierarchy:
         groups = _tuple(self.local_groups, "local groups")
         representatives = _tuple(self.representatives, "representatives")
         if not groups or len(groups) != len(representatives):
-            raise ValueError("Each participating host needs one local group and representative")
+            raise ValueError("Each participating memory domain needs one local group and representative")
         seen: set[int] = set()
         for group, representative in zip(groups, representatives):
             if not isinstance(group, GroupSpec):
@@ -342,6 +345,7 @@ class BucketLayoutPlan:
     seconds_by_rank: Mapping[int, float | None]
     rank_hosts: Mapping[int, int] = field(default_factory=dict)
     hierarchies: tuple[BucketHierarchy, ...] = ()
+    topology: ResourceTopology | None = None
     _region_index: Mapping[tuple[str, str, str | None], tuple[PersistentBufferSpec, ParameterRegion]] = field(
         init=False, repr=False, compare=False)
     _bucket_index: Mapping[str, BucketLayout] = field(init=False, repr=False, compare=False)
@@ -400,6 +404,9 @@ class BucketLayoutPlan:
         actual_regions: set[tuple[str, str, str | None]] = set()
         region_index = {}
         for buffer in self.buffers:
+            if buffer.kind == "backing" and len({parameters[region.key].gradient_residency
+                                                for region in buffer.regions if region.key in parameters}) > 1:
+                raise ValueError("A backing arena cannot mix shared CPU-gradient and private device-gradient storage")
             for region in buffer.regions:
                 spec = parameters.get(region.key)
                 if spec is None or spec.shape != region.shape:
@@ -465,6 +472,25 @@ class BucketLayoutPlan:
         for rank, host in hosts.items():
             _integer(rank, "host rank")
             _integer(host, "host id")
+        topology = self.topology
+        if topology is not None and not isinstance(topology, ResourceTopology):
+            raise TypeError("topology must be a ResourceTopology")
+        if topology is None and hosts:
+            legacy = ResourceTopology.from_hosts(hosts)
+            topology = ResourceTopology(hosts, (*legacy.cpu_domains, *(
+                MemoryDomain(f"rank/{rank}", (rank,)) for rank in sorted(ranks - hosts.keys())
+            )))
+        if topology is not None:
+            if set(hosts) - set(topology.ranks) or any(
+                rank in topology.rank_hosts and topology.rank_hosts[rank] != host for rank, host in hosts.items()
+            ):
+                raise ValueError("rank_hosts differs from topology physical metadata")
+            hosts = {**topology.rank_hosts, **hosts}
+            if dict(topology.rank_hosts) != hosts:
+                topology = replace(topology, rank_hosts=hosts)
+            if ranks - set(topology.ranks):
+                raise ValueError("Topology must cover every participating rank")
+        object.__setattr__(self, "topology", topology)
         hierarchies = _tuple(self.hierarchies, "hierarchies")
         if any(not isinstance(item, BucketHierarchy) for item in hierarchies):
             raise TypeError("hierarchies must contain BucketHierarchy entries")
@@ -475,24 +501,31 @@ class BucketLayoutPlan:
         for identifier, hierarchy in by_bucket.items():
             bucket = cpu_buckets[identifier]
             members = groups[bucket.group].ranks
-            if set(members) - hosts.keys():
-                raise ValueError("CPU gradient participants require physical host metadata")
+            if topology is None:
+                raise ValueError("CPU gradient participants require shared-memory topology or rank_hosts metadata")
             if {rank for group in hierarchy.local_groups for rank in group.ranks} != set(members):
                 raise ValueError("Local groups must partition the bucket's replica group")
-            local_hosts = []
+            local_domains = []
             for group in hierarchy.local_groups:
-                host_ids = {hosts[rank] for rank in group.ranks}
-                if len(host_ids) != 1:
-                    raise ValueError("A local group cannot cross physical hosts")
-                local_hosts.append(next(iter(host_ids)))
-            if len(set(local_hosts)) != len(local_hosts):
-                raise ValueError("Each host must have exactly one local group per bucket")
+                domain_ids = {topology.cpu_domain(rank).id for rank in group.ranks}
+                if len(domain_ids) != 1:
+                    raise ValueError("A local group cannot cross shared-memory domains")
+                local_domains.append(next(iter(domain_ids)))
+            if len(set(local_domains)) != len(local_domains):
+                raise ValueError("Each memory domain must have exactly one local group per bucket")
             if bucket.owner_rank not in hierarchy.representatives:
-                raise ValueError("The global optimizer owner must represent its physical host")
+                raise ValueError("The global optimizer owner must represent its memory domain")
         object.__setattr__(self, "rank_hosts", MappingProxyType(hosts))
         object.__setattr__(self, "hierarchies", hierarchies)
         # Validate reusable physical communicator identities during planning.
         self.cpu_groups
+        if topology is not None:
+            required = self.cpu_bytes_by_domain
+            for domain in topology.cpu_domains:
+                size = required.get(domain.id, 0)
+                if domain.capacity_bytes is not None and size > domain.capacity_bytes:
+                    raise ValueError(f"CPU memory domain {domain.id!r} requires {size} persistent bytes; "
+                                     f"capacity is {domain.capacity_bytes}")
 
     @property
     def parameter_order(self) -> tuple[str, ...]:
@@ -535,22 +568,60 @@ class BucketLayoutPlan:
         return tuple(groups[name] for name in sorted(groups))
 
     @property
-    def shared_cpu_bytes_by_host(self) -> Mapping[int, int]:
-        """Physical backing plus FP32 accumulator bytes for CPU-gradient buckets.
+    def shared_cpu_bytes_by_domain(self) -> Mapping[str, int]:
+        """Count each CPU-gradient backing/accumulator once per memory domain.
 
         This excludes owner master/state storage, private device-path backings,
         transient pinned windows and optimizer temporaries. Buffer descriptors
         otherwise describe each rank's logical views and must not be summed
-        across ranks to estimate this shared host storage.
+        across ranks to estimate this shared storage.
         """
         buckets = {bucket.id: bucket for bucket in self.buckets}
-        result: dict[int, int] = {}
+        result: dict[str, int] = {}
         for hierarchy in self.hierarchies:
             bucket = buckets[hierarchy.bucket_id]
             size = bucket.numel * (4 + _DTYPE_BYTES[bucket.dtype])
             for group in hierarchy.local_groups:
-                host = self.rank_hosts[group.ranks[0]]
-                result[host] = result.get(host, 0) + size
+                domain = self.topology.cpu_domain(group.ranks[0]).id
+                result[domain] = result.get(domain, 0) + size
+        return MappingProxyType(result)
+
+    @property
+    def cpu_bytes_by_domain(self) -> Mapping[str, int]:
+        """Persistent CPU tensor bytes, including private backing and owner state.
+
+        Shared backing/gradients count once per replica-group/domain
+        intersection. Other CPU allocations count once per owning rank.
+        Arena headers/backend bookkeeping, staging windows and kernel
+        workspace require separate admission.
+        An absent topology leaves domain accounting unavailable.
+        """
+        result: dict[str, int] = {}
+        if self.topology is None:
+            return MappingProxyType(result)
+        for buffer in self.buffers:
+            if buffer.location != "cpu":
+                continue
+            domain_ids = [self.topology.cpu_domain(rank).id for rank in buffer.ranks]
+            shared = buffer.kind in {"backing", "gradient"} and self.bucket_for_parameter(
+                buffer.regions[0].key).gradient_residency == "cpu"
+            for identifier in (set(domain_ids) if shared else domain_ids):
+                result[identifier] = result.get(identifier, 0) + buffer.nbytes
+        return MappingProxyType(result)
+
+    @property
+    def shared_cpu_bytes_by_host(self) -> Mapping[int, int]:
+        """Legacy report, available only for unambiguous physical attribution."""
+        result: dict[int, int] = {}
+        for identifier, size in self.shared_cpu_bytes_by_domain.items():
+            domain = next(domain for domain in self.topology.cpu_domains if domain.id == identifier)
+            if any(rank not in self.rank_hosts for rank in domain.ranks):
+                raise ValueError("Shared-memory domain has no complete physical host attribution; use domain accounting")
+            hosts = {self.rank_hosts[rank] for rank in domain.ranks}
+            if len(hosts) != 1:
+                raise ValueError("Shared-memory domain spans physical hosts; use domain accounting")
+            host = next(iter(hosts))
+            result[host] = result.get(host, 0) + size
         return MappingProxyType(result)
 
     def region(self, key: str, kind: str, state_name: str | None = None) -> tuple[PersistentBufferSpec, ParameterRegion]:
@@ -562,8 +633,12 @@ class BucketLayoutPlan:
             return {"key": value.key, "offset_elements": value.offset_elements,
                     "numel": value.numel, "shape": list(value.shape)}
 
+        try:
+            by_host = {str(host): size for host, size in sorted(self.shared_cpu_bytes_by_host.items())}
+        except ValueError:
+            by_host = None
         return {
-            "schema_version": 2, "kind": "tierweave.bucket_layout", "offset_unit": "elements",
+            "schema_version": 3, "kind": "tierweave.bucket_layout", "offset_unit": "elements",
             "parameters": [{"key": item.key, "shape": list(item.shape), "stage": item.stage,
                             "group": item.group, "dtype": item.dtype, "residency": item.residency,
                             "state_names": list(item.state_names), "owner_rank": item.owner_rank,
@@ -582,12 +657,14 @@ class BucketLayoutPlan:
                          "ranks": list(item.ranks), "regions": [region(value) for value in item.regions],
                          "state_name": item.state_name, "location": item.location} for item in self.buffers],
             "rank_hosts": {str(rank): self.rank_hosts[rank] for rank in sorted(self.rank_hosts)},
+            "topology": None if self.topology is None else self.topology.to_dict(),
             "hierarchies": [{"bucket_id": item.bucket_id,
                              "local_groups": [{"name": group.name, "kind": group.kind, "ranks": list(group.ranks)}
                                               for group in item.local_groups],
                              "representatives": list(item.representatives)} for item in self.hierarchies],
-            "shared_cpu_bytes_by_host": {str(host): size for host, size
-                                         in sorted(self.shared_cpu_bytes_by_host.items())},
+            "shared_cpu_bytes_by_host": by_host,
+            "shared_cpu_bytes_by_domain": dict(sorted(self.shared_cpu_bytes_by_domain.items())),
+            "cpu_bytes_by_domain": (None if self.topology is None else dict(sorted(self.cpu_bytes_by_domain.items()))),
             "state_bytes_by_rank": {str(rank): self.state_bytes_by_rank[rank] for rank in sorted(self.state_bytes_by_rank)},
             "seconds_by_rank": {str(rank): self.seconds_by_rank[rank] for rank in sorted(self.seconds_by_rank)},
             "parameter_order": list(self.parameter_order), "bucket_ids": list(self.bucket_ids),

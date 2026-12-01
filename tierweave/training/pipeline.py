@@ -313,17 +313,17 @@ class PipelineGraphBuilder:
         order = _topological_order(dependencies)
         communication = tuple(key for key in order if key in transfers or key in exchanges)
         transfer_order = {key: index for index, key in enumerate(communication)}
-        groups_per_mesh = self.mesh.expert_dp_degree * self.mesh.gpus_per_node
+        groups_per_mesh = self.mesh.expert_dp_degree * self.mesh.ep_degree
 
         def ordinal(key: str, replica: int, local_rank: int) -> int:
-            return transfer_order[key] * groups_per_mesh + replica * self.mesh.gpus_per_node + local_rank
+            return transfer_order[key] * groups_per_mesh + replica * self.mesh.ep_degree + local_rank
 
         manifests: dict[int, list[CommunicationCall]] = {rank: [] for rank in range(self.mesh.world_size)}
         for key in communication:
             members = exchanges[key] if key in exchanges else (transfers[key],)
             transfer = members[0]
             for replica in range(self.mesh.expert_dp_degree):
-                for local_rank in range(self.mesh.gpus_per_node):
+                for local_rank in range(self.mesh.ep_degree):
                     source = self.mesh.rank(replica, transfer.source_stage, local_rank)
                     destination = self.mesh.rank(replica, transfer.destination_stage, local_rank)
                     group = self.mesh.group_for_rank("pp", source).name

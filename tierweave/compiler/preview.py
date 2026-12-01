@@ -276,6 +276,11 @@ def describe_execution_plan(
         "nodes": mesh.nodes,
         "gpus_per_node": mesh.gpus_per_node,
         "pp_degree": mesh.pp_degree,
+        "ep_degree": mesh.ep_degree,
+        "expert_dp_degree": mesh.expert_dp_degree,
+        "logical_shape": mesh.shape,
+        "rank_order": mesh.rank_order,
+        "topology": None if mesh.topology is None else mesh.topology.to_dict(),
         "world_size": mesh.world_size,
         "groups": [{"name": group.name, "kind": group.kind, "ranks": group.ranks}
                    for group in sorted(mesh.groups(), key=lambda group: group.name)],

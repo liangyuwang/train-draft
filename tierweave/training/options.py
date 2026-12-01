@@ -171,7 +171,7 @@ _OFFLOAD_OPTIONS = (
         scope="block", change_timing="recreate_store_and_rebuild_engine_collectively",
         effects=_offload_effects(
             EffectSpec("numerics", "changes", "Both paths accumulate in FP32; CPU hierarchy and optimizer preparation change association/backend, without requesting lower precision or implying worse accuracy."),
-            "Moves persistent FP32 accumulators to CPU arenas with host-local sharing and bounded receive slots.",
+            "Moves persistent FP32 accumulators to CPU arenas with domain sharing and bounded receive slots.",
             "Replaces device gradient reduction with CPU hierarchy work and may overlap remaining backward computation.",
         ),
     ),

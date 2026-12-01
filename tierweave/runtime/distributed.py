@@ -81,8 +81,9 @@ class ProcessGroups:
 
         Every world rank calls this at setup, even ranks with no local CPU
         buckets. ``create=False`` only installs metadata for graph previews.
-        The logical collective remains on its original replica group; local
-        and representative groups implement its fixed hierarchical protocol.
+        The logical collective remains on its original replica group; shared
+        memory-domain intersections and representative groups implement its
+        fixed hierarchical protocol. Domain membership need not follow hosts.
         """
         if self._closed:
             raise RuntimeError("Process groups are closed")
@@ -118,13 +119,14 @@ class ProcessGroups:
         self._cpu_configured = True
 
     def cpu_local(self, bucket_id: str) -> tuple[GroupSpec, Any]:
+        """Return this rank's replica-group/shared-memory-domain intersection."""
         if self.cpu_layout is None:
             raise RuntimeError("Configure CPU communication before accessing its groups")
         group = self.cpu_layout.hierarchy(bucket_id).local_group(self.rank)
         return self.resolve(group.name, cpu=True)
 
     def cpu_local_barrier(self, bucket_id: str) -> None:
-        """Setup-only visibility fence after initializing shared host storage."""
+        """Setup-only visibility fence after initializing shared domain storage."""
         import torch.distributed as dist
 
         spec, handle = self.cpu_local(bucket_id)
@@ -233,7 +235,7 @@ class Communicator:
         return bucket, layout.hierarchy(bucket_id)
 
     def host_reduce(self, context: TaskContext, bucket_id: str, tensor: Any) -> Any:
-        """SUM shared host partials exactly once per host, then expose completion.
+        """SUM shared partials exactly once per memory domain, then expose completion.
 
         Local producers already accumulated into the shared tensor. The first
         barrier waits for every local producer; only one representative sends
@@ -256,7 +258,7 @@ class Communicator:
     def host_broadcast(
         self, context: TaskContext, bucket_id: str, tensor: Any, *, prepare: Any = None,
     ) -> Any:
-        """Publish once per host into shared backing after all old readers retire.
+        """Publish once per memory domain after all old readers retire.
 
         The owner callback may cast its newly committed master into backing;
         it executes after the owner's local readers crossed the first fence.

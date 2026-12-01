@@ -3,10 +3,11 @@ import sys
 import types
 import unittest
 from contextlib import contextmanager
+from dataclasses import replace
 from unittest.mock import patch
 
 from tierweave.training import EngineConfig, Microbatch, ParameterSpec, TrainingEngine
-from tierweave.core import Invocation
+from tierweave.core import Invocation, ParallelMesh, ResourceTopology
 from tierweave.runtime import Residency
 
 
@@ -112,6 +113,25 @@ class EngineGraphTests(unittest.TestCase):
         plan = self.build(finite=False)
         self.assertNotIn("step0/accept_gradients", plan.graph.tasks)
         self.assertNotIn("step0/global_statistics", plan.graph.tasks)
+
+    def test_dp_only_certificate_covers_mesh_topology(self):
+        mesh = ParallelMesh.from_logical_shape(expert_dp_degree=2,
+            topology=ResourceTopology.from_hosts({0: 0, 1: 1}))
+        other = replace(mesh, topology=ResourceTopology.from_hosts({0: 0, 1: 0}))
+        self.assertEqual(mesh.groups(), other.groups())
+        plans = []
+        for selected in (mesh, other):
+            group = selected.group_for_rank("dense_dp", 0)
+            communicator = types.SimpleNamespace(groups=types.SimpleNamespace(
+                mesh=selected, rank=0, resolve=lambda name: (group, None)))
+            engine = TrainingEngine(descriptor_store(("weight",)),
+                (Invocation("block", types.SimpleNamespace(parameter_keys=("weight",))),), None,
+                communicator=communicator, parameter_groups={"weight": group.name},
+                parameter_order=("weight",))
+            with compile_only_torch():
+                plans.append(engine.compile_step((Microbatch(TensorDescriptor()),), lambda *_: None))
+        self.assertIsNone(plans[0].pipeline_plan)
+        self.assertNotEqual(plans[0].certificate, plans[1].certificate)
 
 
 if __name__ == "__main__":

@@ -5,10 +5,11 @@ execution state and does not import a tensor library.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
 from .fused import FusedOpContract, ordered_completion_predecessors
+from .topology import ResourceTopology
 
 
 def _rank_value(value: Any, name: str = "rank") -> None:
@@ -40,27 +41,93 @@ class GroupSpec:
 
 @dataclass(frozen=True)
 class ParallelMesh:
-    nodes: int
-    gpus_per_node: int
+    """Logical (expert replica, pipeline stage, expert lane) coordinates.
+
+    The legacy nodes/gpus_per_node constructor supplies the old logical shape
+    and its contiguous physical-host topology. Explicit logical construction
+    never infers memory sharing or host placement from a parallelism axis.
+    """
+
+    nodes: int | None = None
+    gpus_per_node: int | None = None
     pp_degree: int = 1
     # Explicit module-owned groups share the same registry and validation as
     # built-in groups. Their names/kinds do not implement parallel algorithms.
     extra_groups: tuple[GroupSpec, ...] = ()
+    logical_shape: tuple[int, int, int] | None = field(default=None, kw_only=True)
+    rank_order: tuple[int, ...] | None = field(default=None, kw_only=True)
+    topology: ResourceTopology | None = field(default=None, kw_only=True)
+    _shape: tuple[int, int, int] = field(init=False, repr=False, compare=False)
+    _coordinates: tuple[tuple[int, int, int], ...] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        for name in ("nodes", "gpus_per_node", "pp_degree"):
-            _rank_value(getattr(self, name), name)
-        if min(self.nodes, self.gpus_per_node, self.pp_degree) < 1:
+        _rank_value(self.pp_degree, "pp_degree")
+        if self.pp_degree < 1:
             raise ValueError("Mesh dimensions must be positive")
-        if self.nodes % self.pp_degree:
-            raise ValueError("pp_degree must divide the number of nodes")
+        declared_shape = None
+        if self.logical_shape is not None:
+            if (isinstance(self.logical_shape, (str, bytes))
+                    or not isinstance(self.logical_shape, Sequence) or len(self.logical_shape) != 3):
+                raise ValueError("logical_shape must contain expert replicas, pipeline stages and expert lanes")
+            declared_shape = tuple(self.logical_shape)
+            for dimension in declared_shape:
+                _rank_value(dimension, "logical dimension")
+            if min(declared_shape) < 1:
+                raise ValueError("Logical dimensions must be positive")
+        legacy = self.nodes is not None or self.gpus_per_node is not None
+        if legacy:
+            for name in ("nodes", "gpus_per_node"):
+                _rank_value(getattr(self, name), name)
+            if min(self.nodes, self.gpus_per_node) < 1:
+                raise ValueError("Mesh dimensions must be positive")
+            if self.nodes % self.pp_degree:
+                raise ValueError("pp_degree must divide legacy nodes; use from_logical_shape for independent topology")
+            shape = (self.nodes // self.pp_degree, self.pp_degree, self.gpus_per_node)
+            if declared_shape is not None and declared_shape != shape:
+                raise ValueError("Logical shape conflicts with the legacy mesh dimensions")
+        else:
+            if declared_shape is None:
+                raise ValueError("Explicit meshes require logical_shape=(expert replicas, pipeline stages, expert lanes)")
+            shape = declared_shape
+            if shape[1] != self.pp_degree:
+                raise ValueError("Logical dimensions must be positive and agree with pp_degree")
+        # Keep an implicit legacy shape implicit so dataclasses.replace can
+        # change pp_degree without carrying the old inferred dimensions.
+        object.__setattr__(self, "logical_shape", declared_shape)
+        object.__setattr__(self, "_shape", shape)
+        if self.rank_order is None:
+            ranks = tuple(range(self.world_size))
+        else:
+            if isinstance(self.rank_order, (str, bytes)) or not isinstance(self.rank_order, Sequence):
+                raise TypeError("rank_order must be an ordered sequence of global ranks")
+            ranks = tuple(self.rank_order)
+            for rank in ranks:
+                _rank_value(rank)
+            if len(ranks) != self.world_size or set(ranks) != set(range(self.world_size)):
+                raise ValueError("rank_order must be a permutation of every global rank")
+        object.__setattr__(self, "rank_order", ranks)
+        coordinates = [None] * self.world_size
+        for position, rank in enumerate(ranks):
+            group, lane = divmod(position, self.ep_degree)
+            replica, stage = divmod(group, self.pp_degree)
+            coordinates[rank] = (replica, stage, lane)
+        object.__setattr__(self, "_coordinates", tuple(coordinates))
+        topology = self.topology
+        if topology is None and legacy:
+            topology = ResourceTopology.from_hosts({rank: rank // self.gpus_per_node for rank in ranks})
+        if topology is not None:
+            if not isinstance(topology, ResourceTopology):
+                raise TypeError("topology must be a ResourceTopology")
+            if topology.ranks != tuple(range(self.world_size)):
+                raise ValueError("Resource topology must cover exactly the mesh ranks")
+        object.__setattr__(self, "topology", topology)
         extra = tuple(self.extra_groups)
         if any(not isinstance(group, GroupSpec) for group in extra):
             raise TypeError("extra_groups must contain GroupSpec values")
         if any(rank >= self.world_size for group in extra for rank in group.ranks):
             raise ValueError("Extra group contains a rank outside the mesh")
-        # The supported process-group creation path uses ascending global-rank
-        # order. Split vectors and peer metadata must describe that same order.
+        # Process groups and split vectors use global-rank order, independently
+        # of logical pipeline stage order. Peers are resolved through rank().
         if any(group.ranks != tuple(sorted(group.ranks)) for group in extra):
             raise ValueError("Extra group ranks must be in ascending global-rank order")
         object.__setattr__(self, "extra_groups", tuple(sorted(extra, key=lambda group: group.name)))
@@ -68,63 +135,88 @@ class ParallelMesh:
         if len(names) != len(set(names)):
             raise ValueError("Group names must be unique, including built-in groups")
 
+    @classmethod
+    def from_logical_shape(
+        cls, *, expert_dp_degree: int, pp_degree: int = 1, ep_degree: int = 1,
+        rank_order: Sequence[int] | None = None, topology: ResourceTopology | None = None,
+        extra_groups: Sequence[GroupSpec] = (),
+    ) -> ParallelMesh:
+        """Map logical axes onto ranks without assigning a physical machine shape.
+
+        rank_order enumerates global ranks in replica/stage/expert-lane order.
+        Without topology, memory domains and physical hosts remain unspecified.
+        """
+        return cls(pp_degree=pp_degree, extra_groups=tuple(extra_groups),
+                   logical_shape=(expert_dp_degree, pp_degree, ep_degree),
+                   rank_order=rank_order, topology=topology)
+
     @property
     def world_size(self) -> int:
-        return self.nodes * self.gpus_per_node
+        return self.shape[0] * self.shape[1] * self.shape[2]
+
+    @property
+    def shape(self) -> tuple[int, int, int]:
+        """Canonical logical (expert replicas, pipeline stages, expert lanes)."""
+        return self._shape
 
     @property
     def rank_hosts(self) -> Mapping[int, int]:
-        """Physical host ids for this mesh's contiguous per-node rank layout."""
-        return {rank: rank // self.gpus_per_node for rank in range(self.world_size)}
+        """Declared physical placement, empty when no topology supplies it."""
+        return {} if self.topology is None else self.topology.rank_hosts
 
     @property
     def expert_dp_degree(self) -> int:
-        return self.nodes // self.pp_degree
+        return self.shape[0]
+
+    @property
+    def ep_degree(self) -> int:
+        return self.shape[2]
 
     @property
     def dense_dp_degree(self) -> int:
-        return self.world_size // self.pp_degree
+        return self.expert_dp_degree * self.ep_degree
 
     def rank(self, replica: int, stage: int, local_rank: int) -> int:
         for name, value in (("replica", replica), ("stage", stage), ("local_rank", local_rank)):
             _rank_value(value, name)
         if not (0 <= replica < self.expert_dp_degree
                 and 0 <= stage < self.pp_degree
-                and 0 <= local_rank < self.gpus_per_node):
+                and 0 <= local_rank < self.ep_degree):
             raise ValueError("Coordinate outside mesh")
-        return (replica * self.pp_degree + stage) * self.gpus_per_node + local_rank
+        return self.rank_order[(replica * self.pp_degree + stage) * self.ep_degree + local_rank]
 
     def coordinates(self, rank: int) -> tuple[int, int, int]:
         _rank_value(rank)
         if not 0 <= rank < self.world_size:
             raise ValueError("Rank outside mesh")
-        node, local_rank = divmod(rank, self.gpus_per_node)
-        replica, stage = divmod(node, self.pp_degree)
-        return replica, stage, local_rank
+        return self._coordinates[rank]
 
     def groups(self) -> tuple[GroupSpec, ...]:
         result = [GroupSpec("world", "world", tuple(range(self.world_size)))]
-        for node in range(self.nodes):
-            start = node * self.gpus_per_node
-            result.append(GroupSpec(f"ep/{node}", "ep", tuple(range(start, start + self.gpus_per_node))))
+        for replica in range(self.expert_dp_degree):
+            for stage in range(self.pp_degree):
+                group_id = replica * self.pp_degree + stage
+                result.append(GroupSpec(f"ep/{group_id}", "ep", tuple(sorted(
+                    self.rank(replica, stage, lane) for lane in range(self.ep_degree)
+                ))))
         for stage in range(self.pp_degree):
-            for local_rank in range(self.gpus_per_node):
+            for lane in range(self.ep_degree):
                 result.append(GroupSpec(
-                    f"expert_dp/{stage}/{local_rank}", "expert_dp",
-                    tuple(self.rank(replica, stage, local_rank)
-                          for replica in range(self.expert_dp_degree)),
+                    f"expert_dp/{stage}/{lane}", "expert_dp",
+                    tuple(sorted(self.rank(replica, stage, lane)
+                                 for replica in range(self.expert_dp_degree))),
                 ))
             result.append(GroupSpec(
                 f"dense_dp/{stage}", "dense_dp",
-                tuple(self.rank(replica, stage, local_rank)
-                      for replica in range(self.expert_dp_degree)
-                      for local_rank in range(self.gpus_per_node)),
+                tuple(sorted(self.rank(replica, stage, lane)
+                             for replica in range(self.expert_dp_degree)
+                             for lane in range(self.ep_degree))),
             ))
         for replica in range(self.expert_dp_degree):
-            for local_rank in range(self.gpus_per_node):
+            for lane in range(self.ep_degree):
                 result.append(GroupSpec(
-                    f"pp/{replica}/{local_rank}", "pp",
-                    tuple(self.rank(replica, stage, local_rank) for stage in range(self.pp_degree)),
+                    f"pp/{replica}/{lane}", "pp",
+                    tuple(sorted(self.rank(replica, stage, lane) for stage in range(self.pp_degree))),
                 ))
         return (*result, *self.extra_groups)
 

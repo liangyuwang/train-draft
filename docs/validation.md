@@ -44,6 +44,17 @@ storage. The metadata-only bucket inspection example was also not invoked.
 Static checks cannot confirm runtime address stability, numerical equivalence,
 CUDA buffer lifetimes or any reduction in measured copies or communication time.
 
+The [resource topology](resource_topology.md) change follows the same source-only
+boundary. Added definitions cover logical rank permutations and PP peers,
+memory domains spanning/splitting physical hosts, bucket-group intersections,
+capacity accounting, backend admission and immutable control-plane serialization
+([topology](../tests/test_resource_topology.py),
+[mesh](../tests/test_topology_mesh.py),
+[layout](../tests/test_topology_layout.py),
+[backends](../tests/test_shared_memory_backend.py)). These definitions were not
+executed. No custom cross-host shared-memory backend was implemented or measured;
+declarations do not establish hardware coherence or communication overlap.
+
 The [offload component lists](cpu_offload.md) have source-only validation as
 well. [Policy definitions](../tests/test_cpu_grad_lowering.py) cover the five
 component names, complete-list/default semantics, shared-parameter conflicts,

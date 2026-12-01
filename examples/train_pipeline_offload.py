@@ -271,7 +271,7 @@ def main() -> None:
             raise ValueError("Global batch size must divide evenly by dense DP degree times microbatches")
         args.batch_size = args.global_batch_size // divisor
         args.loss_scale = 1 / (args.global_batch_size * args.widths[-1])
-        data_rank = replica * mesh.gpus_per_node + mesh_local_rank
+        data_rank = replica * mesh.ep_degree + mesh_local_rank
         layout_plan = _registry(args, mesh)
         placements = layout_plan.placements
         control = dist.new_group(backend="gloo")

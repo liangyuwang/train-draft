@@ -18,6 +18,7 @@ from .memory import (
     HostBatch,
     PinnedPool,
 )
+from .host_memory import PosixSharedMemoryBackend, SharedArena, SharedMemoryBackend
 from .weights import (
     Residency,
     WeightEntry,
@@ -37,6 +38,9 @@ __all__ = [
     "ProcessGroups",
     "HostBatch",
     "PinnedPool",
+    "SharedArena",
+    "SharedMemoryBackend",
+    "PosixSharedMemoryBackend",
     "Residency",
     "WeightEntry",
     "WeightLease",

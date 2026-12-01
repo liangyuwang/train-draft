@@ -64,10 +64,22 @@ updates and training checkpoint metadata; it remains the store passed to
 protocols. Backward asks `parameter_version(key)` and calls
 `accumulate(key, gradient)`, without reaching into a training store's entries.
 
-Every local replica has a CPU low-precision backing value and a GPU FP32 gradient
-buffer. Resident parameters additionally keep GPU compute weights. Streamed
-parameters acquire transient leases. Only the owner holds CPU FP32 master and
-momentum/Adam state.
+Every local replica accesses a CPU low-precision backing value and an FP32
+gradient accumulator. Device-gradient placement keeps that accumulator on GPU;
+CPU-gradient placement shares backing and accumulator within each replica-group
+and CPU-memory-domain intersection. Resident parameters additionally keep GPU
+compute weights. Streamed parameters acquire transient leases. Only the owner
+holds CPU FP32 master and momentum/Adam state.
+
+Logical parallel coordinates, physical hosts and CPU memory domains are separate
+contracts. `ResourceTopology` supplies sharing capabilities and optional path
+metadata; `ParallelMesh` supplies logical groups and rank mapping. The bucket
+plan uses domains for sharing, capacity and representative selection. The
+runtime's shared-memory backend must implement the declared domain, so physical
+host identity alone is no longer the universal sharing boundary. See
+[resource topology](resource_topology.md).
+
+The device-gradient path remains:
 
 ```text
 committed version t
@@ -80,9 +92,12 @@ committed version t
   -> publication commit -> committed version t+1
 ```
 
-Both residency policies share this update path. New GPU momentum returns to CPU
-and is committed with the master. Ownership distributes complete matrices or
-registered matrix groups, rather than independently orthogonalizing flat slices.
+Both weight-residency policies share this update path. New GPU momentum returns
+to CPU and is committed with the master. CPU-gradient placement instead uses
+bounded D2H accumulation, domain-representative CPU reduction and CPU optimizer
+preparation, retaining GPU orthogonalization for Muon; see [CPU offload](cpu_offload.md).
+Ownership distributes complete matrices or registered matrix groups, rather
+than independently orthogonalizing flat slices.
 
 When a parameter's replica group has one rank (or no communicator is used),
 publication does not broadcast or copy the owner's backing back through D2H.

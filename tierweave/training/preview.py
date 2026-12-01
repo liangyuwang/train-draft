@@ -162,6 +162,9 @@ class TrainingDescription:
         if self.layout_plan is not None:
             if not isinstance(self.layout_plan, BucketLayoutPlan):
                 raise TypeError("layout_plan must be a BucketLayoutPlan")
+            if any(rank in self.mesh.rank_hosts and self.mesh.rank_hosts[rank] != host
+                   for rank, host in self.layout_plan.rank_hosts.items()):
+                raise ValueError("Bucket layout and mesh disagree on physical host placement")
             planned = {placement.key: placement for placement in self.layout_plan.placements}
             if {placement.key: placement for placement in placements} != planned:
                 raise ValueError("Parameter descriptions must match the bucket layout placements")
@@ -381,7 +384,7 @@ def _resource_metadata(
         "cpu_shared_bucket_bytes_attributed": sum(bucket.numel * (4 + widths[bucket.dtype])
                                                   for bucket in attributed),
         "cpu_shared_gradient_bytes_attributed": sum(bucket.numel * 4 for bucket in attributed),
-        "cpu_shared_storage_accounting": "counted once per host at each bucket's local representative; rank views alias this storage",
+        "cpu_shared_storage_accounting": "counted once per memory domain at each bucket's representative; rank views alias this storage",
         "known_persistent_compute_bytes": resident + gradients,
         "retained_memory": dict(retained_memory),
         "pinned_staging_budget_bytes": store.pool.capacity_bytes,

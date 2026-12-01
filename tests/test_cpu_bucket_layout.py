@@ -84,7 +84,7 @@ class CpuBucketLayoutTests(unittest.TestCase):
         wrong = BucketHierarchy(hierarchy.bucket_id,
                                 (GroupSpec("wrong", "cpu_dp_local", (0, 2)),
                                  GroupSpec("other", "cpu_dp_local", (1, 3))), (0, 1))
-        with self.assertRaisesRegex(ValueError, "cross physical hosts"):
+        with self.assertRaisesRegex(ValueError, "cross shared-memory domains"):
             replace(result, hierarchies=(wrong,))
 
 
