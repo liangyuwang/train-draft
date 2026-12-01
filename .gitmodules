@@ -1,3 +1,0 @@
-[submodule "stream_dataloader"]
-	path = stream_dataloader
-	url = https://github.com/liangyuwang/Streaming-Dataloader.git
