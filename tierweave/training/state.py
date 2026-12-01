@@ -16,6 +16,7 @@ from ..core import TaskContext
 from ..core.precision import DEFAULT_WEIGHT_DTYPE, DEFAULT_GRAD_STORAGE_DTYPE
 from ..core.layout import BucketLayout, BucketLayoutPlan, ParameterRegion, PersistentBufferSpec
 from ..runtime.memory import HostBatch, PinnedPool
+from ..runtime.profiling import profile_lock, profile_span
 from ..runtime.host_memory import PosixSharedMemoryBackend, SharedArena, SharedMemoryBackend
 from ..runtime.weights import (
     DEFAULT_MAX_PINNED_BYTES, HostPublication, PublicationStaging, Residency, WeightEntry, WeightLease,
@@ -750,16 +751,19 @@ class ParameterStore:
                     gradient = transfer.gradients[key]
                     arena = self._gradient_arenas.get(key)
                     if arena is None:
-                        with self.lock:
+                        with profile_lock(self.lock, "gradients.store", parameter=key):
                             if gradient is not None:
-                                self.entries[key].gradient.add_(gradient)
+                                with profile_span("gradients.accumulate", "cpu_accumulate", parameter=key):
+                                    self.entries[key].gradient.add_(gradient)
                     else:
-                        with arena.lock():
-                            arena.ensure_version(transfer.version)
+                        with profile_lock(arena.lock(), "gradients.arena", parameter=key):
+                            with profile_span("gradients.ensure_version", "cpu_epoch", parameter=key):
+                                arena.ensure_version(transfer.version)
                             if gradient is not None:
                                 # add_ converts while accumulating, without a
                                 # separate FP32 copy of each received gradient.
-                                self.entries[key].gradient.add_(gradient)
+                                with profile_span("gradients.accumulate", "cpu_accumulate", parameter=key):
+                                    self.entries[key].gradient.add_(gradient)
         finally:
             transfer.gradients.clear()
             transfer.host.release()
@@ -1100,12 +1104,13 @@ class ParameterStore:
 
     def stage_weights(self, keys: Iterable[str], version: int) -> WeightStaging:
         keys = tuple(dict.fromkeys(keys))
-        with self.lock:
+        with profile_lock(self.lock, "weights.store"):
             for key in keys:
                 entry = self.entries[key]
                 if entry.master is not None and entry.master_version != version:
                     raise RuntimeError(f"Cannot read {key} while a new publication is pending")
-            return self.weights.stage_weights(keys, version)
+            read = self.weights.prepare_weight_staging(keys, version)
+        return read.copy()
 
     def load_weights(self, staging: WeightStaging, ctx: TaskContext) -> WeightLease:
         return self.weights.load_weights(staging, ctx)
@@ -1114,12 +1119,13 @@ class ParameterStore:
         self.weights.release_weights(lease)
 
     def stage_retained_weights(self, version: int) -> WeightStaging:
-        with self.lock:
+        with profile_lock(self.lock, "weights.store"):
             for key in self.weights.retained_keys:
                 entry = self.entries[key]
                 if entry.master is not None and entry.master_version != version:
                     raise RuntimeError("Cannot cache a weight while a new publication is pending")
-            return self.weights.stage_retained_weights(version)
+            read = self.weights.prepare_retained_staging(version)
+        return read.copy()
 
     def load_retained_weights(self, staging: WeightStaging, ctx: TaskContext) -> None:
         self.weights.load_retained_weights(staging, ctx)

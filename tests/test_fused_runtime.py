@@ -6,7 +6,7 @@ or remote-protocol correctness and are not executed by source-only validation.
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import replace
-from threading import Event
+from threading import Barrier, Event
 from types import MappingProxyType, ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -218,6 +218,41 @@ class FusedRuntimeTests(unittest.TestCase):
         with ThreadBackend(workers=1) as backend:
             Executor(backend).run(graph)
             Executor(backend).run(TaskGraph())
+
+    def test_scheduled_independent_cpu_tasks_run_on_two_workers(self):
+        # A completion FIFO would strand the first worker at this rendezvous;
+        # neither action can finish until both have actually started running.
+        rendezvous = Barrier(2, timeout=5)
+        graph = TaskGraph(scheduling=SchedulingPolicy(max_in_flight=2))
+
+        def work(ctx):
+            rendezvous.wait()
+            return ctx.task_id
+
+        for key in ("stage_a", "stage_b"):
+            graph.add(Task(key, Lane.CPU, work))
+        with backend_fixture()[0] as backend:
+            result = Executor(backend, max_in_flight=2).run(
+                graph, outputs=("stage_a", "stage_b"))
+        self.assertEqual(dict(result.outputs), {"stage_a": "stage_a", "stage_b": "stage_b"})
+
+    def test_cpu_data_dependency_waits_for_worker_completion(self):
+        graph = TaskGraph(scheduling=SchedulingPolicy(max_in_flight=2))
+        completed = Event()
+
+        def accumulate(ctx):
+            completed.set()
+            return 3
+
+        def consume(ctx):
+            self.assertTrue(completed.is_set())
+            return ctx.get("accumulate") + 4
+
+        graph.add(Task("accumulate", Lane.CPU, accumulate))
+        graph.add(Task("consume", Lane.CPU, consume, ("accumulate",)))
+        with backend_fixture()[0] as backend:
+            result = Executor(backend, max_in_flight=2).run(graph, outputs=("consume",))
+        self.assertEqual(result.outputs["consume"], 7)
 
     def test_fused_custom_backend_must_provide_execution_ownership_hooks(self):
         graph = certified([Task("first", Lane.COMPUTE, lambda ctx: self.fail("must not run"),

@@ -7,6 +7,7 @@ from .executor import (
     TraceSpan,
 )
 from .fused import FusedImplementation
+from .profiling import DeviceTiming, RuntimeSpan, profile_lock, profile_span
 from .backends.torch import (
     TorchBackend,
 )
@@ -32,6 +33,10 @@ __all__ = [
     "Executor",
     "ThreadBackend",
     "TraceSpan",
+    "RuntimeSpan",
+    "DeviceTiming",
+    "profile_lock",
+    "profile_span",
     "FusedImplementation",
     "TorchBackend",
     "Communicator",

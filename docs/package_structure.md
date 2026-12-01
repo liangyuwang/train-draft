@@ -19,6 +19,7 @@ tierweave/
     schedules.py           Schedule-view protocols
   runtime/
     executor.py            Incremental ready queues, traces and ThreadBackend
+    profiling.py           Opt-in host intervals and separate CUDA lane durations
     backends/torch.py      PyTorch stream/event backend
     distributed.py         ProcessGroups and Communicator execution
     memory.py              Bounded typed host/device slots and retirement leases

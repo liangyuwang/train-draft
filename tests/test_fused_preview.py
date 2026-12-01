@@ -40,6 +40,10 @@ class FusedPreviewTests(unittest.TestCase):
         self.assertEqual(second["fused"]["launch_domain"], "test.v1")
         self.assertEqual(rank["manifest"][1]["fused"], second["fused"])
         self.assertEqual(rank["scheduling"]["capacities"], {"nic": 2})
+        self.assertNotIn("cpu", rank["scheduling"]["fifo_lanes"])
+        self.assertIn("cpu_comm", rank["scheduling"]["fifo_lanes"])
+        self.assertEqual(rank["scheduling"]["cpu_execution"],
+                         "bounded_worker_pool_with_explicit_dependencies")
         self.assertEqual(rank["critical_path_estimate"]["seconds"], 3)
         self.assertEqual(document["validation"]["fused_kernel_semantics"], "declared_not_verified")
         self.assertEqual(document["validation"]["fused_backend_support"], "not_probed")
@@ -92,7 +96,16 @@ class FusedPreviewTests(unittest.TestCase):
                 self.assertIn("declared_lane_fifo", policy["critical_path_includes"])
                 self.assertIn("declared_admission_barriers", policy["critical_path_includes"])
                 self.assertIn("dynamic_resource_contention", policy["critical_path_excludes"])
+                self.assertIn("cpu_worker_queueing", policy["critical_path_excludes"])
                 self.assertNotIn("lane_serialization", policy["critical_path_excludes"])
+
+    def test_independent_cpu_costs_have_no_implicit_serial_critical_path(self):
+        graph = TaskGraph(scheduling=SchedulingPolicy(max_in_flight=2))
+        graph.add(Task("stage_a", Lane.CPU, unavailable, estimated_seconds=2))
+        graph.add(Task("stage_b", Lane.CPU, unavailable, estimated_seconds=3))
+        rank = describe_execution_plan({0: graph}).to_dict()["ranks"][0]
+        self.assertEqual(rank["critical_path_estimate"]["seconds"], 3)
+        self.assertTrue(all(task["effective_dependencies"] == [] for task in rank["tasks"]))
 
     def test_control_description_is_pickle_friendly_and_preserves_contract(self):
         graph, _ = fixture()

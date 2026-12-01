@@ -48,8 +48,8 @@ class WeightStoreTests(unittest.TestCase):
             with self.subTest(residency=residency):
                 source = self.make_store(residency=residency)
                 replica = self.make_store(rank=1, residency=residency)
-                # Staging itself is not a reader lease. A publication that
-                # starts before load must invalidate these old payloads too.
+                # The short CPU-copy reader has retired. A publication that
+                # starts before H2D load must invalidate these snapshots too.
                 old_source = source.stage_weights(["weight"], 0)
                 old_replica = replica.stage_weights(["weight"], 0)
                 source.prepare_publication("weight", torch.full((2, 2), 3.0), 1)

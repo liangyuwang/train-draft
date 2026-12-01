@@ -172,6 +172,8 @@ def _rank_preview(
             "capacities": dict(graph.scheduling.capacities),
             "max_in_flight": graph.scheduling.max_in_flight,
             "admission": "deterministic_whole_task_waves_and_lane_fifo",
+            "fifo_lanes": tuple(lane.value for lane in Lane if lane is not Lane.CPU),
+            "cpu_execution": "bounded_worker_pool_with_explicit_dependencies",
         },
         "manifest": None if manifest is None else [_manifest(call) for call in manifest],
         "counts": {
@@ -215,9 +217,10 @@ def describe_execution_plan(
     Task durations have no built-in measurement provenance. In particular, the
     default zero is not evidence of measured zero cost. Critical-path estimates
     use effective dependencies and supplied durations, including any declared
-    scheduling policy's lane FIFO and admission barriers. They do not model
-    additional dynamic contention, host issue costs or cross-rank wait times,
-    and are not measured step times or throughput claims.
+    scheduling policy's CUDA/CPU_COMM lane FIFO and admission barriers. They do
+    not model CPU worker queueing, additional dynamic contention, host issue
+    costs or cross-rank wait times, and are not measured step times or throughput
+    claims.
     """
     if not isinstance(graphs, Mapping) or not graphs:
         raise ValueError("An execution-plan preview requires at least one rank graph")
@@ -318,7 +321,7 @@ def describe_execution_plan(
             "critical_path_includes": ("effective_completion_dependencies", "declared_lane_fifo",
                                        "declared_admission_barriers"),
             "critical_path_excludes": ("unmodeled_lane_serialization", "dynamic_resource_contention",
-                                       "host_issue_costs", "cross_rank_wait_times"),
+                                       "cpu_worker_queueing", "host_issue_costs", "cross_rank_wait_times"),
             "performance_claim": False,
             "plan_id_covers_action_semantics": False,
         },

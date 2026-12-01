@@ -60,6 +60,17 @@ mechanisms with explicit gradient storage, owner-only master/optimizer state,
 updates and training checkpoint metadata; it remains the store passed to
 `TrainingEngine`.
 
+Weight staging reserves source readers and destination slot/accounting before
+copying. The synchronous CPU copy runs outside the store and pool metadata
+locks; failure retires both reservations. Only actual copied backing tensors
+receive source readers, so ordinary prefetch does not block a retained-cache
+load. These short readers retire when copying finishes, and H2D validates the
+entire staging version before allocating device storage. Pool budgets and
+generation checks still cover copies in progress. Independent CPU tasks may
+run concurrently within the worker and admission limits; shared-gradient writes
+retain their existing locks and explicit accumulation dependencies. See
+[runtime profiling](runtime_profiling.md) for the opt-in timing boundaries.
+
 `modeling.FunctionalBlock` depends on the core `WeightView` and `GradientSink`
 protocols. Backward asks `parameter_version(key)` and calls
 `accumulate(key, gradient)`, without reaching into a training store's entries.
@@ -211,8 +222,10 @@ stronger global ordering proof. See
 Custom fused distributed tasks can opt into a separate declared launch-order
 contract on COMPUTE, OPTIMIZER or COMM. Their registered backend finalizer must
 join all internal work into whole-task completion. The complete graph also
-certifies deterministic lane FIFO and finite resource admission; enabling
-launch order does not silently remove those physical constraints. The existing
+certifies deterministic CUDA/CPU_COMM lane FIFO and finite resource admission.
+Ordinary CPU tasks use a bounded worker pool and explicit data/lease dependencies
+instead of a lane-wide completion chain. Enabling launch order does not silently
+remove those physical constraints. The existing
 PP/offload path keeps its conservative default. See
 [fused operation contracts](fused_operations.md) for registration, certification
 and the limits of this extension.

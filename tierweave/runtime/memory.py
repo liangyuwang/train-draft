@@ -1,9 +1,12 @@
 """Bounded typed transfer slots shared by weight loads and training updates."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from threading import RLock
 from typing import Any, Mapping
+
+from .profiling import profile_lock, profile_span
 
 
 @dataclass
@@ -122,10 +125,21 @@ class PinnedPool:
     def allocate(
         self, templates: Mapping[str, Any], *, copy: bool = False, group: str | None = None,
     ) -> HostBatch:
+        """Reserve storage before copying, without holding the pool lock over a copy.
+
+        The caller protects source tensors against concurrent mutation. An
+        in-progress copy owns its destination lease just like a completed
+        batch, so another worker cannot reuse its slot or exceed the budget.
+        """
         import torch
 
+        templates = dict(templates)
+        if copy and str(self.device) == "cpu" and any(
+            template.device.type != "cpu" for template in templates.values()
+        ):
+            raise ValueError("CPU staging may only copy from a completed CPU tensor")
         size = sum(t.numel() * t.element_size() for t in templates.values())
-        with self.lock:
+        with profile_lock(self.lock, "staging.pool", group=group or "dynamic"):
             if group is None and size > self.capacity_bytes - self.reserved_bytes - self._dynamic_used_bytes:
                 raise MemoryError("Unpooled staging exceeds capacity not reserved by reusable slots")
             if size > self.capacity_bytes - self.used_bytes:
@@ -150,8 +164,8 @@ class PinnedPool:
                         break
                 if slot is None:
                     raise MemoryError(f"No free compatible buffer slot in {group!r}; wait for retirement")
-            # Keep newly allocated storage local until all views/copies succeed,
-            # so a failed acquisition cannot consume a slot or retain tensors.
+            # Keep new storage local until all views succeed. Commit the lease
+            # below before dropping the lock, including while copying.
             storage = slot.tensors if slot is not None else {}
             if slot is not None and not slot.persistent:
                 storage = {name: torch.empty(n, dtype=getattr(torch, name), device=self.device,
@@ -159,8 +173,6 @@ class PinnedPool:
                            for name, n in required.items() if n}
             offsets: dict[str, int] = {}
             for name, template in templates.items():
-                if copy and str(self.device) == "cpu" and template.device.type != "cpu":
-                    raise ValueError("CPU staging may only copy from a completed CPU tensor")
                 if slot is None:
                     buffers[name] = torch.empty(
                         tuple(template.shape), dtype=template.dtype, device=self.device, pin_memory=self.pin
@@ -174,8 +186,6 @@ class PinnedPool:
                                                      pin_memory=self.pin)
                     buffers[name] = storage[dtype].narrow(0, offset, template.numel()).view(template.shape)
                     offsets[dtype] = offset + template.numel()
-                if copy:
-                    buffers[name].copy_(template)
             if slot is not None:
                 if not slot.persistent:
                     slot.tensors = storage
@@ -188,5 +198,16 @@ class PinnedPool:
                 self._dynamic_used_bytes += size
                 self.allocated_bytes += size
             self.peak_bytes = max(self.peak_bytes, self.used_bytes)
-            return HostBatch(buffers, size, self, slot_group=group, slot_index=slot_index,
-                             generation=slot.generation if slot is not None else 0)
+            batch = HostBatch(buffers, size, self, slot_group=group, slot_index=slot_index,
+                              generation=slot.generation if slot is not None else 0)
+        try:
+            if copy:
+                span = (profile_span("staging.copy", "cpu_copy", bytes=size, group=group or "dynamic")
+                        if str(self.device) == "cpu" else nullcontext())
+                with span:
+                    for name, template in templates.items():
+                        buffers[name].copy_(template)
+        except BaseException:
+            batch.release()
+            raise
+        return batch

@@ -7,13 +7,14 @@ import math
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
 from ..core.graph import Backend, Completion, GraphExecutionPlan, Lane, Task, TaskContext, TaskGraph
 from .fused import _ExecutionLease
+from .profiling import DeviceTiming, RuntimeProfiler, RuntimeSpan, profile_task
 
 
 @dataclass(frozen=True)
@@ -29,15 +30,31 @@ class ExecutionResult:
     outputs: Mapping[str, Any]
     spans: tuple[TraceSpan, ...]
     elapsed_seconds: float
+    runtime_spans: tuple[RuntimeSpan, ...] = ()
+    device_timings: tuple[DeviceTiming, ...] = ()
 
     def write_trace(self, path: str | Path) -> None:
-        """Write host-observed submission/completion spans, not GPU kernel timings."""
+        """Write host spans plus separate, unaligned CUDA event measurements."""
+        dependency_ids = {span.task_id: span.metadata.get("dependencies", [])
+                          for span in self.runtime_spans if span.category == "admission_wait"}
         events = [{
             "name": span.task_id, "cat": "host_observed", "ph": "X",
             "pid": 0, "tid": span.lane, "ts": span.submitted * 1e6,
             "dur": (span.completed - span.submitted) * 1e6,
+            "args": {"dependencies": dependency_ids.get(span.task_id, [])},
         } for span in self.spans]
-        Path(path).write_text(json.dumps({"traceEvents": events}, indent=2))
+        events.extend({
+            "name": span.name, "cat": span.category, "ph": "X",
+            "pid": 0, "tid": f"host/{span.thread_id}", "ts": span.started * 1e6,
+            "dur": (span.completed - span.started) * 1e6,
+            "args": {**span.metadata, "task_id": span.task_id, "lane": span.lane},
+        } for span in self.runtime_spans)
+        Path(path).write_text(json.dumps({
+            "traceEvents": events,
+            "deviceTimings": [{"task_id": item.task_id, "lane": item.lane,
+                               "seconds": item.seconds, "source": "cuda_event_lane"}
+                              for item in self.device_timings],
+        }, indent=2))
 
 
 class Executor:
@@ -157,11 +174,16 @@ class Executor:
         start_times: dict[str, float] = {}
         spans: list[TraceSpan] = []
         started = time.monotonic()
+        profiler = getattr(self.backend, "profiler", None)
+        ready_times: dict[str, float] = {}
+        observed_waits: dict[str, set[str]] = {}
         initial_delay = min(self.poll_seconds, 0.00001)
         delay = initial_delay
 
         def enqueue(key: str) -> None:
             task = graph.tasks[key]
+            if profiler is not None:
+                ready_times.setdefault(key, time.monotonic())
             heapq.heappush(ready[task.lane is Lane.CPU_COMM], (
                 -task.priority, -plan.critical_paths[key], key,
             ))
@@ -226,11 +248,18 @@ class Executor:
                         if used[name] + amount > self.capacities[name]
                     ), None)
                     if blocked_resource is not None:
+                        if profiler is not None:
+                            observed_waits.setdefault(key, set()).add(f"resource:{blocked_resource}")
                         resource_waiters.setdefault(blocked_resource, set()).add(key)
                         continue
                     dep_handles = {dep: handles[dep] for dep in dependencies[key]}
                     if not self.backend.can_submit(task, tuple(dep_handles.values())):
                         unfinished = set(dependencies[key]).intersection(active)
+                        if profiler is not None:
+                            observed_waits.setdefault(key, set()).update(
+                                f"dependency:{dep}" for dep in unfinished)
+                            if not unfinished:
+                                observed_waits.setdefault(key, set()).add("backend")
                         if unfinished:
                             waiting_dependencies[key] = unfinished
                             for dep in unfinished:
@@ -239,6 +268,13 @@ class Executor:
                             backend_waiters.add(key)
                         continue
                     submitted = time.monotonic() - started
+                    if profiler is not None:
+                        profiler.record(RuntimeSpan(
+                            key, task.lane.value, "task.admission", "admission_wait",
+                            ready_times.pop(key), started + submitted, threading.get_ident(),
+                            {"dependencies": list(dependencies[key]),
+                             "observed_waits": sorted(observed_waits.pop(key, ()))},
+                        ))
                     handle = self.backend.submit(task, dep_handles)
                     handles[key] = handle
                     start_times[key] = submitted
@@ -277,7 +313,12 @@ class Executor:
             # failure with a second cleanup exception or silently run new work.
             raise
         values = {key: handles[key].value() for key in wanted}
-        return ExecutionResult(values, tuple(spans), time.monotonic() - started)
+        runtime_spans, device_timings = profiler.snapshot() if profiler is not None else ((), ())
+        return ExecutionResult(
+            values, tuple(spans), time.monotonic() - started,
+            tuple(replace(span, started=span.started - started, completed=span.completed - started)
+                  for span in runtime_spans), device_timings,
+        )
 
 
 class _FutureCompletion:
@@ -331,20 +372,25 @@ class ThreadBackend:
     device-lane timing; use TorchBackend to run actual tensor operations.
     """
 
-    def __init__(self, workers: int = 4) -> None:
+    def __init__(self, workers: int = 4, *, profile: bool = False) -> None:
         if isinstance(workers, bool) or not isinstance(workers, int) or workers <= 0:
             raise ValueError("workers must be a positive integer")
+        if not isinstance(profile, bool):
+            raise ValueError("profile must be a boolean")
         self._pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="train-cpu")
         self._communication_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="train-cpu-comm")
         self._pending: list[_FutureCompletion] = []
         self._closed = False
         self._execution_lease = _ExecutionLease()
+        self.profiler = RuntimeProfiler() if profile else None
 
     def acquire_execution(self) -> None:
         self._execution_lease.acquire()
         try:
             if any(not completion.done() for completion in self._pending):
                 raise RuntimeError("Cannot start a graph while prior backend work is unfinished")
+            if self.profiler is not None:
+                self.profiler.reset()
         except BaseException:
             self._execution_lease.release()
             raise
@@ -381,7 +427,8 @@ class ThreadBackend:
             result = None
             error: BaseException | None = None
             try:
-                result = task.action(context)
+                with profile_task(self.profiler, task.id, task.lane.value):
+                    result = task.action(context)
             except BaseException as exc:
                 error = exc
             # A failing action may already have launched asynchronous work.

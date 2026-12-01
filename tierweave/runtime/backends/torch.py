@@ -12,6 +12,7 @@ from typing import Any, Mapping, Sequence
 
 from ...core.graph import Completion, Lane, Task, TaskContext, TaskGraph
 from ..fused import FusedImplementation, _ExecutionLease
+from ..profiling import RuntimeProfiler, profile_task
 
 
 def _run_action(
@@ -102,6 +103,7 @@ class _CudaCompletion:
     def __init__(
         self, event: Any, device: Any, result: Any, retained: list[Any],
         error: BaseException | None = None,
+        timing: tuple[RuntimeProfiler, str, str, Any] | None = None,
     ) -> None:
         self.event = event
         self.device = device
@@ -110,6 +112,13 @@ class _CudaCompletion:
         self._error = error
         self._error_observed = False
         self._discarded = False
+        self._timing = timing
+
+    def _record_timing(self) -> None:
+        if self._timing is not None:
+            profiler, task_id, lane, start = self._timing
+            self._timing = None
+            profiler.record_device(task_id, lane, start.elapsed_time(self.event) / 1000)
 
     def done(self) -> bool:
         if self._error is not None:
@@ -117,6 +126,7 @@ class _CudaCompletion:
             raise self._error
         if not self.event.query():
             return False
+        self._record_timing()
         self._retained.clear()
         return True
 
@@ -130,6 +140,7 @@ class _CudaCompletion:
 
     def wait(self) -> Any:
         self.event.synchronize()
+        self._record_timing()
         self._retained.clear()
         if self._error is not None:
             self._error_observed = True
@@ -158,7 +169,10 @@ class TorchBackend:
     def __init__(
         self, device: str | Any = "cuda", *, cpu_workers: int = 2,
         fused_implementations: Sequence[FusedImplementation] = (),
+        profile: bool = False,
     ) -> None:
+        if not isinstance(profile, bool):
+            raise ValueError("profile must be a boolean")
         if cpu_workers < 1:
             raise ValueError("cpu_workers must be positive")
         implementations: dict[str, FusedImplementation] = {}
@@ -198,12 +212,15 @@ class TorchBackend:
         self._last_cpu_communication: dict[str, Completion] = {}
         self._closed = False
         self._execution_lease = _ExecutionLease()
+        self.profiler = RuntimeProfiler() if profile else None
 
     def acquire_execution(self) -> None:
         self._execution_lease.acquire()
         try:
             if any(not completion.done() for completion in self._pending):
                 raise RuntimeError("Cannot start a graph while prior backend work is unfinished")
+            if getattr(self, "profiler", None) is not None:
+                self.profiler.reset()
         except BaseException:
             self._execution_lease.release()
             raise
@@ -288,7 +305,8 @@ class TorchBackend:
         )
         if task.lane in {Lane.CPU, Lane.CPU_COMM} or self.device.type == "cpu":
             def run() -> Any:
-                result, error = _run_action(task, context, implementation)
+                with profile_task(getattr(self, "profiler", None), task.id, task.lane.value):
+                    result, error = _run_action(task, context, implementation)
                 if error is not None:
                     raise error
                 return result
@@ -306,18 +324,27 @@ class TorchBackend:
         retained: list[Any] = [values, *dependencies.values(), context]
         result = None
         error: BaseException | None = None
+        profiler = getattr(self, "profiler", None)
+        timing = None
         with torch.cuda.device(self.device), torch.cuda.stream(stream):
             for dependency in dependencies.values():
                 if isinstance(dependency, _CudaCompletion):
                     stream.wait_event(dependency.event)
+            # Start after dependency waits. These are lane intervals, not a
+            # fabricated GPU timeline aligned to host submission timestamps.
+            if profiler is not None and task.lane in {Lane.H2D, Lane.D2H}:
+                start = torch.cuda.Event(enable_timing=True)
+                start.record(stream)
+                timing = (profiler, task.id, task.lane.value, start)
             # Finalization joins internal streams and remote completion before
             # the event that controls consumers, leases, and resource release.
-            result, error = _run_action(task, context, implementation)
-            event = torch.cuda.Event()
+            with profile_task(profiler, task.id, task.lane.value):
+                result, error = _run_action(task, context, implementation)
+            event = torch.cuda.Event(enable_timing=True) if timing is not None else torch.cuda.Event()
             event.record(stream)
         # Pinned CPU output storage also needs protection until a D2H copy ends.
         retained.append(result)
-        completion = _CudaCompletion(event, self.device, result, retained, error)
+        completion = _CudaCompletion(event, self.device, result, retained, error, timing)
         self._pending.append(completion)
         if error is not None:
             # Keep pending references alive for close(), even after an action

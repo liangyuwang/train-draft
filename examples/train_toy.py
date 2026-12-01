@@ -17,6 +17,8 @@ def main() -> None:
     parser.add_argument("--microbatches", type=int, default=4)
     parser.add_argument("--steps", type=int, default=3)
     parser.add_argument("--trace", help="Write last step host-observed Chrome trace JSON")
+    parser.add_argument("--profile-runtime", action="store_true",
+                        help="Measure host staging/lock waits and CUDA transfer-lane durations")
     args = parser.parse_args()
     if min(args.width, args.depth, args.batch_size, args.microbatches, args.steps) < 1:
         parser.error("All dimensions and counts must be positive")
@@ -28,7 +30,7 @@ def main() -> None:
     store, calls = make_blocks(device=args.device, width=args.width, depth=args.depth,
                                residency=args.residency, dtype=args.dtype,
                                activation_policy=args.activation_policy)
-    with TorchBackend(args.device) as backend:
+    with TorchBackend(args.device, profile=args.profile_runtime) as backend:
         engine = TrainingEngine(store, calls, Executor(backend),
                                 config=EngineConfig(max_grad_norm=1.0))
         for step in range(args.steps):

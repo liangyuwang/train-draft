@@ -229,8 +229,9 @@ class TaskGraph:
 
         Launch ordering remains separate: it cannot supply task values or turn
         a launch-only cohort into an implicit completion barrier. A scheduling
-        policy makes physical lane FIFO and capacity gates explicit so global
-        certification sees dependencies that the device and executor impose.
+        policy makes CUDA/CPU_COMM lane FIFO and capacity gates explicit so
+        global certification sees dependencies that the backend and executor
+        impose. Ordinary CPU tasks share a bounded worker pool, not one FIFO.
         """
         return dict(self.execution_plan().dependencies)
 
@@ -253,10 +254,14 @@ class TaskGraph:
         previous_lane: dict[Lane, str] = {}
         for key in order:
             task = self.tasks[key]
-            previous = previous_lane.get(task.lane)
-            if previous is not None:
-                result[key] = tuple(dict.fromkeys((*result[key], previous)))
-            previous_lane[task.lane] = key
+            # CPU workers can run independent tasks concurrently. Data/lease
+            # dependencies remain explicit; admission waves below still bound
+            # outstanding work. CUDA streams and CPU collectives retain FIFO.
+            if task.lane is not Lane.CPU:
+                previous = previous_lane.get(task.lane)
+                if previous is not None:
+                    result[key] = tuple(dict.fromkeys((*result[key], previous)))
+                previous_lane[task.lane] = key
             for resource, amount in task.resources.items():
                 if resource not in policy.capacities:
                     raise ValueError(f"No scheduling capacity configured for {resource!r}")
