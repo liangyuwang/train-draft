@@ -743,6 +743,9 @@ class TrainingEngine:
             self.parameter_groups, version, prefix=prefix, communication_orders=communication_orders, dynamic_step=dynamic_step,
         ).build(graph, begin_id=lowerer.begin_id, last_backward=lowerer.last_backward,
                 reader_releases=lowerer.reader_releases,
+                # Retire all local backward records, including parameterless
+                # blocks and retained caches, before GPU offload scratch exists.
+                optimizer_dependencies=lowerer.cleanup,
                 # Disjoint parameter views may share one PyTorch version
                 # counter through a resident arena. Finish all retained graphs
                 # before any publication mutates such storage.

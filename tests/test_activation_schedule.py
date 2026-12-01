@@ -124,14 +124,16 @@ class ActivationScheduleTests(unittest.TestCase):
             reader = f"step0/mb{microbatch}/b0/release"
             self.assertIn(reader, ancestors(graph, "step0/optimizer/stage0.b/apply"))
             self.assertIn(reader, ancestors(graph, "step0/publish/stage0.b/load"))
-        self.assertNotIn("step0/mb2/b0/release", ancestors(graph, "step0/optimizer/stage0.b/compute"))
+        # CPU-offloaded state now also waits for phase retirement before its
+        # temporary device storage can exist, even for candidate computation.
+        self.assertIn("step0/mb2/b0/release", ancestors(graph, "step0/optimizer/stage0.b/compute"))
 
     def test_cpu_resident_publication_waits_for_concurrent_recompute_readers(self):
         engine = build_engine(residency=Residency.RESIDENT, policies=("recompute",) * 3,
                               config=EngineConfig(prefetch_depth=1, check_finite=False))
         graph = compile_engine(engine).graph
         self.assertIn("step0/mb2/b0/release", ancestors(graph, "step0/publish/stage0.b/load"))
-        self.assertNotIn("step0/mb2/b0/release", ancestors(graph, "step0/optimizer/stage0.b/compute"))
+        self.assertIn("step0/mb2/b0/release", ancestors(graph, "step0/optimizer/stage0.b/compute"))
 
     def test_pp_retain_and_recompute_certify_with_single_prefetch_slot(self):
         for stages, microbatches in ((1, 3), (2, 1), (2, 5), (4, 1), (4, 5)):

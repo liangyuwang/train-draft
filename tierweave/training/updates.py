@@ -126,6 +126,8 @@ class UpdateGraphBuilder:
     Local statistics are partitioned by final block contribution and reduction
     bucket, so each partition can run as soon as its own reduction completes.
     GPU statistics use the optimizer lane independently of backward compute.
+    CPU-resident optimizer states enter their bounded GPU update pipeline only
+    after the local forward/backward phase and its temporary readers retire.
     """
 
     def __init__(
@@ -213,12 +215,21 @@ class UpdateGraphBuilder:
         self, graph: TaskGraph, *, begin_id: str, last_backward: Mapping[str, str],
         reader_releases: Mapping[str, Sequence[str]],
         commit_dependencies: Sequence[str] = (), reduction_dependencies: Sequence[str] = (),
+        optimizer_dependencies: Sequence[str] = (),
     ) -> UpdateGraphPlan:
-        """Append a validated update subgraph; do not mutate ``graph`` on failure."""
+        """Append a validated update subgraph; do not mutate ``graph`` on failure.
+
+        ``optimizer_dependencies`` supplies local phase retirement tasks, also
+        covering parameterless blocks and their saved activations. The builder
+        additionally waits for every final gradient contribution and old reader
+        before staging CPU-offloaded optimizer state. This is a local memory
+        lifetime boundary, not an added distributed collective.
+        """
         commit_dependencies = _task_ids(commit_dependencies, "Commit dependencies")
         reduction_dependencies = _task_ids(reduction_dependencies, "Reduction dependencies")
+        optimizer_dependencies = _task_ids(optimizer_dependencies, "Optimizer dependencies")
         releases: dict[str, tuple[str, ...]] = {}
-        external = [begin_id, *commit_dependencies, *reduction_dependencies]
+        external = [begin_id, *commit_dependencies, *reduction_dependencies, *optimizer_dependencies]
         for key in self.keys:
             if key not in last_backward or key not in reader_releases:
                 raise ValueError(f"Missing last-use metadata for {key}")
@@ -356,6 +367,13 @@ class UpdateGraphBuilder:
 
             acceptance_id = add("accept_gradients", Lane.CPU, accept, (host_stats,))
 
+        optimizer_phase: str | None = None
+        if any(bucket.owner_rank == self.store.rank and bucket.optimizer_state_residency == "cpu"
+               for bucket in self.buckets):
+            optimizer_phase = add("optimizer_phase_ready", Lane.CPU, lambda ctx: None,
+                (begin_id, *optimizer_dependencies, *(last_backward[key] for key in self.keys),
+                 *(task for readers in releases.values() for task in readers), *commit_dependencies))
+
         commits: list[str] = []
         for position, bucket in enumerate(self.buckets):
             key = bucket.id
@@ -366,6 +384,9 @@ class UpdateGraphBuilder:
                 (commits[position - self.settings.optimizer_window],)
                 if position >= self.settings.optimizer_window else (begin_id,)
             )
+            if (bucket.owner_rank == self.store.rank and bucket.optimizer_state_residency == "cpu"
+                    and optimizer_phase is not None):
+                slot_deps = (*slot_deps, optimizer_phase)
             update_deps: tuple[str, ...] = slot_deps
             component_update = (bucket.master_weight_residency == "device"
                                 or bucket.optimizer_state_residency == "device")

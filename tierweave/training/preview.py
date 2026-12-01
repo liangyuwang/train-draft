@@ -29,7 +29,7 @@ from ..runtime.weights import DEFAULT_MAX_PINNED_BYTES, Residency
 from .engine import EngineConfig, Microbatch, PipelineConfig, TrainingEngine
 from .optim import OptimizerConfig
 from .state import ParameterSpec
-from .buffers import buffer_slot_bytes
+from .buffers import TEMPORARY_DEVICE_SLOT_GROUPS, buffer_slot_bytes
 from .precision import resolve_invocation_precision
 
 
@@ -505,17 +505,33 @@ def _resource_metadata(
         "retained_memory": dict(retained_memory),
         "pinned_staging_budget_bytes": store.pool.capacity_bytes,
         "compiler_required_staging_bytes": required_staging_bytes,
+        # Reserved bytes describe admission capacity. Only persistent groups
+        # hold tensors before execution; update groups allocate on each lease.
         "reserved_device_transfer_slot_bytes": buffer_slot_bytes(slot_layouts[1]),
+        "preallocated_device_transfer_slot_bytes": buffer_slot_bytes({
+            name: layout for name, layout in slot_layouts[1].items()
+            if name not in TEMPORARY_DEVICE_SLOT_GROUPS
+        }),
+        "temporary_device_transfer_slot_capacity_bytes": buffer_slot_bytes({
+            name: layout for name, layout in slot_layouts[1].items()
+            if name in TEMPORARY_DEVICE_SLOT_GROUPS
+        }),
         "transfer_slots": {
-            location: {name: {"count": count, "element_capacity_by_dtype": capacities}
+            location: {name: {
+                "count": count, "element_capacity_by_dtype": capacities,
+                "allocation": ("lease_scoped" if location == "device"
+                               and name in TEMPORARY_DEVICE_SLOT_GROUPS else "preallocated"),
+            }
                        for name, (capacities, count) in layouts.items()}
             for location, layouts in zip(("host", "device"), slot_layouts)
         },
-        "staging_requirement_scope": "preallocated reusable transfer slot capacity; not total peak memory",
+        "staging_requirement_scope": "bounded transfer slot capacity; temporary device update slots are lease-scoped, not preallocated; not total peak memory",
         "copy_policy": {
             "gradient_bucket_pack": "none at reduction; device gradients are bucket views, CPU gradients accumulate into shared bucket views",
             "cpu_gradient_d2h": "produced compute dtype or FP32; bounded receives retire after CPU FP32 accumulation",
             "optimizer_units": "original shapes and per-parameter optimizer settings",
+            "offloaded_optimizer_state_h2d": "after local backward completion; bounded owner-only bucket pipeline",
+            "optimizer_device_scratch": "allocate on lease; release after completed device consumers and transfers",
             "device_master_backing_d2h": "device-master owners refresh CPU backing before publication",
             "owner_publication_d2h": "omitted; owner CPU backing is authoritative",
             "replica_publication_d2h": "device-gradient path only; CPU-gradient buckets publish CPU backing directly",
@@ -527,6 +543,7 @@ def _resource_metadata(
             "input_target_staging": None,
             "parameter_transfer_temporaries": None,
             "recomputation_workspace": None,
+            "optimizer_workspace": None,
             "collective_workspace": None,
             "allocator_overhead": None,
             "peak_total_compute_memory": None,

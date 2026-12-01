@@ -26,11 +26,17 @@ class HostBatch:
                 if not slot.active or slot.generation != self.generation:
                     raise RuntimeError("Stale buffer-slot lease")
                 slot.active = False
+                if not slot.persistent:
+                    self.pool.allocated_bytes -= sum(
+                        tensor.numel() * tensor.element_size() for tensor in slot.tensors.values()
+                    )
+                    slot.tensors.clear()
             self.tensors.clear()
             self.pool.used_bytes -= self.nbytes
             self.pool.active_leases -= 1
             if self.slot_group is None:
                 self.pool._dynamic_used_bytes -= self.nbytes
+                self.pool.allocated_bytes -= self.nbytes
             self.released = True
 
 
@@ -38,6 +44,7 @@ class HostBatch:
 class _BufferSlot:
     tensors: dict[str, Any]
     capacities: dict[str, int]
+    persistent: bool = True
     active: bool = False
     generation: int = 0
 
@@ -62,19 +69,28 @@ class PinnedPool:
         self._dynamic_used_bytes = 0
         self.peak_bytes = 0
         self.reserved_bytes = 0
+        # Reserved capacity is an admission budget, not necessarily allocated
+        # tensor storage. Lease-scoped groups allocate only while in use.
+        self.allocated_bytes = 0
         self._slots: dict[str, list[_BufferSlot]] = {}
         self.lock = RLock()
 
-    def prepare(self, group: str, capacities: Mapping[str, int], count: int) -> None:
-        """Allocate reusable typed slots at an idle initialization boundary.
+    def prepare(
+        self, group: str, capacities: Mapping[str, int], count: int, *, persistent: bool = True,
+    ) -> None:
+        """Configure bounded typed slots at an idle initialization boundary.
 
-        Capacities are element counts by dtype. Allocated capacity is distinct
-        from active leases: an idle prewarmed pool is drained.
+        Persistent slots are preallocated. Lease-scoped slots reserve only an
+        admission budget here, allocate the requested elements on acquisition,
+        and return tensor storage to the allocator on release. Allocator caches
+        may retain freed memory for reuse; no device cache flush is required.
         """
         import torch
 
         if not group or isinstance(count, bool) or not isinstance(count, int) or count < 1:
             raise ValueError("Buffer groups need a name and a positive slot count")
+        if not isinstance(persistent, bool):
+            raise TypeError("Buffer persistence must be a bool")
         if any(isinstance(size, bool) or not isinstance(size, int) or size < 0 for size in capacities.values()):
             raise ValueError("Buffer capacities must be nonnegative element counts")
         capacities = {name: size for name, size in capacities.items() if size}
@@ -83,21 +99,25 @@ class PinnedPool:
                 raise RuntimeError("Configure buffer slots only at a drained boundary")
             if group in self._slots:
                 slots = self._slots[group]
-                if len(slots) != count or any(slot.capacities != capacities for slot in slots):
+                if len(slots) != count or any(
+                    slot.capacities != capacities or slot.persistent != persistent for slot in slots
+                ):
                     raise ValueError("Buffer slots are already configured with a different layout")
                 return
             size = sum(torch.empty((), dtype=getattr(torch, name)).element_size() * n
                        for name, n in capacities.items()) * count
             if self.reserved_bytes + size > self.capacity_bytes:
-                raise MemoryError("Preallocated buffer slots exceed the configured byte budget")
+                raise MemoryError("Configured buffer slots exceed the byte budget")
             slots = []
             for _ in range(count):
-                tensors = {name: torch.empty(n, dtype=getattr(torch, name), device=self.device,
-                                            pin_memory=self.pin)
-                           for name, n in capacities.items()}
-                slots.append(_BufferSlot(tensors, dict(capacities)))
+                tensors = ({name: torch.empty(n, dtype=getattr(torch, name), device=self.device,
+                                             pin_memory=self.pin)
+                            for name, n in capacities.items()} if persistent else {})
+                slots.append(_BufferSlot(tensors, dict(capacities), persistent=persistent))
             self._slots[group] = slots
             self.reserved_bytes += size
+            if persistent:
+                self.allocated_bytes += size
 
     def allocate(
         self, templates: Mapping[str, Any], *, copy: bool = False, group: str | None = None,
@@ -130,6 +150,13 @@ class PinnedPool:
                         break
                 if slot is None:
                     raise MemoryError(f"No free compatible buffer slot in {group!r}; wait for retirement")
+            # Keep newly allocated storage local until all views/copies succeed,
+            # so a failed acquisition cannot consume a slot or retain tensors.
+            storage = slot.tensors if slot is not None else {}
+            if slot is not None and not slot.persistent:
+                storage = {name: torch.empty(n, dtype=getattr(torch, name), device=self.device,
+                                             pin_memory=self.pin)
+                           for name, n in required.items() if n}
             offsets: dict[str, int] = {}
             for name, template in templates.items():
                 if copy and str(self.device) == "cpu" and template.device.type != "cpu":
@@ -141,17 +168,25 @@ class PinnedPool:
                 else:
                     dtype = str(template.dtype).removeprefix("torch.")
                     offset = offsets.get(dtype, 0)
-                    buffers[name] = slot.tensors[dtype].narrow(0, offset, template.numel()).view(template.shape)
+                    if dtype not in storage:
+                        # Empty payload fields still have typed zero-size views.
+                        storage[dtype] = torch.empty(0, dtype=template.dtype, device=self.device,
+                                                     pin_memory=self.pin)
+                    buffers[name] = storage[dtype].narrow(0, offset, template.numel()).view(template.shape)
                     offsets[dtype] = offset + template.numel()
                 if copy:
                     buffers[name].copy_(template)
             if slot is not None:
+                if not slot.persistent:
+                    slot.tensors = storage
+                    self.allocated_bytes += size
                 slot.active = True
                 slot.generation += 1
             self.used_bytes += size
             self.active_leases += 1
             if group is None:
                 self._dynamic_used_bytes += size
+                self.allocated_bytes += size
             self.peak_bytes = max(self.peak_bytes, self.used_bytes)
             return HostBatch(buffers, size, self, slot_group=group, slot_index=slot_index,
                              generation=slot.generation if slot is not None else 0)

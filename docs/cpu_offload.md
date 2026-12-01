@@ -10,13 +10,32 @@ tensor allocation. Four component names select CPU placement; the old
 | `master_grad` | Compatibility alias for `grad`, not a second independently placed gradient buffer. |
 | `weight` | Compute-precision weights, streamed from CPU backing when selected. |
 | `grad` | CPU FP32 gradient accumulation, with backward contributions transferred through bounded receive slots; otherwise device accumulation. |
-| `optim_state` | Authoritative FP32 optimizer state on its owner's CPU; otherwise on its device. |
+| `optim_state` | Authoritative FP32 optimizer state on its owner's CPU, with bounded GPU scratch only during its optimizer phase; otherwise authoritative state stays on its device. |
 
 A list is the complete requested selection, not an addition to implicit
 offloading. `weight` requires `master_weight`; streaming compute weights with
 device-only authoritative master placement raises `ValueError`. Master weights
 and optimizer state otherwise choose CPU/device independently and retain their
 existing owner sharding.
+
+Selecting `optim_state` also sets the GPU temporary-storage lifetime: owner
+state transfers wait for local forward/backward completion, including final
+gradient accumulation and all shared uses. The engine registers device update
+slot capacities without allocating those slots during initialization. Each
+bucket leases only the typed storage it needs for the update, and releases it
+after its device consumers and D2H complete. Different owned buckets retain the
+H2D--Muon--D2H pipeline within `optimizer_window`; no nonowner repeats the Muon
+calculation. CPU state placement does not require prefetching that state during
+backward or holding an idle GPU copy throughout the step.
+
+Host pinned staging and weight-transfer buffers keep their existing policies.
+Authoritative components configured on GPU remain persistent. Device update
+scratch is separate from both: this also applies to mixed component packets so
+a device-resident master does not force offloaded state packets to be prewarmed.
+Returning scratch to the allocator permits reuse by subsequent phases; CUDA
+allocator-reserved bytes may remain cached and are not a promise of live tensor
+storage. Preview distinguishes preallocated device bytes from admitted temporary
+capacity. Optimizer kernel workspaces still require additional memory.
 
 Use `grad` alone to request CPU FP32 accumulation. Old lists containing both
 `grad` and `master_grad` still work. A typed policy or registry candidate may

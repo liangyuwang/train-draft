@@ -106,6 +106,7 @@ flowchart LR
     C --> G[Last gradient contribution]
     G --> D[Reduce to owner]
     D --> N[Global finite check and optional clipping]
+    B[Local backward phase complete] --> S
     S[CPU state stage and H2D] --> O[GPU optimizer]
     D --> O
     N -->|When clipping| O
@@ -134,12 +135,30 @@ Receive-window reuse similarly waits for activation and weight-lease retirement.
 Prefetch depth and optimizer windows bound concurrency, and the host staging
 pool enforces a byte limit. They are scheduling constraints rather than a claim
 that all communication is hidden: achievable overlap depends on link bandwidth,
-kernel duration, device resources and the selected placement. With clipping,
-optimizer compute waits for the global norm. Without clipping, the default
-CPU-authoritative path may compute speculative GPU candidates; authoritative
-commits still wait for finite acceptance, reader retirement and the step's
-commit dependencies. Device-master/state component updates wait for acceptance
-before preparing their inputs.
+kernel duration, device resources and the selected placement. When optimizer
+state is offloaded, its GPU staging starts only after the local backward phase,
+including the final shared-parameter contributions and CPU accumulation tasks.
+Device optimizer scratch slots are capacity declarations at initialization;
+they allocate on lease and release storage after their device consumers and DMA
+complete. The state remains owner-sharded and Muon runs once per complete owned
+parameter. Different buckets still pipeline state H2D, Muon computation and
+direction/new-state D2H within the configured update/publication window.
+
+With clipping, optimizer compute additionally waits for the global norm.
+Without clipping, the default CPU-authoritative path may compute speculative
+GPU candidates after its local phase gate; authoritative commits still wait for
+finite acceptance, reader retirement and the step's commit dependencies.
+Device-master/state component updates wait for acceptance before preparing
+their inputs. Device-resident authoritative state remains resident; temporary
+component packets are separately allocated on lease. These gates preserve the
+existing PP/replica communication order and add no new collective.
+
+The default two-bucket optimizer window exposes pairwise overlap. Three distinct
+buckets simultaneously performing H2D, computation and D2H require at least
+three in-flight bucket slots under the current whole-update/publication gate.
+Larger windows admit more temporary storage. A released device slot no longer
+holds its tensor allocation, although the CUDA allocator may cache that memory
+for subsequent work; no `empty_cache()` is required between phases.
 
 Every microbatch uses the same parameter version for that step. Publication
 waits for the necessary old-version readers even on nonowner replicas. The final

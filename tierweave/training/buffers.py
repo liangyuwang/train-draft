@@ -6,6 +6,14 @@ from typing import Mapping, Sequence
 from ..core.layout import BucketLayout
 
 
+# Optimizer scratch is scoped to completed transfer leases, not the lifetime
+# of the engine. Authoritative device-resident master/state is separate.
+TEMPORARY_DEVICE_SLOT_GROUPS = frozenset({
+    "optimizer_in", "optimizer_out", "component_in", "component_out",
+    "cpu_muon_in", "cpu_muon_out",
+})
+
+
 def buffer_slot_layouts(
     parameters: Mapping[str, tuple[int, str, str, tuple[str, ...]]],
     buckets: Sequence[BucketLayout], rank: int, prefetch_depth: int, optimizer_window: int,
