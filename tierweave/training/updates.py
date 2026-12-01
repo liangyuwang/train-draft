@@ -92,6 +92,7 @@ def describe_local_buckets(
             key, (key,), parameter_groups.get(key, "world"), 0,
             entry.spec.owner_rank, entry.spec.dtype, entry.spec.residency.value, size,
             (ParameterRegion(key, 0, size, shape),),
+            gradient_residency=getattr(entry.spec, "gradient_residency", "device"),
         ))
     return tuple(result)
 
@@ -144,6 +145,8 @@ class UpdateGraphBuilder:
         self.prefix = prefix
         self.buckets = describe_local_buckets(store, self.keys, self.parameter_groups)
         layout = getattr(store, "layout_plan", None)
+        self.host_statistics = any(bucket.gradient_residency == "cpu" for bucket in (
+            layout.buckets if layout is not None else self.buckets))
         self.bucket_order = layout.bucket_ids if layout is not None else self.parameter_order
         index = {key: position for position, key in enumerate(self.bucket_order)}
         required = [token for bucket in self.buckets
@@ -224,46 +227,26 @@ class UpdateGraphBuilder:
             def reduce(ctx: TaskContext, bucket: BucketLayout = bucket) -> Any:
                 gradient = self.store.bucket_gradient(bucket.id)
                 if self.communicator is not None:
+                    if bucket.gradient_residency == "cpu":
+                        return self.communicator.host_reduce(ctx, bucket.id, gradient)
                     return self.communicator.reduce_to_owner(
                         ctx, gradient, group=bucket.group, owner=bucket.owner_rank,
                     )
                 return gradient
 
             order = self.orders[f"reduce/{key}"]
-            reductions[key] = add(f"reduce/{key}", Lane.COMM, reduce,
+            cpu = bucket.gradient_residency == "cpu"
+            reductions[key] = add(f"reduce/{key}", Lane.CPU_COMM if cpu else Lane.COMM, reduce,
                                   (*(last_backward[member] for member in bucket.keys),
                                    *reduction_dependencies), order=order)
             if self.communicator is not None:
                 manifest.append(CommunicationCall(order, bucket.group, "reduce",
-                    (bucket.numel,), "float32", root=bucket.owner_rank))
+                    (bucket.numel,), "float32", root=bucket.owner_rank, domain="cpu" if cpu else "device"))
 
         norm_id: str | None = None
         acceptance_id: str | None = None
         if self.settings.check_finite or self.settings.max_grad_norm is not None:
-            def statistics(ctx: TaskContext) -> Any:
-                import torch
-
-                values = torch.zeros(2, dtype=torch.float64, device=self.store.device)
-                for key in self.keys:
-                    entry = self.store.entries[key]
-                    if entry.spec.owner_rank == self.store.rank:
-                        values[0].add_(torch.linalg.vector_norm(entry.gradient, dtype=torch.float64).square())
-                        values[1].add_((~torch.isfinite(entry.gradient)).any().to(torch.float64))
-                return values
-
-            stats = add("gradient_statistics", Lane.COMPUTE, statistics,
-                        (begin_id, *reductions.values(), *reduction_dependencies))
-
-            def reduce_statistics(ctx: TaskContext) -> Any:
-                value = ctx.get(stats)
-                return self.communicator.all_reduce(ctx, value) if self.communicator else value
-
-            norm_id = add("global_statistics", Lane.COMM, reduce_statistics, (stats,),
-                          order=self.orders["statistics"])
-            if self.communicator is not None:
-                manifest.append(CommunicationCall(self.orders["statistics"], "world", "all_reduce_sum", (2,), "float64"))
-
-            def copy_statistics(ctx: TaskContext, source: str = norm_id) -> Any:
+            def copy_statistics(ctx: TaskContext, source: str) -> Any:
                 import torch
 
                 host = torch.empty(2, dtype=torch.float64, pin_memory=self.store.device.type == "cuda")
@@ -271,12 +254,67 @@ class UpdateGraphBuilder:
                 ctx.retain(host)
                 return host
 
-            host_stats = add("statistics_host", Lane.D2H, copy_statistics, (norm_id,))
+            def statistics(ctx: TaskContext) -> Any:
+                import torch
 
-            def accept(ctx: TaskContext) -> None:
+                values = torch.zeros(2, dtype=torch.float64, device=self.store.device)
+                for key in self.keys:
+                    entry = self.store.entries[key]
+                    if entry.spec.owner_rank == self.store.rank and (
+                            not self.host_statistics or entry.spec.gradient_residency != "cpu"):
+                        values[0].add_(torch.linalg.vector_norm(entry.gradient, dtype=torch.float64).square())
+                        values[1].add_((~torch.isfinite(entry.gradient)).any().to(torch.float64))
+                return values
+
+            device_statistics_needed = not self.host_statistics or any(
+                entry.spec.owner_rank == self.store.rank and entry.spec.gradient_residency != "cpu"
+                for entry in self.store.entries.values())
+            stats = (add("gradient_statistics", Lane.COMPUTE, statistics,
+                         (begin_id, *reductions.values(), *reduction_dependencies))
+                     if device_statistics_needed else None)
+
+            if self.host_statistics:
+                device_stats = (add("device_statistics_host", Lane.D2H,
+                                    lambda ctx, source=stats: copy_statistics(ctx, source), (stats,))
+                                if stats is not None else None)
+
+                def cpu_statistics(ctx: TaskContext) -> Any:
+                    import torch
+
+                    values = ctx.get(device_stats) if device_stats is not None else torch.zeros(2, dtype=torch.float64)
+                    for key in self.keys:
+                        entry = self.store.entries[key]
+                        if entry.spec.owner_rank == self.store.rank and entry.spec.gradient_residency == "cpu":
+                            values[0].add_(torch.linalg.vector_norm(entry.gradient, dtype=torch.float64).square())
+                            values[1].add_((~torch.isfinite(entry.gradient)).any().to(torch.float64))
+                    return values
+
+                stats = add("cpu_gradient_statistics", Lane.CPU, cpu_statistics,
+                            (begin_id, *((device_stats,) if device_stats is not None else ()),
+                             *reductions.values(), *reduction_dependencies))
+
+            def reduce_statistics(ctx: TaskContext) -> Any:
+                value = ctx.get(stats)
+                if self.host_statistics and self.communicator is not None:
+                    return self.communicator.cpu_all_reduce(ctx, value)
+                return self.communicator.all_reduce(ctx, value) if self.communicator else value
+
+            norm_id = add("global_statistics", Lane.CPU_COMM if self.host_statistics else Lane.COMM,
+                          reduce_statistics, (stats,),
+                          order=self.orders["statistics"])
+            if self.communicator is not None:
+                manifest.append(CommunicationCall(self.orders["statistics"], "world", "all_reduce_sum", (2,), "float64",
+                                                  domain="cpu" if self.host_statistics else "device"))
+
+            host_stats = norm_id if self.host_statistics else add("statistics_host", Lane.D2H,
+                lambda ctx, source=norm_id: copy_statistics(ctx, source), (norm_id,))
+
+            def accept(ctx: TaskContext) -> float:
                 norm_square, bad = ctx.get(host_stats).tolist()
                 if bad or not math.isfinite(norm_square):
                     raise FloatingPointError("Nonfinite global gradients; no CPU master update was committed")
+                return (min(1.0, self.settings.max_grad_norm / (math.sqrt(norm_square) + 1e-12))
+                        if self.settings.max_grad_norm is not None else 1.0)
 
             acceptance_id = add("accept_gradients", Lane.CPU, accept, (host_stats,))
 
@@ -291,6 +329,69 @@ class UpdateGraphBuilder:
                 if position >= self.settings.optimizer_window else (begin_id,)
             )
             update_deps: tuple[str, ...] = slot_deps
+            if bucket.gradient_residency == "cpu":
+                if bucket.owner_rank == self.store.rank:
+                    prepare_deps = (*slot_deps, reductions[key],
+                                    *((acceptance_id,) if acceptance_id is not None else ()))
+
+                    def prepare_cpu(ctx: TaskContext, key: str = key) -> Any:
+                        coefficient = ctx.get(acceptance_id) if acceptance_id is not None else 1.0
+                        return self.store.prepare_cpu_update(key, coefficient)
+
+                    prepared = add(f"optimizer/{key}/cpu_prepare", Lane.CPU, prepare_cpu, prepare_deps)
+                    source = prepared
+                    has_muon = any(self.store.entries[member].spec.optimizer.kind == "muon" for member in bucket.keys)
+                    if has_muon:
+                        loaded = add(f"optimizer/{key}/muon_load", Lane.H2D,
+                            lambda ctx, src=prepared: self.store.load_cpu_muon(ctx.get(src), ctx), (prepared,))
+                        computed = add(f"optimizer/{key}/muon_compute", Lane.OPTIMIZER,
+                            lambda ctx, src=loaded: self.store.compute_cpu_muon(ctx.get(src), ctx), (loaded,))
+                        copied = add(f"optimizer/{key}/muon_copy", Lane.D2H,
+                            lambda ctx, src=computed: self.store.copy_cpu_muon(ctx.get(src), ctx), (computed,))
+                        retired = add(f"optimizer/{key}/muon_retire", Lane.CPU,
+                            lambda ctx, src=copied: self.store.retire_cpu_muon(ctx.get(src)), (copied,), priority=20)
+                        cleanup.append(retired)
+                        source = copied
+                        retire_deps = (retired,)
+                    else:
+                        retire_deps = ()
+                    applied = add(f"optimizer/{key}/cpu_apply", Lane.CPU,
+                        lambda ctx, src=source: self.store.apply_cpu_update(ctx.get(src)),
+                        (source, *retire_deps, *bucket_releases, *commit_dependencies))
+                    update_deps = (applied,)
+                elif acceptance_id is not None:
+                    update_deps = (*slot_deps, acceptance_id)
+
+                def publish_cpu(ctx: TaskContext, key: str = key) -> Any:
+                    tensor = self.store.bucket_backing(key)
+                    prepare = lambda: self.store.prepare_cpu_publication(key, self.version + 1)
+                    if self.communicator is None:
+                        prepare()
+                    else:
+                        self.communicator.host_broadcast(ctx, key, tensor, prepare=prepare)
+                    return tensor
+
+                order = self.orders[f"publish/{key}"]
+                published = add(f"publish/{key}/cpu_broadcast", Lane.CPU_COMM, publish_cpu,
+                    (*update_deps, reductions[key], *bucket_releases, *commit_dependencies), order=order)
+                publications[key] = published
+                if self.communicator is not None:
+                    manifest.append(CommunicationCall(order, bucket.group, "broadcast", (bucket.numel,), bucket.dtype,
+                                                      root=bucket.owner_rank, domain="cpu"))
+                if bucket.residency == Residency.RESIDENT.value:
+                    staged = add(f"publish/{key}/cpu_stage", Lane.CPU,
+                        lambda ctx, key=key: self.store.stage_cpu_publication(key, self.version + 1), (published,))
+                    loaded = add(f"publish/{key}/cpu_load", Lane.H2D,
+                        lambda ctx, src=staged: self.store.load_cpu_publication(ctx.get(src), ctx), (staged,))
+                    retired = add(f"publish/{key}/cpu_release", Lane.CPU,
+                        lambda ctx, src=staged: ctx.get(src).release(), (staged, loaded), priority=20)
+                    cleanup.append(retired)
+                    publication_deps = (loaded, retired)
+                else:
+                    publication_deps = (published,)
+                commits.append(add(f"publish/{key}/commit", Lane.CPU,
+                    lambda ctx, key=key: self.store.commit_cpu_publication(key, self.version + 1), publication_deps))
+                continue
             if bucket.owner_rank == self.store.rank:
                 staged = add(f"optimizer/{key}/stage", Lane.CPU,
                              lambda ctx, key=key: self.store.stage_optimizer_bucket(key), slot_deps)
@@ -302,16 +403,17 @@ class UpdateGraphBuilder:
                 cleanup.append(input_release)
                 gpu_deps = [loaded, reductions[key]]
                 if self.settings.max_grad_norm is not None and norm_id is not None:
-                    gpu_deps.append(norm_id)
+                    gpu_deps.append(acceptance_id if self.host_statistics else norm_id)
 
                 def compute(ctx: TaskContext, key: str = key, source: str = loaded) -> Any:
                     if self.settings.max_grad_norm is not None:
                         import torch
 
-                        coefficient = (
+                        coefficient = ctx.get(acceptance_id) if self.host_statistics else (
                             self.settings.max_grad_norm / (ctx.get(norm_id)[0].sqrt() + 1e-12)
                         ).clamp(max=1)
-                        self.store.bucket_gradient(key).mul_(coefficient.to(torch.float32))
+                        self.store.bucket_gradient(key).mul_(
+                            coefficient if self.host_statistics else coefficient.to(torch.float32))
                     return self.store.compute_bucket_update(key, ctx.get(source), ctx)
 
                 computed = add(f"optimizer/{key}/compute", Lane.OPTIMIZER, compute, gpu_deps)

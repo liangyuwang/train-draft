@@ -1,4 +1,4 @@
-"""One deterministic communication order for PP, owner updates and publication.
+"""Deterministic communication identities for PP and host/device owner updates.
 
 Only metadata is used here. No tensor runtime, process group or clock is read.
 The planner expands the same logical PP graph for every data/expert lane, adds
@@ -35,7 +35,8 @@ class JointCommunicationPlan:
     # Original PP ordinal -> ordinal in the combined schedule.
     pp_orders: Mapping[int, int]
     # Tokens accepted by UpdateGraphBuilder, plus the final "commit" fence.
-    # Singleton publications retain reserved slots but emit no collective.
+    # Device singleton publications retain reserved slots without a collective;
+    # CPU publications retain their logical call even when its transport is a no-op.
     update_orders: Mapping[str, int]
     manifests: Mapping[int, tuple[CommunicationCall, ...]]
     global_dependencies: Mapping[str, tuple[str, ...]]
@@ -95,6 +96,7 @@ def plan_joint_communication(
     *, microbatches: int,
     parameter_order: Sequence[str],
     statistics: bool = True,
+    host_statistics: bool = False,
     buckets: Sequence[BucketLayout] | None = None,
     block_plans: Mapping[int, Sequence[BlockPlan]] | None = None,
 ) -> JointCommunicationPlan:
@@ -114,8 +116,9 @@ def plan_joint_communication(
     held waiting for a later slot's publication. The final commit collective
     follows all publications and all old-version PP calls. Its actual local
     task must additionally depend on CPU commits and buffer retirement.
-    A singleton parameter group publishes locally; its publication token stays
-    reserved for deterministic window ordering but has no broadcast manifest.
+    A singleton device-gradient group publishes locally without a broadcast
+    manifest. CPU buckets retain a logical publication call even for singleton
+    groups; their backend skips the singleton data transfer.
 
     The input pipeline must be built with ``synchronize_step=False``. The
     integrated optimizer statistics and final commit fence replace that fence.
@@ -124,8 +127,8 @@ def plan_joint_communication(
     split a fused kernel or introduce inferred communication calls.
     """
     _integer(microbatches, "microbatches", positive=True)
-    if not isinstance(statistics, bool):
-        raise TypeError("statistics must be a bool")
+    if not isinstance(statistics, bool) or not isinstance(host_statistics, bool):
+        raise TypeError("statistics and host_statistics must be bools")
     blocks = None if block_plans is None else normalize_block_plans(mesh, block_plans)
     registry = {placement.key: placement for placement in placements}
     if len(registry) != len(placements):
@@ -155,6 +158,7 @@ def plan_joint_communication(
             or len({bucket.id for bucket in buckets}) != len(buckets)
             or tuple(key for bucket in buckets for key in bucket.keys) != parameter_order):
         raise ValueError("Buckets must cover the global parameter order exactly once")
+    host_statistics = host_statistics or any(bucket.gradient_residency == "cpu" for bucket in buckets)
     for bucket in buckets:
         for region in bucket.regions:
             placement = registry[region.key]
@@ -295,19 +299,21 @@ def plan_joint_communication(
     for bucket in buckets:
         key = bucket.id
         group = groups[bucket.group]
+        domain = "cpu" if bucket.gradient_residency == "cpu" else "device"
         for rank in group.ranks:
             manifests[rank].append(CommunicationCall(
                 update_orders[f"reduce/{key}"], bucket.group, "reduce",
-                (bucket.numel,), "float32", root=bucket.owner_rank,
+                (bucket.numel,), "float32", root=bucket.owner_rank, domain=domain,
             ))
-            if group.size > 1:
+            if group.size > 1 or bucket.gradient_residency == "cpu":
                 manifests[rank].append(CommunicationCall(
                     update_orders[f"publish/{key}"], bucket.group, "broadcast",
-                    (bucket.numel,), bucket.dtype, root=bucket.owner_rank,
+                    (bucket.numel,), bucket.dtype, root=bucket.owner_rank, domain=domain,
                 ))
     for calls in manifests.values():
         if statistics:
-            calls.append(CommunicationCall(update_orders["statistics"], "world", "all_reduce_sum", (2,), "float64"))
+            calls.append(CommunicationCall(update_orders["statistics"], "world", "all_reduce_sum", (2,), "float64",
+                                           domain="cpu" if host_statistics else "device"))
         calls.append(CommunicationCall(update_orders["commit"], "world", "all_reduce_sum", (1,), "float32"))
     frozen_manifests = {rank: tuple(sorted(calls, key=lambda call: call.order)) for rank, calls in manifests.items()}
     validate_manifests(mesh.groups(), frozen_manifests)

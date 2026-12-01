@@ -34,7 +34,7 @@ from .tensors import (
 from .schedules import PipelineScheduleView, ScheduledOperation
 from .fused import FusedOpContract, SchedulingPolicy, ordered_completion_predecessors
 from .layout import (
-    BucketLayout, BucketLayoutPlan, OptimizerShardLayout, ParameterLayoutSpec,
+    BucketHierarchy, BucketLayout, BucketLayoutPlan, OptimizerShardLayout, ParameterLayoutSpec,
     ParameterRegion, PersistentBufferSpec,
 )
 
@@ -66,6 +66,7 @@ __all__ = [
     "SchedulingPolicy",
     "ordered_completion_predecessors",
     "BucketLayout",
+    "BucketHierarchy",
     "BucketLayoutPlan",
     "OptimizerShardLayout",
     "ParameterLayoutSpec",

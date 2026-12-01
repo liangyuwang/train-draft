@@ -43,6 +43,7 @@ class ParameterDescription:
     placement: ParameterPlacement
     residency: Residency = Residency.RESIDENT
     optimizer: OptimizerConfig = field(default_factory=OptimizerConfig)
+    gradient_residency: str = "device"
 
     def __post_init__(self) -> None:
         if not isinstance(self.placement, ParameterPlacement):
@@ -51,6 +52,8 @@ class ParameterDescription:
             raise TypeError("residency must be a Residency value")
         if not isinstance(self.optimizer, OptimizerConfig):
             raise TypeError("optimizer must be an OptimizerConfig")
+        if self.gradient_residency not in {"device", "cpu"}:
+            raise ValueError("gradient_residency must be device or cpu")
         if self.optimizer.kind == "muon" and len(self.placement.shape) < 2:
             raise ValueError("Muon descriptions require complete matrices, as does ParameterStore")
 
@@ -171,7 +174,8 @@ class TrainingDescription:
                 spec = specifications[parameter.placement.key]
                 state_names = (("momentum",) if parameter.optimizer.kind == "muon"
                                else ("first_moment", "second_moment"))
-                if spec.residency != parameter.residency.value or set(spec.state_names) != set(state_names):
+                if (spec.residency != parameter.residency.value or set(spec.state_names) != set(state_names)
+                        or spec.gradient_residency != parameter.gradient_residency):
                     raise ValueError("Bucket layout residency/state names differ from optimizer descriptions")
         # Reuse the real adapter's boundary dtype/shape and registry constraints.
         PipelineConfig(boundaries, placements, gradients)
@@ -306,7 +310,8 @@ def _describe_store(description: TrainingDescription, rank: int, budget: int) ->
         if rank not in groups[placement.group].ranks:
             continue
         spec = ParameterSpec(placement.key, placement.owner_rank, parameter.residency,
-                             parameter.optimizer, placement.dtype)
+                             parameter.optimizer, placement.dtype,
+                             gradient_residency=parameter.gradient_residency)
         backing = _TensorMetadata(placement.shape, placement.dtype)
         fp32 = _TensorMetadata(placement.shape, "float32")
         state_names = ("momentum",) if parameter.optimizer.kind == "muon" else ("first_moment", "second_moment")
@@ -323,6 +328,7 @@ def _describe_store(description: TrainingDescription, rank: int, budget: int) ->
             key, (key,), placements[key].group, placements[key].stage, placements[key].owner_rank,
             placements[key].dtype, entries[key].spec.residency.value, entries[key].backing.numel(),
             (ParameterRegion(key, 0, entries[key].backing.numel(), placements[key].shape),),
+            gradient_residency=entries[key].spec.gradient_residency,
         ) for key in description.parameter_order if key in entries)
     return _StoreMetadata(rank, _DeviceMetadata(description.device_type), _PoolMetadata(budget),
                           MappingProxyType(entries), MappingProxyType({bucket.id: bucket for bucket in buckets}),
@@ -339,15 +345,26 @@ def _resource_metadata(
     states = sum(value.nbytes for entry in store.entries.values() for value in entry.optimizer_state.values())
     resident = sum(entry.backing.nbytes for entry in store.entries.values()
                    if entry.spec.residency is Residency.RESIDENT)
-    gradients = sum(entry.gradient.nbytes for entry in store.entries.values())
+    gradients = sum(entry.gradient.nbytes for entry in store.entries.values()
+                    if entry.spec.gradient_residency == "device")
+    cpu_gradients = sum(entry.gradient.nbytes for entry in store.entries.values()
+                       if entry.spec.gradient_residency == "cpu")
     buffers = () if store.layout_plan is None else store.layout_plan.buffers_for_rank(store.rank)
     if store.layout_plan is not None:
         # Count allocated arena capacities, including any explicitly reserved
         # gaps/tail, rather than only the bytes visible through parameter views.
-        backing, masters, states, resident, gradients = (
+        backing, masters, states, resident = (
             sum(buffer.nbytes for buffer in buffers if buffer.kind == kind)
-            for kind in ("backing", "master", "state", "resident", "gradient")
+            for kind in ("backing", "master", "state", "resident")
         )
+        gradients = sum(buffer.nbytes for buffer in buffers
+                        if buffer.kind == "gradient" and buffer.location == "device")
+        cpu_gradients = sum(buffer.nbytes for buffer in buffers
+                            if buffer.kind == "gradient" and buffer.location == "cpu")
+    shared = tuple(bucket for bucket in store.buckets.values() if bucket.gradient_residency == "cpu")
+    attributed = tuple(bucket for bucket in shared if store.layout_plan is None or
+                       store.layout_plan.hierarchy(bucket.id).representative(store.rank) == store.rank)
+    widths = {"float32": 4, "float16": 2, "bfloat16": 2}
     return {
         "rank": store.rank,
         "compute_device_type": store.device.type,
@@ -360,6 +377,11 @@ def _resource_metadata(
         "cpu_owner_optimizer_state_bytes": states,
         "resident_compute_weight_bytes": resident,
         "compute_gradient_bytes": gradients,
+        "cpu_gradient_visible_bytes": cpu_gradients,
+        "cpu_shared_bucket_bytes_attributed": sum(bucket.numel * (4 + widths[bucket.dtype])
+                                                  for bucket in attributed),
+        "cpu_shared_gradient_bytes_attributed": sum(bucket.numel * 4 for bucket in attributed),
+        "cpu_shared_storage_accounting": "counted once per host at each bucket's local representative; rank views alias this storage",
         "known_persistent_compute_bytes": resident + gradients,
         "retained_memory": dict(retained_memory),
         "pinned_staging_budget_bytes": store.pool.capacity_bytes,
@@ -372,10 +394,11 @@ def _resource_metadata(
         },
         "staging_requirement_scope": "preallocated reusable transfer slot capacity; not total peak memory",
         "copy_policy": {
-            "gradient_bucket_pack": "none; parameter gradients are bucket views",
+            "gradient_bucket_pack": "none at reduction; device gradients are bucket views, CPU gradients accumulate into shared bucket views",
+            "cpu_gradient_d2h": "produced compute dtype or FP32; bounded receives retire after CPU FP32 accumulation",
             "optimizer_units": "original shapes and per-parameter optimizer settings",
             "owner_publication_d2h": "omitted; owner CPU backing is authoritative",
-            "replica_publication_d2h": "required for pageable CPU backing",
+            "replica_publication_d2h": "device-gradient path only; CPU-gradient buckets publish CPU backing directly",
             "resident_publication_h2d": "required to refresh resident compute weights",
             "streamed_weight_h2d": "retain-block keys load once per step into a shared cache; other keys load per bounded invocation working set",
         },
@@ -416,18 +439,23 @@ def compile_training_preview(
         block_plans = {rank.rank: tuple(BlockPlan(call.id, call.activation_policy, call.communication)
                                       for call in rank.invocations) for rank in description.ranks}
     graphs, manifests, resources = {}, {}, []
+    local_cpu = (mesh.world_size == 1 and description.layout_plan is None and block_plans is None
+                 and any(parameter.gradient_residency == "cpu" for parameter in description.parameters))
     for rank in description.ranks:
         store = _describe_store(description, rank.rank, max_pinned_bytes)
         # ProcessGroups.__init__ stores metadata only. No create/preflight call,
         # process-group handle, communicator warmup or distributed I/O occurs.
         groups = ProcessGroups(mesh, rank.rank, {group.name: None for group in mesh.groups()},
                                "nccl" if description.device_type == "cuda" else "gloo")
+        if description.layout_plan is not None and description.layout_plan.hierarchies:
+            groups.configure_cpu(description.layout_plan, create=False)
         invocations = tuple(Invocation(call.id, _BlockMetadata(call.parameter_keys, call.activation_policy),
                                        call.forward_seconds, call.backward_seconds,
                                        activation_bytes=call.activation_bytes,
                                        communication=call.communication) for call in rank.invocations)
         engine = TrainingEngine(store, invocations, _NoExecution(), config=config,
-            communicator=Communicator(groups), pipeline=pipeline, parameter_order=description.parameter_order,
+            communicator=None if local_cpu else Communicator(groups),
+            pipeline=None if local_cpu else pipeline, parameter_order=description.parameter_order,
             block_plans=block_plans, scheduling=description.scheduling)
         stage = mesh.coordinates(rank.rank)[1]
         # These objects carry no tensors or model values and cannot leave this
@@ -443,6 +471,7 @@ def compile_training_preview(
     configuration = {
         "engine.prefetch_depth": config.prefetch_depth,
         "engine.optimizer_window": config.optimizer_window,
+        "engine.grad_transfer_window": config.grad_transfer_window,
         "engine.check_finite": config.check_finite,
         "engine.max_grad_norm": config.max_grad_norm,
         "engine.max_retained_bytes": config.max_retained_bytes,
@@ -450,12 +479,14 @@ def compile_training_preview(
     }
     metadata = {
         "adapter": "sequential-functional-training",
+        "communication_scope": "local-no-collectives" if local_cpu else "distributed",
         "microbatches": description.microbatches,
         "parameter_order": description.parameter_order,
         "bucket_layout": None if description.layout_plan is None else description.layout_plan.to_dict(),
         "bucket_layout_signature": None if description.layout_plan is None else description.layout_plan.signature,
         "optimizer_window_unit": "buckets",
         "parameters": [{**asdict(parameter.placement), "residency": parameter.residency.value,
+                        "gradient_residency": parameter.gradient_residency,
                         "optimizer": asdict(parameter.optimizer)} for parameter in description.parameters],
         "invocations": [{"rank": rank.rank, "calls": [_describe_invocation(call) for call in rank.invocations]}
                         for rank in description.ranks],
@@ -474,5 +505,5 @@ def compile_training_preview(
             "Duration annotations are supplied estimates; physical communication overlap is unmeasured.",
         ),
     }
-    return describe_execution_plan(graphs, manifests=manifests, mesh=mesh,
+    return describe_execution_plan(graphs, manifests=None if local_cpu else manifests, mesh=mesh,
                                    configuration=configuration, metadata=metadata)

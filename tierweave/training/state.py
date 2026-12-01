@@ -17,7 +17,7 @@ from ..runtime.weights import (
     WeightSpec, WeightStaging, WeightStore,
 )
 from .buffers import buffer_slot_bytes, buffer_slot_layouts
-from .optim import OptimizerConfig, initial_state, update_direction
+from .optim import OptimizerConfig, finish_muon, initial_state, prepare_muon, update_direction
 
 
 @dataclass(frozen=True)
@@ -27,11 +27,14 @@ class ParameterSpec:
     residency: Residency = Residency.RESIDENT
     optimizer: OptimizerConfig = field(default_factory=OptimizerConfig)
     dtype: str = "bfloat16"
+    gradient_residency: str = "device"
 
     def __post_init__(self) -> None:
         WeightSpec(self.key, self.owner_rank, self.residency, self.dtype)
         if not isinstance(self.optimizer, OptimizerConfig):
             raise TypeError("optimizer must be an OptimizerConfig")
+        if self.gradient_residency not in {"device", "cpu"}:
+            raise ValueError("gradient_residency must be device or cpu")
 
     def weight_spec(self) -> WeightSpec:
         return WeightSpec(self.key, self.owner_rank, self.residency, self.dtype)
@@ -142,6 +145,28 @@ class HostUpdate:
     consumed: bool = False
 
 
+@dataclass
+class GradientTransfer:
+    version: int
+    keys: tuple[str, ...]
+    host: HostBatch
+    gradients: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class CpuOptimizerUpdate:
+    key: str
+    version: int
+    step: int
+    directions: dict[str, Any]
+    states: dict[str, dict[str, Any]]
+    host_input: HostBatch | None = None
+    device_input: HostBatch | None = None
+    device_output: HostBatch | None = None
+    host_output: HostBatch | None = None
+    consumed: bool = False
+
+
 class ParameterStore:
     """One rank's training state, with weights delegated to WeightStore.
 
@@ -163,12 +188,17 @@ class ParameterStore:
         self._bucket_residents: dict[str, Any] = {}
         self._publication_buffers: dict[str, HostBatch] = {}
         self._slot_signature: Any = None
+        self._host_arenas: dict[str, Any] = {}
+        self._gradient_arenas: dict[str, Any] = {}
+        self._gradient_version = -1
+        self._communicator: Any = None
 
     @classmethod
     def from_plan(
         cls, plan: BucketLayoutPlan, parameter_specs: Mapping[str, ParameterSpec],
         initial_values: Mapping[str, Any], *, device: Any = "cuda", rank: int = 0,
         max_pinned_bytes: int = DEFAULT_MAX_PINNED_BYTES,
+        communicator: Any = None,
     ) -> ParameterStore:
         """Allocate final arenas once; the plan is authoritative for ownership.
 
@@ -180,37 +210,75 @@ class ParameterStore:
         if not isinstance(plan, BucketLayoutPlan):
             raise TypeError("plan must be a BucketLayoutPlan")
         store = cls(device=device, rank=rank, max_pinned_bytes=max_pinned_bytes)
+        store._communicator = communicator
+        cpu_buckets = tuple(bucket for bucket in plan.buckets if bucket.gradient_residency == "cpu")
+        if cpu_buckets and communicator is not None:
+            communicator.groups.configure_cpu(plan)
+        if cpu_buckets and communicator is None and any(
+                len(group.ranks) > 1 for group in plan.groups
+                if group.name in {bucket.group for bucket in cpu_buckets}):
+            raise ValueError("Distributed CPU gradients require communicator= during from_plan setup on all ranks")
         local_buffers = tuple(plan.buffers_for_rank(rank))
         local_keys = {region.key for buffer in local_buffers if buffer.kind == "backing"
                       for region in buffer.regions}
-        if local_keys - parameter_specs.keys() or local_keys - initial_values.keys():
-            raise ValueError("Every local planned parameter needs a specification and initial value")
         specs: dict[str, ParameterSpec] = {}
-        declared_parameters = {parameter.key: parameter for parameter in plan.parameters}
-        for key in local_keys:
-            spec, initial = parameter_specs[key], initial_values[key]
-            bucket = plan.bucket_for_parameter(key)
-            _, region = plan.region(key, "backing")
-            if not isinstance(spec, ParameterSpec) or spec.key != key:
-                raise ValueError("Parameter specification identity differs from its map key")
-            if (not isinstance(initial, torch.Tensor) or initial.device.type != "cpu"
-                    or not initial.is_floating_point() or tuple(initial.shape) != region.shape):
-                raise ValueError(f"Initial value must be a matching floating CPU tensor: {key}")
-            if spec.dtype != bucket.dtype or spec.residency.value != bucket.residency:
-                raise ValueError(f"Parameter dtype/residency differs from the layout: {key}")
-            if spec.optimizer.kind == "muon" and initial.ndim < 2:
-                raise ValueError("Muon parameters must consist of complete matrices")
-            expected_states = ({"momentum"} if spec.optimizer.kind == "muon"
-                               else {"first_moment", "second_moment"})
-            declared = declared_parameters[key]
-            if set(declared.state_names) != expected_states:
-                raise ValueError(f"Optimizer state schema differs from the layout: {key}")
-            specs[key] = replace(spec, owner_rank=bucket.owner_rank)
+        failure = None
+        try:
+            if communicator is not None and communicator.groups.rank != rank:
+                raise ValueError("Store rank differs from its communicator")
+            if local_keys - parameter_specs.keys() or local_keys - initial_values.keys():
+                raise ValueError("Every local planned parameter needs a specification and initial value")
+            declared_parameters = {parameter.key: parameter for parameter in plan.parameters}
+            for key in local_keys:
+                spec, initial = parameter_specs[key], initial_values[key]
+                bucket = plan.bucket_for_parameter(key)
+                _, region = plan.region(key, "backing")
+                if not isinstance(spec, ParameterSpec) or spec.key != key:
+                    raise ValueError("Parameter specification identity differs from its map key")
+                if (not isinstance(initial, torch.Tensor) or initial.device.type != "cpu"
+                        or not initial.is_floating_point() or tuple(initial.shape) != region.shape):
+                    raise ValueError(f"Initial value must be a matching floating CPU tensor: {key}")
+                if (spec.dtype != bucket.dtype or spec.residency.value != bucket.residency
+                        or spec.gradient_residency != bucket.gradient_residency):
+                    raise ValueError(f"Parameter dtype/residency differs from the layout: {key}")
+                if spec.optimizer.kind == "muon" and initial.ndim < 2:
+                    raise ValueError("Muon parameters must consist of complete matrices")
+                expected_states = ({"momentum"} if spec.optimizer.kind == "muon"
+                                   else {"first_moment", "second_moment"})
+                declared = declared_parameters[key]
+                if set(declared.state_names) != expected_states:
+                    raise ValueError(f"Optimizer state schema differs from the layout: {key}")
+                specs[key] = replace(spec, owner_rank=bucket.owner_rank)
+        except Exception as error:
+            failure = error
+        if cpu_buckets and communicator is not None:
+            errors = communicator.groups.exchange_cpu_metadata(
+                None if failure is None else f"{type(failure).__name__}: {failure}")
+            if any(error is not None for error in errors):
+                raise ValueError(f"CPU storage setup rejected parameter metadata: {errors}") from failure
+        elif failure is not None:
+            raise failure
         with torch.no_grad():
             for buffer in local_buffers:
-                where = store.device if buffer.kind in {"gradient", "resident"} else "cpu"
-                store.arenas[buffer.id] = torch.empty(buffer.numel, dtype=getattr(torch, buffer.dtype), device=where)
-                if buffer.kind in {"gradient", "state"}:
+                bucket = plan.bucket_for_parameter(buffer.regions[0].key)
+                shared = bucket.gradient_residency == "cpu" and buffer.kind in {"gradient", "backing"}
+                where = store.device if buffer.location == "device" else "cpu"
+                if shared:
+                    from ..runtime.host_memory import HostArena
+
+                    hierarchy = plan.hierarchy(bucket.id)
+                    local = hierarchy.local_group(rank)
+                    handle = None if communicator is None else communicator.groups.cpu_local(bucket.id)[1]
+                    arena = HostArena.create(buffer.numel, buffer.dtype, rank=rank,
+                                             owner=local.ranks[0], group=handle)
+                    store._host_arenas[buffer.id] = arena
+                    store.arenas[buffer.id] = arena.tensor
+                    if buffer.kind == "gradient":
+                        for region in buffer.regions:
+                            store._gradient_arenas[region.key] = arena
+                else:
+                    store.arenas[buffer.id] = torch.empty(buffer.numel, dtype=getattr(torch, buffer.dtype), device=where)
+                if buffer.kind in {"gradient", "state"} and not shared:
                     store.arenas[buffer.id].zero_()
 
             def view(key: str, kind: str, state_name: str | None = None) -> Any:
@@ -220,9 +288,11 @@ class ParameterStore:
             for key in (key for key in plan.parameter_order if key in local_keys):
                 spec, initial = specs[key], initial_values[key]
                 backing = view(key, "backing")
-                backing.copy_(initial)
+                if spec.gradient_residency != "cpu" or plan.hierarchy(
+                        plan.bucket_for_parameter(key).id).local_group(rank).ranks[0] == rank:
+                    backing.copy_(initial)
                 resident = view(key, "resident") if spec.residency is Residency.RESIDENT else None
-                if resident is not None:
+                if resident is not None and spec.gradient_residency != "cpu":
                     resident.copy_(backing)
                 weight = WeightEntry(spec.weight_spec(), backing, gpu_weight=resident)
                 master, states = None, {}
@@ -250,6 +320,19 @@ class ParameterStore:
                     target[bucket.id] = store.arenas[buffer.id].narrow(0, first.offset_elements, bucket.numel)
         store.layout_plan = plan
         store.bucket_order = tuple(store.buckets)
+        # Shared backing is initialized exactly once per host. Every local
+        # reader must observe that initialization before its first H2D.
+        if cpu_buckets:
+            local_groups = set()
+            for bucket in store.buckets.values():
+                if bucket.gradient_residency != "cpu":
+                    continue
+                local = plan.hierarchy(bucket.id).local_group(rank)
+                if communicator is not None and local.name not in local_groups:
+                    communicator.groups.cpu_local_barrier(bucket.id)
+                    local_groups.add(local.name)
+                if bucket.residency == Residency.RESIDENT.value:
+                    store._bucket_residents[bucket.id].copy_(store._bucket_backings[bucket.id])
         return store
 
     @property
@@ -286,7 +369,8 @@ class ParameterStore:
             if spec.optimizer.kind == "muon" and initial.ndim < 2:
                 raise ValueError("Muon parameters must consist of complete matrices")
             master = initial.detach().float().clone() if self.rank == spec.owner_rank else None
-            gradient = torch.zeros(initial.shape, dtype=torch.float32, device=self.device)
+            gradient = torch.zeros(initial.shape, dtype=torch.float32,
+                                   device="cpu" if spec.gradient_residency == "cpu" else self.device)
             optimizer_state = initial_state(master, spec.optimizer) if master is not None else {}
             # Allocate training tensors before publishing the weight entry, so
             # a failed allocation cannot leave a half-registered parameter.
@@ -298,6 +382,7 @@ class ParameterStore:
                 id=spec.key, keys=(spec.key,), group=f"local/{self.rank}", stage=0,
                 owner_rank=spec.owner_rank, dtype=spec.dtype, residency=spec.residency.value,
                 numel=initial.numel(), regions=(region,),
+                gradient_residency=spec.gradient_residency,
             )
             self._bucket_backings[spec.key] = weight.backing.view(-1)
             self._bucket_gradients[spec.key] = gradient.view(-1)
@@ -325,9 +410,33 @@ class ParameterStore:
         """Return the persistent flat gradient view; never pack a temporary."""
         return self._bucket_gradients[bucket_id]
 
+    def bucket_backing(self, bucket_id: str) -> Any:
+        return self._bucket_backings[bucket_id]
+
+    def close(self) -> None:
+        """Release host mappings after the executor and every reader are drained.
+
+        External tensor views must also be retired. The backing files were
+        already unlinked during initialization; closing releases local mappings
+        and file descriptors, and performs no collective or device synchronize.
+        """
+        with self.lock:
+            self.weights.require_drained()
+            self.entries.clear()
+            self.weights.entries.clear()
+            self._bucket_backings.clear()
+            self._bucket_gradients.clear()
+            self._bucket_residents.clear()
+            self._gradient_arenas.clear()
+            self.arenas.clear()
+            for arena in self._host_arenas.values():
+                arena.close()
+            self._host_arenas.clear()
+
     def _slot_layouts(
         self, prefetch_depth: int, optimizer_window: int,
         invocation_keys: Sequence[Sequence[str]], *, retained_keys: Sequence[str] = (),
+        grad_transfer_window: int = 2,
     ) -> tuple[dict[str, tuple[dict[str, int], int]], dict[str, tuple[dict[str, int], int]]]:
         parameters = {
             key: (entry.backing.numel(), entry.spec.dtype, entry.spec.residency.value,
@@ -336,7 +445,9 @@ class ParameterStore:
         }
         return buffer_slot_layouts(parameters, tuple(self.buckets.values()), self.rank,
                                    prefetch_depth, optimizer_window, invocation_keys,
-                                   retained_keys=retained_keys)
+                                   retained_keys=retained_keys, grad_transfer_window=grad_transfer_window,
+                                   gradient_residencies={key: entry.spec.gradient_residency
+                                                        for key, entry in self.entries.items()})
 
     @staticmethod
     def _slot_bytes(layouts: Mapping[str, tuple[Mapping[str, int], int]]) -> int:
@@ -345,14 +456,16 @@ class ParameterStore:
     def required_staging_bytes(
         self, prefetch_depth: int, optimizer_window: int, *,
         invocation_keys: Sequence[Sequence[str]] = (), retained_keys: Sequence[str] = (),
+        grad_transfer_window: int = 2,
     ) -> int:
         host, _ = self._slot_layouts(prefetch_depth, optimizer_window, invocation_keys,
-                                   retained_keys=retained_keys)
+                                   retained_keys=retained_keys, grad_transfer_window=grad_transfer_window)
         return self._slot_bytes(host)
 
     def configure_slots(
         self, prefetch_depth: int, optimizer_window: int, *,
         invocation_keys: Sequence[Sequence[str]] = (), retained_keys: Sequence[str] = (),
+        grad_transfer_window: int = 2,
     ) -> None:
         """Prewarm bounded transfer slots before execution, including CPU fallback.
 
@@ -363,7 +476,7 @@ class ParameterStore:
             raise ValueError("Retained weight keys must be a sequence of parameter keys")
         retained_keys = tuple(dict.fromkeys(retained_keys))
         host, device = self._slot_layouts(prefetch_depth, optimizer_window, invocation_keys,
-                                        retained_keys=retained_keys)
+                                        retained_keys=retained_keys, grad_transfer_window=grad_transfer_window)
         signature = (host, device, retained_keys)
         with self.lock:
             self.weights.require_drained()
@@ -390,7 +503,9 @@ class ParameterStore:
                    for entry in self.entries.values()):
                 raise RuntimeError("Cannot begin a step with an unpublished master version")
             for entry in self.entries.values():
-                entry.gradient.zero_()
+                if entry.spec.gradient_residency != "cpu" or entry.spec.key not in self._gradient_arenas:
+                    entry.gradient.zero_()
+            self._gradient_version = version
 
     def parameter_version(self, key: str) -> int:
         """GradientSink protocol: version consumed by a recomputed block."""
@@ -400,8 +515,214 @@ class ParameterStore:
         return self.entries[key].gradient
 
     def accumulate(self, key: str, gradient: Any) -> None:
+        if self.entries[key].spec.gradient_residency == "cpu":
+            raise RuntimeError("CPU gradients require the explicit D2H/accumulation path")
         if gradient is not None:
             self.entries[key].gradient.add_(gradient.detach().float())
+
+    def reserve_gradient_transfer(self, keys: Sequence[str], version: int) -> GradientTransfer:
+        """Reserve the receive window before backward allocates its outputs."""
+        import torch
+
+        keys = tuple(dict.fromkeys(keys))
+        templates = {}
+        for key in keys:
+            entry = self.entries[key]
+            if entry.spec.gradient_residency != "cpu" or entry.version != version:
+                raise RuntimeError("Gradient transfer differs from parameter placement/version")
+            for dtype in {entry.spec.dtype, "float32"}:
+                if dtype not in {"bfloat16", "float16", "float32", "float64"}:
+                    raise ValueError("Unsupported offloaded gradient dtype")
+                templates[f"{key}:{dtype}"] = torch.empty(
+                    tuple(entry.backing.shape), dtype=getattr(torch, dtype), device="meta")
+        return GradientTransfer(version, keys, self.pool.allocate(
+            templates, group="gradients" if self.weights.slots_configured else None))
+
+    def copy_gradients_to_cpu(
+        self, packet: Mapping[str, Any], transfer: GradientTransfer, ctx: TaskContext,
+    ) -> GradientTransfer:
+        if transfer.host.released or set(packet) != set(transfer.keys):
+            raise RuntimeError("Gradient packet differs from its receive lease")
+        for key, gradient in packet.items():
+            if gradient is None:
+                transfer.gradients[key] = None
+                continue
+            entry = self.entries[key]
+            dtype = str(gradient.dtype).removeprefix("torch.")
+            if (tuple(gradient.shape) != tuple(entry.backing.shape)
+                    or gradient.device != self.device or f"{key}:{dtype}" not in transfer.host.tensors):
+                raise ValueError("Offloaded gradients must match shape/device and use compute dtype or FP32")
+            target = transfer.host.tensors[f"{key}:{dtype}"]
+            target.copy_(gradient.detach(), non_blocking=True)
+            transfer.gradients[key] = target
+            ctx.retain(gradient)
+        ctx.retain(transfer)
+        return transfer
+
+    def accumulate_cpu_gradients(self, transfer: GradientTransfer) -> None:
+        """CPU consumer after DMA completion; shared writes hold the arena lock."""
+        import torch
+
+        if transfer.host.released or transfer.version != self._gradient_version:
+            raise RuntimeError("Stale CPU gradient contribution")
+        try:
+            with torch.no_grad():
+                for key in transfer.keys:
+                    gradient = transfer.gradients[key]
+                    arena = self._gradient_arenas.get(key)
+                    if arena is None:
+                        with self.lock:
+                            if gradient is not None:
+                                self.entries[key].gradient.add_(gradient)
+                    else:
+                        with arena.lock():
+                            arena.ensure_version(transfer.version)
+                            if gradient is not None:
+                                # add_ converts while accumulating, without a
+                                # separate FP32 copy of each received gradient.
+                                self.entries[key].gradient.add_(gradient)
+        finally:
+            transfer.gradients.clear()
+            transfer.host.release()
+
+    def prepare_cpu_update(self, bucket_id: str, coefficient: float = 1.0) -> CpuOptimizerUpdate:
+        """Prepare a bounded owner update without mutating authoritative state."""
+        import torch
+
+        bucket = self.buckets[bucket_id]
+        if bucket.gradient_residency != "cpu":
+            raise ValueError("CPU update requires CPU gradient placement")
+        directions, states, inputs = {}, {}, {}
+        versions, steps = set(), set()
+        with self.lock, torch.no_grad():
+            for key in bucket.keys:
+                entry = self.entries[key]
+                self._require_owner(entry)
+                if entry.master_version != entry.version or entry.weight.pending_version is not None:
+                    raise RuntimeError("CPU optimizer input has an unpublished version")
+                versions.add(entry.version)
+                steps.add(entry.optimizer_step + 1)
+                gradient = entry.gradient if coefficient == 1.0 else entry.gradient * coefficient
+                if entry.spec.optimizer.kind == "muon":
+                    inputs[key], momentum = prepare_muon(gradient, entry.optimizer_state["momentum"], entry.spec.optimizer)
+                    states[key] = {"momentum": momentum}
+                else:
+                    directions[key], states[key] = update_direction(
+                        gradient, entry.optimizer_state, entry.spec.optimizer, entry.optimizer_step + 1)
+            if len(versions) != 1 or len(steps) != 1:
+                raise RuntimeError("CPU optimizer bucket has inconsistent versions/steps")
+            host = None
+            if inputs:
+                host = self.pool.allocate(inputs, group="cpu_muon_in" if self.weights.slots_configured else None)
+                for key, value in inputs.items():
+                    host.tensors[key].copy_(value)
+            return CpuOptimizerUpdate(bucket_id, versions.pop(), steps.pop(), directions, states, host)
+
+    def load_cpu_muon(self, update: CpuOptimizerUpdate, ctx: TaskContext) -> CpuOptimizerUpdate:
+        if update.host_input is not None:
+            update.device_input = self.weights.device_pool.allocate(update.host_input.tensors, group="cpu_muon_in")
+            for key, value in update.device_input.tensors.items():
+                value.copy_(update.host_input.tensors[key], non_blocking=True)
+        ctx.retain(update)
+        return update
+
+    def compute_cpu_muon(self, update: CpuOptimizerUpdate, ctx: TaskContext) -> CpuOptimizerUpdate:
+        import torch
+
+        if update.device_input is not None:
+            templates = {key: torch.empty(tuple(value.shape), dtype=torch.float32, device="meta")
+                         for key, value in update.device_input.tensors.items()}
+            update.device_output = self.weights.device_pool.allocate(templates, group="cpu_muon_out")
+            for key, value in update.device_input.tensors.items():
+                update.device_output.tensors[key].copy_(finish_muon(value, self.entries[key].spec.optimizer))
+        ctx.retain(update)
+        return update
+
+    def copy_cpu_muon(self, update: CpuOptimizerUpdate, ctx: TaskContext) -> CpuOptimizerUpdate:
+        if update.device_output is not None:
+            update.host_output = self.pool.allocate(update.device_output.tensors, group="cpu_muon_out")
+            for key, value in update.device_output.tensors.items():
+                update.host_output.tensors[key].copy_(value, non_blocking=True)
+        ctx.retain(update)
+        return update
+
+    def retire_cpu_muon(self, update: CpuOptimizerUpdate) -> None:
+        """After output D2H, release DMA input/device slots before CPU commit."""
+        for name in ("host_input", "device_input", "device_output"):
+            batch = getattr(update, name)
+            if batch is not None:
+                batch.release()
+                setattr(update, name, None)
+
+    def apply_cpu_update(self, update: CpuOptimizerUpdate) -> int:
+        import torch
+
+        with self.lock, torch.no_grad():
+            if update.consumed:
+                raise RuntimeError("CPU optimizer update was already consumed")
+            bucket = self.buckets[update.key]
+            for key in bucket.keys:
+                entry = self.entries[key]
+                self._require_owner(entry)
+                if (entry.active_leases or entry.version != update.version
+                        or entry.master_version != update.version or entry.optimizer_step + 1 != update.step):
+                    raise RuntimeError("CPU optimizer commit conflicts with readers/version")
+            for key in bucket.keys:
+                entry = self.entries[key]
+                direction = (update.directions[key] if key in update.directions
+                             else update.host_output.tensors[key])
+                config = entry.spec.optimizer
+                entry.master.mul_(1 - config.lr * config.weight_decay)
+                entry.master.add_(direction, alpha=-config.lr)
+                for name, state in entry.optimizer_state.items():
+                    state.copy_(update.states[key][name])
+                entry.optimizer_step = update.step
+                entry.master_version = update.version + 1
+            # Shared backing is deliberately untouched until every local
+            # replica has finished reading its old weights (host publication).
+            if update.host_output is not None:
+                update.host_output.release()
+            update.states.clear()
+            update.directions.clear()
+            update.consumed = True
+            return update.version + 1
+
+    def prepare_cpu_publication(self, bucket_id: str, version: int) -> None:
+        """Owner-only callback after the hierarchy's local old-reader barrier."""
+        with self.lock:
+            for key in self.buckets[bucket_id].keys:
+                entry = self.entries[key]
+                self._require_owner(entry)
+                if entry.master_version != version or entry.active_leases:
+                    raise RuntimeError("CPU publication precedes master update or reader retirement")
+                entry.backing.copy_(entry.master)
+
+    def mark_cpu_publication(self, bucket_id: str, version: int) -> None:
+        with self.lock:
+            for key in self.buckets[bucket_id].keys:
+                entry = self.entries[key]
+                if entry.active_leases or entry.version + 1 != version:
+                    raise RuntimeError("CPU publication conflicts with readers/version")
+                entry.weight.pending_version = version
+                entry.weight.backing_version = version
+
+    def stage_cpu_publication(self, bucket_id: str, version: int) -> PublicationStaging:
+        """Every resident replica stages its already-published shared backing."""
+        self.mark_cpu_publication(bucket_id, version)
+        host = self.pool.allocate({"payload": self._bucket_backings[bucket_id]}, copy=True,
+                                  group="publication_in" if self.weights.slots_configured else None)
+        return PublicationStaging(bucket_id, version, host)
+
+    def load_cpu_publication(self, staging: PublicationStaging, ctx: TaskContext) -> Any:
+        target = self._bucket_residents[staging.key]
+        target.copy_(staging.host.tensors["payload"], non_blocking=True)
+        ctx.retain(staging, target)
+        return target
+
+    def commit_cpu_publication(self, bucket_id: str, version: int) -> int:
+        with self.lock:
+            self.mark_cpu_publication(bucket_id, version)
+            return self._finish_bucket_publication(bucket_id, version)
 
     def stage_weights(self, keys: Iterable[str], version: int) -> WeightStaging:
         keys = tuple(dict.fromkeys(keys))
@@ -816,50 +1137,44 @@ class ParameterStore:
 
         This explicit initialization/checkpoint boundary may perform blocking
         CPU-to-device copies. Resharding belongs to a checkpoint adapter and is
-        never guessed from rank numbers. The checkpoint schema remains v1.
+        never guessed from rank numbers. With a CPU hierarchy, ALL world ranks
+        restore collectively: validation and shared writes are fenced before
+        any rank can reuse a gradient epoch. The checkpoint schema remains v1.
         """
         import torch
 
         with self.lock, torch.no_grad():
-            self.weights.require_drained()
-            if checkpoint.get("format_version") != 1 or checkpoint.get("rank") != self.rank:
-                raise ValueError("Checkpoint format or rank does not match")
-            parameters = checkpoint.get("parameters", {})
-            if set(parameters) != set(self.entries):
-                raise ValueError("Checkpoint parameter identities do not match")
-            # Validate everything before changing any authoritative state.
-            for key, entry in self.entries.items():
-                saved = parameters[key]
-                if saved["owner_rank"] != entry.spec.owner_rank:
-                    raise ValueError(f"Optimizer ownership changed for {key}")
-                if saved["optimizer"] != asdict(entry.spec.optimizer):
-                    raise ValueError(f"Optimizer configuration changed for {key}")
-                if (isinstance(saved["version"], bool) or not isinstance(saved["version"], int)
-                        or saved["version"] < 0):
-                    raise ValueError("Checkpoint versions must be nonnegative integers")
-                if (isinstance(saved["optimizer_step"], bool) or not isinstance(saved["optimizer_step"], int)
-                        or saved["optimizer_step"] < 0):
-                    raise ValueError("Optimizer steps must be nonnegative integers")
-                tensors = [(saved["backing"], entry.backing)]
-                if (saved["master"] is None) != (entry.master is None):
-                    raise ValueError(f"Master state ownership mismatch for {key}")
-                if entry.master is not None:
-                    tensors.append((saved["master"], entry.master))
-                if set(saved["optimizer_state"]) != set(entry.optimizer_state):
-                    raise ValueError(f"Optimizer state names differ for {key}")
-                tensors.extend((saved["optimizer_state"][name], tensor) for name, tensor in entry.optimizer_state.items())
-                for source, target in tensors:
-                    if (not isinstance(source, torch.Tensor) or source.device.type != "cpu"
-                            or source.shape != target.shape or source.dtype != target.dtype):
-                        raise ValueError(f"Checkpoint tensor shape, dtype, or device mismatch for {key}")
-            for bucket in self.buckets.values():
-                versions = {parameters[key]["version"] for key in bucket.keys}
-                steps = {parameters[key]["optimizer_step"] for key in bucket.keys}
-                if len(versions) != 1 or len(steps) != 1:
-                    raise ValueError("Checkpoint bucket members must have matching versions and optimizer steps")
+            parameters, failure = {}, None
+            try:
+                parameters = self._validate_checkpoint(checkpoint)
+            except Exception as error:
+                failure = error
+            collective = (self._communicator is not None and self.layout_plan is not None
+                          and bool(self.layout_plan.hierarchies))
+            if collective:
+                packet = (None if failure is None else f"{type(failure).__name__}: {failure}",
+                          {key: saved["version"] for key, saved in parameters.items()})
+                # Explicit checkpoint boundary: propagate local validation
+                # failures and retire every rank before changing shared bytes.
+                packets = self._communicator.groups.exchange_cpu_metadata(packet)
+                failures = [message for message, _ in packets if message is not None]
+                if failures:
+                    raise ValueError("Distributed checkpoint validation failed: " + "; ".join(failures)) from failure
+                versions = {}
+                for _, saved_versions in packets:
+                    for key, version in saved_versions.items():
+                        if versions.setdefault(key, version) != version:
+                            raise ValueError("Checkpoint replicas disagree on parameter versions")
+            elif failure is not None:
+                raise failure
             self.weights.restore_many({
                 key: (saved["backing"], saved["version"]) for key, saved in parameters.items()
+                if key not in self._gradient_arenas
             })
+            for key in self._gradient_arenas:
+                bucket = self.layout_plan.bucket_for_parameter(key)
+                if self.layout_plan.hierarchy(bucket.id).local_group(self.rank).ranks[0] == self.rank:
+                    self.entries[key].backing.copy_(parameters[key]["backing"])
             for key, entry in self.entries.items():
                 saved = parameters[key]
                 if entry.master is not None:
@@ -868,7 +1183,63 @@ class ParameterStore:
                     tensor.copy_(saved["optimizer_state"][name])
                 entry.master_version = saved["version"]
                 entry.optimizer_step = saved["optimizer_step"]
-                entry.gradient.zero_()
+                if key not in self._gradient_arenas:
+                    entry.gradient.zero_()
+            for arena in {id(value): value for value in self._gradient_arenas.values()}.values():
+                with arena.lock():
+                    arena.reset_version()
+            self._gradient_version = -1
+            if collective:
+                self._communicator.groups.cpu_world_barrier()
+            for key in self._gradient_arenas:
+                entry = self.entries[key]
+                version = parameters[key]["version"]
+                entry.weight.version = entry.weight.backing_version = version
+                entry.weight.pending_version = None
+                if entry.spec.residency is Residency.RESIDENT:
+                    entry.gpu_weight.copy_(entry.backing)
+                    entry.gpu_version = version
+
+    def _validate_checkpoint(self, checkpoint: Mapping[str, Any]) -> Mapping[str, Any]:
+        import torch
+
+        self.weights.require_drained()
+        if checkpoint.get("format_version") != 1 or checkpoint.get("rank") != self.rank:
+            raise ValueError("Checkpoint format or rank does not match")
+        parameters = checkpoint.get("parameters", {})
+        if set(parameters) != set(self.entries):
+            raise ValueError("Checkpoint parameter identities do not match")
+        # Validate everything before changing any authoritative state.
+        for key, entry in self.entries.items():
+            saved = parameters[key]
+            if saved["owner_rank"] != entry.spec.owner_rank:
+                raise ValueError(f"Optimizer ownership changed for {key}")
+            if saved["optimizer"] != asdict(entry.spec.optimizer):
+                raise ValueError(f"Optimizer configuration changed for {key}")
+            if (isinstance(saved["version"], bool) or not isinstance(saved["version"], int)
+                    or saved["version"] < 0):
+                raise ValueError("Checkpoint versions must be nonnegative integers")
+            if (isinstance(saved["optimizer_step"], bool) or not isinstance(saved["optimizer_step"], int)
+                    or saved["optimizer_step"] < 0):
+                raise ValueError("Optimizer steps must be nonnegative integers")
+            tensors = [(saved["backing"], entry.backing)]
+            if (saved["master"] is None) != (entry.master is None):
+                raise ValueError(f"Master state ownership mismatch for {key}")
+            if entry.master is not None:
+                tensors.append((saved["master"], entry.master))
+            if set(saved["optimizer_state"]) != set(entry.optimizer_state):
+                raise ValueError(f"Optimizer state names differ for {key}")
+            tensors.extend((saved["optimizer_state"][name], tensor) for name, tensor in entry.optimizer_state.items())
+            for source, target in tensors:
+                if (not isinstance(source, torch.Tensor) or source.device.type != "cpu"
+                        or source.shape != target.shape or source.dtype != target.dtype):
+                    raise ValueError(f"Checkpoint tensor shape, dtype, or device mismatch for {key}")
+        for bucket in self.buckets.values():
+            versions = {parameters[key]["version"] for key in bucket.keys}
+            steps = {parameters[key]["optimizer_step"] for key in bucket.keys}
+            if len(versions) != 1 or len(steps) != 1:
+                raise ValueError("Checkpoint bucket members must have matching versions and optimizer steps")
+        return parameters
 
     @staticmethod
     def _require_owner(entry: ParameterEntry) -> None:

@@ -53,6 +53,12 @@ def _residency(value: Any) -> str:
     return "resident" if value == "resident" else "streamed"
 
 
+def _gradient_residency(value: Any) -> str:
+    if value not in ("device", "cpu"):
+        raise ValueError("gradient_residency must be 'device' or 'cpu'")
+    return value
+
+
 def _seconds(value: Any) -> float | None:
     if value is None:
         return None
@@ -87,6 +93,7 @@ class ParameterLayoutSpec:
     owner_rank: int | None = None
     optimizer_seconds: float | None = None
     ready_order: int = 0
+    gradient_residency: str = "device"
 
     def __post_init__(self) -> None:
         _text(self.key, "parameter key")
@@ -105,6 +112,7 @@ class ParameterLayoutSpec:
         object.__setattr__(self, "shape", _shape(self.shape))
         object.__setattr__(self, "state_names", names)
         object.__setattr__(self, "residency", _residency(self.residency))
+        object.__setattr__(self, "gradient_residency", _gradient_residency(self.gradient_residency))
         object.__setattr__(self, "optimizer_seconds", _seconds(self.optimizer_seconds))
 
     @property
@@ -136,7 +144,11 @@ class ParameterRegion:
 
 @dataclass(frozen=True)
 class PersistentBufferSpec:
-    """One allocation shared by parameter views on each declared rank."""
+    """One logical arena visible on the declared ranks.
+
+    CPU gradient/backing arenas in a hierarchical plan are shared within each
+    physical host, rather than independently allocated by every rank.
+    """
 
     id: str
     kind: str
@@ -145,6 +157,7 @@ class PersistentBufferSpec:
     ranks: tuple[int, ...]
     regions: tuple[ParameterRegion, ...]
     state_name: str | None = None
+    location: str | None = None
 
     def __post_init__(self) -> None:
         _text(self.id, "buffer id")
@@ -172,8 +185,16 @@ class PersistentBufferSpec:
             _text(self.state_name, "state buffer name")
         elif self.state_name is not None:
             raise ValueError("Only state buffers have a state_name")
+        location = self.location
+        if location is None:
+            location = "device" if self.kind in {"gradient", "resident"} else "cpu"
+        if location not in {"cpu", "device"}:
+            raise ValueError("Buffer location must be 'cpu' or 'device'")
+        if self.kind != "gradient" and location != ("device" if self.kind == "resident" else "cpu"):
+            raise ValueError("Only gradient buffers have configurable placement")
         object.__setattr__(self, "ranks", ranks)
         object.__setattr__(self, "regions", regions)
+        object.__setattr__(self, "location", location)
 
     @property
     def nbytes(self) -> int:
@@ -197,6 +218,7 @@ class BucketLayout:
     residency: str
     numel: int
     regions: tuple[ParameterRegion, ...]
+    gradient_residency: str = "device"
 
     def __post_init__(self) -> None:
         _text(self.id, "bucket id")
@@ -226,6 +248,7 @@ class BucketLayout:
         object.__setattr__(self, "keys", keys)
         object.__setattr__(self, "regions", regions)
         object.__setattr__(self, "residency", _residency(self.residency))
+        object.__setattr__(self, "gradient_residency", _gradient_residency(self.gradient_residency))
 
     @property
     def shape(self) -> tuple[int, ...]:
@@ -258,6 +281,55 @@ class OptimizerShardLayout:
 
 
 @dataclass(frozen=True)
+class BucketHierarchy:
+    """Host-local contributors and one representative per participating host.
+
+    Representatives own the local accumulated partial sum, not necessarily the
+    optimizer state. The global bucket owner must be one representative.
+    """
+
+    bucket_id: str
+    local_groups: tuple[GroupSpec, ...]
+    representatives: tuple[int, ...]
+
+    def __post_init__(self) -> None:
+        _text(self.bucket_id, "hierarchy bucket id")
+        groups = _tuple(self.local_groups, "local groups")
+        representatives = _tuple(self.representatives, "representatives")
+        if not groups or len(groups) != len(representatives):
+            raise ValueError("Each participating host needs one local group and representative")
+        seen: set[int] = set()
+        for group, representative in zip(groups, representatives):
+            if not isinstance(group, GroupSpec):
+                raise TypeError("Local groups must be GroupSpec entries")
+            _integer(representative, "representative")
+            if representative not in group.ranks or seen.intersection(group.ranks):
+                raise ValueError("Local groups must be disjoint and contain their representative")
+            if group.ranks != tuple(sorted(group.ranks)):
+                raise ValueError("Local ranks must be sorted")
+            seen.update(group.ranks)
+        object.__setattr__(self, "local_groups", groups)
+        object.__setattr__(self, "representatives", representatives)
+
+    def local_group(self, rank: int) -> GroupSpec:
+        for group in self.local_groups:
+            if rank in group.ranks:
+                return group
+        raise KeyError(rank)
+
+    def representative(self, rank: int) -> int:
+        for group, representative in zip(self.local_groups, self.representatives):
+            if rank in group.ranks:
+                return representative
+        raise KeyError(rank)
+
+    @property
+    def representative_group(self) -> GroupSpec:
+        ranks = tuple(sorted(self.representatives))
+        return GroupSpec("cpu/reduce/" + ",".join(map(str, ranks)), "cpu_dp", ranks)
+
+
+@dataclass(frozen=True)
 class BucketLayoutPlan:
     """Complete immutable ownership and allocation manifest for every rank."""
 
@@ -268,6 +340,8 @@ class BucketLayoutPlan:
     buffers: tuple[PersistentBufferSpec, ...]
     state_bytes_by_rank: Mapping[int, int]
     seconds_by_rank: Mapping[int, float | None]
+    rank_hosts: Mapping[int, int] = field(default_factory=dict)
+    hierarchies: tuple[BucketHierarchy, ...] = ()
     _region_index: Mapping[tuple[str, str, str | None], tuple[PersistentBufferSpec, ParameterRegion]] = field(
         init=False, repr=False, compare=False)
     _bucket_index: Mapping[str, BucketLayout] = field(init=False, repr=False, compare=False)
@@ -300,8 +374,8 @@ class BucketLayoutPlan:
                     raise ValueError("A replica rank cannot span multiple PP stages")
             for region in bucket.regions:
                 spec = parameters[region.key]
-                if (spec.stage, spec.group, spec.dtype, spec.residency, spec.shape) != (
-                    bucket.stage, bucket.group, bucket.dtype, bucket.residency, region.shape
+                if (spec.stage, spec.group, spec.dtype, spec.residency, spec.shape, spec.gradient_residency) != (
+                    bucket.stage, bucket.group, bucket.dtype, bucket.residency, region.shape, bucket.gradient_residency
                 ) or spec.owner_rank not in (None, bucket.owner_rank):
                     raise ValueError("Bucket differs from a parameter's placement or owner constraint")
                 owners[spec.key] = bucket.owner_rank
@@ -338,8 +412,11 @@ class BucketLayoutPlan:
                 expected_dtype = spec.dtype if buffer.kind in {"backing", "resident"} else "float32"
                 expected_ranks = ((owners[spec.key],) if buffer.kind in {"master", "state"}
                                   else groups[spec.group].ranks)
-                if buffer.dtype != expected_dtype or buffer.ranks != expected_ranks:
-                    raise ValueError("Buffer dtype or ranks differ from parameter ownership")
+                expected_location = (spec.gradient_residency if buffer.kind == "gradient" else
+                                     "device" if buffer.kind == "resident" else "cpu")
+                if (buffer.dtype != expected_dtype or buffer.ranks != expected_ranks
+                        or buffer.location != expected_location):
+                    raise ValueError("Buffer dtype, location or ranks differ from parameter placement")
         expected_regions = set()
         for spec in self.parameters:
             for kind in ("backing", "gradient", "master"):
@@ -382,6 +459,40 @@ class BucketLayoutPlan:
         seconds = {rank: _seconds(value) for rank, value in self.seconds_by_rank.items()}
         object.__setattr__(self, "state_bytes_by_rank", MappingProxyType(state_bytes))
         object.__setattr__(self, "seconds_by_rank", MappingProxyType(seconds))
+        if not isinstance(self.rank_hosts, Mapping):
+            raise TypeError("rank_hosts must map ranks to physical host ids")
+        hosts = dict(self.rank_hosts)
+        for rank, host in hosts.items():
+            _integer(rank, "host rank")
+            _integer(host, "host id")
+        hierarchies = _tuple(self.hierarchies, "hierarchies")
+        if any(not isinstance(item, BucketHierarchy) for item in hierarchies):
+            raise TypeError("hierarchies must contain BucketHierarchy entries")
+        by_bucket = {item.bucket_id: item for item in hierarchies}
+        cpu_buckets = {bucket.id: bucket for bucket in self.buckets if bucket.gradient_residency == "cpu"}
+        if len(by_bucket) != len(hierarchies) or set(by_bucket) != set(cpu_buckets):
+            raise ValueError("Every CPU gradient bucket needs exactly one hierarchy")
+        for identifier, hierarchy in by_bucket.items():
+            bucket = cpu_buckets[identifier]
+            members = groups[bucket.group].ranks
+            if set(members) - hosts.keys():
+                raise ValueError("CPU gradient participants require physical host metadata")
+            if {rank for group in hierarchy.local_groups for rank in group.ranks} != set(members):
+                raise ValueError("Local groups must partition the bucket's replica group")
+            local_hosts = []
+            for group in hierarchy.local_groups:
+                host_ids = {hosts[rank] for rank in group.ranks}
+                if len(host_ids) != 1:
+                    raise ValueError("A local group cannot cross physical hosts")
+                local_hosts.append(next(iter(host_ids)))
+            if len(set(local_hosts)) != len(local_hosts):
+                raise ValueError("Each host must have exactly one local group per bucket")
+            if bucket.owner_rank not in hierarchy.representatives:
+                raise ValueError("The global optimizer owner must represent its physical host")
+        object.__setattr__(self, "rank_hosts", MappingProxyType(hosts))
+        object.__setattr__(self, "hierarchies", hierarchies)
+        # Validate reusable physical communicator identities during planning.
+        self.cpu_groups
 
     @property
     def parameter_order(self) -> tuple[str, ...]:
@@ -405,6 +516,43 @@ class BucketLayoutPlan:
     def bucket_for_parameter(self, key: str) -> BucketLayout:
         return self._bucket_index[key]
 
+    def hierarchy(self, bucket_id: str) -> BucketHierarchy:
+        for item in self.hierarchies:
+            if item.bucket_id == bucket_id:
+                return item
+        raise KeyError(bucket_id)
+
+    @property
+    def cpu_groups(self) -> tuple[GroupSpec, ...]:
+        groups: dict[str, GroupSpec] = {}
+        for hierarchy in self.hierarchies:
+            for group in (*hierarchy.local_groups, hierarchy.representative_group):
+                previous = groups.setdefault(group.name, group)
+                if previous != group:
+                    raise ValueError("CPU group name denotes different memberships")
+        if set(groups).intersection(group.name for group in self.groups):
+            raise ValueError("Derived CPU group names collide with parameter replica groups")
+        return tuple(groups[name] for name in sorted(groups))
+
+    @property
+    def shared_cpu_bytes_by_host(self) -> Mapping[int, int]:
+        """Physical backing plus FP32 accumulator bytes for CPU-gradient buckets.
+
+        This excludes owner master/state storage, private device-path backings,
+        transient pinned windows and optimizer temporaries. Buffer descriptors
+        otherwise describe each rank's logical views and must not be summed
+        across ranks to estimate this shared host storage.
+        """
+        buckets = {bucket.id: bucket for bucket in self.buckets}
+        result: dict[int, int] = {}
+        for hierarchy in self.hierarchies:
+            bucket = buckets[hierarchy.bucket_id]
+            size = bucket.numel * (4 + _DTYPE_BYTES[bucket.dtype])
+            for group in hierarchy.local_groups:
+                host = self.rank_hosts[group.ranks[0]]
+                result[host] = result.get(host, 0) + size
+        return MappingProxyType(result)
+
     def region(self, key: str, kind: str, state_name: str | None = None) -> tuple[PersistentBufferSpec, ParameterRegion]:
         return self._region_index[(key, kind, state_name)]
 
@@ -415,22 +563,31 @@ class BucketLayoutPlan:
                     "numel": value.numel, "shape": list(value.shape)}
 
         return {
-            "schema_version": 1, "kind": "tierweave.bucket_layout", "offset_unit": "elements",
+            "schema_version": 2, "kind": "tierweave.bucket_layout", "offset_unit": "elements",
             "parameters": [{"key": item.key, "shape": list(item.shape), "stage": item.stage,
                             "group": item.group, "dtype": item.dtype, "residency": item.residency,
                             "state_names": list(item.state_names), "owner_rank": item.owner_rank,
-                            "optimizer_seconds": item.optimizer_seconds, "ready_order": item.ready_order}
+                            "optimizer_seconds": item.optimizer_seconds, "ready_order": item.ready_order,
+                            "gradient_residency": item.gradient_residency}
                            for item in self.parameters],
             "groups": [{"name": item.name, "kind": item.kind, "ranks": list(item.ranks)} for item in self.groups],
             "buckets": [{"id": item.id, "keys": list(item.keys), "group": item.group, "stage": item.stage,
                          "owner_rank": item.owner_rank, "dtype": item.dtype, "residency": item.residency,
-                         "numel": item.numel, "regions": [region(value) for value in item.regions]}
+                         "numel": item.numel, "regions": [region(value) for value in item.regions],
+                         "gradient_residency": item.gradient_residency}
                         for item in self.buckets],
             "shards": [{"id": item.id, "group": item.group, "stage": item.stage,
                         "owner_rank": item.owner_rank, "bucket_ids": list(item.bucket_ids)} for item in self.shards],
             "buffers": [{"id": item.id, "kind": item.kind, "dtype": item.dtype, "numel": item.numel,
                          "ranks": list(item.ranks), "regions": [region(value) for value in item.regions],
-                         "state_name": item.state_name} for item in self.buffers],
+                         "state_name": item.state_name, "location": item.location} for item in self.buffers],
+            "rank_hosts": {str(rank): self.rank_hosts[rank] for rank in sorted(self.rank_hosts)},
+            "hierarchies": [{"bucket_id": item.bucket_id,
+                             "local_groups": [{"name": group.name, "kind": group.kind, "ranks": list(group.ranks)}
+                                              for group in item.local_groups],
+                             "representatives": list(item.representatives)} for item in self.hierarchies],
+            "shared_cpu_bytes_by_host": {str(host): size for host, size
+                                         in sorted(self.shared_cpu_bytes_by_host.items())},
             "state_bytes_by_rank": {str(rank): self.state_bytes_by_rank[rank] for rank in sorted(self.state_bytes_by_rank)},
             "seconds_by_rank": {str(rank): self.seconds_by_rank[rank] for rank in sorted(self.seconds_by_rank)},
             "parameter_order": list(self.parameter_order), "bucket_ids": list(self.bucket_ids),
@@ -443,4 +600,4 @@ class BucketLayoutPlan:
 
 
 __all__ = ["ParameterLayoutSpec", "ParameterRegion", "PersistentBufferSpec", "BucketLayout",
-           "OptimizerShardLayout", "BucketLayoutPlan"]
+           "OptimizerShardLayout", "BucketHierarchy", "BucketLayoutPlan"]

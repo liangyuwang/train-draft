@@ -57,6 +57,7 @@ class RankGraphDescription:
     fused_tasks: Mapping[str, FusedOpContract] = field(default_factory=dict)
     # Plain tuples remain pickle-friendly for the Gloo control exchange.
     scheduling: tuple[tuple[tuple[str, int], ...], int] | None = None
+    communication_domains: Mapping[str, str] = field(default_factory=dict)
 
 
 def describe_rank_graph(graph: TaskGraph) -> RankGraphDescription:
@@ -70,6 +71,8 @@ def describe_rank_graph(graph: TaskGraph) -> RankGraphDescription:
         None if graph.scheduling is None else (
             tuple(sorted(graph.scheduling.capacities.items())), graph.scheduling.max_in_flight,
         ),
+        {key: task.communication_domain for key, task in graph.tasks.items()
+         if task.communication_order is not None},
     )
 
 
@@ -97,6 +100,10 @@ def validate_joint_graphs(
     for rank, description in descriptions.items():
         local = {key: tuple(deps) for key, deps in description.dependencies.items()}
         communication = dict(description.communication_tasks)
+        domains = {key: description.communication_domains.get(key, "device") for key in communication}
+        if (set(description.communication_domains) - communication.keys()
+                or any(domain not in {"device", "cpu"} for domain in domains.values())):
+            raise ValueError("Invalid rank-graph communication domains")
         fused = dict(description.fused_tasks)
         if set(fused) - communication.keys() or any(not isinstance(value, FusedOpContract) for value in fused.values()):
             raise ValueError("Fused contracts must identify declared communication tasks")
@@ -112,14 +119,16 @@ def validate_joint_graphs(
         for ordinal in communication.values():
             if isinstance(ordinal, bool) or not isinstance(ordinal, int) or ordinal < 0:
                 raise ValueError("communication ordinal must be a nonnegative integer")
-        sequence = sorted(communication, key=communication.__getitem__)
-        completion_predecessors = ordered_completion_predecessors([fused.get(key) for key in sequence])
-        for index, current in enumerate(sequence):
-            local[current] = tuple(dict.fromkeys((
-                *local[current], *(sequence[previous] for previous in completion_predecessors[index]),
-            )))
-        for previous, current in zip(sequence, sequence[1:]):
-            launches[current] = tuple(dict.fromkeys((*launches[current], previous)))
+        for domain in ("device", "cpu"):
+            sequence = sorted((key for key in communication if domains[key] == domain),
+                              key=communication.__getitem__)
+            completion_predecessors = ordered_completion_predecessors([fused.get(key) for key in sequence])
+            for index, current in enumerate(sequence):
+                local[current] = tuple(dict.fromkeys((
+                    *local[current], *(sequence[previous] for previous in completion_predecessors[index]),
+                )))
+            for previous, current in zip(sequence, sequence[1:]):
+                launches[current] = tuple(dict.fromkeys((*launches[current], previous)))
         deterministic_topological_order({
             key: tuple(dict.fromkeys((*deps, *launches[key]))) for key, deps in local.items()
         })
@@ -129,6 +138,8 @@ def validate_joint_graphs(
         for key, ordinal in communication.items():
             if fused.get(key) != calls[ordinal].fused:
                 raise ValueError("Graph fused contract differs from its declared manifest")
+            if domains[key] != calls[ordinal].domain:
+                raise ValueError("Graph communication domain differs from its declared manifest")
         for call in calls.values():
             if call.operation == "fused":
                 identity = (call.group, "fused", call.fused)
@@ -153,7 +164,7 @@ def validate_joint_graphs(
                 # All-to-all participants may have different leading input
                 # sizes; the manifest validator already verifies every split.
                 shape = call.shape[1:] if call.operation == "all_to_all" else call.shape
-                identity = (call.group, call.operation, call.root, shape, call.dtype)
+                identity = (call.group, call.operation, call.root, shape, call.dtype, call.domain)
                 expected_participants[call.order] = set(groups[call.group].ranks)
             if call.order in identities and identities[call.order] != identity:
                 raise ValueError("Joint ordinals must identify one global communication operation")

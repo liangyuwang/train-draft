@@ -37,6 +37,7 @@ from .joint_schedule import (
     plan_joint_communication,
 )
 from .options import get_training_registry
+from .offload import OffloadPolicy, apply_block_offload, resolve_block_offload
 from .capabilities import get_training_capabilities
 from .preview import (
     InvocationDescription,
@@ -76,6 +77,9 @@ __all__ = [
     "JointCommunicationPlan",
     "plan_joint_communication",
     "get_training_registry",
+    "OffloadPolicy",
+    "apply_block_offload",
+    "resolve_block_offload",
     "get_training_capabilities",
     "InvocationDescription",
     "ParameterDescription",

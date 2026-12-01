@@ -12,6 +12,7 @@ from ..core.communication import (
     CommunicationCall, GroupSpec, P2PTransfer, ParallelMesh, validate_manifests, validate_splits,
 )
 from ..core.graph import Lane, TaskContext
+from ..core.layout import BucketLayoutPlan
 
 
 class ProcessGroups:
@@ -23,6 +24,10 @@ class ProcessGroups:
         self.specs = {spec.name: spec for spec in mesh.groups()}
         self.handles = dict(handles)
         self.backend = backend
+        self.cpu_layout: BucketLayoutPlan | None = None
+        self.cpu_specs: dict[str, GroupSpec] = {}
+        self.cpu_handles: dict[str, Any] = {}
+        self._cpu_configured = False
         self._closed = False
 
     @classmethod
@@ -62,13 +67,86 @@ class ProcessGroups:
     def local(self, kind: str) -> GroupSpec:
         return self.mesh.group_for_rank(kind, self.rank)
 
-    def resolve(self, name: str) -> tuple[GroupSpec, Any]:
+    def resolve(self, name: str, *, cpu: bool = False) -> tuple[GroupSpec, Any]:
         if self._closed:
             raise RuntimeError("Process groups are closed")
-        spec = self.specs[name]
+        specs, handles = (self.cpu_specs, self.cpu_handles) if cpu else (self.specs, self.handles)
+        spec = specs[name]
         if self.rank not in spec.ranks:
             raise ValueError(f"Rank {self.rank} is not a member of {name}")
-        return spec, self.handles[name]
+        return spec, handles[name]
+
+    def configure_cpu(self, layout: BucketLayoutPlan, *, create: bool = True) -> None:
+        """Bind one layout and create all Gloo data groups in a stable world order.
+
+        Every world rank calls this at setup, even ranks with no local CPU
+        buckets. ``create=False`` only installs metadata for graph previews.
+        The logical collective remains on its original replica group; local
+        and representative groups implement its fixed hierarchical protocol.
+        """
+        if self._closed:
+            raise RuntimeError("Process groups are closed")
+        if not isinstance(layout, BucketLayoutPlan):
+            raise TypeError("CPU groups require a bucket layout")
+        if self.cpu_layout is not None and self.cpu_layout.signature != layout.signature:
+            raise ValueError("CPU groups are already bound to a different layout")
+        if self._cpu_configured:
+            return
+        specs = {"world": self.specs["world"]}
+        for spec in (*layout.groups, *layout.cpu_groups):
+            if spec.name in specs and specs[spec.name].ranks != spec.ranks:
+                raise ValueError("CPU group name collision")
+            specs[spec.name] = spec
+        self.cpu_layout = layout
+        self.cpu_specs = dict(sorted(specs.items()))
+        if not create:
+            self.cpu_handles = {name: None for name in self.cpu_specs}
+            return
+        import torch.distributed as dist
+
+        # Creating only this fixed group before comparing signatures avoids
+        # entering different subgroup creation sequences on different ranks.
+        world = dist.new_group(ranks=list(self.specs["world"].ranks), backend="gloo")
+        self.cpu_handles = {"world": world}
+        signatures: list[Any] = [None] * self.mesh.world_size
+        dist.all_gather_object(signatures, layout.signature, group=world)
+        if any(signature != signatures[0] for signature in signatures):
+            raise ValueError("CPU hierarchy layouts differ across ranks")
+        for name, spec in self.cpu_specs.items():
+            if name != "world":
+                self.cpu_handles[name] = dist.new_group(ranks=list(spec.ranks), backend="gloo")
+        self._cpu_configured = True
+
+    def cpu_local(self, bucket_id: str) -> tuple[GroupSpec, Any]:
+        if self.cpu_layout is None:
+            raise RuntimeError("Configure CPU communication before accessing its groups")
+        group = self.cpu_layout.hierarchy(bucket_id).local_group(self.rank)
+        return self.resolve(group.name, cpu=True)
+
+    def cpu_local_barrier(self, bucket_id: str) -> None:
+        """Setup-only visibility fence after initializing shared host storage."""
+        import torch.distributed as dist
+
+        spec, handle = self.cpu_local(bucket_id)
+        if spec.size > 1:
+            dist.barrier(group=handle)
+
+    def exchange_cpu_metadata(self, value: Any) -> list[Any]:
+        """World metadata exchange at collective setup/restore boundaries only."""
+        import torch.distributed as dist
+
+        spec, handle = self.resolve("world", cpu=True)
+        gathered: list[Any] = [None] * spec.size
+        dist.all_gather_object(gathered, value, group=handle)
+        return gathered
+
+    def cpu_world_barrier(self) -> None:
+        """Fence shared-storage restore before ranks resume graph execution."""
+        import torch.distributed as dist
+
+        spec, handle = self.resolve("world", cpu=True)
+        if spec.size > 1:
+            dist.barrier(group=handle)
 
     def preflight(self, calls: Sequence[CommunicationCall], *, control_group: Any) -> None:
         """Collect and validate plans through an explicit world-sized Gloo group.
@@ -93,6 +171,10 @@ class ProcessGroups:
             return
         import torch.distributed as dist
 
+        for name in reversed(tuple(self.cpu_handles)):
+            if self.cpu_handles[name] is not None and self.rank in self.cpu_specs[name].ranks:
+                dist.destroy_process_group(self.cpu_handles[name])
+        self.cpu_handles.clear()
         for spec in reversed(tuple(self.specs.values())):
             if spec.name != "world" and self.rank in spec.ranks:
                 dist.destroy_process_group(self.handles[spec.name])
@@ -112,20 +194,97 @@ class Communicator:
         self.groups = groups
 
     def _prepare(self, context: TaskContext, group: str, *tensors: Any) -> tuple[GroupSpec, Any, Any]:
-        if context.lane is not Lane.COMM or context.communication_order is None:
-            raise ValueError("Distributed calls require an ordered COMM task")
+        if context.lane not in {Lane.COMM, Lane.CPU_COMM} or context.communication_order is None:
+            raise ValueError("Distributed calls require an ordered communication task")
         import torch.distributed as dist
 
-        spec, handle = self.groups.resolve(group)
+        cpu = context.lane is Lane.CPU_COMM
+        if cpu and not self.groups._cpu_configured:
+            raise RuntimeError("Create the CPU data groups before executing host communication")
+        spec, handle = self.groups.resolve(group, cpu=cpu)
         for tensor in tensors:
             if not tensor.is_contiguous():
                 raise ValueError("Communication tensors must be contiguous")
+            if cpu and tensor.device.type != "cpu":
+                raise ValueError("CPU communication requires CPU tensors")
         context.retain(*tensors)
         # Calls from multiple groups inside a single action still establish
         # current-stream ordering before entering the next communicator.
         for work in context.works:
             work.wait()
         return spec, handle, dist
+
+    def _host_barrier(self, context: TaskContext, group: str) -> None:
+        spec, handle, dist = self._prepare(context, group)
+        if spec.size > 1:
+            work = dist.barrier(group=handle, async_op=True)
+            context.track_work(work)
+            work.wait()
+
+    def _host_bucket(self, context: TaskContext, bucket_id: str, tensor: Any) -> tuple[Any, Any]:
+        if context.lane is not Lane.CPU_COMM or self.groups.cpu_layout is None:
+            raise ValueError("Hierarchical communication requires a configured CPU_COMM task")
+        layout = self.groups.cpu_layout
+        bucket = next((bucket for bucket in layout.buckets if bucket.id == bucket_id), None)
+        if bucket is None or bucket.gradient_residency != "cpu":
+            raise ValueError("Unknown CPU gradient bucket")
+        if tensor.device.type != "cpu" or not tensor.is_contiguous() or tensor.numel() != bucket.numel:
+            raise ValueError("Hierarchical communication requires the contiguous CPU bucket view")
+        return bucket, layout.hierarchy(bucket_id)
+
+    def host_reduce(self, context: TaskContext, bucket_id: str, tensor: Any) -> Any:
+        """SUM shared host partials exactly once per host, then expose completion.
+
+        Local producers already accumulated into the shared tensor. The first
+        barrier waits for every local producer; only one representative sends
+        that partial. All members finish together before the buffer is reused.
+        """
+        bucket, hierarchy = self._host_bucket(context, bucket_id, tensor)
+        if str(tensor.dtype) != "torch.float32":
+            raise ValueError("CPU gradient reduction requires FP32 accumulation")
+        local = hierarchy.local_group(self.groups.rank)
+        context.retain(tensor)
+        self._host_barrier(context, local.name)
+        if self.groups.rank == hierarchy.representative(self.groups.rank):
+            self.reduce_to_owner(context, tensor, group=hierarchy.representative_group.name,
+                                 owner=bucket.owner_rank)
+            for work in context.works:
+                work.wait()
+        self._host_barrier(context, local.name)
+        return tensor
+
+    def host_broadcast(
+        self, context: TaskContext, bucket_id: str, tensor: Any, *, prepare: Any = None,
+    ) -> Any:
+        """Publish once per host into shared backing after all old readers retire.
+
+        The owner callback may cast its newly committed master into backing;
+        it executes after the owner's local readers crossed the first fence.
+        Nonowner representatives enter their broadcast only after their own
+        local readers crossed the same fence.
+        """
+        bucket, hierarchy = self._host_bucket(context, bucket_id, tensor)
+        if str(tensor.dtype).removeprefix("torch.") != bucket.dtype:
+            raise ValueError("CPU publication dtype differs from the compute-weight bucket")
+        local = hierarchy.local_group(self.groups.rank)
+        context.retain(tensor)
+        self._host_barrier(context, local.name)
+        if self.groups.rank == bucket.owner_rank and prepare is not None:
+            prepare()
+        if self.groups.rank == hierarchy.representative(self.groups.rank):
+            self.broadcast(context, tensor, group=hierarchy.representative_group.name,
+                           owner=bucket.owner_rank)
+            for work in context.works:
+                work.wait()
+        self._host_barrier(context, local.name)
+        return tensor
+
+    def cpu_all_reduce(
+        self, context: TaskContext, tensor: Any, *, group: str = "world", operation: str = "sum",
+    ) -> Any:
+        if context.lane is not Lane.CPU_COMM:
+            raise ValueError("CPU reduction requires a CPU_COMM task")
+        return self.all_reduce(context, tensor, group=group, operation=operation)
 
     def reduce_to_owner(self, context: TaskContext, tensor: Any, *, group: str, owner: int) -> Any:
         """SUM to a global owner rank. Nonowner tensor contents are unspecified."""

@@ -27,6 +27,7 @@ layout = plan_bucket_layout(
     mesh.groups(),
     rank_stages={rank: mesh.coordinates(rank)[1] for rank in range(mesh.world_size)},
     bucket_target_bytes=8 * 1024 * 1024,
+    rank_hosts=mesh.rank_hosts,  # Required for replicated CPU-gradient buckets.
 )
 store = ParameterStore.from_plan(
     layout, parameter_specs, initial_cpu_tensors, device=device, rank=rank,
@@ -35,7 +36,7 @@ store = ParameterStore.from_plan(
 
 The target measures **FP32 gradient bytes** and is a soft maximum: an indivisible
 parameter may exceed it. Parameters are grouped by stage, actual replica group,
-compute dtype and residency, ordered by declared `ready_order`, then placed in
+compute dtype, weight residency and gradient residency, ordered by declared `ready_order`, then placed in
 buckets. No parameter or Muon matrix is cut into element shards. Conflicting
 explicit owners force a bucket boundary. `ready_order` is an ordering hint, not
 permission to skip any runtime dependency.
@@ -64,11 +65,53 @@ calls remain supported as singleton buckets; use `from_plan` for shared arenas.
 ## Persistent memory and transfer slots
 
 Each compatible replica domain has a flat CPU compute-weight backing arena,
-an FP32 device-gradient arena, and, for resident weights, a device compute-weight
-arena. Multiple buckets occupy consecutive regions in final bucket order.
+an FP32 gradient arena, and, for resident weights, a device compute-weight
+arena. `ParameterLayoutSpec.gradient_residency` independently selects `device`
+(the default) or `cpu`; `residency` continues to select `resident` or `streamed`
+compute weights. Multiple buckets occupy consecutive regions in final bucket order.
 Parameters and buckets are views into those arenas; gradient reduction uses the
 bucket view directly. Offset units are **elements of the containing buffer's
 dtype**, with explicit byte sizes available in plan metadata.
+
+For CPU-gradient buckets, the runtime uses one shared backing and accumulator
+per participating physical host. `PersistentBufferSpec.ranks` lists logical
+view users, not independent physical allocations. `location` explicitly records
+the buffer's CPU/device placement. Do not multiply a shared buffer by its rank
+count to estimate host memory. `shared_cpu_bytes_by_host` counts each CPU-gradient
+bucket's FP32 accumulator and compute backing once per host; it excludes owner
+master/state arenas, private device-path backings, pinned transfer windows and
+optimizer temporaries. Owner master/state accounting remains in
+`state_bytes_by_rank` and can be aggregated using `rank_hosts`.
+
+## Host hierarchy
+
+`plan_bucket_layout(..., rank_hosts=...)` partitions each CPU-gradient bucket's
+actual replica group by physical host. No dense/expert/TP/CP/SP naming convention
+changes membership. Replicated CPU gradients require an explicit topology;
+singleton groups may omit it. `ParallelMesh.rank_hosts` exposes the topology of
+the existing contiguous per-node rank convention.
+
+Each `BucketHierarchy` records a host-local group and accumulation representative
+for every participating host. The host containing the optimizer owner uses that
+owner as its representative; other hosts assign representatives by accumulated
+gradient bytes. This balances local responsibilities without changing optimizer
+ownership or splitting any matrix. Local groups and cross-host representative
+groups are reused by membership and created in deterministic order.
+
+Local contributors write through bounded D2H staging windows into one FP32
+accumulator. Shared storage is explicit; separate ranks do not automatically
+share CPU tensors. D2H sources retire after the transfer, staging windows after
+CPU accumulation, and communicated accumulators after actual collective
+completion. Each bucket waits for all local microbatch and shared-parameter
+contributions before its host partial sum is reduced to the global owner.
+All reductions use SUM; host count does not change loss normalization.
+
+An expert with one local replica skips redundant local gradient reduction; its
+cross-host EDP replicas still participate. A group contained on one host skips
+cross-host reduction. PP and module-internal communication retain their own
+semantics. CPU DP uses a separate communication domain from GPU PP; domains
+share only declared data dependencies, not an implicit common FIFO. Host-memory,
+PCIe and network bandwidth can still limit real overlap.
 
 All buckets with the same stage, group and owner form an optimizer shard. Its
 owner alone allocates FP32 master and compact state arenas. Each state field
@@ -100,21 +143,33 @@ for saved-state admission, cache accounting and shared-arena publication fences.
 
 Every bucket waits for all member parameters' final gradient contributions,
 including repeated uses. Its FP32 gradient range is SUM-reduced to the owner.
-The owner stages optimizer state, computes complete-parameter directions on the
-device, and applies them to its CPU master. CPU mutation and publication wait
+For device gradients, the owner stages optimizer state, computes complete-parameter
+directions on the device, and applies them to its CPU master. CPU mutation and publication wait
 for all old-version weight readers and global finite acceptance when enabled.
 
+CPU-gradient buckets reduce their shared host partial sums directly between CPU
+representatives. AdamW can complete its update on the owner CPU. Muon prepares
+momentum and the normalized orthogonalization input on the CPU; only the input
+needed for Newton–Schulz is staged to the GPU. These paths retain the same
+owner/version and finite-gradient acceptance rules as the device-gradient path.
+
 The owner casts directly into planned compute backing, then publishes one flat
-bucket. Resident publication targets the fixed resident arena. Streamed
+bucket. For device gradients, resident publication targets the fixed resident arena. Streamed
 publication uses a reusable device slot. Nonowners copy the received bucket
 back to their CPU backing; the owner already has current backing and skips D2H.
 A singleton streamed bucket commits backing directly, with no publication
 staging, H2D, broadcast or D2H. A singleton resident bucket keeps the H2D needed
 to refresh resident weights. Global finite/norm and PP version fences remain.
 
-This is ZeRO-1 with whole-bucket reduce/broadcast. Gradients and compute weights
-remain replicated within each parameter's group; only master/optimizer state is
-sharded. Reduce-scatter/all-gather and parameter splitting are not implemented.
+For CPU-gradient buckets, publication transfers compute-precision weights between
+CPU representatives, exposes the completed shared backing to local replicas,
+and refreshes resident GPU weights or leaves streamed weights for later prefetch.
+An owner-to-local-GPU transfer alone is not a publication to all replicas.
+
+Optimizer ownership remains ZeRO-1 with whole-bucket reduce/broadcast. Device
+gradients remain replicated; CPU gradients additionally share one local partial
+sum per host. Master/optimizer state remains globally owner-sharded. This is not
+a standard element-wise reduce-scatter/all-gather or parameter-splitting scheme.
 
 The layout removes communication-time parameter concatenation and allocation
 of new transfer buffers in the planned path. It does not promise zero total
@@ -148,3 +203,5 @@ changing ownership needs an explicit checkpoint reshard adapter.
 See `examples/inspect_bucket_layout.py` for metadata construction and the toy/DP/
 pipeline-offload examples for store integration. These examples and the added
 regression definitions were **not executed** during this source-only change.
+See [CPU offload](cpu_offload.md) for per-block weight/gradient policies and
+shared host storage setup.

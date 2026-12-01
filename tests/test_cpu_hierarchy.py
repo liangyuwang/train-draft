@@ -1,0 +1,95 @@
+"""External-only distributed CPU hierarchy regressions; not executed here."""
+from datetime import timedelta
+import importlib.util
+from pathlib import Path
+import tempfile
+import unittest
+
+
+def _hierarchy_worker(rank, world_size, rendezvous):
+    import torch
+    import torch.distributed as dist
+
+    from tierweave.core import Lane, ParallelMesh, ParameterLayoutSpec, TaskContext
+    from tierweave.planning import plan_bucket_layout
+    from tierweave.runtime import Communicator, ProcessGroups, Residency
+    from tierweave.training import OptimizerConfig, ParameterSpec, ParameterStore
+
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=world_size,
+                            timeout=timedelta(seconds=30))
+    # Two independently shared host cohorts on a local test machine exercise
+    # both hierarchy levels without requiring CUDA or an external network.
+    mesh = ParallelMesh(2, 2)
+    groups = ProcessGroups.create(mesh, backend="gloo", warmup=False)
+    communicator = Communicator(groups)
+    config = OptimizerConfig(kind="adamw", lr=0.03)
+    declarations = tuple(ParameterLayoutSpec(
+        key, (2, 2), 0, "dense_dp/0", residency="streamed",
+        state_names=("first_moment", "second_moment"), owner_rank=owner,
+        gradient_residency="cpu",
+    ) for key, owner in (("a", 0), ("b", 3)))
+    layout = plan_bucket_layout(declarations, mesh.groups(), rank_stages=dict.fromkeys(range(4), 0),
+                                rank_hosts=mesh.rank_hosts, bucket_target_bytes=16)
+    specifications = {item.key: ParameterSpec(
+        item.key, residency=Residency.STREAMED, optimizer=config, gradient_residency="cpu",
+    ) for item in declarations}
+    store = ParameterStore.from_plan(layout, specifications, {key: torch.ones(2, 2) for key in specifications},
+                                    device="cpu", rank=rank, communicator=communicator)
+    store.configure_slots(1, 1, invocation_keys=(("a", "b"),), grad_transfer_window=1)
+    checkpoint = store.state_dict()
+
+    def context(order=0):
+        return TaskContext("test", {}, None, lane=Lane.CPU_COMM, communication_order=order)
+
+    def contribute(version, multiplier):
+        lease = store.reserve_gradient_transfer(("a", "b"), version)
+        packet = {key: None if multiplier is None else torch.full((2, 2), (rank + 1) * multiplier)
+                  for key in specifications}
+        store.accumulate_cpu_gradients(store.copy_gradients_to_cpu(packet, lease, context()))
+
+    def reduce_and_check(expected):
+        for index, bucket in enumerate(layout.buckets):
+            communicator.host_reduce(context(index), bucket.id, store.bucket_gradient(bucket.id))
+            if rank == bucket.owner_rank:
+                torch.testing.assert_close(store.bucket_gradient(bucket.id), torch.full((4,), expected))
+
+    try:
+        store.begin_step(0)
+        contribute(0, 1.0)
+        contribute(0, 2.0)
+        reduce_and_check(30.0)  # A shared local sum is sent once, not once per GPU rank.
+        for index, bucket in enumerate(layout.buckets):
+            if rank == bucket.owner_rank:
+                store.apply_cpu_update(store.prepare_cpu_update(bucket.id))
+            communicator.host_broadcast(context(index), bucket.id, store.bucket_backing(bucket.id),
+                prepare=lambda bucket=bucket: store.prepare_cpu_publication(bucket.id, 1))
+            store.commit_cpu_publication(bucket.id, 1)
+            torch.testing.assert_close(store.bucket_backing(bucket.id),
+                                       torch.full((4,), 0.97).to(torch.bfloat16))
+        store.begin_step(1)
+        contribute(1, None)
+        reduce_and_check(0.0)
+        # Rewinding a checkpoint must rewind the shared gradient epoch as well.
+        store.load_state_dict(checkpoint)
+        store.begin_step(0)
+        contribute(0, 1.0)
+        reduce_and_check(10.0)
+        assert store.pool.active_leases == 0
+    finally:
+        store.close()
+        groups.close()
+        dist.destroy_process_group()
+
+
+@unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch unavailable; never install dependencies")
+class CpuHierarchyTests(unittest.TestCase):
+    def test_shared_host_sums_owner_updates_publication_and_checkpoint_epochs(self):
+        import torch.multiprocessing as mp
+
+        with tempfile.TemporaryDirectory() as directory:
+            rendezvous = (Path(directory) / "rendezvous").as_uri()
+            mp.spawn(_hierarchy_worker, args=(4, rendezvous), nprocs=4, join=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

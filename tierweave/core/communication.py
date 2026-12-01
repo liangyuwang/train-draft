@@ -73,6 +73,11 @@ class ParallelMesh:
         return self.nodes * self.gpus_per_node
 
     @property
+    def rank_hosts(self) -> Mapping[int, int]:
+        """Physical host ids for this mesh's contiguous per-node rank layout."""
+        return {rank: rank // self.gpus_per_node for rank in range(self.world_size)}
+
+    @property
     def expert_dp_degree(self) -> int:
         return self.nodes // self.pp_degree
 
@@ -175,9 +180,16 @@ class CommunicationCall:
     output_splits: tuple[int, ...] | None = None
     transfers: tuple[P2PMessage, ...] = ()
     fused: FusedOpContract | None = None
+    domain: str = "device"
 
     def __post_init__(self) -> None:
         _rank_value(self.order, "communication order")
+        if self.domain not in {"device", "cpu"}:
+            raise ValueError("Communication domain must be 'device' or 'cpu'")
+        if self.domain == "cpu" and self.operation not in {
+            "reduce", "broadcast", "all_reduce_sum", "all_reduce_max",
+        }:
+            raise ValueError("CPU communication supports declared reduction/publication collectives")
         for name in ("group", "operation", "dtype"):
             if not isinstance(getattr(self, name), str) or not getattr(self, name):
                 raise ValueError(f"{name} must be a nonempty string")
@@ -299,8 +311,8 @@ def validate_manifests(
             for rank, calls in sequences.items():
                 call = calls[index]
                 completion_nodes[rank, call.order] = node
-                signature = (call.order, call.operation, call.dtype, call.root)
-                expected = (reference.order, reference.operation, reference.dtype, reference.root)
+                signature = (call.order, call.operation, call.dtype, call.root, call.domain)
+                expected = (reference.order, reference.operation, reference.dtype, reference.root, reference.domain)
                 if signature != expected:
                     raise ValueError(f"Collective signature/order mismatch for {spec.name}")
                 if call.fused != reference.fused:
@@ -358,19 +370,21 @@ def _validate_completion_order(
         node: set() for node in completion_nodes.values()
     }
     for rank, calls in manifests.items():
-        completion_predecessors = ordered_completion_predecessors([call.fused for call in calls])
-        previous_launch = None
-        for index, call in enumerate(calls):
-            launch = ("launch", rank, call.order)
-            done = completion_nodes[rank, call.order]
-            dependencies[launch] = {
-                completion_nodes[rank, calls[previous].order]
-                for previous in completion_predecessors[index]
-            }
-            if previous_launch is not None:
-                dependencies[launch].add(previous_launch)
-            dependencies[done].add(launch)
-            previous_launch = launch
+        for domain in ("device", "cpu"):
+            sequence = [call for call in calls if call.domain == domain]
+            completion_predecessors = ordered_completion_predecessors([call.fused for call in sequence])
+            previous_launch = None
+            for index, call in enumerate(sequence):
+                launch = ("launch", rank, call.order)
+                done = completion_nodes[rank, call.order]
+                dependencies[launch] = {
+                    completion_nodes[rank, sequence[previous].order]
+                    for previous in completion_predecessors[index]
+                }
+                if previous_launch is not None:
+                    dependencies[launch].add(previous_launch)
+                dependencies[done].add(launch)
+                previous_launch = launch
     successors: dict[tuple[Any, ...], list[tuple[Any, ...]]] = {node: [] for node in dependencies}
     indegrees = {node: len(deps) for node, deps in dependencies.items()}
     for node, deps in dependencies.items():
