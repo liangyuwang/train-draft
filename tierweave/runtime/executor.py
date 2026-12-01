@@ -11,7 +11,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
-from ..core.graph import Backend, Completion, Task, TaskContext, TaskGraph
+from ..core.graph import Backend, Completion, Lane, Task, TaskContext, TaskGraph
 from .fused import _ExecutionLease
 
 
@@ -46,6 +46,8 @@ class Executor:
     or must actually finish (notably CUDA -> CPU consumers). Resource tokens are
     released on completion, never merely on enqueue. Distributed calls follow
     their predeclared order even when different ranks become ready differently.
+    ``max_in_flight`` bounds ordinary tasks. One independent CPU collective may
+    also be in flight, so remote host waits cannot consume every progress slot.
     """
 
     def __init__(
@@ -131,7 +133,7 @@ class Executor:
 
     def _run(self, graph: TaskGraph, wanted: set[str]) -> ExecutionResult:
         scores = graph.critical_paths()
-        communication = graph.communication_sequence()
+        communication = graph.communication_sequences()
         dependencies = graph.effective_dependencies()
         launch_dependencies = graph.launch_dependencies()
         consumers = {key: 0 for key in graph.tasks}
@@ -144,7 +146,7 @@ class Executor:
         used = {name: 0 for name in self.capacities}
         start_times: dict[str, float] = {}
         spans: list[TraceSpan] = []
-        next_communication = 0
+        next_communication = {domain: 0 for domain in communication}
         started = time.monotonic()
 
         def discard(key: str) -> None:
@@ -170,10 +172,15 @@ class Executor:
                 candidates = sorted(pending, key=lambda key: (
                     -graph.tasks[key].priority, -scores[key], key,
                 ))
+                cpu_communication_active = any(graph.tasks[key].lane is Lane.CPU_COMM for key in active)
+                ordinary_active = len(active) - int(cpu_communication_active)
                 for key in candidates:
-                    if len(active) >= self.max_in_flight:
-                        break
                     task = graph.tasks[key]
+                    if task.lane is Lane.CPU_COMM:
+                        if cpu_communication_active:
+                            continue
+                    elif ordinary_active >= self.max_in_flight:
+                        continue
                     if any(dep not in handles for dep in dependencies[key]):
                         continue
                     # A launch edge orders host submission only. It is not a
@@ -181,7 +188,8 @@ class Executor:
                     if any(dep not in handles for dep in launch_dependencies[key]):
                         continue
                     if task.communication_order is not None:
-                        if communication[next_communication] != key:
+                        domain = task.communication_domain
+                        if communication[domain][next_communication[domain]] != key:
                             continue
                     if any(used[name] + amount > self.capacities[name]
                            for name, amount in task.resources.items()):
@@ -195,10 +203,14 @@ class Executor:
                     start_times[key] = submitted
                     pending.remove(key)
                     active.add(key)
+                    if task.lane is Lane.CPU_COMM:
+                        cpu_communication_active = True
+                    else:
+                        ordinary_active += 1
                     for name, amount in task.resources.items():
                         used[name] += amount
                     if task.communication_order is not None:
-                        next_communication += 1
+                        next_communication[task.communication_domain] += 1
                     for dep in dependencies[key]:
                         consumers[dep] -= 1
                         discard(dep)
@@ -270,6 +282,7 @@ class ThreadBackend:
         if isinstance(workers, bool) or not isinstance(workers, int) or workers <= 0:
             raise ValueError("workers must be a positive integer")
         self._pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="train-cpu")
+        self._communication_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="train-cpu-comm")
         self._pending: list[_FutureCompletion] = []
         self._closed = False
         self._execution_lease = _ExecutionLease()
@@ -317,7 +330,8 @@ class ThreadBackend:
                 work.wait()
             return result
 
-        completion = _FutureCompletion(self._pool.submit(run))
+        pool = self._communication_pool if task.lane is Lane.CPU_COMM else self._pool
+        completion = _FutureCompletion(pool.submit(run))
         self._pending.append(completion)
         return completion
 
@@ -339,6 +353,7 @@ class ThreadBackend:
                 if first_error is None:
                     first_error = error
         self._pool.shutdown(wait=True, cancel_futures=False)
+        self._communication_pool.shutdown(wait=True, cancel_futures=False)
         self._pending.clear()
         if first_error is not None:
             raise first_error

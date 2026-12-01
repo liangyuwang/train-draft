@@ -181,15 +181,21 @@ class TorchBackend:
             if self.device.index is None:
                 self.device = torch.device("cuda", torch.cuda.current_device())
         self._pool = ThreadPoolExecutor(max_workers=cpu_workers, thread_name_prefix="train-cpu")
+        # A collective may wait for remote backward progress. It must never
+        # occupy the workers needed to accumulate locally offloaded gradients.
+        self._communication_pools = {
+            domain: ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"train-{domain}-comm")
+            for domain in ("cpu", "device")
+        }
         self._streams: dict[Lane, Any] = {}
         if self.device.type == "cuda":
             with torch.cuda.device(self.device):
                 self._streams = {
                     lane: torch.cuda.Stream(device=self.device)
-                    for lane in Lane if lane is not Lane.CPU
+                    for lane in Lane if lane not in {Lane.CPU, Lane.CPU_COMM}
                 }
         self._pending: list[Completion] = []
-        self._last_cpu_communication: Completion | None = None
+        self._last_cpu_communication: dict[str, Completion] = {}
         self._closed = False
         self._execution_lease = _ExecutionLease()
 
@@ -234,7 +240,7 @@ class TorchBackend:
 
     def stream(self, lane: Lane) -> Any:
         """Expose a lane stream for integration; CPU lanes have no CUDA stream."""
-        if self.device.type != "cuda" or lane is Lane.CPU:
+        if self.device.type != "cuda" or lane in {Lane.CPU, Lane.CPU_COMM}:
             raise ValueError(f"No CUDA stream for {lane.value}")
         return self._streams[lane]
 
@@ -242,13 +248,13 @@ class TorchBackend:
         if self._closed:
             raise RuntimeError("Backend is closed")
         self._implementation(task)
-        if (task.communication_order is not None
-                and self._last_cpu_communication is not None
-                and not self._last_cpu_communication.done()):
+        host_consumer = task.lane in {Lane.CPU, Lane.CPU_COMM} or self.device.type == "cpu"
+        previous = self._last_cpu_communication.get(task.communication_domain)
+        if (host_consumer and task.communication_order is not None
+                and previous is not None and not previous.done()):
             # CPU collectives run on workers; submission order alone would not
             # prevent another worker from entering the next collective first.
             return False
-        host_consumer = task.lane is Lane.CPU or self.device.type == "cpu"
         for dependency in dependencies:
             if isinstance(dependency, _CudaCompletion):
                 if dependency._error is not None:
@@ -268,8 +274,8 @@ class TorchBackend:
             return self._submit(task, dependencies)
 
     def _submit(self, task: Task, dependencies: Mapping[str, Completion]) -> Completion:
-        if task.lane is Lane.COMM and task.communication_order is None:
-            raise ValueError("COMM tasks require an explicit communication_order")
+        if task.lane in {Lane.COMM, Lane.CPU_COMM} and task.communication_order is None:
+            raise ValueError("Communication tasks require an explicit communication_order")
         if not self.can_submit(task, tuple(dependencies.values())):
             raise RuntimeError(f"Task {task.id!r} has unavailable CPU dependencies")
         implementation = self._implementation(task)
@@ -280,17 +286,19 @@ class TorchBackend:
             communication_order=task.communication_order,
             fused=task.fused,
         )
-        if task.lane is Lane.CPU or self.device.type == "cpu":
+        if task.lane in {Lane.CPU, Lane.CPU_COMM} or self.device.type == "cpu":
             def run() -> Any:
                 result, error = _run_action(task, context, implementation)
                 if error is not None:
                     raise error
                 return result
 
-            completion: Completion = _FutureCompletion(self._pool.submit(run))
+            pool = (self._communication_pools[task.communication_domain]
+                    if task.communication_order is not None else self._pool)
+            completion: Completion = _FutureCompletion(pool.submit(run))
             self._pending.append(completion)
             if task.communication_order is not None:
-                self._last_cpu_communication = completion
+                self._last_cpu_communication[task.communication_domain] = completion
             return completion
 
         torch = self.torch
@@ -333,6 +341,8 @@ class TorchBackend:
                 if not observed and first_error is None:
                     first_error = exc
         self._pool.shutdown(wait=True, cancel_futures=False)
+        for pool in self._communication_pools.values():
+            pool.shutdown(wait=True, cancel_futures=False)
         self._pending.clear()
         if first_error is not None:
             raise first_error

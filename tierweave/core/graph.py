@@ -16,6 +16,7 @@ class Lane(str, Enum):
     H2D = "h2d"
     D2H = "d2h"
     COMM = "comm"
+    CPU_COMM = "cpu_comm"
     OPTIMIZER = "optimizer"
 
 
@@ -97,10 +98,15 @@ class Task:
             if (isinstance(self.communication_order, bool) or
                     not isinstance(self.communication_order, int) or self.communication_order < 0):
                 raise ValueError("Communication order must be a nonnegative integer")
-            if self.fused is None and self.lane is not Lane.COMM:
-                raise ValueError("Ordered communication must execute on the COMM lane")
+            if self.fused is None and self.lane not in {Lane.COMM, Lane.CPU_COMM}:
+                raise ValueError("Ordered communication must execute on a communication lane")
         object.__setattr__(self, "dependencies", dependencies)
         object.__setattr__(self, "resources", MappingProxyType(resources))
+
+    @property
+    def communication_domain(self) -> str:
+        """Host collectives and CUDA communication have independent issue queues."""
+        return "cpu" if self.lane is Lane.CPU_COMM else "device"
 
 
 class Completion(Protocol):
@@ -180,6 +186,12 @@ class TaskGraph:
             raise ValueError("Communication order must be unique within a rank")
         return tuple(key for _, key in communication)
 
+    def communication_sequences(self) -> dict[str, tuple[str, ...]]:
+        sequence = self.communication_sequence()
+        return {domain: tuple(key for key in sequence
+                              if self.tasks[key].communication_domain == domain)
+                for domain in ("device", "cpu")}
+
     def effective_dependencies(self) -> dict[str, tuple[str, ...]]:
         """Completion dependencies, including certified physical admission gates.
 
@@ -193,12 +205,12 @@ class TaskGraph:
         if self.scheduling is not None and not isinstance(self.scheduling, SchedulingPolicy):
             raise TypeError("Graph scheduling must be a SchedulingPolicy")
         result = {key: task.dependencies for key, task in self.tasks.items()}
-        sequence = self.communication_sequence()
-        predecessors = ordered_completion_predecessors(tuple(self.tasks[key].fused for key in sequence))
-        for index, current in enumerate(sequence):
-            result[current] = tuple(dict.fromkeys(
-                (*result[current], *(sequence[previous] for previous in predecessors[index]))
-            ))
+        for sequence in self.communication_sequences().values():
+            predecessors = ordered_completion_predecessors(tuple(self.tasks[key].fused for key in sequence))
+            for index, current in enumerate(sequence):
+                result[current] = tuple(dict.fromkeys(
+                    (*result[current], *(sequence[previous] for previous in predecessors[index]))
+                ))
         policy = self.scheduling
         if policy is None:
             return result
@@ -219,14 +231,16 @@ class TaskGraph:
                 if amount > policy.capacities[resource]:
                     raise ValueError(f"Task {key!r} exceeds scheduling capacity of {resource!r}")
 
-        # One deterministic wave accounts for every declared resource plus one
-        # in-flight slot per task. Capacity is never assumed to return merely
-        # because a launch completed. This deliberately sacrifices concurrency
-        # to make admission-induced waits visible to cross-rank validation.
+        # Ordinary tasks retain the existing deterministic admission waves.
+        # Host collectives have one independent in-flight slot: otherwise a
+        # collective waiting on remote backward could consume the only slot
+        # needed for local PP/backward progress. Its lane/order edges bound it.
         previous_wave: tuple[str, ...] = ()
         current_wave: list[str] = []
         used = {resource: 0 for resource in policy.capacities}
         for key in order:
+            if self.tasks[key].lane is Lane.CPU_COMM:
+                continue
             resources = self.tasks[key].resources
             if (len(current_wave) >= policy.max_in_flight or any(
                 used[resource] + amount > policy.capacities[resource]
@@ -239,14 +253,35 @@ class TaskGraph:
             current_wave.append(key)
             for resource, amount in resources.items():
                 used[resource] += amount
+        # Explicit hardware resources still apply across both execution
+        # domains. Include host collectives in a resource's capacity waves
+        # whenever they claim it; no implicit device/host serialization is
+        # introduced for resources that CPU communication does not use.
+        host_resources = {resource for task in self.tasks.values() if task.lane is Lane.CPU_COMM
+                          for resource in task.resources}
+        for resource in sorted(host_resources):
+            previous_resource_wave: tuple[str, ...] = ()
+            resource_wave: list[str] = []
+            resource_used = 0
+            for key in order:
+                amount = self.tasks[key].resources.get(resource, 0)
+                if not amount:
+                    continue
+                if resource_used + amount > policy.capacities[resource]:
+                    previous_resource_wave = tuple(resource_wave)
+                    resource_wave = []
+                    resource_used = 0
+                result[key] = tuple(dict.fromkeys((*result[key], *previous_resource_wave)))
+                resource_wave.append(key)
+                resource_used += amount
         return result
 
     def launch_dependencies(self) -> dict[str, tuple[str, ...]]:
         """Host submission order only; these edges never carry input values."""
         result: dict[str, tuple[str, ...]] = {key: () for key in self.tasks}
-        sequence = self.communication_sequence()
-        for previous, current in zip(sequence, sequence[1:]):
-            result[current] = (previous,)
+        for sequence in self.communication_sequences().values():
+            for previous, current in zip(sequence, sequence[1:]):
+                result[current] = (previous,)
         return result
 
     def execution_signature(self) -> tuple[Any, ...]:

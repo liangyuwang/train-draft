@@ -21,6 +21,7 @@ tierweave/
     backends/torch.py      PyTorch stream/event backend
     distributed.py         ProcessGroups and Communicator execution
     memory.py              Bounded typed host/device slots and retirement leases
+    host_memory.py         Shared host arenas, write exclusion and gradient epochs
     weights.py             Compute-weight storage, leases and publication
   compiler/
     validation.py          Generic topology and complete rank-graph validation
@@ -34,6 +35,7 @@ tierweave/
   training/
     engine.py              Unified training orchestration
     state.py               Gradients, owner state and training checkpoints
+    offload.py             Init-time block weight/gradient placement resolution
     buffers.py             Shared pure transfer-slot sizing for runtime/preview
     optim.py               Functional Muon and AdamW update kernels
     lowering.py            Block/offload graph construction and retirement
@@ -117,6 +119,16 @@ The weight store tracks backing and pending versions and blocks readers until
 publication commits on both sources and receiving replicas. Training checkpoint
 metadata and optimizer restore remain in `training.state`; drained weight
 restore belongs to `runtime.weights`.
+
+CPU gradient offload keeps the same boundaries: `training.offload` resolves
+block choices to one placement per unique parameter before allocation;
+`planning.buckets` derives host intersections and representative ranks from
+explicit replica groups. `runtime.host_memory` owns shared mappings and locks,
+while `runtime.distributed` executes the CPU hierarchy and setup/restore
+metadata exchanges. Training retains gradient readiness, optimizer math,
+checkpoint validation and publication dependencies. CPU and device update
+paths share these existing contracts rather than introducing another optimizer
+or parallelism framework. See [CPU offload](cpu_offload.md).
 
 `modeling.FunctionalBlock` consumes `core.WeightView` rather than a concrete
 runtime lease type. Its backward method accepts `core.GradientSink`, using only

@@ -9,6 +9,7 @@ import unittest
 from tierweave.core import CommunicationCall, ParallelMesh, validate_manifests
 from tierweave.core import Lane, Task, TaskGraph
 from tierweave.core import ParameterPlacement
+from tierweave.core import BucketLayout, ParameterRegion
 from tierweave.compiler import RankGraphDescription, describe_rank_graph, validate_joint_graphs
 from tierweave.training import plan_joint_communication
 from tierweave.training import PipelineGraphBuilder, StageCallbacks
@@ -32,6 +33,41 @@ def registry(mesh):
 
 
 class JointScheduleTests(unittest.TestCase):
+    def test_cpu_bucket_domains_do_not_reclassify_pp_or_device_buckets(self):
+        mesh = ParallelMesh(4, 2, 2)
+        parameters = registry(mesh)
+        buckets = tuple(BucketLayout(
+            item.key, (item.key,), item.group, item.stage, item.owner_rank,
+            item.dtype, "streamed", 16, (ParameterRegion(item.key, 0, 16, item.shape),),
+            gradient_residency="cpu" if item.stage == 1 else "device",
+        ) for item in parameters)
+        plan = plan_joint_communication(mesh, pipeline_metadata(mesh), parameters,
+            microbatches=3, parameter_order=tuple(item.key for item in parameters), buckets=buckets)
+        for calls in plan.manifests.values():
+            for call in calls:
+                if call.operation in {"send", "recv", "batch_p2p"}:
+                    self.assertEqual(call.domain, "device")
+                elif call.order == plan.update_orders["statistics"]:
+                    self.assertEqual(call.domain, "cpu")
+                elif call.operation in {"reduce", "broadcast"}:
+                    self.assertEqual(call.domain, "cpu" if call.group == "dense_dp/1" else "device")
+        validate_manifests(mesh.groups(), plan.manifests)
+
+    def test_singleton_cpu_publication_keeps_its_logical_completion_call(self):
+        mesh = ParallelMesh(2, 1, 2)
+        parameters = registry(mesh)
+        buckets = tuple(BucketLayout(
+            item.key, (item.key,), item.group, item.stage, item.owner_rank,
+            item.dtype, "streamed", 16, (ParameterRegion(item.key, 0, 16, item.shape),),
+            gradient_residency="cpu",
+        ) for item in parameters)
+        plan = plan_joint_communication(mesh, pipeline_metadata(mesh), parameters,
+            microbatches=3, parameter_order=tuple(item.key for item in parameters), buckets=buckets)
+        for item in parameters:
+            call = next(call for call in plan.manifests[item.owner_rank]
+                        if call.order == plan.update_orders[f"publish/{item.key}"])
+            self.assertEqual((call.operation, call.domain), ("broadcast", "cpu"))
+
     def test_all_modes_share_one_manifest_and_final_commit(self):
         for stages in (1, 2, 4):
             mesh = ParallelMesh(nodes=stages * 2, gpus_per_node=2, pp_degree=stages)

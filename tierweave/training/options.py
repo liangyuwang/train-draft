@@ -35,6 +35,15 @@ def _scheduling_effects(memory: str, performance: str) -> tuple[EffectSpec, ...]
 
 _ENGINE_OPTIONS = (
     OptionSpec(
+        "engine.grad_transfer_window", int, 2,
+        description="Maximum backward gradient packets admitted before their D2H and CPU accumulation retire.",
+        unit="packets", minimum=1, scope="rank", change_timing="rebuild_engine_collectively",
+        effects=_scheduling_effects(
+            "Bounds offloaded gradient source lifetimes and pinned receive slots independently of weight prefetch.",
+            "Can overlap backward, D2H and CPU accumulation; CPU memory and transfer bandwidth remain shared.",
+        ),
+    ),
+    OptionSpec(
         "engine.prefetch_depth", int, 2,
         description="Maximum number of local block weight operations staged ahead, including active use.",
         unit="operations", minimum=1, scope="rank", change_timing="rebuild_engine_collectively",
@@ -116,7 +125,7 @@ _ENGINE_REGISTRY = ConfigRegistry(
 _TRAINING_REGISTRY = ConfigRegistry(
     (*_ENGINE_OPTIONS, OptionSpec(
         "runtime.max_pinned_bytes", int, DEFAULT_MAX_PINNED_BYTES,
-        description="Per-rank byte limit shared by weight, optimizer and publication staging leases.",
+        description="Per-rank byte limit shared by weight, gradient, optimizer and publication staging leases.",
         unit="bytes", minimum=1, scope="rank", change_timing="recreate_store_and_rebuild_engine_collectively",
         effects=_scheduling_effects(
             "Bounds staging allocation; excludes CPU authoritative state, inputs, activations and kernel workspace.",

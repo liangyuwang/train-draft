@@ -1,0 +1,170 @@
+"""CPU optimizer/update regressions for an external validation environment.
+
+These definitions were not executed during the source-only implementation.
+"""
+import importlib.util
+import math
+from types import SimpleNamespace
+import unittest
+
+from tierweave.core import BucketLayout, Lane, ParameterPlacement, ParameterRegion, ParallelMesh, Task, TaskContext, TaskGraph
+from tierweave.runtime import Residency
+from tierweave.training import (
+    EngineConfig, InvocationDescription, OptimizerConfig, ParameterDescription, ParameterSpec,
+    RankDescription, TrainingDescription, UpdateGraphBuilder, compile_training_preview,
+)
+
+
+def update_graph(*, optimizer="adamw", mixed=False, window=1):
+    keys = ("cpu", "gpu") if mixed else ("cpu",)
+    graph = TaskGraph()
+    graph.add(Task("begin", Lane.COMPUTE, lambda _: None))
+    graph.add(Task("pp", Lane.COMM, lambda _: None, ("begin",), communication_order=0))
+    entries, buckets, backward, readers = {}, {}, {}, {}
+    for key in keys:
+        where = "cpu" if key == "cpu" else "device"
+        spec = ParameterSpec(key, residency=Residency.STREAMED,
+                             optimizer=OptimizerConfig(kind=optimizer), gradient_residency=where)
+        entries[key] = SimpleNamespace(spec=spec, backing=SimpleNamespace(shape=(2, 3)))
+        buckets[key] = BucketLayout(key, (key,), "local", 0, 0, "bfloat16", "streamed", 6,
+                                    (ParameterRegion(key, 0, 6, (2, 3)),), gradient_residency=where)
+        backward[key], readers[key] = f"ready/{key}", (f"reader/{key}",)
+        graph.add(Task(backward[key], Lane.CPU if where == "cpu" else Lane.COMPUTE,
+                       lambda _: None, ("begin",)))
+        graph.add(Task(readers[key][0], Lane.CPU, lambda _: None, (backward[key],)))
+    store = SimpleNamespace(rank=0, device=SimpleNamespace(type="cuda"), entries=entries,
+                            buckets=buckets)
+    orders = {"statistics": 10}
+    for index, key in enumerate(keys):
+        orders[f"reduce/{key}"] = index + 1
+        orders[f"publish/{key}"] = index + 20
+    result = UpdateGraphBuilder(store, keys, keys,
+        EngineConfig(optimizer_window=window, max_grad_norm=1.0), None, {}, 0,
+        communication_orders=orders).build(graph, begin_id="begin", last_backward=backward,
+                                            reader_releases=readers)
+    return graph, result
+
+
+class CpuUpdateGraphTests(unittest.TestCase):
+    def test_cpu_adamw_and_its_statistics_need_no_gpu_optimizer_or_empty_dma(self):
+        graph, _ = update_graph()
+        self.assertEqual(graph.tasks["step0/reduce/cpu"].lane, Lane.CPU_COMM)
+        self.assertEqual(graph.tasks["step0/optimizer/cpu/cpu_prepare"].lane, Lane.CPU)
+        self.assertNotIn("step0/device_statistics_host", graph.tasks)
+        self.assertFalse(any("/muon_" in task for task in graph.tasks))
+        self.assertFalse(any(task.lane in {Lane.H2D, Lane.D2H, Lane.OPTIMIZER}
+                             for task in graph.tasks.values()))
+
+    def test_cpu_dp_has_no_implicit_pp_completion_or_launch_dependency(self):
+        graph, _ = update_graph()
+        self.assertNotIn("pp", graph.effective_dependencies()["step0/reduce/cpu"])
+        self.assertNotIn("pp", graph.launch_dependencies()["step0/reduce/cpu"])
+        self.assertEqual(graph.communication_sequences()["device"], ("pp",))
+
+    def test_mixed_gradient_statistics_move_only_device_summary_to_host(self):
+        graph, _ = update_graph(mixed=True, window=2)
+        self.assertEqual(graph.tasks["step0/device_statistics_host"].lane, Lane.D2H)
+        self.assertEqual(graph.tasks["step0/cpu_gradient_statistics"].lane, Lane.CPU)
+        self.assertEqual(graph.tasks["step0/global_statistics"].lane, Lane.CPU_COMM)
+        self.assertIn("step0/accept_gradients", graph.tasks["step0/optimizer/gpu/compute"].dependencies)
+        self.assertIn("step0/accept_gradients", graph.tasks["step0/optimizer/cpu/cpu_prepare"].dependencies)
+
+    def test_muon_transfer_slots_retire_before_commit_and_old_reader_gates_apply(self):
+        graph, _ = update_graph(optimizer="muon")
+        self.assertEqual(graph.tasks["step0/optimizer/cpu/muon_load"].lane, Lane.H2D)
+        self.assertEqual(graph.tasks["step0/optimizer/cpu/muon_compute"].lane, Lane.OPTIMIZER)
+        self.assertEqual(graph.tasks["step0/optimizer/cpu/muon_copy"].lane, Lane.D2H)
+        apply = graph.tasks["step0/optimizer/cpu/cpu_apply"]
+        self.assertIn("step0/optimizer/cpu/muon_retire", apply.dependencies)
+        self.assertIn("reader/cpu", apply.dependencies)
+
+    def test_singleton_preview_accepts_legacy_cpu_gradient_without_group_setup(self):
+        description = TrainingDescription(
+            ParallelMesh(1, 1),
+            (ParameterDescription(ParameterPlacement("weight", 0, "dense_dp/0", 0, (2, 3)),
+                                  Residency.STREAMED, OptimizerConfig(kind="adamw"), "cpu"),),
+            (RankDescription(0, (InvocationDescription("block", ("weight",)),)),), (),
+        )
+        result = compile_training_preview(description).to_dict()
+        self.assertEqual(result["metadata"]["communication_scope"], "local-no-collectives")
+        self.assertEqual(result["metadata"]["resources"][0]["compute_gradient_bytes"], 0)
+
+
+@unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch is not installed; dependencies are never downloaded")
+class CpuOptimizerNumericalTests(unittest.TestCase):
+    def test_split_muon_preserves_complete_shapes_nesterov_and_configured_precision(self):
+        import torch
+        from tierweave.training.optim import finish_muon, prepare_muon
+
+        for shape in ((5, 3), (3, 5), (2, 5, 3)):
+            for dtype in ("float32", "bfloat16"):
+                for nesterov in (False, True):
+                    with self.subTest(shape=shape, dtype=dtype, nesterov=nesterov):
+                        config = OptimizerConfig(momentum=0.7, ns_steps=2, nesterov=nesterov,
+                                                 orthogonal_dtype=dtype)
+                        gradient = torch.arange(math.prod(shape), dtype=torch.float32).reshape(shape) / 13 - 0.8
+                        momentum = torch.full(shape, 0.125)
+                        before_grad, before_momentum = gradient.clone(), momentum.clone()
+                        state = momentum * config.momentum + gradient * (1 - config.momentum)
+                        expected = gradient * (1 - config.momentum) + state * config.momentum if nesterov else state
+                        transpose = shape[-2] > shape[-1]
+                        expected = expected.transpose(-2, -1) if transpose else expected
+                        scale = expected.abs().amax(dim=(-2, -1), keepdim=True)
+                        expected = expected / torch.where(scale > 0, scale, torch.ones_like(scale))
+                        expected = expected / expected.norm(dim=(-2, -1), keepdim=True).clamp_min(config.eps)
+                        expected = expected.to(getattr(torch, dtype))
+                        for _ in range(config.ns_steps):
+                            gram = expected @ expected.transpose(-2, -1)
+                            expected = 3.4445 * expected + (-4.775 * gram + 2.0315 * (gram @ gram)) @ expected
+                        expected = expected.transpose(-2, -1) if transpose else expected
+                        expected = expected.float() * math.sqrt(max(1.0, shape[-2] / shape[-1]))
+                        prepared, actual_state = prepare_muon(gradient, momentum, config)
+                        self.assertEqual(tuple(prepared.shape), shape)
+                        self.assertEqual(prepared.dtype, getattr(torch, dtype))
+                        torch.testing.assert_close(actual_state, state)
+                        torch.testing.assert_close(finish_muon(prepared, config), expected)
+                        torch.testing.assert_close(gradient, before_grad)
+                        torch.testing.assert_close(momentum, before_momentum)
+
+    def test_cpu_accumulation_adamw_and_publication_match_reference(self):
+        import torch
+        from tierweave.training import ParameterStore
+
+        config = OptimizerConfig(kind="adamw", lr=0.03, weight_decay=0.1, beta1=0.8, beta2=0.95)
+        initial = torch.tensor([[1., -2., 3.], [-4., 5., -6.]])
+        contributions = (torch.full_like(initial, 0.03).to(torch.bfloat16),
+                         torch.full_like(initial, -0.01), None)
+        store = ParameterStore("cpu", max_pinned_bytes=4096)
+        store.register(ParameterSpec("weight", residency=Residency.STREAMED,
+                                     optimizer=config, gradient_residency="cpu"), initial)
+        store.configure_slots(1, 1, invocation_keys=(("weight",),), grad_transfer_window=1)
+        ctx = TaskContext("test", {}, None)
+        store.begin_step(0)
+        expected_gradient = torch.zeros_like(initial)
+        for contribution in contributions:
+            lease = store.reserve_gradient_transfer(("weight",), 0)
+            transfer = store.copy_gradients_to_cpu({"weight": contribution}, lease, ctx)
+            store.accumulate_cpu_gradients(transfer)
+            self.assertTrue(lease.host.released)
+            if contribution is not None:
+                expected_gradient.add_(contribution.float())
+        torch.testing.assert_close(store.gradient("weight"), expected_gradient)
+        reference = torch.nn.Parameter(initial.clone())
+        optimizer = torch.optim.AdamW([reference], lr=config.lr, weight_decay=config.weight_decay,
+                                      betas=(config.beta1, config.beta2), eps=config.eps)
+        reference.grad = expected_gradient
+        optimizer.step()
+        update = store.prepare_cpu_update("weight")
+        self.assertIsNone(update.host_input)
+        torch.testing.assert_close(store.entries["weight"].master, initial)
+        store.apply_cpu_update(update)
+        store.prepare_cpu_publication("weight", 1)
+        store.commit_cpu_publication("weight", 1)
+        torch.testing.assert_close(store.entries["weight"].master, reference)
+        torch.testing.assert_close(store.entries["weight"].backing, reference.detach().to(torch.bfloat16))
+        self.assertEqual(store.pool.active_leases, 0)
+        store.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

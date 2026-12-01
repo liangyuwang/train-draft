@@ -78,13 +78,26 @@ def update_direction(
             denominator = (second / (1 - config.beta2 ** step)).sqrt().add_(config.eps)
             return numerator / denominator, {"first_moment": first, "second_moment": second}
 
-        if gradient.ndim < 2:
+        matrix, momentum = prepare_muon(gradient, state["momentum"], config)
+        return finish_muon(matrix, config), {"momentum": momentum}
+
+
+def prepare_muon(gradient: Any, momentum: Any, config: OptimizerConfig) -> tuple[Any, Any]:
+    """Elementwise state update and normalization; may run entirely on CPU.
+
+    Return the normalized orthogonalization input in its original matrix shape,
+    in the explicitly configured precision, and the new FP32 momentum. Neither
+    authoritative input is mutated; Nesterov sends the combined direction.
+    """
+    import torch
+
+    with torch.no_grad():
+        if config.kind != "muon" or gradient.ndim < 2:
             raise ValueError("Muon requires complete matrices")
-        momentum = state["momentum"] * config.momentum + gradient * (1 - config.momentum)
-        direction = (
-            gradient * (1 - config.momentum) + momentum * config.momentum
-            if config.nesterov else momentum
-        )
+        gradient = gradient.float()
+        momentum = momentum * config.momentum + gradient * (1 - config.momentum)
+        direction = (gradient * (1 - config.momentum) + momentum * config.momentum
+                     if config.nesterov else momentum)
         transpose = direction.shape[-2] > direction.shape[-1]
         matrix = direction.transpose(-2, -1) if transpose else direction
         # Squaring a finite FP32 matrix directly can overflow (or underflow)
@@ -95,11 +108,25 @@ def update_direction(
         matrix = matrix / safe_scale
         matrix = matrix / matrix.norm(dim=(-2, -1), keepdim=True).clamp_min(config.eps)
         matrix = matrix.to(getattr(torch, config.orthogonal_dtype))
+        return (matrix.transpose(-2, -1) if transpose else matrix), momentum
+
+
+def finish_muon(normalized: Any, config: OptimizerConfig) -> Any:
+    """Only Newton--Schulz and shape scaling; never transfers optimizer state."""
+    import torch
+
+    with torch.no_grad():
+        if config.kind != "muon" or normalized.ndim < 2:
+            raise ValueError("Muon requires complete matrices")
+        if normalized.dtype != getattr(torch, config.orthogonal_dtype):
+            raise ValueError("Muon input precision differs from its configuration")
+        transpose = normalized.shape[-2] > normalized.shape[-1]
+        matrix = normalized.transpose(-2, -1) if transpose else normalized
         for _ in range(config.ns_steps):
             gram = matrix @ matrix.transpose(-2, -1)
             polynomial = -4.775 * gram + 2.0315 * (gram @ gram)
             matrix = 3.4445 * matrix + polynomial @ matrix
         if transpose:
             matrix = matrix.transpose(-2, -1)
-        shape_scale = math.sqrt(max(1.0, gradient.shape[-2] / gradient.shape[-1]))
-        return matrix.float() * shape_scale, {"momentum": momentum}
+        shape_scale = math.sqrt(max(1.0, normalized.shape[-2] / normalized.shape[-1]))
+        return matrix.float() * shape_scale

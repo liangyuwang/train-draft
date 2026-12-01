@@ -56,6 +56,7 @@ class EngineConfig:
     check_finite: bool = engine_option_default("check_finite")
     max_grad_norm: float | None = engine_option_default("max_grad_norm")
     max_retained_bytes: int | None = engine_option_default("max_retained_bytes")
+    grad_transfer_window: int = engine_option_default("grad_transfer_window")
 
     def __post_init__(self) -> None:
         values = validate_engine_options({
@@ -64,6 +65,7 @@ class EngineConfig:
             "check_finite": self.check_finite,
             "max_grad_norm": self.max_grad_norm,
             "max_retained_bytes": self.max_retained_bytes,
+            "grad_transfer_window": self.grad_transfer_window,
         })
         for name, value in values.items():
             object.__setattr__(self, name, value)
@@ -173,6 +175,12 @@ class TrainingEngine:
                 and communicator.groups.rank != store.rank):
             raise ValueError("Store and communicator global ranks differ")
         self.layout_plan = getattr(store, "layout_plan", None)
+        self._offload_signature = tuple(
+            (key, entry.spec.residency.value, entry.spec.gradient_residency)
+            for key, entry in sorted(store.entries.items()))
+        if communicator is not None and any(entry.spec.gradient_residency == "cpu" for entry in store.entries.values()):
+            if self.layout_plan is None:
+                raise ValueError("Distributed CPU gradients require an explicit bucket layout with rank_hosts")
         if scheduling is not None and not isinstance(scheduling, SchedulingPolicy):
             raise TypeError("scheduling must be a SchedulingPolicy")
         self.scheduling = scheduling
@@ -290,7 +298,8 @@ class TrainingEngine:
                 entry = store.entries[key]
                 if (placement.owner_rank != entry.spec.owner_rank or placement.dtype != entry.spec.dtype
                         or placement.shape != tuple(entry.backing.shape)
-                        or self.parameter_groups.get(key, placement.group) != placement.group):
+                        or self.parameter_groups.get(key, placement.group) != placement.group
+                        or self.layout_plan.bucket_for_parameter(key).gradient_residency != entry.spec.gradient_residency):
                     raise ValueError(f"Local parameter metadata differs from its bucket layout: {key}")
         self._validate_staging_budget()
         if (self.config.max_retained_bytes is not None
@@ -299,7 +308,7 @@ class TrainingEngine:
         if hasattr(store, "configure_slots"):
             store.configure_slots(self.config.prefetch_depth, self.config.optimizer_window,
                                   invocation_keys=tuple(call.block.parameter_keys for call in self.invocations),
-                                  retained_keys=self.retained_keys)
+                                  retained_keys=self.retained_keys, grad_transfer_window=self.config.grad_transfer_window)
 
     @property
     def block_plans(self) -> Mapping[int, tuple[BlockPlan, ...]] | None:
@@ -315,6 +324,8 @@ class TrainingEngine:
             parameters, self.buckets, self.store.rank, self.config.prefetch_depth,
             self.config.optimizer_window, tuple(call.block.parameter_keys for call in self.invocations),
             retained_keys=self.retained_keys,
+            gradient_residencies={key: entry.spec.gradient_residency for key, entry in self.store.entries.items()},
+            grad_transfer_window=self.config.grad_transfer_window,
         )
 
     def retained_memory(self, microbatches: int) -> dict[str, Any]:
@@ -402,6 +413,9 @@ class TrainingEngine:
             raise ValueError("Activation policies changed; rebuild the engine and its storage collectively")
         if tuple(call.plan for call in self.invocations) != self._local_block_plans:
             raise ValueError("Block communication changed; rebuild and certify the engine collectively")
+        if tuple((key, entry.spec.residency.value, entry.spec.gradient_residency)
+                 for key, entry in sorted(self.store.entries.items())) != self._offload_signature:
+            raise ValueError("Offload placement changed; rebuild the layout, storage and engine collectively")
         memory = self.retained_memory(len(batches))
         if self.config.max_retained_bytes is not None:
             required = memory["required_retained_bytes"]
@@ -427,6 +441,7 @@ class TrainingEngine:
             prefetch_depth=self.config.prefetch_depth, loss_fn=loss_fn, loss_scale=loss_scale,
             capture_external_stream=capture_external_stream,
             retained_keys=self.retained_keys,
+            grad_transfer_window=self.config.grad_transfer_window,
         )
         pipeline_plan = None
         joint_plan = None
@@ -548,9 +563,11 @@ class TrainingEngine:
             return value
 
         return canonical((dict(description.dependencies), dict(description.communication_tasks),
+                          dict(description.communication_domains),
                           dict(description.launch_dependencies), dict(description.fused_tasks),
                           description.scheduling, self.slot_layouts(), self._activation_signature,
-                          self.retained_keys, self.config.max_retained_bytes, self._block_signature))
+                          self.retained_keys, self.config.max_retained_bytes, self._block_signature,
+                          self._offload_signature))
 
     def _certify_pipeline(
         self, plan: CompiledStep | None, control_group: Any, *, error: Exception | None = None,

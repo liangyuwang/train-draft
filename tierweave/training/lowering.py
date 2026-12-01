@@ -5,13 +5,54 @@ single-stage engine and the PP 1F1B compiler use the same implementation.
 """
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Any, Callable, Mapping, Sequence
 
 from ..core.graph import Lane, Task, TaskContext, TaskGraph
 from ..core.blocks import Invocation
 from ..core.communication import CommunicationCall
 from .state import ParameterStore
+
+
+class _GradientPacket:
+    """One backward's sink; offloaded gradients stay in their produced dtype."""
+
+    def __init__(
+        self, store: ParameterStore, keys: tuple[str, ...], cpu_keys: tuple[str, ...], lease: Any,
+    ) -> None:
+        self.store = store
+        self.keys = frozenset(keys)
+        # None still retires this backward's contribution to a shared key.
+        self.gradients: dict[str, Any] = dict.fromkeys(cpu_keys)
+        self.weights = tuple(lease.tensors.values())
+
+    def parameter_version(self, key: str) -> int:
+        return self.store.parameter_version(key)
+
+    def accumulate(self, key: str, gradient: Any) -> None:
+        if key not in self.keys:
+            raise ValueError("A backward may only contribute its declared parameter keys")
+        if key not in self.gradients:
+            self.store.accumulate(key, gradient)
+        elif gradient is not None:
+            value = gradient.detach()
+            if value.numel():
+                pointer = value.untyped_storage().data_ptr()
+                if any(weight.device == value.device and weight.numel()
+                       and weight.untyped_storage().data_ptr() == pointer for weight in self.weights):
+                    # Weight slots retire after backward, independently of D2H.
+                    # Copy only a custom adapter's escaping weight alias.
+                    value = value.clone()
+            previous = self.gradients[key]
+            # FunctionalBlock contributes once. Adapters may contribute the
+            # same key repeatedly without mutating an autograd-owned tensor.
+            self.gradients[key] = value if previous is None else previous.float() + value.float()
+
+
+@dataclass
+class _BackwardResult:
+    input_gradient: Any
+    gradients: dict[str, Any]
 
 
 class FunctionalStageLowerer:
@@ -28,10 +69,12 @@ class FunctionalStageLowerer:
         self, store: ParameterStore, invocations: Sequence[Invocation], batches: Sequence[Any],
         *, version: int, prefetch_depth: int, loss_fn: Callable[[Any, Any], Any] | None,
         loss_scale: float = 1.0, prefix: str | None = None, capture_external_stream: bool = True,
-        retained_keys: Sequence[str] = (),
+        retained_keys: Sequence[str] = (), grad_transfer_window: int = 2,
     ) -> None:
         if prefetch_depth < 1:
             raise ValueError("Prefetch depth must be positive")
+        if type(grad_transfer_window) is not int or grad_transfer_window < 1:
+            raise ValueError("Gradient transfer window must be a positive integer")
         if not isinstance(capture_external_stream, bool):
             raise TypeError("capture_external_stream must be a bool")
         self.store = store
@@ -39,6 +82,7 @@ class FunctionalStageLowerer:
         self.batches = tuple(batches)
         self.version = version
         self.prefetch_depth = prefetch_depth
+        self.grad_transfer_window = grad_transfer_window
         self.loss_fn = loss_fn
         self.loss_scale = loss_scale
         self.capture_external_stream = capture_external_stream
@@ -61,6 +105,8 @@ class FunctionalStageLowerer:
         self._retained_load: str | None = None
         self._retained_input_release: str | None = None
         self._phase_tasks: dict[tuple[int, str, str], str] = {}
+        self._gradient_releases: list[str] = []
+        self._last_cpu_accumulation: dict[str, str] = {}
 
     def bind_communication(
         self, graph: TaskGraph, orders: Mapping[tuple[int, int, str, str], int],
@@ -282,6 +328,19 @@ class FunctionalStageLowerer:
         for index in reversed(range(len(self.invocations))):
             call = self.invocations[index]
             name = f"mb{microbatch}/b{index}"
+            keys = call.block.parameter_keys
+            cpu_keys = tuple(key for key in keys
+                             if self.store.entries[key].spec.gradient_residency == "cpu")
+            reserved = None
+            if cpu_keys:
+                slot_deps = [self.begin_id]
+                if len(self._gradient_releases) >= self.grad_transfer_window:
+                    slot_deps.append(self._gradient_releases[-self.grad_transfer_window])
+                # Admit before backward produces gradients. This bounds GPU
+                # sources as well as host receives, independently of weights.
+                reserved = self._add(f"{name}/gradient_reserve", Lane.CPU,
+                    lambda ctx, keys=cpu_keys: self.store.reserve_gradient_transfer(keys, self.version),
+                    slot_deps)
             retained = call.activation_policy == "retain"
             if retained:
                 loaded = self._retained_leases[microbatch, index]
@@ -290,17 +349,47 @@ class FunctionalStageLowerer:
             record = self._records[microbatch][index]
 
             def backward(ctx: TaskContext, block=call.block, rid=record, load=loaded, grad=upstream,
+                         keys=keys, cpu_keys=cpu_keys,
                          declared=call.plan.contract("backward") is not None) -> Any:
                 kwargs = {"context": ctx} if declared else {}
-                return block.backward(ctx.get(rid), ctx.get(grad), ctx.get(load), self.store, **kwargs)
+                if not cpu_keys:
+                    return block.backward(ctx.get(rid), ctx.get(grad), ctx.get(load), self.store, **kwargs)
+                packet = _GradientPacket(self.store, keys, cpu_keys, ctx.get(load))
+                input_gradient = block.backward(ctx.get(rid), ctx.get(grad), ctx.get(load), packet, **kwargs)
+                return _BackwardResult(input_gradient, packet.gradients)
 
             deps = (loaded, record, upstream,
+                    *((reserved,) if reserved is not None else ()),
                     *(dependencies if index == len(self.invocations) - 1 else ()))
             computed = self._add(name, Lane.COMPUTE, backward, deps, seconds=call.backward_seconds)
             self._phase_tasks[microbatch, call.id, "backward"] = computed
             upstream = computed
-            for key in call.block.parameter_keys:
+            for key in keys:
                 self.last_backward[key] = computed
+            if cpu_keys:
+                upstream = self._add(f"{name}/input_gradient", Lane.COMPUTE,
+                    lambda ctx, source=computed: ctx.get(source).input_gradient, (computed,))
+                def copy_gradients(ctx: TaskContext, source=computed, lease=reserved) -> Any:
+                    result = ctx.get(source)
+                    packet, result.gradients = result.gradients, {}
+                    # Source references belong to this DMA completion only;
+                    # neither PP input-grad consumers nor CPU adds retain them.
+                    ctx.retain(packet)
+                    return self.store.copy_gradients_to_cpu(packet, ctx.get(lease), ctx)
+
+                copied = self._add(f"{name}/gradient_copy", Lane.D2H, copy_gradients, (computed, reserved))
+                previous = tuple(self._last_cpu_accumulation[key] for key in cpu_keys
+                                 if key in self._last_cpu_accumulation)
+                accumulated = self._add(f"{name}/gradient_accumulate", Lane.CPU,
+                    lambda ctx, source=copied: self.store.accumulate_cpu_gradients(ctx.get(source)),
+                    (copied, *previous), priority=20)
+                # The store releases the receive slot after accumulation. These
+                # tasks do not hold activation/weight readers or PP input grads.
+                self._gradient_releases.append(accumulated)
+                self.cleanup.append(accumulated)
+                for key in cpu_keys:
+                    self.last_backward[key] = accumulated
+                    self._last_cpu_accumulation[key] = accumulated
             released = self._add(f"{name}/record_release", Lane.CPU,
                                  lambda ctx, rid=record: ctx.get(rid).release(), (record, computed), priority=20)
             self.cleanup.append(released)

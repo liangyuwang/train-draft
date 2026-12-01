@@ -54,8 +54,8 @@ def simulate(graph: TaskGraph, capacities: Mapping[str, int] | None = None) -> S
     running: dict[str, SimulatedSpan] = {}
     occupied: set[Lane] = set()
     used = {key: 0 for key in capacities}
-    comm = graph.communication_sequence()
-    next_comm = 0
+    comm = graph.communication_sequences()
+    next_comm = {domain: 0 for domain in comm}
     now = 0.0
     spans: list[SimulatedSpan] = []
     while pending or running:
@@ -69,13 +69,16 @@ def simulate(graph: TaskGraph, capacities: Mapping[str, int] | None = None) -> S
         launched = False
         for key in sorted(pending, key=lambda x: (-graph.tasks[x].priority, -scores[x], x)):
             task = graph.tasks[key]
-            if graph.scheduling is not None and len(running) >= graph.scheduling.max_in_flight:
-                break
+            if (graph.scheduling is not None and task.lane is not Lane.CPU_COMM
+                    and sum(span.lane is not Lane.CPU_COMM for span in running.values())
+                    >= graph.scheduling.max_in_flight):
+                continue
             if not set(dependencies[key]) <= finished or task.lane in occupied:
                 continue
             if not set(launch_dependencies[key]) <= submitted:
                 continue
-            if task.communication_order is not None and comm[next_comm] != key:
+            domain = task.communication_domain
+            if task.communication_order is not None and comm[domain][next_comm[domain]] != key:
                 continue
             if any(used[resource] + amount > capacities[resource]
                    for resource, amount in task.resources.items()):
@@ -92,7 +95,7 @@ def simulate(graph: TaskGraph, capacities: Mapping[str, int] | None = None) -> S
             for resource, amount in task.resources.items():
                 used[resource] += amount
             if task.communication_order is not None:
-                next_comm += 1
+                next_comm[domain] += 1
             launched = True
         # Newly submitted predecessors may unlock an earlier-sorted task at
         # this same modeled time; do not advance to a completion prematurely.

@@ -58,7 +58,9 @@ class SchedulingPolicy:
 
     Graph lowering conservatively serializes tasks sharing a lane and creates
     bounded admission waves. The executor must use these exact capacities and
-    in-flight bound; changing either requires a new graph certificate.
+    in-flight bound; changing either requires a new graph certificate. The
+    bound covers ordinary tasks; CPU_COMM has one additional independent slot
+    while still honoring all explicitly declared resource capacities.
     """
 
     capacities: Mapping[str, int] = field(default_factory=dict)

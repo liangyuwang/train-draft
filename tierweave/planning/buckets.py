@@ -6,7 +6,7 @@ import math
 
 from ..core.communication import GroupSpec
 from ..core.layout import (
-    BucketLayout, BucketLayoutPlan, OptimizerShardLayout, ParameterLayoutSpec,
+    BucketHierarchy, BucketLayout, BucketLayoutPlan, OptimizerShardLayout, ParameterLayoutSpec,
     ParameterRegion, PersistentBufferSpec,
 )
 from .placement import InfeasiblePlacementError
@@ -30,6 +30,7 @@ def plan_bucket_layout(
     rank_stages: Mapping[int, int], bucket_target_bytes: int,
     state_memory_limits: Mapping[int, int] | None = None,
     balance_by: str = "state_bytes",
+    rank_hosts: Mapping[int, int] | None = None,
 ) -> BucketLayoutPlan:
     """Pack compatible whole parameters, assign whole buckets, then lay out arenas.
 
@@ -43,6 +44,11 @@ def plan_bucket_layout(
     no alternative packing exists. Reduce the target to retry smaller whole-unit
     buckets; no parameter or matrix is silently split. Timing balance requires
     an explicit finite estimate for every parameter.
+
+    CPU gradients require rank_hosts for non-singleton replica groups. Their
+    hierarchy combines each host's contributions in one shared accumulator,
+    then reduces host partial sums to the existing global optimizer owner.
+    Weight residency is independent of gradient residency.
     """
     _integer(bucket_target_bytes, "bucket_target_bytes", positive=True)
     if balance_by not in {"state_bytes", "compute_seconds"}:
@@ -78,6 +84,22 @@ def plan_bucket_layout(
             raise ValueError("Timing balance requires optimizer_seconds for every parameter")
         used_groups[group.name] = group
     ranks = sorted({rank for group in used_groups.values() for rank in group.ranks})
+    cpu_ranks = {rank for parameter in parameters if parameter.gradient_residency == "cpu"
+                 for rank in used_groups[parameter.group].ranks}
+    if rank_hosts is None:
+        if any(len(used_groups[parameter.group].ranks) > 1 for parameter in parameters
+               if parameter.gradient_residency == "cpu"):
+            raise ValueError("CPU gradient replica groups require explicit rank_hosts topology")
+        hosts = {rank: rank for rank in cpu_ranks}
+    else:
+        if not isinstance(rank_hosts, Mapping):
+            raise TypeError("rank_hosts must map global ranks to physical host ids")
+        hosts = dict(rank_hosts)
+        for rank, host in hosts.items():
+            _integer(rank, "host rank")
+            _integer(host, "host id")
+        if cpu_ranks - hosts.keys():
+            raise ValueError("rank_hosts must cover every CPU gradient participant")
     limits = None
     if state_memory_limits is not None:
         if not isinstance(state_memory_limits, Mapping) or set(state_memory_limits) != set(ranks):
@@ -89,11 +111,11 @@ def plan_bucket_layout(
     # Domains establish legal communication/storage compatibility. Explicitly
     # constrained units can share a bucket with unconstrained units, but two
     # conflicting owner constraints always start separate buckets.
-    domains: dict[tuple[int, str, str, str], list[ParameterLayoutSpec]] = {}
+    domains: dict[tuple[int, str, str, str, str], list[ParameterLayoutSpec]] = {}
     for parameter in parameters:
-        domain = (parameter.stage, parameter.group, parameter.dtype, parameter.residency)
+        domain = (parameter.stage, parameter.group, parameter.dtype, parameter.residency, parameter.gradient_residency)
         domains.setdefault(domain, []).append(parameter)
-    candidates: list[tuple[tuple[int, str, str, str], tuple[ParameterLayoutSpec, ...], int | None]] = []
+    candidates: list[tuple[tuple[int, str, str, str, str], tuple[ParameterLayoutSpec, ...], int | None]] = []
     for domain, items in sorted(domains.items()):
         current: list[ParameterLayoutSpec] = []
         owner: int | None = None
@@ -150,8 +172,29 @@ def plan_bucket_layout(
             unknown_seconds.add(owner)
     buckets = tuple(BucketLayout(
         f"bucket{index}", tuple(item.key for item in items), domain[1], domain[0], owners[index],
-        domain[2], domain[3], sum(item.numel for item in items), _regions(items),
+        domain[2], domain[3], sum(item.numel for item in items), _regions(items), domain[4],
     ) for index, (domain, items, _) in enumerate(candidates))
+
+    # A host shares one accumulated gradient per bucket. Distribute responsibility
+    # across its participating ranks without changing the global optimizer owner.
+    accumulated_bytes = {rank: 0 for rank in cpu_ranks}
+    hierarchies: list[BucketHierarchy] = []
+    for bucket in buckets:
+        if bucket.gradient_residency != "cpu":
+            continue
+        local_members: dict[int, list[int]] = {}
+        for rank in used_groups[bucket.group].ranks:
+            local_members.setdefault(hosts[rank], []).append(rank)
+        local_groups: list[GroupSpec] = []
+        representatives: list[int] = []
+        for host in sorted(local_members):
+            members = tuple(sorted(local_members[host]))
+            representative = (bucket.owner_rank if bucket.owner_rank in members else
+                              min(members, key=lambda rank: (accumulated_bytes[rank], rank)))
+            accumulated_bytes[representative] += bucket.numel * 4
+            local_groups.append(GroupSpec("cpu/local/" + ",".join(map(str, members)), "cpu_dp_local", members))
+            representatives.append(representative)
+        hierarchies.append(BucketHierarchy(bucket.id, tuple(local_groups), tuple(representatives)))
 
     shard_buckets: dict[tuple[int, str, int], list[BucketLayout]] = {}
     for bucket in buckets:
@@ -163,13 +206,15 @@ def plan_bucket_layout(
     buffers: list[PersistentBufferSpec] = []
     for index, domain in enumerate(sorted(domains)):
         items = [by_key[key] for bucket in buckets
-                 if (bucket.stage, bucket.group, bucket.dtype, bucket.residency) == domain for key in bucket.keys]
+                 if (bucket.stage, bucket.group, bucket.dtype, bucket.residency, bucket.gradient_residency) == domain
+                 for key in bucket.keys]
         regions = _regions(items)
         numel = sum(item.numel for item in items)
         members = used_groups[domain[1]].ranks
         for kind in ("backing", "gradient", *(("resident",) if domain[3] == "resident" else ())):
             buffers.append(PersistentBufferSpec(f"domain{index}/{kind}", kind,
-                "float32" if kind == "gradient" else domain[2], numel, members, regions))
+                "float32" if kind == "gradient" else domain[2], numel, members, regions,
+                location=(domain[4] if kind == "gradient" else "device" if kind == "resident" else "cpu")))
     by_bucket = {bucket.id: bucket for bucket in buckets}
     for shard in shards:
         items = [by_key[key] for identifier in shard.bucket_ids for key in by_bucket[identifier].keys]
@@ -183,6 +228,7 @@ def plan_bucket_layout(
         tuple(by_key[key] for bucket in buckets for key in bucket.keys),
         tuple(used_groups[name] for name in sorted(used_groups)), buckets, shards, tuple(buffers),
         state_bytes, {rank: None if rank in unknown_seconds else seconds[rank] for rank in ranks},
+        hosts, tuple(hierarchies),
     )
 
 
