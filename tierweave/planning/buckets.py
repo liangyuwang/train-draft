@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 import math
 
 from ..core.communication import GroupSpec
@@ -9,6 +10,7 @@ from ..core.layout import (
     BucketHierarchy, BucketLayout, BucketLayoutPlan, OptimizerShardLayout, ParameterLayoutSpec,
     ParameterRegion, PersistentBufferSpec,
 )
+from ..core.topology import MemoryDomain, ResourceTopology
 from .placement import InfeasiblePlacementError
 
 
@@ -31,6 +33,7 @@ def plan_bucket_layout(
     state_memory_limits: Mapping[int, int] | None = None,
     balance_by: str = "state_bytes",
     rank_hosts: Mapping[int, int] | None = None,
+    topology: ResourceTopology | None = None,
 ) -> BucketLayoutPlan:
     """Pack compatible whole parameters, assign whole buckets, then lay out arenas.
 
@@ -45,10 +48,13 @@ def plan_bucket_layout(
     buckets; no parameter or matrix is silently split. Timing balance requires
     an explicit finite estimate for every parameter.
 
-    CPU gradients require rank_hosts for non-singleton replica groups. Their
-    hierarchy combines each host's contributions in one shared accumulator,
-    then reduces host partial sums to the existing global optimizer owner.
-    Weight residency is independent of gradient residency.
+    CPU gradients use each replica group's intersection with declared shared
+    memory domains. Domain partial sums reduce to the global optimizer owner.
+    Legacy rank_hosts constructs one domain per physical host. A topology can
+    instead describe multiple domains on one host or a domain spanning hosts;
+    the runtime must support its declared memory backend. Domain capacities
+    bound persistent CPU tensor payload, excluding arena headers/backend
+    bookkeeping and transfer/kernel workspaces.
     """
     _integer(bucket_target_bytes, "bucket_target_bytes", positive=True)
     if balance_by not in {"state_bytes", "compute_seconds"}:
@@ -86,11 +92,10 @@ def plan_bucket_layout(
     ranks = sorted({rank for group in used_groups.values() for rank in group.ranks})
     cpu_ranks = {rank for parameter in parameters if parameter.gradient_residency == "cpu"
                  for rank in used_groups[parameter.group].ranks}
+    if topology is not None and not isinstance(topology, ResourceTopology):
+        raise TypeError("topology must be a ResourceTopology")
     if rank_hosts is None:
-        if any(len(used_groups[parameter.group].ranks) > 1 for parameter in parameters
-               if parameter.gradient_residency == "cpu"):
-            raise ValueError("CPU gradient replica groups require explicit rank_hosts topology")
-        hosts = {rank: rank for rank in cpu_ranks}
+        hosts = {} if topology is None else dict(topology.rank_hosts)
     else:
         if not isinstance(rank_hosts, Mapping):
             raise TypeError("rank_hosts must map global ranks to physical host ids")
@@ -98,8 +103,31 @@ def plan_bucket_layout(
         for rank, host in hosts.items():
             _integer(rank, "host rank")
             _integer(host, "host id")
-        if cpu_ranks - hosts.keys():
+    if topology is None:
+        if any(len(used_groups[parameter.group].ranks) > 1 for parameter in parameters
+               if parameter.gradient_residency == "cpu") and rank_hosts is None:
+            raise ValueError("CPU gradient replica groups require explicit topology or rank_hosts")
+        if rank_hosts is None and cpu_ranks:
+            # Singleton replica groups need no shared-allocation locality
+            # proof. Their rank identities are not physical host identities.
+            topology = ResourceTopology({}, tuple(MemoryDomain(f"rank/{rank}", (rank,)) for rank in ranks))
+        if rank_hosts is not None and cpu_ranks - hosts.keys():
             raise ValueError("rank_hosts must cover every CPU gradient participant")
+        if hosts:
+            legacy = ResourceTopology.from_hosts(hosts)
+            topology = ResourceTopology(hosts, (*legacy.cpu_domains, *(
+                MemoryDomain(f"rank/{rank}", (rank,)) for rank in ranks if rank not in hosts
+            )))
+    else:
+        if set(ranks) - set(topology.ranks):
+            raise ValueError("Topology must cover every participating rank")
+        if set(hosts) - set(topology.ranks) or any(
+            rank in topology.rank_hosts and topology.rank_hosts[rank] != host for rank, host in hosts.items()
+        ):
+            raise ValueError("rank_hosts differs from topology physical metadata")
+        hosts = {**topology.rank_hosts, **hosts}
+        if dict(topology.rank_hosts) != hosts:
+            topology = replace(topology, rank_hosts=hosts)
     limits = None
     if state_memory_limits is not None:
         if not isinstance(state_memory_limits, Mapping) or set(state_memory_limits) != set(ranks):
@@ -139,6 +167,27 @@ def plan_bucket_layout(
     seconds = {rank: 0.0 for rank in ranks}
     unknown_seconds: set[int] = set()
     owners: dict[int, int] = {}
+    domain_bytes: dict[str, int] = {}
+    domain_limits: dict[str, int | None] = {}
+    if topology is not None:
+        domain_limits = {domain.id: domain.capacity_bytes for domain in topology.cpu_domains}
+        # Backing and gradient memory is independent of optimizer ownership.
+        # Shared CPU paths allocate once per group/domain intersection; the
+        # device-gradient path keeps a private CPU backing for each rank.
+        widths = {"bfloat16": 2, "float16": 2, "float32": 4}
+        for parameter in parameters:
+            identifiers = [topology.cpu_domain(rank).id for rank in used_groups[parameter.group].ranks]
+            size = parameter.numel * widths[parameter.dtype]
+            if parameter.gradient_residency == "cpu":
+                identifiers = sorted(set(identifiers))
+                size += parameter.numel * 4
+            for identifier in identifiers:
+                domain_bytes[identifier] = domain_bytes.get(identifier, 0) + size
+        for identifier, size in domain_bytes.items():
+            limit = domain_limits[identifier]
+            if limit is not None and size > limit:
+                raise InfeasiblePlacementError(
+                    f"CPU memory domain {identifier!r} cannot fit {size} persistent backing/gradient bytes")
 
     def weight(index: int) -> float | int:
         items = candidates[index][1]
@@ -155,7 +204,16 @@ def plan_bucket_layout(
         possible = (constraint,) if constraint is not None else members
         required = sum(item.owner_state_bytes for item in items)
         elapsed = sum(item.optimizer_seconds for item in items if item.optimizer_seconds is not None)
-        feasible = [rank for rank in possible if limits is None or state_bytes[rank] + required <= limits[rank]]
+        feasible = []
+        for rank in possible:
+            if limits is not None and state_bytes[rank] + required > limits[rank]:
+                continue
+            if topology is not None:
+                identifier = topology.cpu_domain(rank).id
+                limit = domain_limits[identifier]
+                if limit is not None and domain_bytes.get(identifier, 0) + required > limit:
+                    continue
+            feasible.append(rank)
         if not feasible:
             raise InfeasiblePlacementError(
                 f"No legal owner can fit bucket {[item.key for item in items]} ({required} state bytes); "
@@ -165,6 +223,9 @@ def plan_bucket_layout(
         ))
         owners[index] = owner
         state_bytes[owner] += required
+        if topology is not None:
+            identifier = topology.cpu_domain(owner).id
+            domain_bytes[identifier] = domain_bytes.get(identifier, 0) + required
         seconds[owner] += elapsed
         if not math.isfinite(seconds[owner]):
             raise ValueError("Aggregate optimizer duration must remain finite")
@@ -175,20 +236,20 @@ def plan_bucket_layout(
         domain[2], domain[3], sum(item.numel for item in items), _regions(items), domain[4],
     ) for index, (domain, items, _) in enumerate(candidates))
 
-    # A host shares one accumulated gradient per bucket. Distribute responsibility
+    # A memory domain shares one accumulated gradient per bucket. Distribute responsibility
     # across its participating ranks without changing the global optimizer owner.
     accumulated_bytes = {rank: 0 for rank in cpu_ranks}
     hierarchies: list[BucketHierarchy] = []
     for bucket in buckets:
         if bucket.gradient_residency != "cpu":
             continue
-        local_members: dict[int, list[int]] = {}
+        local_members: dict[str, list[int]] = {}
         for rank in used_groups[bucket.group].ranks:
-            local_members.setdefault(hosts[rank], []).append(rank)
+            local_members.setdefault(topology.cpu_domain(rank).id, []).append(rank)
         local_groups: list[GroupSpec] = []
         representatives: list[int] = []
-        for host in sorted(local_members):
-            members = tuple(sorted(local_members[host]))
+        for identifier in sorted(local_members):
+            members = tuple(sorted(local_members[identifier]))
             representative = (bucket.owner_rank if bucket.owner_rank in members else
                               min(members, key=lambda rank: (accumulated_bytes[rank], rank)))
             accumulated_bytes[representative] += bucket.numel * 4
@@ -228,7 +289,7 @@ def plan_bucket_layout(
         tuple(by_key[key] for bucket in buckets for key in bucket.keys),
         tuple(used_groups[name] for name in sorted(used_groups)), buckets, shards, tuple(buffers),
         state_bytes, {rank: None if rank in unknown_seconds else seconds[rank] for rank in ranks},
-        hosts, tuple(hierarchies),
+        hosts, tuple(hierarchies), topology,
     )
 
 

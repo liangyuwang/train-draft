@@ -205,7 +205,7 @@ class TrainingEngine:
             for key, entry in sorted(store.entries.items()))
         if communicator is not None and any(entry.spec.gradient_residency == "cpu" for entry in store.entries.values()):
             if self.layout_plan is None:
-                raise ValueError("Distributed CPU gradients require an explicit bucket layout with rank_hosts")
+                raise ValueError("Distributed CPU gradients require an explicit bucket layout with CPU memory domains")
         if scheduling is not None and not isinstance(scheduling, SchedulingPolicy):
             raise TypeError("scheduling must be a SchedulingPolicy")
         self.scheduling = scheduling
@@ -313,6 +313,9 @@ class TrainingEngine:
             layout_groups = {group.name: group for group in self.layout_plan.groups}
             mesh = None if communicator is None else getattr(communicator.groups, "mesh", None)
             if mesh is not None:
+                if any(rank in mesh.rank_hosts and mesh.rank_hosts[rank] != host
+                       for rank, host in self.layout_plan.rank_hosts.items()):
+                    raise ValueError("Bucket layout and mesh disagree on physical host placement")
                 for bucket in self.layout_plan.buckets:
                     if (bucket.stage >= mesh.pp_degree or any(
                             mesh.coordinates(rank)[1] != bucket.stage
@@ -597,7 +600,8 @@ class TrainingEngine:
         distributed_mesh = (None if self.communicator is None
                             else getattr(self.communicator.groups, "mesh", None))
         certificate: tuple[Any, ...] = (() if self.layout_plan is None and distributed_mesh is None else (
-            None if self.layout_plan is None else self.layout_plan.signature, self.parameter_order, len(batches),
+            distributed_mesh, None if self.layout_plan is None else self.layout_plan.signature,
+            self.parameter_order, len(batches),
             selected.config.check_finite, selected.config.max_grad_norm, selected.block_signature,
         ))
         if self.pipeline is None:

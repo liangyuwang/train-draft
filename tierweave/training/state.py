@@ -12,6 +12,7 @@ from typing import Any, Iterable, Mapping, Sequence
 from ..core import TaskContext
 from ..core.layout import BucketLayout, BucketLayoutPlan, ParameterRegion
 from ..runtime.memory import HostBatch, PinnedPool
+from ..runtime.host_memory import PosixSharedMemoryBackend, SharedArena, SharedMemoryBackend
 from ..runtime.weights import (
     DEFAULT_MAX_PINNED_BYTES, HostPublication, PublicationStaging, Residency, WeightEntry, WeightLease,
     WeightSpec, WeightStaging, WeightStore,
@@ -190,8 +191,8 @@ class ParameterStore:
         self._bucket_residents: dict[str, Any] = {}
         self._publication_buffers: dict[str, HostBatch] = {}
         self._slot_signature: Any = None
-        self._host_arenas: dict[str, Any] = {}
-        self._gradient_arenas: dict[str, Any] = {}
+        self._host_arenas: dict[str, SharedArena] = {}
+        self._gradient_arenas: dict[str, SharedArena] = {}
         self._gradient_version = -1
         self._communicator: Any = None
 
@@ -201,11 +202,15 @@ class ParameterStore:
         initial_values: Mapping[str, Any], *, device: Any = "cuda", rank: int = 0,
         max_pinned_bytes: int = DEFAULT_MAX_PINNED_BYTES,
         communicator: Any = None,
+        shared_memory_backends: Mapping[str, SharedMemoryBackend] | None = None,
     ) -> ParameterStore:
         """Allocate final arenas once; the plan is authoritative for ownership.
 
         Initial FP32 masters are copied from the original CPU values, never
         reconstructed from rounded compute backing. Nonlocal values are ignored.
+        The built-in POSIX provider supports single-host memory domains. Other
+        domains require an explicitly supplied backend implementing coherent,
+        locally CPU-addressable shared storage; no remote allocator is inferred.
         """
         import torch
 
@@ -224,10 +229,40 @@ class ParameterStore:
         local_keys = {region.key for buffer in local_buffers if buffer.kind == "backing"
                       for region in buffer.regions}
         specs: dict[str, ParameterSpec] = {}
+        backend: SharedMemoryBackend | None = None
+        domain = None
         failure = None
         try:
+            providers: dict[str, SharedMemoryBackend] = {"posix": PosixSharedMemoryBackend()}
+            if shared_memory_backends is not None:
+                if not isinstance(shared_memory_backends, Mapping):
+                    raise TypeError("shared_memory_backends must map backend identifiers to implementations")
+                for name, provider in shared_memory_backends.items():
+                    if not isinstance(name, str) or not name:
+                        raise ValueError("Shared-memory backend identifiers must be nonempty strings")
+                    if name == "posix":
+                        raise ValueError("The built-in posix shared-memory backend cannot be overridden")
+                    if not all(callable(getattr(provider, method, None)) for method in ("validate", "create")):
+                        raise TypeError("Shared-memory backends must implement validate() and create()")
+                    providers[name] = provider
+            local_cpu = any(bucket.gradient_residency == "cpu" and set(bucket.keys).intersection(local_keys)
+                            for bucket in plan.buckets)
+            if local_cpu:
+                if plan.topology is None:
+                    raise ValueError("CPU-gradient storage requires declared memory domains")
+                domain = plan.topology.cpu_domain(rank)
+                backend = providers.get(domain.backend)
+                if backend is None:
+                    raise ValueError(f"No shared-memory backend registered for {domain.backend!r}")
+                backend.validate(domain, plan.topology.rank_hosts)
             if communicator is not None and communicator.groups.rank != rank:
                 raise ValueError("Store rank differs from its communicator")
+            mesh = None if communicator is None else getattr(communicator.groups, "mesh", None)
+            if mesh is not None and plan.topology is not None:
+                mesh_hosts = mesh.rank_hosts
+                if any(mesh_hosts[member] != host for member, host in plan.topology.rank_hosts.items()
+                       if member in mesh_hosts):
+                    raise ValueError("Physical host metadata differs between storage and communicator")
             if local_keys - parameter_specs.keys() or local_keys - initial_values.keys():
                 raise ValueError("Every local planned parameter needs a specification and initial value")
             declared_parameters = {parameter.key: parameter for parameter in plan.parameters}
@@ -266,13 +301,12 @@ class ParameterStore:
                 shared = bucket.gradient_residency == "cpu" and buffer.kind in {"gradient", "backing"}
                 where = store.device if buffer.location == "device" else "cpu"
                 if shared:
-                    from ..runtime.host_memory import HostArena
-
+                    assert backend is not None and domain is not None
                     hierarchy = plan.hierarchy(bucket.id)
                     local = hierarchy.local_group(rank)
                     handle = None if communicator is None else communicator.groups.cpu_local(bucket.id)[1]
-                    arena = HostArena.create(buffer.numel, buffer.dtype, rank=rank,
-                                             owner=local.ranks[0], group=handle)
+                    arena = backend.create(buffer.numel, buffer.dtype, domain=domain, rank=rank,
+                                           owner=local.ranks[0], group=handle)
                     store._host_arenas[buffer.id] = arena
                     store.arenas[buffer.id] = arena.tensor
                     if buffer.kind == "gradient":
@@ -322,7 +356,7 @@ class ParameterStore:
                     target[bucket.id] = store.arenas[buffer.id].narrow(0, first.offset_elements, bucket.numel)
         store.layout_plan = plan
         store.bucket_order = tuple(store.buckets)
-        # Shared backing is initialized exactly once per host. Every local
+        # Shared backing is initialized exactly once per memory-domain group. Every local
         # reader must observe that initialization before its first H2D.
         if cpu_buckets:
             local_groups = set()

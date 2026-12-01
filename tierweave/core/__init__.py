@@ -33,6 +33,7 @@ from .tensors import (
     TensorSpec,
 )
 from .schedules import PipelineScheduleView, ScheduledOperation
+from .topology import MemoryDomain, ResourceTopology, TopologyLink
 from .fused import FusedOpContract, SchedulingPolicy, ordered_completion_predecessors
 from .layout import (
     BucketHierarchy, BucketLayout, BucketLayoutPlan, OptimizerShardLayout, ParameterLayoutSpec,
@@ -74,4 +75,7 @@ __all__ = [
     "ParameterLayoutSpec",
     "ParameterRegion",
     "PersistentBufferSpec",
+    "MemoryDomain",
+    "ResourceTopology",
+    "TopologyLink",
 ]

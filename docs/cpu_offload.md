@@ -115,7 +115,7 @@ layout_specs, store_specs = apply_block_offload(
 layout = plan_bucket_layout(
     layout_specs, mesh.groups(),
     rank_stages={r: mesh.coordinates(r)[1] for r in range(mesh.world_size)},
-    rank_hosts=mesh.rank_hosts,
+    topology=mesh.topology,
     bucket_target_bytes=8 * 1024 * 1024,
 )
 store = ParameterStore.from_plan(
@@ -133,17 +133,21 @@ bucket ownership nor ZeRO sharding; only designated owners retain those values.
 At the lower metadata layer, `gradient_residency` describes the persistent
 `master_grad` placement and selects the matching contribution-transfer path.
 
-`rank_hosts` is physical topology, not another parallelism axis. A CPU-gradient
-bucket's logical replica group is intersected with each host. Each host has one
-FP32 partial-sum arena and a local representative; representatives reduce to
-the existing global bucket owner. The owner alone retains master weights and
-optimizer state. A singleton local intersection needs no local gradient
-collective; a single-host replica group needs no cross-host gradient transfer.
-Dense and expert groups use this same rule. EP token exchanges and PP activation
-messages retain their module/pipeline contracts.
+`ResourceTopology` separates physical `rank_hosts` from coherent CPU memory
+domains. A CPU-gradient bucket's logical replica group is intersected with each
+domain. Each intersection has one FP32 partial-sum arena and a representative;
+representatives reduce to the existing global bucket owner. The owner alone
+retains master weights and optimizer state. A singleton intersection needs no
+local gradient collective; a replica group contained in one domain needs no
+inter-domain gradient transfer. Dense and expert groups use this same rule.
+EP token exchanges and PP activation messages retain their module/pipeline
+contracts. The legacy `rank_hosts=` planner input creates one domain per host;
+explicit domains can split a host or span hosts with a suitable backend. See
+[resource topology](resource_topology.md) for capability and capacity rules.
 
-The runtime allocates shared CPU arenas through an explicit file-backed `mmap`,
-with local process/thread write exclusion. The shared arena is **not pinned**.
+Shared CPU arenas are allocated through the domain's declared backend. The
+built-in POSIX backend uses file-backed `mmap` with process/thread write exclusion
+and requires a physically local domain. Its shared arena is **not pinned**.
 Independent rank processes do not each allocate a full persistent copy of these
 gradient/backing arenas. Compatible buckets remain contiguous within their
 shared arena; parameter views retain their planned offsets.
@@ -198,7 +202,8 @@ arenas while external tensor views still exist.
 
 Restoring a store with a CPU hierarchy is collective across all world ranks:
 local checkpoint validation is exchanged first, each shared backing is written
-once per host, and gradient epochs are reset before any rank resumes training.
+once per replica-group/domain intersection, and gradient epochs are reset before
+any rank resumes training.
 Recreate the engine at the restored version, as for the device-gradient path.
 
 These paths and the accompanying regression definitions received source-only

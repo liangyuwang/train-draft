@@ -12,7 +12,67 @@ import os
 import struct
 import tempfile
 import threading
-from typing import Any, Iterator
+from typing import Any, ContextManager, Iterator, Mapping, Protocol
+
+from ..core.topology import MemoryDomain
+
+
+class SharedArena(Protocol):
+    """Coherent CPU-addressable storage and a domain-wide lock/version epoch.
+
+    Each participating rank maps the same allocation. Unlocking makes writes
+    visible to later locked readers; epoch changes and zeroing are shared.
+    The provider owns mapping lifetime, and callers retire every tensor view
+    before closing. Fast transport alone does not satisfy this contract.
+    """
+
+    tensor: Any
+
+    def lock(self) -> ContextManager[None]: ...
+    def ensure_version(self, version: int) -> None: ...
+    def reset_version(self, version: int = -1) -> None: ...
+    def close(self) -> None: ...
+
+
+class SharedMemoryBackend(Protocol):
+    """Explicit storage capability for a declared shared-memory domain.
+
+    validate() performs local setup checks without allocating or entering a
+    subgroup collective. create() is called by all members of the bucket's
+    replica-group/domain intersection; it must coordinate allocation failures
+    before any participant returns or raises. The result is a contiguous 1-D
+    CPU tensor of the requested numel/dtype with SharedArena's coherence,
+    locking and epoch semantics, locally accessible by every participant.
+    """
+
+    def validate(self, domain: MemoryDomain, rank_hosts: Mapping[int, int]) -> None: ...
+    def create(
+        self, numel: int, dtype: Any, *, domain: MemoryDomain,
+        rank: int, owner: int, group: Any,
+    ) -> SharedArena: ...
+
+
+class PosixSharedMemoryBackend:
+    """Ordinary single-host coherent memory, implemented by mmap and flock."""
+
+    def validate(self, domain: MemoryDomain, rank_hosts: Mapping[int, int]) -> None:
+        if not isinstance(domain, MemoryDomain):
+            raise TypeError("Shared storage requires a MemoryDomain")
+        if os.name != "posix":
+            raise RuntimeError("POSIX shared memory requires mmap and file-lock support")
+        if len(domain.ranks) > 1:
+            if set(domain.ranks) - rank_hosts.keys():
+                raise ValueError("POSIX shared memory requires physical-host metadata for every domain member")
+            if len({rank_hosts[rank] for rank in domain.ranks}) != 1:
+                raise ValueError("POSIX shared memory cannot span physical hosts; declare a capable custom backend")
+
+    def create(
+        self, numel: int, dtype: Any, *, domain: MemoryDomain,
+        rank: int, owner: int, group: Any,
+    ) -> SharedArena:
+        if rank not in domain.ranks or owner not in domain.ranks:
+            raise ValueError("Shared allocation participants must belong to its memory domain")
+        return HostArena.create(numel, dtype, rank=rank, owner=owner, group=group)
 
 
 class HostArena:
@@ -175,4 +235,4 @@ class HostArena:
             struct.pack_into("q", self._mapping, 0, version)
 
 
-__all__ = ["HostArena"]
+__all__ = ["HostArena", "SharedArena", "SharedMemoryBackend", "PosixSharedMemoryBackend"]

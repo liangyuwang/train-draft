@@ -191,18 +191,18 @@ def plan_joint_communication(
     dependencies: dict[str, tuple[str, ...]] = {}
     priority: dict[str, tuple[int, int]] = {}
     pp_nodes: dict[int, str] = {}
-    lanes = mesh.expert_dp_degree * mesh.gpus_per_node
+    lanes = mesh.expert_dp_degree * mesh.ep_degree
 
     def lane_node(replica: int, local: int, node: str) -> str:
         return f"pp/replica{replica}/local{local}/{node}"
 
     for replica in range(mesh.expert_dp_degree):
-        for local in range(mesh.gpus_per_node):
+        for local in range(mesh.ep_degree):
             for node, deps in logical.items():
                 full = lane_node(replica, local, node)
                 dependencies[full] = tuple(lane_node(replica, local, dep) for dep in deps)
             for index, node in enumerate(transfer_names):
-                old_order = index * lanes + replica * mesh.gpus_per_node + local
+                old_order = index * lanes + replica * mesh.ep_degree + local
                 full = lane_node(replica, local, node)
                 pp_nodes[old_order] = full
                 priority[full] = (0, old_order)

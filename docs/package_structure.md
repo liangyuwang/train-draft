@@ -13,6 +13,7 @@ tierweave/
     blocks.py              Block, WeightView, GradientSink and Invocation
     tensors.py             TensorSpec boundary metadata
     communication.py       Mesh, group/call contracts and manifest validation
+    topology.py            Physical placement, CPU memory domains and transfer-path metadata
     parameters.py          ParameterPlacement registry metadata
     layout.py              Immutable buckets, optimizer shards and arena regions
     schedules.py           Schedule-view protocols
@@ -21,7 +22,7 @@ tierweave/
     backends/torch.py      PyTorch stream/event backend
     distributed.py         ProcessGroups and Communicator execution
     memory.py              Bounded typed host/device slots and retirement leases
-    host_memory.py         Shared host arenas, write exclusion and gradient epochs
+    host_memory.py         Shared-memory backend contract, POSIX arenas, locks and epochs
     weights.py             Compute-weight storage, leases and publication
   compiler/
     validation.py          Generic topology and complete rank-graph validation
@@ -132,13 +133,16 @@ restore belongs to `runtime.weights`.
 
 CPU gradient offload keeps the same boundaries: `training.offload` resolves
 block choices to one placement per unique parameter before allocation;
-`planning.buckets` derives host intersections and representative ranks from
-explicit replica groups. `runtime.host_memory` owns shared mappings and locks,
+`planning.buckets` derives memory-domain intersections and representative ranks
+from explicit replica groups. `core.topology` describes domains independently
+of physical hosts and logical parallel coordinates. `runtime.host_memory` owns
+the backend contract, shared mappings and locks,
 while `runtime.distributed` executes the CPU hierarchy and setup/restore
 metadata exchanges. Training retains gradient readiness, optimizer math,
 checkpoint validation and publication dependencies. CPU and device update
 paths share these existing contracts rather than introducing another optimizer
-or parallelism framework. See [CPU offload](cpu_offload.md).
+or parallelism framework. See [CPU offload](cpu_offload.md) and
+[resource topology](resource_topology.md).
 
 `modeling.FunctionalBlock` consumes `core.WeightView` rather than a concrete
 runtime lease type. Its backward method accepts `core.GradientSink`, using only

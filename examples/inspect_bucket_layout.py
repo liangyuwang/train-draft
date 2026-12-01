@@ -22,7 +22,7 @@ def main() -> None:
                 f"stage{stage}.dense{index}", (16, 16), stage, f"dense_dp/{stage}",
                 residency="streamed", ready_order=4 - index,
             ))
-        for expert_lane in range(mesh.gpus_per_node):
+        for expert_lane in range(mesh.ep_degree):
             for index in range(2):
                 parameters.append(ParameterLayoutSpec(
                     f"stage{stage}.expert{expert_lane}.{index}", (16, 32), stage,

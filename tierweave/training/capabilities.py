@@ -67,13 +67,24 @@ _CAPABILITIES = CapabilityCatalog((
     ),
     CapabilitySpec(
         "training.cpu_gradients", "implemented",
-        "CPU FP32 accumulation shares host storage and reduces through per-host representatives.",
-        conditions=("Distributed CPU placement uses a common bucket layout, rank_hosts and communicator setup.",
-                    "Shared mappings require POSIX host storage; CPU collectives use configured Gloo groups."),
+        "CPU FP32 accumulation shares memory-domain storage and reduces through domain representatives.",
+        conditions=("Distributed CPU placement uses a common bucket layout, resource topology and communicator setup.",
+                    "Each sharing domain has a supported backend; CPU collectives use configured Gloo groups."),
         limitations=("D2H receive slots and H2D weight staging remain bounded private pinned buffers.",
                      "CPU DP has an independent execution domain; hardware contention can limit overlap.",
                      "AdamW updates run on CPU; Muon sends its configured-precision input for device orthogonalization."),
         evidence=_tests("tests/test_cpu_hierarchy.py") + _tests("tests/test_cpu_updates.py"),
+    ),
+    CapabilitySpec(
+        "planning.resource_topology", "implemented",
+        "Logical ranks, physical hosts, CPU memory domains and declared transfer paths are independent metadata.",
+        conditions=("CPU sharing requires a backend implementing coherent allocations for the declared domain.",
+                    "Topology changes require rebuilding and collective agreement on the layout and mesh."),
+        limitations=("The bundled POSIX backend supports physical-host-local sharing; cross-host sharing needs a custom backend.",
+                     "Domain capacity bounds persistent tensor payload, excluding staging, workspace and backend overhead.",
+                     "Link costs are caller-supplied metadata; automatic routing and remote CPU task migration are not implemented."),
+        evidence=(_tests("tests/test_resource_topology.py") + _tests("tests/test_topology_mesh.py")
+                  + _tests("tests/test_topology_layout.py") + _tests("tests/test_shared_memory_backend.py")),
     ),
     CapabilitySpec(
         "training.bucket_layout", "implemented",
