@@ -76,6 +76,10 @@ class FusedImplementation:
     completion into that stream, or complete synchronously on a CPU backend.
     Register newly created asynchronous Work objects with ``ctx.track_work``.
     Arbitrary untracked work is outside the runtime's completion guarantee.
+    Finalization cannot repair reads already issued inside the action. Before
+    consuming an asynchronously produced value, including calling a device
+    GradientSink, the action must order its producer before that read on the
+    consuming stream. Retain internal storage through its last asynchronous use.
 
     A launch domain explicitly certifies that separate task launches in that
     domain can make progress without waiting for predecessor completion. It is

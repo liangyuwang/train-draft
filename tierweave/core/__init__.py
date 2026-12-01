@@ -35,6 +35,10 @@ from .tensors import (
 from .schedules import PipelineScheduleView, ScheduledOperation
 from .topology import MemoryDomain, ResourceTopology, TopologyLink
 from .fused import FusedOpContract, SchedulingPolicy, ordered_completion_predecessors
+from .precision import (
+    AdapterCommunicationPrecision, AdapterComputePrecision, AdapterPhasePrecision,
+    AdapterPrecisionProfile, ParameterPrecision, PrecisionPolicy, ResolvedBlockPrecision,
+)
 from .layout import (
     BucketHierarchy, BucketLayout, BucketLayoutPlan, OptimizerShardLayout, ParameterLayoutSpec,
     ParameterRegion, PersistentBufferSpec,
@@ -68,6 +72,13 @@ __all__ = [
     "FusedOpContract",
     "SchedulingPolicy",
     "ordered_completion_predecessors",
+    "PrecisionPolicy",
+    "ParameterPrecision",
+    "ResolvedBlockPrecision",
+    "AdapterComputePrecision",
+    "AdapterCommunicationPrecision",
+    "AdapterPhasePrecision",
+    "AdapterPrecisionProfile",
     "BucketLayout",
     "BucketHierarchy",
     "BucketLayoutPlan",

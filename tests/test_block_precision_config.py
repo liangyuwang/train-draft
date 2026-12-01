@@ -1,0 +1,189 @@
+"""The one block resolver keeps storage, layout and adapter contracts coherent."""
+from dataclasses import replace
+import json
+from types import SimpleNamespace
+import unittest
+import warnings
+
+from tierweave.core import Invocation
+from tierweave.core.layout import ParameterLayoutSpec
+from tierweave.core.precision import AdapterComputePrecision, AdapterPhasePrecision, AdapterPrecisionProfile
+from tierweave.runtime import Residency
+from tierweave.training import (
+    BlockConfig, OffloadPolicy, OptimizerConfig, ParameterSpec, PrecisionPolicy,
+    apply_block_config, get_precision_registry,
+)
+
+
+def inputs():
+    return ((ParameterLayoutSpec("weight", (2, 2), 0, "dense_dp/0"),),
+            {"weight": ParameterSpec("weight")})
+
+
+class BlockPrecisionConfigTests(unittest.TestCase):
+    def apply(self, configs, *, uses=None, default=BlockConfig(), metadata=None):
+        layout, specs = metadata or inputs()
+        return apply_block_config(layout, specs, uses or {"block": ("weight",)}, configs, default=default)
+
+    def test_defaults_inherit_and_results_are_immutable(self):
+        layout, specs = inputs()
+        result = self.apply({})
+        self.assertEqual(result.parameters, layout)
+        self.assertEqual(result.parameter_specs, specs)
+        record = result.precisions["block"].to_dict()["parameters"][0]
+        self.assertEqual((record["weight_dtype"], record["master_weight_dtype"], record["gradient_add_dtype"]),
+                         ("bfloat16", "float32", "float32"))
+        with self.assertRaises(TypeError):
+            result.parameter_specs["weight"] = specs["weight"]
+        json.dumps(result.precisions["block"].to_dict())
+
+    def test_new_policy_updates_layout_store_and_optimizer_in_one_pass(self):
+        source_layout, source_specs = inputs()
+        config = BlockConfig(offload=[], precision=PrecisionPolicy(
+            weight_dtype="float16", grad_storage_dtype="bfloat16", muon_orthogonal_dtype="bfloat16"))
+        with self.assertWarnsRegex(RuntimeWarning, "Block 'block'.*every FP32 addition"):
+            result = self.apply({"block": config})
+        layout, spec = result.parameters[0], result.parameter_specs["weight"]
+        self.assertEqual((layout.dtype, spec.dtype), ("float16", "float16"))
+        self.assertEqual((layout.grad_storage_dtype, spec.grad_storage_dtype), ("bfloat16", "bfloat16"))
+        self.assertEqual((spec.master_weight_residency, spec.optimizer_state_residency), ("device", "device"))
+        self.assertEqual(spec.optimizer.orthogonal_dtype, "bfloat16")
+        self.assertEqual(result.precisions["block"].parameters[0].muon_orthogonal_dtype, "bfloat16")
+        self.assertEqual((source_layout[0].dtype, source_specs["weight"].dtype), ("bfloat16", "bfloat16"))
+
+    def test_block_precision_fields_inherit_default_individually(self):
+        default = BlockConfig(offload=[], precision=PrecisionPolicy(weight_dtype="float32", muon_orthogonal_dtype="bfloat16"))
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            result = self.apply({"block": BlockConfig(precision=PrecisionPolicy(grad_storage_dtype="bfloat16"))}, default=default)
+        spec = result.parameter_specs["weight"]
+        self.assertEqual((spec.dtype, spec.grad_storage_dtype, spec.optimizer.orthogonal_dtype),
+                         ("float32", "bfloat16", "bfloat16"))
+        self.assertEqual(spec.master_weight_residency, "device")
+
+    def test_omitted_legacy_selector_does_not_override_new_precision(self):
+        for policy in (OffloadPolicy(), OffloadPolicy.from_components([])):
+            with self.subTest(policy=policy), warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                result = self.apply({"block": BlockConfig(offload=policy, precision=PrecisionPolicy(grad_storage_dtype="bfloat16"))})
+                self.assertEqual(result.parameter_specs["weight"].grad_storage_dtype, "bfloat16")
+
+    def test_explicit_legacy_and_new_conflict_in_both_directions(self):
+        for old, new in (("float32", "bfloat16"), ("bfloat16", "float32")):
+            with self.subTest(old=old), warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                config = BlockConfig(offload=OffloadPolicy(grad_storage_dtype=old), precision=PrecisionPolicy(grad_storage_dtype=new))
+                with self.assertRaisesRegex(ValueError, "conflicting legacy"):
+                    self.apply({"block": config})
+
+    def test_explicit_legacy_only_and_agreeing_alias_remain_usable(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            policy = OffloadPolicy(grad_storage_dtype="bfloat16")
+            for precision in (PrecisionPolicy(), PrecisionPolicy(grad_storage_dtype="bfloat16")):
+                result = self.apply({"block": BlockConfig(offload=policy, precision=precision)})
+                self.assertEqual(result.parameters[0].grad_storage_dtype, "bfloat16")
+
+    def test_cpu_gradient_rejects_bf16_in_new_entry_point(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            config = BlockConfig(offload=["grad"], precision=PrecisionPolicy(grad_storage_dtype="bfloat16"))
+        with self.assertRaisesRegex(ValueError, "CPU gradients require float32"):
+            self.apply({"block": config})
+
+    def test_equivalent_shared_uses_have_one_effective_precision(self):
+        result = self.apply({"b": BlockConfig(precision=PrecisionPolicy(weight_dtype="bfloat16"))},
+                            uses={"a": ("weight",), "b": ("weight",)})
+        self.assertEqual(result.precisions["a"], result.precisions["b"])
+        for config in (BlockConfig(precision=PrecisionPolicy(weight_dtype="float32")),
+                       BlockConfig(offload=[]),
+                       BlockConfig(precision=PrecisionPolicy(muon_orthogonal_dtype="bfloat16"))):
+            with self.subTest(config=config), self.assertRaisesRegex(ValueError, "Shared parameter.*conflicting"):
+                self.apply({"b": config}, uses={"a": ("weight",), "b": ("weight",)})
+
+    def test_partial_registries_and_unknown_keys_cannot_hide_shared_conflicts(self):
+        layout, specs = inputs()
+        for uses, configs in (({"block": ()}, {}), ({"block": ("missing",)}, {}),
+                              ({"block": ("weight",)}, {"unknown": BlockConfig()})):
+            with self.subTest(uses=uses), self.assertRaises(ValueError):
+                apply_block_config(layout, specs, uses, configs)
+
+    def test_mismatched_layout_is_rejected_unless_overridden_consistently(self):
+        layout, specs = inputs()
+        metadata = (layout, {"weight": replace(specs["weight"], dtype="float32")})
+        with self.assertRaisesRegex(ValueError, "layout/store dtype"):
+            self.apply({}, metadata=metadata)
+        result = self.apply({"block": BlockConfig(precision=PrecisionPolicy(weight_dtype="float16"))}, metadata=metadata)
+        self.assertEqual(result.parameters[0].dtype, result.parameter_specs["weight"].dtype)
+
+    def test_adamw_record_has_no_muon_precision(self):
+        layout, specs = inputs()
+        metadata = ((replace(layout[0], state_names=("first_moment", "second_moment")),),
+                    {"weight": replace(specs["weight"], optimizer=OptimizerConfig(kind="adamw"))})
+        result = self.apply({"block": BlockConfig(precision=PrecisionPolicy(muon_orthogonal_dtype="bfloat16"))}, metadata=metadata)
+        self.assertIsNone(result.precisions["block"].parameters[0].muon_orthogonal_dtype)
+        self.assertEqual(result.parameter_specs["weight"].optimizer.orthogonal_dtype, "float32")
+
+    def test_bind_requires_real_adapter_acknowledgement(self):
+        profile = AdapterPrecisionProfile({"forward": AdapterPhasePrecision({
+            "local": AdapterComputePrecision("test.recipe.v1", inputs={"weight": "bfloat16"})})})
+        result = self.apply({"block": BlockConfig(adapter=profile)})
+        block = SimpleNamespace(parameter_keys=("weight",))
+        call = Invocation("block", block)
+        with self.assertRaisesRegex(ValueError, "precision_profile"):
+            result.bind_invocations((call,))
+        block.precision_profile = profile
+        resolved = result.bind_invocations((call,))
+        self.assertEqual(resolved[0].precision, result.precisions["block"])
+        self.assertIsNone(call.precision)
+
+    def test_declared_weight_port_must_match_storage_without_implicit_cast(self):
+        profile = AdapterPrecisionProfile({"forward": AdapterPhasePrecision({
+            "local": AdapterComputePrecision("test.recipe.v1", inputs={"weight": "float32"})})})
+        result = self.apply({"block": BlockConfig(adapter=profile)})
+        call = Invocation("block", SimpleNamespace(parameter_keys=("weight",), precision_profile=profile))
+        with self.assertRaisesRegex(ValueError, "input weight.*disagrees"):
+            result.bind_invocations((call,))
+
+    def test_binding_default_policy_inherits_adapter_own_profile(self):
+        profile = AdapterPrecisionProfile({"forward": AdapterPhasePrecision({
+            "local": AdapterComputePrecision("test.recipe.v1", inputs={"weight": "bfloat16"})})})
+        call = Invocation("block", SimpleNamespace(parameter_keys=("weight",), precision_profile=profile))
+        bound = self.apply({}).bind_invocations((call,))
+        self.assertEqual(bound[0].precision.adapter, profile)
+
+    def test_functional_adapter_exposes_declared_recipe_without_reconfiguring_module(self):
+        from tierweave.modeling import FunctionalBlock
+
+        profile = AdapterPrecisionProfile({"forward": AdapterPhasePrecision({
+            "local": AdapterComputePrecision("test.recipe.v1", inputs={"weight": "bfloat16"})})})
+        module = SimpleNamespace(named_parameters=lambda **_: (("w", object()),), named_buffers=lambda: ())
+        block = FunctionalBlock(module, {"w": "weight"}, precision_profile=profile)
+        self.assertIs(block.module, module)
+        self.assertEqual(self.apply({}).bind_invocations((Invocation("block", block),))[0].precision.adapter, profile)
+        with self.assertRaises(AttributeError):
+            block.precision_profile = None
+        with self.assertRaises(TypeError):
+            FunctionalBlock(module, {"w": "weight"}, precision_profile={})
+
+    def test_misspelled_parameter_port_does_not_bypass_dtype_validation(self):
+        profile = AdapterPrecisionProfile({"forward": AdapterPhasePrecision({
+            "local": AdapterComputePrecision("test.recipe.v1", inputs={"weight:typo": "float32"})})})
+        call = Invocation("block", SimpleNamespace(parameter_keys=("weight",), precision_profile=profile))
+        with self.assertRaisesRegex(ValueError, "unknown parameter port"):
+            self.apply({}).bind_invocations((call,))
+
+    def test_precision_registry_is_exportable_without_tensor_imports(self):
+        registry = get_precision_registry()
+        self.assertTrue(registry.validate({}).valid)
+        self.assertTrue(all(value is None for value in registry.validate({}).resolved.values()))
+        self.assertFalse(registry.validate({"precision.weight_dtype": "float8_e4m3fn"}).valid)
+        self.assertFalse(registry.validate({"precision.norm_dtype": "float64"}).valid)
+        result = registry.parse_json('{"precision.grad_storage_dtype": "bfloat16"}')
+        self.assertTrue(result.valid)
+        self.assertEqual([issue.code for issue in result.warnings], ["bf16_gradient_accumulation"])
+        self.assertEqual(json.loads(registry.to_json())["name"], "tierweave.training.precision")
+
+
+if __name__ == "__main__":
+    unittest.main()

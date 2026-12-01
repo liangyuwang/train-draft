@@ -79,6 +79,11 @@ def normalize_block_plans(
                 group = groups.get(contract.group)
                 if group is None or rank not in group.ranks:
                     raise ValueError(f"Block {plan.id!r} uses an unknown group or a nonparticipant rank")
+                if plan.precision is not None and plan.precision.adapter is not None:
+                    plan.precision.adapter.validate_participants(
+                        group.ranks, phase=phase,
+                        replay=phase == "backward" and plan.activation_policy == "recompute",
+                    )
                 sites.setdefault((contract.group, plan.id, phase), {})[rank] = contract
     for (group, invocation, phase), participants in sites.items():
         if set(participants) != set(groups[group].ranks):
@@ -96,6 +101,7 @@ def plan_joint_communication(
     *, microbatches: int,
     parameter_order: Sequence[str],
     statistics: bool = True,
+    clipping: bool = False,
     host_statistics: bool = False,
     buckets: Sequence[BucketLayout] | None = None,
     block_plans: Mapping[int, Sequence[BlockPlan]] | None = None,
@@ -125,10 +131,14 @@ def plan_joint_communication(
     Optional block plans insert whole forward/backward protocols into their
     stage operation, including replay inside the backward contract. They do not
     split a fused kernel or introduce inferred communication calls.
+    Clipping reserves one FP32 SUM for squared norms and nonfinite flags.
+    Finite-only statistics reserve one FP32 MAX flag collective. The global
+    bucket layout selects the same CPU/device statistics domain on every rank.
     """
     _integer(microbatches, "microbatches", positive=True)
-    if not isinstance(statistics, bool) or not isinstance(host_statistics, bool):
-        raise TypeError("statistics and host_statistics must be bools")
+    if any(not isinstance(value, bool) for value in (statistics, clipping, host_statistics)):
+        raise TypeError("statistics, clipping and host_statistics must be bools")
+    statistics = statistics or clipping
     blocks = None if block_plans is None else normalize_block_plans(mesh, block_plans)
     registry = {placement.key: placement for placement in placements}
     if len(registry) != len(placements):
@@ -258,7 +268,8 @@ def plan_joint_communication(
         priority[reduction] = (1, index)
         update_nodes[reduction] = reduction
     if statistics:
-        dependencies["statistics"] = tuple(f"reduce/{bucket.id}" for bucket in buckets)
+        reduction_nodes = tuple(f"reduce/{bucket.id}" for bucket in buckets)
+        dependencies["statistics"] = reduction_nodes
         priority["statistics"] = (3, 0)
         update_nodes["statistics"] = "statistics"
     for index, bucket in enumerate(buckets):
@@ -312,8 +323,10 @@ def plan_joint_communication(
                 ))
     for calls in manifests.values():
         if statistics:
-            calls.append(CommunicationCall(update_orders["statistics"], "world", "all_reduce_sum", (2,), "float64",
-                                           domain="cpu" if host_statistics else "device"))
+            domain = "cpu" if host_statistics else "device"
+            calls.append(CommunicationCall(update_orders["statistics"], "world",
+                                           "all_reduce_sum" if clipping else "all_reduce_max",
+                                           (2,) if clipping else (1,), "float32", domain=domain))
         calls.append(CommunicationCall(update_orders["commit"], "world", "all_reduce_sum", (1,), "float32"))
     frozen_manifests = {rank: tuple(sorted(calls, key=lambda call: call.order)) for rank, calls in manifests.items()}
     validate_manifests(mesh.groups(), frozen_manifests)

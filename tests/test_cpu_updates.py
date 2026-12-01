@@ -6,6 +6,7 @@ import importlib.util
 import math
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from tierweave.core import BucketLayout, Lane, ParameterPlacement, ParameterRegion, ParallelMesh, Task, TaskContext, TaskGraph
 from tierweave.runtime import Residency
@@ -62,12 +63,60 @@ class CpuUpdateGraphTests(unittest.TestCase):
         self.assertEqual(graph.communication_sequences()["device"], ("pp",))
 
     def test_mixed_gradient_statistics_move_only_device_summary_to_host(self):
-        graph, _ = update_graph(mixed=True, window=2)
+        graph, result = update_graph(mixed=True, window=2)
         self.assertEqual(graph.tasks["step0/device_statistics_host"].lane, Lane.D2H)
         self.assertEqual(graph.tasks["step0/cpu_gradient_statistics"].lane, Lane.CPU)
         self.assertEqual(graph.tasks["step0/global_statistics"].lane, Lane.CPU_COMM)
+        self.assertEqual(graph.tasks["step0/merge_gradient_statistics"].lane, Lane.CPU)
+        self.assertNotIn("step0/global_gradient_scale", graph.tasks)
+        self.assertNotIn("step0/gradient_scale_device", graph.tasks)
+        self.assertNotIn("step0/normalized_gradient_statistics_host", graph.tasks)
+        cpu_partial, gpu_partial = (result.local_statistics_ids[key] for key in ("cpu", "gpu"))
+        self.assertEqual(graph.tasks[cpu_partial].dependencies, ("step0/reduce/cpu",))
+        self.assertEqual(graph.tasks[gpu_partial].dependencies, ("step0/reduce/gpu",))
+        self.assertEqual(graph.tasks[cpu_partial].lane, Lane.CPU)
+        self.assertEqual(graph.tasks[gpu_partial].lane, Lane.OPTIMIZER)
+        self.assertEqual(graph.tasks["step0/cpu_gradient_statistics"].dependencies, (cpu_partial,))
+        self.assertEqual(graph.tasks["step0/gradient_statistics"].dependencies, (gpu_partial,))
+        self.assertEqual(graph.tasks["step0/device_statistics_host"].dependencies, ("step0/gradient_statistics",))
+        self.assertEqual(graph.tasks["step0/merge_gradient_statistics"].dependencies,
+                         ("step0/cpu_gradient_statistics", "step0/device_statistics_host"))
         self.assertIn("step0/accept_gradients", graph.tasks["step0/optimizer/gpu/compute"].dependencies)
         self.assertIn("step0/accept_gradients", graph.tasks["step0/optimizer/cpu/cpu_prepare"].dependencies)
+
+    def test_rank_without_local_cpu_gradients_still_uses_global_cpu_statistics_domain(self):
+        from test_updates import graph_fixture, settings
+
+        for owner in (0, 1):
+            for clipping in (None, 1.0):
+                with self.subTest(owner=owner, clipping=clipping):
+                    graph, store, backward, readers = graph_fixture(keys=("gpu",), owner=owner)
+                    store.layout_plan = SimpleNamespace(bucket_ids=("gpu",), buckets=(
+                        SimpleNamespace(gradient_residency="cpu"), SimpleNamespace(gradient_residency="device")))
+                    store.device = SimpleNamespace(type="cuda")
+                    communicator = SimpleNamespace(groups=SimpleNamespace(
+                        resolve=lambda _: (SimpleNamespace(ranks=(0, 1)), None)))
+                    seen = []
+
+                    def merge(statistics, *, device, clipping):
+                        seen.append((tuple(statistics), device))
+                        return "summary"
+
+                    with patch("tierweave.training.updates.merge_statistics", merge):
+                        result = UpdateGraphBuilder(store, ("gpu",), ("gpu",), settings(clipping=clipping),
+                            communicator, {"gpu": "dense_dp/0"}, 0).build(graph, begin_id="begin",
+                                last_backward=backward, reader_releases=readers)
+                        cpu_stats = graph.tasks["step0/cpu_gradient_statistics"]
+                        self.assertEqual(cpu_stats.action(TaskContext(cpu_stats.id, {}, None)), "summary")
+                    self.assertEqual(seen, [((), "cpu")])
+                    self.assertEqual(graph.tasks[result.statistics_id].lane, Lane.CPU_COMM)
+                    self.assertEqual("step0/device_statistics_host" in graph.tasks, owner == 0)
+                    self.assertEqual("step0/merge_gradient_statistics" in graph.tasks, owner == 0)
+                    calls = [call for call in result.manifest if call.group == "world"]
+                    self.assertEqual([(call.operation, call.shape, call.dtype, call.domain) for call in calls],
+                        [("all_reduce_sum", (2,), "float32", "cpu")] if clipping is not None else
+                        [("all_reduce_max", (1,), "float32", "cpu")])
+                    graph.validate()
 
     def test_muon_transfer_slots_retire_before_commit_and_old_reader_gates_apply(self):
         graph, _ = update_graph(optimizer="muon")

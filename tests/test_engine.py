@@ -62,7 +62,8 @@ class EngineConfigurationTests(unittest.TestCase):
                     self.assertEqual(plan.graph.tasks["step0/reduce/middle"].dependencies, ("step0/mb1/b1",))
                     self.assertIn("step0/accept_gradients", plan.graph.tasks["step0/optimizer/shared/apply"].dependencies)
                     if clipping is not None:
-                        self.assertIn("step0/global_statistics", plan.graph.tasks["step0/optimizer/shared/compute"].dependencies)
+                        self.assertIn("step0/accept_gradients", plan.graph.tasks["step0/optimizer/shared/compute"].dependencies)
+                        self.assertNotIn("step0/global_gradient_scale", plan.graph.tasks)
 
     def test_windows_and_costs_are_validated(self):
         for settings in ({"prefetch_depth": 1.5}, {"optimizer_window": True}, {"max_grad_norm": float("nan")}):
@@ -136,7 +137,7 @@ class EngineNumericsTests(unittest.TestCase):
                 if expected is None or not isinstance(error, expected):
                     raise
 
-    def make_engine(self, module, *, streamed=True, repeats=1, clip=None, capacity=1 << 16):
+    def make_engine(self, module, *, streamed=True, repeats=1, clip=None, capacity=1 << 16, gradients=None):
         config = self.OptimizerConfig(kind="adamw", lr=0.01, weight_decay=0.02)
         store = self.ParameterStore("cpu", max_pinned_bytes=capacity)
         names = {}
@@ -145,7 +146,9 @@ class EngineNumericsTests(unittest.TestCase):
             # A mapping permits explicit mixed-residency coverage.
             if isinstance(streamed, dict):
                 policy = streamed[name]
-            store.register(self.ParameterSpec(name, residency=policy, optimizer=config, dtype="float32"),
+            where, dtype = (gradients or {}).get(name, ("device", "float32"))
+            store.register(self.ParameterSpec(name, residency=policy, optimizer=config, dtype="float32",
+                                              gradient_residency=where, grad_storage_dtype=dtype),
                            parameter.detach().clone())
             names[name] = name
         block = self.FunctionalBlock(module, names)
@@ -215,13 +218,50 @@ class EngineNumericsTests(unittest.TestCase):
                                      betas=(config.beta1, config.beta2), eps=config.eps)
         batch = self.Microbatch(torch.randn(5, 3) * 10, torch.randn(5, 2) * 10)
         self.loss(reference(batch.input), batch.target).backward()
+        original_gradients = {name: parameter.grad.clone() for name, parameter in reference.named_parameters()}
         torch.nn.utils.clip_grad_norm_(reference.parameters(), 0.1)
         optimizer.step()
         engine.train_step([batch], self.loss)
-        norm = sum(entry.gradient.double().square().sum() for entry in engine.store.entries.values()).sqrt()
-        self.assertLessEqual(norm.item(), 0.100001)
         for name, parameter in reference.named_parameters():
             torch.testing.assert_close(engine.store.entries[name].master, parameter)
+            torch.testing.assert_close(engine.store.gradient(name), original_gradients[name])
+            torch.testing.assert_close(engine.store.entries[name].optimizer_state["first_moment"],
+                                       optimizer.state[parameter]["exp_avg"])
+
+    def test_mixed_cpu_and_bfloat16_device_gradients_share_one_fp32_clip_factor(self):
+        import copy
+
+        torch = self.torch
+        model = torch.nn.Linear(3, 2)
+        reference = copy.deepcopy(model)
+        storage = {"weight": ("cpu", "float32"), "bias": ("device", "bfloat16")}
+        engine, config = self.make_engine(model, streamed=False, clip=0.1, gradients=storage)
+        optimizer = torch.optim.AdamW(reference.parameters(), lr=config.lr, weight_decay=config.weight_decay,
+                                     betas=(config.beta1, config.beta2), eps=config.eps)
+        expected_gradients = {name: torch.zeros_like(parameter, dtype=getattr(torch, storage[name][1]))
+                              for name, parameter in reference.named_parameters()}
+        batches = [self.Microbatch(torch.randn(3, 3) * 10, torch.randn(3, 2) * 10) for _ in range(2)]
+        for batch in batches:
+            optimizer.zero_grad(set_to_none=True)
+            self.loss(reference(batch.input), batch.target).backward()
+            for name, parameter in reference.named_parameters():
+                expected_gradients[name] = (expected_gradients[name].float() + parameter.grad).to(
+                    expected_gradients[name].dtype)
+        all_gradients = torch.cat([gradient.float().reshape(-1) for gradient in expected_gradients.values()])
+        norm = torch.linalg.vector_norm(all_gradients).item()
+        self.assertGreater(norm, 0.1)
+        coefficient = 0.1 / (norm + 1e-6)
+        for name, parameter in reference.named_parameters():
+            parameter.grad = expected_gradients[name].float() * coefficient
+        optimizer.step()
+
+        engine.train_step(batches, self.loss)
+        for name, parameter in reference.named_parameters():
+            entry = engine.store.entries[name]
+            torch.testing.assert_close(entry.gradient, expected_gradients[name], rtol=0, atol=0)
+            torch.testing.assert_close(entry.master, parameter)
+            torch.testing.assert_close(entry.optimizer_state["first_moment"], optimizer.state[parameter]["exp_avg"])
+            torch.testing.assert_close(entry.optimizer_state["second_moment"], optimizer.state[parameter]["exp_avg_sq"])
 
     def test_cost_annotations_and_staging_validation(self):
         torch = self.torch

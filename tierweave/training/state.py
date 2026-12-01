@@ -13,6 +13,7 @@ import warnings
 from typing import Any, Iterable, Mapping, Sequence
 
 from ..core import TaskContext
+from ..core.precision import DEFAULT_WEIGHT_DTYPE, DEFAULT_GRAD_STORAGE_DTYPE
 from ..core.layout import BucketLayout, BucketLayoutPlan, ParameterRegion, PersistentBufferSpec
 from ..runtime.memory import HostBatch, PinnedPool
 from ..runtime.host_memory import PosixSharedMemoryBackend, SharedArena, SharedMemoryBackend
@@ -30,11 +31,11 @@ class ParameterSpec:
     owner_rank: int = 0
     residency: Residency = Residency.RESIDENT
     optimizer: OptimizerConfig = field(default_factory=OptimizerConfig)
-    dtype: str = "bfloat16"
+    dtype: str = DEFAULT_WEIGHT_DTYPE
     gradient_residency: str = "device"
     master_weight_residency: str = "cpu"
     optimizer_state_residency: str = "cpu"
-    grad_storage_dtype: str = "float32"
+    grad_storage_dtype: str = DEFAULT_GRAD_STORAGE_DTYPE
 
     def __post_init__(self) -> None:
         WeightSpec(self.key, self.owner_rank, self.residency, self.dtype)

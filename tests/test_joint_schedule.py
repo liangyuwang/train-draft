@@ -72,22 +72,50 @@ class JointScheduleTests(unittest.TestCase):
         for stages in (1, 2, 4):
             mesh = ParallelMesh(nodes=stages * 2, gpus_per_node=2, pp_degree=stages)
             parameters = registry(mesh)
-            for statistics in (False, True):
+            for statistics, clipping in ((False, False), (True, False), (False, True), (True, True)):
                 plan = plan_joint_communication(mesh, pipeline_metadata(mesh), parameters,
                     microbatches=3, parameter_order=tuple(p.key for p in reversed(parameters)),
-                    statistics=statistics)
+                    statistics=statistics, clipping=clipping)
                 validate_manifests(mesh.groups(), plan.manifests)
                 self.assertEqual(plan.communication_nodes[-1], "commit")
                 self.assertEqual(plan.commit_order, len(plan.communication_nodes) - 1)
-                self.assertEqual("statistics" in plan.update_orders, statistics)
+                self.assertEqual("statistics" in plan.update_orders, statistics or clipping)
+                self.assertNotIn("statistics_scale", plan.update_orders)
                 for rank, manifest in plan.manifests.items():
                     self.assertEqual(manifest[-1].order, plan.commit_order)
                     self.assertEqual(manifest[-1].group, "world")
                     self.assertEqual(manifest[-1].shape, (1,))
+                    if statistics or clipping:
+                        call = next(call for call in manifest if call.order == plan.update_orders["statistics"])
+                        self.assertEqual((call.operation, call.shape, call.dtype),
+                                         ("all_reduce_sum" if clipping else "all_reduce_max",
+                                          (2,) if clipping else (1,), "float32"))
+                        self.assertEqual(set(plan.global_dependencies["statistics"]),
+                                         {f"reduce/{parameter.key}" for parameter in parameters})
                     for parameter in parameters:
                         belongs = mesh.coordinates(rank)[1] == parameter.stage
                         self.assertEqual(any(call.order == plan.update_orders[f"reduce/{parameter.key}"]
                                              for call in manifest), belongs)
+
+    def test_mixed_cpu_gradient_clipping_selects_one_cpu_statistics_collective_on_every_rank(self):
+        mesh = ParallelMesh(4, 2, 2)
+        parameters = registry(mesh)
+        buckets = tuple(BucketLayout(
+            item.key, (item.key,), item.group, item.stage, item.owner_rank,
+            item.dtype, "streamed", 16, (ParameterRegion(item.key, 0, 16, item.shape),),
+            gradient_residency="cpu" if item.stage == 1 else "device",
+        ) for item in parameters)
+        plan = plan_joint_communication(mesh, pipeline_metadata(mesh), parameters,
+            microbatches=3, parameter_order=tuple(item.key for item in parameters),
+            buckets=buckets, clipping=True)
+        for manifest in plan.manifests.values():
+            calls = {call.order: call for call in manifest}
+            stats = calls[plan.update_orders["statistics"]]
+            self.assertEqual((stats.domain, stats.operation, stats.shape, stats.dtype),
+                             ("cpu", "all_reduce_sum", (2,), "float32"))
+            self.assertNotIn("statistics_scale", plan.update_orders)
+            self.assertEqual(calls[plan.commit_order].domain, "device")
+        validate_manifests(mesh.groups(), plan.manifests)
 
     def test_late_stage_reduction_can_overlap_earlier_stage_drain(self):
         mesh = ParallelMesh(6, 1, 3)

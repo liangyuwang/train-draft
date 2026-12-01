@@ -174,8 +174,22 @@ both. All ranks supply the same number of microbatches and the same loss scale;
 only the last stage receives a `loss_fn`.
 
 Global statistics count each reduced gradient on its unique optimizer owner.
-FP64 squared norms and finite indicators are combined across the world, so
-clipping covers all stages without counting DP replicas twice. The clipping
+Finite-only validation combines one FP32 nonfinite flag with world MAX; it does
+not calculate a norm. Clipping uses one world SUM of FP32
+`[sum_of_squares, nonfinite_flag]`, then computes
+`min(1, max_grad_norm / (sqrt(sum_of_squares) + 1e-6))`. CPU and device owners
+scan their reduced gradients where stored, in partial tasks grouped by bucket
+and final block contribution. Shared keys are counted only at their final use.
+Each partial waits for its bucket's final accumulation and reduction, allowing
+independent CPU work and device scans on the optimizer stream to overlap other
+blocks' backward work. Per-location scalar merges join these partials; no
+per-block collective is added. Packed buckets and existing PP communication
+order may still delay a partial and are not changed by this split.
+If any global bucket has CPU
+gradients, only device summary scalars move to CPU for merging and the world
+collective; all-device plans reduce their summaries on the device. Nonfinite
+gradients or squared-norm overflow reject the update. Clipping covers all stages
+without counting DP replicas twice. The clipping
 coefficient is applied in FP32 optimizer math before computing an AdamW or Muon
 update; BF16 gradient storage is not clipped in place. Authoritative CPU/device
 master and optimizer-state mutations wait for global acceptance. A failed execution marks

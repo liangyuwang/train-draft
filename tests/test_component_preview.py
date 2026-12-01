@@ -222,7 +222,9 @@ class ComponentPreviewTests(unittest.TestCase):
             stats = [call for call in rank["manifest"] if call["group"] == "world"
                      and call["operation"] == "all_reduce_sum" and call["shape"] == [2]]
             self.assertEqual(len(stats), 1)
-            self.assertEqual((stats[0]["domain"], stats[0]["dtype"]), ("cpu", "float64"))
+            self.assertEqual((stats[0]["domain"], stats[0]["dtype"]), ("cpu", "float32"))
+            self.assertFalse(any(call["group"] == "world" and call["operation"] == "all_reduce_max"
+                                 for call in rank["manifest"]))
             statistics_orders.add(stats[0]["order"])
             self.assertTrue(any(call["operation"] in {"send", "recv", "batch_p2p"}
                                 for call in rank["manifest"]))

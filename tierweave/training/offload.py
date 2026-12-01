@@ -25,15 +25,27 @@ class OffloadPolicy:
     weight: bool = offload_option_default("weight")
     grad: bool = offload_option_default("grad")
     optim_state: bool = offload_option_default("optim_state")
-    grad_storage_dtype: str = offload_option_default("grad_storage_dtype")
+    # None records an omitted legacy precision selector. The effective public
+    # value is still float32; the central block resolver must distinguish an
+    # explicit float32 choice from inheritance when merging precision config.
+    grad_storage_dtype: str | None = None
 
     def __post_init__(self) -> None:
+        explicit = self.grad_storage_dtype is not None
         resolved = validate_offload_options({
             "master_weight": self.master_weight, "master_grad": self.master_grad,
             "weight": self.weight, "grad": self.grad, "optim_state": self.optim_state,
-            "grad_storage_dtype": self.grad_storage_dtype,
+            "grad_storage_dtype": (self.grad_storage_dtype if explicit
+                                   else offload_option_default("grad_storage_dtype")),
         })
         object.__setattr__(self, "master_grad", resolved["master_grad"])
+        object.__setattr__(self, "grad_storage_dtype", resolved["grad_storage_dtype"])
+        object.__setattr__(self, "_grad_storage_dtype_explicit", explicit)
+
+    @property
+    def has_explicit_gradient_dtype(self) -> bool:
+        """Whether the deprecated precision selector was supplied explicitly."""
+        return self._grad_storage_dtype_explicit
 
     @classmethod
     def from_components(cls, components: Sequence[str]) -> OffloadPolicy:

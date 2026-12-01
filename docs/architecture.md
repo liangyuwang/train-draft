@@ -235,10 +235,25 @@ gradients that become ready first, including shared weights.
 
 Finite checking introduces a global acceptance fence before authoritative CPU
 or device component commits.
-Owner gradients contribute once to FP64 norm statistics. Clipping, when enabled,
-scales optimizer inputs in FP32 without rewriting BF16 gradient storage. On the
+Finite-only checks reduce an FP32 nonfinite flag without computing a norm.
+For clipping, owner gradients contribute once to a single FP32 world SUM of
+`[sum_of_squares, nonfinite_flag]`. Each owner computes its local statistics
+where the gradient lives. Partial scans group unique parameter keys by bucket
+and final block contribution; each waits for only its bucket reduction. Device
+partials use the optimizer stream, allowing them to overlap unrelated backward
+work on the compute stream. Shared parameters enter one final-use partial only.
+Per-location scalar merges precede the single global collective. When any global bucket uses CPU gradients, device
+summaries move to CPU and merge with independently computed CPU summaries before
+the CPU collective; otherwise the collective stays on the compute device.
+Packed buckets and certified communication/admission order remain readiness
+constraints; the statistical split does not repartition or reorder them.
+There is no gradient relocation or global max-abs prescaling pass. Nonfinite
+gradients or squared-norm overflow reject the update. The accepted scalar
+`min(1, max_grad_norm / (sqrt(sum_of_squares) + 1e-6))` scales optimizer
+inputs in FP32 without rewriting BF16 gradient storage. On the
 default CPU-authoritative path, GPU candidate updates may be speculative while
-authoritative state waits for acceptance. Component updates with device-resident
+authoritative state waits for acceptance. Clipping waits for the accepted
+coefficient before candidate computation. Component updates with device-resident
 master/state wait for acceptance before preparing the update.
 Unused parameters have zero gradients, with consistent momentum/decay semantics.
 
