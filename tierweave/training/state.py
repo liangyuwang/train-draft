@@ -21,7 +21,7 @@ from ..runtime.weights import (
     DEFAULT_MAX_PINNED_BYTES, HostPublication, PublicationStaging, Residency, WeightEntry, WeightLease,
     WeightSpec, WeightStaging, WeightStore,
 )
-from .buffers import buffer_slot_bytes, buffer_slot_layouts
+from .buffers import TEMPORARY_DEVICE_SLOT_GROUPS, buffer_slot_bytes, buffer_slot_layouts
 from .optim import OptimizerConfig, finish_muon, initial_state, prepare_muon, update_direction
 
 
@@ -632,8 +632,10 @@ class ParameterStore:
         invocation_keys: Sequence[Sequence[str]] = (), retained_keys: Sequence[str] = (),
         grad_transfer_window: int = 2,
     ) -> None:
-        """Prewarm bounded transfer slots before execution, including CPU fallback.
+        """Configure bounded transfer slots, including CPU fallback.
 
+        Optimizer device scratch reserves capacity only; each completed lease
+        returns its tensor storage to the allocator for use by other phases.
         Persistent gradients/resident weights and optimizer kernel workspaces
         are additional device memory; these slots do not bound total GPU peak.
         """
@@ -655,7 +657,8 @@ class ParameterStore:
                 self.pool.prepare(group, capacities, count)
             self.weights.device_pool = PinnedPool(max(1, self._slot_bytes(device)), pin=False, device=self.device)
             for group, (capacities, count) in device.items():
-                self.weights.device_pool.prepare(group, capacities, count)
+                self.weights.device_pool.prepare(
+                    group, capacities, count, persistent=group not in TEMPORARY_DEVICE_SLOT_GROUPS)
             self.weights.configure_retained_weights(retained_keys)
             self.weights.slots_configured = True
             self._slot_signature = signature

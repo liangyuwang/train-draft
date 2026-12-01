@@ -62,7 +62,7 @@ class UpdateGraphTests(unittest.TestCase):
         self.assertEqual(result.commits, ("step0/publish/right/commit", "step0/publish/left/commit"))
         graph.validate()
 
-    def test_commit_fence_does_not_delay_state_prefetch_or_speculative_compute(self):
+    def test_offload_state_staging_waits_for_phase_but_finite_only_compute_remains_speculative(self):
         graph, store, backward, releases = graph_fixture()
         self.builder(store).build(graph, begin_id="begin", last_backward=backward,
             reader_releases=releases, commit_dependencies=("pipeline_ready",))
@@ -72,6 +72,8 @@ class UpdateGraphTests(unittest.TestCase):
             self.assertIn("step0/accept_gradients", apply.dependencies)
             self.assertTrue(set(releases[key]) <= set(apply.dependencies))
             self.assertNotIn("pipeline_ready", graph.tasks[f"step0/optimizer/{key}/stage"].dependencies)
+            self.assertIn("step0/optimizer_phase_ready", graph.tasks[f"step0/optimizer/{key}/stage"].dependencies)
+            self.assertIn("pipeline_ready", graph.tasks["step0/optimizer_phase_ready"].dependencies)
             self.assertNotIn("step0/accept_gradients", graph.tasks[f"step0/optimizer/{key}/compute"].dependencies)
             self.assertIn("pipeline_ready", graph.tasks[f"step0/publish/{key}/stage"].dependencies)
 
@@ -181,7 +183,7 @@ class UpdateGraphTests(unittest.TestCase):
         self.builder(store, config=settings(window=1)).build(
             graph, begin_id="begin", last_backward=backward, reader_releases=releases)
         self.assertEqual(graph.tasks["step0/optimizer/left/stage"].dependencies,
-                         ("step0/publish/right/commit",))
+                         ("step0/publish/right/commit", "step0/optimizer_phase_ready"))
 
     def test_singleton_publication_omits_collective_and_roundtrip_for_both_policies(self):
         singleton = SimpleNamespace(groups=SimpleNamespace(
@@ -213,7 +215,7 @@ class UpdateGraphTests(unittest.TestCase):
                             self.assertEqual(graph.tasks[f"{prefix}/load"].lane, Lane.H2D)
                             self.assertIn("pipeline_ready", graph.tasks[f"{prefix}/stage"].dependencies)
                     self.assertEqual(graph.tasks["step0/optimizer/left/stage"].dependencies,
-                                     ("step0/publish/right/commit",))
+                                     ("step0/publish/right/commit", "step0/optimizer_phase_ready"))
                     graph.validate()
 
     def test_multi_replica_owner_broadcasts_without_copying_back_its_own_backing(self):

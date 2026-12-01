@@ -91,6 +91,7 @@ committed version t
   -> stage CPU backing -> H2D -> lease t -> compute/recompute
   -> completed last reader -> release lease
   -> completed all gradient contributions -> SUM to owner
+  -> local backward phase complete
   -> stage optimizer state -> H2D -> GPU direction/new state
   -> D2H complete -> accepted step -> CPU master update
   -> owner H2D -> replica broadcast -> replica backing D2H
@@ -107,7 +108,10 @@ acceptance, then transfers CPU-destined results. Device masters produce a
 compute-precision CPU mirror for the existing publication protocol; shared CPU
 backing still waits for every local reader before replacement.
 Ownership distributes complete matrices or registered matrix groups, rather
-than independently orthogonalizing flat slices.
+than independently orthogonalizing flat slices. Only the owner executes each
+parameter's Muon update; other replicas reduce gradients and receive the new
+compute weights. Bucket packing never turns several parameters into one Muon
+matrix or duplicates its Newton--Schulz work across replicas.
 
 When a parameter's replica group has one rank (or no communicator is used),
 publication does not broadcast or copy the owner's backing back through D2H.
@@ -118,14 +122,37 @@ acceptance and optimizer-window release still apply. The staging admission
 formula remains a conservative bound and does not discount this fast path.
 
 `PinnedPool` bounds transfer bytes and fails explicitly when the budget is
-insufficient. Engine initialization preallocates typed host/device slots; leases
-recycle them only after actual consumer completion. Generation counters are
-separate from numerical versions. CPU authoritative state is pageable. Planned
-stores allocate persistent shared arenas once and bind parameter/bucket views.
+insufficient. Engine initialization preallocates typed host and weight-transfer
+slots, but only registers capacities for device optimizer scratch groups.
+Those groups allocate the requested typed storage when leased and drop their
+tensor references after actual device consumers and transfers complete. The
+offloaded-state update paths cannot acquire them until the local backward phase
+has completed, including shared uses and CPU gradient accumulation. They do not
+reserve idle GPU optimizer packets throughout forward/backward. Device-resident
+authoritative master/state tensors retain their configured persistent placement.
+Generation counters are separate from numerical versions. CPU authoritative
+state is pageable. Planned stores allocate persistent shared arenas once and
+bind parameter/bucket views.
 The block engine limits prefetch and optimizer windows and checks the same
 conservative slot budget exposed in previews. See [bucket layout](bucket_layout.md).
 Input pinning and small scalar/statistics buffers are separate from that pool.
 Activations, gradients and kernel workspaces also require a GPU memory budget.
+
+Inside the optimizer phase, different owner buckets can overlap state H2D,
+Muon computation and result D2H. A bucket's next state and update direction both
+return when their authoritative location is CPU. The update/publication window
+still bounds the whole bucket lifecycle; two slots permit pairwise overlap,
+while three different buckets simultaneously occupying H2D/compute/D2H require
+at least three slots under this rule. Extra slots increase admitted temporary
+capacity rather than preallocating all of that capacity on device.
+
+Preview `reserved_device_transfer_slot_bytes` is the admission capacity, not a
+measurement of allocated CUDA storage. It is split into
+`preallocated_device_transfer_slot_bytes` and
+`temporary_device_transfer_slot_capacity_bytes`; each slot reports its
+allocation policy. Releasing a temporary slot returns its storage to the tensor
+allocator for reuse. CUDA allocator caches may still report reserved memory;
+the runtime does not call `empty_cache()` or force a device-wide synchronization.
 
 ## True streaming and recomputation
 
@@ -251,10 +278,12 @@ There is no gradient relocation or global max-abs prescaling pass. Nonfinite
 gradients or squared-norm overflow reject the update. The accepted scalar
 `min(1, max_grad_norm / (sqrt(sum_of_squares) + 1e-6))` scales optimizer
 inputs in FP32 without rewriting BF16 gradient storage. On the
-default CPU-authoritative path, GPU candidate updates may be speculative while
-authoritative state waits for acceptance. Clipping waits for the accepted
-coefficient before candidate computation. Component updates with device-resident
-master/state wait for acceptance before preparing the update.
+default CPU-authoritative path, GPU candidate updates may be speculative after
+the local backward phase while authoritative state waits for finite acceptance.
+Clipping waits for the accepted coefficient before candidate computation.
+Component updates with device-resident master/state wait for acceptance before
+preparing the update. These numerical checks do not bypass the offloaded-state
+phase gate or change collective ordering.
 Unused parameters have zero gradients, with consistent momentum/decay semantics.
 
 The engine drains publications at `train_step` return. In the integrated PP

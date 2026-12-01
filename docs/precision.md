@@ -53,6 +53,16 @@ the same parameter precision and placement, although their adapter recipes may
 differ. Muon precision has no effect on AdamW parameters and is recorded as
 `None` for them.
 
+`optim_state` offload controls lifetime as well as authoritative placement:
+owner state transfers start in the optimizer phase after local backward work,
+and the GPU update packets use bounded, lease-scoped scratch. They are not
+preallocated device tensors kept throughout forward/backward. CPU-destined
+state and update results finish D2H before their scratch storage is released.
+This does not change FP32 state precision, Muon matrix precision, owner-only
+computation or the configured placement of other authoritative components.
+Preview reports temporary capacity separately from preallocated device transfer
+storage.
+
 `bind_invocations` matches block-map keys to invocation ids, validates parameter
 membership and binds the final record. If no adapter profile was requested, it
 inherits `block.precision_profile`. Direct legacy invocations also acquire their

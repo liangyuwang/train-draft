@@ -111,7 +111,7 @@ class BucketTrainingTests(unittest.TestCase):
                 for block in (0, 1, 2):
                     self.assertIn(f"step0/mb{microbatch}/{phase}{block}/release", apply.dependencies)
         self.assertEqual(plan.graph.tasks[f"step0/optimizer/{second.id}/stage"].dependencies,
-                         (f"step0/publish/{first.id}/commit",))
+                         (f"step0/publish/{first.id}/commit", "step0/optimizer_phase_ready"))
         self.assertIn(f"step0/optimizer/{first.id}/device_release", apply.dependencies)
 
     def test_nonowner_has_no_optimizer_and_keeps_the_backing_refresh(self):

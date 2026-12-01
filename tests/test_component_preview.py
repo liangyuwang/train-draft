@@ -36,6 +36,39 @@ def description(*, master="cpu", state="cpu", gradient_dtype="float32", stages=1
 
 
 class ComponentPreviewTests(unittest.TestCase):
+    def test_optimizer_capacity_is_distinct_from_preallocated_device_storage(self):
+        owner, replica = compile_training_preview(description()).to_dict()["metadata"]["resources"]
+        # One four-element AdamW parameter: two FP32 state fields in, three
+        # FP32 result fields out, with two update slots. Only BF16 publication
+        # storage is preallocated on device; state packets are lease-scoped.
+        self.assertEqual(owner["temporary_device_transfer_slot_capacity_bytes"], 160)
+        self.assertEqual(owner["preallocated_device_transfer_slot_bytes"], 16)
+        self.assertEqual(owner["reserved_device_transfer_slot_bytes"], 176)
+        self.assertEqual(replica["temporary_device_transfer_slot_capacity_bytes"], 0)
+        self.assertEqual(replica["preallocated_device_transfer_slot_bytes"], 16)
+        for resource in (owner, replica):
+            self.assertEqual(resource["reserved_device_transfer_slot_bytes"],
+                resource["preallocated_device_transfer_slot_bytes"]
+                + resource["temporary_device_transfer_slot_capacity_bytes"])
+            self.assertEqual(resource["transfer_slots"]["device"]["optimizer_in"]["allocation"],
+                             "lease_scoped")
+            self.assertEqual(resource["transfer_slots"]["device"]["optimizer_out"]["allocation"],
+                             "lease_scoped")
+            self.assertEqual(resource["transfer_slots"]["device"]["publication"]["allocation"],
+                             "preallocated")
+            self.assertEqual(resource["transfer_slots"]["host"]["optimizer_in"]["allocation"],
+                             "preallocated")
+
+    def test_temporary_component_scratch_does_not_hide_persistent_device_state(self):
+        owner = compile_training_preview(description(master="device", state="device")).to_dict()[
+            "metadata"]["resources"][0]
+        self.assertEqual(owner["device_owner_master_bytes"], 16)
+        self.assertEqual(owner["device_owner_optimizer_state_bytes"], 32)
+        self.assertEqual(owner["known_persistent_compute_bytes"], 72)
+        self.assertEqual(owner["temporary_device_transfer_slot_capacity_bytes"], 112)
+        self.assertEqual(owner["transfer_slots"]["device"]["component_out"]["allocation"],
+                         "lease_scoped")
+
     def test_owner_storage_is_attributed_to_actual_location_and_dtype(self):
         for master, state, dtype in itertools.product(
             ("cpu", "device"), ("cpu", "device"), ("float32", "bfloat16")
