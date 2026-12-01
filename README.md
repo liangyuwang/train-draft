@@ -25,7 +25,7 @@ counted once, while each use contributes computation, activations and gradients.
 | Distributed safety | Deterministic group creation and joint communication ordering; preflight validates actual cross-rank task dependencies |
 | Pipeline parallelism | 1F1B, per-block resident/streamed offload, owner updates and P2P compiled into one graph and one executor |
 | Placement | Profile-driven contiguous stage partitioning under memory constraints, shared-parameter affinity and whole-parameter owner balancing |
-| Profiling | Measured-cost database, resource simulator and host-observed execution traces |
+| Profiling | Measured-cost database, resource simulator, host traces and opt-in staging/lock/CUDA transfer-lane timings |
 | Configuration and inspection | Registered controls, declared capabilities, structured candidate validation and immutable plan previews |
 | Precision contracts | Per-block storage policies and resolved records, adapter compute/communication recipes, FP32 global clipping statistics |
 | Fused operation interface | Block phase contracts join PP/update planning, with registered completion adapters and certified resource admission; no bundled fused kernels |
@@ -138,6 +138,7 @@ python -m examples.train_toy --device cpu --residency mixed
 python -m examples.train_toy --device cuda --residency resident --dtype bfloat16
 python -m examples.train_toy --device cuda --residency streamed --dtype bfloat16
 python -m examples.train_toy --device cuda --residency mixed --trace trace.json
+python -m examples.train_toy --device cuda --residency mixed --profile-runtime --trace runtime-trace.json
 
 # Two local GPUs, dense DP and bucket optimizer owners
 torchrun --standalone --nproc-per-node=2 -m examples.train_distributed --gpus-per-node 2
@@ -188,6 +189,8 @@ See [integrated training](docs/integrated_training.md),
 [architecture](docs/architecture.md), [package structure](docs/package_structure.md),
 [placement](docs/planning.md), and
 [pipeline integration](docs/pipeline.md) for contracts and extension points.
+See [runtime profiling](docs/runtime_profiling.md) to distinguish CPU copies,
+lock waits, gradient accumulation, transfer-lane durations and window dependencies.
 
 Custom compute/communication kernels can use the
 [fused operation contract](docs/fused_operations.md). Launch order, task stream

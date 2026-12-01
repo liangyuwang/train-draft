@@ -76,14 +76,18 @@ integer budgets: names such as `nic/0`, `nvlink/domain0` or `workspace/shared`
 are supplied by the application. They do not measure bandwidth or reserve GPU
 SMs physically. Profiling and topology knowledge determine useful assignments.
 
-The policy materializes a deterministic lane FIFO and conservative whole-task
-admission waves. Each wave fits the declared resource capacities and
-`max_in_flight`; the next wave waits for the prior wave's completion. These
+The policy materializes a deterministic FIFO for each CUDA lane and CPU_COMM,
+plus conservative whole-task admission waves. Each wave fits the declared
+resource capacities and `max_in_flight`; the next wave waits for the prior
+wave's completion. These
 dependencies cover ordinary tasks as well as fused tasks, preventing local
 timing from independently assigning the same finite budget on different ranks.
-The fixed order includes CPU tasks to account conservatively for worker limits.
-Resource release occurs at actual task completion. Backend-specific hardware
-progress must still be guaranteed by the registered adapter.
+Ordinary CPU tasks participate in the same admission waves but have no implicit
+lane FIFO: independent tasks can use the backend's bounded worker pool. Tasks
+that share mutable data or reuse transfer slots must declare their completion
+dependencies explicitly. Worker queueing can add latency to structural preview
+estimates. Resource release occurs at actual task completion. Backend-specific
+hardware progress must still be guaranteed by the registered adapter.
 
 `describe_rank_graph` includes the materialized dependencies, distinct launch
 dependencies, contracts and policy. The joint validator preserves rank-local

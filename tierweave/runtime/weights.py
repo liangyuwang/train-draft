@@ -14,6 +14,7 @@ from typing import Any, Iterable, Mapping
 from ..core import TaskContext
 from ..core.precision import DEFAULT_WEIGHT_DTYPE
 from .memory import HostBatch, PinnedPool
+from .profiling import profile_lock
 
 DEFAULT_MAX_PINNED_BYTES = 1 << 30
 
@@ -63,6 +64,36 @@ class WeightStaging:
 
     def release(self) -> None:
         self.host.release()
+
+
+@dataclass
+class _WeightStagingRead:
+    """Short source lease, acquired before releasing the store's metadata lock.
+
+    Consume exactly once with ``copy``. Readers protect backing/version changes
+    only during the CPU copy; the resulting staging is revalidated at H2D load.
+    """
+
+    store: WeightStore
+    keys: tuple[str, ...]
+    version: int
+    templates: dict[str, Any]
+    group: str | None
+    started: bool = False
+
+    def copy(self) -> WeightStaging:
+        with profile_lock(self.store.lock, "weights.store"):
+            if self.started:
+                raise RuntimeError("A staging read may only be consumed once")
+            self.started = True
+        try:
+            host = self.store.pool.allocate(self.templates, copy=True, group=self.group)
+            return WeightStaging(self.keys, self.version, host)
+        finally:
+            with profile_lock(self.store.lock, "weights.store"):
+                for key in self.templates:
+                    self.store.entries[key].active_leases -= 1
+                self.templates.clear()
 
 
 @dataclass
@@ -158,8 +189,16 @@ class WeightStore:
 
     def stage_weights(self, keys: Iterable[str], version: int) -> WeightStaging:
         """CPU task: copy streamed weights into bounded pinned staging."""
+        return self.prepare_weight_staging(keys, version).copy()
+
+    def prepare_weight_staging(self, keys: Iterable[str], version: int) -> _WeightStagingRead:
+        """Reserve source readers under the metadata lock; copy after unlocking.
+
+        Training may compose its own version validation under this same lock.
+        The returned reservation must immediately be consumed with ``copy``.
+        """
         keys = tuple(dict.fromkeys(keys))
-        with self.lock:
+        with profile_lock(self.lock, "weights.store"):
             for key in keys:
                 entry = self.entries[key]
                 if entry.version != version or entry.backing_version != version:
@@ -170,8 +209,13 @@ class WeightStore:
                 key: self.entries[key].backing for key in keys
                 if self.entries[key].spec.residency == Residency.STREAMED and key not in self._retained_key_set
             }
-            return WeightStaging(keys, version, self.pool.allocate(
-                templates, copy=True, group="weights" if self.slots_configured and templates else None))
+            read = _WeightStagingRead(self, keys, version, templates,
+                                      "weights" if self.slots_configured and templates else None)
+            # Resident/cached keys have no CPU source copy here. Reserving
+            # them would falsely block the independent retained-cache load.
+            for key in templates:
+                self.entries[key].active_leases += 1
+            return read
 
     def load_weights(self, staging: WeightStaging, ctx: TaskContext) -> WeightLease:
         """H2D task: create a lease usable after this task's completion event."""
@@ -179,15 +223,13 @@ class WeightStore:
             raise RuntimeError("Weight staging has already been released")
         tensors: dict[str, Any] = {}
         buffers = None
-        with self.lock:
+        with profile_lock(self.lock, "weights.store"):
             streamed = {key: staging.host.tensors[key] for key in staging.keys
                         if self.entries[key].spec.residency == Residency.STREAMED
                         and key not in self._retained_key_set}
             if any(key in self._retained_key_set for key in staging.keys) and (
                     self._retained_buffers is None or self._retained_version != staging.version):
                 raise RuntimeError("Load retained weights for this version before acquiring a reader")
-            if streamed and self.device_pool is not None:
-                buffers = self.device_pool.allocate(streamed, group="weights")
             for key in staging.keys:
                 entry = self.entries[key]
                 if (entry.version != staging.version or entry.backing_version != staging.version
@@ -196,6 +238,14 @@ class WeightStore:
                 if entry.spec.residency == Residency.RESIDENT:
                     if entry.gpu_version != staging.version:
                         raise RuntimeError(f"GPU publication not committed for {key}")
+            # A completed staging copy is only a snapshot, not a live reader.
+            # Reject every stale member before reserving a device slot or
+            # enqueueing any H2D, including a later stale member in the batch.
+            if streamed and self.device_pool is not None:
+                buffers = self.device_pool.allocate(streamed, group="weights")
+            for key in staging.keys:
+                entry = self.entries[key]
+                if entry.spec.residency == Residency.RESIDENT:
                     tensors[key] = entry.gpu_weight
                 elif key in self._retained_key_set:
                     tensors[key] = self._retained_buffers.tensors[key]
@@ -228,7 +278,11 @@ class WeightStore:
 
     def stage_retained_weights(self, version: int) -> WeightStaging:
         """Stage the unique streamed weights needed by retained graphs once per step."""
-        with self.lock:
+        return self.prepare_retained_staging(version).copy()
+
+    def prepare_retained_staging(self, version: int) -> _WeightStagingRead:
+        """Reserve the retained cache's CPU sources before an unlocked copy."""
+        with profile_lock(self.lock, "weights.store"):
             if not self.slots_configured or self.device_pool is None or not self.retained_keys:
                 raise RuntimeError("Retained weights require a configured nonempty cache")
             if self._retained_buffers is not None:
@@ -238,9 +292,12 @@ class WeightStore:
                 if (entry.active_leases or entry.version != version or entry.backing_version != version
                         or entry.pending_version is not None):
                     raise RuntimeError("Retained weight staging conflicts with readers or versions")
-            host = self.pool.allocate({key: self.entries[key].backing for key in self.retained_keys},
-                                      copy=True, group="retained_weights")
-            return WeightStaging(self.retained_keys, version, host)
+            read = _WeightStagingRead(self, self.retained_keys, version,
+                                      {key: self.entries[key].backing for key in self.retained_keys},
+                                      "retained_weights")
+            for key in self.retained_keys:
+                self.entries[key].active_leases += 1
+            return read
 
     def load_retained_weights(self, staging: WeightStaging, ctx: TaskContext) -> None:
         """H2D once; every cache consumer must depend on this task's completion."""

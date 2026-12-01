@@ -130,7 +130,7 @@ class FusedGraphTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Communication order conflicts"):
             graph.validate()
 
-    def test_actual_lane_fifo_remains_a_completion_dependency(self):
+    def test_cuda_lane_fifo_does_not_serialize_independent_cpu_tasks(self):
         graph = TaskGraph(scheduling=SchedulingPolicy())
         declared = contract(ordering="launch", domain="domain")
         graph.add(Task("a", Lane.COMPUTE, action, communication_order=0, fused=declared))
@@ -140,7 +140,33 @@ class FusedGraphTests(unittest.TestCase):
         graph.validate()
         dependencies = graph.effective_dependencies()
         self.assertIn("a", dependencies["b"])
-        self.assertIn("cpu_a", dependencies["cpu_b"])
+        self.assertEqual(dependencies["cpu_a"], ())
+        self.assertEqual(dependencies["cpu_b"], ())
+
+    def test_every_non_cpu_lane_retains_completion_fifo(self):
+        for lane in Lane:
+            if lane is Lane.CPU:
+                continue
+            with self.subTest(lane=lane):
+                graph = TaskGraph(scheduling=SchedulingPolicy())
+                ordered = lane in {Lane.COMM, Lane.CPU_COMM}
+                graph.add(Task("a", lane, action, communication_order=0 if ordered else None))
+                graph.add(Task("b", lane, action, communication_order=1 if ordered else None))
+                self.assertEqual(graph.effective_dependencies()["b"], ("a",))
+
+    def test_cpu_dependencies_and_admission_bounds_remain_completion_gates(self):
+        cases = (
+            (SchedulingPolicy(), ("a",), {}),
+            (SchedulingPolicy(max_in_flight=1), (), {}),
+            (SchedulingPolicy({"slot": 1}), (), {"slot": 1}),
+        )
+        for policy, dependencies, resources in cases:
+            with self.subTest(policy=policy, dependencies=dependencies):
+                graph = TaskGraph(scheduling=policy)
+                graph.add(Task("a", Lane.CPU, action, resources=resources))
+                graph.add(Task("b", Lane.CPU, action, dependencies, resources=resources))
+                self.assertEqual(graph.effective_dependencies()["b"], ("a",))
+                graph.validate()
 
     def test_resource_admission_wave_waits_for_all_previous_members(self):
         graph = TaskGraph(scheduling=SchedulingPolicy({"scratch": 2}))

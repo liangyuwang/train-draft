@@ -56,11 +56,12 @@ class FusedOpContract:
 class SchedulingPolicy:
     """Physical queue and admission bounds included in graph certification.
 
-    Graph lowering conservatively serializes tasks sharing a lane and creates
-    bounded admission waves. The executor must use these exact capacities and
-    in-flight bound; changing either requires a new graph certificate. The
-    bound covers ordinary tasks; CPU_COMM has one additional independent slot
-    while still honoring all explicitly declared resource capacities.
+    Graph lowering serializes tasks sharing a CUDA or CPU_COMM lane and creates
+    bounded admission waves. Independent ordinary CPU tasks may run concurrently
+    in the backend's bounded worker pool. The executor must use these exact
+    capacities and in-flight bound; changing either requires a new graph
+    certificate. The bound covers ordinary tasks; CPU_COMM has one additional
+    independent slot while honoring all declared resource capacities.
     """
 
     capacities: Mapping[str, int] = field(default_factory=dict)
