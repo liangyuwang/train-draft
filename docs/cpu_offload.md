@@ -1,9 +1,62 @@
 # CPU gradient accumulation and hierarchical DP
 
-Weight streaming and gradient placement are independent init-time choices. A
-block can use `none`, `weight`, `grad` or `both`; activation `recompute`/`retain`
-remains a separate policy. Shared aliases must have one canonical parameter key,
-and every block using that key must resolve to the same offload policy.
+Each block declares a list of offloaded components before bucket planning or
+tensor allocation. The five component names describe distinct roles:
+
+| Component | Meaning |
+| --- | --- |
+| `master_weight` | Authoritative FP32 optimizer weight, allocated only on its owner. |
+| `master_grad` | Persistent FP32 gradient accumulator used for reduction and updates. |
+| `weight` | Compute-precision weights, streamed from CPU backing when selected. |
+| `grad` | Each backward's produced weight-gradient contribution, transferred through a bounded CPU receive window when selected. |
+| `optim_state` | Authoritative optimizer state, allocated only on its owner. |
+
+A list is the complete requested selection, not an addition to implicit
+offloading. There are two one-way dependency rules: `weight` requires
+`master_weight`, and `grad` requires `master_grad`. Violations raise
+`ValueError`. The reverse implications do not apply: selecting a master does
+not logically require offloading its compute-precision counterpart.
+
+Current execution additionally requires `master_weight` and `optim_state` in
+every explicit list because their device-resident paths are not implemented.
+The implemented CPU gradient path transfers each backward contribution and
+accumulates it into a CPU FP32 buffer, so its supported selection includes both
+`grad` and `master_grad`. Selecting only `master_grad` is a valid dependency
+configuration, but that runtime path is not implemented. Logically valid but
+unimplemented placements raise `NotImplementedError` before allocation.
+
+Omitted blocks use `default=["master_weight", "optim_state"]` unless a different
+supported default is supplied. An explicit empty list requests no offloading
+and is therefore unsupported today; required components are never silently
+inserted. Mode strings such as `"none"` and `"both"` are no longer accepted.
+Lists are order-independent, while duplicate or unknown component names are
+rejected. A typed `OffloadPolicy` with keyword arguments is also accepted.
+
+Compute-weight streaming remains independent of the coupled gradient path.
+Activation `recompute`/`retain` remains a separate policy. Shared aliases must
+have one canonical parameter key, and every block using that key must resolve
+to the same complete offload policy, including uses relying on the default.
+
+`get_offload_registry()` exposes these five choices through the existing
+`OptionSpec`/`EffectSpec` configuration API, including scope, change timing,
+defaults, supported combinations and numerical/memory/performance effects.
+`OffloadPolicy` consumes the same defaults and constraints. This is an init-time
+tuning space: changing placement requires rebuilding storage and the engine,
+not mutating a running step. See [registered offload controls](public_interfaces.md#per-block-offload-controls).
+
+Both CPU and device master-gradient buffers are FP32. CPU placement is not
+automatically a higher-precision accumulator: each contribution retains the
+precision in which backward produced it, and CPU offload does not add FP64 or
+compensated summation. Supported offload choices are grouped as mathematically
+equivalent updates (`update_semantics=unchanged`) when the configured formulas,
+dtypes and lifecycle conditions hold. Accumulation/reduction grouping and
+CPU/device optimizer arithmetic can still produce different rounding, recorded
+separately as numerical changes and unknown reproducibility. Paired CPU gradient
+offload returns an `offload_rounding_difference` validation warning and emits a
+Python `RuntimeWarning` on policy construction; it remains a supported choice.
+This is not a claim of accuracy improvement or degradation. Unsupported
+placements retain their errors. Floating-point association and CPU/GPU
+differences are also described in [PyTorch's numerical accuracy notes](https://docs.pytorch.org/docs/stable/notes/numerical_accuracy.html).
 
 The following is an integration snippet, not an executed example. The caller
 has initialized `torch.distributed`, selected the local CUDA device, and supplied
@@ -52,7 +105,12 @@ store_specs = {
 # the store or only the layout would leave conflicting placement declarations.
 layout_specs, store_specs = apply_block_offload(
     layout_specs, store_specs, block_parameters,
-    {"block0": "none", "block1": "weight", "block2": "grad", "block3": "both"},
+    {
+        "block0": ["master_weight", "optim_state"],
+        "block1": ["master_weight", "optim_state", "weight"],
+        "block2": ["master_weight", "optim_state", "master_grad", "grad"],
+        "block3": ["master_weight", "optim_state", "master_grad", "weight", "grad"],
+    },
 )
 layout = plan_bucket_layout(
     layout_specs, mesh.groups(),
@@ -67,6 +125,13 @@ store = ParameterStore.from_plan(
 config = EngineConfig(prefetch_depth=2, grad_transfer_window=2, optimizer_window=2)
 # Pass config, the same communicator, layout order and model invocations to the engine.
 ```
+
+These four lists cover the currently implemented combinations. They preserve
+the previous runtime paths while making CPU master-weight and optimizer-state
+placement explicit. Selecting `master_weight` or `optim_state` changes neither
+bucket ownership nor ZeRO sharding; only designated owners retain those values.
+At the lower metadata layer, `gradient_residency` describes the persistent
+`master_grad` placement and selects the matching contribution-transfer path.
 
 `rank_hosts` is physical topology, not another parallelism axis. A CPU-gradient
 bucket's logical replica group is intersected with each host. Each host has one
@@ -85,7 +150,9 @@ shared arena; parameter views retain their planned offsets.
 
 Each GPU receives a bounded set of private pinned D2H slots. Backward gradients
 are copied in their produced compute dtype or FP32, then accumulated directly
-into the shared FP32 view after DMA completion. The GPU source can retire after
+into the shared FP32 `master_grad` view after DMA completion. `grad` is a
+transient contribution, not a second persistent gradient arena: its CPU copy
+lives only in the receive window until accumulation. The GPU source can retire after
 D2H; the pinned destination can retire only after CPU accumulation. Multiple
 GPUs never DMA over the same accumulated partial sum. A shared parameter's
 contributions from all blocks and microbatches must finish before reduction.

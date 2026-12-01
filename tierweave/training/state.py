@@ -173,7 +173,9 @@ class ParameterStore:
     Owner ranks are global ranks. Every replica must register the same initial
     value or explicitly synchronize before training. Only owners allocate FP32
     master parameters and optimizer state. Every local parameter has an FP32
-    device gradient buffer, independent of its compute-weight residency.
+    master-gradient buffer on its declared CPU/device placement, independent
+    of compute-weight residency. Backward gradients are transient inputs to
+    that accumulation buffer.
     """
 
     def __init__(self, device: Any = "cuda", rank: int = 0, max_pinned_bytes: int = DEFAULT_MAX_PINNED_BYTES) -> None:

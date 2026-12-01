@@ -75,28 +75,95 @@ class CpuGradLoweringTests(unittest.TestCase):
 
 class OffloadPolicyTests(unittest.TestCase):
     def test_weight_and_gradient_choices_update_both_metadata_registries(self):
-        keys = ("none", "weight", "grad", "both")
+        baseline = ["master_weight", "optim_state"]
+        policies = {
+            "baseline": baseline,
+            "weight": [*baseline, "weight"],
+            "gradients": [*baseline, "grad", "master_grad"],
+            "all": [*baseline, "weight", "grad", "master_grad"],
+        }
+        keys = tuple(policies)
         parameters = tuple(ParameterLayoutSpec(key, (2, 2), 0, "replicas") for key in keys)
         specifications = {key: ParameterSpec(key) for key in keys}
         layouts, stores = apply_block_offload(parameters, specifications,
-            {key: (key,) for key in keys}, {key: key for key in keys})
+            {key: (key,) for key in keys}, policies)
         for spec in layouts:
-            self.assertEqual(spec.residency, "streamed" if spec.key in {"weight", "both"} else "resident")
-            self.assertEqual(spec.gradient_residency, "cpu" if spec.key in {"grad", "both"} else "device")
+            self.assertEqual(spec.residency, "streamed" if spec.key in {"weight", "all"} else "resident")
+            self.assertEqual(spec.gradient_residency, "cpu" if spec.key in {"gradients", "all"} else "device")
             self.assertEqual(stores[spec.key].residency, Residency(spec.residency))
             self.assertEqual(stores[spec.key].gradient_residency, spec.gradient_residency)
         self.assertTrue(all(spec.gradient_residency == "device" for spec in parameters))
+        self.assertTrue(all(spec.residency == "resident" for spec in parameters))
+        self.assertTrue(all(spec.gradient_residency == "device" for spec in specifications.values()))
+        self.assertEqual(baseline, ["master_weight", "optim_state"])
 
     def test_shared_parameter_conflicts_include_default_policy(self):
         blocks = {"first": ("tied",), "second": ("tied",)}
+        components = ["master_weight", "master_grad", "weight", "grad", "optim_state"]
         with self.assertRaisesRegex(ValueError, "Shared parameter"):
-            resolve_block_offload(blocks, {"first": "both"})
-        result = resolve_block_offload(blocks, {"first": "both", "second": OffloadPolicy(True, True)})
-        self.assertEqual(result, {"tied": OffloadPolicy(True, True)})
+            resolve_block_offload(blocks, {"first": components})
+        policy = OffloadPolicy(weight=True, grad=True, master_grad=True)
+        result = resolve_block_offload(blocks, {"first": components, "second": policy})
+        self.assertEqual(result, {"tied": policy})
+        # Order is not a placement difference, and list mutation cannot change
+        # a resolved shared-parameter policy.
+        result = resolve_block_offload(blocks, {"first": components, "second": components[::-1]})
+        components.clear()
+        self.assertEqual(result, {"tied": policy})
+
+    def test_default_list_is_complete_and_applies_to_every_unspecified_use(self):
+        blocks = {"first": ("tied",), "second": ("tied",)}
+        baseline = ["master_weight", "optim_state"]
+        self.assertEqual(resolve_block_offload(blocks, {}), {"tied": OffloadPolicy()})
+        self.assertEqual(resolve_block_offload(blocks, {"first": baseline}, default=baseline),
+                         {"tied": OffloadPolicy()})
+        with self.assertRaises(ValueError):
+            resolve_block_offload(blocks, {"first": ["weight"]}, default=baseline)
+
+    def test_unsupported_device_master_or_optimizer_state_is_rejected(self):
+        for components in ([], ["master_weight"], ["optim_state"], ["master_weight", "weight"]):
+            with self.subTest(components=components), self.assertRaises(NotImplementedError):
+                OffloadPolicy.from_components(components)
+        for field in ("master_weight", "optim_state"):
+            with self.subTest(field=field), self.assertRaises(NotImplementedError):
+                OffloadPolicy(**{field: False})
+
+    def test_weight_and_grad_offload_require_their_master_components(self):
+        for components in (["optim_state", "weight"], ["master_weight", "optim_state", "grad"]):
+            with self.subTest(components=components), self.assertRaises(ValueError):
+                OffloadPolicy.from_components(components)
+        for values in ({"weight": True, "master_weight": False},
+                       {"grad": True, "master_grad": False}):
+            with self.subTest(values=values), self.assertRaises(ValueError):
+                OffloadPolicy(**values)
+
+    def test_master_offload_does_not_imply_compute_component_offload(self):
+        baseline = OffloadPolicy.from_components(["master_weight", "optim_state"])
+        self.assertTrue(baseline.master_weight)
+        self.assertFalse(baseline.weight)
+        # This direction satisfies the dependency rule, but its separate
+        # device-gradient/CPU-master-gradient path has not been implemented.
+        with self.assertRaises(NotImplementedError):
+            OffloadPolicy.from_components(["master_weight", "optim_state", "master_grad"])
+        with self.assertRaises(NotImplementedError):
+            OffloadPolicy(master_grad=True, grad=False)
+
+    def test_modes_invalid_components_and_nonboolean_fields_are_rejected(self):
+        for components in ("none", "weight", "grad", "both", b"weight", None,
+                           {"master_weight", "optim_state"}, ["master_weight", "optim_state", 1]):
+            with self.subTest(components=components), self.assertRaises(TypeError):
+                resolve_block_offload({"block": ("a",)}, {"block": components})
+        for components in (["master_weight", "optim_state", "weight", "weight"],
+                           ["master_weight", "optim_state", "activation"]):
+            with self.subTest(components=components), self.assertRaises(ValueError):
+                OffloadPolicy.from_components(components)
+        for field in ("master_weight", "master_grad", "weight", "grad", "optim_state"):
+            with self.subTest(field=field), self.assertRaises(TypeError):
+                OffloadPolicy(**{field: 1})
 
     def test_incomplete_or_unknown_registry_cannot_hide_shared_uses(self):
         with self.assertRaisesRegex(ValueError, "unknown blocks"):
-            resolve_block_offload({"block": ("a",)}, {"typo": "grad"})
+            resolve_block_offload({"block": ("a",)}, {"typo": ["master_weight", "optim_state"]})
         with self.assertRaisesRegex(ValueError, "cover exactly"):
             apply_block_offload((ParameterLayoutSpec("a", (2, 2), 0, "replicas"),),
                                 {"a": ParameterSpec("a")}, {}, {})

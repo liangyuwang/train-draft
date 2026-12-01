@@ -6,43 +6,65 @@ from typing import Mapping, Sequence
 
 from ..core.layout import ParameterLayoutSpec
 from ..runtime.weights import Residency
+from .options import offload_option_default, validate_offload_options
 from .state import ParameterSpec
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class OffloadPolicy:
-    """Independent compute-weight streaming and CPU gradient accumulation."""
+    """Which parameter components use CPU storage or offload transfers.
 
-    weight: bool = False
-    grad: bool = False
+    Offloading a compute weight/gradient requires offloading its master;
+    the reverse dependency does not apply. Master weights and optimizer state
+    currently require owner-side CPU storage. Keeping raw gradients on device
+    with CPU master-gradient accumulation needs a separate, unimplemented path.
+    """
+
+    master_weight: bool = offload_option_default("master_weight")
+    master_grad: bool = offload_option_default("master_grad")
+    weight: bool = offload_option_default("weight")
+    grad: bool = offload_option_default("grad")
+    optim_state: bool = offload_option_default("optim_state")
 
     def __post_init__(self) -> None:
-        if type(self.weight) is not bool or type(self.grad) is not bool:
-            raise TypeError("Offload weight and grad choices must be booleans")
+        validate_offload_options({
+            "master_weight": self.master_weight, "master_grad": self.master_grad,
+            "weight": self.weight, "grad": self.grad, "optim_state": self.optim_state,
+        })
 
     @classmethod
-    def from_mode(cls, mode: str) -> OffloadPolicy:
-        if mode not in {"none", "weight", "grad", "both"}:
-            raise ValueError("Offload mode must be none, weight, grad or both")
-        return cls(weight=mode in {"weight", "both"}, grad=mode in {"grad", "both"})
+    def from_components(cls, components: Sequence[str]) -> OffloadPolicy:
+        """Parse a complete offload selection; absent components are not added."""
+        if isinstance(components, (str, bytes)) or not isinstance(components, Sequence):
+            raise TypeError("Offload choices must be a list of component names, not a mode string")
+        if any(not isinstance(name, str) for name in components):
+            raise TypeError("Offload component names must be strings")
+        selected = set(components)
+        if len(selected) != len(components):
+            raise ValueError("Offload component names must be unique")
+        unknown = selected - {"master_weight", "master_grad", "weight", "grad", "optim_state"}
+        if unknown:
+            raise ValueError(f"Unknown offload components: {sorted(unknown)}")
+        return cls(master_weight="master_weight" in selected, master_grad="master_grad" in selected,
+                   weight="weight" in selected, grad="grad" in selected, optim_state="optim_state" in selected)
 
 
-def _policy(value: OffloadPolicy | str) -> OffloadPolicy:
+def _policy(value: OffloadPolicy | Sequence[str]) -> OffloadPolicy:
     if isinstance(value, OffloadPolicy):
         return value
-    if isinstance(value, str):
-        return OffloadPolicy.from_mode(value)
-    raise TypeError("Offload choices must be OffloadPolicy values or mode strings")
+    return OffloadPolicy.from_components(value)
 
 
 def resolve_block_offload(
-    block_parameters: Mapping[str, Sequence[str]], policies: Mapping[str, OffloadPolicy | str],
-    *, default: OffloadPolicy | str = OffloadPolicy(),
+    block_parameters: Mapping[str, Sequence[str]], policies: Mapping[str, OffloadPolicy | Sequence[str]],
+    *, default: OffloadPolicy | Sequence[str] = OffloadPolicy(),
 ) -> dict[str, OffloadPolicy]:
     """Resolve every unique key, rejecting inconsistent shared-parameter uses.
 
     ``block_parameters`` must describe every use, including blocks relying on
     the default. Shared aliases must already use their one canonical key.
+    Each list is a complete selection; only blocks omitted from ``policies``
+    inherit ``default`` (CPU master weights and optimizer state by default).
     No model tracing or mutation of an allocated store occurs here.
     """
     if not isinstance(block_parameters, Mapping) or not isinstance(policies, Mapping):
@@ -71,8 +93,8 @@ def resolve_block_offload(
 
 def apply_block_offload(
     parameters: Sequence[ParameterLayoutSpec], parameter_specs: Mapping[str, ParameterSpec],
-    block_parameters: Mapping[str, Sequence[str]], policies: Mapping[str, OffloadPolicy | str],
-    *, default: OffloadPolicy | str = OffloadPolicy(),
+    block_parameters: Mapping[str, Sequence[str]], policies: Mapping[str, OffloadPolicy | Sequence[str]],
+    *, default: OffloadPolicy | Sequence[str] = OffloadPolicy(),
 ) -> tuple[tuple[ParameterLayoutSpec, ...], dict[str, ParameterSpec]]:
     """Apply the same init-time policy to layout and numerical-store metadata.
 
@@ -99,7 +121,9 @@ def apply_block_offload(
     for spec in parameters:
         policy = resolved[spec.key]
         residency = Residency.STREAMED if policy.weight else Residency.RESIDENT
-        gradient_residency = "cpu" if policy.grad else "device"
+        # The existing gradient arena is the FP32 accumulated master gradient.
+        # Policy validation keeps its raw-gradient transfer path consistent.
+        gradient_residency = "cpu" if policy.master_grad else "device"
         layouts.append(replace(spec, residency=residency.value, gradient_residency=gradient_residency))
         stores[spec.key] = replace(parameter_specs[spec.key], residency=residency,
                                   gradient_residency=gradient_residency)

@@ -26,6 +26,7 @@ whether each resolved value was supplied explicitly or defaulted.
 | --- | --- | --- | --- |
 | `engine.prefetch_depth` | `2` | Integer ≥ 1 | Concurrent block-weight staging/use window |
 | `engine.optimizer_window` | `2` | Integer ≥ 1 | Concurrent local bucket update/publication slots |
+| `engine.grad_transfer_window` | `2` | Integer ≥ 1 | Backward gradient packets awaiting D2H and CPU accumulation retirement |
 | `engine.check_finite` | `true` | Boolean | Global finite-gradient acceptance |
 | `engine.max_grad_norm` | `null` | Finite number > 0, or null | Optional global gradient clipping |
 | `engine.max_retained_bytes` | `null` | Integer ≥ 0, or null | Saved forward state plus the unique streamed retain-weight cache |
@@ -35,6 +36,72 @@ Effects describe update semantics, numerics, reproducibility, memory and
 performance as unchanged, changed, conditional or unknown. Conditions accompany
 claims that depend on adapter/runtime behavior. Larger windows can expose more
 overlap and consume more memory; they do not guarantee throughput.
+
+### Per-block offload controls
+
+The same configuration machinery exposes init-time placement through
+`get_offload_registry()`. Each boolean describes whether a component belongs
+to one block's offload list; `OffloadPolicy` uses these registered defaults and
+constraints directly, so validation and the declared tuning space agree.
+
+```python
+from tierweave.training import OffloadPolicy, get_offload_registry
+
+offload = get_offload_registry()  # frozen, scalar view of one block's list
+effects = offload.get("offload.grad").to_dict()["effects"]
+candidate = offload.validate({"offload.weight": True})
+if candidate.valid:
+    policy = OffloadPolicy(**{
+        name.removeprefix("offload."): value
+        for name, value in candidate.resolved.items()
+    })
+    # Supply {"block0": policy} to apply_block_offload before layout planning.
+```
+
+| Option | Default | Current placement choices | Numerical effect declaration |
+| --- | --- | --- | --- |
+| `offload.master_weight` | `true` | CPU only; GPU authority is not implemented | Unknown for the unimplemented alternative |
+| `offload.master_grad` | `false` | Device, or CPU together with `grad` | Changes accumulation/reduction grouping and backend |
+| `offload.weight` | `false` | Resident or streamed | Conditional: no arithmetic/dtype change when versions and kernels match |
+| `offload.grad` | `false` | Device, or D2H together with `master_grad` | Changes accumulation/reduction grouping and backend |
+| `offload.optim_state` | `true` | CPU authority only; GPU authority is not implemented | Unknown for the unimplemented alternative |
+
+All five controls have block scope and require coordinated store recreation and
+engine rebuilding when changed. Shared-parameter uses must agree. The registry
+separates one-way master dependencies from current implementation limits;
+unsupported candidates are rejected even though the fields remain discoverable.
+The complete list form and supported combinations are documented in
+[CPU offload](cpu_offload.md).
+
+For supported placements, these controls belong to the **mathematically
+equivalent** group: their `update_semantics` effect is `unchanged` under the
+declared same-model, same-dtype, same-optimizer and lifecycle conditions. A
+consumer grouping tuning options should use that effect and still validate the
+candidate's support constraints. The separate `numerics` effect can be `changes`
+because it describes floating-point results rather than mathematical formulas.
+Clipping remains an update-semantic change and is not in this group.
+
+Valid paired CPU gradient offload returns an `offload_rounding_difference`
+warning in `ValidationResult.warnings` and its JSON `issues`; it remains valid.
+Constructing the equivalent `OffloadPolicy` or component list also emits a
+standard Python `RuntimeWarning`, subject to the caller's warning filters.
+Unsupported placements and missing-master dependencies remain errors, not
+warnings. Device-gradient and weight-only policies do not emit this warning.
+
+The numerical declarations do not rank CPU versus GPU accuracy or promise final
+training quality. Both current gradient accumulation paths use FP32 buffers;
+switching placement does not request BF16 accumulation or automatically enable
+FP64 on CPU. Different association or backend arithmetic can change rounding
+without establishing that either result is more accurate. Reproducibility is
+recorded as unknown, and no bitwise-equivalence test has been run.
+
+The offload registry validates one block's placement policy, not a complete
+training plan. It is separate from `get_training_registry()`, whose candidate
+API applies engine options and a pinned-memory budget to an already described
+layout. Passing `offload.*` to `validate_training_candidate()` is rejected as an
+unknown option rather than accepted without applying the placement. Apply block
+offload choices to the layout/store specifications first, then construct the
+matching description for plan preview. No automatic search is performed.
 
 Per-block policy is supplied through `FunctionalBlock.activation_policy`, or
 `InvocationDescription.activation_policy` in metadata previews. Both accept

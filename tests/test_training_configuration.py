@@ -52,6 +52,7 @@ class TrainingConfigurationTests(unittest.TestCase):
             self.assertEqual(inspect.signature(store.__init__).parameters["max_pinned_bytes"].default, expected)
         self.assertEqual(set(resolved.resolved), {
             "engine.prefetch_depth", "engine.optimizer_window", "engine.check_finite",
+            "engine.grad_transfer_window",
             "engine.max_grad_norm", "engine.max_retained_bytes", "runtime.max_pinned_bytes",
         })
 
