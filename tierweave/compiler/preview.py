@@ -135,10 +135,11 @@ def _manifest(call: CommunicationCall) -> dict[str, Any]:
 def _rank_preview(
     rank: int, graph: TaskGraph, manifest: tuple[CommunicationCall, ...] | None,
 ) -> dict[str, Any]:
-    effective = graph.effective_dependencies()
-    launches = graph.launch_dependencies()
-    topological = graph.topological_order(include_communication=True)
-    critical_paths = graph.critical_paths()
+    plan = graph.execution_plan()
+    effective = plan.dependencies
+    launches = plan.launch_dependencies
+    topological = plan.order
+    critical_paths = plan.critical_paths
     if any(not math.isfinite(value) for value in critical_paths.values()):
         raise ValueError("Aggregate duration estimates must remain finite")
     unspecified = sorted(key for key, task in graph.tasks.items() if task.estimated_seconds == 0)
@@ -165,8 +166,8 @@ def _rank_preview(
         "rank": rank,
         "tasks": tasks,
         "topological_order": topological,
-        "communication_sequence": graph.communication_sequence(),
-        "communication_sequences": graph.communication_sequences(),
+        "communication_sequence": plan.communication_sequence,
+        "communication_sequences": dict(plan.communication_sequences),
         "scheduling": None if graph.scheduling is None else {
             "capacities": dict(graph.scheduling.capacities),
             "max_in_flight": graph.scheduling.max_in_flight,
@@ -178,7 +179,7 @@ def _rank_preview(
             "tasks_by_lane": lane_counts,
             "explicit_edges": sum(len(task.dependencies) for task in graph.tasks.values()),
             "effective_edges": sum(len(dependencies) for dependencies in effective.values()),
-            "communication_tasks": len(graph.communication_sequence()),
+            "communication_tasks": len(plan.communication_sequence),
             "positive_duration_estimates": len(tasks) - len(unspecified),
             "unspecified_or_zero_durations": len(unspecified),
         },

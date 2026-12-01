@@ -5,7 +5,7 @@ import unittest
 from contextlib import contextmanager
 from unittest.mock import patch
 
-from tierweave.training import EngineConfig, Microbatch, TrainingEngine
+from tierweave.training import EngineConfig, Microbatch, ParameterSpec, TrainingEngine
 from tierweave.core import Invocation
 from tierweave.runtime import Residency
 
@@ -28,7 +28,7 @@ def descriptor_store(keys, *, owner=0, residency=Residency.STREAMED):
         rank=0, device=types.SimpleNamespace(type="cpu"),
         pool=types.SimpleNamespace(capacity_bytes=1 << 24),
         entries={key: types.SimpleNamespace(
-            spec=types.SimpleNamespace(owner_rank=owner, residency=residency, dtype="float32"),
+            spec=ParameterSpec(key, owner_rank=owner, residency=residency, dtype="float32"),
             backing=TensorDescriptor(), gradient=TensorDescriptor(),
             optimizer_state={"momentum": TensorDescriptor()} if owner == 0 else {}, version=0,
         ) for key in keys},

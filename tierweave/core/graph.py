@@ -37,6 +37,8 @@ class TaskContext:
     works: list[Any] = field(default_factory=list)
     retained: list[Any] = field(default_factory=list)
     fused: FusedOpContract | None = None
+    # Per-invocation state belongs to the bound action, never to graph analysis.
+    bindings: Any = None
 
     def get(self, task_id: str) -> Any:
         return self.values[task_id]
@@ -132,6 +134,37 @@ class Backend(Protocol):
     def close(self) -> None: ...
 
 
+@dataclass(frozen=True)
+class GraphExecutionPlan:
+    """Reusable graph analysis, containing no actions or execution state.
+
+    Submission edges include launch ordering; value consumers include only
+    completion dependencies. Executors copy the counters for each invocation.
+    """
+
+    signature: tuple[Any, ...]
+    dependencies: Mapping[str, tuple[str, ...]]
+    launch_dependencies: Mapping[str, tuple[str, ...]]
+    communication_sequences: Mapping[str, tuple[str, ...]]
+    critical_paths: Mapping[str, float]
+    submission_successors: Mapping[str, tuple[str, ...]]
+    in_degree: Mapping[str, int]
+    consumer_counts: Mapping[str, int]
+    order: tuple[str, ...]
+    declared_order: tuple[str, ...]
+    communication_sequence: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        for name in ("dependencies", "launch_dependencies", "communication_sequences", "submission_successors"):
+            object.__setattr__(self, name, MappingProxyType({
+                key: tuple(value) for key, value in getattr(self, name).items()
+            }))
+        for name in ("critical_paths", "in_degree", "consumer_counts"):
+            object.__setattr__(self, name, MappingProxyType(dict(getattr(self, name))))
+        for name in ("signature", "order", "declared_order", "communication_sequence"):
+            object.__setattr__(self, name, tuple(getattr(self, name)))
+
+
 def _topological_order(dependencies: Mapping[str, Sequence[str]]) -> tuple[str, ...]:
     """Deterministic task order without calling graph dependency construction."""
     import heapq
@@ -168,12 +201,14 @@ class TaskGraph:
         self.tasks: dict[str, Task] = {}
         self.scheduling = scheduling
         self.fused_certificate: tuple[Any, ...] | None = None
+        self._execution_plan: GraphExecutionPlan | None = None
 
     def add(self, task: Task) -> str:
         if not task.id or task.id in self.tasks:
             raise ValueError(f"Duplicate or empty task id: {task.id!r}")
         self.tasks[task.id] = task
         self.fused_certificate = None
+        self._execution_plan = None
         return task.id
 
     def communication_sequence(self) -> tuple[str, ...]:
@@ -187,10 +222,7 @@ class TaskGraph:
         return tuple(key for _, key in communication)
 
     def communication_sequences(self) -> dict[str, tuple[str, ...]]:
-        sequence = self.communication_sequence()
-        return {domain: tuple(key for key in sequence
-                              if self.tasks[key].communication_domain == domain)
-                for domain in ("device", "cpu")}
+        return dict(self.execution_plan().communication_sequences)
 
     def effective_dependencies(self) -> dict[str, tuple[str, ...]]:
         """Completion dependencies, including certified physical admission gates.
@@ -200,12 +232,13 @@ class TaskGraph:
         policy makes physical lane FIFO and capacity gates explicit so global
         certification sees dependencies that the device and executor impose.
         """
-        if any(task.fused is not None for task in self.tasks.values()) and self.scheduling is None:
-            raise ValueError("Fused operations require an explicit SchedulingPolicy")
-        if self.scheduling is not None and not isinstance(self.scheduling, SchedulingPolicy):
-            raise TypeError("Graph scheduling must be a SchedulingPolicy")
+        return dict(self.execution_plan().dependencies)
+
+    def _effective_dependencies(
+        self, sequences: Mapping[str, tuple[str, ...]], launches: Mapping[str, tuple[str, ...]],
+    ) -> dict[str, tuple[str, ...]]:
         result = {key: task.dependencies for key, task in self.tasks.items()}
-        for sequence in self.communication_sequences().values():
+        for sequence in sequences.values():
             predecessors = ordered_completion_predecessors(tuple(self.tasks[key].fused for key in sequence))
             for index, current in enumerate(sequence):
                 result[current] = tuple(dict.fromkeys(
@@ -215,7 +248,6 @@ class TaskGraph:
         if policy is None:
             return result
 
-        launches = self.launch_dependencies()
         combined = {key: tuple(dict.fromkeys((*deps, *launches[key]))) for key, deps in result.items()}
         order = _topological_order(combined)
         previous_lane: dict[Lane, str] = {}
@@ -278,11 +310,7 @@ class TaskGraph:
 
     def launch_dependencies(self) -> dict[str, tuple[str, ...]]:
         """Host submission order only; these edges never carry input values."""
-        result: dict[str, tuple[str, ...]] = {key: () for key in self.tasks}
-        for sequence in self.communication_sequences().values():
-            for previous, current in zip(sequence, sequence[1:]):
-                result[current] = (previous,)
-        return result
+        return dict(self.execution_plan().launch_dependencies)
 
     def execution_signature(self) -> tuple[Any, ...]:
         """Immutable declared execution identity, excluding Python action identity.
@@ -321,44 +349,74 @@ class TaskGraph:
                 raise ValueError(f"Task graph key {key!r} does not match task id {task.id!r}")
             result.add(task)
         result.fused_certificate = self.fused_certificate
+        # Metadata is immutable and action-free. execution_plan() checks its
+        # signature even after direct replacement of tasks or scheduling.
+        result._execution_plan = self._execution_plan
         return result
 
     def topological_order(self, *, include_communication: bool = False) -> tuple[str, ...]:
-        dependencies = (self.effective_dependencies() if include_communication else
-                        {key: task.dependencies for key, task in self.tasks.items()})
         if include_communication:
-            launches = self.launch_dependencies()
-            dependencies = {key: tuple(dict.fromkeys((*deps, *launches[key])))
-                            for key, deps in dependencies.items()}
-        return _topological_order(dependencies)
+            return self.execution_plan().order
+        if self._execution_plan is not None and self._execution_plan.signature == self.execution_signature():
+            return self._execution_plan.declared_order
+        return _topological_order({key: task.dependencies for key, task in self.tasks.items()})
 
     def validate(self) -> None:
-        self.topological_order()
-        if any(task.fused is not None for task in self.tasks.values()) and self.scheduling is None:
-            raise ValueError("Fused operations require an explicit SchedulingPolicy")
-        # Validate the actual graph used by both backends and the simulator,
-        # rather than maintaining a second approximation of implicit ordering.
-        self.communication_sequence()
-        try:
-            self.topological_order(include_communication=True)
-        except ValueError as error:
-            raise ValueError(f"Communication order conflicts with dependencies: {error}") from error
+        self.execution_plan()
 
     def critical_paths(self) -> dict[str, float]:
-        dependencies = self.effective_dependencies()
-        launches = self.launch_dependencies()
-        # Check the full issue order, but do not charge a predecessor's entire
-        # duration to a launch-only edge. These scores omit host issue costs.
-        order = _topological_order({
-            key: tuple(dict.fromkeys((*deps, *launches[key]))) for key, deps in dependencies.items()
-        })
+        return dict(self.execution_plan().critical_paths)
+
+    def execution_plan(self) -> GraphExecutionPlan:
+        """Validate and cache structural analysis, checking mutable membership.
+
+        Replacing actions alone preserves the plan. Changing any execution
+        metadata, including policy, requires fresh analysis and certification.
+        This cache never carries task values, events, leases or versions.
+        """
+        signature = self.execution_signature()
+        if self._execution_plan is not None and self._execution_plan.signature == signature:
+            return self._execution_plan
+        declared_order = _topological_order({key: task.dependencies for key, task in self.tasks.items()})
+        if any(task.fused is not None for task in self.tasks.values()) and self.scheduling is None:
+            raise ValueError("Fused operations require an explicit SchedulingPolicy")
+        sequence = self.communication_sequence()
+        sequences = {domain: tuple(key for key in sequence
+                                   if self.tasks[key].communication_domain == domain)
+                     for domain in ("device", "cpu")}
+        launches: dict[str, tuple[str, ...]] = {key: () for key in self.tasks}
+        for domain_sequence in sequences.values():
+            for previous, current in zip(domain_sequence, domain_sequence[1:]):
+                launches[current] = (previous,)
+        try:
+            dependencies = self._effective_dependencies(sequences, launches)
+            submission_dependencies = {
+                key: tuple(dict.fromkeys((*deps, *launches[key]))) for key, deps in dependencies.items()
+            }
+            order = _topological_order(submission_dependencies)
+        except ValueError as error:
+            raise ValueError(f"Communication order conflicts with dependencies: {error}") from error
         successors: dict[str, list[str]] = {key: [] for key in order}
+        submission_successors: dict[str, list[str]] = {key: [] for key in order}
         for key in order:
             for dep in dependencies[key]:
                 successors[dep].append(key)
+            for dep in submission_dependencies[key]:
+                submission_successors[dep].append(key)
+        # Launch-only edges affect issue order, not value lifetime or the
+        # predecessor's full duration in critical-path estimates.
         scores: dict[str, float] = {}
         for key in reversed(order):
             scores[key] = self.tasks[key].estimated_seconds + max(
                 (scores[child] for child in successors[key]), default=0.0
             )
-        return scores
+        plan = GraphExecutionPlan(
+            signature=signature, dependencies=dependencies, launch_dependencies=launches,
+            communication_sequences=sequences, critical_paths=scores,
+            submission_successors={key: tuple(children) for key, children in submission_successors.items()},
+            in_degree={key: len(deps) for key, deps in submission_dependencies.items()},
+            consumer_counts={key: len(children) for key, children in successors.items()},
+            order=order, declared_order=declared_order, communication_sequence=sequence,
+        )
+        self._execution_plan = plan
+        return plan

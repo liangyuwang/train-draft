@@ -32,6 +32,18 @@ _CAPABILITIES = CapabilityCatalog((
         evidence=_tests("tests/test_pipeline_offload.py"),
     ),
     CapabilitySpec(
+        "training.schedule_cache", "implemented",
+        "Bounded graph templates and explicit phases reuse action-free analysis with incremental ready queues.",
+        conditions=("Phases register on a healthy drained engine and preserve store keys and retained streamed keys.",
+                    "Required host/device slot families, dtypes and counts fit the original reservation.",
+                    "Mesh participants agree on each selection and share a common certification generation."),
+        limitations=("Each execution binds fresh batches, loss, version and stream event; runtime values are not cached.",
+                     "Incompatible storage changes require rebuilding; legacy communicators without a mesh keep a fixed plan.",
+                     "Static validation does not establish runtime speedup or distributed liveness."),
+        evidence=(_tests("tests/test_graph_plan_cache.py") + _tests("tests/test_executor_ready_queue.py")
+                  + _tests("tests/test_step_bindings.py") + _tests("tests/test_training_plan_cache.py")),
+    ),
+    CapabilitySpec(
         "training.optimizer_offload", "implemented",
         "Whole-parameter buckets use owner-only CPU optimizer shards and CPU/device update paths.",
         conditions=("Replica groups and global owners match each parameter's placement.",),

@@ -84,6 +84,13 @@ recomputed backward, gradient accumulation and CPU buffer retirement. It does
 not run a nested executor. `PipelineGraphBuilder` adds the stage-level 1F1B
 schedule and matched activation/gradient sends and receives around those tasks.
 
+`train_step` reuses bounded, engine-local graph templates and supplies fresh
+per-step inputs, versions, loss adapters and stream events. `TaskGraph` caches
+action-free dependency metadata; the executor advances a ready queue as work
+is submitted and completed, retaining backend and resource admission checks.
+`compile_step` still builds an independent graph for explicit compilation and
+inspection. These mechanisms share the same lowering and lifetime rules.
+
 `UpdateGraphBuilder` consumes each parameter's last backward producer and all
 of its old-version reader-release tasks. It adds owner reduction, optional global
 statistics, state prefetch, GPU optimizer work, D2H results, CPU application,
@@ -134,6 +141,15 @@ waits for the necessary old-version readers even on nonowner replicas. The final
 world fence follows old-version PP work, local commits and cleanup. A successful
 `train_step` therefore returns only after ranks can enter the next version.
 
+Explicit alternatives can be registered with
+`register_phase(name, invocations=None, *, config=None, block_plans=None)` and
+selected through `train_step(..., phase=name)` or `compile_step(..., phase=name)`.
+Names are unique and registration requires a healthy, drained engine. Phases
+preserve parameter storage and the retained streamed-key set; their host/device
+slot requirements must fit the initial reservation. No storage is resized at
+selection time. See [reusable schedules](scheduling.md) for cache identity,
+configuration snapshots and phase admission.
+
 ## Normalization, finite checks and clipping
 
 Replica gradients are summed to the designated owners. The loss scale is
@@ -168,9 +184,17 @@ manifests and expanded rank graphs, including implicit communication order
 edges. The 1F1B schedule and the PP/reduction/publication plan remain in
 `tierweave.training` because they encode training dependencies. It validates operation
 matching, metadata agreement and cross-rank dependency cycles before launching
-the planned training work. A cached certificate rejects later plan changes;
-changing microbatch counts, placement or graph structure requires collective
-reconstruction and certification.
+the planned training work. Every distributed step with an explicit mesh first
+exchanges the selected phase, version, microbatch count and cached certification
+generation. Missing certificates or differing generations trigger a collective
+full preflight; matching cached selections reuse the certificate. This allows
+admitted phases and microbatch counts to select different cached templates while
+preserving common collective participation. Placement and incompatible memory
+requirements still require rebuilding storage and the engine.
+
+The initial control group is retained and must remain the same object on later
+calls; it remains caller-owned. Legacy communicator adapters without a mesh
+retain their fixed-manifest path and do not support named phase switching.
 
 `examples/train_pipeline_offload.py` constructs unequal-width local stages with
 deterministically identical replica initialization. Whole-parameter buckets

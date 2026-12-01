@@ -30,7 +30,7 @@ def simulate(graph: TaskGraph, capacities: Mapping[str, int] | None = None) -> S
     shared resource claims, and must be calibrated on the target machine.
     """
     graph = graph.copy()
-    graph.validate()
+    plan = graph.execution_plan()
     if graph.scheduling is not None:
         if capacities is None:
             capacities = graph.scheduling.capacities
@@ -45,16 +45,16 @@ def simulate(graph: TaskGraph, capacities: Mapping[str, int] | None = None) -> S
         for key, amount in task.resources.items():
             if key not in capacities or amount > capacities[key]:
                 raise ValueError(f"Insufficient capacity for {key} in {task.id}")
-    scores = graph.critical_paths()
-    dependencies = graph.effective_dependencies()
-    launch_dependencies = graph.launch_dependencies()
+    scores = plan.critical_paths
+    dependencies = plan.dependencies
+    launch_dependencies = plan.launch_dependencies
     pending = set(graph.tasks)
     submitted: set[str] = set()
     finished: set[str] = set()
     running: dict[str, SimulatedSpan] = {}
     occupied: set[Lane] = set()
     used = {key: 0 for key in capacities}
-    comm = graph.communication_sequences()
+    comm = plan.communication_sequences
     next_comm = {domain: 0 for domain in comm}
     now = 0.0
     spans: list[SimulatedSpan] = []

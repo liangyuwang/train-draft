@@ -1,6 +1,7 @@
 """One training graph for resident/streamed parameters, PP, DP and CPU updates."""
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass, replace
 import inspect
 import math
@@ -24,6 +25,7 @@ from .joint_schedule import JointCommunicationPlan, normalize_block_plans, plan_
 from .options import engine_option_default, validate_engine_options
 from .buffers import buffer_slot_bytes, buffer_slot_layouts
 from .schedules import make_1f1b_schedule
+from .step_bindings import StepBindings, bind_step_graph, require_step_bindings
 from ..runtime.weights import Residency
 
 
@@ -124,6 +126,26 @@ class StepResult:
     execution: ExecutionResult
 
 
+@dataclass(frozen=True)
+class _Phase:
+    invocations: tuple[Invocation, ...]
+    config: EngineConfig
+    block_plans: Mapping[int, tuple[BlockPlan, ...]] | None
+    local_plans: tuple[BlockPlan, ...]
+    activation_signature: tuple[Any, ...]
+    block_signature: tuple[Any, ...]
+    parameter_keys: tuple[tuple[str, ...], ...]
+
+
+@dataclass
+class _CachedStep:
+    template: CompiledStep
+    signature: tuple[Any, ...]
+    # A common certification generation prevents combining rank-local cache
+    # entries certified as parts of different distributed plans.
+    certified_version: int | None = None
+
+
 class TrainingEngine:
     """A usable reference engine, with no model-size or architecture defaults.
 
@@ -153,7 +175,10 @@ class TrainingEngine:
         pipeline: PipelineConfig | None = None,
         block_plans: Mapping[int, Sequence[BlockPlan]] | None = None,
         scheduling: SchedulingPolicy | None = None,
+        plan_cache_size: int = 8,
     ) -> None:
+        if type(plan_cache_size) is not int or plan_cache_size < 1:
+            raise ValueError("plan_cache_size must be a positive integer")
         if not invocations or len({call.id for call in invocations}) != len(invocations):
             raise ValueError("Invocations must have unique ids and cannot be empty")
         referenced = {key for call in invocations for key in call.block.parameter_keys}
@@ -185,6 +210,7 @@ class TrainingEngine:
             raise TypeError("scheduling must be a SchedulingPolicy")
         self.scheduling = scheduling
         mesh = None if communicator is None else getattr(communicator.groups, "mesh", None)
+        self._mesh = mesh
         if block_plans is not None and mesh is None:
             raise ValueError("Block communication plans require an explicit communicator mesh")
         self._block_plans = None if block_plans is None else normalize_block_plans(mesh, block_plans)
@@ -272,7 +298,15 @@ class TrainingEngine:
         self._running = False
         self._validated_manifest: tuple[CommunicationCall, ...] | None = None
         self._validated_graph: Any = None
-        self._validated_certificate: tuple[Any, ...] | None = None
+        self._control_group: Any = None
+        self.plan_cache_size = plan_cache_size
+        self._plan_cache: OrderedDict[tuple[Any, ...], _CachedStep] = OrderedDict()
+        self._phases = {"default": _Phase(
+            self.invocations, self.config, self.block_plans, self._local_block_plans,
+            self._activation_signature, self._block_signature,
+            tuple(tuple(call.block.parameter_keys) for call in self.invocations),
+        )}
+        self._storage_signature = self._current_storage_signature()
         if pipeline is not None:
             self._validate_pipeline_registry()
         if self.layout_plan is not None:
@@ -309,26 +343,117 @@ class TrainingEngine:
             store.configure_slots(self.config.prefetch_depth, self.config.optimizer_window,
                                   invocation_keys=tuple(call.block.parameter_keys for call in self.invocations),
                                   retained_keys=self.retained_keys, grad_transfer_window=self.config.grad_transfer_window)
+        self._reserved_slots = self.slot_layouts()
+        self._setup_signature = self._current_setup_signature()
 
     @property
     def block_plans(self) -> Mapping[int, tuple[BlockPlan, ...]] | None:
         return self._block_plans
 
-    def slot_layouts(self) -> tuple[dict[str, Any], dict[str, Any]]:
+    def _current_storage_signature(self) -> tuple[Any, ...]:
+        # Runtime optimizer scalars (notably LR) do not change graph structure.
+        # Changing the state schema or placement requires new storage.
+        return tuple((key, tuple(entry.backing.shape), entry.spec.dtype,
+                      entry.spec.owner_rank, entry.spec.residency.value,
+                      entry.spec.gradient_residency, entry.spec.optimizer.kind,
+                      tuple(entry.optimizer_state))
+                     for key, entry in sorted(self.store.entries.items()))
+
+    def _current_setup_signature(self) -> tuple[Any, ...]:
+        groups = None if self.communicator is None else self.communicator.groups
+        return (self.invocations, self.config, self.block_plans, self.scheduling,
+                self.pipeline, self.layout_plan, self.parameter_order,
+                tuple(self.parameter_groups.items()), self.keys, self.retained_keys,
+                tuple(sorted(getattr(self.executor, "capacities", {}).items())),
+                getattr(self.executor, "max_in_flight", None),
+                id(groups), getattr(groups, "mesh", None), getattr(groups, "rank", None),
+                id(self.store), id(self.communicator), id(self.executor))
+
+    def register_phase(
+        self, name: str, invocations: Sequence[Invocation] | None = None, *,
+        config: EngineConfig | None = None,
+        block_plans: Mapping[int, Sequence[BlockPlan]] | None = None,
+    ) -> None:
+        """Register a local plan variant at a drained step boundary.
+
+        Every rank registers/selects the same phase name. The first selection
+        certifies their combined graphs. Parameter storage and retained weight
+        membership stay fixed; transfer requirements must fit reserved slots.
+        """
+        if self._running or self._failed:
+            raise RuntimeError("Register phases only on a healthy, drained engine")
+        if (self._current_setup_signature() != self._setup_signature
+                or self._current_storage_signature() != self._storage_signature):
+            raise ValueError("Engine setup changed; rebuild before registering phases")
+        if not isinstance(name, str) or not name or name in self._phases:
+            raise ValueError("Phase names must be nonempty and unique")
+        calls = self.invocations if invocations is None else tuple(invocations)
+        if not calls or len({call.id for call in calls}) != len(calls):
+            raise ValueError("Phase invocations must have unique ids and cannot be empty")
+        if {key for call in calls for key in call.block.parameter_keys} != set(self.keys):
+            raise ValueError("A phase must reference exactly the existing store keys")
+        selected_config = self.config if config is None else config
+        if not isinstance(selected_config, EngineConfig):
+            raise TypeError("config must be an EngineConfig")
+        retained = {key for call in calls if call.activation_policy == "retain"
+                    for key in call.block.parameter_keys
+                    if self.store.entries[key].spec.residency is Residency.STREAMED}
+        if retained != set(self.retained_keys):
+            raise ValueError("Phase changes retained weight storage; rebuild the store and engine")
+        mesh = None if self.communicator is None else getattr(self.communicator.groups, "mesh", None)
+        if block_plans is not None and mesh is None:
+            raise ValueError("Block communication plans require an explicit communicator mesh")
+        plans = (self.block_plans if block_plans is None
+                 else normalize_block_plans(mesh, block_plans))
+        local_plans = tuple(call.plan for call in calls)
+        if plans is not None and local_plans != plans[self.store.rank]:
+            raise ValueError("Phase invocations differ from the global block communication plan")
+        if plans is None and any(call.communication is not None for call in calls):
+            raise ValueError("Declared phase communication requires global block_plans")
+        if plans is not None and any(plan.communication is not None for group in plans.values() for plan in group):
+            if self.scheduling is None or self.pipeline is None:
+                raise ValueError("Communicating phases require SchedulingPolicy and PipelineConfig at engine setup")
+            for call in calls:
+                for phase, arity in (("forward", 3), ("backward", 4)):
+                    if call.plan.contract(phase) is not None:
+                        try:
+                            inspect.signature(getattr(call.block, phase, None)).bind(*([None] * arity), context=None)
+                        except (TypeError, ValueError) as error:
+                            raise TypeError(f"Communicating block {call.id!r} {phase} must accept context=") from error
+        self._phases[name] = _Phase(
+            tuple(calls), selected_config, plans, local_plans,
+            tuple((call.id, call.activation_policy, call.activation_bytes) for call in calls),
+            () if plans is None else tuple((rank, tuple(plan.signature for plan in group))
+                                          for rank, group in plans.items()),
+            tuple(tuple(call.block.parameter_keys) for call in calls),
+        )
+        try:
+            for required, reserved in zip(self.slot_layouts(phase=name), self._reserved_slots):
+                for family, (sizes, count) in required.items():
+                    available, slots = reserved.get(family, ({}, 0))
+                    if any(size > 0 and (count > slots or size > available.get(dtype, 0))
+                           for dtype, size in sizes.items()):
+                        raise ValueError(f"Phase exceeds reserved {family} slots; rebuild the store and engine")
+        except BaseException:
+            del self._phases[name]
+            raise
+
+    def slot_layouts(self, *, phase: str = "default") -> tuple[dict[str, Any], dict[str, Any]]:
         """The same pure slot-capacity description used by ParameterStore."""
+        selected = self._phases[phase]
         parameters = {
             key: (entry.backing.numel(), entry.spec.dtype, entry.spec.residency.value,
                   tuple(entry.optimizer_state)) for key, entry in self.store.entries.items()
         }
         return buffer_slot_layouts(
-            parameters, self.buckets, self.store.rank, self.config.prefetch_depth,
-            self.config.optimizer_window, tuple(call.block.parameter_keys for call in self.invocations),
+            parameters, self.buckets, self.store.rank, selected.config.prefetch_depth,
+            selected.config.optimizer_window, tuple(call.block.parameter_keys for call in selected.invocations),
             retained_keys=self.retained_keys,
             gradient_residencies={key: entry.spec.gradient_residency for key, entry in self.store.entries.items()},
-            grad_transfer_window=self.config.grad_transfer_window,
+            grad_transfer_window=selected.config.grad_transfer_window,
         )
 
-    def retained_memory(self, microbatches: int) -> dict[str, Any]:
+    def retained_memory(self, microbatches: int, *, phase: str = "default") -> dict[str, Any]:
         """Declared saved-forward storage plus exact cached-weight capacity.
 
         Saved-state bytes are caller-supplied per-invocation bounds. Unknown
@@ -343,14 +468,15 @@ class TrainingEngine:
             live = make_1f1b_schedule(mesh.pp_degree, microbatches).max_live_microbatches(stage)
         weights = sum(self.store.entries[key].backing.numel() * self.store.entries[key].backing.element_size()
                       for key in self.retained_keys)
-        declared = tuple(call.activation_bytes for call in self.invocations)
+        selected = self._phases[phase]
+        declared = tuple(call.activation_bytes for call in selected.invocations)
         saved = None if any(value is None for value in declared) else live * sum(declared)
         return {
             "max_live_microbatches": live,
             "retained_weight_bytes": weights,
             "saved_activation_bytes": saved,
             "required_retained_bytes": None if saved is None else weights + saved,
-            "max_retained_bytes": self.config.max_retained_bytes,
+            "max_retained_bytes": selected.config.max_retained_bytes,
         }
 
     def required_staging_bytes(self) -> int:
@@ -391,37 +517,35 @@ class TrainingEngine:
         if set(self.parameter_order) != {spec.key for spec in self.pipeline.parameters}:
             raise ValueError("Parameter order must cover the global pipeline registry exactly")
 
-    def compile_step(
+    def _validate_step(
         self, batches: Sequence[Microbatch], loss_fn: Callable[[Any, Any], Any] | None,
-        *, loss_scale: float = 1.0, capture_external_stream: bool = True,
-    ) -> CompiledStep:
-        """Compile one integrated DAG; no tensor kernels or communication run.
-
-        CUDA execution captures the caller's current stream by default. Metadata
-        preview passes ``capture_external_stream=False`` to avoid touching any
-        device. Such preview graphs are descriptions, not executable artifacts.
-        """
-        if not isinstance(capture_external_stream, bool):
-            raise TypeError("capture_external_stream must be a bool")
+        loss_scale: float, phase: str,
+    ) -> _Phase:
+        if phase not in self._phases:
+            raise ValueError(f"Unknown training phase: {phase!r}")
+        selected = self._phases[phase]
         if (not batches or isinstance(loss_scale, bool) or not isinstance(loss_scale, (int, float))
                 or not math.isfinite(loss_scale) or loss_scale <= 0):
             raise ValueError("Nonempty microbatches and a positive finite loss_scale are required")
         if self._failed:
             raise RuntimeError("Engine failed; recreate it and restore a drained checkpoint")
+        if self._current_setup_signature() != self._setup_signature:
+            raise ValueError("Engine setup changed; register a phase or rebuild and certify collectively")
         if tuple((call.id, getattr(call.block, "activation_policy", "recompute"), call.activation_bytes)
-                 for call in self.invocations) != self._activation_signature:
+                 for call in selected.invocations) != selected.activation_signature:
             raise ValueError("Activation policies changed; rebuild the engine and its storage collectively")
-        if tuple(call.plan for call in self.invocations) != self._local_block_plans:
+        if tuple(call.plan for call in selected.invocations) != selected.local_plans:
             raise ValueError("Block communication changed; rebuild and certify the engine collectively")
-        if tuple((key, entry.spec.residency.value, entry.spec.gradient_residency)
-                 for key, entry in sorted(self.store.entries.items())) != self._offload_signature:
-            raise ValueError("Offload placement changed; rebuild the layout, storage and engine collectively")
-        memory = self.retained_memory(len(batches))
-        if self.config.max_retained_bytes is not None:
+        if tuple(tuple(call.block.parameter_keys) for call in selected.invocations) != selected.parameter_keys:
+            raise ValueError("Block parameter keys changed; register a phase or rebuild storage and engine")
+        if self._current_storage_signature() != self._storage_signature:
+            raise ValueError("Parameter placement or optimizer state schema changed; rebuild storage and engine")
+        memory = self.retained_memory(len(batches), phase=phase)
+        if selected.config.max_retained_bytes is not None:
             required = memory["required_retained_bytes"]
             if required is None:
                 raise ValueError("max_retained_bytes requires activation_bytes for every invocation")
-            if required > self.config.max_retained_bytes:
+            if required > selected.config.max_retained_bytes:
                 raise ValueError(f"Saved activations and retained weights require {required} bytes; "
                                  "increase max_retained_bytes or change block policies")
         stage = 0
@@ -434,14 +558,39 @@ class TrainingEngine:
             raise ValueError("The last stage requires loss_fn")
         if stage != stages - 1 and loss_fn is not None:
             raise ValueError("Only the last pipeline stage may define loss_fn")
-        version = self.version
-        prefix = f"step{version}"
+        if stage == 0 and any(batch.input is None for batch in batches):
+            raise ValueError("First-stage microbatches require inputs")
+        return selected
+
+    def compile_step(
+        self, batches: Sequence[Microbatch], loss_fn: Callable[[Any, Any], Any] | None,
+        *, loss_scale: float = 1.0, capture_external_stream: bool = True,
+        phase: str = "default",
+    ) -> CompiledStep:
+        """Compile an independent graph, without exposing the template cache.
+
+        Metadata preview passes capture_external_stream=False to avoid touching
+        a device. train_step separately caches unbound structural templates.
+        """
+        return self._compile_step(batches, loss_fn, loss_scale=loss_scale,
+                                  capture_external_stream=capture_external_stream, phase=phase)
+
+    def _compile_step(
+        self, batches: Sequence[Microbatch], loss_fn: Callable[[Any, Any], Any] | None,
+        *, loss_scale: float, capture_external_stream: bool, phase: str,
+        dynamic_step: bool = False,
+    ) -> CompiledStep:
+        if not isinstance(capture_external_stream, bool):
+            raise TypeError("capture_external_stream must be a bool")
+        selected = self._validate_step(batches, loss_fn, loss_scale, phase)
+        version = 0 if dynamic_step else self.version
+        prefix = "step" if dynamic_step else f"step{version}"
         lowerer = FunctionalStageLowerer(
-            self.store, self.invocations, batches, version=version,
-            prefetch_depth=self.config.prefetch_depth, loss_fn=loss_fn, loss_scale=loss_scale,
-            capture_external_stream=capture_external_stream,
+            self.store, selected.invocations, batches, version=version,
+            prefetch_depth=selected.config.prefetch_depth, loss_fn=loss_fn, loss_scale=loss_scale,
+            capture_external_stream=capture_external_stream, prefix=prefix, dynamic_step=dynamic_step,
             retained_keys=self.retained_keys,
-            grad_transfer_window=self.config.grad_transfer_window,
+            grad_transfer_window=selected.config.grad_transfer_window,
         )
         pipeline_plan = None
         joint_plan = None
@@ -449,7 +598,7 @@ class TrainingEngine:
                             else getattr(self.communicator.groups, "mesh", None))
         certificate: tuple[Any, ...] = (() if self.layout_plan is None and distributed_mesh is None else (
             None if self.layout_plan is None else self.layout_plan.signature, self.parameter_order, len(batches),
-            self.config.check_finite, self.config.max_grad_norm, self._block_signature,
+            selected.config.check_finite, selected.config.max_grad_norm, selected.block_signature,
         ))
         if self.pipeline is None:
             graph = TaskGraph(scheduling=self.scheduling)
@@ -468,6 +617,7 @@ class TrainingEngine:
                 input_ready = lowerer.first_forward_ids[microbatch]
             communication_orders = None
         else:
+            mesh = self.communicator.groups.mesh
             builder = PipelineGraphBuilder(
                 mesh, self.store.rank, self.pipeline.boundaries, self.communicator,
                 gradient_boundaries=self.pipeline.gradient_boundaries,
@@ -476,9 +626,9 @@ class TrainingEngine:
             joint_plan = plan_joint_communication(
                 mesh, pipeline_plan, self.pipeline.parameters, microbatches=len(batches),
                 parameter_order=self.parameter_order,
-                statistics=self.config.check_finite or self.config.max_grad_norm is not None,
+                statistics=selected.config.check_finite or selected.config.max_grad_norm is not None,
                 buckets=self.layout_plan.buckets if self.layout_plan is not None else None,
-                block_plans=self.block_plans,
+                block_plans=selected.block_plans,
             )
             graph = TaskGraph(scheduling=self.scheduling)
             for task in pipeline_plan.graph.tasks.values():
@@ -488,12 +638,12 @@ class TrainingEngine:
             communication_orders = joint_plan.update_orders
             certificate = (
                 mesh, self.pipeline, self.parameter_order, len(batches),
-                self.config.check_finite, self.config.max_grad_norm,
+                selected.config.check_finite, selected.config.max_grad_norm,
                 None if self.layout_plan is None else self.layout_plan.signature,
-                self._block_signature,
+                selected.block_signature,
             )
         block_calls = (lowerer.bind_communication(graph, joint_plan.block_orders)
-                       if self.block_plans is not None and joint_plan is not None else ())
+                       if selected.block_plans is not None and joint_plan is not None else ())
         publication_readers = tuple(lowerer.retained_reader_releases)
         if self.store.device.type == "cpu" and any(
                 entry.spec.residency is Residency.RESIDENT for entry in self.store.entries.values()):
@@ -501,8 +651,8 @@ class TrainingEngine:
             # block's recompute/autograd action on the same resident arena.
             publication_readers = tuple(task for readers in lowerer.reader_releases.values() for task in readers)
         updates = UpdateGraphBuilder(
-            self.store, self.keys, self.parameter_order, self.config, self.communicator,
-            self.parameter_groups, version, prefix=prefix, communication_orders=communication_orders,
+            self.store, self.keys, self.parameter_order, selected.config, self.communicator,
+            self.parameter_groups, version, prefix=prefix, communication_orders=communication_orders, dynamic_step=dynamic_step,
         ).build(graph, begin_id=lowerer.begin_id, last_backward=lowerer.last_backward,
                 reader_releases=lowerer.reader_releases,
                 # Disjoint parameter views may share one PyTorch version
@@ -537,7 +687,7 @@ class TrainingEngine:
                     or (device_pool is not None and (device_pool.used_bytes or device_pool.active_leases))
                     or any(entry.active_leases for entry in self.store.entries.values())):
                 raise RuntimeError("Step ended with outstanding parameter or staging leases")
-            if any(entry.version != version + 1 for entry in self.store.entries.values()):
+            if any(entry.version != (require_step_bindings(ctx).version if dynamic_step else version) + 1 for entry in self.store.entries.values()):
                 raise RuntimeError("Step ended before every local parameter publication committed")
             return sum(float(ctx.get(source).item()) for source in lowerer.loss_copies)
 
@@ -575,7 +725,7 @@ class TrainingEngine:
         """Exchange setup errors and certify graphs before any rank launches work."""
         import torch.distributed as dist
 
-        mesh = self.communicator.groups.mesh
+        mesh = self._mesh
         if str(dist.get_backend(control_group)).lower() != "gloo" or dist.get_world_size(control_group) != mesh.world_size:
             raise ValueError("Distributed graph certification requires a world-sized Gloo control group")
         description = None
@@ -585,16 +735,7 @@ class TrainingEngine:
             if plan is None:
                 raise ValueError("Missing compiled training plan")
             description = describe_rank_graph(plan.graph)
-            if any(task.fused is not None for task in plan.graph.tasks.values()):
-                backend = self.executor.backend
-                if not all(callable(getattr(backend, name, None)) for name in (
-                        "validate_graph", "acquire_execution", "release_execution")):
-                    raise ValueError("Block communication requires a validating backend with execution ownership")
-                backend.validate_graph(plan.graph)
-                policy = plan.graph.scheduling
-                if (dict(policy.capacities) != dict(self.executor.capacities)
-                        or policy.max_in_flight != self.executor.max_in_flight):
-                    raise ValueError("Executor limits differ from the block communication scheduling policy")
+            self._validate_backend(plan.graph)
         except Exception as failure:
             error = failure
         packet = (self.store.rank, self.version,
@@ -614,58 +755,150 @@ class TrainingEngine:
         validate_joint_graphs(mesh, {item[0]: item[4] for item in packets},
                              {item[0]: item[3] for item in packets})
 
+    def _validate_backend(self, graph: TaskGraph) -> None:
+        """Surface local admission errors in the control exchange, including hits."""
+        backend = self.executor.backend
+        if any(task.fused is not None for task in graph.tasks.values()) and not all(
+            callable(getattr(backend, name, None))
+            for name in ("validate_graph", "acquire_execution", "release_execution")
+        ):
+            raise ValueError("Block communication requires a validating backend with execution ownership")
+        policy = graph.scheduling
+        if policy is not None and (dict(policy.capacities) != dict(self.executor.capacities)
+                                  or policy.max_in_flight != self.executor.max_in_flight):
+            raise ValueError("Executor limits differ from the scheduling policy")
+        for task in graph.tasks.values():
+            if any(amount > self.executor.capacities.get(name, 0) for name, amount in task.resources.items()):
+                raise ValueError(f"Task {task.id!r} exceeds executor resource capacity")
+        validate = getattr(backend, "validate_graph", None)
+        if callable(validate):
+            validate(graph)
+
+    def _cached_step(
+        self, batches: tuple[Microbatch, ...], loss_fn: Callable[[Any, Any], Any] | None,
+        loss_scale: float, phase: str,
+    ) -> _CachedStep:
+        self._validate_step(batches, loss_fn, loss_scale, phase)
+
+        def descriptor(value: Any) -> tuple[Any, ...]:
+            # No data reads, tensor hashes or reference to a payload in the key.
+            return (type(value).__module__, type(value).__qualname__,
+                    tuple(getattr(value, "shape", ())), str(getattr(value, "dtype", None)),
+                    str(getattr(value, "device", None)))
+
+        key = (phase, len(batches), loss_fn is not None,
+               tuple((descriptor(batch.input), descriptor(batch.target)) for batch in batches))
+        cached = self._plan_cache.get(key)
+        if cached is None:
+            template = self._compile_step(batches, loss_fn, loss_scale=loss_scale,
+                                          capture_external_stream=False, phase=phase, dynamic_step=True)
+            cached = _CachedStep(template, template.graph.execution_signature())
+            self._plan_cache[key] = cached
+            while len(self._plan_cache) > self.plan_cache_size:
+                self._plan_cache.popitem(last=False)
+        else:
+            if cached.template.graph.execution_signature() != cached.signature:
+                raise RuntimeError("Cached template structure changed; rebuild the engine")
+            self._plan_cache.move_to_end(key)
+        return cached
+
+    def _select_distributed_plan(
+        self, cached: _CachedStep | None, phase: str, microbatches: int,
+        control_group: Any, error: Exception | None,
+    ) -> None:
+        """Small per-step consensus, followed by joint certification if needed.
+
+        Cache hits and misses use the same control exchange. Matching local
+        cache entries must also share a joint certification generation: graphs
+        previously certified in different combinations cannot be mixed silently.
+        """
+        import torch.distributed as dist
+
+        mesh = self._mesh
+        if str(dist.get_backend(control_group)).lower() != "gloo" or dist.get_world_size(control_group) != mesh.world_size:
+            raise ValueError("Plan selection requires a world-sized Gloo control group")
+        packet = (self.store.rank, self.version, phase, microbatches,
+                  None if cached is None else cached.certified_version,
+                  None if error is None else f"{type(error).__name__}: {error}")
+        packets: list[Any] = [None] * mesh.world_size
+        dist.all_gather_object(packets, packet, group=control_group)
+        if {item[0] for item in packets} != set(range(mesh.world_size)):
+            raise ValueError("Plan selection did not receive every rank")
+        errors = [f"rank {item[0]}: {item[5]}" for item in packets if item[5] is not None]
+        if errors:
+            raise RuntimeError("Distributed plan selection failed: " + "; ".join(errors)) from error
+        if any(item[1:4] != packet[1:4] for item in packets):
+            raise ValueError("Ranks selected different versions, phases or microbatch counts")
+        if cached is None:
+            raise RuntimeError("Missing training template after plan selection")
+        generations = {item[4] for item in packets}
+        if None in generations or len(generations) != 1:
+            self._certify_pipeline(cached.template, control_group)
+            cached.certified_version = self.version
+
     def train_step(
         self, batches: Sequence[Microbatch], loss_fn: Callable[[Any, Any], Any] | None,
-        *, loss_scale: float = 1.0, control_group: Any = None,
+        *, loss_scale: float = 1.0, control_group: Any = None, phase: str = "default",
     ) -> StepResult:
-        """Execute one step; the first distributed call needs a control group.
+        """Bind fresh inputs/version to a cached plan and execute a drained step.
 
-        The immutable communication manifest is certified once, outside the
-        steady-state path. Later plans must match it exactly. Changing topology,
-        ownership, or signatures requires rebuilding/revalidating the engine
-        collectively, rather than one rank silently entering a new preflight.
+        Distributed ranks agree on the selection before training work. Full
+        graph exchange happens on cache misses or differing certification
+        generations; matching cached plans use only the small control exchange.
+        The first distributed call supplies a caller-owned Gloo control group.
         """
         if self._running:
             raise RuntimeError("TrainingEngine is not reentrant")
         self._running = True
         try:
+            group_error = None
+            if control_group is not None:
+                if self._control_group is not None and control_group is not self._control_group:
+                    group_error = ValueError("The control group must remain fixed for this engine")
+                else:
+                    self._control_group = control_group
+            control_group = self._control_group
+            mesh = self._mesh
+            cached = None
+            error = None
+            microbatches = 0
             try:
-                plan = self.compile_step(batches, loss_fn, loss_scale=loss_scale)
-            except Exception as error:
-                # Match peers' initial certification exchange even if this
-                # rank could not compile its local graph. Constructor/setup
-                # failures before train_step remain the caller's responsibility.
-                if (self.communicator is not None and self._validated_manifest is None
-                        and getattr(self.communicator.groups, "mesh", None) is not None
-                        and control_group is not None):
-                    self._certify_pipeline(None, control_group, error=error)
-                raise
+                if group_error is not None:
+                    raise group_error
+                batches = tuple(batches)
+                microbatches = len(batches)
+                cached = self._cached_step(batches, loss_fn, loss_scale, phase)
+                event = None
+                if self.store.device.type == "cuda":
+                    import torch
+                    event = torch.cuda.current_stream(self.store.device).record_event()
+                bindings = StepBindings(self.version, batches, loss_fn, loss_scale, event)
+                plan = replace(cached.template, graph=bind_step_graph(cached.template.graph, bindings))
+                self._validate_backend(plan.graph)
+            except Exception as failure:
+                error = failure
+            if self.communicator is not None and mesh is not None:
+                if control_group is None:
+                    raise ValueError("First distributed train_step requires a Gloo control_group for plan selection")
+                self._select_distributed_plan(cached, phase, microbatches, control_group, error)
+            if error is not None:
+                raise error
             if self.communicator is not None:
-                certify_graph = (plan.joint_plan is not None
-                                 or getattr(self.communicator.groups, "mesh", None) is not None)
-                if self._validated_manifest is None:
-                    if control_group is None:
-                        raise ValueError("First distributed train_step requires a Gloo control_group for plan preflight")
-                    if certify_graph:
-                        self._certify_pipeline(plan, control_group)
-                        self._validated_graph = self._graph_signature(plan)
-                        self._validated_certificate = plan.certificate
-                    else:
+                if mesh is None:
+                    # Legacy communicator adapters have no world registry for
+                    # joint plan selection. Preserve their fixed-manifest path.
+                    if phase != "default":
+                        raise ValueError("Distributed phases require an explicit communicator mesh")
+                    if self._validated_manifest is None:
+                        if control_group is None:
+                            raise ValueError("First distributed train_step requires a Gloo control_group for plan preflight")
                         self.communicator.groups.preflight(plan.manifest, control_group=control_group)
-                    self._validated_manifest = plan.manifest
-                elif plan.manifest != self._validated_manifest:
-                    raise RuntimeError(
-                        "Communication manifest changed after preflight; rebuild and validate "
-                        "the engine collectively before issuing more distributed work"
-                    )
-                if certify_graph and (
-                    plan.certificate != self._validated_certificate or self._graph_signature(plan) != self._validated_graph
-                ):
-                    raise RuntimeError("Certified pipeline graph changed; rebuild and certify collectively")
+                        self._validated_manifest = plan.manifest
+                        self._validated_graph = self._graph_signature(plan)
+                    elif (plan.manifest != self._validated_manifest
+                          or self._graph_signature(plan) != self._validated_graph):
+                        raise RuntimeError("Certified graph changed; a communicator mesh is required for plan switching")
                 if any(task.fused is not None for task in plan.graph.tasks.values()):
-                    # First execution was jointly validated above. Subsequent
-                    # steps must match its complete structure, ignoring only
-                    # the advancing step prefix, before renewing this marker.
                     plan.graph.fused_certificate = plan.graph.execution_signature()
             execution = self.executor.run(plan.graph, outputs=(plan.result_id,))
             self.version += 1
