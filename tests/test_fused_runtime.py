@@ -88,10 +88,11 @@ def backend_fixture(implementations=(), *, device="cuda", delays=()):
     cuda = _Cuda(log, delays)
     backend.torch = SimpleNamespace(cuda=cuda)
     backend.device = SimpleNamespace(type=device)
-    backend._streams = {lane: _Stream(lane, log) for lane in Lane if lane is not Lane.CPU}
+    backend._streams = {lane: _Stream(lane, log) for lane in Lane if lane not in {Lane.CPU, Lane.CPU_COMM}}
     backend._pool = ThreadPoolExecutor(max_workers=2)
+    backend._communication_pools = {domain: ThreadPoolExecutor(max_workers=1) for domain in ("cpu", "device")}
     backend._pending = []
-    backend._last_cpu_communication = None
+    backend._last_cpu_communication = {}
     backend._closed = False
     backend._execution_lease = _ExecutionLease()
     backend._fused_implementations = MappingProxyType({item.protocol: item for item in implementations})
@@ -408,7 +409,7 @@ class FusedRuntimeTests(unittest.TestCase):
                     communication_order=1, fused=contract())
         with backend_fixture((implementation,), device="cpu")[0] as backend:
             previous = Future()
-            backend._last_cpu_communication = _FutureCompletion(previous)
+            backend._last_cpu_communication[task.communication_domain] = _FutureCompletion(previous)
             self.assertFalse(backend.can_submit(task, ()))
             previous.set_result(None)
             self.assertTrue(backend.can_submit(task, ()))

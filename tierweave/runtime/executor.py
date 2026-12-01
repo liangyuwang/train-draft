@@ -1,6 +1,7 @@
 """Event-driven DAG execution with bounded in-flight resource reservations."""
 from __future__ import annotations
 
+import heapq
 import json
 import math
 import threading
@@ -11,7 +12,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
-from ..core.graph import Backend, Completion, Lane, Task, TaskContext, TaskGraph
+from ..core.graph import Backend, Completion, GraphExecutionPlan, Lane, Task, TaskContext, TaskGraph
 from .fused import _ExecutionLease
 
 
@@ -88,10 +89,13 @@ class Executor:
                 acquired_backend = True
             # An action may close over the original graph. Its subsequent
             # edits must not change the in-flight run or its liveness counts.
+            # Warm the source graph so repeated runs share structural analysis;
+            # the snapshot still checks its own signature before execution.
+            graph.execution_plan()
             graph = graph.copy()
-            graph.validate()
+            plan = graph.execution_plan()
             fused = any(task.fused is not None for task in graph.tasks.values())
-            if fused and graph.fused_certificate != graph.execution_signature():
+            if fused and graph.fused_certificate != plan.signature:
                 raise ValueError("Fused execution requires certification of the current graph")
             if graph.scheduling is not None and (
                 dict(graph.scheduling.capacities) != dict(self.capacities)
@@ -115,7 +119,7 @@ class Executor:
                     if amount > self.capacities[resource]:
                         raise ValueError(f"Task {task.id!r} exceeds capacity of {resource!r}")
             execution_started = True
-            return self._run(graph, wanted)
+            return self._run(graph, wanted, plan)
         except BaseException:
             failed = True
             raise
@@ -131,23 +135,40 @@ class Executor:
             finally:
                 self._run_lock.release()
 
-    def _run(self, graph: TaskGraph, wanted: set[str]) -> ExecutionResult:
-        scores = graph.critical_paths()
-        communication = graph.communication_sequences()
-        dependencies = graph.effective_dependencies()
-        launch_dependencies = graph.launch_dependencies()
-        consumers = {key: 0 for key in graph.tasks}
-        for deps in dependencies.values():
-            for dep in deps:
-                consumers[dep] += 1
-        pending = set(graph.tasks)
+    def _run(
+        self, graph: TaskGraph, wanted: set[str], plan: GraphExecutionPlan,
+    ) -> ExecutionResult:
+        dependencies = plan.dependencies
+        consumers = dict(plan.consumer_counts)
+        in_degree = dict(plan.in_degree)
+        remaining = len(graph.tasks)
+        # Separate admission queues let CPU communication make progress even
+        # while all ordinary slots are occupied, without rescanning that heap.
+        ready: dict[bool, list[tuple[int, float, str]]] = {False: [], True: []}
+        resource_waiters: dict[str, set[str]] = {}
+        completion_waiters: dict[str, set[str]] = {}
+        waiting_dependencies: dict[str, set[str]] = {}
+        backend_waiters: set[str] = set()
         handles: dict[str, Completion] = {}
         active: set[str] = set()
+        ordinary_active = 0
+        cpu_communication_active = False
         used = {name: 0 for name in self.capacities}
         start_times: dict[str, float] = {}
         spans: list[TraceSpan] = []
-        next_communication = {domain: 0 for domain in communication}
         started = time.monotonic()
+        initial_delay = min(self.poll_seconds, 0.00001)
+        delay = initial_delay
+
+        def enqueue(key: str) -> None:
+            task = graph.tasks[key]
+            heapq.heappush(ready[task.lane is Lane.CPU_COMM], (
+                -task.priority, -plan.critical_paths[key], key,
+            ))
+
+        for key, count in in_degree.items():
+            if count == 0:
+                enqueue(key)
 
         def discard(key: str) -> None:
             if consumers[key] == 0 and key not in wanted:
@@ -156,52 +177,72 @@ class Executor:
                     method()
 
         try:
-            while pending or active:
+            while remaining or active:
                 progress = False
+                # A custom backend may have admission gates unrelated to task
+                # dependencies. Those gates still need periodic rechecking.
+                for key in backend_waiters:
+                    enqueue(key)
+                backend_waiters.clear()
                 for key in sorted(active):
                     if handles[key].done():
                         # done() must surface exceptions, value() is also checked
                         # by the backend before dependency consumers launch.
                         active.remove(key)
-                        for name, amount in graph.tasks[key].resources.items():
+                        task = graph.tasks[key]
+                        if task.lane is Lane.CPU_COMM:
+                            cpu_communication_active = False
+                        else:
+                            ordinary_active -= 1
+                        for name, amount in task.resources.items():
                             used[name] -= amount
+                            for waiter in resource_waiters.pop(name, ()):
+                                enqueue(waiter)
+                        for waiter in completion_waiters.pop(key, ()):
+                            for dependency in waiting_dependencies.pop(waiter):
+                                others = completion_waiters.get(dependency)
+                                if others is not None:
+                                    others.discard(waiter)
+                                    if not others:
+                                        del completion_waiters[dependency]
+                            enqueue(waiter)
                         spans.append(TraceSpan(key, graph.tasks[key].lane.value,
                                                start_times[key], time.monotonic() - started))
                         discard(key)
                         progress = True
-                candidates = sorted(pending, key=lambda key: (
-                    -graph.tasks[key].priority, -scores[key], key,
-                ))
-                cpu_communication_active = any(graph.tasks[key].lane is Lane.CPU_COMM for key in active)
-                ordinary_active = len(active) - int(cpu_communication_active)
-                for key in candidates:
+                while True:
+                    eligible = []
+                    if ready[False] and ordinary_active < self.max_in_flight:
+                        eligible.append(False)
+                    if ready[True] and not cpu_communication_active:
+                        eligible.append(True)
+                    if not eligible:
+                        break
+                    queue = min(eligible, key=lambda domain: ready[domain][0])
+                    _, _, key = heapq.heappop(ready[queue])
                     task = graph.tasks[key]
-                    if task.lane is Lane.CPU_COMM:
-                        if cpu_communication_active:
-                            continue
-                    elif ordinary_active >= self.max_in_flight:
-                        continue
-                    if any(dep not in handles for dep in dependencies[key]):
-                        continue
-                    # A launch edge orders host submission only. It is not a
-                    # tensor input, a completion wait, or a lifetime consumer.
-                    if any(dep not in handles for dep in launch_dependencies[key]):
-                        continue
-                    if task.communication_order is not None:
-                        domain = task.communication_domain
-                        if communication[domain][next_communication[domain]] != key:
-                            continue
-                    if any(used[name] + amount > self.capacities[name]
-                           for name, amount in task.resources.items()):
+                    blocked_resource = next((
+                        name for name, amount in task.resources.items()
+                        if used[name] + amount > self.capacities[name]
+                    ), None)
+                    if blocked_resource is not None:
+                        resource_waiters.setdefault(blocked_resource, set()).add(key)
                         continue
                     dep_handles = {dep: handles[dep] for dep in dependencies[key]}
                     if not self.backend.can_submit(task, tuple(dep_handles.values())):
+                        unfinished = set(dependencies[key]).intersection(active)
+                        if unfinished:
+                            waiting_dependencies[key] = unfinished
+                            for dep in unfinished:
+                                completion_waiters.setdefault(dep, set()).add(key)
+                        else:
+                            backend_waiters.add(key)
                         continue
                     submitted = time.monotonic() - started
                     handle = self.backend.submit(task, dep_handles)
                     handles[key] = handle
                     start_times[key] = submitted
-                    pending.remove(key)
+                    remaining -= 1
                     active.add(key)
                     if task.lane is Lane.CPU_COMM:
                         cpu_communication_active = True
@@ -209,16 +250,28 @@ class Executor:
                         ordinary_active += 1
                     for name, amount in task.resources.items():
                         used[name] += amount
-                    if task.communication_order is not None:
-                        next_communication[task.communication_domain] += 1
                     for dep in dependencies[key]:
                         consumers[dep] -= 1
                         discard(dep)
+                    # Both value and launch edges wake successors on enqueue.
+                    # Only value edges participate in backend completion waits
+                    # and output lifetimes; launch edges keep each communication
+                    # domain ordered without introducing a device event wait.
+                    for successor in plan.submission_successors[key]:
+                        in_degree[successor] -= 1
+                        if in_degree[successor] == 0:
+                            enqueue(successor)
                     progress = True
                 if not progress:
                     if not active:
-                        raise RuntimeError(f"Scheduler stalled with pending tasks: {sorted(pending)}")
-                    time.sleep(self.poll_seconds)
+                        pending = sorted(graph.tasks.keys() - handles.keys())
+                        raise RuntimeError(f"Scheduler stalled with pending tasks: {pending}")
+                    # CUDA events still need polling. Start with a short yield
+                    # after progress and back off only while nothing changes.
+                    time.sleep(delay)
+                    delay = min(self.poll_seconds, delay * 2)
+                else:
+                    delay = initial_delay
         except BaseException:
             # Let the owner close/drain the backend. Do not mask the originating
             # failure with a second cleanup exception or silently run new work.

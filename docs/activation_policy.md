@@ -22,9 +22,14 @@ config = EngineConfig(prefetch_depth=1, max_retained_bytes=retained_budget)
 The byte values above are supplied upper bounds for the intended input shape;
 the framework does not invent them from parameter shapes. They can be omitted
 when no retained-state budget is requested. `Invocation` snapshots its block's
-policy. Rebuild the engine and store to change policies; mutation is rejected
-before compiling another step. For repeated uses with different policies,
-construct separate block adapters sharing the same parameter keys.
+policy. In-place policy mutation is rejected before compiling another step.
+To select another policy at a drained step boundary, register a named phase
+with separate block adapters sharing the same parameter keys. The phase must
+preserve the existing set of retained streamed keys and fit the reserved
+transfer slots; otherwise rebuild the engine and store. Resident policies can
+change without adding retained weight storage, subject to the phase's declared
+activation budget. See [phase selection](scheduling.md#phase-compatibility).
+For repeated uses with different policies, construct separate block adapters.
 
 ## Numerical behavior
 
@@ -121,7 +126,7 @@ unique cached streamed weights
 
 An unknown bound or a bound above the limit rejects compilation before actions
 run. A cache alone larger than the limit is rejected before cache-slot allocation.
-`TrainingEngine.retained_memory(microbatches)` and plan previews expose this same
+`TrainingEngine.retained_memory(microbatches, phase="default")` and plan previews expose this same
 calculation. The local sequential schedule permits one active forward record set;
 PP uses the 1F1B live window. New forward records are gated on actual CPU retirement
 of the previous window, rather than only submission of backward work.

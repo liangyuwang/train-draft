@@ -9,7 +9,7 @@ capability metadata. There are no inference or workflow packages.
 tierweave/
   __init__.py              Minimal graph API
   core/
-    graph.py               TaskGraph, lanes and completion/backend contracts
+    graph.py               TaskGraph, cached dependency metadata and backend contracts
     blocks.py              Block, WeightView, GradientSink and Invocation
     tensors.py             TensorSpec boundary metadata
     communication.py       Mesh, group/call contracts and manifest validation
@@ -17,7 +17,7 @@ tierweave/
     layout.py              Immutable buckets, optimizer shards and arena regions
     schedules.py           Schedule-view protocols
   runtime/
-    executor.py            DAG submission, traces and ThreadBackend
+    executor.py            Incremental ready queues, traces and ThreadBackend
     backends/torch.py      PyTorch stream/event backend
     distributed.py         ProcessGroups and Communicator execution
     memory.py              Bounded typed host/device slots and retirement leases
@@ -33,7 +33,8 @@ tierweave/
   modeling/
     functional.py          Concrete functional/recomputing PyTorch adapter
   training/
-    engine.py              Unified training orchestration
+    engine.py              Training phases, template cache and orchestration
+    step_bindings.py       Per-execution inputs/version for unbound templates
     state.py               Gradients, owner state and training checkpoints
     offload.py             Init-time block weight/gradient placement resolution
     buffers.py             Shared pure transfer-slot sizing for runtime/preview
@@ -83,6 +84,15 @@ metadata, merges matching communication endpoints and checks the complete graph.
 It does not decide when backward, clipping or publication should occur. Those
 decisions belong to `training.schedules`, `training.pipeline` and
 `training.joint_schedule`.
+
+Reusable scheduling follows the same split. `core.graph` caches immutable
+action-free graph analysis, and `runtime.executor` maintains ready tasks using
+submission/completion dependencies and resource admission. `training.engine`
+owns the bounded template cache, registered phase selection and distributed
+selection/certification protocol. `training.step_bindings` attaches current
+batches, loss, version and stream event to a fresh graph copy; cached templates
+do not own those execution values. See [reusable schedules](scheduling.md) for
+phase compatibility and lifecycle rules.
 
 Generic configuration code has no training dependency. `training.options`
 registers the engine's actual controls, and `EngineConfig` consumes that schema's

@@ -51,6 +51,16 @@ and preview regression definitions are provided, together with the inert
 has been executed here. No native fused implementation is bundled or certified
 by the presence of the interface; see [its integration contract](fused_operations.md).
 
+The [reusable schedule](scheduling.md) change also has source-only validation.
+New definitions cover action-free graph-analysis reuse and invalidation
+([graph cache](../tests/test_graph_plan_cache.py)), incremental readiness and
+backend/resource admission ([ready queue](../tests/test_executor_ready_queue.py)),
+fresh version/input/loss/event binding and template lifetime
+([step bindings](../tests/test_step_bindings.py)), and compatible phase admission
+([training cache](../tests/test_training_plan_cache.py)). These definitions have
+not been executed. Static checks do not establish a scheduling speedup or
+distributed phase-switch liveness.
+
 ## Inspection APIs have separate validation meanings
 
 Configuration and plan inspection are implemented APIs, described in
@@ -163,6 +173,10 @@ Begin with two ranks, then validate the intended mesh:
   reference at the same global batch and loss scale. Use the integrated example's
   optional verification mode in an already provisioned runtime.
 - Preflight rejects mismatched collectives, roots, peers, dtypes and split sizes.
+- Alternate admitted phases and microbatch counts across several steps. Exercise
+  asymmetric local cache eviction and cached templates from different joint
+  certification generations; all ranks must enter the same selection and
+  recertification exchanges before training work.
 - CUDA peaks stabilize, pinned leases return to zero and completion chains do
   not retain an unbounded history.
 - Deployment timeout/process-failure behavior is tested. One rank cannot safely

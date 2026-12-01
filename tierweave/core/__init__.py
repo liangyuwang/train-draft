@@ -3,6 +3,7 @@
 from .graph import (
     Backend,
     Completion,
+    GraphExecutionPlan,
     Lane,
     Task,
     TaskContext,
@@ -41,6 +42,7 @@ from .layout import (
 __all__ = [
     "Backend",
     "Completion",
+    "GraphExecutionPlan",
     "Lane",
     "Task",
     "TaskContext",

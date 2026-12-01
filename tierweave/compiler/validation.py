@@ -61,12 +61,12 @@ class RankGraphDescription:
 
 
 def describe_rank_graph(graph: TaskGraph) -> RankGraphDescription:
-    graph.validate()
+    plan = graph.execution_plan()
     return RankGraphDescription(
-        {key: tuple(deps) for key, deps in graph.effective_dependencies().items()},
+        dict(plan.dependencies),
         {key: task.communication_order for key, task in graph.tasks.items()
          if task.communication_order is not None},
-        graph.launch_dependencies(),
+        dict(plan.launch_dependencies),
         {key: task.fused for key, task in graph.tasks.items() if task.fused is not None},
         None if graph.scheduling is None else (
             tuple(sorted(graph.scheduling.capacities.items())), graph.scheduling.max_in_flight,

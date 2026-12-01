@@ -79,17 +79,23 @@ class EngineConfigurationTests(unittest.TestCase):
         engine._running = False
         engine._failed = False
         engine._validated_manifest = None
+        engine._control_group = None
+        engine._mesh = None
         engine.version = 0
+        engine.store = SimpleNamespace(device=SimpleNamespace(type="cpu"))
         engine.communicator = SimpleNamespace(groups=SimpleNamespace(preflight=Mock()))
-        engine.executor = SimpleNamespace(run=Mock(return_value=ExecutionResult({"result": 1.0}, (), 0.0)))
+        engine.executor = SimpleNamespace(backend=SimpleNamespace(), capacities={}, max_in_flight=64,
+            run=Mock(return_value=ExecutionResult({"result": 1.0}, (), 0.0)))
         manifest = (CommunicationCall(0, "world", "reduce", (2, 2), "float32", root=0),)
-        engine.compile_step = Mock(return_value=CompiledStep(TaskGraph(), "result", manifest))
+        engine._cached_step = Mock(return_value=SimpleNamespace(
+            template=CompiledStep(TaskGraph(), "result", manifest)))
+        engine._graph_signature = lambda plan: plan.graph.execution_signature()
         engine.train_step([], None, control_group=object())
         engine.train_step([], None)
         self.assertEqual(engine.communicator.groups.preflight.call_count, 1)
         self.assertEqual(engine.executor.run.call_count, 2)
         changed = (CommunicationCall(0, "world", "reduce", (3, 2), "float32", root=0),)
-        engine.compile_step.return_value = CompiledStep(TaskGraph(), "result", changed)
+        engine._cached_step.return_value = SimpleNamespace(template=CompiledStep(TaskGraph(), "result", changed))
         with self.assertRaises(RuntimeError):
             engine.train_step([], None)
         self.assertEqual(engine.executor.run.call_count, 2)

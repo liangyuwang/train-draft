@@ -17,6 +17,7 @@ from ..runtime.weights import Residency
 from ..core.graph import Lane, Task, TaskContext, TaskGraph
 from ..core.layout import BucketLayout, ParameterRegion
 from .state import ParameterStore
+from .step_bindings import require_step_bindings
 
 
 class UpdateConfig(Protocol):
@@ -121,7 +122,7 @@ class UpdateGraphBuilder:
         self, store: ParameterStore, keys: Sequence[str], parameter_order: Sequence[str],
         config: UpdateConfig, communicator: Communicator | None,
         parameter_groups: Mapping[str, str], version: int, *, prefix: str = "step0",
-        communication_orders: Mapping[str, int] | None = None,
+        communication_orders: Mapping[str, int] | None = None, dynamic_step: bool = False,
     ) -> None:
         self.store = store
         if isinstance(keys, (str, bytes)) or isinstance(parameter_order, (str, bytes)):
@@ -138,10 +139,13 @@ class UpdateGraphBuilder:
             raise ValueError("Version must be a nonnegative integer")
         if not isinstance(prefix, str) or not prefix or prefix.endswith("/"):
             raise ValueError("Task prefix must be nonempty and must not end with '/'")
+        if not isinstance(dynamic_step, bool):
+            raise TypeError("dynamic_step must be a bool")
         self.settings = _Settings.snapshot(config)
         self.communicator = communicator
         self.parameter_groups = MappingProxyType(dict(parameter_groups))
         self.version = version
+        self.dynamic_step = dynamic_step
         self.prefix = prefix
         self.buckets = describe_local_buckets(store, self.keys, self.parameter_groups)
         layout = getattr(store, "layout_plan", None)
@@ -187,6 +191,9 @@ class UpdateGraphBuilder:
                 if len(group.ranks) == 1:
                     local_publications.add(bucket.id)
         self.local_publications = frozenset(local_publications)
+
+    def _version(self, ctx: TaskContext) -> int:
+        return require_step_bindings(ctx).version if self.dynamic_step else self.version
 
     def build(
         self, graph: TaskGraph, *, begin_id: str, last_backward: Mapping[str, str],
@@ -364,7 +371,7 @@ class UpdateGraphBuilder:
 
                 def publish_cpu(ctx: TaskContext, key: str = key) -> Any:
                     tensor = self.store.bucket_backing(key)
-                    prepare = lambda: self.store.prepare_cpu_publication(key, self.version + 1)
+                    prepare = lambda: self.store.prepare_cpu_publication(key, self._version(ctx) + 1)
                     if self.communicator is None:
                         prepare()
                     else:
@@ -380,7 +387,7 @@ class UpdateGraphBuilder:
                                                       root=bucket.owner_rank, domain="cpu"))
                 if bucket.residency == Residency.RESIDENT.value:
                     staged = add(f"publish/{key}/cpu_stage", Lane.CPU,
-                        lambda ctx, key=key: self.store.stage_cpu_publication(key, self.version + 1), (published,))
+                        lambda ctx, key=key: self.store.stage_cpu_publication(key, self._version(ctx) + 1), (published,))
                     loaded = add(f"publish/{key}/cpu_load", Lane.H2D,
                         lambda ctx, src=staged: self.store.load_cpu_publication(ctx.get(src), ctx), (staged,))
                     retired = add(f"publish/{key}/cpu_release", Lane.CPU,
@@ -390,7 +397,7 @@ class UpdateGraphBuilder:
                 else:
                     publication_deps = (published,)
                 commits.append(add(f"publish/{key}/commit", Lane.CPU,
-                    lambda ctx, key=key: self.store.commit_cpu_publication(key, self.version + 1), publication_deps))
+                    lambda ctx, key=key: self.store.commit_cpu_publication(key, self._version(ctx) + 1), publication_deps))
                 continue
             if bucket.owner_rank == self.store.rank:
                 staged = add(f"optimizer/{key}/stage", Lane.CPU,
@@ -436,14 +443,14 @@ class UpdateGraphBuilder:
             publication_deps = (*update_deps, *bucket_releases, *commit_dependencies)
             if key in self.local_publications and bucket.residency == Residency.STREAMED.value:
                 committed = add(f"publish/{key}/commit", Lane.CPU,
-                                lambda ctx, key=key: self.store.commit_local_bucket_publication(key, self.version + 1),
+                                lambda ctx, key=key: self.store.commit_local_bucket_publication(key, self._version(ctx) + 1),
                                 publication_deps)
                 publications[key] = committed
                 commits.append(committed)
                 continue
 
             staged_pub = add(f"publish/{key}/stage", Lane.CPU,
-                             lambda ctx, key=key: self.store.publication_stage_bucket(key, self.version + 1),
+                             lambda ctx, key=key: self.store.publication_stage_bucket(key, self._version(ctx) + 1),
                              publication_deps)
             loaded_pub = add(f"publish/{key}/load", Lane.H2D,
                              lambda ctx, source=staged_pub: self.store.load_publication_bucket(ctx.get(source), ctx),
@@ -456,7 +463,7 @@ class UpdateGraphBuilder:
             if key in self.local_publications:
                 committed = add(f"publish/{key}/commit", Lane.CPU,
                                 lambda ctx, key=key, source=loaded_pub: self.store.commit_local_bucket_publication(
-                                    key, self.version + 1, ctx.get(source)),
+                                    key, self._version(ctx) + 1, ctx.get(source)),
                                 (loaded_pub, pub_release))
                 publications[key] = committed
                 commits.append(committed)
@@ -477,11 +484,11 @@ class UpdateGraphBuilder:
             if bucket.owner_rank == self.store.rank:
                 commits.append(add(f"publish/{key}/commit", Lane.CPU,
                     lambda ctx, key=key, source=published: self.store.commit_owner_bucket_publication(
-                        key, self.version + 1, ctx.get(source)), (published, pub_release)))
+                        key, self._version(ctx) + 1, ctx.get(source)), (published, pub_release)))
                 continue
             copied_pub = add(f"publish/{key}/copy", Lane.D2H,
                             lambda ctx, key=key, source=published: self.store.copy_bucket_publication_to_cpu(
-                                key, self.version + 1, ctx.get(source), ctx),
+                                key, self._version(ctx) + 1, ctx.get(source), ctx),
                             (published, pub_release))
             commits.append(add(f"publish/{key}/commit", Lane.CPU,
                                lambda ctx, source=copied_pub: self.store.commit_bucket_publication(ctx.get(source)),

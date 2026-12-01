@@ -118,14 +118,22 @@ class BlockTrainingEngineTests(unittest.TestCase):
             return ExecutionResult({outputs[0]: 1.0}, (), 0.0)
 
         executor.run.side_effect = run
-        for step in range(2):
-            result = engine.train_step((Microbatch(object(), object()),), lambda *_: None,
-                                       control_group=object() if step == 0 else None)
-            self.assertEqual(result.version, step + 1)
-        self.assertEqual(engine._certify_pipeline.call_count, 1)
-        engine.scheduling = SchedulingPolicy({"nic": 2})
-        with self.assertRaisesRegex(RuntimeError, "Certified pipeline graph changed"):
-            engine.train_step((Microbatch(object(), object()),), lambda *_: None)
+        selections = []
+
+        def gather(output, packet, *, group):
+            selections.append(packet)
+            output[:] = [packet, (1, *packet[1:])]
+
+        with patch.dict("sys.modules", control_modules(gather)):
+            for step in range(2):
+                result = engine.train_step((Microbatch(object(), object()),), lambda *_: None,
+                                           control_group=object() if step == 0 else None)
+                self.assertEqual(result.version, step + 1)
+            self.assertEqual(engine._certify_pipeline.call_count, 1)
+            self.assertEqual([packet[4] for packet in selections], [None, 0])
+            engine.scheduling = SchedulingPolicy({"nic": 2})
+            with self.assertRaisesRegex(RuntimeError, "changed"):
+                engine.train_step((Microbatch(object(), object()),), lambda *_: None)
         self.assertEqual(executor.run.call_count, 2)
 
     def test_adding_a_contract_after_setup_cannot_bypass_binding_and_certification(self):
@@ -134,7 +142,7 @@ class BlockTrainingEngineTests(unittest.TestCase):
         engine = TrainingEngine(store, (pure,), executor,
                                 **{**kwargs, "block_plans": None, "scheduling": None})
         engine.invocations = (invocation,)
-        with self.assertRaisesRegex(ValueError, "Block communication changed"):
+        with self.assertRaisesRegex(ValueError, "changed"):
             compile_metadata(engine)
         with self.assertRaises(AttributeError):
             engine.block_plans = kwargs["block_plans"]
@@ -167,13 +175,17 @@ class BlockTrainingEngineTests(unittest.TestCase):
         for rank in range(2):
             store, invocation, executor, kwargs = engine_metadata(rank=rank)
             engines[rank] = TrainingEngine(store, (invocation,), executor, **kwargs)
-            plans[rank] = compile_metadata(engines[rank])
+            plans[rank] = engines[rank]._cached_step(
+                (Microbatch(object(), object()),), lambda *_: None, 1.0, "default").template
         packets = [(rank, 0, plan.certificate, plan.manifest, describe_rank_graph(plan.graph), None)
                    for rank, plan in plans.items()]
 
         def gather(output, packet, *, group):
-            self.assertEqual(packet, packets[packet[0]])
-            output[:] = packets
+            if isinstance(packet[2], str):
+                output[:] = [packet, (1 - packet[0], *packet[1:])]
+            else:
+                self.assertEqual(packet, packets[packet[0]])
+                output[:] = packets
 
         for rank, engine in engines.items():
             def run(graph, *, outputs):
@@ -183,7 +195,8 @@ class BlockTrainingEngineTests(unittest.TestCase):
             engine.executor.run.side_effect = run
             with patch.dict("sys.modules", control_modules(gather)):
                 engine.train_step((Microbatch(object(), object()),), lambda *_: None, control_group=object())
-            engine.executor.backend.validate_graph.assert_called_once()
+            # Admission is checked before selection and by the full certificate.
+            self.assertEqual(engine.executor.backend.validate_graph.call_count, 2)
             engine.executor.run.assert_called_once()
 
     def test_remote_setup_failure_prevents_a_locally_supported_plan(self):
@@ -203,12 +216,12 @@ class BlockTrainingEngineTests(unittest.TestCase):
         store, invocation, executor, kwargs = engine_metadata()
         engine = TrainingEngine(store, (invocation,), executor, **kwargs)
         failure = ValueError("local compile failure")
-        engine.compile_step = Mock(side_effect=failure)
-        engine._certify_pipeline = Mock(side_effect=RuntimeError("collective setup failure"))
+        engine._cached_step = Mock(side_effect=failure)
+        engine._select_distributed_plan = Mock(side_effect=RuntimeError("collective setup failure"))
         control = object()
         with self.assertRaisesRegex(RuntimeError, "collective setup failure"):
             engine.train_step((), None, control_group=control)
-        engine._certify_pipeline.assert_called_once_with(None, control, error=failure)
+        engine._select_distributed_plan.assert_called_once_with(None, "default", 0, control, failure)
         executor.run.assert_not_called()
 
 
