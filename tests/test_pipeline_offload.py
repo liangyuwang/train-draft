@@ -366,9 +366,14 @@ class PipelineOffloadNumericsTests(unittest.TestCase):
                         executor, config=EngineConfig(max_grad_norm=0.5), communicator=Communicator(groups),
                         pipeline=PipelineConfig(boundaries=(), parameters=tuple(registry)))
                     plan = engine.compile_step(batches, loss_fn, loss_scale=loss_scale)
-                    # Single-rank groups need no distributed transport or process
-                    # initialization. Run the already compiled unified graph.
-                    execution = executor.run(plan.graph, outputs=(plan.result_id,))
+                    # This transport-free, single-rank CPU fixture has no
+                    # control group. Resolve its known serial mode and certify
+                    # the low-level graph explicitly, as train_step normally does.
+                    from tierweave.compiler import certify_rank_graph
+                    plan.graph.communication_concurrency = False
+                    graph = certify_rank_graph(mesh, 0, plan.graph,
+                        {0: describe_rank_graph(plan.graph)}, {0: plan.manifest})
+                    execution = executor.run(graph, outputs=(plan.result_id,))
                     self.assertAlmostEqual(execution.outputs[plan.result_id], expected_loss, places=6)
                 for name, parameter in reference.named_parameters():
                     entry = store.entries[name]

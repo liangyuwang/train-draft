@@ -90,6 +90,28 @@ class PipelineGraphPlan:
     retirement_ids: Mapping[int, str] = field(default_factory=dict)
 
 
+def communication_retirement_tasks(graph: TaskGraph, prefix: str) -> tuple[str, ...]:
+    """Join every communication queue without retaining payloads until a fence.
+
+    Queued calls have a completion FIFO within their queue in both concurrent
+    and serial modes. Unqueued/fused calls retain individual tokens: a fused
+    launch cohort need not complete in submission order. Each CPU token drops
+    its source value when it runs after that source actually finishes.
+    """
+    tails: dict[tuple[str, str], str] = {}
+    for task in sorted((task for task in graph.tasks.values() if task.communication_order is not None),
+                       key=lambda task: task.communication_order):
+        identity = ((task.communication_domain, task.communication_queue)
+                    if task.communication_queue is not None else ("task", task.id))
+        tails[identity] = task.id
+    tokens = []
+    for index, source in enumerate(tails.values()):
+        token = f"{prefix}.communication_complete{index}"
+        graph.add(Task(token, Lane.CPU, lambda ctx: None, (source,), priority=20))
+        tokens.append(token)
+    return tuple(tokens)
+
+
 @dataclass(frozen=True)
 class _Transfer:
     id: str
@@ -141,9 +163,12 @@ class PipelineGraphBuilder:
     """Concrete point-to-point pipeline lowering, independent of a model architecture.
 
     All ranks compile identical boundary metadata, microbatch counts and fence
-    settings. Run ``groups.preflight(plan.manifests[rank], control_group=...)``
-    once per changed plan before execution. A stage adapter is responsible for
-    parameter residency, gradients and its own local forward/backward math.
+    settings. Before execution, negotiate backend communication capability,
+    configure the backend and set ``graph.communication_concurrency`` to the
+    agreed mode. Queued concurrency requires an explicit ``SchedulingPolicy``
+    matching executor limits and full rank-graph certification; manifest-only
+    preflight does not certify launch dependencies. A stage adapter owns
+    parameter residency, gradients and its local forward/backward math.
 
     One boundary carries one contiguous tensor; encode multi-tensor state with
     an adapter or extend the graph with explicitly described additional payloads.
@@ -334,17 +359,19 @@ class PipelineGraphBuilder:
                             serial, group, "batch_p2p", (), "batch", transfers=(
                                 P2PMessage("send", destination, forward.spec.shape, forward.spec.dtype),
                                 P2PMessage("recv", destination, backward.spec.shape, backward.spec.dtype),
-                            ),
+                            ), communication_queue=group,
                         ))
                         manifests[destination].append(CommunicationCall(
                             serial, group, "batch_p2p", (), "batch", transfers=(
                                 P2PMessage("recv", source, forward.spec.shape, forward.spec.dtype),
                                 P2PMessage("send", source, backward.spec.shape, backward.spec.dtype),
-                            ),
+                            ), communication_queue=group,
                         ))
                     else:
-                        manifests[source].append(CommunicationCall(serial, group, "send", transfer.spec.shape, transfer.spec.dtype, peer=destination))
-                        manifests[destination].append(CommunicationCall(serial, group, "recv", transfer.spec.shape, transfer.spec.dtype, peer=source))
+                        manifests[source].append(CommunicationCall(serial, group, "send", transfer.spec.shape,
+                            transfer.spec.dtype, peer=destination, communication_queue=group))
+                        manifests[destination].append(CommunicationCall(serial, group, "recv", transfer.spec.shape,
+                            transfer.spec.dtype, peer=source, communication_queue=group))
 
         graph = TaskGraph()
         if lowerer is not None:
@@ -412,7 +439,8 @@ class PipelineGraphBuilder:
                     return received
 
                 graph.add(Task(key, Lane.COMM, exchange, deps,
-                               communication_order=ordinal(key, self.replica, self.local_rank)))
+                               communication_order=ordinal(key, self.replica, self.local_rank),
+                               communication_queue=group))
                 generated_communication.add(key)
                 continue
             if key in transfers:
@@ -443,7 +471,8 @@ class PipelineGraphBuilder:
 
                     action = receive
                 graph.add(Task(localize(key), Lane.COMM, action, deps,
-                               communication_order=ordinal(key, self.replica, self.local_rank)))
+                               communication_order=ordinal(key, self.replica, self.local_rank),
+                               communication_queue=group))
                 generated_communication.add(localize(key))
                 continue
             if key in input_lookup:
@@ -516,14 +545,9 @@ class PipelineGraphBuilder:
         # backward and P2P operations precede it; no optimizer is called here.
         # Depending on every receive/forward here would keep their tensor
         # outputs alive until the end of the step. The last backward covers
-        # the local compute chain; the final COMM covers the ordered comm lane.
-        final_dependencies = (local_backward[microbatches - 1], *retirement_ids.values())
-        local_communication = sorted(
-            (task.communication_order, task.id) for task in graph.tasks.values()
-            if task.communication_order is not None
-        )
-        if local_communication:
-            final_dependencies += (local_communication[-1][1],)
+        # local compute; value-free CPU tokens join every communication queue.
+        final_dependencies = (local_backward[microbatches - 1], *retirement_ids.values(),
+                              *communication_retirement_tasks(graph, f"pipeline.stage{self.stage}"))
         completion_id = f"pipeline.stage{self.stage}.complete"
         if synchronize_step:
             fence_id = f"pipeline.stage{self.stage}.step_fence"

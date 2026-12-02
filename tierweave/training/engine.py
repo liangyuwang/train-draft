@@ -277,6 +277,15 @@ class TrainingEngine:
                             inspect.signature(method).bind(*([None] * arity), context=None)
                         except (TypeError, ValueError) as error:
                             raise TypeError(f"Communicating block {call.id!r} {phase} must accept context=") from error
+        if self.scheduling is None and mesh is not None:
+            # Ordinary distributed queues use the executor's actual admission
+            # limits; these waits must participate in joint certification.
+            # Compile-only executors may omit runtime fields and preview the
+            # standard limits, which _validate_backend checks before execution.
+            self.scheduling = SchedulingPolicy(
+                capacities=getattr(executor, "capacities", {}),
+                max_in_flight=getattr(executor, "max_in_flight", 64),
+            )
         if self.layout_plan is not None:
             if parameter_order is None:
                 parameter_order = self.layout_plan.parameter_order
@@ -334,6 +343,12 @@ class TrainingEngine:
         self._validated_manifest: tuple[CommunicationCall, ...] | None = None
         self._validated_graph: Any = None
         self._control_group: Any = None
+        # Resolve once through the world control exchange, before certifying
+        # or executing a graph. Metadata previews expose the default queued
+        # plan until the actual backend/communicator capability is known.
+        self._communication_concurrency: bool | None = None
+        self._communication_offer_snapshot: tuple[bool, str] | None = None
+        self._communication_reasons: tuple[str, ...] = ()
         self.plan_cache_size = plan_cache_size
         self._plan_cache: OrderedDict[tuple[Any, ...], _CachedStep] = OrderedDict()
         self._phases = {"default": _Phase(
@@ -393,6 +408,15 @@ class TrainingEngine:
     @property
     def block_plans(self) -> Mapping[int, tuple[BlockPlan, ...]] | None:
         return self._block_plans
+
+    @property
+    def communication_policy(self) -> Mapping[str, Any]:
+        """The automatically negotiated mode and reasons, without device probes."""
+        mode = self._communication_concurrency
+        return MappingProxyType({
+            "requested": "auto", "selected": "unresolved" if mode is None else (
+                "concurrent" if mode else "serial"), "reasons": self._communication_reasons,
+        })
 
     def _current_storage_signature(self) -> tuple[Any, ...]:
         # Runtime optimizer scalars (notably LR) do not change graph structure.
@@ -688,7 +712,8 @@ class TrainingEngine:
             selected.config.check_finite, selected.config.max_grad_norm, selected.block_signature,
         ))
         if self.pipeline is None:
-            graph = TaskGraph(scheduling=self.scheduling)
+            graph = TaskGraph(scheduling=self.scheduling,
+                              communication_concurrency=self._communication_concurrency is not False)
             lowerer.setup(graph)
             previous = lowerer.begin_id
             input_ready = lowerer.begin_id
@@ -710,6 +735,7 @@ class TrainingEngine:
                 gradient_boundaries=self.pipeline.gradient_boundaries,
             )
             pipeline_plan = builder.build(len(batches), lowerer=lowerer, synchronize_step=False)
+            pipeline_plan.graph.communication_concurrency = self._communication_concurrency is not False
             joint_plan = plan_joint_communication(
                 mesh, pipeline_plan, self.pipeline.parameters, microbatches=len(batches),
                 parameter_order=self.parameter_order,
@@ -718,7 +744,8 @@ class TrainingEngine:
                 buckets=self.layout_plan.buckets if self.layout_plan is not None else None,
                 block_plans=selected.block_plans,
             )
-            graph = TaskGraph(scheduling=self.scheduling)
+            graph = TaskGraph(scheduling=self.scheduling,
+                              communication_concurrency=self._communication_concurrency is not False)
             for task in pipeline_plan.graph.tasks.values():
                 if task.communication_order is not None:
                     task = replace(task, communication_order=joint_plan.pp_orders[task.communication_order])
@@ -810,6 +837,7 @@ class TrainingEngine:
 
         return canonical((dict(description.dependencies), dict(description.communication_tasks),
                           dict(description.communication_domains),
+                          dict(description.communication_queues), description.communication_concurrency,
                           dict(description.launch_dependencies), dict(description.fused_tasks),
                           description.scheduling, self.slot_layouts(), self._activation_signature,
                           self.retained_keys, self.config.max_retained_bytes, self._block_signature,
@@ -854,11 +882,12 @@ class TrainingEngine:
     def _validate_backend(self, graph: TaskGraph) -> None:
         """Surface local admission errors in the control exchange, including hits."""
         backend = self.executor.backend
-        if any(task.fused is not None for task in graph.tasks.values()) and not all(
+        if any(task.fused is not None or (graph.communication_concurrency and task.communication_queue is not None)
+               for task in graph.tasks.values()) and not all(
             callable(getattr(backend, name, None))
             for name in ("validate_graph", "acquire_execution", "release_execution")
         ):
-            raise ValueError("Block communication requires a validating backend with execution ownership")
+            raise ValueError("Concurrent communication requires a validating backend with execution ownership")
         policy = graph.scheduling
         if policy is not None and (dict(policy.capacities) != dict(self.executor.capacities)
                                   or policy.max_in_flight != self.executor.max_in_flight):
@@ -869,6 +898,35 @@ class TrainingEngine:
         validate = getattr(backend, "validate_graph", None)
         if callable(validate):
             validate(graph)
+
+    def _communication_offer(self) -> tuple[bool, str]:
+        backend = self.executor.backend
+        probe = getattr(backend, "communication_capability", None)
+        configure = getattr(backend, "configure_communication", None)
+        if not callable(probe) or not callable(configure):
+            return False, "Backend does not provide a verified concurrent communication protocol"
+        capability = probe(self.communicator.groups)
+        if type(capability.supported) is not bool or not isinstance(capability.reason, str):
+            raise ValueError("Backend returned invalid communication capability metadata")
+        return capability.supported, capability.reason
+
+    def _resolve_cached_communication(self, cached: _CachedStep) -> None:
+        """Install the agreed mode before certification, never during execution."""
+        mode = self._communication_concurrency
+        if mode is None or cached.template.graph.communication_concurrency == mode:
+            return
+        graph = cached.template.graph.copy()
+        graph.communication_concurrency = mode
+        graph.fused_certificate = None
+        pipeline_plan = cached.template.pipeline_plan
+        if pipeline_plan is not None:
+            pipeline_graph = pipeline_plan.graph.copy()
+            pipeline_graph.communication_concurrency = mode
+            pipeline_graph.fused_certificate = None
+            pipeline_plan = replace(pipeline_plan, graph=pipeline_graph)
+        cached.template = replace(cached.template, graph=graph, pipeline_plan=pipeline_plan)
+        cached.signature = graph.execution_signature()
+        cached.certified_version = None
 
     def _cached_step(
         self, batches: tuple[Microbatch, ...], loss_fn: Callable[[Any, Any], Any] | None,
@@ -896,6 +954,7 @@ class TrainingEngine:
             if cached.template.graph.execution_signature() != cached.signature:
                 raise RuntimeError("Cached template structure changed; rebuild the engine")
             self._plan_cache.move_to_end(key)
+        self._resolve_cached_communication(cached)
         return cached
 
     def _select_distributed_plan(
@@ -913,9 +972,21 @@ class TrainingEngine:
         mesh = self._mesh
         if str(dist.get_backend(control_group)).lower() != "gloo" or dist.get_world_size(control_group) != mesh.world_size:
             raise ValueError("Plan selection requires a world-sized Gloo control group")
+        offer = (False, "Capability could not be established")
+        try:
+            if error is None:
+                offer = self._communication_offer()
+                if (self._communication_offer_snapshot is not None
+                        and offer != self._communication_offer_snapshot):
+                    raise ValueError("Communication capability changed after initialization; rebuild collectively")
+                if self._communication_concurrency is not None and cached is not None:
+                    self._validate_backend(cached.template.graph)
+        except Exception as failure:
+            error = failure
         packet = (self.store.rank, self.version, phase, microbatches,
                   None if cached is None else cached.certified_version,
-                  None if error is None else f"{type(error).__name__}: {error}")
+                  None if error is None else f"{type(error).__name__}: {error}",
+                  offer, self._communication_concurrency)
         packets: list[Any] = [None] * mesh.world_size
         dist.all_gather_object(packets, packet, group=control_group)
         if {item[0] for item in packets} != set(range(mesh.world_size)):
@@ -927,9 +998,28 @@ class TrainingEngine:
             raise ValueError("Ranks selected different versions, phases or microbatch counts")
         if cached is None:
             raise RuntimeError("Missing training template after plan selection")
+        modes = {item[7] for item in packets}
+        if len(modes) != 1:
+            raise ValueError("Ranks disagree on communication policy initialization")
+        configuration_error = None
+        initializing = self._communication_concurrency is None
+        if initializing:
+            self._communication_concurrency = all(item[6][0] for item in packets)
+            self._communication_offer_snapshot = offer
+            self._communication_reasons = tuple(
+                f"rank {item[0]}: {item[6][1]}" for item in sorted(packets, key=lambda item: item[0])
+                if not item[6][0]
+            )
+            configure = getattr(self.executor.backend, "configure_communication", None)
+            try:
+                if callable(configure):
+                    configure(self.communicator.groups, concurrent=self._communication_concurrency)
+            except Exception as failure:
+                configuration_error = failure
+        self._resolve_cached_communication(cached)
         generations = {item[4] for item in packets}
-        if None in generations or len(generations) != 1:
-            self._certify_pipeline(cached.template, control_group)
+        if initializing or cached.certified_version is None or None in generations or len(generations) != 1:
+            self._certify_pipeline(cached.template, control_group, error=configuration_error)
             cached.certified_version = self.version
 
     def train_step(
@@ -969,8 +1059,13 @@ class TrainingEngine:
                     import torch
                     event = torch.cuda.current_stream(self.store.device).record_event()
                 bindings = StepBindings(self.version, batches, loss_fn, loss_scale, event)
-                plan = replace(cached.template, graph=bind_step_graph(cached.template.graph, bindings))
-                self._validate_backend(plan.graph)
+                if self.communicator is None or mesh is None:
+                    # A legacy adapter without a world registry cannot certify
+                    # cross-rank queue concurrency, so retain serial behavior.
+                    if self.communicator is not None:
+                        self._communication_concurrency = False
+                        self._resolve_cached_communication(cached)
+                    self._validate_backend(cached.template.graph)
             except Exception as failure:
                 error = failure
             if self.communicator is not None and mesh is not None:
@@ -979,6 +1074,9 @@ class TrainingEngine:
                 self._select_distributed_plan(cached, phase, microbatches, control_group, error)
             if error is not None:
                 raise error
+            # Capability agreement may have replaced the optimistic template
+            # with a serial plan. Bind only the certified, resolved structure.
+            plan = replace(cached.template, graph=bind_step_graph(cached.template.graph, bindings))
             if self.communicator is not None:
                 if mesh is None:
                     # Legacy communicator adapters have no world registry for
@@ -994,7 +1092,8 @@ class TrainingEngine:
                     elif (plan.manifest != self._validated_manifest
                           or self._graph_signature(plan) != self._validated_graph):
                         raise RuntimeError("Certified graph changed; a communicator mesh is required for plan switching")
-                if any(task.fused is not None for task in plan.graph.tasks.values()):
+                if any(task.fused is not None or (plan.graph.communication_concurrency and task.communication_queue is not None)
+                       for task in plan.graph.tasks.values()):
                     plan.graph.fused_certificate = plan.graph.execution_signature()
             execution = self.executor.run(plan.graph, outputs=(plan.result_id,))
             self.version += 1

@@ -56,8 +56,9 @@ class FusedOpContract:
 class SchedulingPolicy:
     """Physical queue and admission bounds included in graph certification.
 
-    Graph lowering serializes tasks sharing a CUDA or CPU_COMM lane and creates
-    bounded admission waves. Independent ordinary CPU tasks may run concurrently
+    Graph lowering serializes tasks sharing a physical CUDA or CPU_COMM queue
+    and creates bounded admission waves. Explicit ordinary communication queues
+    can overlap under the agreed graph mode. Independent CPU tasks run concurrently
     in the backend's bounded worker pool. The executor must use these exact
     capacities and in-flight bound; changing either requires a new graph
     certificate. The bound covers ordinary tasks; CPU_COMM has one additional
@@ -83,6 +84,7 @@ class SchedulingPolicy:
 
 def ordered_completion_predecessors(
     contracts: Sequence[FusedOpContract | None],
+    queues: Sequence[str | None] | None = None, *, concurrent: bool = True,
 ) -> tuple[tuple[int, ...], ...]:
     """Return completion barriers for an already ordered local call sequence.
 
@@ -90,12 +92,27 @@ def ordered_completion_predecessors(
     Members have no implicit completion edges between them. Every member of
     the next cohort waits for every member of the preceding cohort. Legacy
     calls (``None``) and completion-ordered contracts are singleton cohorts.
+    Adjacent ordinary calls with explicit queues form a separate region: each
+    queue is FIFO, while different queues retain only their host launch order.
+    Region boundaries wait for all previous tails. ``concurrent=False`` restores
+    legacy ordering for these ordinary calls without changing fused contracts.
     Indices refer to the supplied sequence, not global communication ordinals.
     """
     contracts = tuple(contracts)
     if any(contract is not None and not isinstance(contract, FusedOpContract)
            for contract in contracts):
         raise TypeError("Ordered contracts must be FusedOpContract values or None")
+    if type(concurrent) is not bool:
+        raise TypeError("Communication concurrency must be a bool")
+    queues = (None,) * len(contracts) if queues is None else tuple(queues)
+    if len(queues) != len(contracts):
+        raise ValueError("Communication queues must match the ordered contracts")
+    if any(queue is not None and (not isinstance(queue, str) or not queue.strip()
+                                  or contract is not None)
+           for queue, contract in zip(queues, contracts)):
+        raise ValueError("Explicit communication queues require ordinary calls and nonempty names")
+    if not concurrent:
+        queues = (None,) * len(contracts)
     cohorts: list[list[int]] = []
     for index, contract in enumerate(contracts):
         previous = contracts[index - 1] if index else None
@@ -104,14 +121,19 @@ def ordered_completion_predecessors(
             and previous is not None and previous.ordering == "launch"
             and previous.launch_domain == contract.launch_domain
         )
-        if same_launch_domain:
+        same_queue_region = queues[index] is not None and index > 0 and queues[index - 1] is not None
+        if same_launch_domain or same_queue_region:
             cohorts[-1].append(index)
         else:
             cohorts.append([index])
     result: list[tuple[int, ...]] = [()] * len(contracts)
     previous_cohort: tuple[int, ...] = ()
     for cohort in cohorts:
+        queue_tails: dict[str, int] = {}
         for index in cohort:
-            result[index] = previous_cohort
-        previous_cohort = tuple(cohort)
+            queue = queues[index]
+            result[index] = ((queue_tails[queue],) if queue in queue_tails else previous_cohort)
+            if queue is not None:
+                queue_tails[queue] = index
+        previous_cohort = tuple(sorted(queue_tails.values())) if queue_tails else tuple(cohort)
     return tuple(result)

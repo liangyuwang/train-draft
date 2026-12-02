@@ -72,7 +72,8 @@ must emit that conversion explicitly.
 The engine calls `FunctionalStageLowerer` during compilation and appends the
 shared optimizer compiler's tasks. It assigns one communication order across PP,
 parameter reductions, optional global gradient statistics, publications and the
-final commit fence. Before the first distributed run, its Gloo preflight checks
+final commit fence. This is a launch order; independent device queues may
+overlap after capability negotiation. Before the first distributed run, its Gloo preflight checks
 the global configuration, manifests and fully lowered cross-rank dependency
 graph. One executor submits the resulting graph. Compilation does not constitute
 a numerical or performance validation of that graph.
@@ -86,7 +87,9 @@ training step, including offload updates and the version-commit fence.
 ## Stage adapter contract
 
 ```python
-from tierweave.core import TensorSpec
+import torch.distributed as dist
+from tierweave.compiler import certify_rank_graph, describe_rank_graph
+from tierweave.core import SchedulingPolicy, TensorSpec
 from tierweave.training import PipelineGraphBuilder, StageCallbacks
 
 builder = PipelineGraphBuilder(
@@ -103,9 +106,22 @@ plan = builder.build(
     input_fn=lambda microbatch: device_inputs[microbatch],
     loss_grad_fn=last_stage_loss_gradient,
 )
-groups.preflight(plan.manifests[rank], control_group=gloo_control_group)
-executor.run(plan.graph, outputs=(plan.completion_id,))
+backend = executor.backend
+offers = [None] * mesh.world_size
+dist.all_gather_object(offers, backend.communication_capability(groups), group=gloo_control_group)
+concurrent = all(offer.supported for offer in offers)
+backend.configure_communication(groups, concurrent=concurrent)
+plan.graph.communication_concurrency = concurrent
+plan.graph.scheduling = SchedulingPolicy(executor.capacities, executor.max_in_flight)
+descriptions = [None] * mesh.world_size
+dist.all_gather_object(descriptions, describe_rank_graph(plan.graph), group=gloo_control_group)
+graph = certify_rank_graph(mesh, rank, plan.graph, dict(enumerate(descriptions)), plan.manifests)
+executor.run(graph, outputs=(plan.completion_id,))
 ```
+
+CUDA setup must establish capability before NCCL initialization; see
+[communication concurrency](communication_concurrency.md). The integrated
+`TrainingEngine` performs the negotiation and certification above automatically.
 
 Every rank supplies the same mesh, boundary specifications, microbatch count,
 and synchronization settings. Boundary shapes may differ between stages;
@@ -186,10 +202,11 @@ cannot be ordered ahead of the preceding outgoing send. A deterministic
 topological order assigns communication identifiers before rank projection.
 
 The rank-local graphs use those identifiers as their `communication_order`.
-The executor orders COMM tasks on one communication stream and inserts event
-dependencies between them. Because those extra edges follow the global DAG's
-topological order, the local projection cannot introduce a cycle among matching
-PP operations. `CommunicationCall(operation="batch_p2p", transfers=...)` keeps
+PP calls share their PP group's queue and retain FIFO completion dependencies.
+Independent device groups may use separate streams while preserving the global
+host launch order; explicit completion dependencies still govern data and slot
+reuse. Serial fallback restores the single device communication completion
+chain before certification. `CommunicationCall(operation="batch_p2p", transfers=...)` keeps
 each exchange atomic during preflight and joint PP/update ordering. Each
 `P2PMessage` declares direction, peer, shape and dtype; mismatched message order
 or batch boundaries are rejected. Regression definitions cover short and long
@@ -205,9 +222,10 @@ and throughput require measurement in the target environment. See the
 at setup. This allows later `batch_isend_irecv` calls by the two ranks participating
 in a boundary exchange without relying on first-use collective participation by
 every member of a larger PP group. Every peer/root is a **global** rank. The
-separate Gloo manifest preflight checks signatures, shapes, dtypes and peer order
-before executing the graph. It is a setup/plan-change operation, not a
-per-microbatch synchronization.
+Gloo graph certification checks signatures, shapes, dtypes, peer order, queue
+dependencies and admission limits before execution. A manifests-only preflight
+does not certify concurrent queues. Full certification is a setup/plan-change
+operation, not a per-microbatch synchronization.
 
 The runtime can overlap a stage's next compute operation with an earlier
 activation send when the dependencies allow it. It does not assume that NIC,
@@ -227,9 +245,10 @@ while preventing arbitrary allocation ahead of device execution.
 
 Completion handles retain transfer buffers through actual device completion.
 The executor retires outputs after all consumers are submitted. The final fence
-depends on the last local backward, explicit CPU retirements and final ordered
-COMM operation; it does not depend directly on every earlier receive, which
-would keep all activations alive until the end of the step. Retirement tasks
+depends on the last local backward, explicit CPU retirements and lightweight
+completion tokens for every communication queue. It does not depend directly
+on every earlier receive, which would keep all activations alive until the end
+of the step. Retirement tasks
 should return lightweight completion values rather than saved activation records.
 
 By default a scalar world all-reduce follows local compute and transfer work.

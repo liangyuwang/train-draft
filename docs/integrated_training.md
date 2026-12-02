@@ -123,8 +123,12 @@ The joint communication planner orders PP transfers, replica reductions,
 statistics, publication broadcasts and the final fence together. Its abstract
 reduction readiness follows a stage's final backward; ready PP transfers receive
 priority during ordering. Local dependencies still identify the precise last
-contribution for each parameter. A single deterministic communication order
-avoids incompatible per-rank collective and P2P launch orders.
+contribution for each parameter. A single deterministic host launch order
+avoids incompatible per-rank collective and P2P launch orders. After collective
+capability negotiation, independent device queues may overlap; same-queue
+completion, buffer dependencies and local publication order remain enforced.
+Global statistics and the final commit fence remain completion boundaries.
+See [communication concurrency](communication_concurrency.md) for serial fallback.
 
 H2D, D2H, model compute, communication and optimizer work use separate execution
 lanes. CUDA events and tracked communication work carry dependencies across

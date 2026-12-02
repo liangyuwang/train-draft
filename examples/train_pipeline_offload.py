@@ -245,13 +245,14 @@ def main() -> None:
     from tierweave.training import EngineConfig, Microbatch, PipelineConfig, TrainingEngine
     from tierweave.runtime import Executor
     from tierweave.core import TensorSpec
-    from tierweave.runtime import TorchBackend
+    from tierweave.runtime import TorchBackend, prepare_nccl_environment
 
     local_rank = int(os.environ["LOCAL_RANK"])
     device = f"cuda:{local_rank}" if args.device == "cuda" else "cpu"
     backend_name = "nccl" if args.device == "cuda" else "gloo"
     if args.device == "cuda":
         torch.cuda.set_device(local_rank)
+        prepare_nccl_environment()
         if args.verify:
             # Avoid TF32 differences in this small correctness comparison.
             torch.backends.cuda.matmul.allow_tf32 = False

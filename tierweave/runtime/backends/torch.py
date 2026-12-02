@@ -7,12 +7,14 @@ backend does not initialize distributed state, select ranks, or install torch.
 from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
+from threading import get_ident
 from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
 from ...core.graph import Completion, Lane, Task, TaskContext, TaskGraph
 from ..fused import FusedImplementation, _ExecutionLease
 from ..profiling import RuntimeProfiler, profile_task
+from ..communication_policy import CommunicationCapability, claim_device, release_device
 
 
 def _run_action(
@@ -213,20 +215,95 @@ class TorchBackend:
         self._closed = False
         self._execution_lease = _ExecutionLease()
         self.profiler = RuntimeProfiler() if profile else None
+        self._communication_groups: Any = None
+        self._communication_enabled = False
+        self._communication_handles: dict[str, Any] = {}
+        self._communication_streams: dict[str, Any] = {}
+        self._graph_communication_concurrency = False
+        self._claimed_device: int | None = None
+        self._execution_owner: int | None = None
 
     def acquire_execution(self) -> None:
         self._execution_lease.acquire()
+        previous_claim = getattr(self, "_claimed_device", None)
         try:
+            self._claim_device()
             if any(not completion.done() for completion in self._pending):
                 raise RuntimeError("Cannot start a graph while prior backend work is unfinished")
             if getattr(self, "profiler", None) is not None:
                 self.profiler.reset()
+            self._execution_owner = get_ident()
         except BaseException:
+            if previous_claim is None:
+                self._release_device()
             self._execution_lease.release()
             raise
 
+    def _claim_device(self) -> None:
+        index = getattr(self.device, "index", None)
+        if self.device.type == "cuda" and type(index) is int:
+            claim_device(index, self)
+            self._claimed_device = index
+
     def release_execution(self, *, failed: bool = False) -> None:
+        if getattr(self, "_execution_owner", None) != get_ident():
+            raise RuntimeError("Only the execution owner may release the backend")
+        # Failed asynchronous work may still be using the device. Keep its
+        # submission ownership until close() drains all recorded completions.
+        self._graph_communication_concurrency = False
+        self._execution_owner = None
+        if not failed:
+            self._release_device()
         self._execution_lease.release(failed=failed)
+
+    def _release_device(self) -> None:
+        index = getattr(self, "_claimed_device", None)
+        if index is not None:
+            release_device(index, self)
+            self._claimed_device = None
+
+    def communication_capability(self, groups: Any) -> CommunicationCapability:
+        if self.device.type != "cuda":
+            return CommunicationCapability(False, "CPU execution uses serial communication")
+        get_capability = getattr(groups, "communication_capability", None)
+        if not callable(get_capability):
+            return CommunicationCapability(False, "Process groups provide no initialization evidence")
+        result = get_capability()
+        if not isinstance(result, CommunicationCapability):
+            return CommunicationCapability(False, "Process groups returned an invalid capability")
+        return result
+
+    def configure_communication(self, groups: Any, *, concurrent: bool) -> None:
+        """Bind the all-rank negotiated choice before certifying/executing graphs."""
+        if type(concurrent) is not bool:
+            raise TypeError("Communication concurrency must be a bool")
+        if (self._closed or getattr(self, "_execution_owner", None) is not None
+                or any(not completion.done() for completion in self._pending)):
+            raise RuntimeError("Configure communication only at a drained backend boundary")
+        capability = self.communication_capability(groups)
+        if concurrent and not capability.supported:
+            raise ValueError(f"Concurrent communication is unsupported: {capability.reason}")
+        old = getattr(self, "_communication_groups", None)
+        if old is not None and (old is not groups or self._communication_enabled != concurrent):
+            raise ValueError("Rebuild the backend to change its negotiated communication mode")
+        handles = {name: handle for name, handle in getattr(groups, "handles", {}).items()
+                   if groups.rank in groups.specs[name].ranks}
+        if old is not None and (self._communication_handles.keys() != handles.keys()
+                or any(self._communication_handles.get(name) is not handle for name, handle in handles.items())):
+            raise ValueError("Bound communication routes changed")
+        self._communication_groups = groups
+        self._communication_enabled = concurrent
+        self._communication_handles = handles
+        if not hasattr(self, "_communication_streams"):
+            self._communication_streams = {}
+
+    def validate_communication_queue(self, queue: str, groups: Any) -> None:
+        if not getattr(self, "_communication_enabled", False):
+            return
+        if (groups is not getattr(self, "_communication_groups", None)
+                or queue not in self._communication_handles
+                or groups.handles.get(queue) is not self._communication_handles[queue]):
+            raise ValueError("Communication action differs from its bound process-group route")
 
     @property
     def fused_implementations(self) -> Mapping[str, FusedImplementation]:
@@ -254,6 +331,43 @@ class TorchBackend:
             raise RuntimeError("Backend is closed")
         for task in graph.tasks.values():
             self._implementation(task)
+        queues = {task.communication_queue for task in graph.tasks.values()
+                  if task.communication_queue is not None}
+        concurrent = bool(queues and graph.communication_concurrency)
+        if concurrent:
+            groups = getattr(self, "_communication_groups", None)
+            if not getattr(self, "_communication_enabled", False) or groups is None:
+                raise ValueError("Concurrent communication requires a negotiated backend configuration")
+            capability = self.communication_capability(groups)
+            if not capability.supported:
+                raise ValueError(f"Communication capability changed: {capability.reason}")
+            if queues - self._communication_handles.keys():
+                raise ValueError("Graph communication queues are outside the bound process groups")
+            for queue in queues:
+                if groups.handles.get(queue) is not self._communication_handles[queue]:
+                    raise ValueError("Bound communication routes changed")
+
+    def begin_graph(self, graph: TaskGraph) -> None:
+        """Activate routing only for the executor owning this backend.
+
+        ``validate_graph`` is also used by cross-rank preflight, potentially
+        from a different caller. It must never mutate an active graph's mode.
+        """
+        if getattr(self, "_execution_owner", None) != get_ident():
+            raise RuntimeError("Only the execution owner may activate graph routing")
+        queues = {task.communication_queue for task in graph.tasks.values()
+                  if task.communication_queue is not None}
+        concurrent = bool(queues and graph.communication_concurrency)
+        if concurrent:
+            with self.torch.cuda.device(self.device):
+                for queue in sorted(queues):
+                    if queue not in self._communication_streams:
+                        self._communication_streams[queue] = self.torch.cuda.Stream(device=self.device)
+                    # Integrations may seed a new input/initialization fence
+                    # before each graph, including on reused queue streams.
+                    # Capture it at this drained boundary, before submissions.
+                    self._communication_streams[queue].wait_stream(self._streams[Lane.COMM])
+        self._graph_communication_concurrency = concurrent
 
     def stream(self, lane: Lane) -> Any:
         """Expose a lane stream for integration; CPU lanes have no CUDA stream."""
@@ -288,6 +402,11 @@ class TorchBackend:
 
     def submit(self, task: Task, dependencies: Mapping[str, Completion]) -> Completion:
         with self._execution_lease.submission():
+            # Low-level submissions (for example a synchronous optimizer after
+            # a graph) obey the same process-local device ownership. Retain the
+            # claim until a drained graph boundary or close, since this call may
+            # return while its CUDA work is still using the device.
+            self._claim_device()
             return self._submit(task, dependencies)
 
     def _submit(self, task: Task, dependencies: Mapping[str, Completion]) -> Completion:
@@ -302,6 +421,7 @@ class TorchBackend:
             task.id, values, self, lane=task.lane,
             communication_order=task.communication_order,
             fused=task.fused,
+            communication_queue=task.communication_queue,
         )
         if task.lane in {Lane.CPU, Lane.CPU_COMM} or self.device.type == "cpu":
             def run() -> Any:
@@ -320,7 +440,10 @@ class TorchBackend:
             return completion
 
         torch = self.torch
-        stream = self._streams[task.lane]
+        stream = (self._communication_streams[task.communication_queue]
+                  if task.communication_queue is not None
+                  and getattr(self, "_graph_communication_concurrency", False)
+                  else self._streams[task.lane])
         retained: list[Any] = [values, *dependencies.values(), context]
         result = None
         error: BaseException | None = None
@@ -371,6 +494,7 @@ class TorchBackend:
         for pool in self._communication_pools.values():
             pool.shutdown(wait=True, cancel_futures=False)
         self._pending.clear()
+        self._release_device()
         if first_error is not None:
             raise first_error
 

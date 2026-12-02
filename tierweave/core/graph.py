@@ -39,6 +39,7 @@ class TaskContext:
     fused: FusedOpContract | None = None
     # Per-invocation state belongs to the bound action, never to graph analysis.
     bindings: Any = None
+    communication_queue: str | None = None
 
     def get(self, task_id: str) -> Any:
         return self.values[task_id]
@@ -63,6 +64,9 @@ class Task:
     # Ordered distributed calls must carry a unique, predetermined local order.
     communication_order: int | None = None
     fused: FusedOpContract | None = None
+    # Named queues assert a compiler/adapter-proven independent buffer and
+    # progress contract. None remains a conservative communication boundary.
+    communication_queue: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.id, str) or not self.id:
@@ -102,6 +106,10 @@ class Task:
                 raise ValueError("Communication order must be a nonnegative integer")
             if self.fused is None and self.lane not in {Lane.COMM, Lane.CPU_COMM}:
                 raise ValueError("Ordered communication must execute on a communication lane")
+        if self.communication_queue is not None:
+            if (not isinstance(self.communication_queue, str) or not self.communication_queue.strip()
+                    or self.lane is not Lane.COMM or self.communication_order is None or self.fused is not None):
+                raise ValueError("Communication queues require named, ordered ordinary device communication")
         object.__setattr__(self, "dependencies", dependencies)
         object.__setattr__(self, "resources", MappingProxyType(resources))
 
@@ -195,11 +203,16 @@ def _topological_order(dependencies: Mapping[str, Sequence[str]]) -> tuple[str, 
 class TaskGraph:
     """A deterministic DAG. No distributed communication is inferred from timing."""
 
-    def __init__(self, *, scheduling: SchedulingPolicy | None = None) -> None:
+    def __init__(
+        self, *, scheduling: SchedulingPolicy | None = None, communication_concurrency: bool = True,
+    ) -> None:
         if scheduling is not None and not isinstance(scheduling, SchedulingPolicy):
             raise TypeError("Graph scheduling must be a SchedulingPolicy")
+        if type(communication_concurrency) is not bool:
+            raise TypeError("Communication concurrency must be a bool")
         self.tasks: dict[str, Task] = {}
         self.scheduling = scheduling
+        self.communication_concurrency = communication_concurrency
         self.fused_certificate: tuple[Any, ...] | None = None
         self._execution_plan: GraphExecutionPlan | None = None
 
@@ -229,7 +242,7 @@ class TaskGraph:
 
         Launch ordering remains separate: it cannot supply task values or turn
         a launch-only cohort into an implicit completion barrier. A scheduling
-        policy makes CUDA/CPU_COMM lane FIFO and capacity gates explicit so
+        policy makes CUDA/CPU_COMM queue FIFO and capacity gates explicit so
         global certification sees dependencies that the backend and executor
         impose. Ordinary CPU tasks share a bounded worker pool, not one FIFO.
         """
@@ -240,7 +253,11 @@ class TaskGraph:
     ) -> dict[str, tuple[str, ...]]:
         result = {key: task.dependencies for key, task in self.tasks.items()}
         for sequence in sequences.values():
-            predecessors = ordered_completion_predecessors(tuple(self.tasks[key].fused for key in sequence))
+            predecessors = ordered_completion_predecessors(
+                tuple(self.tasks[key].fused for key in sequence),
+                tuple(self.tasks[key].communication_queue for key in sequence),
+                concurrent=self.communication_concurrency,
+            )
             for index, current in enumerate(sequence):
                 result[current] = tuple(dict.fromkeys(
                     (*result[current], *(sequence[previous] for previous in predecessors[index]))
@@ -251,17 +268,20 @@ class TaskGraph:
 
         combined = {key: tuple(dict.fromkeys((*deps, *launches[key]))) for key, deps in result.items()}
         order = _topological_order(combined)
-        previous_lane: dict[Lane, str] = {}
+        previous_lane: dict[tuple[Lane, str | None], str] = {}
         for key in order:
             task = self.tasks[key]
             # CPU workers can run independent tasks concurrently. Data/lease
             # dependencies remain explicit; admission waves below still bound
-            # outstanding work. CUDA streams and CPU collectives retain FIFO.
+            # outstanding work. Each physical CUDA queue and CPU collective
+            # queue retains FIFO; ordinary COMM queues can use separate streams.
             if task.lane is not Lane.CPU:
-                previous = previous_lane.get(task.lane)
+                queue = task.communication_queue if self.communication_concurrency else None
+                lane_key = (task.lane, queue)
+                previous = previous_lane.get(lane_key)
                 if previous is not None:
                     result[key] = tuple(dict.fromkeys((*result[key], previous)))
-                previous_lane[task.lane] = key
+                previous_lane[lane_key] = key
             for resource, amount in task.resources.items():
                 if resource not in policy.capacities:
                     raise ValueError(f"No scheduling capacity configured for {resource!r}")
@@ -326,6 +346,8 @@ class TaskGraph:
         by comparing this signature again before execution.
         """
         policy = self.scheduling
+        if type(self.communication_concurrency) is not bool:
+            raise TypeError("Communication concurrency must be a bool")
         if policy is not None and not isinstance(policy, SchedulingPolicy):
             raise TypeError("Graph scheduling must be a SchedulingPolicy")
         scheduling = None if policy is None else (
@@ -342,13 +364,13 @@ class TaskGraph:
             )
             tasks.append((
                 key, task.lane.value, task.dependencies, tuple(sorted(task.resources.items())),
-                task.priority, task.estimated_seconds, task.communication_order, fused,
+                task.priority, task.estimated_seconds, task.communication_order, fused, task.communication_queue,
             ))
-        return ("tierweave.execution.v1", scheduling, tuple(tasks))
+        return ("tierweave.execution.v2", scheduling, self.communication_concurrency, tuple(tasks))
 
     def copy(self) -> TaskGraph:
         """Snapshot graph membership; immutable task descriptors can be shared."""
-        result = TaskGraph(scheduling=self.scheduling)
+        result = TaskGraph(scheduling=self.scheduling, communication_concurrency=self.communication_concurrency)
         for key, task in self.tasks.items():
             if key != task.id:
                 raise ValueError(f"Task graph key {key!r} does not match task id {task.id!r}")

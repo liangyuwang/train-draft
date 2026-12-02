@@ -13,6 +13,7 @@ from ..core.communication import (
 )
 from ..core.graph import Lane, TaskContext
 from ..core.layout import BucketLayoutPlan
+from .communication_policy import CommunicationCapability, prepare_nccl_environment
 
 
 class ProcessGroups:
@@ -29,6 +30,9 @@ class ProcessGroups:
         self.cpu_handles: dict[str, Any] = {}
         self._cpu_configured = False
         self._closed = False
+        self._communication_capability = CommunicationCapability(False, "Externally supplied process groups have unknown initialization settings")
+        self._communication_handles: dict[str, Any] = {}
+        self._communication_specs: dict[str, GroupSpec] = {}
 
     @classmethod
     def create(
@@ -47,6 +51,8 @@ class ProcessGroups:
         if dist.get_world_size() != mesh.world_size:
             raise ValueError("Distributed world size does not match the mesh")
         rank = dist.get_rank()
+        capability = (prepare_nccl_environment() if str(backend).lower() == "nccl" else
+                      CommunicationCapability(False, "Concurrent CUDA queues require NCCL process groups"))
         handles: dict[str, Any] = {"world": dist.group.WORLD}
         for spec in mesh.groups():
             if spec.name == "world":
@@ -58,11 +64,38 @@ class ProcessGroups:
             # use_local_synchronization=True for overlapping groups here.
             handles[spec.name] = dist.new_group(**kwargs)
         instance = cls(mesh, rank, handles, backend)
+        if capability.supported:
+            try:
+                nccl = all(str(dist.get_backend(handles[spec.name])).lower() == "nccl"
+                           for spec in mesh.groups() if rank in spec.ranks)
+            except (AttributeError, RuntimeError, ValueError):
+                nccl = False
+            if not nccl:
+                capability = CommunicationCapability(False, "Device group backends are not uniformly verified NCCL",
+                                                     capability.nccl_version)
+        instance._communication_capability = capability
+        instance._communication_handles = dict(handles)
+        instance._communication_specs = dict(instance.specs)
         if warmup:
             for spec in mesh.groups():
                 if rank in spec.ranks and spec.size > 1:
                     dist.barrier(group=handles[spec.name])
         return instance
+
+    def communication_capability(self) -> CommunicationCapability:
+        """Return immutable setup evidence, rejecting later route/config changes."""
+        capability = self._communication_capability
+        if self._closed:
+            return CommunicationCapability(False, "Process groups are closed")
+        if (self.handles.keys() != self._communication_handles.keys()
+                or any(self.handles[key] is not value for key, value in self._communication_handles.items())
+                or self.specs != self._communication_specs):
+            return CommunicationCapability(False, "Process group handles changed or were supplied externally")
+        if capability.supported:
+            current = prepare_nccl_environment()
+            if not current.supported or current.nccl_version != capability.nccl_version:
+                return current
+        return capability
 
     def local(self, kind: str) -> GroupSpec:
         return self.mesh.group_for_rank(kind, self.rank)
@@ -201,6 +234,13 @@ class Communicator:
         import torch.distributed as dist
 
         cpu = context.lane is Lane.CPU_COMM
+        queue = getattr(context, "communication_queue", None)
+        if queue is not None:
+            if cpu or queue != group:
+                raise ValueError("Communication queue must match its declared device process group")
+            validate_queue = getattr(context.backend, "validate_communication_queue", None)
+            if callable(validate_queue):
+                validate_queue(queue, self.groups)
         if cpu and not self.groups._cpu_configured:
             raise RuntimeError("Create the CPU data groups before executing host communication")
         spec, handle = self.groups.resolve(group, cpu=cpu)

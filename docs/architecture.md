@@ -210,23 +210,26 @@ registers with `context.track_work`; the backend orders its current stream after
 NCCL before recording its completion event. CPU actions must remain CPU-only.
 Custom adapters own external tensor stream handoffs and storage lifetimes.
 
-One communication stream provides a conservative ordered NCCL path while
-communication overlaps compute, copies and optimizer kernels. Steady-state
+Ordinary device communication declares a queue matching its process group.
+The engine negotiates one mode across all ranks before certifying the graph:
+supported setups use separate queue streams with a common host launch order;
+unsupported or unproven setups retain a serial completion chain. Same-queue
+operations and explicit data dependencies still wait for completion. Steady-state
 1F1B boundary exchanges submit the forward activation and backward gradient in
-one P2P batch before waiting for either direction. Warmup and drain preserve
-the stage's send-before-next-receive order. Multiple NCCL streams require a
-stronger global ordering proof. See
+one P2P batch. Warmup and drain preserve the stage's send-before-next-receive
+order. See [communication concurrency](communication_concurrency.md),
 [PyTorch CUDA semantics](https://docs.pytorch.org/docs/stable/notes/cuda.html) and
 [process-group semantics](https://docs.pytorch.org/docs/stable/distributed.html).
 
 Custom fused distributed tasks can opt into a separate declared launch-order
 contract on COMPUTE, OPTIMIZER or COMM. Their registered backend finalizer must
 join all internal work into whole-task completion. The complete graph also
-certifies deterministic CUDA/CPU_COMM lane FIFO and finite resource admission.
+certifies CUDA stream FIFO, device queue and CPU_COMM order, and finite resource admission.
 Ordinary CPU tasks use a bounded worker pool and explicit data/lease dependencies
 instead of a lane-wide completion chain. Enabling launch order does not silently
-remove those physical constraints. The existing
-PP/offload path keeps its conservative default. See
+remove those physical constraints. Unannotated and fused tasks remain
+completion boundaries around ordinary queues; fused launch domains retain
+their declared adapter contracts. See
 [fused operation contracts](fused_operations.md) for registration, certification
 and the limits of this extension.
 
@@ -250,14 +253,16 @@ rank graphs and uses `compiler.validate_joint_graphs` to collapse matching
 communication endpoints and validate their
 combined compute, offload, slot-reuse and communication dependencies. This
 includes dependencies absent from an abstract PP schedule. The first distributed
-step requires a world-sized Gloo control group; later steps must preserve the
-certified manifest and graph structure, modulo their version prefix. Changing
-the topology, microbatch count or dependency windows requires rebuilding and
-certifying all engines together. Initial numerical weights must agree across replicas;
+step requires a world-sized Gloo control group. Later steps agree on phase,
+microbatch count and cached certification generation; new or mismatched plans
+require joint recertification. Topology and incompatible storage changes require
+rebuilding all engines together. Initial numerical weights must agree across replicas;
 metadata validation does not compare all parameter bytes.
 
-Preflight entries describe sequential communication completions. A `batch_p2p`
-entry represents one atomic same-peer exchange with ordered `P2PMessage`
+Preflight entries describe communication launch order and queue identity.
+Full rank-graph certification also checks completion dependencies, the selected
+concurrency mode and executor admission limits. A `batch_p2p` entry represents
+one atomic same-peer exchange with ordered `P2PMessage`
 signatures. Its two endpoints are collapsed as a whole when certifying the
 combined rank graphs; the messages are not modeled as sequential completions.
 Both peers must agree on batch boundaries and complementary message order.

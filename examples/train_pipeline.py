@@ -28,17 +28,19 @@ def main() -> None:
 
     import torch
     import torch.distributed as dist
-    from tierweave.runtime import Communicator, ProcessGroups
-    from tierweave.core import ParallelMesh
+    from tierweave.runtime import Communicator, ProcessGroups, prepare_nccl_environment
+    from tierweave.core import ParallelMesh, SchedulingPolicy
     from tierweave.core import Lane, Task
     from tierweave.runtime import Executor
     from tierweave.training import PipelineGraphBuilder, StageCallbacks
     from tierweave.core import TensorSpec
     from tierweave.runtime import TorchBackend
+    from tierweave.compiler import certify_rank_graph, describe_rank_graph
 
     if args.device == "cuda":
         device = torch.device("cuda", int(os.environ.get("LOCAL_RANK", "0")))
         torch.cuda.set_device(device)
+        prepare_nccl_environment()
     else:
         device = torch.device("cpu")
     dist.init_process_group("nccl" if device.type == "cuda" else "gloo")
@@ -75,7 +77,7 @@ def main() -> None:
             initialized = torch.cuda.Event()
             initialized.record(torch.cuda.current_stream(device))
             for lane in Lane:
-                if lane is not Lane.CPU:
+                if lane not in {Lane.CPU, Lane.CPU_COMM}:
                     backend.stream(lane).wait_event(initialized)
         executor = Executor(backend)
         communicator = Communicator(groups)
@@ -112,13 +114,21 @@ def main() -> None:
             input_fn=lambda mb: cpu_inputs[mb].to(device, non_blocking=device.type == "cuda"),
             loss_grad_fn=loss_gradient,
         )
-        groups.preflight(plan.manifests[rank], control_group=control)
+        capabilities = [None] * stages
+        dist.all_gather_object(capabilities, backend.communication_capability(groups), group=control)
+        concurrent = all(capability.supported for capability in capabilities)
+        backend.configure_communication(groups, concurrent=concurrent)
+        plan.graph.communication_concurrency = concurrent
+        plan.graph.scheduling = SchedulingPolicy(executor.capacities, executor.max_in_flight)
+        descriptions = [None] * stages
+        dist.all_gather_object(descriptions, describe_rank_graph(plan.graph), group=control)
+        graph = certify_rank_graph(mesh, rank, plan.graph, dict(enumerate(descriptions)), plan.manifests)
 
         for step in range(args.steps):
             optimizer.zero_grad(set_to_none=True)
             losses.clear()
             started = time.monotonic()
-            result = executor.run(plan.graph, outputs=(plan.completion_id,))
+            result = executor.run(graph, outputs=(plan.completion_id,))
             if saved:
                 raise RuntimeError("Pipeline completed with live forward records")
             # The completion task follows the world fence, so every old-version
