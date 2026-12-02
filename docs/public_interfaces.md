@@ -143,12 +143,18 @@ Module communication is described by `Invocation.communication` or
 forward/backward contracts and resource requirements. Executable engines take a
 global `block_plans` registry plus an explicit `SchedulingPolicy`; descriptions
 carry the policy in `TrainingDescription.scheduling` and derive the registry
-from their rank entries. Groups come from `ParallelMesh.extra_groups`. These are
-adapter interfaces, not TP/CP/SP implementations. See
+from their rank entries. Groups come from `ParallelTopology.registry`, or the
+compatibility `ParallelMesh.extra_groups` constructor. Parameter replica groups
+are declared independently of module participation. These are adapter
+interfaces, not EP/TP/CP/SP implementations. See
 [block communication](fused_operations.md#block-communication-in-training-plans).
 
-Resource topology is structural plan input: `ParallelMesh.from_logical_shape`
-describes logical parallel coordinates and rank order, while `ResourceTopology`
+`ParallelTopology(GroupRegistry(...), pipeline_paths=...)` supplies named groups
+and stage-ordered paths without a global EP axis. The legacy
+`ParallelMesh.from_logical_shape` constructor remains supported. See
+[parallel contracts](parallel_contracts.md).
+
+Resource topology is structural plan input: `ResourceTopology`
 describes physical hosts, coherent CPU memory domains, selected accumulation
 groups, optional strict CPU locality labels and transfer paths. Supply
 the topology to the mesh and `plan_bucket_layout`; previews include both

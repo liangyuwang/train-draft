@@ -14,7 +14,7 @@ from typing import Any, Mapping
 
 from ..compiler.preview import ExecutionPlanPreview, describe_execution_plan
 from ..core.blocks import BlockCommunication, BlockPlan, Invocation
-from ..core.communication import ParallelMesh
+from ..core.communication import ParallelLayout, ParallelMesh, ParallelTopology
 from ..core.fused import SchedulingPolicy
 from ..core.parameters import ParameterPlacement
 from ..core.layout import BucketLayout, BucketLayoutPlan, ParameterRegion
@@ -144,7 +144,7 @@ class TrainingDescription:
     layout_plan, except for the single-rank local CPU-gradient path.
     """
 
-    mesh: ParallelMesh
+    mesh: ParallelLayout
     parameters: tuple[ParameterDescription, ...]
     ranks: tuple[RankDescription, ...]
     boundaries: tuple[TensorSpec, ...]
@@ -156,8 +156,8 @@ class TrainingDescription:
     scheduling: SchedulingPolicy | None = None
 
     def __post_init__(self) -> None:
-        if not isinstance(self.mesh, ParallelMesh):
-            raise TypeError("mesh must be a ParallelMesh")
+        if not isinstance(self.mesh, (ParallelMesh, ParallelTopology)):
+            raise TypeError("mesh must be a ParallelTopology or ParallelMesh")
         if self.scheduling is not None and not isinstance(self.scheduling, SchedulingPolicy):
             raise TypeError("scheduling must be a SchedulingPolicy or None")
         _integer(self.microbatches, "microbatches", positive=True)
@@ -222,7 +222,7 @@ class TrainingDescription:
             if group is None or placement.owner_rank not in group.ranks:
                 raise ValueError(f"Invalid replica group or owner for {placement.key!r}")
             if placement.stage >= self.mesh.pp_degree or any(
-                self.mesh.coordinates(rank)[1] != placement.stage for rank in group.ranks
+                self.mesh.stage_of(rank) != placement.stage for rank in group.ranks
             ):
                 raise ValueError(f"Parameter {placement.key!r} cannot span pipeline stages")
             for rank in group.ranks:
@@ -604,7 +604,7 @@ def compile_training_preview(
             communicator=None if local_cpu else Communicator(groups),
             pipeline=None if local_cpu else pipeline, parameter_order=description.parameter_order,
             block_plans=block_plans, scheduling=description.scheduling)
-        stage = mesh.coordinates(rank.rank)[1]
+        stage = mesh.stage_of(rank.rank)
         # These objects carry no tensors or model values and cannot leave this
         # compiler adapter. Only the endpoint that consumes a value gets one.
         batches = tuple(Microbatch(object() if stage == 0 else None,

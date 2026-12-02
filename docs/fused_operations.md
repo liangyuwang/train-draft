@@ -216,8 +216,8 @@ contract over the same participant group. Each atomic phase has one participant
 group; an adapter spanning several native contexts must expose one
 self-contained protocol over a group containing all of its participants.
 
-Group names resolve through `ParallelMesh.extra_groups` and the existing process
-group registry. Their names and kinds are application-defined; they do not add
+Group names resolve through `ParallelTopology.registry` (or compatibility
+`ParallelMesh.extra_groups`) and the process-group registry. Their names and kinds are application-defined; they do not add
 TP, CP, SP, expert routing or another module-parallel algorithm. The global
 parameter registry comes from the bucket layout or an explicit `PipelineConfig`,
 including when PP degree is one. The scheduling policy is explicit and must
@@ -244,21 +244,25 @@ policy without launching the adapter or allocating tensors.
 ## Parameter identity and gradient contributions
 
 A module communication group and a parameter replica group serve different
-purposes. `ParameterPlacement.key` identifies one complete local optimization
-unit. Every member of its replica group holds the same logical unit or slice;
-equal shapes alone do not make two tensors replicas. Different TP shards need
-different keys. Copies of a replicated parameter and shared aliases use one
-key, one owner and one stage. The engine updates that owner and counts its
-gradient once in the global norm. It cannot recognize duplicate logical
-parameters registered under different keys.
+purposes. `ParameterPlacement.key` identifies one complete registered parameter
+and optimizer unit. Every member of its replica group holds the same logical
+parameter; equal shapes alone do not establish identity. Distinct experts have
+distinct keys. Copies of a replicated parameter and shared aliases use one key,
+one owner and one stage. The engine updates that owner and counts its gradient
+once in the global norm. It cannot recognize duplicate logical parameters
+registered under different keys.
 
-For example, with TP lanes `(0, 1)` and `(2, 3)` forming two data replicas,
-`W.tp0` can use replica group `(0, 2)` and `W.tp1` group `(1, 3)`. Each shard can
-independently place its master weight and optimizer state on CPU or device.
-A parameter replicated across all four ranks instead has one key and a replica
-group containing all four. The adapter defines the global tensor, slices,
-initialization and checkpoint mapping; the placement registry has no implicit
-tensor-parallel partitioning or slice-equivalence check.
+For example, module groups `(0, 1)` and `(2, 3)` can each execute a block with
+experts A and B. Expert A's complete parameters use replica group `(0, 2)`;
+expert B uses `(1, 3)`. A dense parameter replicated across all four ranks uses
+one key and a replica group containing all four. See
+[parallel contracts](parallel_contracts.md) for the full mapping.
+
+The framework does not split parameters to assign buckets or owners, so these
+mappings preserve full-matrix Muon computation. Adapters supply complete logical
+optimizer units and their gradients; opaque tensors cannot prove the absence
+of external slicing. Tensor-sharded optimization needs a separate explicit
+contract and is not introduced by registering a TP-labelled group.
 
 `GradientSink.accumulate(key, gradient)` submits a local contribution. The engine
 later uses SUM over the key's replica group, with explicit application loss

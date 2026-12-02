@@ -9,7 +9,8 @@ from datetime import timedelta
 from typing import Any, Mapping, Sequence
 
 from ..core.communication import (
-    CommunicationCall, GroupSpec, P2PTransfer, ParallelMesh, validate_manifests, validate_splits,
+    CommunicationCall, GroupSpec, P2PTransfer, ParallelLayout, as_parallel_topology,
+    validate_manifests, validate_splits,
 )
 from ..core.graph import Lane, TaskContext
 from ..core.layout import BucketLayoutPlan
@@ -19,10 +20,14 @@ from .communication_policy import CommunicationCapability, prepare_nccl_environm
 class ProcessGroups:
     """Own subgroup handles created in the SAME order on every world rank."""
 
-    def __init__(self, mesh: ParallelMesh, rank: int, handles: Mapping[str, Any], backend: str) -> None:
+    def __init__(self, mesh: ParallelLayout, rank: int, handles: Mapping[str, Any], backend: str) -> None:
+        # Keep the caller's legacy view available, while runtime routing uses
+        # one neutral, immutable registry and explicit pipeline paths.
         self.mesh = mesh
+        self.parallel = as_parallel_topology(mesh)
+        self.parallel.stage_of(rank)
         self.rank = rank
-        self.specs = {spec.name: spec for spec in mesh.groups()}
+        self.specs = {spec.name: spec for spec in self.parallel.groups()}
         self.handles = dict(handles)
         self.backend = backend
         self.cpu_layout: BucketLayoutPlan | None = None
@@ -36,7 +41,7 @@ class ProcessGroups:
 
     @classmethod
     def create(
-        cls, mesh: ParallelMesh, *, backend: str = "nccl", warmup: bool = True,
+        cls, mesh: ParallelLayout, *, backend: str = "nccl", warmup: bool = True,
         timeout: timedelta | None = None,
     ) -> ProcessGroups:
         """Caller initializes torch.distributed and binds the CUDA device first.
@@ -46,15 +51,16 @@ class ProcessGroups:
         """
         import torch.distributed as dist
 
+        parallel = as_parallel_topology(mesh)
         if not dist.is_initialized():
             raise RuntimeError("Initialize torch.distributed explicitly before creating groups")
-        if dist.get_world_size() != mesh.world_size:
+        if dist.get_world_size() != parallel.world_size:
             raise ValueError("Distributed world size does not match the mesh")
         rank = dist.get_rank()
         capability = (prepare_nccl_environment() if str(backend).lower() == "nccl" else
                       CommunicationCapability(False, "Concurrent CUDA queues require NCCL process groups"))
         handles: dict[str, Any] = {"world": dist.group.WORLD}
-        for spec in mesh.groups():
+        for spec in parallel.groups():
             if spec.name == "world":
                 continue
             kwargs: dict[str, Any] = {"ranks": list(spec.ranks), "backend": backend}
@@ -67,7 +73,7 @@ class ProcessGroups:
         if capability.supported:
             try:
                 nccl = all(str(dist.get_backend(handles[spec.name])).lower() == "nccl"
-                           for spec in mesh.groups() if rank in spec.ranks)
+                           for spec in parallel.groups() if rank in spec.ranks)
             except (AttributeError, RuntimeError, ValueError):
                 nccl = False
             if not nccl:
@@ -77,7 +83,7 @@ class ProcessGroups:
         instance._communication_handles = dict(handles)
         instance._communication_specs = dict(instance.specs)
         if warmup:
-            for spec in mesh.groups():
+            for spec in parallel.groups():
                 if rank in spec.ranks and spec.size > 1:
                     dist.barrier(group=handles[spec.name])
         return instance
@@ -98,7 +104,8 @@ class ProcessGroups:
         return capability
 
     def local(self, kind: str) -> GroupSpec:
-        return self.mesh.group_for_rank(kind, self.rank)
+        """Compatibility lookup; execution contracts reference explicit names."""
+        return self.parallel.group_for_rank(kind, self.rank)
 
     def resolve(self, name: str, *, cpu: bool = False) -> tuple[GroupSpec, Any]:
         if self._closed:
@@ -142,7 +149,7 @@ class ProcessGroups:
         # entering different subgroup creation sequences on different ranks.
         world = dist.new_group(ranks=list(self.specs["world"].ranks), backend="gloo")
         self.cpu_handles = {"world": world}
-        signatures: list[Any] = [None] * self.mesh.world_size
+        signatures: list[Any] = [None] * self.parallel.world_size
         dist.all_gather_object(signatures, layout.signature, group=world)
         if any(signature != signatures[0] for signature in signatures):
             raise ValueError("CPU hierarchy layouts differ across ranks")
@@ -193,9 +200,9 @@ class ProcessGroups:
 
         if str(dist.get_backend(control_group)).lower() != "gloo":
             raise ValueError("Preflight requires an explicit Gloo control group")
-        if dist.get_world_size(control_group) != self.mesh.world_size:
+        if dist.get_world_size(control_group) != self.parallel.world_size:
             raise ValueError("Control group must contain all world ranks")
-        gathered: list[Any] = [None] * self.mesh.world_size
+        gathered: list[Any] = [None] * self.parallel.world_size
         dist.all_gather_object(gathered, (self.rank, tuple(calls)), group=control_group)
         manifests = {rank: manifest for rank, manifest in gathered}
         validate_manifests(tuple(self.specs.values()), manifests)

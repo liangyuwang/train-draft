@@ -1,7 +1,7 @@
 """Deterministic communication identities for PP and host/device owner updates.
 
 Only metadata is used here. No tensor runtime, process group or clock is read.
-The planner expands the same logical PP graph for every data/expert lane, adds
+The planner expands the same logical PP graph for every explicit pipeline path, adds
 parameter replica collectives, then projects one topological order onto ranks.
 """
 from __future__ import annotations
@@ -12,7 +12,7 @@ import re
 from types import MappingProxyType
 from typing import Mapping, Protocol, Sequence
 
-from ..core.communication import CommunicationCall, ParallelMesh, validate_manifests
+from ..core.communication import CommunicationCall, ParallelLayout, as_parallel_topology, validate_manifests
 from ..core.parameters import ParameterPlacement
 from ..core.layout import BucketLayout, ParameterRegion
 from ..core.blocks import BlockPlan
@@ -50,7 +50,7 @@ class JointCommunicationPlan:
 
 
 def normalize_block_plans(
-    mesh: ParallelMesh, block_plans: Mapping[int, Sequence[BlockPlan]],
+    mesh: ParallelLayout, block_plans: Mapping[int, Sequence[BlockPlan]],
 ) -> Mapping[int, tuple[BlockPlan, ...]]:
     """Freeze the complete rank registry and match every declared participant.
 
@@ -58,6 +58,7 @@ def normalize_block_plans(
     blocks and rank-local resource demands may differ; actual phase protocols
     must match. The backward signature includes the activation replay policy.
     """
+    mesh = as_parallel_topology(mesh)
     if (not isinstance(block_plans, Mapping) or set(block_plans) != set(range(mesh.world_size))
             or any(isinstance(rank, bool) or not isinstance(rank, int) for rank in block_plans)):
         raise ValueError("Block plans must describe every global rank exactly once")
@@ -95,7 +96,7 @@ def normalize_block_plans(
 
 
 def plan_joint_communication(
-    mesh: ParallelMesh,
+    mesh: ParallelLayout,
     pipeline_plan: PipelinePlanMetadata,
     placements: Sequence[ParameterPlacement],
     *, microbatches: int,
@@ -135,6 +136,7 @@ def plan_joint_communication(
     Finite-only statistics reserve one FP32 MAX flag collective. The global
     bucket layout selects the same CPU/device statistics domain on every rank.
     """
+    mesh = as_parallel_topology(mesh)
     _integer(microbatches, "microbatches", positive=True)
     if any(not isinstance(value, bool) for value in (statistics, clipping, host_statistics)):
         raise TypeError("statistics, clipping and host_statistics must be bools")
@@ -152,7 +154,7 @@ def plan_joint_communication(
         if group is None or placement.owner_rank not in group.ranks:
             raise ValueError(f"Invalid replica group/owner for {placement.key}")
         if placement.stage >= mesh.pp_degree or any(
-            mesh.coordinates(rank)[1] != placement.stage for rank in group.ranks
+            mesh.stage_of(rank) != placement.stage for rank in group.ranks
         ):
             raise ValueError(f"Parameter {placement.key} spans pipeline stages")
 
@@ -201,21 +203,20 @@ def plan_joint_communication(
     dependencies: dict[str, tuple[str, ...]] = {}
     priority: dict[str, tuple[int, int]] = {}
     pp_nodes: dict[int, str] = {}
-    lanes = mesh.expert_dp_degree * mesh.ep_degree
+    path_count = mesh.pipeline_width
 
-    def lane_node(replica: int, local: int, node: str) -> str:
-        return f"pp/replica{replica}/local{local}/{node}"
+    def path_node(path_index: int, node: str) -> str:
+        return f"pp/path{path_index}/{node}"
 
-    for replica in range(mesh.expert_dp_degree):
-        for local in range(mesh.ep_degree):
-            for node, deps in logical.items():
-                full = lane_node(replica, local, node)
-                dependencies[full] = tuple(lane_node(replica, local, dep) for dep in deps)
-            for index, node in enumerate(transfer_names):
-                old_order = index * lanes + replica * mesh.ep_degree + local
-                full = lane_node(replica, local, node)
-                pp_nodes[old_order] = full
-                priority[full] = (0, old_order)
+    for path_index in range(path_count):
+        for node, deps in logical.items():
+            full = path_node(path_index, node)
+            dependencies[full] = tuple(path_node(path_index, dep) for dep in deps)
+        for index, node in enumerate(transfer_names):
+            old_order = index * path_count + path_index
+            full = path_node(path_index, node)
+            pp_nodes[old_order] = full
+            priority[full] = (0, old_order)
     seen_pp_orders = {call.order for calls in pipeline_plan.manifests.values() for call in calls}
     if seen_pp_orders != set(pp_nodes):
         raise ValueError("Pipeline transfer ordinals do not match its global logical graph")
@@ -224,10 +225,10 @@ def plan_joint_communication(
     block_contracts = {}
     if blocks is not None:
         for rank, plans in blocks.items():
-            replica, stage, local = mesh.coordinates(rank)
+            stage, path_index = mesh.stage_of(rank), mesh.path_index(rank)
             for microbatch in range(microbatches):
                 for phase in ("forward", "backward"):
-                    stage_node = lane_node(replica, local, f"pipeline.stage{stage}.mb{microbatch}.{phase}")
+                    stage_node = path_node(path_index, f"pipeline.stage{stage}.mb{microbatch}.{phase}")
                     previous = dependencies[stage_node]
                     sequence = plans if phase == "forward" else tuple(reversed(plans))
                     for plan in sequence:
@@ -247,9 +248,9 @@ def plan_joint_communication(
                     dependencies[stage_node] = previous
 
     def last_backward(rank: int) -> str:
-        replica, stage, local = mesh.coordinates(rank)
+        stage, path_index = mesh.stage_of(rank), mesh.path_index(rank)
         logical_id = f"pipeline.stage{stage}.mb{microbatches - 1}.backward"
-        node = lane_node(replica, local, logical_id)
+        node = path_node(path_index, logical_id)
         if node not in dependencies:
             raise ValueError("Pipeline microbatch count does not match its logical graph")
         return node

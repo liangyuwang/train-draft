@@ -40,12 +40,181 @@ class GroupSpec:
 
 
 @dataclass(frozen=True)
+class GroupRegistry:
+    """Algorithm-neutral, globally agreed process-group declarations.
+
+    Group names identify distinct communication contexts, even when their
+    participants are identical. ``kind`` is descriptive metadata; the runtime
+    does not infer a module algorithm or parameter replication from it.
+    Creation order is canonical: WORLD first, then group names. Rank order
+    within each communicator is ascending global-rank order.
+    """
+
+    world_size: int
+    groups: tuple[GroupSpec, ...] = ()
+
+    def __post_init__(self) -> None:
+        _rank_value(self.world_size, "world_size")
+        if self.world_size < 1:
+            raise ValueError("world_size must be positive")
+        if isinstance(self.groups, (str, bytes)):
+            raise TypeError("groups must contain GroupSpec values")
+        groups = tuple(self.groups)
+        if any(not isinstance(group, GroupSpec) for group in groups):
+            raise TypeError("groups must contain GroupSpec values")
+        if len({group.name for group in groups}) != len(groups):
+            raise ValueError("Group names must be unique")
+        for group in groups:
+            if any(rank >= self.world_size for rank in group.ranks):
+                raise ValueError("Group contains a rank outside the world")
+            if group.ranks != tuple(sorted(group.ranks)):
+                raise ValueError("Group ranks must be in ascending global-rank order")
+        world = next((group for group in groups if group.name == "world"), None)
+        if world is None:
+            groups += (GroupSpec("world", "world", tuple(range(self.world_size))),)
+        elif world.ranks != tuple(range(self.world_size)):
+            raise ValueError("The world group must contain every global rank")
+        object.__setattr__(self, "groups", tuple(sorted(groups, key=lambda group: (group.name != "world", group.name))))
+
+    def resolve(self, name: str) -> GroupSpec:
+        for group in self.groups:
+            if group.name == name:
+                return group
+        raise KeyError(f"Unknown process group {name!r}")
+
+
+@dataclass(frozen=True)
+class PipelinePath:
+    """One rank per stage, in execution order, with an explicit communicator.
+
+    Paths preserve the current one-to-one PP boundary protocol. They do not
+    redistribute tensors or describe module-internal parallelism. A singleton
+    path needs no PP communicator; longer paths name a registered group.
+    """
+
+    ranks: tuple[int, ...]
+    group: str | None = None
+
+    def __post_init__(self) -> None:
+        if isinstance(self.ranks, (str, bytes)):
+            raise TypeError("Pipeline path ranks must be a sequence")
+        ranks = tuple(self.ranks)
+        if not ranks:
+            raise ValueError("Pipeline paths cannot be empty")
+        for rank in ranks:
+            _rank_value(rank)
+        if len(set(ranks)) != len(ranks):
+            raise ValueError("Pipeline path ranks must be unique")
+        if self.group is not None and (not isinstance(self.group, str) or not self.group.strip()):
+            raise ValueError("Pipeline communicator must be a nonempty group name")
+        if len(ranks) > 1 and self.group is None:
+            raise ValueError("Multi-stage pipeline paths require a communicator group")
+        object.__setattr__(self, "ranks", ranks)
+
+
+@dataclass(frozen=True)
+class ParallelTopology:
+    """Independent group registry, PP paths and optional physical placement.
+
+    Module participation is declared by each block's phase contract; parameter
+    replication by each ParameterPlacement. Neither is inferred from a rank's
+    pipeline path, a group label, or physical host placement. Paths currently
+    cover every rank exactly once and have the same stage count. Different
+    boundary distributions require an explicit adapter protocol, not an
+    implicit conversion by this topology.
+    """
+
+    registry: GroupRegistry
+    pipeline_paths: tuple[PipelinePath, ...] = ()
+    topology: ResourceTopology | None = None
+    _locations: tuple[tuple[int, int], ...] = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.registry, GroupRegistry):
+            raise TypeError("registry must be a GroupRegistry")
+        if isinstance(self.pipeline_paths, (str, bytes)):
+            raise TypeError("pipeline_paths must contain PipelinePath values")
+        paths = tuple(self.pipeline_paths)
+        if any(not isinstance(path, PipelinePath) for path in paths):
+            raise TypeError("pipeline_paths must contain PipelinePath values")
+        if not paths:
+            paths = tuple(PipelinePath((rank,)) for rank in range(self.world_size))
+        if len({len(path.ranks) for path in paths}) != 1:
+            raise ValueError("Pipeline paths must have the same number of stages")
+        ranks = tuple(rank for path in paths for rank in path.ranks)
+        if len(ranks) != self.world_size or set(ranks) != set(range(self.world_size)):
+            raise ValueError("Pipeline paths must cover every global rank exactly once")
+        locations = [None] * self.world_size
+        for index, path in enumerate(paths):
+            if path.group is not None:
+                try:
+                    group = self.registry.resolve(path.group)
+                except KeyError as error:
+                    raise ValueError("Pipeline communicator is not registered") from error
+                if group.ranks != tuple(sorted(path.ranks)):
+                    raise ValueError("Pipeline communicator members must match its path")
+            for stage, rank in enumerate(path.ranks):
+                locations[rank] = (index, stage)
+        object.__setattr__(self, "pipeline_paths", paths)
+        object.__setattr__(self, "_locations", tuple(locations))
+        if self.topology is not None:
+            if not isinstance(self.topology, ResourceTopology):
+                raise TypeError("topology must be a ResourceTopology")
+            if self.topology.ranks != tuple(range(self.world_size)):
+                raise ValueError("Resource topology must cover exactly the declared ranks")
+
+    @property
+    def world_size(self) -> int:
+        return self.registry.world_size
+
+    @property
+    def pp_degree(self) -> int:
+        return len(self.pipeline_paths[0].ranks)
+
+    @property
+    def pipeline_width(self) -> int:
+        return len(self.pipeline_paths)
+
+    @property
+    def rank_hosts(self) -> Mapping[int, int]:
+        return {} if self.topology is None else self.topology.rank_hosts
+
+    def groups(self) -> tuple[GroupSpec, ...]:
+        return self.registry.groups
+
+    def _location(self, rank: int) -> tuple[int, int]:
+        _rank_value(rank)
+        if rank >= self.world_size:
+            raise ValueError("Rank outside topology")
+        return self._locations[rank]
+
+    def stage_of(self, rank: int) -> int:
+        return self._location(rank)[1]
+
+    def path_index(self, rank: int) -> int:
+        return self._location(rank)[0]
+
+    def path_for_rank(self, rank: int) -> PipelinePath:
+        return self.pipeline_paths[self.path_index(rank)]
+
+    def group_for_rank(self, kind: str, rank: int) -> GroupSpec:
+        """Convenience lookup only; plans reference explicit group names."""
+        self._location(rank)
+        matches = [group for group in self.groups() if group.kind == kind and rank in group.ranks]
+        if len(matches) != 1:
+            raise ValueError(f"Expected one {kind!r} group for rank {rank}")
+        return matches[0]
+
+
+@dataclass(frozen=True)
 class ParallelMesh:
-    """Logical (expert replica, pipeline stage, expert lane) coordinates.
+    """Compatibility constructor for the original EP/DP/PP logical layout.
 
     The legacy nodes/gpus_per_node constructor supplies the old logical shape
     and its contiguous physical-host topology. Explicit logical construction
     never infers memory sharing or host placement from a parallelism axis.
+    ``to_topology`` lowers this preset into neutral groups and explicit paths;
+    training policies consume those relationships without interpreting EP.
     """
 
     nodes: int | None = None
@@ -59,6 +228,7 @@ class ParallelMesh:
     topology: ResourceTopology | None = field(default=None, kw_only=True)
     _shape: tuple[int, int, int] = field(init=False, repr=False, compare=False)
     _coordinates: tuple[tuple[int, int, int], ...] = field(init=False, repr=False, compare=False)
+    _parallel: ParallelTopology = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         _rank_value(self.pp_degree, "pp_degree")
@@ -134,6 +304,9 @@ class ParallelMesh:
         names = [group.name for group in self.groups()]
         if len(names) != len(set(names)):
             raise ValueError("Group names must be unique, including built-in groups")
+        object.__setattr__(self, "_parallel", ParallelTopology(
+            GroupRegistry(self.world_size, self.groups()), self._build_pipeline_paths(), self.topology,
+        ))
 
     @classmethod
     def from_logical_shape(
@@ -191,6 +364,34 @@ class ParallelMesh:
             raise ValueError("Rank outside mesh")
         return self._coordinates[rank]
 
+    def _build_pipeline_paths(self) -> tuple[PipelinePath, ...]:
+        return tuple(PipelinePath(
+            tuple(self.rank(replica, stage, lane) for stage in range(self.pp_degree)),
+            f"pp/{replica}/{lane}",
+        ) for replica in range(self.expert_dp_degree) for lane in range(self.ep_degree))
+
+    @property
+    def pipeline_paths(self) -> tuple[PipelinePath, ...]:
+        return self._parallel.pipeline_paths
+
+    @property
+    def pipeline_width(self) -> int:
+        return self.expert_dp_degree * self.ep_degree
+
+    def stage_of(self, rank: int) -> int:
+        return self.coordinates(rank)[1]
+
+    def path_index(self, rank: int) -> int:
+        replica, _, lane = self.coordinates(rank)
+        return replica * self.ep_degree + lane
+
+    def path_for_rank(self, rank: int) -> PipelinePath:
+        return self.pipeline_paths[self.path_index(rank)]
+
+    def to_topology(self) -> ParallelTopology:
+        """Preserve paths, members and names while canonicalizing group order."""
+        return self._parallel
+
     def groups(self) -> tuple[GroupSpec, ...]:
         result = [GroupSpec("world", "world", tuple(range(self.world_size)))]
         for replica in range(self.expert_dp_degree):
@@ -226,6 +427,18 @@ class ParallelMesh:
         if len(matches) != 1:
             raise ValueError(f"Expected one {kind!r} group for rank {rank}")
         return matches[0]
+
+
+ParallelLayout = ParallelMesh | ParallelTopology
+
+
+def as_parallel_topology(layout: ParallelLayout) -> ParallelTopology:
+    """Normalize compatibility presets once at an application boundary."""
+    if isinstance(layout, ParallelTopology):
+        return layout
+    if isinstance(layout, ParallelMesh):
+        return layout.to_topology()
+    raise TypeError("layout must be a ParallelTopology or ParallelMesh")
 
 
 @dataclass(frozen=True)

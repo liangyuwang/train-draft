@@ -18,7 +18,10 @@ def _queue_worker(rank, rendezvous):
     import torch.distributed as dist
 
     from tierweave.compiler import certify_rank_graph, describe_rank_graph
-    from tierweave.core import CommunicationCall, GroupSpec, Lane, ParallelMesh, SchedulingPolicy, Task, TaskGraph
+    from tierweave.core import (
+        CommunicationCall, GroupRegistry, GroupSpec, Lane, ParallelTopology,
+        SchedulingPolicy, Task, TaskGraph,
+    )
     from tierweave.runtime import Communicator, Executor, ProcessGroups, TorchBackend, prepare_nccl_environment
 
     torch.cuda.set_device(rank)
@@ -27,9 +30,9 @@ def _queue_worker(rank, rendezvous):
         raise AssertionError(capability.reason)
     dist.init_process_group("nccl", init_method=rendezvous, rank=rank, world_size=2,
                             timeout=timedelta(seconds=30))
-    mesh = ParallelMesh(1, 2, extra_groups=(
+    mesh = ParallelTopology(GroupRegistry(2, (
         GroupSpec("left", "custom", (0, 1)), GroupSpec("right", "custom", (0, 1)),
-    ))
+    )))
     groups, control = None, None
     try:
         groups = ProcessGroups.create(mesh, timeout=timedelta(seconds=30))

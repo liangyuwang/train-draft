@@ -239,14 +239,15 @@ it aliases injected weights, so recycling a weight slot cannot corrupt it.
 
 ## Extension and recovery boundaries
 
-`ParallelMesh(extra_groups=(GroupSpec(name, kind, ranks), ...))` registers arbitrary
-named groups in deterministic order. Existing communication declarations and
-fused-operation contracts refer to those names. Module code supplies semantics,
+`ParallelTopology(GroupRegistry(world_size, groups), pipeline_paths=...)`
+registers arbitrary named groups independently of explicit PP paths.
+`ParallelMesh(extra_groups=...)` remains a compatibility entry point. Existing
+communication declarations and fused-operation contracts refer to those names. Module code supplies semantics,
 shapes, dependencies and completion; the framework does not infer TP, CP, SP,
 MoE routing or activation layout from a group label. Parameter replica groups
 and module-internal operation groups can be different. This change implements
 no module-internal parallel algorithm or general activation allocator.
-Extra group members must be listed in ascending global-rank order, matching the
+Group members must be listed in ascending global-rank order, matching the
 supported `new_group` creation path and split-vector indexing. PyTorch's
 [process-group documentation](https://docs.pytorch.org/docs/stable/distributed.html#torch.distributed.new_group)
 describes its default rank sorting; this implementation does not depend on the

@@ -16,19 +16,21 @@ class ParameterPlacement:
     """Globally agreed identity, stage, actual replica group and optimizer owner.
 
     Every rank receives the entire registry, including parameters absent from
-    its local store. ``shape`` describes the complete local optimization unit;
-    it is never implicitly split by a communication bucket. Distinct tensor or
-    expert shards have different keys. All ranks in ``group`` hold copies of
-    the SAME unit, including the same logical slice, not merely equal shapes.
-    A module's TP/CP/SP communication group is not necessarily this replica group.
+    its local store. ``shape`` describes one complete registered parameter;
+    placement, buckets, owner assignment and offload never split it. Different
+    experts have different keys. All ranks in ``group`` hold copies of the SAME
+    parameter, not merely tensors of equal shape. A module's EP/TP/CP/SP
+    participation group is independent of this parameter replica group.
     Shared aliases and replicated copies use one key within one stage, with one
     owner for updates and global-gradient-norm accounting. Registering duplicate
     copies as separate keys does not deduplicate their gradients or norm terms.
 
-    Global tensor shape, slice identity and gradient multiplicity are adapter
-    obligations; this metadata does not infer or validate them. Optimizers must
-    support the chosen unit: local row/column shards do not preserve full-matrix
-    Muon semantics merely because their shapes remain two-dimensional.
+    The adapter supplies the complete logical optimization unit and declares
+    gradient contributions exactly once. This metadata cannot inspect whether
+    an external adapter already sliced a tensor before registration. In
+    particular, Muon requires complete matrices (or batches of them); module
+    participation and replica-group mapping never change that arithmetic or
+    provide a distributed optimizer for externally split matrices.
     """
 
     key: str

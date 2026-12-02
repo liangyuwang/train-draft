@@ -10,7 +10,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 from ..core.blocks import BlockPlan, Invocation
 from ..core.fused import SchedulingPolicy
-from ..core.communication import CommunicationCall
+from ..core.communication import CommunicationCall, ParallelLayout, as_parallel_topology
 from ..runtime.distributed import Communicator
 from ..core.graph import Lane, Task, TaskContext, TaskGraph
 from ..runtime.executor import Executor, ExecutionResult
@@ -242,7 +242,10 @@ class TrainingEngine:
         if scheduling is not None and not isinstance(scheduling, SchedulingPolicy):
             raise TypeError("scheduling must be a SchedulingPolicy")
         self.scheduling = scheduling
-        mesh = None if communicator is None else getattr(communicator.groups, "mesh", None)
+        mesh = (None if communicator is None else getattr(communicator.groups, "parallel",
+                                                         getattr(communicator.groups, "mesh", None)))
+        if isinstance(mesh, ParallelLayout):
+            mesh = as_parallel_topology(mesh)
         self._mesh = mesh
         if block_plans is not None and mesh is None:
             raise ValueError("Block communication plans require an explicit communicator mesh")
@@ -301,8 +304,8 @@ class TrainingEngine:
                 parameter_order = tuple(spec.key for spec in pipeline.parameters)
             if parameter_groups is None:
                 parameter_groups = {spec.key: spec.group for spec in pipeline.parameters if spec.key in store.entries}
-        elif communicator is not None and getattr(communicator.groups, "mesh", None) is not None:
-            if communicator.groups.mesh.pp_degree != 1:
+        elif communicator is not None and mesh is not None:
+            if mesh.pp_degree != 1:
                 raise ValueError("A multi-stage mesh requires PipelineConfig for integrated scheduling")
         self.parameter_groups = MappingProxyType(dict(parameter_groups or {}))
         if communicator is not None and parameter_order is None:
@@ -362,14 +365,14 @@ class TrainingEngine:
             self._validate_precision_boundaries(self.invocations)
         if self.layout_plan is not None:
             layout_groups = {group.name: group for group in self.layout_plan.groups}
-            mesh = None if communicator is None else getattr(communicator.groups, "mesh", None)
+            mesh = self._mesh
             if mesh is not None:
                 if any(rank in mesh.rank_hosts and mesh.rank_hosts[rank] != host
                        for rank, host in self.layout_plan.rank_hosts.items()):
                     raise ValueError("Bucket layout and mesh disagree on physical host placement")
                 for bucket in self.layout_plan.buckets:
                     if (bucket.stage >= mesh.pp_degree or any(
-                            mesh.coordinates(rank)[1] != bucket.stage
+                            mesh.stage_of(rank) != bucket.stage
                             for rank in layout_groups[bucket.group].ranks)):
                         raise ValueError("Bucket layout stage differs from the communicator mesh")
             for bucket in self.buckets:
@@ -438,7 +441,8 @@ class TrainingEngine:
                 tuple(self.parameter_groups.items()), self.keys, self.retained_keys,
                 tuple(sorted(getattr(self.executor, "capacities", {}).items())),
                 getattr(self.executor, "max_in_flight", None),
-                id(groups), getattr(groups, "mesh", None), getattr(groups, "rank", None),
+                id(groups), getattr(groups, "mesh", None), getattr(groups, "parallel", None),
+                self._mesh, getattr(groups, "rank", None),
                 id(self.store), id(self.communicator), id(self.executor))
 
     def register_phase(
@@ -539,8 +543,8 @@ class TrainingEngine:
             raise ValueError("microbatches must be a positive integer")
         live = 1
         if self.pipeline is not None:
-            mesh = self.communicator.groups.mesh
-            stage = mesh.coordinates(self.store.rank)[1]
+            mesh = self._mesh
+            stage = mesh.stage_of(self.store.rank)
             live = make_1f1b_schedule(mesh.pp_degree, microbatches).max_live_microbatches(stage)
         weights = sum(self.store.entries[key].backing.numel() * self.store.entries[key].backing.element_size()
                       for key in self.retained_keys)
@@ -566,8 +570,8 @@ class TrainingEngine:
 
     def _validate_pipeline_registry(self) -> None:
         assert self.pipeline is not None and self.communicator is not None
-        mesh = self.communicator.groups.mesh
-        _, stage, _ = mesh.coordinates(self.store.rank)
+        mesh = self._mesh
+        stage = mesh.stage_of(self.store.rank)
         if len(self.pipeline.boundaries) != mesh.pp_degree - 1:
             raise ValueError("Boundary count must equal PP degree minus one")
         groups = {spec.name: spec for spec in mesh.groups()}
@@ -576,7 +580,7 @@ class TrainingEngine:
             group = groups.get(placement.group)
             if group is None or placement.owner_rank not in group.ranks:
                 raise ValueError(f"Invalid replica group or owner for {placement.key}")
-            if placement.stage >= mesh.pp_degree or any(mesh.coordinates(rank)[1] != placement.stage for rank in group.ranks):
+            if placement.stage >= mesh.pp_degree or any(mesh.stage_of(rank) != placement.stage for rank in group.ranks):
                 raise ValueError(f"Parameter {placement.key} spans pipeline stages")
             if self.store.rank not in group.ranks:
                 continue
@@ -597,7 +601,7 @@ class TrainingEngine:
         """Match declared endpoint dtypes to the functional stage's PP wires."""
         if self.pipeline is None:
             return
-        stage = self.communicator.groups.mesh.coordinates(self.store.rank)[1]
+        stage = self._mesh.stage_of(self.store.rank)
 
         def check(call: Invocation, phase: str, port_kind: str, port: str, expected: str) -> None:
             adapter = call.precision.adapter
@@ -661,8 +665,8 @@ class TrainingEngine:
         stage = 0
         stages = 1
         if self.pipeline is not None:
-            mesh = self.communicator.groups.mesh
-            _, stage, _ = mesh.coordinates(self.store.rank)
+            mesh = self._mesh
+            stage = mesh.stage_of(self.store.rank)
             stages = mesh.pp_degree
         if stage == stages - 1 and not callable(loss_fn):
             raise ValueError("The last stage requires loss_fn")
@@ -704,8 +708,7 @@ class TrainingEngine:
         )
         pipeline_plan = None
         joint_plan = None
-        distributed_mesh = (None if self.communicator is None
-                            else getattr(self.communicator.groups, "mesh", None))
+        distributed_mesh = self._mesh
         certificate: tuple[Any, ...] = (() if self.layout_plan is None and distributed_mesh is None else (
             distributed_mesh, None if self.layout_plan is None else self.layout_plan.signature,
             self.parameter_order, len(batches),
@@ -729,7 +732,7 @@ class TrainingEngine:
                 input_ready = lowerer.first_forward_ids[microbatch]
             communication_orders = None
         else:
-            mesh = self.communicator.groups.mesh
+            mesh = self._mesh
             builder = PipelineGraphBuilder(
                 mesh, self.store.rank, self.pipeline.boundaries, self.communicator,
                 gradient_boundaries=self.pipeline.gradient_boundaries,

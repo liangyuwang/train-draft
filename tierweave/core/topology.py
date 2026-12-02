@@ -1,6 +1,6 @@
 """Physical placement, CPU sharing domains and declared transfer paths.
 
-Logical parallel coordinates live in ParallelMesh. These descriptors contain
+Logical groups and pipeline paths live in ParallelTopology. These descriptors contain
 no runtime handles, hardware probes, allocation or implicit task migration.
 """
 from __future__ import annotations
