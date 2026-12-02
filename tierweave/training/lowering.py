@@ -213,30 +213,6 @@ class _ChunkLowerer:
         return (self.rank_context.retirement_ids if self._chunk_stage is None
                 else self._local_retirement_ids)
 
-    def bind_communication(
-        self, graph: TaskGraph, orders: Mapping[tuple[int, int, str, str], int],
-    ) -> tuple[CommunicationCall, ...]:
-        """Attach globally planned contracts after PP has lowered its own tasks.
-
-        The unbound graph is only an intermediate compiler result. Fused phases
-        remain whole actions; a backward contract includes any replay it does.
-        """
-        calls = []
-        for call in self.invocations:
-            for phase in ("forward", "backward"):
-                contract = call.plan.contract(phase)
-                if contract is None:
-                    continue
-                resources = getattr(call.communication, f"{phase}_resources")
-                for microbatch in range(self.rank_context.microbatches):
-                    order = orders[self.store.rank, microbatch, call.id, phase]
-                    task_id = self.rank_context.phase_tasks[microbatch, call.id, phase]
-                    graph.tasks[task_id] = replace(graph.tasks[task_id], fused=contract,
-                                                  resources=resources, communication_order=order)
-                    calls.append(CommunicationCall(order, contract.group, "fused", (), "fused", fused=contract))
-        graph.fused_certificate = None
-        return tuple(sorted(calls, key=lambda call: call.order))
-
     def _add(
         self, name: str, lane: Lane, action: Callable[[TaskContext], Any],
         dependencies: Sequence[str] = (), *, priority: int = 0, seconds: float = 0,
@@ -246,8 +222,6 @@ class _ChunkLowerer:
                                      seconds=seconds, prefix=self.prefix, public=public)
 
     def _check_graph(self, graph: TaskGraph) -> None:
-        if getattr(self, "chunk_lowerers", None):
-            raise ValueError("Lower virtual pipeline operations through chunk_lowerers")
         if not self._setup_complete or graph is not self.graph:
             raise ValueError("A stage lowerer belongs to exactly one task graph")
 
@@ -255,7 +229,7 @@ class _ChunkLowerer:
         return self.rank_context.version_for(ctx)
 
     def setup(self, graph: TaskGraph) -> None:
-        if self._setup_complete or (getattr(self, "chunk_lowerers", None) and self.graph is not None):
+        if self._setup_complete:
             raise RuntimeError("A stage lowerer cannot be compiled twice")
         self.rank_context.setup(graph)
         self._setup_complete = True
@@ -510,13 +484,13 @@ class _ChunkLowerer:
         return retired
 
 
-class FunctionalStageLowerer(_ChunkLowerer):
-    """Compile functional blocks with one rank-wide resource context.
+class FunctionalStageLowerer:
+    """Coordinate chunk compilers over one rank-wide resource context.
 
-    Ordinary PP exposes the single local chunk directly. For VPP, ``chunks``
-    partitions the flat invocation list and ``chunk_lowerers`` exposes views
-    with independent records over the same context. The parent retains the
-    aggregate update dependencies and binds all module protocols once.
+    Ordinary PP delegates the stage-lowering API to one owned chunk. For VPP,
+    ``chunks`` partitions the flat invocation list and ``chunk_lowerers`` exposes
+    the individual compilers. Only chunks own autograd records; this coordinator
+    exposes aggregate update dependencies and binds module protocols once.
     """
 
     def __init__(
@@ -536,7 +510,7 @@ class FunctionalStageLowerer(_ChunkLowerer):
         if not isinstance(dynamic_step, bool):
             raise TypeError("dynamic_step must be a bool")
         prefix = prefix or f"step{version}"
-        context = RankLoweringContext(
+        self.rank_context = RankLoweringContext(
             store=store, microbatches=len(batches), batches=() if dynamic_step else tuple(batches),
             version=version, prefix=prefix, prefetch_depth=prefetch_depth,
             grad_transfer_window=grad_transfer_window, retained_keys=tuple(dict.fromkeys(retained_keys)),
@@ -544,9 +518,15 @@ class FunctionalStageLowerer(_ChunkLowerer):
             capture_external_stream=capture_external_stream, dynamic_step=dynamic_step,
             expected_retirements=len(batches),
         )
-        super().__init__(context, invocations, prefix=prefix, has_loss=loss_fn is not None)
+        self.invocations = tuple(invocations)
+        self.prefix = prefix
+        self.has_loss = loss_fn is not None
+        self._ordinary_chunk: _ChunkLowerer | None = None
         self.chunk_lowerers: Mapping[int, _ChunkLowerer] = MappingProxyType({})
-        if chunks is not None:
+        if chunks is None:
+            self._ordinary_chunk = _ChunkLowerer(self.rank_context, self.invocations,
+                                                 prefix=prefix, has_loss=self.has_loss)
+        else:
             self._configure_chunks(chunks)
 
     def _configure_chunks(self, chunks: Mapping[int, Sequence[Invocation]]) -> None:
@@ -575,9 +555,107 @@ class FunctionalStageLowerer(_ChunkLowerer):
         self.rank_context.expected_retirements = self.rank_context.microbatches * len(ordered)
 
     @property
+    def store(self) -> ParameterStore:
+        return self.rank_context.store
+
+    @property
+    def graph(self) -> TaskGraph | None:
+        return self.rank_context.graph
+
+    @property
+    def begin_id(self) -> str:
+        return self.rank_context.begin_id
+
+    @property
+    def last_backward(self) -> dict[str, str]:
+        return self.rank_context.last_backward
+
+    @property
+    def reader_releases(self) -> dict[str, list[str]]:
+        return self.rank_context.reader_releases
+
+    @property
+    def retained_reader_releases(self) -> list[str]:
+        return self.rank_context.retained_reader_releases
+
+    @property
+    def cleanup(self) -> list[str]:
+        return self.rank_context.cleanup
+
+    @property
+    def loss_copies(self) -> list[str]:
+        return self.rank_context.loss_copies
+
+    @property
+    def retirement_ids(self) -> dict[int | tuple[int, int], str]:
+        return self.rank_context.retirement_ids
+
+    @property
     def batches(self) -> tuple[Any, ...]:
         return self.rank_context.batches
 
     @property
     def loss_fn(self) -> Callable[[Any, Any], Any] | None:
         return self.rank_context.loss_fn
+
+    def _single_chunk(self) -> _ChunkLowerer:
+        if self._ordinary_chunk is None:
+            raise ValueError("Lower virtual pipeline operations through chunk_lowerers")
+        return self._ordinary_chunk
+
+    @property
+    def first_forward_ids(self) -> Mapping[int, str]:
+        # The rank facade has no single first-forward map in VPP mode. Preserve
+        # the ordinary API while chunk callers use their own maps.
+        return (self._ordinary_chunk.first_forward_ids if self._ordinary_chunk is not None
+                else MappingProxyType({}))
+
+    def setup(self, graph: TaskGraph) -> None:
+        if self._ordinary_chunk is not None:
+            self._ordinary_chunk.setup(graph)
+        else:
+            if self.graph is not None:
+                raise RuntimeError("A stage lowerer cannot be compiled twice")
+            self.rank_context.setup(graph)
+
+    def input(self, graph: TaskGraph, task_id: str, microbatch: int, dependencies: Sequence[str]) -> None:
+        self._single_chunk().input(graph, task_id, microbatch, dependencies)
+
+    def forward(
+        self, graph: TaskGraph, task_id: str, microbatch: int, input_id: str,
+        dependencies: Sequence[str],
+    ) -> None:
+        self._single_chunk().forward(graph, task_id, microbatch, input_id, dependencies)
+
+    def loss_gradient(self, graph: TaskGraph, task_id: str, microbatch: int, output_id: str) -> None:
+        self._single_chunk().loss_gradient(graph, task_id, microbatch, output_id)
+
+    def backward(
+        self, graph: TaskGraph, task_id: str, microbatch: int, gradient_id: str,
+        dependencies: Sequence[str],
+    ) -> str:
+        return self._single_chunk().backward(graph, task_id, microbatch, gradient_id, dependencies)
+
+    def bind_communication(
+        self, graph: TaskGraph, orders: Mapping[tuple[int, int, str, str], int],
+    ) -> tuple[CommunicationCall, ...]:
+        """Bind globally ordered module contracts across all owned chunks.
+
+        The unbound graph is only an intermediate compiler result. Fused phases
+        remain whole actions; a backward contract includes any replay it does.
+        """
+        calls = []
+        for call in self.invocations:
+            for phase in ("forward", "backward"):
+                contract = call.plan.contract(phase)
+                if contract is None:
+                    continue
+                resources = getattr(call.communication, f"{phase}_resources")
+                for microbatch in range(self.rank_context.microbatches):
+                    order = orders[self.store.rank, microbatch, call.id, phase]
+                    task_id = self.rank_context.phase_tasks[microbatch, call.id, phase]
+                    graph.tasks[task_id] = replace(graph.tasks[task_id], fused=contract,
+                                                  resources=resources, communication_order=order)
+                    calls.append(CommunicationCall(order, contract.group, "fused", (), "fused", fused=contract))
+        graph.fused_certificate = None
+        return tuple(sorted(calls, key=lambda call: call.order))

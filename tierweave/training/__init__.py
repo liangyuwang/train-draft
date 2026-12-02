@@ -1,14 +1,13 @@
 """Training orchestration, state, optimization and synchronous pipeline policies."""
 
-from .engine import (
+from .contracts import (
     CompiledStep,
     EngineConfig,
     Microbatch,
     PipelineConfig,
     StepResult,
-    TrainingEngine,
-    suggested_parameter_order,
 )
+from .engine import TrainingEngine, suggested_parameter_order
 from .state import (
     ParameterSpec,
     ParameterStore,

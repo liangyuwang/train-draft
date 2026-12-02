@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import itertools
 import math
+from dataclasses import replace
 import unittest
 
 from tierweave.planning import (
@@ -56,6 +57,40 @@ class PipelineScheduleTests(unittest.TestCase):
 
 
 class PlacementTests(unittest.TestCase):
+    def test_mixed_dtype_windows_need_separate_capacity(self) -> None:
+        parameters = [ParameterProfile("fp32", 100, 0),
+                      ParameterProfile("bf16", 100, 0, weight_dtype="bfloat16")]
+        calls = [InvocationProfile("first", ("fp32",), 1, 2),
+                 InvocationProfile("second", ("bf16",), 1, 2)]
+        config = PlacementConfig((400,), 2, residency={key.id: "streamed" for key in parameters},
+                                 streaming_slots=2, bandwidth=BandwidthProfile(h2d_bytes_per_second=100))
+        stage = partition_pipeline(parameters, calls, config, schedule_factory=make_1f1b_schedule).stages[0]
+        self.assertEqual(stage.streaming_buffer_bytes, 400)
+        with self.assertRaises(InfeasiblePlacementError):
+            partition_pipeline(parameters, calls, replace(config, stage_memory_bytes=(399,)),
+                               schedule_factory=make_1f1b_schedule)
+
+    def test_packed_optimizer_workspace_counts_all_unique_parameters(self) -> None:
+        parameters = [ParameterProfile("a", 0, 0, optimizer_workspace_bytes=100),
+                      ParameterProfile("b", 0, 0, optimizer_workspace_bytes=200)]
+        calls = [InvocationProfile("first", ("a", "b"), 1, 2),
+                 InvocationProfile("shared_again", ("a",), 1, 2)]
+        config = PlacementConfig((600,), 2, optimizer_slots=2)
+        stage = partition_pipeline(parameters, calls, config, schedule_factory=make_1f1b_schedule).stages[0]
+        self.assertEqual(stage.workspace_bytes, 600)
+        with self.assertRaises(InfeasiblePlacementError):
+            partition_pipeline(parameters, calls, replace(config, stage_memory_bytes=(599,)),
+                               schedule_factory=make_1f1b_schedule)
+
+    def test_cpu_backing_includes_resident_and_streamed_weights_once(self) -> None:
+        parameters = [ParameterProfile("resident", 100, 0), ParameterProfile("streamed", 200, 0)]
+        calls = [InvocationProfile("first", ("resident", "streamed"), 1, 2),
+                 InvocationProfile("shared_again", ("resident",), 1, 2)]
+        config = PlacementConfig((1000,), 2, residency={"streamed": "streamed"},
+                                 bandwidth=BandwidthProfile(h2d_bytes_per_second=100))
+        stage = partition_pipeline(parameters, calls, config, schedule_factory=make_1f1b_schedule).stages[0]
+        self.assertEqual(stage.cpu_weight_backing_bytes, 300)
+
     def test_uneven_work_is_not_partitioned_by_layer_count(self) -> None:
         parameters, invocations = model([1, 1, 1, 9])
         plan = partition_pipeline(parameters, invocations,

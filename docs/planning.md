@@ -2,7 +2,12 @@
 
 `tierweave.planning` provides the public placement and owner-assignment
 API; placement lives in `planning/placement.py`, and bucket/storage planning in
-`planning/buckets.py`. It separates
+`planning/buckets.py`. Shared profile contracts live in `planning/profiles.py`;
+`planning/cost_model.py` supplies typed segment summaries, affinity validation,
+transfer costs and shared-window accounting to both ordinary PP and VPP.
+The planners retain their own search policy and schedule-liveness aggregation.
+Existing profile imports from `tierweave.planning` and `planning.placement`
+remain valid. The model separates
 unique parameter storage from execution invocations. There are no built-in
 assumptions about layer count, model size, expert count, or a named model family.
 
@@ -17,8 +22,8 @@ the weight storage multiple times.
 `ParameterProfile` records:
 
 - Compute weight and accumulated gradient bytes.
-- Compute-weight storage dtype (`weight_dtype`, default `float32`), used by the
-  virtual planner to budget independent typed transfer-slot families.
+- Compute-weight storage dtype (`weight_dtype`, default `float32`), used by both
+  planners to budget independent typed transfer-slot families.
 - Persistent CPU optimizer state bytes, including the master weight when used.
 - Measured optimization time and temporary GPU optimizer workspace bytes.
 
@@ -88,12 +93,16 @@ unique resident weights
 + fixed workspace reserve
 ```
 
-Streamed weight windows are conservatively bounded by the largest invocation's
-uncached streamed working set times `streaming_slots`. Streamed keys used by
+Streamed weight windows reserve the largest invocation's uncached working set
+**per dtype**, summed across dtype families and multiplied by `streaming_slots`.
+Streamed keys used by
 any retain block occupy a separate deduplicated step cache. Slots include the current working
 set and prefetched windows. This bound assumes the runtime actually limits the
-number of simultaneously held windows. The optimizer uses an analogous
-`optimizer_slots` bound. Both compute and optimizer workspace are included
+number of simultaneously held windows. Optimizer workspace conservatively sums
+the declared per-parameter bounds for the stage, multiplied by `optimizer_slots`;
+the largest single parameter cannot bound a bucket containing several parameters.
+Profiles must include any padding from packed optimizer state schemas. Both
+compute and optimizer workspace are included
 because they may execute concurrently.
 
 The activation count comes from the generated synchronous 1F1B schedule. Early
@@ -102,10 +111,19 @@ automatically shrink in inverse proportion to PP degree. Allocator fragmentation
 CUDA/NCCL allocations, model buffers, and unrelated tensors require an explicit
 `fixed_workspace_bytes` reserve.
 
-CPU optimizer bytes are reported **before DP owner sharding**. CPU streamed
-weight backing bytes are reported separately. These quantities are not a total
+CPU optimizer bytes are reported **before DP owner sharding**. CPU compute-weight
+backing bytes are reported separately for all parameters, including resident
+weights whose CPU backing is retained by the runtime. These quantities are not a total
 host-RAM budget: pinned staging pools, inputs, checkpoints and operating-system
 memory need separate limits.
+
+These shared bounds also apply to ordinary PP: compared with the earlier model,
+mixed-dtype windows and multi-parameter optimizer buckets can require more
+declared memory and cause previously accepted tight budgets to be rejected.
+The ordinary planner still omits explicit PP boundary buffers; include those in
+its fixed reserve. The VPP planner reports its separate conservative boundary
+budget below. The two planners intentionally retain their different liveness
+aggregation and search objectives.
 
 ## Virtual pipeline planning
 
