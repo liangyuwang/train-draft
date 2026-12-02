@@ -65,6 +65,46 @@ class GPTCompositionNumericsTests(unittest.TestCase):
         self.config = GPTConfig(vocab_size=19, max_seq_len=8, num_layers=2,
                                 hidden_size=8, num_heads=2, intermediate_size=16)
 
+    def test_callable_choices_keep_per_layer_and_per_model_bindings_local(self):
+        from functools import partial
+
+        torch = self.torch
+        owners = (object(), object())
+        constructed = []
+
+        def linear_mlp(config, *, owner, scale):
+            module = torch.nn.Linear(config.hidden_size, config.hidden_size, bias=False)
+            with torch.no_grad():
+                module.weight.copy_(torch.eye(config.hidden_size) * scale)
+            module.owner = owner
+            constructed.append(module)
+            return module
+
+        choices = tuple(GPTComponents(mlp=partial(linear_mlp, owner=owner, scale=index + 1))
+                        for index, owner in enumerate(owners))
+        mixed = build_gpt(self.config, layer_components=choices)
+        right = build_gpt(self.config, choices[1])
+        left = build_gpt(self.config, choices[0])
+        self.assertEqual(len({id(module) for module in constructed}), 6)
+        for index, block in enumerate(mixed.blocks):
+            self.assertIs(block.mlp.owner, owners[index])
+            torch.testing.assert_close(block.mlp.weight, torch.eye(self.config.hidden_size) * (index + 1))
+        for model, owner in ((left, owners[0]), (right, owners[1])):
+            self.assertTrue(all(block.mlp.owner is owner for block in model.blocks))
+        output = mixed(torch.randint(self.config.vocab_size, (2, 4)))
+        output.square().mean().backward()
+        self.assertTrue(all(block.mlp.weight.grad is not None for block in mixed.blocks))
+        # No global entry or default selection was overwritten by any binding.
+        default = build_gpt(self.config)
+        self.assertIsInstance(default.blocks[0].mlp.activation, torch.nn.GELU)
+
+    def test_callable_factories_still_require_fresh_modules(self):
+        shared = self.torch.nn.Identity()
+        with self.assertRaisesRegex(ValueError, "fresh"):
+            build_gpt(self.config, GPTComponents(mlp=lambda config: shared))
+        with self.assertRaisesRegex(TypeError, "nn.Module"):
+            build_gpt(self.config, GPTComponents(mlp=lambda config: config))
+
     def test_custom_blocks_receive_layer_choices_and_keep_gradients(self):
         from collections import OrderedDict
         from tierweave.modeling.gpt import build_transformer_block

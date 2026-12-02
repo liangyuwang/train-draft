@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+from typing import Any, Callable
 
 
 @dataclass(frozen=True)
@@ -39,27 +40,34 @@ class GPTConfig:
             raise TypeError("bias must be a bool")
 
 
+ComponentFactory = Callable[[GPTConfig], Any]
+
+
 @dataclass(frozen=True)
 class GPTComponents:
     """Select factories once, before constructing a model or compiling a step.
 
+    A selection is a registered name or a factory, including a partial binding
+    explicit process groups or library settings without global registration.
     Each factory accepts GPTConfig and returns a fresh torch.nn.Module. Norm,
     attention and MLP map [batch, sequence, hidden] to the same shape; embedding
     maps token IDs to hidden states, and head maps hidden states to logits.
     Attention owns causal masking. Residual connections belong to the block.
     """
 
-    embedding: str = "learned"
-    attention: str = "sdpa"
-    mlp: str = "gelu"
-    norm: str = "layer_norm"
-    head: str = "linear"
+    embedding: str | ComponentFactory = "learned"
+    attention: str | ComponentFactory = "sdpa"
+    mlp: str | ComponentFactory = "gelu"
+    norm: str | ComponentFactory = "layer_norm"
+    head: str | ComponentFactory = "linear"
 
     def __post_init__(self) -> None:
         for name in ("embedding", "attention", "mlp", "norm", "head"):
             value = getattr(self, name)
+            if callable(value):
+                continue
             if not isinstance(value, str) or not value or value.strip() != value:
-                raise ValueError(f"{name} implementation must be nonempty text without surrounding whitespace")
+                raise ValueError(f"{name} implementation must be a factory or nonempty registered name")
 
 
-__all__ = ("GPTConfig", "GPTComponents")
+__all__ = ("GPTConfig", "GPTComponents", "ComponentFactory")

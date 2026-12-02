@@ -11,6 +11,9 @@ license = {file = "LICENSE"}
 
 [project.optional-dependencies]
 torch = ["torch>=2.5"]
+flash-attn = ["torch>=2.5", "flash-attn>=2.5.5,<3"]
+liger = ["torch>=2.5", "liger-kernel"]
+scattermoe = ["torch>=2.5", "scattermoe>=0.3,<0.4"]
 
 [tool.setuptools.packages.find]
 include = ["tierweave", "tierweave.*"]

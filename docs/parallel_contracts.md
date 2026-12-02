@@ -118,6 +118,15 @@ contribution and completion contracts; construction alone does not register
 collectives or establish tensor-sharded optimizer semantics. The default
 `FunctionalBlock` remains the pure, buffer-free reference adapter.
 
+The bundled Attention/MoE components declare `parallel_group` and a stable
+`parallel_signature`. `make_parallel_invocation_factory()` reads those explicit
+declarations and binds a group separately for each execution unit; it does not
+infer communication from an architecture name or create native groups. A unit
+with mixed groups needs separate execution boundaries or a custom self-contained
+outer protocol. The default pure `gpt_invocations` path rejects such declarations
+without a suitable adapter. See [module parallelism](module_parallelism.md) for
+the declaration and native-completion contract.
+
 ## Compatibility and preview
 
 `ParallelMesh` remains the compatibility constructor for the former
@@ -135,5 +144,6 @@ even when its executable rank graphs and manifests are equivalent.
 
 The migration preserves parameter keys, replica membership, optimizer owners,
 offload placement, precision, gradient clipping and the communication completion
-contract. It does not add an EP/TP/CP/SP implementation or guarantee physical
-communication overlap.
+contract. These declarations themselves do not implement a parallel algorithm
+or guarantee physical communication overlap. The separately implemented
+[EP/CP modules](module_parallelism.md) consume them; TP/SP remains deferred.
