@@ -101,6 +101,23 @@ tensor to prove it was not externally sliced. True tensor-sharded optimization
 would require a separate explicit optimizer contract; it is not introduced by
 a group label or by these topology declarations.
 
+## External component implementations
+
+The [GPT composition interface](gpt.md) accepts ordinary component, block and
+model factories. MoE implementations may own EP routing and dispatch/combine;
+Attention implementations may own TP/SP/CP computation and communication.
+Existing high-performance libraries can provide these implementations through
+thin wrappers, without adding their algorithms or mandatory imports to the
+shared runtime.
+
+`gpt_invocations(..., invocation_factory=...)` connects a model's explicit
+execution partition to a library-specific training adapter and its
+`BlockCommunication`. The factory receives the canonical parameter mapping and
+requested activation policy. It must implement the existing replay, gradient
+contribution and completion contracts; construction alone does not register
+collectives or establish tensor-sharded optimizer semantics. The default
+`FunctionalBlock` remains the pure, buffer-free reference adapter.
+
 ## Compatibility and preview
 
 `ParallelMesh` remains the compatibility constructor for the former

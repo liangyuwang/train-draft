@@ -4,7 +4,14 @@ TierWeave uses one Python namespace and one distribution. Shared execution
 mechanisms are independent of training contracts, state and scheduling. The
 training adapter and profile-driven planners belong to `training`; their old
 paths remain lazy compatibility facades. The structure below contains existing
-modules only. This refactor adds no GPT, inference or RL implementation.
+modules only. Modeling now includes a reference GPT; inference and RL remain
+unimplemented.
+
+[Future inference and KV cache ownership](inference_design.md) records the planned
+boundary: modeling owns cache computation and cross-layer state semantics,
+inference owns request lifecycles, and runtime owns physical storage and access
+completion. It adds no package or dependency edge to the implemented structure
+below, and does not introduce a reverse dependency from modeling into an engine.
 
 ```text
 tierweave/
@@ -38,6 +45,7 @@ tierweave/
     registry.py            Registration, freeze, schema, CLI and JSON parsing
     capabilities.py        Declared support and separate validation evidence
   modeling/
+    gpt/                   GPT config, component/block/model factories and reference math
     functional.py          Lazy compatibility exports of the training adapter
   training/
     block_contracts.py     Forward/backward blocks, saved state and gradient sinks
@@ -48,6 +56,7 @@ tierweave/
     layout.py              Buckets, training arenas and owner-state validation
     adapters/
       functional.py        Functional/recomputing PyTorch training adapter
+      gpt.py               GPT execution-block partition and parameter mapping
     planning/
       profiles.py          Parameter, invocation and bandwidth training profiles
       cost_model.py        Typed segment summaries and training cost accounting
@@ -94,7 +103,7 @@ one layer are permitted. Standard-library imports are omitted.
 | `runtime` | `core` | Execute graphs, communicate and manage weight storage |
 | `compiler` | `core` | Validate graph composition without executing actions |
 | `configuration` | `core` | Describe/validate options and capabilities without runtime probes |
-| `modeling` | `core` | Model namespace; historical training adapters are lazy aliases |
+| `modeling` | `core` | Model computation and component construction; historical training adapters are lazy aliases |
 | `planning` | `core` | Historical planner facade; implementations live in training |
 | `profiling` | `core` | Store measured costs and simulate core graphs |
 | `training` | `core`, `runtime`, `compiler`, `modeling`, `configuration` | Own training contracts, adapters, planning, state and execution policy |

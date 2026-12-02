@@ -1,5 +1,62 @@
 # Validation boundaries
 
+## GPT composition refactor validation (2026-12-02)
+
+The component/block/model factory refactor was compared against an isolated
+snapshot of the reference GPT immediately before this change. All 57 captured
+records were exactly equal: initialized state dictionaries and key order, RNG
+states, logits, parameter gradients, invocation IDs/mappings, and two streamed
+AdamW steps under both retain and recompute. The comparison covered default
+components, eager attention with RMSNorm/SwiGLU, and nonzero dropout.
+
+All 20 GPT and composition tests passed with Python 3.11.10/PyTorch 2.5.1 on CPU.
+New coverage includes heterogeneous layers, whole-block replacement, a custom
+model with shared differentiable cross-layer input trained as one invocation,
+explicit custom partitions, library adapter hooks and inert communication
+contract preservation. Invalid partitions and altered invocation identities,
+policies or parameter keys are rejected. Extracting a submodule from a temporary
+library-style component does not keep discarded modules alive.
+
+`python -m examples.compose_gpt` completed forward/backward with logits of shape
+`(2, 8, 32)` and the whole-model invocation `model`. Static architecture checking
+passed for 208 Python files and 98 project modules; `git diff --check` passed.
+The complete suite ran 927 tests and retained the same baseline 1 failure,
+8 errors and 9 skips documented below. No parallel library kernel, distributed
+GPT execution, structured-state pipeline boundary, inference or RL was added
+or validated by this refactor.
+
+## Reference GPT validation (2026-12-02)
+
+Python 3.11.10 and PyTorch 2.5.1 were used on macOS ARM64 CPU in an isolated
+temporary environment. PyTorch was installed there for numerical validation;
+the existing Python environments and project dependency declarations were not
+changed. All 11 tests in `tests.test_gpt` passed, covering:
+
+- Configuration, registration and imports without PyTorch/training/runtime.
+- Causal prefix invariance and SDPA/eager forward and gradient agreement.
+- Custom component replacement and RMSNorm/SwiGLU gradients.
+- Parameter-path and gradient preservation across the training partition.
+- Rejection of buffered, frozen or cross-block tied training parameters.
+- Nonzero-dropout gradient and outer RNG agreement for retain/recompute.
+- Two AdamW steps against ordinary PyTorch for retain/recompute and
+  resident/streamed compute weights.
+
+`examples.train_gpt` completed two steps for streamed/recompute with the default
+components and resident/retain with RMSNorm/SwiGLU. The latter losses were
+4.360607 and 4.354129; default-component losses were 4.294763 and 4.254577.
+These synthetic runs are execution checks, not convergence or performance evidence.
+
+The complete suite ran 918 tests with 9 skips, 1 failure and 8 errors. An isolated
+checkout of the unchanged baseline (`688bd48`, 907 tests) reproduced exactly the
+same failing cases: old test calls omit the required `bucket_target_bytes`, an
+old checkpoint assertion omits `optimizer_plan_signature`, and the local
+multiprocess hierarchy test aborts because OpenMP cannot open shared memory.
+These existing failures were not changed as part of the GPT implementation.
+
+Static architecture validation passed for 205 Python files and 97 project
+modules; `git diff --check` passed. CUDA, distributed GPT, mixed precision and
+inference execution were not validated.
+
 ## Shared-layer refactor validation (2026-12-02)
 
 The refactor was checked using an existing Python 3.11.10 interpreter without
@@ -32,7 +89,8 @@ optional numerical or hardware tests have run.
 
 ## Original validation history
 
-No PyTorch, CUDA, NCCL, virtual environment or other dependency is downloaded.
+In the original sessions below, no PyTorch, CUDA, NCCL, virtual environment or
+other dependency was downloaded.
 The component-placement update runs metadata-only tests using an existing
 Python 3.12 interpreter. Optional tensor tests are skipped because PyTorch is
 absent, so CPU tensor arithmetic, CUDA and distributed training remain untested

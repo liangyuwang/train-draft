@@ -5,6 +5,7 @@ its training behavior is implemented in tierweave.training.adapters.
 """
 
 from ..core._compat import resolve as _resolve
+from .gpt import GPTBuilder, GPTComponents, GPTConfig, build_gpt, register_component
 
 
 __compat_exports__ = {
@@ -13,6 +14,11 @@ __compat_exports__ = {
 }
 
 __all__ = (
+    'GPTConfig',
+    'GPTBuilder',
+    'GPTComponents',
+    'build_gpt',
+    'register_component',
     'ForwardRecord',
     'FunctionalBlock',
 )

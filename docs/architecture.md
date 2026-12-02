@@ -9,6 +9,16 @@ tools remain in `profiling`. The top-level package exports only basic graph
 types. Shared package imports do not load training or PyTorch. See
 [package structure](package_structure.md) for dependency rules and migration.
 
+## Future inference boundary
+
+Future inference will reuse `modeling`. Attention/Model own cache representation,
+read/write semantics and cross-layer sharing; inference engines own request
+lifecycles and logical cache bindings; runtime supplies storage, transfers and
+completion-based retirement. Cache handles and invocation metadata are passed
+explicitly, with no requirement for one cache per layer. These are design
+agreements, not implemented inference capabilities. See
+[future inference and KV cache ownership](inference_design.md).
+
 ## Identity, execution and placement
 
 - `ParameterSpec.key` identifies one numerical optimization unit. Aliases and

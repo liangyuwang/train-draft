@@ -33,6 +33,7 @@ counted once, while each use contributes computation, activations and gradients.
 | Precision contracts | Per-block storage policies and resolved records, adapter compute/communication recipes, FP32 global clipping statistics |
 | Fused operation interface | Block phase contracts join PP/update planning, with registered completion adapters and certified resource admission; no bundled fused kernels |
 | Recovery primitives | Drained-boundary owner-sharded state serialization and validated restore |
+| Reference GPT | Replaceable component/block/model factories, default pre-norm GPT, causal SDPA/eager attention, and explicit training boundaries |
 
 Separate streams permit overlap; they do not create bandwidth or guarantee that
 all transfers are hidden. Link contention, kernel occupancy and the available
@@ -50,9 +51,9 @@ tierweave/
   runtime/            Executor, CUDA backend, process groups, memory and weights
   compiler/           Generic rank-graph certification and inert plan descriptions
   configuration/      Option schemas, validation and capability metadata
-  modeling/           Lazy compatibility imports for the former training adapter
+  modeling/           Reference GPT and replaceable mathematical components
   training/           Training contracts, state, engine, offload and 1F1B/PP
-    adapters/         Functional/recomputing PyTorch training adapter
+    adapters/         Functional/recomputing PyTorch adapter and GPT partitioning
     planning/         Training placement, bucket ownership and storage planning
   planning/           Lazy compatibility imports for training.planning
   profiling/          Measured-cost database and resource simulation
@@ -75,7 +76,9 @@ ordering remain training-specific.
 Importing the shared packages or `modeling` does not load `training`. Historical
 training exports under `core`, `modeling` and `planning` resolve lazily when
 explicitly requested. New code should use their owning training APIs. This
-refactor adds no GPT model, inference engine or RL implementation.
+package includes a small reference GPT; inference engines and RL are not implemented.
+The [future inference and KV cache agreement](docs/inference_design.md) records
+model reuse, explicit cache access, cross-layer sharing and ownership boundaries.
 
 `ParallelTopology` receives a neutral group registry and explicit pipeline paths.
 Adapters declare module participants; parameter records independently declare
@@ -109,6 +112,25 @@ from tierweave.training.adapters import FunctionalBlock
 The top-level `tierweave` package exposes only the small graph API. See
 [package structure and import migration](docs/package_structure.md) for module
 ownership, dependencies and replacements for the former flat imports.
+
+## Reference GPT
+
+```python
+from tierweave.modeling.gpt import GPTConfig, GPTComponents, build_gpt
+
+model = build_gpt(
+    GPTConfig(vocab_size=4096, hidden_size=256, num_heads=8),
+    GPTComponents(attention="sdpa", mlp="swiglu", norm="rms_norm"),
+)
+```
+
+Decorator-registered factories provide embedding, attention, MLP, norm and output
+projection implementations. Ordinary block/model factories can change residual
+structure, mix layer implementations, or own cross-layer data flow. Existing
+libraries can be used through the same interfaces. The default GPT is unchanged.
+`training.adapters.gpt_invocations` uses declared execution boundaries or wraps
+the whole model, without introducing training dependencies into modeling. See
+[the GPT component guide](docs/gpt.md) and [training example](examples/train_gpt.py).
 
 ## Configuration and plan inspection
 
@@ -169,6 +191,7 @@ PyTorch.
 ```sh
 # CPU correctness/debugging, if PyTorch is already available
 python -m examples.train_toy --device cpu --residency mixed
+python -m examples.train_gpt --device cpu --residency streamed
 
 # GPU reference integration: scheme 1, scheme 2, or a mixture
 python -m examples.train_toy --device cuda --residency resident --dtype bfloat16
