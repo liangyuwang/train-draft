@@ -243,10 +243,11 @@ class UpdateGraphBuilder:
         def add(
             name: str, lane: Lane, action: Callable[[TaskContext], Any],
             dependencies: Sequence[str] = (), *, order: int | None = None, priority: int = 0,
+            communication_queue: str | None = None,
         ) -> str:
             task_id = f"{self.prefix}/{name}"
             pending.add(Task(task_id, lane, action, tuple(dict.fromkeys(dependencies)), priority,
-                             communication_order=order))
+                             communication_order=order, communication_queue=communication_queue))
             return task_id
 
         manifest: list[CommunicationCall] = []
@@ -270,11 +271,12 @@ class UpdateGraphBuilder:
             cpu = bucket.gradient_residency == "cpu"
             reductions[key] = add(f"reduce/{key}", Lane.CPU_COMM if cpu else Lane.COMM, reduce,
                                   (*(last_backward[member] for member in bucket.keys),
-                                   *reduction_dependencies), order=order)
+                                   *reduction_dependencies), order=order,
+                                  communication_queue=bucket.group if not cpu and self.communicator is not None else None)
             if self.communicator is not None:
                 manifest.append(CommunicationCall(order, bucket.group, "reduce",
                     (bucket.numel,), bucket.grad_storage_dtype, root=bucket.owner_rank,
-                    domain="cpu" if cpu else "device"))
+                    domain="cpu" if cpu else "device", communication_queue=None if cpu else bucket.group))
 
         norm_id: str | None = None
         acceptance_id: str | None = None
@@ -375,6 +377,7 @@ class UpdateGraphBuilder:
                  *(task for readers in releases.values() for task in readers), *commit_dependencies))
 
         commits: list[str] = []
+        previous_device_publication: str | None = None
         for position, bucket in enumerate(self.buckets):
             key = bucket.id
             bucket_releases = tuple(dict.fromkeys(
@@ -549,11 +552,22 @@ class UpdateGraphBuilder:
                 return tensor
 
             order = self.orders[f"publish/{key}"]
-            published = add(f"publish/{key}/broadcast", Lane.COMM, publish, (loaded_pub,), order=order)
+            publication_order = (() if previous_device_publication is None
+                                 else (previous_device_publication,))
+            published = add(f"publish/{key}/broadcast", Lane.COMM, publish,
+                            (loaded_pub, *publication_order), order=order,
+                            communication_queue=bucket.group if self.communicator is not None else None)
             publications[key] = published
+            # The global planner's publication order and the optimizer window
+            # use the same bucket order. Keep its completion chain explicit
+            # when different replica groups now use independent queues. A
+            # value-free token avoids retaining A's weight payload until B.
+            previous_device_publication = add(f"publish/{key}/communication_complete", Lane.CPU,
+                lambda ctx: None, (published,), priority=20)
+            cleanup.append(previous_device_publication)
             if self.communicator is not None:
                 manifest.append(CommunicationCall(order, bucket.group, "broadcast",
-                    (bucket.numel,), bucket.dtype, root=bucket.owner_rank))
+                    (bucket.numel,), bucket.dtype, root=bucket.owner_rank, communication_queue=bucket.group))
             if bucket.owner_rank == self.store.rank:
                 commits.append(add(f"publish/{key}/commit", Lane.CPU,
                     lambda ctx, key=key, source=published: self.store.commit_owner_bucket_publication(

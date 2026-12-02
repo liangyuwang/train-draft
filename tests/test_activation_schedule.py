@@ -202,6 +202,10 @@ class ActivationScheduleTests(unittest.TestCase):
                 engine, peer = engines
                 self.assertIsNone(engine.pipeline)
                 peer_plan = peer._cached_step(batches, loss_fn, 1.0, "default").template
+                # The metadata backend offers no concurrent protocol; both
+                # ranks certify the serial graph after automatic selection.
+                peer_graph = peer_plan.graph.copy()
+                peer_graph.communication_concurrency = False
                 control, selections = object(), []
                 torch = ModuleType("torch")
                 distributed = ModuleType("torch.distributed")
@@ -212,10 +216,10 @@ class ActivationScheduleTests(unittest.TestCase):
                     self.assertIs(group, control)
                     if isinstance(packet[2], str):
                         selections.append(packet)
-                        other = (1, *packet[1:5], None)
+                        other = (1, *packet[1:5], None, *packet[6:])
                     else:
                         other = (1, packet[1], peer_plan.certificate, peer_plan.manifest,
-                                 describe_rank_graph(peer_plan.graph), None)
+                                 describe_rank_graph(peer_graph), None)
                     output[:] = [packet, other]
 
                 distributed.all_gather_object = Mock(side_effect=gather)

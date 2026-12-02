@@ -114,6 +114,7 @@ def _manifest(call: CommunicationCall) -> dict[str, Any]:
         "group": call.group,
         "operation": call.operation,
         "domain": call.domain,
+        "communication_queue": call.communication_queue,
         "shape": call.shape,
         "dtype": call.dtype,
         "root": call.root,
@@ -154,6 +155,7 @@ def _rank_preview(
             "effective_dependencies": tuple(sorted(effective[key])),
             "communication_order": task.communication_order,
             "communication_domain": task.communication_domain if task.communication_order is not None else None,
+            "communication_queue": task.communication_queue,
             "launch_dependencies": tuple(sorted(launches[key])),
             "fused": None if task.fused is None else asdict(task.fused),
             "priority": task.priority,
@@ -168,11 +170,15 @@ def _rank_preview(
         "topological_order": topological,
         "communication_sequence": plan.communication_sequence,
         "communication_sequences": dict(plan.communication_sequences),
+        "communication_concurrency": graph.communication_concurrency,
+        "communication_queues": tuple(sorted({task.communication_queue for task in graph.tasks.values()
+                                               if task.communication_queue is not None})),
         "scheduling": None if graph.scheduling is None else {
             "capacities": dict(graph.scheduling.capacities),
             "max_in_flight": graph.scheduling.max_in_flight,
             "admission": "deterministic_whole_task_waves_and_lane_fifo",
             "fifo_lanes": tuple(lane.value for lane in Lane if lane is not Lane.CPU),
+            "comm_fifo": "per_queue" if graph.communication_concurrency else "single_queue",
             "cpu_execution": "bounded_worker_pool_with_explicit_dependencies",
         },
         "manifest": None if manifest is None else [_manifest(call) for call in manifest],
@@ -268,6 +274,8 @@ def describe_execution_plan(
                 raise ValueError("Graph fused contract differs from its declared manifest")
             if any(task.communication_domain != call.domain for task, call in zip(ordered_tasks, calls)):
                 raise ValueError("Graph communication domain differs from its declared manifest")
+            if any(task.communication_queue != call.communication_queue for task, call in zip(ordered_tasks, calls)):
+                raise ValueError("Graph communication queue differs from its declared manifest")
             ordered_manifests[rank] = calls
         if mesh is not None:
             validate_joint_graphs(mesh, {rank: describe_rank_graph(graph) for rank, graph in snapshots.items()},

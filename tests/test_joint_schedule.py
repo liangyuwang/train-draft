@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import unittest
 
 from tierweave.core import CommunicationCall, ParallelMesh, validate_manifests
-from tierweave.core import Lane, Task, TaskGraph
+from tierweave.core import Lane, SchedulingPolicy, Task, TaskGraph
 from tierweave.core import ParameterPlacement
 from tierweave.core import BucketLayout, ParameterRegion
 from tierweave.compiler import RankGraphDescription, describe_rank_graph, validate_joint_graphs
@@ -218,10 +218,11 @@ class JointScheduleTests(unittest.TestCase):
                                         microbatches=3, parameter_order=tuple(p.key for p in parameters))
         descriptions = {}
         for rank, manifest in joint.manifests.items():
-            graph = TaskGraph()
+            graph = TaskGraph(scheduling=SchedulingPolicy(max_in_flight=64))
             for call in manifest:
                 graph.add(Task(f"comm{call.order}", Lane.COMM, lambda _: None,
-                               communication_order=call.order))
+                               communication_order=call.order,
+                               communication_queue=call.communication_queue))
             descriptions[rank] = describe_rank_graph(graph)
         validate_joint_graphs(mesh, descriptions, joint.manifests)
         descriptions[0] = RankGraphDescription({}, {})

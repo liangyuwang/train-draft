@@ -58,6 +58,8 @@ class RankGraphDescription:
     # Plain tuples remain pickle-friendly for the Gloo control exchange.
     scheduling: tuple[tuple[tuple[str, int], ...], int] | None = None
     communication_domains: Mapping[str, str] = field(default_factory=dict)
+    communication_queues: Mapping[str, str] = field(default_factory=dict)
+    communication_concurrency: bool = True
 
 
 def describe_rank_graph(graph: TaskGraph) -> RankGraphDescription:
@@ -73,6 +75,9 @@ def describe_rank_graph(graph: TaskGraph) -> RankGraphDescription:
         ),
         {key: task.communication_domain for key, task in graph.tasks.items()
          if task.communication_order is not None},
+        {key: task.communication_queue for key, task in graph.tasks.items()
+         if task.communication_queue is not None},
+        graph.communication_concurrency,
     )
 
 
@@ -91,7 +96,11 @@ def validate_joint_graphs(
     """
     if set(descriptions) != set(range(mesh.world_size)):
         raise ValueError("A graph description is required for every global rank")
-    validate_manifests(mesh.groups(), manifests)
+    modes = [description.communication_concurrency for description in descriptions.values()]
+    if any(type(mode) is not bool for mode in modes) or len(set(modes)) != 1:
+        raise ValueError("All rank graphs must agree on the communication concurrency mode")
+    communication_concurrency = modes[0]
+    validate_manifests(mesh.groups(), manifests, communication_concurrency=communication_concurrency)
     identities: dict[int, tuple[object, ...]] = {}
     participants: dict[int, set[int]] = {}
     expected_participants: dict[int, set[int]] = {}
@@ -109,6 +118,14 @@ def validate_joint_graphs(
             raise ValueError("Fused contracts must identify declared communication tasks")
         if fused and description.scheduling is None:
             raise ValueError("Fused graphs require certified scheduling limits")
+        queues = dict(description.communication_queues)
+        if (set(queues) - communication.keys() or any(
+            not isinstance(queue, str) or not queue.strip() or domains[key] != "device" or key in fused
+            for key, queue in queues.items()
+        )):
+            raise ValueError("Invalid rank-graph communication queues")
+        if communication_concurrency and queues and description.scheduling is None:
+            raise ValueError("Concurrent communication graphs require certified scheduling limits")
         if set(description.launch_dependencies) - local.keys():
             raise ValueError("Launch dependency task is missing from its rank graph")
         launches = {key: tuple(description.launch_dependencies.get(key, ())) for key in local}
@@ -122,7 +139,10 @@ def validate_joint_graphs(
         for domain in ("device", "cpu"):
             sequence = sorted((key for key in communication if domains[key] == domain),
                               key=communication.__getitem__)
-            completion_predecessors = ordered_completion_predecessors([fused.get(key) for key in sequence])
+            completion_predecessors = ordered_completion_predecessors(
+                [fused.get(key) for key in sequence], [queues.get(key) for key in sequence],
+                concurrent=communication_concurrency,
+            )
             for index, current in enumerate(sequence):
                 local[current] = tuple(dict.fromkeys((
                     *local[current], *(sequence[previous] for previous in completion_predecessors[index]),
@@ -140,6 +160,8 @@ def validate_joint_graphs(
                 raise ValueError("Graph fused contract differs from its declared manifest")
             if domains[key] != calls[ordinal].domain:
                 raise ValueError("Graph communication domain differs from its declared manifest")
+            if queues.get(key) != calls[ordinal].communication_queue:
+                raise ValueError("Graph communication queue differs from its declared manifest")
         for call in calls.values():
             if call.operation == "fused":
                 identity = (call.group, "fused", call.fused)

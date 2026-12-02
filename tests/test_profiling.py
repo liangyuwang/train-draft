@@ -113,6 +113,19 @@ class ProfileDatabaseTests(unittest.TestCase):
         self.assertIs(updated.tasks["consumer"], graph.tasks["consumer"])
         self.assertEqual(updated.critical_paths()["work"], 5)
 
+    def test_attach_estimates_preserves_negotiated_serial_communication(self) -> None:
+        graph = TaskGraph(communication_concurrency=False)
+        for ordinal, queue in enumerate(("left", "right")):
+            graph.add(Task(queue, Lane.COMM, lambda context: None,
+                           communication_order=ordinal, communication_queue=queue))
+        graph.fused_certificate = graph.execution_signature()
+        updated = self.database().attach_estimates(
+            graph, {"left": self.key}, source=MeasurementSource.CUDA_EVENT)
+        self.assertFalse(updated.communication_concurrency)
+        self.assertEqual(updated.tasks["right"].communication_queue, "right")
+        self.assertIn("left", updated.effective_dependencies()["right"])
+        self.assertIsNone(updated.fused_certificate)
+
     def test_attach_requires_an_existing_explicit_source_and_task(self) -> None:
         graph = TaskGraph()
         graph.add(Task("work", Lane.CPU, lambda context: None))

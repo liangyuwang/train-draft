@@ -122,11 +122,14 @@ Certification covers one graph on one backend instance. Built-in backends admit
 one active `Executor.run` at a time, including calls from different Executor
 instances. Preflight rejection releases that ownership; a failure after execution
 starts makes the backend unavailable for another graph. Close it to drain retained
-work, then create a new backend. An execution lease does not coordinate separate
-backend instances that share native communication contexts or physical devices;
-the application must isolate or coordinate those contexts. Direct native stream
-access and low-level submissions outside the certified run are integration code,
-not additional work covered by the graph certificate.
+work, then create a new backend. `TorchBackend` also guards process-local CUDA
+device ownership across separate backend instances, including direct submissions.
+Direct asynchronous submissions retain that claim until a drained graph boundary
+or backend close. This guard cannot observe external native stream access or raw
+NCCL calls; the application must keep those calls outside active certified runs.
+Low-level submissions are integration code, not additional work covered by the
+graph certificate. See [communication concurrency](communication_concurrency.md)
+for ordinary queue admission, initialization evidence and serial fallback.
 
 A custom backend enabling fused tasks must provide `validate_graph(graph)`,
 `acquire_execution()` and `release_execution(*, failed=False)`. Acquisition must

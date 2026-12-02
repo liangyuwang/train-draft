@@ -243,11 +243,11 @@ class DistributedSelectionTests(unittest.TestCase):
         self.engine.version = 1
         self.select(lambda packet: (1, *packet[1:]))
         self.assertEqual(self.engine._certify_pipeline.call_count, 1)
-        self.select(lambda packet: (1, *packet[1:4], None, None))
+        self.select(lambda packet: (1, *packet[1:4], None, None, *packet[6:]))
         self.assertEqual(self.cached.certified_version, 1)
         self.assertEqual(self.engine._certify_pipeline.call_count, 2)
         self.engine.version = 2
-        self.select(lambda packet: (1, *packet[1:4], 0, None))
+        self.select(lambda packet: (1, *packet[1:4], 0, None, *packet[6:]))
         self.assertEqual(self.cached.certified_version, 2)
         self.assertEqual(self.engine._certify_pipeline.call_count, 3)
 
@@ -261,7 +261,7 @@ class DistributedSelectionTests(unittest.TestCase):
             with self.subTest(index=index), self.assertRaisesRegex(ValueError, "different"):
                 self.select(other)
         with self.assertRaisesRegex(RuntimeError, "rank 1.*compile failure"):
-            self.select(lambda packet: (1, *packet[1:5], "ValueError: compile failure"))
+            self.select(lambda packet: (1, *packet[1:5], "ValueError: compile failure", *packet[6:]))
         self.engine._certify_pipeline.assert_not_called()
 
 

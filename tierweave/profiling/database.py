@@ -240,7 +240,8 @@ class ProfileDatabase:
             estimates[task_id] = self.estimate(binding.key, source=binding.source).ewma_seconds
         # Preserve physical admission metadata. New estimates intentionally
         # require recertification rather than retaining a stale execution stamp.
-        result = TaskGraph(scheduling=snapshot.scheduling)
+        result = TaskGraph(scheduling=snapshot.scheduling,
+                           communication_concurrency=snapshot.communication_concurrency)
         for task_id, task in snapshot.tasks.items():
             result.add(replace(task, estimated_seconds=estimates[task_id])
                        if task_id in estimates else task)

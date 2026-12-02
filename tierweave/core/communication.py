@@ -259,6 +259,11 @@ class CommunicationCall:
     one atomic completion with ordered ``transfers`` to one peer, not several
     sequential communication completions. Both peers must use matching batch
     boundaries and complementary transfer order.
+
+    ``communication_queue`` opts ordinary device calls into an independently
+    scheduled process-group queue. It asserts that the compiler has represented
+    real buffer/version dependencies; a different group alone proves no such
+    independence. Unknown/custom work keeps the conservative ``None`` boundary.
     """
 
     order: int
@@ -273,11 +278,18 @@ class CommunicationCall:
     transfers: tuple[P2PMessage, ...] = ()
     fused: FusedOpContract | None = None
     domain: str = "device"
+    communication_queue: str | None = None
 
     def __post_init__(self) -> None:
         _rank_value(self.order, "communication order")
         if self.domain not in {"device", "cpu"}:
             raise ValueError("Communication domain must be 'device' or 'cpu'")
+        if self.communication_queue is not None and (
+            not isinstance(self.communication_queue, str) or not self.communication_queue.strip()
+            or self.communication_queue != self.group or self.domain != "device"
+            or self.operation == "fused" or self.fused is not None
+        ):
+            raise ValueError("Communication queue must name the ordinary device call's process group")
         if self.domain == "cpu" and self.operation not in {
             "reduce", "broadcast", "all_reduce_sum", "all_reduce_max",
         }:
@@ -342,10 +354,13 @@ def validate_splits(splits: Sequence[int] | None, count: int, size: int) -> None
 
 def validate_manifests(
     groups: Sequence[GroupSpec], manifests: Mapping[int, Sequence[CommunicationCall]],
+    *, communication_concurrency: bool = True,
 ) -> None:
     """Check signatures, peer matching, launch order and completion barriers.
 
-    Legacy calls and atomic same-peer P2P batches are completion-ordered.
+    Legacy calls and unqueued atomic same-peer P2P batches are completion-ordered.
+    Explicit ordinary queues preserve queue FIFO and global launch order; the
+    negotiated serial mode restores their domain-wide completion chain.
     Adjacent launch-ordered fused contracts in one domain share a cohort;
     their local launches remain ordered without an inter-member completion
     barrier. Matched completions are collapsed, while launch nodes stay local.
@@ -354,6 +369,8 @@ def validate_manifests(
     This check covers communication dependencies, not arbitrary model callback
     dependencies or unreported communication inside an action.
     """
+    if type(communication_concurrency) is not bool:
+        raise TypeError("Communication concurrency must be a bool")
     manifests = {rank: tuple(calls) for rank, calls in manifests.items()}
     specs = {group.name: group for group in groups}
     if len(specs) != len(groups):
@@ -403,8 +420,9 @@ def validate_manifests(
             for rank, calls in sequences.items():
                 call = calls[index]
                 completion_nodes[rank, call.order] = node
-                signature = (call.order, call.operation, call.dtype, call.root, call.domain)
-                expected = (reference.order, reference.operation, reference.dtype, reference.root, reference.domain)
+                signature = (call.order, call.operation, call.dtype, call.root, call.domain, call.communication_queue)
+                expected = (reference.order, reference.operation, reference.dtype, reference.root,
+                            reference.domain, reference.communication_queue)
                 if signature != expected:
                     raise ValueError(f"Collective signature/order mismatch for {spec.name}")
                 if call.fused != reference.fused:
@@ -437,6 +455,8 @@ def validate_manifests(
                 if len(left) != len(right):
                     raise ValueError(f"Unmatched P2P count: {source}, {destination}")
                 for index, (send, receive) in enumerate(zip(left, right)):
+                    if send.domain != receive.domain or send.communication_queue != receive.communication_queue:
+                        raise ValueError(f"P2P communication queue/domain mismatch: {source}, {destination}")
                     if send.operation == "batch_p2p" or receive.operation == "batch_p2p":
                         if (send.operation != receive.operation or len(send.transfers) != len(receive.transfers)
                                 or any(
@@ -451,12 +471,13 @@ def validate_manifests(
                     node = ("p2p", spec.name, source, destination, index)
                     completion_nodes[source, send.order] = node
                     completion_nodes[destination, receive.order] = node
-    _validate_completion_order(manifests, completion_nodes)
+    _validate_completion_order(manifests, completion_nodes, communication_concurrency=communication_concurrency)
 
 
 def _validate_completion_order(
     manifests: Mapping[int, Sequence[CommunicationCall]],
     completion_nodes: Mapping[tuple[int, int], tuple[Any, ...]],
+    *, communication_concurrency: bool = True,
 ) -> None:
     dependencies: dict[tuple[Any, ...], set[tuple[Any, ...]]] = {
         node: set() for node in completion_nodes.values()
@@ -464,7 +485,10 @@ def _validate_completion_order(
     for rank, calls in manifests.items():
         for domain in ("device", "cpu"):
             sequence = [call for call in calls if call.domain == domain]
-            completion_predecessors = ordered_completion_predecessors([call.fused for call in sequence])
+            completion_predecessors = ordered_completion_predecessors(
+                [call.fused for call in sequence], [call.communication_queue for call in sequence],
+                concurrent=communication_concurrency,
+            )
             previous_launch = None
             for index, call in enumerate(sequence):
                 launch = ("launch", rank, call.order)

@@ -25,7 +25,7 @@ def main() -> None:
         parser.error("Counts must be positive")
     import torch
     import torch.distributed as dist
-    from tierweave.runtime import Communicator, ProcessGroups
+    from tierweave.runtime import Communicator, ProcessGroups, prepare_nccl_environment
     from tierweave.core import ParallelMesh
     from tierweave.training import EngineConfig, TrainingEngine
     from tierweave.runtime import Executor
@@ -36,6 +36,7 @@ def main() -> None:
     device = f"cuda:{local_rank}" if args.device == "cuda" else "cpu"
     if args.device == "cuda":
         torch.cuda.set_device(local_rank)
+        prepare_nccl_environment()
     dist.init_process_group(backend="nccl" if args.device == "cuda" else "gloo")
     groups = None
     control = None

@@ -22,7 +22,7 @@ counted once, while each use contributes computation, activations and gradients.
 | Activation policy | Per-block recompute/retain, with separate streamed-weight caches, reader retirement and declared saved-state budgets |
 | CPU/GPU overlap | Dedicated compute, H2D, D2H, communication and optimizer CUDA streams, plus CPU workers |
 | Dependency safety | Device event waits, actual completion before CPU consumers, bounded windows and explicit versions |
-| Distributed safety | Deterministic group creation and joint communication ordering; preflight validates actual cross-rank task dependencies |
+| Distributed safety | Certified cross-rank launch order, independent device communication queues and collectively negotiated serial fallback |
 | Pipeline parallelism | 1F1B, per-block resident/streamed offload, owner updates and P2P compiled into one graph and one executor |
 | Placement | Profile-driven contiguous stage partitioning under memory constraints, shared-parameter affinity and whole-parameter owner balancing |
 | Profiling | Measured-cost database, resource simulator, host traces and opt-in staging/lock/CUDA transfer-lane timings |
@@ -34,6 +34,8 @@ counted once, while each use contributes computation, activations and gradients.
 Separate streams permit overlap; they do not create bandwidth or guarantee that
 all transfers are hidden. Link contention, kernel occupancy and the available
 dependency window determine actual performance.
+See [communication concurrency](docs/communication_concurrency.md) for capability
+negotiation, initialization requirements and the limits of automatic overlap.
 
 ## Package structure
 

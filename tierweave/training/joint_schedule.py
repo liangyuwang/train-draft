@@ -315,11 +315,13 @@ def plan_joint_communication(
             manifests[rank].append(CommunicationCall(
                 update_orders[f"reduce/{key}"], bucket.group, "reduce",
                 (bucket.numel,), bucket.grad_storage_dtype, root=bucket.owner_rank, domain=domain,
+                communication_queue=bucket.group if domain == "device" else None,
             ))
             if group.size > 1 or bucket.gradient_residency == "cpu":
                 manifests[rank].append(CommunicationCall(
                     update_orders[f"publish/{key}"], bucket.group, "broadcast",
                     (bucket.numel,), bucket.dtype, root=bucket.owner_rank, domain=domain,
+                    communication_queue=bucket.group if domain == "device" else None,
                 ))
     for calls in manifests.values():
         if statistics:

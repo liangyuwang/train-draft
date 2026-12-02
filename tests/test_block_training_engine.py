@@ -177,8 +177,13 @@ class BlockTrainingEngineTests(unittest.TestCase):
             engines[rank] = TrainingEngine(store, (invocation,), executor, **kwargs)
             plans[rank] = engines[rank]._cached_step(
                 (Microbatch(object(), object()),), lambda *_: None, 1.0, "default").template
-        packets = [(rank, 0, plan.certificate, plan.manifest, describe_rank_graph(plan.graph), None)
-                   for rank, plan in plans.items()]
+        packets = []
+        for rank, plan in plans.items():
+            graph = plan.graph.copy()
+            # These fake backends cannot establish queue capability. The
+            # agreed serial mode must be installed before full certification.
+            graph.communication_concurrency = False
+            packets.append((rank, 0, plan.certificate, plan.manifest, describe_rank_graph(graph), None))
 
         def gather(output, packet, *, group):
             if isinstance(packet[2], str):
@@ -189,14 +194,17 @@ class BlockTrainingEngineTests(unittest.TestCase):
 
         for rank, engine in engines.items():
             def run(graph, *, outputs):
+                self.assertFalse(graph.communication_concurrency)
+                self.assertTrue(engine.executor.backend.validate_graph.called)
                 self.assertEqual(graph.fused_certificate, graph.execution_signature())
                 return ExecutionResult({outputs[0]: 1.0}, (), 0.0)
 
             engine.executor.run.side_effect = run
             with patch.dict("sys.modules", control_modules(gather)):
                 engine.train_step((Microbatch(object(), object()),), lambda *_: None, control_group=object())
-            # Admission is checked before selection and by the full certificate.
-            self.assertEqual(engine.executor.backend.validate_graph.call_count, 2)
+            # First-step admission validates the resolved graph during full
+            # certification, before the executor receives its marker.
+            self.assertEqual(engine.executor.backend.validate_graph.call_count, 1)
             engine.executor.run.assert_called_once()
 
     def test_remote_setup_failure_prevents_a_locally_supported_plan(self):

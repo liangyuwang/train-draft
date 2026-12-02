@@ -94,6 +94,9 @@ generations differ, all ranks participate in the full graph/manifest preflight.
 This also recertifies locally cached templates previously certified in different
 rank combinations. Only a common certified selection skips the full preflight; a
 local cache hit cannot skip a collective that another rank still needs.
+The initial selection also agrees on device communication capability and fixes
+one concurrent or serial mode before certification. Cached and newly compiled
+plans inherit that mode; changing capability requires rebuilding collectively.
 
 The control group supplied by the caller is retained for subsequent steps and
 must remain the same object. It remains caller-owned; the engine does not
