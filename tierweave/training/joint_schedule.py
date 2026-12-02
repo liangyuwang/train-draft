@@ -16,6 +16,7 @@ from ..core.communication import CommunicationCall, ParallelLayout, as_parallel_
 from ..core.parameters import ParameterPlacement
 from ..core.layout import BucketLayout, ParameterRegion
 from ..core.blocks import BlockPlan
+from ..core.pipeline_layout import PipelineLayout
 from ..compiler.validation import deterministic_topological_order as _topological
 
 
@@ -28,6 +29,8 @@ class PipelinePlanMetadata(Protocol):
     global_dependencies: Mapping[str, tuple[str, ...]]
     global_communication: tuple[str, ...]
     manifests: Mapping[int, tuple[CommunicationCall, ...]]
+    virtual_chunks: int
+    layout: PipelineLayout | None
 
 
 @dataclass(frozen=True)
@@ -106,6 +109,7 @@ def plan_joint_communication(
     host_statistics: bool = False,
     buckets: Sequence[BucketLayout] | None = None,
     block_plans: Mapping[int, Sequence[BlockPlan]] | None = None,
+    block_stages: Mapping[int, Mapping[str, int]] | None = None,
 ) -> JointCommunicationPlan:
     """Interleave stage-ready reductions with the PP drain without a global barrier.
 
@@ -135,13 +139,61 @@ def plan_joint_communication(
     Clipping reserves one FP32 SUM for squared norms and nonfinite flags.
     Finite-only statistics reserve one FP32 MAX flag collective. The global
     bucket layout selects the same CPU/device statistics domain on every rank.
+    VPP stages are logical chunk positions: ``stage % pp_degree`` selects the
+    physical position in each path. ``block_stages`` explicitly assigns every
+    rank-local invocation to one hosted logical stage. Reductions wait that
+    stage's final contribution; publication also waits all local chunks so
+    optimizer scratch and shared weight arenas cannot get ahead of readers.
     """
     mesh = as_parallel_topology(mesh)
     _integer(microbatches, "microbatches", positive=True)
+    virtual_chunks = getattr(pipeline_plan, "virtual_chunks", 1)
+    _integer(virtual_chunks, "virtual_chunks", positive=True)
+    layout = getattr(pipeline_plan, "layout", None)
+    if layout is None:
+        layout = PipelineLayout(mesh, virtual_chunks)
+    elif not isinstance(layout, PipelineLayout):
+        raise TypeError("Pipeline plan layout must be a PipelineLayout")
+    layout.require_topology(mesh)
+    if layout.virtual_chunks != virtual_chunks:
+        raise ValueError("Pipeline plan chunk count differs from its layout")
+    logical_stages = layout.logical_stages
     if any(not isinstance(value, bool) for value in (statistics, clipping, host_statistics)):
         raise TypeError("statistics, clipping and host_statistics must be bools")
     statistics = statistics or clipping
     blocks = None if block_plans is None else normalize_block_plans(mesh, block_plans)
+    stages_by_block: dict[int, dict[str, int]] = {}
+    if block_stages is not None and blocks is None:
+        raise ValueError("block_stages requires block_plans")
+    if blocks is not None:
+        declared = None
+        if layout.chunks:
+            for rank, plans in blocks.items():
+                layout.validate_invocations(rank, tuple(plan.id for plan in plans))
+            declared = {rank: layout.invocation_stages(rank) for rank in blocks}
+            if block_stages is None:
+                block_stages = declared
+        if block_stages is None:
+            if virtual_chunks > 1:
+                raise ValueError("VPP block plans require explicit block_stages")
+            stages_by_block = {rank: {plan.id: mesh.stage_of(rank) for plan in plans}
+                               for rank, plans in blocks.items()}
+        else:
+            if (not isinstance(block_stages, Mapping)
+                    or set(block_stages) != set(range(mesh.world_size))
+                    or any(type(rank) is not int for rank in block_stages)):
+                raise ValueError("block_stages must describe every global rank exactly once")
+            for rank, plans in blocks.items():
+                assigned = block_stages[rank]
+                if not isinstance(assigned, Mapping) or set(assigned) != {plan.id for plan in plans}:
+                    raise ValueError("block_stages must assign every rank-local invocation exactly once")
+                if declared is not None and dict(assigned) != declared[rank]:
+                    raise ValueError("block_stages differs from the canonical pipeline layout")
+                stages_by_block[rank] = dict(assigned)
+                for stage in assigned.values():
+                    _integer(stage, "block stage")
+                    if not layout.hosts(rank, stage):
+                        raise ValueError("Block stage must be hosted by its physical rank")
     registry = {placement.key: placement for placement in placements}
     if len(registry) != len(placements):
         raise ValueError("Parameter placement keys must be globally unique")
@@ -153,9 +205,7 @@ def plan_joint_communication(
         group = groups.get(placement.group)
         if group is None or placement.owner_rank not in group.ranks:
             raise ValueError(f"Invalid replica group/owner for {placement.key}")
-        if placement.stage >= mesh.pp_degree or any(
-            mesh.stage_of(rank) != placement.stage for rank in group.ranks
-        ):
+        if any(not layout.hosts(rank, placement.stage) for rank in group.ranks):
             raise ValueError(f"Parameter {placement.key} spans pipeline stages")
 
     if buckets is None:
@@ -183,7 +233,7 @@ def plan_joint_communication(
     operations = {node for node in logical
                   if re.fullmatch(r"pipeline\.stage\d+\.mb\d+\.(forward|backward)", node)}
     expected_operations = {f"pipeline.stage{stage}.mb{microbatch}.{phase}"
-                           for stage in range(mesh.pp_degree)
+                           for stage in range(logical_stages)
                            for microbatch in range(microbatches)
                            for phase in ("forward", "backward")}
     if operations != expected_operations:
@@ -217,6 +267,21 @@ def plan_joint_communication(
             full = path_node(path_index, node)
             pp_nodes[old_order] = full
             priority[full] = (0, old_order)
+    if virtual_chunks > 1:
+        # The VPP compiler orders matched transfers by its physical schedule's
+        # logical clock. Preserve that relative order while inserting module
+        # protocols and updates: a ready-first lexical traversal can otherwise
+        # issue a far-future receive first and serialize independent chunks.
+        # These are planner issue-order constraints. Runtime graphs keep their
+        # local queue projection and actual buffer dependencies; no cross-rank
+        # completion barrier is introduced between disjoint PP transfers.
+        for path_index in range(path_count):
+            previous = None
+            for node in transfer_names:
+                full = path_node(path_index, node)
+                if previous is not None:
+                    dependencies[full] = tuple(dict.fromkeys((*dependencies[full], previous)))
+                previous = full
     seen_pp_orders = {call.order for calls in pipeline_plan.manifests.values() for call in calls}
     if seen_pp_orders != set(pp_nodes):
         raise ValueError("Pipeline transfer ordinals do not match its global logical graph")
@@ -225,30 +290,32 @@ def plan_joint_communication(
     block_contracts = {}
     if blocks is not None:
         for rank, plans in blocks.items():
-            stage, path_index = mesh.stage_of(rank), mesh.path_index(rank)
-            for microbatch in range(microbatches):
-                for phase in ("forward", "backward"):
-                    stage_node = path_node(path_index, f"pipeline.stage{stage}.mb{microbatch}.{phase}")
-                    previous = dependencies[stage_node]
-                    sequence = plans if phase == "forward" else tuple(reversed(plans))
-                    for plan in sequence:
-                        contract = plan.contract(phase)
-                        if contract is None:
-                            continue
-                        # A shared node joins every participant's input and
-                        # stage-order dependencies. Reversed per-rank protocol
-                        # order therefore becomes a visible dependency cycle.
-                        node = f"block/{(contract.group, plan.id, microbatch, phase)!r}"
-                        dependencies[node] = tuple(dict.fromkeys((*dependencies.get(node, ()), *previous)))
-                        if node not in block_contracts:
-                            priority[node] = (0, len(pp_nodes) + len(block_contracts))
-                            block_contracts[node] = contract
-                        block_nodes[rank, microbatch, plan.id, phase] = node
-                        previous = (node,)
-                    dependencies[stage_node] = previous
+            path_index = mesh.path_index(rank)
+            for stage in layout.stages_for_rank(rank):
+                stage_plans = tuple(plan for plan in plans if stages_by_block[rank][plan.id] == stage)
+                for microbatch in range(microbatches):
+                    for phase in ("forward", "backward"):
+                        stage_node = path_node(path_index, f"pipeline.stage{stage}.mb{microbatch}.{phase}")
+                        previous = dependencies[stage_node]
+                        sequence = stage_plans if phase == "forward" else tuple(reversed(stage_plans))
+                        for plan in sequence:
+                            contract = plan.contract(phase)
+                            if contract is None:
+                                continue
+                            # A shared node joins every participant's input and
+                            # stage-order dependencies. Reversed per-rank protocol
+                            # order therefore becomes a visible dependency cycle.
+                            node = f"block/{(contract.group, plan.id, microbatch, phase)!r}"
+                            dependencies[node] = tuple(dict.fromkeys((*dependencies.get(node, ()), *previous)))
+                            if node not in block_contracts:
+                                priority[node] = (0, len(pp_nodes) + len(block_contracts))
+                                block_contracts[node] = contract
+                            block_nodes[rank, microbatch, plan.id, phase] = node
+                            previous = (node,)
+                        dependencies[stage_node] = previous
 
-    def last_backward(rank: int) -> str:
-        stage, path_index = mesh.stage_of(rank), mesh.path_index(rank)
+    def last_backward(rank: int, stage: int) -> str:
+        path_index = mesh.path_index(rank)
         logical_id = f"pipeline.stage{stage}.mb{microbatches - 1}.backward"
         node = path_node(path_index, logical_id)
         if node not in dependencies:
@@ -264,7 +331,8 @@ def plan_joint_communication(
         # contributes a prerequisite here; the lowered rank graph additionally
         # certifies its actual final gradient contribution and reader releases.
         dependencies[reduction] = tuple(dict.fromkeys(
-            last_backward(rank) for member in bucket.keys for rank in groups[registry[member].group].ranks
+            last_backward(rank, registry[member].stage)
+            for member in bucket.keys for rank in groups[registry[member].group].ranks
         ))
         priority[reduction] = (1, index)
         update_nodes[reduction] = reduction
@@ -279,6 +347,9 @@ def plan_joint_communication(
         deps = [f"reduce/{key}"]
         if statistics:
             deps.append("statistics")
+        if virtual_chunks > 1:
+            deps.extend(last_backward(rank, stage) for rank in groups[bucket.group].ranks
+                        for stage in layout.stages_for_rank(rank))
         if previous_publication is not None:
             deps.append(previous_publication)
         dependencies[publication] = tuple(deps)
@@ -287,7 +358,8 @@ def plan_joint_communication(
         previous_publication = publication
     dependencies["commit"] = tuple(dict.fromkeys(
         [*(f"publish/{bucket.id}" for bucket in buckets),
-         *(last_backward(rank) for rank in range(mesh.world_size))]
+         *(last_backward(rank, stage) for rank in range(mesh.world_size)
+           for stage in layout.stages_for_rank(rank))]
     ))
     priority["commit"] = (4, 0)
     update_nodes["commit"] = "commit"

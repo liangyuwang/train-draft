@@ -71,6 +71,15 @@ replicas and optimizer owners. `ParallelMesh` remains a compatibility constructo
 See [parallel contracts](docs/parallel_contracts.md) and the metadata-only
 [module-group example](examples/inspect_module_groups.py).
 
+PP also supports [static interleaved virtual chunks](docs/pipeline.md#virtual-pipeline-chunks).
+Chunks share one rank's storage and offload windows; `V=1` preserves ordinary
+1F1B. The first VPP version requires microbatches divisible by physical PP degree.
+The [profile-driven planner](docs/planning.md#virtual-pipeline-planning) chooses
+unequal chunk sizes under shared physical-rank memory budgets. Its immutable
+`PipelineLayout` also supports manual boundaries. Run the metadata-only
+[planning and certification example](examples/inspect_virtual_pipeline.py) with
+`python -m examples.inspect_virtual_pipeline`.
+
 Use explicit subpackage APIs:
 
 ```python

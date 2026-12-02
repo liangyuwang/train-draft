@@ -5,7 +5,8 @@ single-stage engine and the PP 1F1B compiler use the same implementation.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from types import MappingProxyType
 from typing import Any, Callable, Mapping, Sequence
 
 from ..core.graph import Lane, Task, TaskContext, TaskGraph
@@ -56,64 +57,161 @@ class _BackwardResult:
     gradients: dict[str, Any]
 
 
-class FunctionalStageLowerer:
-    """Lower one stage's invocation sequence under a fixed parameter version.
+@dataclass
+class RankLoweringContext:
+    """One rank's compiler state, shared explicitly by all of its chunk views.
 
-    Inputs and targets are supplied only where consumed: first-stage inputs,
-    last-stage targets. Intermediate ranks may supply microbatch placeholders.
-    Recomputed blocks use temporary weight windows. Retained graphs keep their
-    weight leases through backward; their streamed keys use a separate shared
-    step cache, so saved graphs cannot hold up the prefetch window.
+    Admission queues, old-version readers and retained-cache lifetime belong
+    here. A chunk never allocates its own copy of these structures. Saved
+    records, targets and local retirement IDs remain on the chunk lowerer.
     """
 
+    store: ParameterStore
+    microbatches: int
+    batches: tuple[Any, ...]
+    version: int
+    prefix: str
+    prefetch_depth: int
+    grad_transfer_window: int
+    retained_keys: tuple[str, ...]
+    loss_fn: Callable[[Any, Any], Any] | None
+    loss_scale: float
+    capture_external_stream: bool
+    dynamic_step: bool
+    expected_retirements: int
+    graph: TaskGraph | None = field(default=None, init=False)
+    last_backward: dict[str, str] = field(default_factory=dict, init=False)
+    reader_releases: dict[str, list[str]] = field(init=False)
+    retained_reader_releases: list[str] = field(default_factory=list, init=False)
+    cleanup: list[str] = field(default_factory=list, init=False)
+    loss_copies: list[str] = field(default_factory=list, init=False)
+    retirement_ids: dict[int | tuple[int, int], str] = field(default_factory=dict, init=False)
+    operation_releases: list[str] = field(default_factory=list, init=False)
+    gradient_releases: list[str] = field(default_factory=list, init=False)
+    last_cpu_accumulation: dict[str, str] = field(default_factory=dict, init=False)
+    phase_tasks: dict[tuple[int, str, str], str] = field(default_factory=dict, init=False)
+    retained_load: str | None = field(default=None, init=False)
+    retained_input_release: str | None = field(default=None, init=False)
+
+    def __post_init__(self) -> None:
+        self.reader_releases = {key: [] for key in self.store.entries}
+
+    @property
+    def begin_id(self) -> str:
+        return f"{self.prefix}/begin"
+
+    def version_for(self, ctx: TaskContext) -> int:
+        return require_step_bindings(ctx).version if self.dynamic_step else self.version
+
+    def add(
+        self, name: str, lane: Lane, action: Callable[[TaskContext], Any],
+        dependencies: Sequence[str] = (), *, priority: int = 0, seconds: float = 0,
+        prefix: str | None = None, public: bool = False,
+    ) -> str:
+        if self.graph is None:
+            raise RuntimeError("Call setup before lowering stage operations")
+        key = name if public else f"{prefix or self.prefix}/{name}"
+        self.graph.add(Task(key, lane, action, tuple(dict.fromkeys(dependencies)),
+                            priority=priority, estimated_seconds=seconds))
+        return key
+
+    def setup(self, graph: TaskGraph) -> None:
+        if self.graph is not None:
+            if self.graph is not graph:
+                raise ValueError("All virtual pipeline chunks must share one task graph")
+            return
+        self.graph = graph
+        external_event = None
+        if not self.dynamic_step and self.capture_external_stream and self.store.device.type == "cuda":
+            import torch
+
+            external_event = torch.cuda.current_stream(self.store.device).record_event()
+
+        def begin(ctx: TaskContext) -> None:
+            event = require_step_bindings(ctx).external_event if self.dynamic_step else external_event
+            if event is not None:
+                ctx.backend.torch.cuda.current_stream(self.store.device).wait_event(event)
+            self.store.begin_step(self.version_for(ctx))
+
+        self.add(self.begin_id, Lane.COMPUTE, begin, public=True)
+        if self.retained_keys:
+            staged = self.add("retained_weights/stage", Lane.CPU,
+                lambda ctx: self.store.stage_retained_weights(self.version_for(ctx)), (self.begin_id,))
+            self.retained_load = self.add("retained_weights/load", Lane.H2D,
+                lambda ctx: self.store.load_retained_weights(ctx.get(staged), ctx), (staged,))
+            self.retained_input_release = self.add("retained_weights/input_release", Lane.CPU,
+                lambda ctx: ctx.get(staged).release(), (staged, self.retained_load), priority=20)
+            self.cleanup.append(self.retained_input_release)
+
+    def retire(self, stage: int | None, microbatch: int, task_id: str) -> None:
+        key = microbatch if stage is None else (stage, microbatch)
+        if key in self.retirement_ids:
+            raise ValueError("A chunk microbatch can only retire once")
+        self.retirement_ids[key] = task_id
+        self.cleanup.append(task_id)
+        if self.retained_keys and len(self.retirement_ids) == self.expected_retirements:
+            readers = tuple(task for key in self.retained_keys for task in self.reader_releases[key])
+            self.cleanup.append(self.add("retained_weights/release", Lane.CPU,
+                lambda ctx: self.store.release_retained_weights(),
+                (self.retained_load, self.retained_input_release, *readers), priority=20))
+
+
+class _ChunkLowerer:
+    """Chunk-local autograd records over one explicit rank lowering context."""
+
     def __init__(
-        self, store: ParameterStore, invocations: Sequence[Invocation], batches: Sequence[Any],
-        *, version: int, prefetch_depth: int, loss_fn: Callable[[Any, Any], Any] | None,
-        loss_scale: float = 1.0, prefix: str | None = None, capture_external_stream: bool = True,
-        retained_keys: Sequence[str] = (), grad_transfer_window: int = 2,
-        dynamic_step: bool = False,
+        self, context: RankLoweringContext, invocations: Sequence[Invocation], *,
+        prefix: str, has_loss: bool, stage: int | None = None,
     ) -> None:
-        if prefetch_depth < 1:
-            raise ValueError("Prefetch depth must be positive")
-        if type(grad_transfer_window) is not int or grad_transfer_window < 1:
-            raise ValueError("Gradient transfer window must be a positive integer")
-        if not isinstance(capture_external_stream, bool):
-            raise TypeError("capture_external_stream must be a bool")
-        if not isinstance(dynamic_step, bool):
-            raise TypeError("dynamic_step must be a bool")
-        self.store = store
+        self.rank_context = context
         self.invocations = tuple(invocations)
-        self.dynamic_step = dynamic_step
-        self.microbatches = len(batches)
-        self.batches = () if dynamic_step else tuple(batches)
-        self.version = version
-        self.prefetch_depth = prefetch_depth
-        self.grad_transfer_window = grad_transfer_window
-        self.has_loss = loss_fn is not None
-        self.loss_fn = None if dynamic_step else loss_fn
-        self.loss_scale = 1.0 if dynamic_step else loss_scale
-        self.capture_external_stream = capture_external_stream
-        self.retained_keys = tuple(dict.fromkeys(retained_keys))
-        self.prefix = prefix or f"step{version}"
-        self.begin_id = f"{self.prefix}/begin"
-        self.graph: TaskGraph | None = None
-        self.last_backward: dict[str, str] = {}
-        self.reader_releases: dict[str, list[str]] = {key: [] for key in store.entries}
-        self.retained_reader_releases: list[str] = []
-        self.cleanup: list[str] = []
-        self.loss_copies: list[str] = []
+        self.prefix = prefix
+        self.has_loss = has_loss
+        self._chunk_stage = stage
+        self._setup_complete = False
         self.first_forward_ids: dict[int, str] = {}
-        self.retirement_ids: dict[int, str] = {}
+        self._local_retirement_ids: dict[int, str] = {}
         self._records: dict[int, list[str]] = {}
         self._targets: dict[int, str] = {}
-        self._operation_releases: list[str] = []
         self._microbatch_cleanup: dict[int, list[str]] = {}
         self._retained_leases: dict[tuple[int, int], str] = {}
-        self._retained_load: str | None = None
-        self._retained_input_release: str | None = None
-        self._phase_tasks: dict[tuple[int, str, str], str] = {}
-        self._gradient_releases: list[str] = []
-        self._last_cpu_accumulation: dict[str, str] = {}
+
+    @property
+    def store(self) -> ParameterStore:
+        return self.rank_context.store
+
+    @property
+    def graph(self) -> TaskGraph | None:
+        return self.rank_context.graph
+
+    @property
+    def begin_id(self) -> str:
+        return self.rank_context.begin_id
+
+    @property
+    def last_backward(self) -> dict[str, str]:
+        return self.rank_context.last_backward
+
+    @property
+    def reader_releases(self) -> dict[str, list[str]]:
+        return self.rank_context.reader_releases
+
+    @property
+    def retained_reader_releases(self) -> list[str]:
+        return self.rank_context.retained_reader_releases
+
+    @property
+    def cleanup(self) -> list[str]:
+        return self.rank_context.cleanup
+
+    @property
+    def loss_copies(self) -> list[str]:
+        return self.rank_context.loss_copies
+
+    @property
+    def retirement_ids(self) -> dict[int | tuple[int, int], str]:
+        return (self.rank_context.retirement_ids if self._chunk_stage is None
+                else self._local_retirement_ids)
 
     def bind_communication(
         self, graph: TaskGraph, orders: Mapping[tuple[int, int, str, str], int],
@@ -130,9 +228,9 @@ class FunctionalStageLowerer:
                 if contract is None:
                     continue
                 resources = getattr(call.communication, f"{phase}_resources")
-                for microbatch in range(self.microbatches):
+                for microbatch in range(self.rank_context.microbatches):
                     order = orders[self.store.rank, microbatch, call.id, phase]
-                    task_id = self._phase_tasks[microbatch, call.id, phase]
+                    task_id = self.rank_context.phase_tasks[microbatch, call.id, phase]
                     graph.tasks[task_id] = replace(graph.tasks[task_id], fused=contract,
                                                   resources=resources, communication_order=order)
                     calls.append(CommunicationCall(order, contract.group, "fused", (), "fused", fused=contract))
@@ -144,45 +242,23 @@ class FunctionalStageLowerer:
         dependencies: Sequence[str] = (), *, priority: int = 0, seconds: float = 0,
         public: bool = False,
     ) -> str:
-        if self.graph is None:
-            raise RuntimeError("Call setup before lowering stage operations")
-        key = name if public else f"{self.prefix}/{name}"
-        self.graph.add(Task(key, lane, action, tuple(dict.fromkeys(dependencies)),
-                            priority=priority, estimated_seconds=seconds))
-        return key
+        return self.rank_context.add(name, lane, action, dependencies, priority=priority,
+                                     seconds=seconds, prefix=self.prefix, public=public)
 
     def _check_graph(self, graph: TaskGraph) -> None:
-        if graph is not self.graph:
+        if getattr(self, "chunk_lowerers", None):
+            raise ValueError("Lower virtual pipeline operations through chunk_lowerers")
+        if not self._setup_complete or graph is not self.graph:
             raise ValueError("A stage lowerer belongs to exactly one task graph")
 
     def _version(self, ctx: TaskContext) -> int:
-        return require_step_bindings(ctx).version if self.dynamic_step else self.version
+        return self.rank_context.version_for(ctx)
 
     def setup(self, graph: TaskGraph) -> None:
-        if self.graph is not None:
+        if self._setup_complete or (getattr(self, "chunk_lowerers", None) and self.graph is not None):
             raise RuntimeError("A stage lowerer cannot be compiled twice")
-        self.graph = graph
-        external_event = None
-        if not self.dynamic_step and self.capture_external_stream and self.store.device.type == "cuda":
-            import torch
-
-            external_event = torch.cuda.current_stream(self.store.device).record_event()
-
-        def begin(ctx: TaskContext) -> None:
-            event = require_step_bindings(ctx).external_event if self.dynamic_step else external_event
-            if event is not None:
-                ctx.backend.torch.cuda.current_stream(self.store.device).wait_event(event)
-            self.store.begin_step(self._version(ctx))
-
-        self._add(self.begin_id, Lane.COMPUTE, begin, public=True)
-        if self.retained_keys:
-            staged = self._add("retained_weights/stage", Lane.CPU,
-                               lambda ctx: self.store.stage_retained_weights(self._version(ctx)), (self.begin_id,))
-            self._retained_load = self._add("retained_weights/load", Lane.H2D,
-                lambda ctx: self.store.load_retained_weights(ctx.get(staged), ctx), (staged,))
-            self._retained_input_release = self._add("retained_weights/input_release", Lane.CPU,
-                lambda ctx: ctx.get(staged).release(), (staged, self._retained_load), priority=20)
-            self.cleanup.append(self._retained_input_release)
+        self.rank_context.setup(graph)
+        self._setup_complete = True
 
     def _copy_payload(
         self, name: str, microbatch: int, field: str, dependencies: Sequence[str],
@@ -191,7 +267,7 @@ class FunctionalStageLowerer:
         def stage(ctx: TaskContext) -> Any:
             import torch
 
-            batches = require_step_bindings(ctx).batches if self.dynamic_step else self.batches
+            batches = require_step_bindings(ctx).batches if self.rank_context.dynamic_step else self.rank_context.batches
             payload = getattr(batches[microbatch], field)
             if field == "input" and payload is None:
                 raise ValueError("The first pipeline stage needs each microbatch input")
@@ -214,7 +290,7 @@ class FunctionalStageLowerer:
         self._check_graph(graph)
         # Tensor validation occurs in the runtime action to keep compilation
         # available with metadata-only test descriptors.
-        if not self.dynamic_step and self.batches[microbatch].input is None:
+        if not self.rank_context.dynamic_step and self.rank_context.batches[microbatch].input is None:
             raise ValueError("The first pipeline stage needs each microbatch input")
         self._copy_payload(f"mb{microbatch}/input", microbatch, "input", dependencies, output_id=task_id)
 
@@ -223,13 +299,13 @@ class FunctionalStageLowerer:
         # multiple buckets. Weight views keep parameter identity and shape;
         # bucket layout only changes their backing storage and transfer slots.
         dependencies = [self.begin_id]
-        if len(self._operation_releases) >= self.prefetch_depth:
-            dependencies.append(self._operation_releases[-self.prefetch_depth])
+        if len(self.rank_context.operation_releases) >= self.rank_context.prefetch_depth:
+            dependencies.append(self.rank_context.operation_releases[-self.rank_context.prefetch_depth])
         staged = self._add(f"{name}/stage", Lane.CPU,
                            lambda ctx: self.store.stage_weights(keys, self._version(ctx)), dependencies)
         loaded = self._add(f"{name}/load", Lane.H2D,
                            lambda ctx: self.store.load_weights(ctx.get(staged), ctx),
-                           (staged, *((self._retained_load,) if any(key in self.retained_keys for key in keys) else ())))
+                           (staged, *((self.rank_context.retained_load,) if any(key in self.rank_context.retained_keys for key in keys) else ())))
         return staged, loaded
 
     def _release_staging(self, name: str, microbatch: int, staged: str, loaded: str, computed: str) -> str:
@@ -240,7 +316,7 @@ class FunctionalStageLowerer:
         """
         released = self._add(f"{name}/input_release", Lane.CPU,
                              lambda ctx: ctx.get(staged).release(), (staged, loaded, computed), priority=20)
-        self._operation_releases.append(released)
+        self.rank_context.operation_releases.append(released)
         self.cleanup.append(released)
         self._microbatch_cleanup.setdefault(microbatch, []).append(released)
         return released
@@ -253,7 +329,7 @@ class FunctionalStageLowerer:
             ctx.get(staged).release()
 
         released = self._add(f"{name}/release", Lane.CPU, release, (staged, loaded, computed), priority=20)
-        self._operation_releases.append(released)
+        self.rank_context.operation_releases.append(released)
         self.cleanup.append(released)
         self._microbatch_cleanup.setdefault(microbatch, []).append(released)
         for key in keys:
@@ -288,7 +364,7 @@ class FunctionalStageLowerer:
 
             deps = (loaded, source, *(dependencies if index == 0 else ()))
             computed = self._add(name, Lane.COMPUTE, forward, deps, seconds=call.forward_seconds)
-            self._phase_tasks[microbatch, call.id, "forward"] = computed
+            self.rank_context.phase_tasks[microbatch, call.id, "forward"] = computed
             records.append(computed)
             if call.activation_policy == "retain":
                 self._retained_leases[microbatch, index] = loaded
@@ -309,9 +385,9 @@ class FunctionalStageLowerer:
         def loss(ctx: TaskContext) -> tuple[Any, Any]:
             import torch
 
-            bindings = require_step_bindings(ctx) if self.dynamic_step else None
-            loss_fn = bindings.loss_fn if bindings is not None else self.loss_fn
-            loss_scale = bindings.loss_scale if bindings is not None else self.loss_scale
+            bindings = require_step_bindings(ctx) if self.rank_context.dynamic_step else None
+            loss_fn = bindings.loss_fn if bindings is not None else self.rank_context.loss_fn
+            loss_scale = bindings.loss_scale if bindings is not None else self.rank_context.loss_scale
             if loss_fn is None:
                 raise ValueError("Only a stage with a loss adapter can lower loss gradients")
             with torch.enable_grad():
@@ -354,8 +430,8 @@ class FunctionalStageLowerer:
             reserved = None
             if cpu_keys:
                 slot_deps = [self.begin_id]
-                if len(self._gradient_releases) >= self.grad_transfer_window:
-                    slot_deps.append(self._gradient_releases[-self.grad_transfer_window])
+                if len(self.rank_context.gradient_releases) >= self.rank_context.grad_transfer_window:
+                    slot_deps.append(self.rank_context.gradient_releases[-self.rank_context.grad_transfer_window])
                 # Admit before backward produces gradients. This bounds GPU
                 # sources as well as host receives, independently of weights.
                 reserved = self._add(f"{name}/gradient_reserve", Lane.CPU,
@@ -382,7 +458,7 @@ class FunctionalStageLowerer:
                     *((reserved,) if reserved is not None else ()),
                     *(dependencies if index == len(self.invocations) - 1 else ()))
             computed = self._add(name, Lane.COMPUTE, backward, deps, seconds=call.backward_seconds)
-            self._phase_tasks[microbatch, call.id, "backward"] = computed
+            self.rank_context.phase_tasks[microbatch, call.id, "backward"] = computed
             upstream = computed
             for key in keys:
                 self.last_backward[key] = computed
@@ -398,18 +474,18 @@ class FunctionalStageLowerer:
                     return self.store.copy_gradients_to_cpu(packet, ctx.get(lease), ctx)
 
                 copied = self._add(f"{name}/gradient_copy", Lane.D2H, copy_gradients, (computed, reserved))
-                previous = tuple(self._last_cpu_accumulation[key] for key in cpu_keys
-                                 if key in self._last_cpu_accumulation)
+                previous = tuple(self.rank_context.last_cpu_accumulation[key] for key in cpu_keys
+                                 if key in self.rank_context.last_cpu_accumulation)
                 accumulated = self._add(f"{name}/gradient_accumulate", Lane.CPU,
                     lambda ctx, source=copied: self.store.accumulate_cpu_gradients(ctx.get(source)),
                     (copied, *previous), priority=20)
                 # The store releases the receive slot after accumulation. These
                 # tasks do not hold activation/weight readers or PP input grads.
-                self._gradient_releases.append(accumulated)
+                self.rank_context.gradient_releases.append(accumulated)
                 self.cleanup.append(accumulated)
                 for key in cpu_keys:
                     self.last_backward[key] = accumulated
-                    self._last_cpu_accumulation[key] = accumulated
+                    self.rank_context.last_cpu_accumulation[key] = accumulated
             released = self._add(f"{name}/record_release", Lane.CPU,
                                  lambda ctx, rid=record: ctx.get(rid).release(), (record, computed), priority=20)
             self.cleanup.append(released)
@@ -428,11 +504,80 @@ class FunctionalStageLowerer:
         self._add(task_id, Lane.COMPUTE, lambda ctx: ctx.get(upstream), (upstream,), public=True)
         retired = self._add(f"mb{microbatch}/retired", Lane.CPU, lambda ctx: None,
                             (task_id, *self._microbatch_cleanup[microbatch]), priority=20)
-        self.retirement_ids[microbatch] = retired
-        self.cleanup.append(retired)
-        if self.retained_keys and len(self.retirement_ids) == self.microbatches:
-            readers = tuple(task for key in self.retained_keys for task in self.reader_releases[key])
-            self.cleanup.append(self._add("retained_weights/release", Lane.CPU,
-                lambda ctx: self.store.release_retained_weights(),
-                (self._retained_load, self._retained_input_release, *readers), priority=20))
+        if self._chunk_stage is not None:
+            self._local_retirement_ids[microbatch] = retired
+        self.rank_context.retire(self._chunk_stage, microbatch, retired)
         return retired
+
+
+class FunctionalStageLowerer(_ChunkLowerer):
+    """Compile functional blocks with one rank-wide resource context.
+
+    Ordinary PP exposes the single local chunk directly. For VPP, ``chunks``
+    partitions the flat invocation list and ``chunk_lowerers`` exposes views
+    with independent records over the same context. The parent retains the
+    aggregate update dependencies and binds all module protocols once.
+    """
+
+    def __init__(
+        self, store: ParameterStore, invocations: Sequence[Invocation], batches: Sequence[Any],
+        *, version: int, prefetch_depth: int, loss_fn: Callable[[Any, Any], Any] | None,
+        loss_scale: float = 1.0, prefix: str | None = None, capture_external_stream: bool = True,
+        retained_keys: Sequence[str] = (), grad_transfer_window: int = 2,
+        dynamic_step: bool = False,
+        chunks: Mapping[int, Sequence[Invocation]] | None = None,
+    ) -> None:
+        if prefetch_depth < 1:
+            raise ValueError("Prefetch depth must be positive")
+        if type(grad_transfer_window) is not int or grad_transfer_window < 1:
+            raise ValueError("Gradient transfer window must be a positive integer")
+        if not isinstance(capture_external_stream, bool):
+            raise TypeError("capture_external_stream must be a bool")
+        if not isinstance(dynamic_step, bool):
+            raise TypeError("dynamic_step must be a bool")
+        prefix = prefix or f"step{version}"
+        context = RankLoweringContext(
+            store=store, microbatches=len(batches), batches=() if dynamic_step else tuple(batches),
+            version=version, prefix=prefix, prefetch_depth=prefetch_depth,
+            grad_transfer_window=grad_transfer_window, retained_keys=tuple(dict.fromkeys(retained_keys)),
+            loss_fn=None if dynamic_step else loss_fn, loss_scale=1.0 if dynamic_step else loss_scale,
+            capture_external_stream=capture_external_stream, dynamic_step=dynamic_step,
+            expected_retirements=len(batches),
+        )
+        super().__init__(context, invocations, prefix=prefix, has_loss=loss_fn is not None)
+        self.chunk_lowerers: Mapping[int, _ChunkLowerer] = MappingProxyType({})
+        if chunks is not None:
+            self._configure_chunks(chunks)
+
+    def _configure_chunks(self, chunks: Mapping[int, Sequence[Invocation]]) -> None:
+        if not isinstance(chunks, Mapping) or not chunks:
+            raise ValueError("chunks must map logical stages to nonempty invocation sequences")
+        if any(type(stage) is not int or stage < 0 for stage in chunks):
+            raise ValueError("Chunk stages must be nonnegative integers")
+        ordered = {stage: tuple(chunks[stage]) for stage in sorted(chunks)}
+        flattened = tuple(call for calls in ordered.values() for call in calls)
+        if (any(not calls for calls in ordered.values())
+                or len(flattened) != len(self.invocations)
+                or any(left is not right for left, right in zip(flattened, self.invocations))
+                or len({call.id for call in flattened}) != len(flattened)):
+            raise ValueError("Chunks must partition the ordered invocations exactly once")
+        parameter_stages: dict[str, int] = {}
+        for stage, calls in ordered.items():
+            for call in calls:
+                for key in call.block.parameter_keys:
+                    if parameter_stages.setdefault(key, stage) != stage:
+                        raise ValueError("Shared parameters across virtual pipeline chunks are unsupported")
+        last_stage = max(ordered)
+        self.chunk_lowerers = MappingProxyType({stage: _ChunkLowerer(
+            self.rank_context, calls, prefix=f"{self.prefix}/chunk{stage}",
+            has_loss=self.has_loss and stage == last_stage, stage=stage,
+        ) for stage, calls in ordered.items()})
+        self.rank_context.expected_retirements = self.rank_context.microbatches * len(ordered)
+
+    @property
+    def batches(self) -> tuple[Any, ...]:
+        return self.rank_context.batches
+
+    @property
+    def loss_fn(self) -> Callable[[Any, Any], Any] | None:
+        return self.rank_context.loss_fn

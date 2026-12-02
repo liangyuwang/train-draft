@@ -11,6 +11,7 @@ from typing import Any, Callable, Mapping, Sequence
 from ..core.blocks import BlockPlan, Invocation
 from ..core.fused import SchedulingPolicy
 from ..core.communication import CommunicationCall, ParallelLayout, as_parallel_topology
+from ..core.pipeline_layout import PipelineLayout, normalize_pipeline_chunks, normalize_stage_costs
 from ..runtime.distributed import Communicator
 from ..core.graph import Lane, Task, TaskContext, TaskGraph
 from ..runtime.executor import Executor, ExecutionResult
@@ -25,7 +26,7 @@ from .joint_schedule import JointCommunicationPlan, normalize_block_plans, plan_
 from .options import engine_option_default, validate_engine_options
 from .precision import resolve_invocation_precision
 from .buffers import buffer_slot_bytes, buffer_slot_layouts
-from .schedules import make_1f1b_schedule
+from .schedules import make_interleaved_1f1b_schedule
 from .step_bindings import StepBindings, bind_step_graph, require_step_bindings
 from .topology import bind_topology_resources
 from ..runtime.weights import Residency
@@ -101,13 +102,34 @@ class PipelineConfig:
     The registry contains every unique parameter, its one pipeline stage,
     actual replica group and complete-unit owner. Boundary shapes describe one
     local microbatch. Cross-stage shared parameter replication is rejected.
+
+    With virtual_chunks > 1, stages are logical: chunk * physical_PP + stage.
+    chunks[global_rank][chunk] lists that chunk's invocation IDs in forward
+    order. Every rank hosts the same number of nonempty chunks of whole blocks;
+    its flat invocation list is their concatenation. Physical groups are unchanged.
     """
 
     boundaries: tuple[TensorSpec, ...]
     parameters: tuple[ParameterPlacement, ...]
     gradient_boundaries: tuple[TensorSpec, ...] | None = None
+    virtual_chunks: int | None = None
+    chunks: tuple[tuple[tuple[str, ...], ...], ...] = ()
+    layout: PipelineLayout | None = None
+    stage_costs: tuple[tuple[float, float], ...] = ()
 
     def __post_init__(self) -> None:
+        if self.layout is not None and not isinstance(self.layout, PipelineLayout):
+            raise TypeError("layout must be a PipelineLayout")
+        virtual_chunks = self.virtual_chunks
+        if virtual_chunks is None:
+            virtual_chunks = self.layout.virtual_chunks if self.layout is not None else 1
+        chunks = normalize_pipeline_chunks(virtual_chunks, self.chunks)
+        if self.layout is not None:
+            if virtual_chunks != self.layout.virtual_chunks or (chunks and chunks != self.layout.chunks):
+                raise ValueError("Legacy chunk settings differ from the supplied PipelineLayout")
+            chunks = self.layout.chunks
+        if virtual_chunks > 1 and not chunks:
+            raise ValueError("VPP requires an explicit chunk registry for every rank")
         boundaries = tuple(self.boundaries)
         parameters = tuple(self.parameters)
         gradients = tuple(self.gradient_boundaries) if self.gradient_boundaries is not None else boundaries
@@ -127,6 +149,26 @@ class PipelineConfig:
         object.__setattr__(self, "boundaries", boundaries)
         object.__setattr__(self, "parameters", parameters)
         object.__setattr__(self, "gradient_boundaries", gradients)
+        object.__setattr__(self, "virtual_chunks", virtual_chunks)
+        object.__setattr__(self, "chunks", chunks)
+        object.__setattr__(self, "stage_costs", normalize_stage_costs(self.stage_costs, len(boundaries) + 1))
+
+    def resolve_layout(self, topology: ParallelLayout) -> PipelineLayout:
+        """Resolve legacy inputs once, or consume the planner's exact layout."""
+        topology = as_parallel_topology(topology)
+        if self.layout is not None:
+            if self.layout.topology != topology:
+                raise ValueError("Pipeline layout topology differs from the communicator")
+            layout = self.layout
+        else:
+            layout = PipelineLayout(topology, self.virtual_chunks, self.chunks)
+        if len(self.boundaries) != layout.logical_stages - 1:
+            raise ValueError("Boundary count must equal logical PP degree minus one")
+        return layout
+
+    def signature(self, layout: PipelineLayout) -> tuple[Any, ...]:
+        """Certify resolved semantics independently of legacy/new input syntax."""
+        return (layout, self.boundaries, self.gradient_boundaries, self.parameters, self.stage_costs)
 
 
 @dataclass(frozen=True)
@@ -307,6 +349,8 @@ class TrainingEngine:
         elif communicator is not None and mesh is not None:
             if mesh.pp_degree != 1:
                 raise ValueError("A multi-stage mesh requires PipelineConfig for integrated scheduling")
+        self._pipeline_layout = (None if mesh is None else
+                                 PipelineLayout(mesh) if pipeline is None else pipeline.resolve_layout(mesh))
         self.parameter_groups = MappingProxyType(dict(parameter_groups or {}))
         if communicator is not None and parameter_order is None:
             raise ValueError("Distributed execution requires a globally agreed parameter_order")
@@ -370,11 +414,16 @@ class TrainingEngine:
                 if any(rank in mesh.rank_hosts and mesh.rank_hosts[rank] != host
                        for rank, host in self.layout_plan.rank_hosts.items()):
                     raise ValueError("Bucket layout and mesh disagree on physical host placement")
+                self._pipeline_layout.validate_hosted_stages(self.layout_plan.rank_stages)
+                placements = (None if self.pipeline is None else
+                              {item.key: item for item in self.pipeline.parameters})
                 for bucket in self.layout_plan.buckets:
-                    if (bucket.stage >= mesh.pp_degree or any(
-                            mesh.stage_of(rank) != bucket.stage
-                            for rank in layout_groups[bucket.group].ranks)):
+                    if any(not self._pipeline_layout.hosts(rank, bucket.stage)
+                           for rank in layout_groups[bucket.group].ranks):
                         raise ValueError("Bucket layout stage differs from the communicator mesh")
+                    if placements is not None:
+                        if any(placements[key].stage != bucket.stage for key in bucket.keys):
+                            raise ValueError("Bucket layout differs from the parameter's logical pipeline stage")
             for bucket in self.buckets:
                 declared = layout_groups[bucket.group]
                 if communicator is None and len(declared.ranks) != 1:
@@ -398,8 +447,10 @@ class TrainingEngine:
                         or bucket.grad_storage_dtype != getattr(entry.spec, "grad_storage_dtype", "float32")):
                     raise ValueError(f"Local parameter metadata differs from its bucket layout: {key}")
         self._validate_staging_budget()
+        retained_bytes = sum(store.entries[key].backing.numel() * store.entries[key].backing.element_size()
+                             for key in self.retained_keys)
         if (self.config.max_retained_bytes is not None
-                and self.retained_memory(1)["retained_weight_bytes"] > self.config.max_retained_bytes):
+                and retained_bytes > self.config.max_retained_bytes):
             raise ValueError("Retained streamed weights exceed max_retained_bytes before activation storage")
         if hasattr(store, "configure_slots"):
             store.configure_slots(self.config.prefetch_depth, self.config.optimizer_window,
@@ -411,6 +462,11 @@ class TrainingEngine:
     @property
     def block_plans(self) -> Mapping[int, tuple[BlockPlan, ...]] | None:
         return self._block_plans
+
+    @property
+    def pipeline_layout(self) -> PipelineLayout | None:
+        """The canonical logical/physical layout used by every local compiler."""
+        return self._pipeline_layout
 
     @property
     def communication_policy(self) -> Mapping[str, Any]:
@@ -437,7 +493,7 @@ class TrainingEngine:
     def _current_setup_signature(self) -> tuple[Any, ...]:
         groups = None if self.communicator is None else self.communicator.groups
         return (self.invocations, self.config, self.block_plans, self.scheduling,
-                self.pipeline, self.layout_plan, self.parameter_order,
+                self.pipeline, self._pipeline_layout, self.layout_plan, self.parameter_order,
                 tuple(self.parameter_groups.items()), self.keys, self.retained_keys,
                 tuple(sorted(getattr(self.executor, "capacities", {}).items())),
                 getattr(self.executor, "max_in_flight", None),
@@ -479,7 +535,7 @@ class TrainingEngine:
                     if self.store.entries[key].spec.residency is Residency.STREAMED}
         if retained != set(self.retained_keys):
             raise ValueError("Phase changes retained weight storage; rebuild the store and engine")
-        mesh = None if self.communicator is None else getattr(self.communicator.groups, "mesh", None)
+        mesh = self._mesh
         if block_plans is not None and mesh is None:
             raise ValueError("Block communication plans require an explicit communicator mesh")
         plans = (self.block_plans if block_plans is None
@@ -499,6 +555,7 @@ class TrainingEngine:
                             inspect.signature(getattr(call.block, phase, None)).bind(*([None] * arity), context=None)
                         except (TypeError, ValueError) as error:
                             raise TypeError(f"Communicating block {call.id!r} {phase} must accept context=") from error
+        self._validate_chunk_invocations(calls, plans)
         self._validate_precision_boundaries(calls)
         self._phases[name] = _Phase(
             tuple(calls), selected_config, plans, local_plans,
@@ -541,16 +598,32 @@ class TrainingEngine:
         """
         if isinstance(microbatches, bool) or not isinstance(microbatches, int) or microbatches < 1:
             raise ValueError("microbatches must be a positive integer")
+        selected = self._phases[phase]
         live = 1
+        schedule = None
         if self.pipeline is not None:
             mesh = self._mesh
             stage = mesh.stage_of(self.store.rank)
-            live = make_1f1b_schedule(mesh.pp_degree, microbatches).max_live_microbatches(stage)
+            schedule = make_interleaved_1f1b_schedule(mesh.pp_degree, microbatches,
+                                                     self.pipeline.virtual_chunks)
+            if self.pipeline.virtual_chunks == 1:
+                live = schedule.max_live_microbatches(stage)
+            else:
+                live = schedule.max_live_on_rank(stage)
         weights = sum(self.store.entries[key].backing.numel() * self.store.entries[key].backing.element_size()
                       for key in self.retained_keys)
-        selected = self._phases[phase]
         declared = tuple(call.activation_bytes for call in selected.invocations)
         saved = None if any(value is None for value in declared) else live * sum(declared)
+        if saved is not None and self.pipeline is not None and self.pipeline.virtual_chunks > 1:
+            # The compiler reuses physical slots across chunks after actual CPU
+            # retirement. Bound each slot by its largest possible occupant,
+            # including delayed releases, using the same canonical assignment.
+            chunk_bytes = {logical: sum(call.activation_bytes for call in calls)
+                           for logical, calls in self._chunk_invocations(selected.invocations).items()}
+            slot_bytes: dict[int, int] = {}
+            for (logical, _), slot in schedule.activation_slots(stage).items():
+                slot_bytes[slot] = max(slot_bytes.get(slot, 0), chunk_bytes[logical])
+            saved = sum(slot_bytes.values())
         return {
             "max_live_microbatches": live,
             "retained_weight_bytes": weights,
@@ -571,21 +644,19 @@ class TrainingEngine:
     def _validate_pipeline_registry(self) -> None:
         assert self.pipeline is not None and self.communicator is not None
         mesh = self._mesh
-        stage = mesh.stage_of(self.store.rank)
-        if len(self.pipeline.boundaries) != mesh.pp_degree - 1:
-            raise ValueError("Boundary count must equal PP degree minus one")
+        layout = self._pipeline_layout
         groups = {spec.name: spec for spec in mesh.groups()}
         expected = set()
         for placement in self.pipeline.parameters:
             group = groups.get(placement.group)
             if group is None or placement.owner_rank not in group.ranks:
                 raise ValueError(f"Invalid replica group or owner for {placement.key}")
-            if placement.stage >= mesh.pp_degree or any(mesh.stage_of(rank) != placement.stage for rank in group.ranks):
+            if any(not layout.hosts(rank, placement.stage) for rank in group.ranks):
                 raise ValueError(f"Parameter {placement.key} spans pipeline stages")
             if self.store.rank not in group.ranks:
                 continue
             expected.add(placement.key)
-            if placement.stage != stage or placement.key not in self.store.entries:
+            if placement.key not in self.store.entries:
                 raise ValueError(f"Missing local parameter {placement.key} for its assigned stage")
             entry = self.store.entries[placement.key]
             if (tuple(entry.backing.shape) != placement.shape or entry.spec.dtype != placement.dtype
@@ -596,13 +667,39 @@ class TrainingEngine:
             raise ValueError("Local store must contain exactly this rank's registered parameter replicas")
         if set(self.parameter_order) != {spec.key for spec in self.pipeline.parameters}:
             raise ValueError("Parameter order must cover the global pipeline registry exactly")
+        self._validate_chunk_invocations(self.invocations, self.block_plans)
+
+    def _chunk_invocations(self, calls: Sequence[Invocation]) -> dict[int, tuple[Invocation, ...]]:
+        """Resolve immutable chunk IDs without duplicating stores or rank budgets."""
+        if self.pipeline is None:
+            return {0: tuple(calls)}
+        layout = self._pipeline_layout
+        layout.validate_invocations(self.store.rank, tuple(call.id for call in calls))
+        declared = layout.chunks_for_rank(self.store.rank)
+        if not declared:
+            return {layout.stages_for_rank(self.store.rank)[0]: tuple(calls)}
+        by_id = {call.id: call for call in calls}
+        return {stage: tuple(by_id[name] for name in chunk) for stage, chunk in declared.items()}
+
+    def _validate_chunk_invocations(
+        self, calls: Sequence[Invocation], plans: Mapping[int, Sequence[BlockPlan]] | None,
+    ) -> None:
+        if self.pipeline is None:
+            return
+        placements = {item.key: item for item in self.pipeline.parameters}
+        for stage, chunk in self._chunk_invocations(calls).items():
+            for call in chunk:
+                if any(placements[key].stage != stage for key in call.block.parameter_keys):
+                    raise ValueError(f"Block {call.id!r} uses a parameter from another logical stage; "
+                                     "cross-chunk shared parameters are not supported")
+        if plans is not None:
+            for rank, row in plans.items():
+                self._pipeline_layout.validate_invocations(rank, tuple(plan.id for plan in row))
 
     def _validate_precision_boundaries(self, calls: Sequence[Invocation]) -> None:
         """Match declared endpoint dtypes to the functional stage's PP wires."""
         if self.pipeline is None:
             return
-        stage = self._mesh.stage_of(self.store.rank)
-
         def check(call: Invocation, phase: str, port_kind: str, port: str, expected: str) -> None:
             adapter = call.precision.adapter
             description = None if adapter is None else adapter.phases.get(phase)
@@ -618,12 +715,13 @@ class TrainingEngine:
                 raise ValueError(f"Adapter precision {call.id!r} {phase} {port_kind}.{port} "
                                  f"differs from the pipeline boundary dtype {expected}")
 
-        if stage > 0:
-            check(calls[0], "forward", "inputs", "activation", self.pipeline.boundaries[stage - 1].dtype)
-            check(calls[0], "backward", "outputs", "input_gradient",
-                  self.pipeline.gradient_boundaries[stage - 1].dtype)
-        if stage < len(self.pipeline.boundaries):
-            check(calls[-1], "forward", "outputs", "activation", self.pipeline.boundaries[stage].dtype)
+        for stage, chunk in self._chunk_invocations(calls).items():
+            if stage > 0:
+                check(chunk[0], "forward", "inputs", "activation", self.pipeline.boundaries[stage - 1].dtype)
+                check(chunk[0], "backward", "outputs", "input_gradient",
+                      self.pipeline.gradient_boundaries[stage - 1].dtype)
+            if stage < len(self.pipeline.boundaries):
+                check(chunk[-1], "forward", "outputs", "activation", self.pipeline.boundaries[stage].dtype)
 
     def _validate_step(
         self, batches: Sequence[Microbatch], loss_fn: Callable[[Any, Any], Any] | None,
@@ -705,6 +803,8 @@ class TrainingEngine:
             capture_external_stream=capture_external_stream, prefix=prefix, dynamic_step=dynamic_step,
             retained_keys=self.retained_keys,
             grad_transfer_window=selected.config.grad_transfer_window,
+            chunks=(self._chunk_invocations(selected.invocations)
+                    if self.pipeline is not None and self.pipeline.virtual_chunks > 1 else None),
         )
         pipeline_plan = None
         joint_plan = None
@@ -736,8 +836,10 @@ class TrainingEngine:
             builder = PipelineGraphBuilder(
                 mesh, self.store.rank, self.pipeline.boundaries, self.communicator,
                 gradient_boundaries=self.pipeline.gradient_boundaries,
+                layout=self._pipeline_layout, stage_costs=self.pipeline.stage_costs,
             )
-            pipeline_plan = builder.build(len(batches), lowerer=lowerer, synchronize_step=False)
+            pipeline_plan = builder.build(len(batches), lowerer=(lowerer.chunk_lowerers
+                if self.pipeline.virtual_chunks > 1 else lowerer), synchronize_step=False)
             pipeline_plan.graph.communication_concurrency = self._communication_concurrency is not False
             joint_plan = plan_joint_communication(
                 mesh, pipeline_plan, self.pipeline.parameters, microbatches=len(batches),
@@ -755,7 +857,7 @@ class TrainingEngine:
                 graph.add(task)
             communication_orders = joint_plan.update_orders
             certificate = (
-                mesh, self.pipeline, self.parameter_order, len(batches),
+                mesh, self.pipeline.signature(self._pipeline_layout), self.parameter_order, len(batches),
                 selected.config.check_finite, selected.config.max_grad_norm,
                 None if self.layout_plan is None else self.layout_plan.signature,
                 selected.block_signature,

@@ -15,6 +15,7 @@ from typing import Any, Mapping
 from ..compiler.preview import ExecutionPlanPreview, describe_execution_plan
 from ..core.blocks import BlockCommunication, BlockPlan, Invocation
 from ..core.communication import ParallelLayout, ParallelMesh, ParallelTopology
+from ..core.pipeline_layout import PipelineLayout
 from ..core.fused import SchedulingPolicy
 from ..core.parameters import ParameterPlacement
 from ..core.layout import BucketLayout, BucketLayoutPlan, ParameterRegion
@@ -31,6 +32,7 @@ from .optim import OptimizerConfig
 from .state import ParameterSpec
 from .buffers import TEMPORARY_DEVICE_SLOT_GROUPS, buffer_slot_bytes
 from .precision import resolve_invocation_precision
+from .schedules import make_interleaved_1f1b_schedule
 
 
 def _integer(value: int, name: str, *, positive: bool = False) -> None:
@@ -154,6 +156,10 @@ class TrainingDescription:
     device_type: str = "cuda"
     layout_plan: BucketLayoutPlan | None = None
     scheduling: SchedulingPolicy | None = None
+    virtual_chunks: int | None = None
+    chunks: tuple[tuple[tuple[str, ...], ...], ...] = ()
+    pipeline_layout: PipelineLayout | None = None
+    stage_costs: tuple[tuple[float, float], ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.mesh, (ParallelMesh, ParallelTopology)):
@@ -170,13 +176,20 @@ class TrainingDescription:
                      if self.gradient_boundaries is not None else boundaries)
         if not parameters or any(not isinstance(item, ParameterDescription) for item in parameters):
             raise ValueError("parameters must contain nonempty ParameterDescription entries")
+        placements = tuple(item.placement for item in parameters)
+        pipeline = PipelineConfig(boundaries, placements, gradients, self.virtual_chunks, self.chunks,
+                                  layout=self.pipeline_layout, stage_costs=self.stage_costs)
+        layout = pipeline.resolve_layout(self.mesh)
+        object.__setattr__(self, "virtual_chunks", pipeline.virtual_chunks)
+        object.__setattr__(self, "chunks", pipeline.chunks)
+        object.__setattr__(self, "stage_costs", pipeline.stage_costs)
         if any(not isinstance(item, RankDescription) for item in ranks):
             raise TypeError("ranks must contain RankDescription values")
         if len(ranks) != self.mesh.world_size or {item.rank for item in ranks} != set(range(self.mesh.world_size)):
             raise ValueError("Describe every global rank exactly once")
         if any(call.communication is not None for rank in ranks for call in rank.invocations) and self.scheduling is None:
             raise ValueError("Block communication requires an explicit SchedulingPolicy")
-        local_cpu = (self.mesh.world_size == 1
+        local_cpu = (self.mesh.world_size == 1 and self.virtual_chunks == 1
                      and any(parameter.gradient_residency == "cpu" for parameter in parameters)
                      and not any(call.communication is not None for rank in ranks for call in rank.invocations))
         if self.layout_plan is None and not local_cpu and any(
@@ -185,7 +198,6 @@ class TrainingDescription:
         ):
             raise ValueError("Nondefault component placement or gradient storage requires an explicit "
                              "layout_plan (BucketLayoutPlan) for pipeline previews")
-        placements = tuple(item.placement for item in parameters)
         if self.layout_plan is not None:
             if not isinstance(self.layout_plan, BucketLayoutPlan):
                 raise TypeError("layout_plan must be a BucketLayoutPlan")
@@ -210,10 +222,9 @@ class TrainingDescription:
                         or spec.optimizer_state_residency != parameter.optimizer_state_residency
                         or spec.grad_storage_dtype != parameter.grad_storage_dtype):
                     raise ValueError("Bucket layout residency/state names or gradient storage differ from optimizer descriptions")
-        # Reuse the real adapter's boundary dtype/shape and registry constraints.
-        PipelineConfig(boundaries, placements, gradients)
-        if len(boundaries) != self.mesh.pp_degree - 1:
-            raise ValueError("Provide exactly PP degree minus one boundary specifications")
+        make_interleaved_1f1b_schedule(self.mesh.pp_degree, self.microbatches, pipeline.virtual_chunks)
+        if self.layout_plan is not None:
+            layout.validate_hosted_stages(self.layout_plan.rank_stages)
         registry = {item.key: item for item in placements}
         groups = {group.name: group for group in self.mesh.groups()}
         expected = {rank: set() for rank in range(self.mesh.world_size)}
@@ -221,9 +232,7 @@ class TrainingDescription:
             group = groups.get(placement.group)
             if group is None or placement.owner_rank not in group.ranks:
                 raise ValueError(f"Invalid replica group or owner for {placement.key!r}")
-            if placement.stage >= self.mesh.pp_degree or any(
-                self.mesh.stage_of(rank) != placement.stage for rank in group.ranks
-            ):
+            if any(not layout.hosts(rank, placement.stage) for rank in group.ranks):
                 raise ValueError(f"Parameter {placement.key!r} cannot span pipeline stages")
             for rank in group.ranks:
                 expected[rank].add(placement.key)
@@ -235,6 +244,12 @@ class TrainingDescription:
                 missing, unexpected = expected[rank.rank] - used, used - expected[rank.rank]
                 raise ValueError(f"Rank {rank.rank} parameter uses differ from its replicas: "
                                  f"missing={sorted(missing)}, unexpected={sorted(unexpected)}")
+            layout.validate_invocations(rank.rank, tuple(call.id for call in rank.invocations))
+            if layout.chunks:
+                hosted = layout.invocation_stages(rank.rank)
+                if any(registry[key].stage != hosted[call.id]
+                       for call in rank.invocations for key in call.parameter_keys):
+                    raise ValueError("Cross-chunk shared parameters are not supported")
         order = (_tuple(self.parameter_order, "parameter_order") if self.parameter_order is not None
                  else self.layout_plan.parameter_order if self.layout_plan is not None
                  else tuple(placement.key for placement in placements))
@@ -570,7 +585,9 @@ def compile_training_preview(
     _integer(max_pinned_bytes, "max_pinned_bytes", positive=True)
     mesh = description.mesh
     pipeline = PipelineConfig(description.boundaries,
-        tuple(parameter.placement for parameter in description.parameters), description.gradient_boundaries)
+        tuple(parameter.placement for parameter in description.parameters), description.gradient_boundaries,
+        description.virtual_chunks, description.chunks,
+        layout=description.pipeline_layout, stage_costs=description.stage_costs)
     stores = {rank.rank: _describe_store(description, rank.rank, max_pinned_bytes)
               for rank in description.ranks}
     resolved_invocations = {}
@@ -589,7 +606,8 @@ def compile_training_preview(
         block_plans = {rank: tuple(call.plan for call in calls)
                        for rank, calls in resolved_invocations.items()}
     graphs, manifests, resources = {}, {}, []
-    local_cpu = (mesh.world_size == 1 and description.layout_plan is None and block_plans is None
+    local_cpu = (mesh.world_size == 1 and description.virtual_chunks == 1
+                 and description.layout_plan is None and block_plans is None
                  and any(parameter.gradient_residency == "cpu" for parameter in description.parameters))
     for rank in description.ranks:
         store = stores[rank.rank]
@@ -685,5 +703,14 @@ def compile_training_preview(
             "Duration annotations are supplied estimates; physical communication overlap is unmeasured.",
         ),
     }
+    if description.virtual_chunks > 1:
+        metadata["virtual_pipeline"] = {
+            "chunks_per_rank": description.virtual_chunks,
+            "logical_stages": mesh.pp_degree * description.virtual_chunks,
+            "chunks": description.chunks,
+            "schedule": "interleaved_1f1b",
+        }
+        if description.stage_costs:
+            metadata["virtual_pipeline"]["stage_costs"] = description.stage_costs
     return describe_execution_plan(graphs, manifests=None if local_cpu else manifests, mesh=mesh,
                                    configuration=configuration, metadata=metadata)

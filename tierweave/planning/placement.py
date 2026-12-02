@@ -40,6 +40,10 @@ class ParameterProfile:
     ``optimizer_workspace_bytes`` includes the temporary GPU state, update and
     kernel workspaces for this complete optimization unit. It is separate from
     persistent CPU ``optimizer_state_bytes`` (including any FP32 master).
+    For packed buckets, include a per-parameter upper bound on state-schema
+    padding as well; native algorithm state bytes alone are insufficient when
+    different optimizers share a bucket. ``weight_dtype`` identifies separate
+    compute-weight transfer slot families; byte counts are still explicit.
     """
 
     id: str
@@ -48,6 +52,7 @@ class ParameterProfile:
     optimizer_state_bytes: int = 0
     optimizer_seconds: float = 0.0
     optimizer_workspace_bytes: int = 0
+    weight_dtype: str = "float32"
 
     def __post_init__(self) -> None:
         if not self.id:
@@ -56,6 +61,8 @@ class ParameterProfile:
                      "optimizer_workspace_bytes"):
             _nonnegative_integer(name, getattr(self, name))
         _nonnegative_seconds("optimizer_seconds", self.optimizer_seconds)
+        if self.weight_dtype not in {"float32", "float16", "bfloat16"}:
+            raise ValueError("weight_dtype must describe a supported compute-weight storage dtype")
 
 
 @dataclass(frozen=True)

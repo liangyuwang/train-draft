@@ -1,9 +1,14 @@
 """Compose pipeline parallelism, dense DP and CPU offload in TrainingEngine.
 
 Run only in an existing PyTorch environment; no model or data download is used.
-For CPU/Gloo, logical nodes can be emulated with --gpus-per-node=1:
+For four local CPU/Gloo workers with PP=2 and DP=2:
   torchrun --standalone --nproc-per-node=4 -m examples.train_pipeline_offload \
-    --device cpu --gpus-per-node 1 --pp 2 --residency resident,streamed --verify
+    --device cpu --gpus-per-node 4 --pp 2 --residency resident,streamed --verify
+For two virtual chunks per rank, add --virtual-chunks 2; widths and policies
+then describe pp * virtual-chunks logical stages in model order.
+PP rank mapping is independent of physical hosts. Single-host four-GPU VPP:
+  torchrun --standalone --nproc-per-node=4 -m examples.train_pipeline_offload \
+    --device cuda --gpus-per-node 4 --pp 4 --virtual-chunks 2 --verify
 """
 from __future__ import annotations
 
@@ -17,10 +22,12 @@ def _arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
     parser.add_argument("--gpus-per-node", type=int, required=True,
-                        help="Processes per physical node; CPU runs may emulate logical nodes")
-    parser.add_argument("--pp", type=int, default=2, help="Pipeline degree; must divide the node count")
+                        help="Processes per physical host; records host topology independently of PP")
+    parser.add_argument("--pp", type=int, default=2, help="Physical pipeline ranks; must divide WORLD_SIZE")
+    parser.add_argument("--virtual-chunks", type=int, default=1,
+                        help="Equal model chunks per rank; VPP requires microbatches divisible by pp")
     parser.add_argument("--residency", default="mixed",
-                        help="resident, streamed, mixed, or a comma-separated policy for each stage")
+                        help="resident, streamed, mixed, or a comma-separated policy for each logical stage")
     parser.add_argument("--blocks-per-stage", type=int, default=2)
     parser.add_argument("--activation-policy", default="recompute",
                         help="recompute, retain, or one comma-separated entry per block in stage-major order")
@@ -44,10 +51,13 @@ def _arguments() -> argparse.Namespace:
     parser.add_argument("--verify", action="store_true",
                         help="Compare the first step with CPU serial AdamW (requires float32 + adamw)")
     args = parser.parse_args()
-    counts = (args.gpus_per_node, args.pp, args.global_batch_size, args.microbatches,
+    counts = (args.gpus_per_node, args.pp, args.virtual_chunks, args.global_batch_size, args.microbatches,
               args.steps, args.prefetch_depth, args.optimizer_window, args.pinned_mib)
     if min(counts) < 1 or args.blocks_per_stage < 2 or args.bucket_kib < 0:
         parser.error("Counts must be positive, with at least two blocks per stage")
+    if args.virtual_chunks > 1 and args.microbatches % args.pp:
+        parser.error("VPP requires microbatches divisible by the physical PP degree")
+    args.stages = args.pp * args.virtual_chunks
     if args.seed < 0 or args.seed >= 2**32:
         parser.error("Seed must be in [0, 2**32)")
     if any(not math.isfinite(value) or value < 0
@@ -55,25 +65,25 @@ def _arguments() -> argparse.Namespace:
         parser.error("Learning rate, weight decay and gradient norm must be finite and nonnegative")
     policies = tuple(value.strip() for value in args.residency.split(","))
     if len(policies) == 1:
-        policies *= args.pp
-    if len(policies) != args.pp or any(value not in {"resident", "streamed", "mixed"} for value in policies):
-        parser.error("Residency must be one valid policy or exactly one valid policy per stage")
+        policies *= args.stages
+    if len(policies) != args.stages or any(value not in {"resident", "streamed", "mixed"} for value in policies):
+        parser.error("Residency must be one valid policy or exactly one valid policy per logical stage")
     args.stage_policies = policies
     activation_policies = tuple(value.strip() for value in args.activation_policy.split(","))
     if len(activation_policies) == 1:
-        activation_policies *= args.pp * args.blocks_per_stage
-    if (len(activation_policies) != args.pp * args.blocks_per_stage
+        activation_policies *= args.stages * args.blocks_per_stage
+    if (len(activation_policies) != args.stages * args.blocks_per_stage
             or any(value not in {"recompute", "retain"} for value in activation_policies)):
-        parser.error("Activation policy must be one policy or pp * blocks-per-stage recompute/retain entries")
+        parser.error("Activation policy must be one policy or pp * virtual-chunks * blocks-per-stage entries")
     args.activation_policies = activation_policies
     try:
         widths = tuple(int(value) for value in args.widths.split(",")) if args.widths else tuple(
-            16 + 4 * stage for stage in range(args.pp + 1)
+            16 + 4 * stage for stage in range(args.stages + 1)
         )
     except ValueError:
         parser.error("Widths must be comma-separated positive integers")
-    if len(widths) != args.pp + 1 or min(widths) < 1:
-        parser.error("Widths must contain pp + 1 positive integers")
+    if len(widths) != args.stages + 1 or min(widths) < 1:
+        parser.error("Widths must contain pp * virtual-chunks + 1 positive integers")
     args.widths = widths
     if args.verify and (args.dtype != "float32" or args.optimizer != "adamw"):
         parser.error("--verify requires --dtype float32 --optimizer adamw")
@@ -82,6 +92,19 @@ def _arguments() -> argparse.Namespace:
 
 def _key(stage: int, block: int, name: str) -> str:
     return f"stage{stage}.block{block}.{name}"
+
+
+def _parallel_mesh(args: argparse.Namespace, world: int) -> Any:
+    from tierweave.core import ParallelMesh, ResourceTopology
+
+    if world % args.gpus_per_node:
+        raise ValueError("WORLD_SIZE must be divisible by --gpus-per-node")
+    if world % args.pp:
+        raise ValueError("WORLD_SIZE must be divisible by --pp")
+    return ParallelMesh.from_logical_shape(
+        expert_dp_degree=world // args.pp, pp_degree=args.pp, ep_degree=1,
+        topology=ResourceTopology.from_hosts({rank: rank // args.gpus_per_node for rank in range(world)}),
+    )
 
 
 def _dimensions(args: argparse.Namespace, stage: int, block: int) -> tuple[int, int]:
@@ -104,8 +127,8 @@ def _registry(args: argparse.Namespace, mesh: Any) -> Any:
     parameters = []
     # Reverse earliest use is the gradient-ready order for this simple chain.
     # It is one globally agreed order, including keys absent from this rank.
-    for stage in reversed(range(args.pp)):
-        group = mesh.group_for_rank("dense_dp", mesh.rank(0, stage, 0))
+    for stage in reversed(range(args.stages)):
+        group = mesh.group_for_rank("dense_dp", mesh.rank(0, stage % args.pp, 0))
         for block in reversed(range(args.blocks_per_stage)):
             in_width, out_width = _dimensions(args, stage, block)
             policy = args.stage_policies[stage]
@@ -120,8 +143,17 @@ def _registry(args: argparse.Namespace, mesh: Any) -> Any:
                 ))
     target = args.bucket_kib * 1024 or max(1, sum(math.prod(item.shape) * 4 for item in parameters) // mesh.world_size)
     return plan_bucket_layout(parameters, mesh.groups(),
-                              rank_stages={rank: mesh.coordinates(rank)[1] for rank in range(mesh.world_size)},
-                              bucket_target_bytes=target)
+                              rank_stages={rank: tuple(range(mesh.coordinates(rank)[1], args.stages, args.pp))
+                                           for rank in range(mesh.world_size)},
+                              bucket_target_bytes=target, topology=mesh.topology)
+
+
+def _chunk_registry(args: argparse.Namespace, mesh: Any) -> tuple:
+    if args.virtual_chunks == 1:
+        return ()
+    return tuple(tuple(tuple(f"stage{stage}.block{block}" for block in range(args.blocks_per_stage))
+                       for stage in range(mesh.coordinates(rank)[1], args.stages, args.pp))
+                 for rank in range(mesh.world_size))
 
 
 def _local_stage(torch: Any, args: argparse.Namespace, rank: int, stage: int,
@@ -135,24 +167,26 @@ def _local_stage(torch: Any, args: argparse.Namespace, rank: int, stage: int,
     specs = {}
     initial_values = {}
     calls = []
-    for block in range(args.blocks_per_stage):
-        module = _make_block(torch, args, stage, block)
-        policy = args.stage_policies[stage]
-        streamed = policy == "streamed" or (policy == "mixed" and block % 2 == 1)
-        residency = Residency.STREAMED if streamed else Residency.RESIDENT
-        names = {}
-        for name, parameter in module.named_parameters():
-            key = _key(stage, block, name)
-            names[name] = key
-            optimizer = OptimizerConfig(
-                kind="muon" if args.optimizer == "muon" and parameter.ndim >= 2 else "adamw",
-                lr=args.lr, weight_decay=args.weight_decay,
-            )
-            specs[key] = ParameterSpec(key, residency=residency, optimizer=optimizer, dtype=args.dtype)
-            initial_values[key] = parameter.detach()
-        module.to("meta")  # ParameterStore owns every numerical weight.
-        calls.append(Invocation(f"stage{stage}.block{block}", FunctionalBlock(
-            module, names, activation_policy=args.activation_policies[stage * args.blocks_per_stage + block])))
+    for logical_stage in range(stage, args.stages, args.pp):
+        for block in range(args.blocks_per_stage):
+            module = _make_block(torch, args, logical_stage, block)
+            policy = args.stage_policies[logical_stage]
+            streamed = policy == "streamed" or (policy == "mixed" and block % 2 == 1)
+            residency = Residency.STREAMED if streamed else Residency.RESIDENT
+            names = {}
+            for name, parameter in module.named_parameters():
+                key = _key(logical_stage, block, name)
+                names[name] = key
+                optimizer = OptimizerConfig(
+                    kind="muon" if args.optimizer == "muon" and parameter.ndim >= 2 else "adamw",
+                    lr=args.lr, weight_decay=args.weight_decay,
+                )
+                specs[key] = ParameterSpec(key, residency=residency, optimizer=optimizer, dtype=args.dtype)
+                initial_values[key] = parameter.detach()
+            module.to("meta")  # ParameterStore owns every numerical weight.
+            calls.append(Invocation(f"stage{logical_stage}.block{block}", FunctionalBlock(
+                module, names, activation_policy=args.activation_policies[
+                    logical_stage * args.blocks_per_stage + block])))
     store = ParameterStore.from_plan(layout_plan, specs, initial_values, device=device, rank=rank,
                                      max_pinned_bytes=args.pinned_mib << 20)
     return store, tuple(calls)
@@ -174,10 +208,11 @@ def _loss_sum(output: Any, target: Any) -> Any:
     return (output.float() - target.float()).square().sum()
 
 
-def _serial_first_step(torch: Any, args: argparse.Namespace) -> tuple[dict[str, Any], float]:
+def _serial_steps(torch: Any, args: argparse.Namespace, steps: int = 1) -> tuple[dict[str, Any], float]:
+    """Independent serial reference; repeated steps also validate template rebinding."""
     blocks = []
     parameters = {}
-    for stage in range(args.pp):
+    for stage in range(args.stages):
         for block in range(args.blocks_per_stage):
             module = _make_block(torch, args, stage, block)
             parameters.update({_key(stage, block, name): parameter for name, parameter in module.named_parameters()})
@@ -185,21 +220,23 @@ def _serial_first_step(torch: Any, args: argparse.Namespace) -> tuple[dict[str, 
     model = torch.nn.Sequential(*blocks)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay,
                                  betas=(0.9, 0.999), eps=1e-8, foreach=False)
-    total_loss = 0.0
-    for data_rank in range(args.dense_replicas):
-        for microbatch in range(args.microbatches):
-            inputs, targets = _data(torch, args, data_rank, 0, microbatch)
-            loss = _loss_sum(model(inputs), targets) * args.loss_scale
-            loss.backward()
-            total_loss += loss.detach().item()
-    if args.max_grad_norm:
-        # Match the compiler's FP64 global norm and epsilon. All unique model
-        # parameters occur once here, just as owner-only statistics count them.
-        squared_norm = sum(parameter.grad.double().square().sum() for parameter in parameters.values())
-        coefficient = (args.max_grad_norm / (squared_norm.sqrt() + 1e-12)).clamp(max=1).float()
-        for parameter in parameters.values():
-            parameter.grad.mul_(coefficient)
-    optimizer.step()
+    for step in range(steps):
+        optimizer.zero_grad(set_to_none=True)
+        total_loss = 0.0
+        for data_rank in range(args.dense_replicas):
+            for microbatch in range(args.microbatches):
+                inputs, targets = _data(torch, args, data_rank, step, microbatch)
+                loss = _loss_sum(model(inputs), targets) * args.loss_scale
+                loss.backward()
+                total_loss += loss.detach().item()
+        if args.max_grad_norm:
+            # Match the compiler's FP32 global norm and epsilon. All unique model
+            # parameters occur once here, just as owner-only statistics count them.
+            squared_norm = sum(parameter.grad.float().square().sum() for parameter in parameters.values())
+            coefficient = (args.max_grad_norm / (squared_norm.sqrt() + 1e-6)).clamp(max=1)
+            for parameter in parameters.values():
+                parameter.grad.mul_(coefficient)
+        optimizer.step()
     return {key: value.detach() for key, value in parameters.items()}, total_loss
 
 
@@ -219,7 +256,7 @@ def _verify_first_step(torch: Any, dist: Any, args: argparse.Namespace, store: A
                     if key in merged or owners.get(key) != rank:
                         raise AssertionError(f"Unexpected or duplicate optimizer owner for {key}")
                     merged[key] = parameter
-            expected, expected_loss = _serial_first_step(torch, args)
+            expected, expected_loss = _serial_steps(torch, args)
             if merged.keys() != expected.keys():
                 raise AssertionError("Owner masters do not cover the full serial model")
             for key, reference in expected.items():
@@ -241,7 +278,6 @@ def main() -> None:
     import torch
     import torch.distributed as dist
     from tierweave.runtime import Communicator, ProcessGroups
-    from tierweave.core import ParallelMesh
     from tierweave.training import EngineConfig, Microbatch, PipelineConfig, TrainingEngine
     from tierweave.runtime import Executor
     from tierweave.core import TensorSpec
@@ -262,9 +298,7 @@ def main() -> None:
     control = None
     try:
         rank, world = dist.get_rank(), dist.get_world_size()
-        if world % args.gpus_per_node:
-            raise ValueError("WORLD_SIZE must be divisible by --gpus-per-node")
-        mesh = ParallelMesh(world // args.gpus_per_node, args.gpus_per_node, args.pp)
+        mesh = _parallel_mesh(args, world)
         replica, stage, mesh_local_rank = mesh.coordinates(rank)
         args.dense_replicas = mesh.dense_dp_degree
         divisor = args.dense_replicas * args.microbatches
@@ -279,14 +313,15 @@ def main() -> None:
         groups = ProcessGroups.create(mesh, backend=backend_name)
         store, calls = _local_stage(torch, args, rank, stage, device, layout_plan)
         boundaries = tuple(TensorSpec((args.batch_size, args.widths[index + 1]), args.dtype)
-                           for index in range(args.pp - 1))
+                           for index in range(args.stages - 1))
         with TorchBackend(device) as backend:
             engine = TrainingEngine(
                 store, calls, Executor(backend), communicator=Communicator(groups),
                 config=EngineConfig(prefetch_depth=args.prefetch_depth,
                                     optimizer_window=args.optimizer_window,
                                     max_grad_norm=args.max_grad_norm or None),
-                pipeline=PipelineConfig(boundaries, parameters=placements),
+                pipeline=PipelineConfig(boundaries, parameters=placements,
+                                        virtual_chunks=args.virtual_chunks, chunks=_chunk_registry(args, mesh)),
             )
             for step in range(args.steps):
                 batches = []
@@ -303,10 +338,11 @@ def main() -> None:
                 )
                 # Reporting/verification occur after the graph's version fence.
                 # This diagnostic Gloo reduction is outside the training DAG.
-                global_loss = torch.tensor(result.local_loss, dtype=torch.float64)
+                global_loss = torch.tensor(result.local_loss, dtype=torch.float32)
                 dist.all_reduce(global_loss, group=control)
                 if rank == 0:
-                    print(f"version={result.version} pp={args.pp} dense_dp={args.dense_replicas} "
+                    print(f"version={result.version} pp={args.pp} virtual_chunks={args.virtual_chunks} "
+                          f"dense_dp={args.dense_replicas} "
                           f"global_batch={args.global_batch_size} global_mean_loss={global_loss.item():.6f}")
                 if args.verify and step == 0:
                     _verify_first_step(torch, dist, args, store, placements, control, global_loss.item())
