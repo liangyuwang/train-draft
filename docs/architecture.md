@@ -1,11 +1,13 @@
 # Runtime architecture
 
-The packages separate contracts (`core`), execution and weight storage
-(`runtime`), generic graph certification (`compiler`), concrete model adapters
-(`modeling`), and training state and scheduling (`training`). Placement and
-measurement tools live in `planning` and `profiling`. The top-level package
-exports only basic graph types. See [package structure](package_structure.md)
-for dependency rules and import migration.
+The packages separate shared contracts (`core`), execution and weight storage
+(`runtime`), generic graph certification (`compiler`), and training contracts,
+state and scheduling (`training`). The functional training adapter lives in
+`training.adapters`; its former `modeling` imports are lazy compatibility
+exports. Training placement lives in `training.planning`, while measurement
+tools remain in `profiling`. The top-level package exports only basic graph
+types. Shared package imports do not load training or PyTorch. See
+[package structure](package_structure.md) for dependency rules and migration.
 
 ## Identity, execution and placement
 
@@ -26,6 +28,14 @@ for dependency rules and import migration.
 
 The low-level graph is independent of the reference block engine, and explicit
 placement can be supplied without invoking the automatic planner.
+
+`core.storage.StorageArena` describes typed memory, regions, rank visibility and
+allocation endpoints without requiring any training state. The training-owned
+`BucketLayoutPlan` validates the relationships between backing, gradients,
+masters and optimizer state, then exposes their shared storage descriptions.
+Its CPU hierarchy projects to `core.collectives.CpuCommunicationPlan`, containing
+only payloads, groups, representatives and roots. The runtime executes these
+routes without interpreting the producing training layout.
 
 ## Unified compilation
 
@@ -71,8 +81,8 @@ run concurrently within the worker and admission limits; shared-gradient writes
 retain their existing locks and explicit accumulation dependencies. See
 [runtime profiling](runtime_profiling.md) for the opt-in timing boundaries.
 
-`modeling.FunctionalBlock` depends on the core `WeightView` and `GradientSink`
-protocols. Backward asks `parameter_version(key)` and calls
+`training.adapters.FunctionalBlock` depends on the shared `core.WeightView` and
+the training-owned `GradientSink` protocol. Backward asks `parameter_version(key)` and calls
 `accumulate(key, gradient)`, without reaching into a training store's entries.
 
 Every local replica accesses a CPU compute-precision backing value and a

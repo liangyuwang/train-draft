@@ -13,16 +13,22 @@ from types import MappingProxyType
 from typing import Any, Mapping
 
 from ..compiler.preview import ExecutionPlanPreview, describe_execution_plan
-from ..core.blocks import BlockCommunication, BlockPlan, Invocation
+from .block_contracts import BlockCommunication, BlockPlan, Invocation
 from ..core.communication import ParallelLayout, ParallelMesh, ParallelTopology
 from ..core.pipeline_layout import PipelineLayout
 from ..core.fused import SchedulingPolicy
-from ..core.parameters import ParameterPlacement
-from ..core.layout import BucketLayout, BucketLayoutPlan, ParameterRegion
-from ..core.precision import (
-    AdapterPrecisionProfile, DEFAULT_GRAD_STORAGE_DTYPE, GRADIENT_ADD_DTYPE, GLOBAL_NORM_DTYPE,
-    MASTER_WEIGHT_DTYPE, OPTIMIZER_ELEMENTWISE_DTYPE, OPTIMIZER_STATE_DTYPE,
-    ParameterPrecision, ResolvedBlockPrecision,
+from .parameter_contracts import ParameterPlacement
+from .layout import BucketLayout, BucketLayoutPlan, ParameterRegion
+from .precision_contracts import (
+    AdapterPrecisionProfile,
+    DEFAULT_GRAD_STORAGE_DTYPE,
+    GRADIENT_ADD_DTYPE,
+    GLOBAL_NORM_DTYPE,
+    MASTER_WEIGHT_DTYPE,
+    OPTIMIZER_ELEMENTWISE_DTYPE,
+    OPTIMIZER_STATE_DTYPE,
+    ParameterPrecision,
+    ResolvedBlockPrecision,
 )
 from ..core.tensors import TensorSpec
 from ..runtime.distributed import Communicator, ProcessGroups
@@ -633,7 +639,7 @@ def compile_training_preview(
         groups = ProcessGroups(mesh, rank.rank, {group.name: None for group in mesh.groups()},
                                "nccl" if description.device_type == "cuda" else "gloo")
         if description.layout_plan is not None and description.layout_plan.hierarchies:
-            groups.configure_cpu(description.layout_plan, create=False)
+            groups.configure_cpu(description.layout_plan.cpu_communication_plan(), create=False)
         invocations = resolved_invocations[rank.rank]
         engine = TrainingEngine(store, invocations, _NoExecution(), config=config,
             communicator=None if local_cpu else Communicator(groups),

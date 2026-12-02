@@ -238,10 +238,10 @@ This example declares two stages, each with resident and streamed parameters and
 a repeated use of the resident parameter. Sizes are illustrative metadata.
 
 ```python
-from tierweave.core import ParallelMesh, ParameterPlacement, TensorSpec
+from tierweave.core import ParallelMesh, TensorSpec
 from tierweave.runtime import Residency
 from tierweave.training import (
-    InvocationDescription, OptimizerConfig, ParameterDescription,
+    InvocationDescription, OptimizerConfig, ParameterDescription, ParameterPlacement,
     RankDescription, TrainingDescription, validate_training_candidate,
 )
 

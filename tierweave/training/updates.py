@@ -15,7 +15,7 @@ from ..core.communication import CommunicationCall
 from ..runtime.distributed import Communicator
 from ..runtime.weights import Residency
 from ..core.graph import Lane, Task, TaskContext, TaskGraph
-from ..core.layout import BucketLayout, ParameterRegion
+from .layout import BucketLayout, ParameterRegion
 from .state import ParameterStore
 from .step_bindings import require_step_bindings
 from .norms import accepted_coefficient, finite_statistics, merge_statistics, squared_norm_statistics

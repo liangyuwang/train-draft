@@ -7,11 +7,13 @@ No PyTorch import, allocation, distributed initialization or download occurs.
 from dataclasses import asdict
 import json
 
-from tierweave.core import (
-    GroupRegistry, GroupSpec, ParallelTopology, ParameterPlacement, PipelinePath, TensorSpec,
-)
-from tierweave.planning import (
-    BandwidthProfile, InvocationProfile, ParameterProfile, VirtualPipelineConfig,
+from tierweave.core import GroupRegistry, GroupSpec, ParallelTopology, PipelinePath, TensorSpec
+from tierweave.training.parameter_contracts import ParameterPlacement
+from tierweave.training.planning import (
+    BandwidthProfile,
+    InvocationProfile,
+    ParameterProfile,
+    VirtualPipelineConfig,
     partition_virtual_pipeline,
 )
 from tierweave.training import (

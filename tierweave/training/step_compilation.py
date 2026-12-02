@@ -9,11 +9,11 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Mapping
 
-from ..core.blocks import BlockPlan, Invocation
+from .block_contracts import BlockPlan, Invocation
 from ..core.communication import CommunicationCall, ParallelLayout
 from ..core.fused import SchedulingPolicy
 from ..core.graph import Lane, Task, TaskContext, TaskGraph
-from ..core.layout import BucketLayoutPlan
+from .layout import BucketLayoutPlan
 from ..core.pipeline_layout import PipelineLayout
 from ..runtime.distributed import Communicator
 from ..runtime.weights import Residency

@@ -18,10 +18,12 @@ Each rank provides its local `Invocation` sequence and `ParameterStore`, plus
 the same global `PipelineConfig` metadata as every other rank:
 
 ```python
-from tierweave.core import Invocation, ParameterPlacement, TensorSpec
+from tierweave.core import TensorSpec
 from tierweave.runtime import Communicator, Executor
-from tierweave.modeling import FunctionalBlock
-from tierweave.training import EngineConfig, ParameterStore, PipelineConfig, TrainingEngine
+from tierweave.training.adapters import FunctionalBlock
+from tierweave.training import (
+    EngineConfig, Invocation, ParameterPlacement, ParameterStore, PipelineConfig, TrainingEngine,
+)
 
 engine = TrainingEngine(
     store,

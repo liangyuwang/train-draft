@@ -211,7 +211,7 @@ class SharedMemoryBackendTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "AllocationReached"):
                 SetupOnlyStore.from_plan(plan, specs, values, device="cpu", communicator=communicator,
                                          shared_memory_backends={"fabric": provider})
-        communicator.groups.configure_cpu.assert_called_once_with(plan)
+        communicator.groups.configure_cpu.assert_called_once_with(plan.cpu_communication_plan())
         self.assertEqual(communicator.groups.exchange_cpu_metadata.call_args_list[0].args, (None,))
         self.assertEqual(communicator.groups.exchange_cpu_metadata.call_count, 2)
         self.assertEqual(provider.validate_allocation.call_args.kwargs,

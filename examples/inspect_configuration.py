@@ -10,7 +10,8 @@ import argparse
 import sys
 from typing import Sequence
 
-from tierweave.core import ParallelMesh, ParameterPlacement, TensorSpec
+from tierweave.core import ParallelMesh, TensorSpec
+from tierweave.training.parameter_contracts import ParameterPlacement
 from tierweave.runtime import Residency
 from tierweave.training import (
     InvocationDescription,

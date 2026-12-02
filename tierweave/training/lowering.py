@@ -10,7 +10,7 @@ from types import MappingProxyType
 from typing import Any, Callable, Mapping, Sequence
 
 from ..core.graph import Lane, Task, TaskContext, TaskGraph
-from ..core.blocks import Invocation
+from .block_contracts import Invocation
 from ..core.communication import CommunicationCall
 from .state import ParameterStore
 from .step_bindings import require_step_bindings

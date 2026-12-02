@@ -18,7 +18,7 @@ remains an explicit application/adapter decision.
 
 ## Contracts and common logic
 
-`core.OptimizerPhaseSpec` declares name, kind, input/output dtype, supported devices
+`training.OptimizerPhaseSpec` declares name, kind, input/output dtype, supported devices
 and state access. `OptimizerStateSpec` declares state name, shape and dtype.
 `OptimizerPlan` freezes those declarations with a versioned recipe, complete
 parameter shape, optional CPU offload boundary and workspace estimate.
@@ -73,7 +73,7 @@ Registration cannot replace an existing identifier. This minimal example uses th
 common gradient scaling and master update:
 
 ```python
-from tierweave.core import OptimizerPhaseSpec
+from tierweave.training.optimizer_contracts import OptimizerPhaseSpec
 from tierweave.training import Optimizer, OptimizerConfig, register_optimizer
 
 class GradientOptimizer(Optimizer):

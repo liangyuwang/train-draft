@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 
-from ...core.precision import DEFAULT_MUON_ORTHOGONAL_DTYPE
+from ..precision_contracts import DEFAULT_MUON_ORTHOGONAL_DTYPE
 from .catalog import find_algorithm
 
 

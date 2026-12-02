@@ -8,9 +8,10 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-import math
 
 from .communication import ParallelLayout, ParallelTopology, as_parallel_topology
+
+from ._compat import resolve as _resolve
 
 
 PipelineChunks = tuple[tuple[tuple[str, ...], ...], ...]
@@ -48,35 +49,6 @@ def normalize_pipeline_chunks(virtual_chunks: int, chunks: Sequence) -> Pipeline
         if len(set(names)) != len(names):
             raise ValueError("Invocation IDs must be unique across a rank's chunks")
         result.append(tuple(frozen))
-    return tuple(result)
-
-
-def normalize_stage_costs(
-    costs: Sequence[Sequence[float]], logical_stages: int | None = None,
-) -> tuple[tuple[float, float], ...]:
-    """Freeze optional per-logical-stage forward/backward ordering estimates."""
-    if isinstance(costs, (str, bytes)) or not isinstance(costs, Sequence):
-        raise TypeError("stage_costs must be an ordered sequence of forward/backward pairs")
-    if logical_stages is not None:
-        _integer(logical_stages, "logical_stages", positive=True)
-        if costs and len(costs) != logical_stages:
-            raise ValueError("stage_costs must describe every logical pipeline stage")
-    result = []
-    for pair in costs:
-        if isinstance(pair, (str, bytes)) or not isinstance(pair, Sequence) or len(pair) != 2:
-            raise ValueError("Each stage cost must contain forward and backward estimates")
-        values = []
-        for value in pair:
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
-                raise ValueError("Stage costs must be finite nonnegative numbers")
-            try:
-                converted = float(value)
-            except OverflowError as error:
-                raise ValueError("Stage costs must be finite nonnegative numbers") from error
-            if not math.isfinite(converted) or converted < 0:
-                raise ValueError("Stage costs must be finite nonnegative numbers")
-            values.append(converted)
-        result.append(tuple(values))
     return tuple(result)
 
 
@@ -169,3 +141,19 @@ class PipelineLayout:
         if canonical != self.topology:
             raise ValueError("Pipeline layout topology differs from the communicator topology")
         return canonical
+
+
+__compat_exports__ = {
+    'normalize_stage_costs': ('tierweave.training.schedule_contracts', 'normalize_stage_costs'),
+}
+
+__all__ = (
+    'PipelineChunks',
+    'PipelineLayout',
+    'normalize_pipeline_chunks',
+    'normalize_stage_costs',
+)
+
+
+def __getattr__(name: str):
+    return _resolve(name, __compat_exports__)

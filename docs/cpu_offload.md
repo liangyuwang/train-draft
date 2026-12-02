@@ -119,8 +119,9 @@ has initialized `torch.distributed`, selected the local CUDA device, and supplie
 process-group and shared-storage setup in the same order.
 
 ```python
-from tierweave.core import ParameterLayoutSpec, ParallelMesh
-from tierweave.planning import plan_bucket_layout
+from tierweave.core import ParallelMesh
+from tierweave.training.layout import ParameterLayoutSpec
+from tierweave.training.planning import plan_bucket_layout
 from tierweave.runtime import Communicator, ProcessGroups
 from tierweave.training import (
     EngineConfig, OptimizerConfig, ParameterSpec, ParameterStore, apply_block_offload,

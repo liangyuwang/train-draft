@@ -1,13 +1,15 @@
 # Placement and scheduling
 
-`tierweave.planning` provides the public placement and owner-assignment
-API; placement lives in `planning/placement.py`, and bucket/storage planning in
-`planning/buckets.py`. Shared profile contracts live in `planning/profiles.py`;
-`planning/cost_model.py` supplies typed segment summaries, affinity validation,
-transfer costs and shared-window accounting to both ordinary PP and VPP.
+`tierweave.training.planning` provides the public placement and owner-assignment
+API; placement lives in `training/planning/placement.py`, and bucket/storage
+planning in `training/planning/buckets.py`. Training profile contracts live in
+`training/planning/profiles.py`; `training/planning/cost_model.py` supplies typed
+segment summaries, affinity validation, transfer costs and shared-window
+accounting to both ordinary PP and VPP.
 The planners retain their own search policy and schedule-liveness aggregation.
-Existing profile imports from `tierweave.planning` and `planning.placement`
-remain valid. The model separates
+Existing imports from `tierweave.planning` and its leaf modules remain valid
+through lazy compatibility exports; new callers use `tierweave.training.planning`.
+The model separates
 unique parameter storage from execution invocations. There are no built-in
 assumptions about layer count, model size, expert count, or a named model family.
 
@@ -49,11 +51,11 @@ the largest estimated per-microbatch stage service time under per-stage GPU
 memory limits. Deterministic cut-point tie breaking makes results reproducible.
 
 The schedule factory is a required keyword argument. It receives the stage and
-microbatch counts and returns the core `PipelineScheduleView` contract. The
+microbatch counts and returns the training `PipelineScheduleView` contract. The
 caller supplies the current training policy explicitly:
 
 ```python
-from tierweave.planning import partition_pipeline, search_pipeline_plans
+from tierweave.training.planning import partition_pipeline, search_pipeline_plans
 from tierweave.training import make_1f1b_schedule
 
 placement = partition_pipeline(
@@ -64,10 +66,12 @@ candidates = search_pipeline_plans(
 )
 ```
 
-`planning` therefore imports no training implementation. Its cost model still
-describes forward/backward training work; injecting a schedule does not add an
-inference placement algorithm. Concrete 1F1B operations and policy live in
-`training.schedules`, while the shared schedule view is a core protocol.
+These planners live in training because their costs and liveness describe
+forward/backward work. They retain an explicit schedule input rather than
+constructing a policy internally. Concrete 1F1B operations live in
+`training.schedules`, while the view contract lives in
+`training.schedule_contracts`. This refactor adds no inference placement
+algorithm.
 
 Every reference to a shared parameter must stay in the same stage. A cut through
 the first-to-last use span is forbidden. This conservative rule avoids silently

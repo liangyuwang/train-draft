@@ -11,7 +11,7 @@ from typing import Mapping, Sequence
 
 from ..core.communication import CommunicationCall, ParallelLayout
 from ..core.graph import Lane, TaskGraph
-from ..core.layout import BucketLayoutPlan
+from .layout import BucketLayoutPlan
 from ..core.topology import ResourceTopology
 
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from typing import Mapping, Sequence
 
-from ..core.layout import ParameterLayoutSpec
+from .layout import ParameterLayoutSpec
 from ..runtime.weights import Residency
 from .options import offload_option_default, validate_offload_options
 from .state import ParameterSpec

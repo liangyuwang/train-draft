@@ -6,7 +6,7 @@ Replace them with measured per-invocation profiles for a real deployment.
 from __future__ import annotations
 
 from tierweave.training import make_1f1b_schedule
-from tierweave.planning import (
+from tierweave.training.planning import (
     BandwidthProfile,
     InvocationProfile,
     ParameterProfile,

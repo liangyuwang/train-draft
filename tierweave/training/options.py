@@ -14,7 +14,7 @@ from ..configuration import (
     ConfigRegistry, ConstraintSpec, EffectSpec, OptionSpec, ValidationIssue, ValidationResult,
 )
 from ..runtime.weights import DEFAULT_MAX_PINNED_BYTES
-from ..core.precision import DEFAULT_GRAD_STORAGE_DTYPE
+from .precision_contracts import DEFAULT_GRAD_STORAGE_DTYPE
 
 
 _SCHEDULING_CONDITIONS = (

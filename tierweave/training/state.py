@@ -13,9 +13,10 @@ import warnings
 from typing import Any, Iterable, Mapping, Sequence
 
 from ..core import TaskContext
-from ..core.precision import DEFAULT_WEIGHT_DTYPE, DEFAULT_GRAD_STORAGE_DTYPE
-from ..core.optimizer import OptimizerPlan
-from ..core.layout import BucketLayout, BucketLayoutPlan, ParameterRegion, PersistentBufferSpec
+from ..core.precision import DEFAULT_WEIGHT_DTYPE
+from .precision_contracts import DEFAULT_GRAD_STORAGE_DTYPE
+from .optimizer_contracts import OptimizerPlan
+from .layout import BucketLayout, BucketLayoutPlan, ParameterRegion, PersistentBufferSpec
 from ..runtime.memory import HostBatch, PinnedPool
 from ..runtime.profiling import profile_lock, profile_span
 from ..runtime.host_memory import PosixSharedMemoryBackend, SharedArena, SharedMemoryBackend
@@ -300,7 +301,7 @@ class ParameterStore:
         )
         cpu_setup = bool(cpu_buckets) or explicit_placement
         if cpu_setup and communicator is not None:
-            communicator.groups.configure_cpu(plan)
+            communicator.groups.configure_cpu(plan.cpu_communication_plan())
         if cpu_buckets and communicator is None and any(
                 len(group.ranks) > 1 for group in plan.groups
                 if group.name in {bucket.group for bucket in cpu_buckets}):

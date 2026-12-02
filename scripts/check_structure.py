@@ -10,6 +10,7 @@ import argparse
 import ast
 import builtins
 from dataclasses import dataclass, field
+from importlib.util import resolve_name
 import os
 from pathlib import Path
 import sys
@@ -25,9 +26,37 @@ LAYERS = {
     "compiler": frozenset({"core", "compiler"}),
     "planning": frozenset({"core", "planning"}),
     "modeling": frozenset({"core", "modeling"}),
-    "training": frozenset({"core", "runtime", "compiler", "planning", "modeling", "training", "configuration"}),
+    "training": frozenset({"core", "runtime", "compiler", "modeling", "training", "configuration"}),
     "profiling": frozenset({"core", "profiling"}),
     "configuration": frozenset({"core", "configuration"}),
+}
+# These are migration facades, not permission for lower layers to depend on
+# training. Their literal tables are validated, and internal users of a legacy
+# name are rejected even when the facade's own layer would be allowed.
+COMPATIBILITY_TARGETS = {
+    "tierweave.core": frozenset({
+        "tierweave.training.block_contracts", "tierweave.training.parameter_contracts",
+        "tierweave.training.optimizer_contracts", "tierweave.training.schedule_contracts",
+        "tierweave.training.precision_contracts", "tierweave.training.layout",
+    }),
+    "tierweave.core.blocks": frozenset({"tierweave.training.block_contracts", "tierweave.core.weights"}),
+    "tierweave.core.parameters": frozenset({"tierweave.training.parameter_contracts"}),
+    "tierweave.core.optimizer": frozenset({"tierweave.training.optimizer_contracts"}),
+    "tierweave.core.schedules": frozenset({"tierweave.training.schedule_contracts"}),
+    "tierweave.core.pipeline_layout": frozenset({"tierweave.training.schedule_contracts"}),
+    "tierweave.core.precision": frozenset({"tierweave.training.precision_contracts"}),
+    "tierweave.core.layout": frozenset({
+        "tierweave.training.layout", "tierweave.core.storage", "tierweave.core.collectives",
+    }),
+    "tierweave.modeling": frozenset({"tierweave.training.adapters.functional"}),
+    "tierweave.modeling.functional": frozenset({"tierweave.training.adapters.functional"}),
+    "tierweave.planning": frozenset({
+        "tierweave.training.planning", "tierweave.training.planning.profiles",
+        "tierweave.training.planning.placement", "tierweave.training.planning.buckets",
+        "tierweave.training.planning.virtual_pipeline", "tierweave.training.planning.cost_model",
+    }),
+    **{f"tierweave.planning.{name}": frozenset({f"tierweave.training.planning.{name}"})
+       for name in ("profiles", "placement", "buckets", "virtual_pipeline", "cost_model")},
 }
 IGNORED_DIRECTORIES = frozenset({
     ".git", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache",
@@ -77,6 +106,8 @@ class Source:
     bindings: set[str]
     declared_exports: tuple[str, ...] | None
     star_imports: list[str] = field(default_factory=list)
+    compat_exports: dict[str, tuple[str, str]] = field(default_factory=dict)
+    compat_line: int = 1
 
 
 def _top_level_nodes(tree: ast.AST) -> Iterable[ast.AST]:
@@ -162,6 +193,94 @@ def _import_base(source: Source, node: ast.ImportFrom) -> str | None:
         raise ValueError("relative import escapes the project package")
     parent = ".".join(parts[:len(parts) - node.level + 1])
     return f"{parent}.{node.module}" if node.module else parent
+
+
+def _compatibility_declaration(source: Source) -> list[tuple[int, str]]:
+    """Read the one allowed lazy-export spelling; never evaluate project code."""
+    definitions = []
+    for node in source.tree.body:
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else (node.target,)
+            if any("__compat_exports__" in _assignment_names(target) for target in targets):
+                definitions.append(node)
+    if not definitions:
+        return []
+    source.compat_line = definitions[0].lineno
+    errors = []
+    if source.module not in COMPATIBILITY_TARGETS:
+        errors.append((source.compat_line, "compatibility exports are restricted to declared migration facades"))
+    if len(definitions) != 1:
+        errors.append((source.compat_line, "compatibility exports need one literal dictionary declaration"))
+        return errors
+    declaration = definitions[0]
+    if not isinstance(declaration.value, ast.Dict):
+        return [*errors, (declaration.lineno, "compatibility exports must be a literal dictionary")]
+    names = []
+    for key_node, value_node in zip(declaration.value.keys, declaration.value.values):
+        try:
+            name, target = ast.literal_eval(key_node), ast.literal_eval(value_node)
+        except (ValueError, TypeError, SyntaxError):
+            errors.append((declaration.lineno, "compatibility entries must be literal names and module/name pairs"))
+            continue
+        if (not isinstance(name, str) or not name.isidentifier()
+                or not isinstance(target, tuple) or len(target) != 2
+                or any(not isinstance(value, str) or not value for value in target)
+                or not target[1].isidentifier()):
+            errors.append((declaration.lineno, "compatibility entries require name: (absolute_module, attribute)"))
+            continue
+        if name in names:
+            errors.append((declaration.lineno, f"duplicate compatibility export {name!r}"))
+        names.append(name)
+        if target[0] not in COMPATIBILITY_TARGETS.get(source.module, ()):
+            errors.append((declaration.lineno, f"undeclared compatibility target {target[0]!r}"))
+        if name in source.bindings:
+            errors.append((declaration.lineno, f"compatibility export {name!r} shadows an ordinary binding"))
+        source.compat_exports[name] = target
+    resolver_names = set()
+    for node in ast.walk(source.tree):
+        if isinstance(node, ast.ImportFrom):
+            try:
+                base = _import_base(source, node)
+            except ValueError:
+                continue
+            if base == "tierweave.core._compat":
+                resolver_names.update(alias.asname or alias.name for alias in node.names if alias.name == "resolve")
+    getters = [node for node in source.tree.body if isinstance(node, ast.FunctionDef) and node.name == "__getattr__"]
+    valid_getter = False
+    allowed_call = None
+    if len(getters) == 1:
+        getter = getters[0]
+        body = list(getter.body)
+        if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) and isinstance(body[0].value.value, str):
+            body.pop(0)
+        if len(body) == 1 and isinstance(body[0], ast.Return):
+            call = body[0].value
+            if (len(getter.args.args) == 1 and isinstance(call, ast.Call)
+                    and isinstance(call.func, ast.Name) and call.func.id in resolver_names
+                    and len(call.args) == 2 and not call.keywords
+                    and isinstance(call.args[0], ast.Name) and call.args[0].id == getter.args.args[0].arg
+                    and isinstance(call.args[1], ast.Name) and call.args[1].id == "__compat_exports__"):
+                valid_getter, allowed_call = True, call
+    if not valid_getter:
+        errors.append((declaration.lineno, "compatibility facade requires __getattr__(name) returning resolve(name, __compat_exports__)"))
+    for node in ast.walk(source.tree):
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id in resolver_names and node is not allowed_call):
+            errors.append((node.lineno, "compatibility resolution is allowed only in the facade's __getattr__"))
+        if (isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in resolver_names
+                and (allowed_call is None or node is not allowed_call.func)):
+            errors.append((node.lineno, "compatibility resolver may not be used or aliased outside __getattr__"))
+        if isinstance(node, ast.Name) and node.id == "__compat_exports__" and isinstance(node.ctx, (ast.Store, ast.Del)):
+            if node.lineno != declaration.lineno:
+                errors.append((node.lineno, "compatibility declarations may not be reassigned or deleted"))
+        if isinstance(node, (ast.Subscript, ast.Attribute)) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            if isinstance(node.value, ast.Name) and node.value.id == "__compat_exports__":
+                errors.append((node.lineno, "compatibility declarations may not be mutated"))
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name) and node.func.value.id == "__compat_exports__"):
+            if node.func.attr not in {"keys", "values", "items", "get"}:
+                errors.append((node.lineno, "compatibility declarations may not be mutated"))
+    return errors
 
 
 def _is_project(module: str | None) -> bool:
@@ -347,6 +466,8 @@ def check_repository(root: Path) -> Report:
                 parts.pop()
             module = ".".join(parts)
         source = Source(path, name, text, tree, module, is_package, _bindings(tree), _static_exports(tree))
+        for line, message in _compatibility_declaration(source):
+            error(name, line, "compatibility", message)
         sources.append(source)
         if module is not None:
             if module in modules:
@@ -357,6 +478,15 @@ def check_repository(root: Path) -> Report:
     edge_locations: dict[tuple[str, str], tuple[str, int]] = {}
     checked_layers: set[tuple[str, str, int]] = set()
     pending_names: list[tuple[Source, ast.ImportFrom, str, str]] = []
+
+    for source in modules.values():
+        for name, (target, attribute) in source.compat_exports.items():
+            if target not in modules:
+                error(source.relative_path, source.compat_line, "compatibility", f"target module {target!r} does not exist")
+            elif attribute in modules[target].compat_exports:
+                error(source.relative_path, source.compat_line, "compatibility", f"{name!r} must target its canonical definition, not another compatibility export")
+            elif attribute not in modules[target].bindings:
+                error(source.relative_path, source.compat_line, "compatibility", f"{target!r} does not define or explicitly reexport {attribute!r}")
 
     def dependency(source: Source, target: str, line: int) -> None:
         if source.module is None or target not in modules:
@@ -380,10 +510,25 @@ def check_repository(root: Path) -> Report:
                 checked_layers.add(identity)
                 error(source.relative_path, line, "layer", f"{source_layer} cannot depend on {target_layer}: {destination}")
 
+    def compatibility_use(source: Source, module: str, name: str, line: int) -> None:
+        target = modules[module].compat_exports.get(name) if module in modules else None
+        if target is not None and source.module is not None:
+            error(source.relative_path, line, "legacy-import",
+                  f"implementation must import {target[1]!r} from {target[0]!r}, not legacy {module}.{name}")
+            dependency(source, target[0], line)
+
     for source in sources:
+        module_bindings: dict[str, str] = {}
+        loader_names = {"__import__"}
+        importlib_names = {"importlib"}
         for node in ast.walk(source.tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
+                    if alias.name == "importlib":
+                        importlib_names.add(alias.asname or alias.name)
+                    if _is_project(alias.name):
+                        module_bindings[alias.asname or alias.name.split(".")[0]] = (
+                            alias.name if alias.asname else alias.name.split(".")[0])
                     if _is_project(alias.name):
                         report.project_imports += 1
                         if alias.name not in modules:
@@ -391,6 +536,8 @@ def check_repository(root: Path) -> Report:
                         else:
                             dependency(source, alias.name, node.lineno)
             elif isinstance(node, ast.ImportFrom):
+                if node.module == "importlib" and not node.level:
+                    loader_names.update(alias.asname or alias.name for alias in node.names if alias.name == "import_module")
                 try:
                     base = _import_base(source, node)
                 except ValueError as exc:
@@ -405,13 +552,121 @@ def check_repository(root: Path) -> Report:
                 for alias in node.names:
                     child = f"{base}.{alias.name}"
                     if alias.name != "*" and child in modules and modules[base].is_package:
+                        module_bindings[alias.asname or alias.name] = child
                         dependency(source, child, node.lineno)
                     else:
                         dependency(source, base, node.lineno)
                         if alias.name == "*":
                             source.star_imports.append(base)
+                            for name in modules[base].declared_exports or modules[base].compat_exports:
+                                compatibility_use(source, base, name, node.lineno)
                         else:
                             pending_names.append((source, node, base, alias.name))
+                            compatibility_use(source, base, alias.name, node.lineno)
+
+        def is_loader_call(node: ast.AST) -> bool:
+            if not isinstance(node, ast.Call):
+                return False
+            function = node.func
+            return (isinstance(function, ast.Name) and function.id in loader_names) or (
+                isinstance(function, ast.Attribute) and function.attr == "import_module"
+                and isinstance(function.value, ast.Name) and function.value.id in importlib_names)
+
+        def call_argument(node: ast.Call, position: int, name: str) -> ast.AST | None:
+            if len(node.args) > position:
+                return node.args[position]
+            return next((keyword.value for keyword in node.keywords if keyword.arg == name), None)
+
+        def resolved_import(node: ast.AST) -> tuple[str | None, str | None]:
+            if not is_loader_call(node):
+                return None, None
+            argument = call_argument(node, 0, "name")
+            if not isinstance(argument, ast.Constant) or not isinstance(argument.value, str):
+                return None, "dynamic module targets must be literal; migration exports use the checked compatibility resolver"
+            value = argument.value
+            if isinstance(node.func, ast.Name) and node.func.id == "__import__":
+                level = call_argument(node, 4, "level")
+                if level is not None and (not isinstance(level, ast.Constant) or level.value != 0):
+                    return None, "relative __import__ targets require a statically resolved import_module declaration"
+            if not value.startswith("."):
+                return value, None
+            package_node = call_argument(node, 1, "package")
+            package = None
+            if isinstance(package_node, ast.Constant) and isinstance(package_node.value, str):
+                package = package_node.value
+            elif (isinstance(package_node, ast.Name) and package_node.id == "__package__"
+                  and source.module is not None and "__package__" not in source.bindings):
+                package = source.module if source.is_package else source.module.rpartition(".")[0]
+            if not package:
+                return None, "relative dynamic imports require a literal package or the source module's unmodified __package__"
+            try:
+                return resolve_name(value, package), None
+            except (ImportError, ValueError) as failure:
+                return None, f"invalid relative dynamic import: {failure}"
+
+        def literal_import(node: ast.AST) -> str | None:
+            value, _ = resolved_import(node)
+            return value if _is_project(value) else None
+
+        def module_expression(node: ast.AST) -> str | None:
+            if isinstance(node, ast.Name):
+                return module_bindings.get(node.id)
+            if isinstance(node, ast.Attribute):
+                parent = module_expression(node.value)
+                return f"{parent}.{node.attr}" if parent is not None else None
+            return literal_import(node)
+
+        # Explicit dynamic imports obey the same layer rules as ordinary
+        # imports. The single compatibility resolver takes its target from the
+        # checked declaration instead; it is never a blanket import exemption.
+        for node in ast.walk(source.tree):
+            target = literal_import(node)
+            _, resolution_error = resolved_import(node)
+            if (source.module is not None and source.module != "tierweave.core._compat"
+                    and resolution_error is not None):
+                error(source.relative_path, node.lineno, "dynamic-import", resolution_error)
+            if target is not None:
+                if target not in modules:
+                    error(source.relative_path, node.lineno, "import", f"module {target!r} does not exist")
+                else:
+                    dependency(source, target, node.lineno)
+                if source.module is not None and target == "tierweave.core._compat":
+                    error(source.relative_path, node.lineno, "compatibility", "compatibility facades must import the resolver explicitly")
+            if isinstance(node, (ast.Assign, ast.AnnAssign)):
+                target = literal_import(node.value)
+                if target is not None:
+                    targets = node.targets if isinstance(node, ast.Assign) else (node.target,)
+                    for destination in targets:
+                        if isinstance(destination, ast.Name):
+                            module_bindings[destination.id] = target
+        for node in ast.walk(source.tree):
+            if isinstance(node, ast.Attribute):
+                base = module_expression(node.value)
+                if base is not None:
+                    compatibility_use(source, base, node.attr, node.lineno)
+                    if source.module is not None and base == "tierweave.core._compat":
+                        error(source.relative_path, node.lineno, "compatibility", "compatibility resolver must be used through a checked facade declaration")
+            elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr"
+                  and len(node.args) >= 2 and isinstance(node.args[1], ast.Constant)
+                  and isinstance(node.args[1].value, str)):
+                base = module_expression(node.args[0])
+                if base is not None:
+                    compatibility_use(source, base, node.args[1].value, node.lineno)
+                    if source.module is not None and base == "tierweave.core._compat":
+                        error(source.relative_path, node.lineno, "compatibility", "compatibility resolver must be used through a checked facade declaration")
+        if source.module is not None and source.module != "tierweave.core._compat":
+            for node in ast.walk(source.tree):
+                if isinstance(node, ast.ImportFrom):
+                    try:
+                        base = _import_base(source, node)
+                    except ValueError:
+                        continue
+                    if base == "tierweave.core._compat" and not source.compat_exports:
+                        error(source.relative_path, node.lineno, "compatibility", "only declared compatibility facades may import the resolver")
+                    elif base == "tierweave.core" and any(alias.name == "_compat" for alias in node.names):
+                        error(source.relative_path, node.lineno, "compatibility", "compatibility facades must import the resolver explicitly")
+                elif isinstance(node, ast.Import) and any(alias.name == "tierweave.core._compat" for alias in node.names):
+                    error(source.relative_path, node.lineno, "compatibility", "compatibility facades must import the resolver explicitly")
 
     # Resolve star-import bindings to a fixed point. Ordinary explicit reexports
     # are already bindings, and their own import statements are checked above.
@@ -422,14 +677,14 @@ def check_repository(root: Path) -> Report:
             for base in source.star_imports:
                 imported = modules[base]
                 exported = set(imported.declared_exports) if imported.declared_exports is not None else {
-                    name for name in imported.bindings if not name.startswith("_")
+                    name for name in imported.bindings | imported.compat_exports.keys() if not name.startswith("_")
                 }
                 additional = exported - source.bindings
                 if additional:
                     source.bindings.update(additional)
                     changed = True
     for source, node, base, name in pending_names:
-        if name not in modules[base].bindings and name not in IMPLICIT_GLOBALS:
+        if name not in modules[base].bindings and name not in modules[base].compat_exports and name not in IMPLICIT_GLOBALS:
             error(source.relative_path, node.lineno, "import-name", f"{base!r} does not define or explicitly reexport {name!r}")
     for source in modules.values():
         undefined, scope_count = _undefined_globals(source)
@@ -438,7 +693,7 @@ def check_repository(root: Path) -> Report:
             error(source.relative_path, line, "undefined-global", message)
         if source.declared_exports is not None:
             for name in source.declared_exports:
-                if name not in source.bindings and f"{source.module}.{name}" not in modules:
+                if name not in source.bindings and name not in source.compat_exports and f"{source.module}.{name}" not in modules:
                     error(source.relative_path, 1, "export", f"__all__ names undefined export {name!r}")
         top_nodes = tuple(_top_level_nodes(source.tree))
         import_module_names = {"__import__"}

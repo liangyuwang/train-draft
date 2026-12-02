@@ -175,8 +175,8 @@ under `recompute` declares the entire replay-plus-backward protocol, without
 requiring the framework to split a fused kernel.
 
 ```python
-from tierweave.core import BlockCommunication, FusedOpContract, Invocation, SchedulingPolicy
-from tierweave.training import TrainingEngine
+from tierweave.core import FusedOpContract, SchedulingPolicy
+from tierweave.training import BlockCommunication, Invocation, TrainingEngine
 
 communication = BlockCommunication(
     forward=FusedOpContract("app.block.forward.v1", "module/group0", "layout=v1;dtype=bfloat16"),

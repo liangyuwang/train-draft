@@ -13,9 +13,9 @@ from types import MappingProxyType
 from typing import Mapping, Protocol, Sequence
 
 from ..core.communication import CommunicationCall, ParallelLayout, as_parallel_topology, validate_manifests
-from ..core.parameters import ParameterPlacement
-from ..core.layout import BucketLayout, ParameterRegion
-from ..core.blocks import BlockPlan
+from .parameter_contracts import ParameterPlacement
+from .layout import BucketLayout, ParameterRegion
+from .block_contracts import BlockPlan
 from ..core.pipeline_layout import PipelineLayout
 from ..compiler.validation import deterministic_topological_order as _topological
 

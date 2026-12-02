@@ -31,8 +31,8 @@ Each rank supplies only its local store and invocations, together with the same
 global parameter registry and boundary specifications:
 
 ```python
-from tierweave.core import ParameterPlacement, TensorSpec
-from tierweave.training import EngineConfig, Microbatch, PipelineConfig, TrainingEngine
+from tierweave.core import TensorSpec
+from tierweave.training import EngineConfig, Microbatch, ParameterPlacement, PipelineConfig, TrainingEngine
 
 # All ranks construct the same tuples from the model/placement description.
 # Each ParameterPlacement(key, stage, group, owner_rank, shape, dtype) describes
@@ -172,14 +172,14 @@ layouts retain their existing schema 5 signatures.
 
 ## Automatic chunk boundaries
 
-`planning.partition_virtual_pipeline` chooses contiguous nonempty chunks of
+`training.planning.partition_virtual_pipeline` chooses contiguous nonempty chunks of
 whole invocations from supplied profiles. It evaluates the full logical F/B
 schedule critical path and checks the combined memory of every physical rank,
 including all of that rank's chunks. Shared-parameter affinity forbids cutting
 between uses of the same parameter. It does not force equal block counts.
 
 ```python
-from tierweave.planning import VirtualPipelineConfig, partition_virtual_pipeline
+from tierweave.training.planning import VirtualPipelineConfig, partition_virtual_pipeline
 from tierweave.training import make_interleaved_1f1b_schedule
 
 plan = partition_virtual_pipeline(

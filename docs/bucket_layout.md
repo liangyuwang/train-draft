@@ -18,8 +18,8 @@ parameter views + bucket views + bounded reusable transfer slots
 ## Planning and initialization
 
 ```python
-from tierweave.core import ParameterLayoutSpec
-from tierweave.planning import plan_bucket_layout
+from tierweave.training.layout import ParameterLayoutSpec
+from tierweave.training.planning import plan_bucket_layout
 from tierweave.training import ParameterStore
 
 layout = plan_bucket_layout(

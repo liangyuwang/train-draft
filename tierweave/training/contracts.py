@@ -10,8 +10,9 @@ from typing import Any
 
 from ..core.communication import CommunicationCall, ParallelLayout, as_parallel_topology
 from ..core.graph import TaskGraph
-from ..core.parameters import ParameterPlacement
-from ..core.pipeline_layout import PipelineLayout, normalize_pipeline_chunks, normalize_stage_costs
+from .parameter_contracts import ParameterPlacement
+from ..core.pipeline_layout import PipelineLayout, normalize_pipeline_chunks
+from .schedule_contracts import normalize_stage_costs
 from ..core.tensors import TensorSpec
 from ..runtime.executor import ExecutionResult
 from .joint_schedule import JointCommunicationPlan

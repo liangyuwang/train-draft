@@ -1,5 +1,37 @@
 # Validation boundaries
 
+## Shared-layer refactor validation (2026-12-02)
+
+The refactor was checked using an existing Python 3.11.10 interpreter without
+installing dependencies. The pre-refactor checkout ran 883 tests successfully
+with 93 skips. After migration, `python -B -m unittest discover -s tests` ran
+907 tests successfully with the same 93 skips. PyTorch is unavailable in this
+interpreter; these results do not establish CPU tensor, CUDA or NCCL numerical
+correctness.
+
+The added regressions exercise shared-package imports and execution with both
+training and PyTorch imports blocked, weight-only storage descriptions, neutral
+CPU communication routes, legacy import and pickle-global resolution, and
+architecture-checker enforcement of canonical dependencies. CPU route tests
+observe representative selection, local fences, preparation and completion
+using transport spies; they do not initialize a distributed backend.
+
+Outputs from six metadata examples were compared byte-for-byte with an isolated
+pre-refactor checkout: configuration preview, virtual pipeline, bucket layout,
+module groups, fused contracts and placement. All six outputs were identical,
+including their serialized plans and identifiers. Migrated training block,
+optimizer and precision contracts, schedule protocols and functional adapter
+were also compared by AST to confirm their executable definitions were preserved.
+The storage and communication boundary changes have dedicated regression tests.
+
+`python3 scripts/check_structure.py` passed for 198 Python files and 92 project
+modules with zero errors. `git diff --check` passed. This refactor introduces no
+inference or RL implementation. The feature notes below describe their original
+validation history; the current metadata results above do not imply that the
+optional numerical or hardware tests have run.
+
+## Original validation history
+
 No PyTorch, CUDA, NCCL, virtual environment or other dependency is downloaded.
 The component-placement update runs metadata-only tests using an existing
 Python 3.12 interpreter. Optional tensor tests are skipped because PyTorch is

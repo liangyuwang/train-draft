@@ -9,10 +9,10 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import Any, Mapping, Sequence
 
-from ..core.blocks import BlockPlan, Invocation
+from .block_contracts import BlockPlan, Invocation
 from ..core.communication import GroupSpec
-from ..core.layout import BucketLayout, BucketLayoutPlan
-from ..core.parameters import ParameterPlacement
+from .layout import BucketLayout, BucketLayoutPlan
+from .parameter_contracts import ParameterPlacement
 from ..core.pipeline_layout import PipelineLayout
 from ..core.tensors import TensorSpec
 

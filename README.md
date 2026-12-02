@@ -1,8 +1,9 @@
 # TierWeave
 
-TierWeave is a PyTorch training runtime with explicit parameter ownership,
-heterogeneous placement, bounded offload, and dependency-driven execution. It is implemented
-from `main`; it does not depend on the repository's other development branches.
+TierWeave combines a shared heterogeneous execution runtime with a PyTorch
+training engine. It provides explicit parameter ownership, bounded offload and
+dependency-driven execution. It is implemented from `main`; it does not depend
+on the repository's other development branches.
 
 The implementation separates **what exists**, **where it lives**, and **when it
 executes**. There are no model-size, expert-count, or named-architecture presets.
@@ -45,13 +46,15 @@ The Python package and distribution name are `tierweave`.
 
 ```text
 tierweave/
-  core/               Graph/block contracts, tensor and placement metadata
+  core/               Graph, tensor, weight, storage and communication contracts
   runtime/            Executor, CUDA backend, process groups, memory and weights
   compiler/           Generic rank-graph certification and inert plan descriptions
   configuration/      Option schemas, validation and capability metadata
-  modeling/           Functional/recomputing PyTorch block adapter
-  training/           State, optimizers, engine, offload lowering and 1F1B/PP
-  planning/           Heterogeneous placement, bucket ownership and storage layout
+  modeling/           Lazy compatibility imports for the former training adapter
+  training/           Training contracts, state, engine, offload and 1F1B/PP
+    adapters/         Functional/recomputing PyTorch training adapter
+    planning/         Training placement, bucket ownership and storage planning
+  planning/           Lazy compatibility imports for training.planning
   profiling/          Measured-cost database and resource simulation
 examples/             Planning, single-device, DP, PP and integrated offload examples
 tests/                Dependency, storage, planning and optional numerical tests
@@ -62,9 +65,17 @@ docs/                 Contracts, migration guidance and validation boundaries
 Shared execution mechanisms live in `runtime`; training policy stays in
 `training`. `WeightStore` owns compute-weight storage and leases, while the
 training `ParameterStore` composes it with gradients, owner masters and optimizer
-state. The model adapter consumes core block protocols rather than importing a
-training store. Generic graph certification lives in `compiler`; 1F1B scheduling
-and PP/update ordering remain training-specific.
+state. `training.adapters.FunctionalBlock` consumes a shared `WeightView` and
+training block/gradient protocols rather than importing a concrete store.
+Training layouts project generic storage arenas and CPU communication routes;
+the runtime does not require gradients, master weights or optimizer state.
+Generic graph certification lives in `compiler`; 1F1B scheduling and PP/update
+ordering remain training-specific.
+
+Importing the shared packages or `modeling` does not load `training`. Historical
+training exports under `core`, `modeling` and `planning` resolve lazily when
+explicitly requested. New code should use their owning training APIs. This
+refactor adds no GPT model, inference engine or RL implementation.
 
 `ParallelTopology` receives a neutral group registry and explicit pipeline paths.
 Adapters declare module participants; parameter records independently declare
@@ -87,10 +98,12 @@ phases; placement, transfer scheduling and versioned commits remain in the frame
 Use explicit subpackage APIs:
 
 ```python
-from tierweave.core import Invocation, ParameterPlacement, TensorSpec
+from tierweave.core import TensorSpec
 from tierweave.runtime import Executor, Residency, TorchBackend
-from tierweave.modeling import FunctionalBlock
-from tierweave.training import EngineConfig, ParameterStore, PipelineConfig, TrainingEngine
+from tierweave.training import (
+    EngineConfig, Invocation, ParameterPlacement, ParameterStore, PipelineConfig, TrainingEngine,
+)
+from tierweave.training.adapters import FunctionalBlock
 ```
 
 The top-level `tierweave` package exposes only the small graph API. See
@@ -99,8 +112,9 @@ ownership, dependencies and replacements for the former flat imports.
 
 ## Configuration and plan inspection
 
-Six registered controls cover prefetch depth, optimizer window, finite checks,
-gradient clipping, retained-state admission and the pinned staging budget. Defaults and validation are
+Seven registered controls cover prefetch depth, gradient-transfer and optimizer
+windows, finite checks, gradient clipping, retained-state admission and the
+pinned staging budget. Defaults and validation are
 shared with the existing engine/store; the registry exports schema, CLI and JSON
 interfaces. Declared capability status is separate from validation evidence and
 does not probe installed hardware or runtime dependencies.
@@ -140,10 +154,10 @@ The script uses the standard library to parse and compile source without
 executing it, resolve internal imports and exported names, reject dependency
 cycles and layer violations, and detect eager PyTorch imports. It does not run
 tests, examples or training, install dependencies, or create an environment.
-Validation of this change is static only. Configuration/preview APIs and their
-examples also remain unexecuted in this development session; their availability
-does not imply they were exercised. Test definitions remain available for later
-validation in the appropriate environment.
+The original feature notes recorded source-only validation, with their
+configuration/preview examples left unexecuted in those development sessions.
+See [validation](docs/validation.md) for the recorded checks and their limits;
+static consistency does not establish numerical execution or performance.
 
 Python 3.10+ is the supported package target; PyTorch 2.5+ is an optional runtime
 dependency. API compatibility, numerical correctness and performance still need
@@ -217,6 +231,7 @@ lock waits, gradient accumulation, transfer-lane durations and window dependenci
 Custom compute/communication kernels can use the
 [fused operation contract](docs/fused_operations.md). Launch order, task stream
 and full completion are represented separately, with explicit backend support
-and cross-rank certification required before execution. This interface and its
-regression definitions have only been inspected and statically compiled in this
-development environment; no fused kernel or runtime test has been executed.
+and cross-rank certification required before execution. Its original
+implementation validation consisted of source inspection and static compilation;
+that work did not execute fused kernels or runtime regressions. See the
+[validation record](docs/validation.md) for subsequent checks and remaining limits.

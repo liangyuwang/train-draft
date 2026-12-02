@@ -1,153 +1,20 @@
-"""Immutable optimizer computation contracts, independent of tensor runtimes.
+"""Compatibility imports for training-owned contracts."""
 
-An optimizer is a sequence of elementwise, reduction and matrix phases. A
-CPU-offload boundary is an explicit state-free continuation, not an inference
-from a phase kind, algorithm name or state field. Ownership stays whole-parameter.
-"""
-from __future__ import annotations
-
-from dataclasses import dataclass
-import re
-from typing import Any
+from ._compat import resolve as _resolve
 
 
-_DTYPES = frozenset({"float32", "bfloat16"})
-_KINDS = frozenset({"elementwise", "reduction", "matrix"})
+__compat_exports__ = {
+    'OptimizerStateSpec': ('tierweave.training.optimizer_contracts', 'OptimizerStateSpec'),
+    'OptimizerPhaseSpec': ('tierweave.training.optimizer_contracts', 'OptimizerPhaseSpec'),
+    'OptimizerPlan': ('tierweave.training.optimizer_contracts', 'OptimizerPlan'),
+}
+
+__all__ = (
+    'OptimizerStateSpec',
+    'OptimizerPhaseSpec',
+    'OptimizerPlan',
+)
 
 
-def _text(value: str, name: str) -> None:
-    if not isinstance(value, str) or not value or value.strip() != value:
-        raise ValueError(f"{name} must be nonempty text without surrounding whitespace")
-
-
-@dataclass(frozen=True)
-class OptimizerStateSpec:
-    name: str
-    shape: tuple[int, ...]
-    dtype: str = "float32"
-
-    def __post_init__(self) -> None:
-        _text(self.name, "Optimizer state name")
-        shape = tuple(self.shape)
-        if any(type(size) is not int or size < 0 for size in shape):
-            raise ValueError("Optimizer state shape must contain nonnegative dimensions")
-        if self.dtype != "float32":
-            raise ValueError("Optimizer state storage currently requires float32")
-        object.__setattr__(self, "shape", shape)
-
-
-@dataclass(frozen=True)
-class OptimizerPhaseSpec:
-    name: str
-    kind: str
-    input_dtype: str = "float32"
-    output_dtype: str = "float32"
-    supported_devices: tuple[str, ...] = ("cpu", "cuda")
-    reads_state: bool = False
-    writes_state: bool = False
-
-    def __post_init__(self) -> None:
-        _text(self.name, "Optimizer phase name")
-        if self.kind not in _KINDS:
-            raise ValueError("Optimizer phase kind must be elementwise, reduction or matrix")
-        if self.input_dtype not in _DTYPES or self.output_dtype not in _DTYPES:
-            raise ValueError("Optimizer phase dtype must be float32 or bfloat16")
-        devices = tuple(self.supported_devices)
-        if not devices or len(devices) != len(set(devices)):
-            raise ValueError("Optimizer phase devices must be nonempty and unique")
-        for device in devices:
-            _text(device, "Optimizer device type")
-        for flag in (self.reads_state, self.writes_state):
-            if not isinstance(flag, bool):
-                raise TypeError("Optimizer phase state access must use booleans")
-        object.__setattr__(self, "supported_devices", devices)
-
-    def to_dict(self) -> dict[str, Any]:
-        return {"name": self.name, "kind": self.kind, "input_dtype": self.input_dtype,
-                "output_dtype": self.output_dtype, "supported_devices": self.supported_devices,
-                "reads_state": self.reads_state, "writes_state": self.writes_state}
-
-
-@dataclass(frozen=True)
-class OptimizerPlan:
-    algorithm: str
-    recipe: str
-    states: tuple[OptimizerStateSpec, ...]
-    phases: tuple[OptimizerPhaseSpec, ...]
-    cpu_offload_boundary: int | None = None
-    workspace_bytes: int | None = None
-    parameter_shape: tuple[int, ...] | None = None
-
-    def __post_init__(self) -> None:
-        _text(self.algorithm, "Optimizer algorithm")
-        _text(self.recipe, "Optimizer recipe")
-        if any(character.isspace() for character in self.recipe) or re.search(r"[.@/:-]v?[0-9][A-Za-z0-9_.+-]*$", self.recipe) is None:
-            raise ValueError("Optimizer recipe must be a versioned identifier")
-        states, phases = tuple(self.states), tuple(self.phases)
-        if any(not isinstance(item, OptimizerStateSpec) for item in states):
-            raise TypeError("Optimizer states must contain OptimizerStateSpec values")
-        if not phases or any(not isinstance(item, OptimizerPhaseSpec) for item in phases):
-            raise ValueError("Optimizer phases must contain nonempty OptimizerPhaseSpec values")
-        if len({item.name for item in states}) != len(states) or len({item.name for item in phases}) != len(phases):
-            raise ValueError("Optimizer state and phase names must be unique")
-        if len({item.shape for item in states}) > 1:
-            raise ValueError("Optimizer state fields currently require the same parameter shape")
-        shape = self.parameter_shape
-        if shape is None and states:
-            shape = states[0].shape
-        if shape is not None:
-            shape = tuple(shape)
-            if any(type(size) is not int or size < 0 for size in shape):
-                raise ValueError("Optimizer parameter shape must contain nonnegative dimensions")
-            if any(state.shape != shape for state in states):
-                raise ValueError("Optimizer state fields currently require the same parameter shape")
-        if phases[0].input_dtype != "float32" or phases[-1].output_dtype != "float32":
-            raise ValueError("Optimizer plans consume FP32 gradients and return FP32 directions")
-        if any(left.output_dtype != right.input_dtype for left, right in zip(phases, phases[1:])):
-            raise ValueError("Adjacent optimizer phases must agree on their payload dtype")
-        boundary = self.cpu_offload_boundary
-        if boundary is not None:
-            if type(boundary) is not int or not 0 <= boundary < len(phases):
-                raise ValueError("CPU offload boundary must precede a nonempty continuation")
-            if any(phase.reads_state or phase.writes_state for phase in phases[boundary:]):
-                raise ValueError("CPU offload continuation must be state-free")
-        if self.workspace_bytes is not None and (type(self.workspace_bytes) is not int or self.workspace_bytes < 0):
-            raise ValueError("Optimizer workspace must be nonnegative bytes or explicitly unknown")
-        object.__setattr__(self, "states", states)
-        object.__setattr__(self, "phases", phases)
-        object.__setattr__(self, "parameter_shape", shape)
-
-    @property
-    def state_names(self) -> tuple[str, ...]:
-        return tuple(state.name for state in self.states)
-
-    @property
-    def has_cpu_transform(self) -> bool:
-        return self.cpu_offload_boundary is not None
-
-    @property
-    def transform_input_dtype(self) -> str | None:
-        return (None if self.cpu_offload_boundary is None
-                else self.phases[self.cpu_offload_boundary].input_dtype)
-
-    @property
-    def transform_output_dtype(self) -> str | None:
-        return self.phases[-1].output_dtype if self.has_cpu_transform else None
-
-    @property
-    def signature(self) -> tuple[Any, ...]:
-        return (self.algorithm, self.recipe,
-                tuple((state.name, state.shape, state.dtype) for state in self.states),
-                tuple((phase.name, phase.kind, phase.input_dtype, phase.output_dtype,
-                       phase.supported_devices, phase.reads_state, phase.writes_state) for phase in self.phases),
-                self.cpu_offload_boundary, self.workspace_bytes, self.parameter_shape)
-
-    def validate_execution(self, device_type: str, *, cpu_offload: bool = False) -> None:
-        if not isinstance(cpu_offload, bool):
-            raise TypeError("cpu_offload must be a bool")
-        for index, phase in enumerate(self.phases):
-            device = device_type
-            if cpu_offload and (self.cpu_offload_boundary is None or index < self.cpu_offload_boundary):
-                device = "cpu"
-            if device not in phase.supported_devices:
-                raise ValueError(f"Optimizer phase {phase.name!r} does not support {device!r} execution")
+def __getattr__(name: str):
+    return _resolve(name, __compat_exports__)

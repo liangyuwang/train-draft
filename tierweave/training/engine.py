@@ -8,7 +8,7 @@ import math
 from types import MappingProxyType
 from typing import Any, Callable, Mapping, Sequence
 
-from ..core.blocks import BlockPlan, Invocation
+from .block_contracts import BlockPlan, Invocation
 from ..core.fused import SchedulingPolicy
 from ..core.communication import CommunicationCall, ParallelLayout, as_parallel_topology
 from ..core.pipeline_layout import PipelineLayout

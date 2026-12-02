@@ -6,9 +6,8 @@ optimizer ownership and communication buckets. No attention/MLP/MoE semantics
 are inferred. Both policies work with resident, streamed and mixed weights.
 
 ```python
-from tierweave.core import Invocation
-from tierweave.modeling import FunctionalBlock
-from tierweave.training import EngineConfig
+from tierweave.training import EngineConfig, Invocation
+from tierweave.training.adapters import FunctionalBlock
 
 calls = (
     Invocation("first", FunctionalBlock(first_module, first_parameter_names,

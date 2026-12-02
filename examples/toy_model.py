@@ -11,9 +11,11 @@ def make_blocks(
     activation_policy: str = "recompute",
 ) -> tuple[Any, list[Any]]:
     import torch
-    from tierweave.modeling import FunctionalBlock
-    from tierweave.core import GroupSpec, Invocation, ParameterLayoutSpec
-    from tierweave.planning import plan_bucket_layout
+    from tierweave.training.adapters import FunctionalBlock
+    from tierweave.core import GroupSpec
+    from tierweave.training.block_contracts import Invocation
+    from tierweave.training.layout import ParameterLayoutSpec
+    from tierweave.training.planning import plan_bucket_layout
     from tierweave.training import OptimizerConfig
     from tierweave.training import ParameterSpec, ParameterStore
     from tierweave.runtime import Residency

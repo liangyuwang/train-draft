@@ -1,44 +1,20 @@
-"""Schedule views consumed by placement; policy construction belongs to callers."""
-from __future__ import annotations
+"""Compatibility imports for training schedule views."""
 
-from typing import Mapping, Protocol, Sequence
-
-
-class ScheduledOperation(Protocol):
-    @property
-    def id(self) -> str: ...
-
-    @property
-    def stage(self) -> int: ...
-
-    @property
-    def phase(self) -> str: ...
+from ._compat import resolve as _resolve
 
 
-class PipelineScheduleView(Protocol):
-    """Immutable operation ordering and activation liveness, without a policy."""
+__compat_exports__ = {
+    'ScheduledOperation': ('tierweave.training.schedule_contracts', 'ScheduledOperation'),
+    'PipelineScheduleView': ('tierweave.training.schedule_contracts', 'PipelineScheduleView'),
+    'VirtualPipelineScheduleView': ('tierweave.training.schedule_contracts', 'VirtualPipelineScheduleView'),
+}
 
-    @property
-    def stages(self) -> int: ...
-
-    @property
-    def microbatches(self) -> int: ...
-
-    def dependencies(self) -> Mapping[str, tuple[str, ...]]: ...
-
-    def topological_order(self) -> Sequence[ScheduledOperation]: ...
-
-    def max_live_microbatches(self, stage: int) -> int: ...
-
-    def validate(self) -> None: ...
+__all__ = (
+    'ScheduledOperation',
+    'PipelineScheduleView',
+    'VirtualPipelineScheduleView',
+)
 
 
-class VirtualPipelineScheduleView(PipelineScheduleView, Protocol):
-    """Placement view of logical chunks sharing physical pipeline positions."""
-
-    @property
-    def physical_stages(self) -> int: ...
-
-    def activation_slots(self, rank: int) -> Mapping[tuple[int, int], int]: ...
-
-    def max_live_on_rank(self, rank: int) -> int: ...
+def __getattr__(name: str):
+    return _resolve(name, __compat_exports__)

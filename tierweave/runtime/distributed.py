@@ -13,7 +13,7 @@ from ..core.communication import (
     validate_manifests, validate_splits,
 )
 from ..core.graph import Lane, TaskContext
-from ..core.layout import BucketLayoutPlan
+from ..core.collectives import CpuCommunicationPlan, CpuCommunicationSource, SharedCollectiveRoute
 from .communication_policy import CommunicationCapability, prepare_nccl_environment
 
 
@@ -30,7 +30,7 @@ class ProcessGroups:
         self.specs = {spec.name: spec for spec in self.parallel.groups()}
         self.handles = dict(handles)
         self.backend = backend
-        self.cpu_layout: BucketLayoutPlan | None = None
+        self.cpu_layout: CpuCommunicationPlan | None = None
         self.cpu_specs: dict[str, GroupSpec] = {}
         self.cpu_handles: dict[str, Any] = {}
         self._cpu_configured = False
@@ -116,25 +116,30 @@ class ProcessGroups:
             raise ValueError(f"Rank {self.rank} is not a member of {name}")
         return spec, handles[name]
 
-    def configure_cpu(self, layout: BucketLayoutPlan, *, create: bool = True) -> None:
-        """Bind one layout and create all Gloo data groups in a stable world order.
+    def configure_cpu(
+        self, layout: CpuCommunicationPlan | CpuCommunicationSource, *, create: bool = True,
+    ) -> None:
+        """Bind CPU routes and create all Gloo data groups in a stable world order.
 
-        Every world rank calls this at setup, even ranks with no local CPU
-        buckets. ``create=False`` only installs metadata for graph previews.
-        The logical collective remains on its original replica group; shared
-        memory-domain intersections and representative groups implement its
-        fixed hierarchical protocol. Domain membership need not follow hosts.
+        Every world rank calls this at setup, even ranks without local routes.
+        ``create=False`` only installs metadata for graph previews. Existing
+        workload plans may supply a pure ``cpu_communication_plan`` projection;
+        only that neutral result is retained. Local sharing groups and their
+        representatives are explicit and need not follow physical hosts.
         """
         if self._closed:
             raise RuntimeError("Process groups are closed")
-        if not isinstance(layout, BucketLayoutPlan):
-            raise TypeError("CPU groups require a bucket layout")
+        if not isinstance(layout, CpuCommunicationPlan):
+            projection = getattr(layout, "cpu_communication_plan", None)
+            layout = projection() if callable(projection) else None
+        if not isinstance(layout, CpuCommunicationPlan):
+            raise TypeError("CPU groups require a CpuCommunicationPlan")
         if self.cpu_layout is not None and self.cpu_layout.signature != layout.signature:
             raise ValueError("CPU groups are already bound to a different layout")
         if self._cpu_configured:
             return
         specs = {"world": self.specs["world"]}
-        for spec in (*layout.groups, *layout.cpu_groups):
+        for spec in layout.groups:
             if spec.name in specs and specs[spec.name].ranks != spec.ranks:
                 raise ValueError("CPU group name collision")
             specs[spec.name] = spec
@@ -162,7 +167,7 @@ class ProcessGroups:
         """Return this rank's replica-group/shared-memory-domain intersection."""
         if self.cpu_layout is None:
             raise RuntimeError("Configure CPU communication before accessing its groups")
-        group = self.cpu_layout.hierarchy(bucket_id).local_group(self.rank)
+        group = self.cpu_layout.route(bucket_id).local_group(self.rank)
         return self.resolve(group.name, cpu=True)
 
     def cpu_local_barrier(self, bucket_id: str) -> None:
@@ -270,16 +275,16 @@ class Communicator:
             context.track_work(work)
             work.wait()
 
-    def _host_bucket(self, context: TaskContext, bucket_id: str, tensor: Any) -> tuple[Any, Any]:
+    def _host_route(self, context: TaskContext, route_id: str, tensor: Any) -> SharedCollectiveRoute:
         if context.lane is not Lane.CPU_COMM or self.groups.cpu_layout is None:
             raise ValueError("Hierarchical communication requires a configured CPU_COMM task")
-        layout = self.groups.cpu_layout
-        bucket = next((bucket for bucket in layout.buckets if bucket.id == bucket_id), None)
-        if bucket is None or bucket.gradient_residency != "cpu":
-            raise ValueError("Unknown CPU gradient bucket")
-        if tensor.device.type != "cpu" or not tensor.is_contiguous() or tensor.numel() != bucket.numel:
-            raise ValueError("Hierarchical communication requires the contiguous CPU bucket view")
-        return bucket, layout.hierarchy(bucket_id)
+        try:
+            route = self.groups.cpu_layout.route(route_id)
+        except KeyError as error:
+            raise ValueError("Unknown shared CPU communication route") from error
+        if tensor.device.type != "cpu" or not tensor.is_contiguous() or tensor.numel() != route.numel:
+            raise ValueError("Hierarchical communication requires the declared contiguous CPU view")
+        return route
 
     def host_reduce(self, context: TaskContext, bucket_id: str, tensor: Any) -> Any:
         """SUM shared partials exactly once per memory domain, then expose completion.
@@ -288,15 +293,15 @@ class Communicator:
         barrier waits for every local producer; only one representative sends
         that partial. All members finish together before the buffer is reused.
         """
-        bucket, hierarchy = self._host_bucket(context, bucket_id, tensor)
-        if str(tensor.dtype) != "torch.float32":
-            raise ValueError("CPU gradient reduction requires FP32 accumulation")
-        local = hierarchy.local_group(self.groups.rank)
+        route = self._host_route(context, bucket_id, tensor)
+        if str(tensor.dtype).removeprefix("torch.") != route.reduce_dtype:
+            raise ValueError("CPU reduction dtype differs from the declared route")
+        local = route.local_group(self.groups.rank)
         context.retain(tensor)
         self._host_barrier(context, local.name)
-        if self.groups.rank == hierarchy.representative(self.groups.rank):
-            self.reduce_to_owner(context, tensor, group=hierarchy.representative_group.name,
-                                 owner=bucket.owner_rank)
+        if self.groups.rank == route.representative(self.groups.rank):
+            self.reduce_to_owner(context, tensor, group=route.representative_group.name,
+                                 owner=route.root_rank)
             for work in context.works:
                 work.wait()
         self._host_barrier(context, local.name)
@@ -305,24 +310,23 @@ class Communicator:
     def host_broadcast(
         self, context: TaskContext, bucket_id: str, tensor: Any, *, prepare: Any = None,
     ) -> Any:
-        """Publish once per memory domain after all old readers retire.
+        """Broadcast shared payloads after each local reader fence.
 
-        The owner callback may cast its newly committed master into backing;
-        it executes after the owner's local readers crossed the first fence.
-        Nonowner representatives enter their broadcast only after their own
+        The root callback prepares its payload after its local readers crossed
+        the first fence. Other representatives enter broadcast only after their
         local readers crossed the same fence.
         """
-        bucket, hierarchy = self._host_bucket(context, bucket_id, tensor)
-        if str(tensor.dtype).removeprefix("torch.") != bucket.dtype:
-            raise ValueError("CPU publication dtype differs from the compute-weight bucket")
-        local = hierarchy.local_group(self.groups.rank)
+        route = self._host_route(context, bucket_id, tensor)
+        if str(tensor.dtype).removeprefix("torch.") != route.broadcast_dtype:
+            raise ValueError("CPU broadcast dtype differs from the declared route")
+        local = route.local_group(self.groups.rank)
         context.retain(tensor)
         self._host_barrier(context, local.name)
-        if self.groups.rank == bucket.owner_rank and prepare is not None:
+        if self.groups.rank == route.root_rank and prepare is not None:
             prepare()
-        if self.groups.rank == hierarchy.representative(self.groups.rank):
-            self.broadcast(context, tensor, group=hierarchy.representative_group.name,
-                           owner=bucket.owner_rank)
+        if self.groups.rank == route.representative(self.groups.rank):
+            self.broadcast(context, tensor, group=route.representative_group.name,
+                           owner=route.root_rank)
             for work in context.works:
                 work.wait()
         self._host_barrier(context, local.name)

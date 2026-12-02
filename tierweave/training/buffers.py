@@ -3,8 +3,8 @@ from __future__ import annotations
 
 from typing import Mapping, Sequence
 
-from ..core.layout import BucketLayout
-from ..core.optimizer import OptimizerPlan
+from .layout import BucketLayout
+from .optimizer_contracts import OptimizerPlan
 
 
 # Optimizer scratch is scoped to completed transfer leases, not the lifetime

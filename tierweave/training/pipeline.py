@@ -14,7 +14,8 @@ from ..core.communication import CommunicationCall, P2PMessage, P2PTransfer, Par
 from ..runtime.distributed import Communicator
 from ..core.graph import Lane, Task, TaskContext, TaskGraph
 from ..core.tensors import TensorSpec
-from ..core.pipeline_layout import PipelineLayout, normalize_stage_costs
+from ..core.pipeline_layout import PipelineLayout
+from .schedule_contracts import normalize_stage_costs
 from .schedules import Phase, make_1f1b_schedule
 from .pipeline_common import (
     PipelineGraphPlan, StageCallbacks, StageGraphLowerer, _Transfer,

@@ -2,9 +2,12 @@
 
 Each invocation carries one immutable `ResolvedBlockPrecision`. Framework
 storage choices and adapter recipes have separate owners, but appear together
-in the block's effective record. Defaults and fixed framework dtype facts live
-in `tierweave.core.precision`; the layout, store, optimizer and preview share
-these definitions. Precision changes require store recreation and coordinated
+in the block's effective record. Training defaults, policies and resolved records
+live in `tierweave.training.precision_contracts`; the layout, store, optimizer and
+preview share these definitions. Generic compute, communication and single-phase
+metadata remain in `tierweave.core.precision`, together with the compute-weight
+dtype default. Historical training exports there remain lazy aliases. Precision
+changes require store recreation and coordinated
 engine rebuilding, not mutation of a running engine.
 
 Optimizer precision records also contain the versioned recipe, semantic phase
@@ -23,7 +26,7 @@ store specifications. It checks every use of shared parameters before any
 tensors are allocated.
 
 ```python
-from tierweave.core import ParameterLayoutSpec
+from tierweave.training.layout import ParameterLayoutSpec
 from tierweave.training import (
     BlockConfig, ParameterSpec, PrecisionPolicy, apply_block_config,
     get_precision_registry,
@@ -122,9 +125,8 @@ One scalar `compute_dtype` cannot express that behavior. Its optional
 For example, a local adapter can expose:
 
 ```python
-from tierweave.core import (
-    AdapterComputePrecision, AdapterPhasePrecision, AdapterPrecisionProfile,
-)
+from tierweave.core import AdapterComputePrecision, AdapterPhasePrecision
+from tierweave.training import AdapterPrecisionProfile
 
 profile = AdapterPrecisionProfile(phases={
     "forward": AdapterPhasePrecision(roles={"local": AdapterComputePrecision(

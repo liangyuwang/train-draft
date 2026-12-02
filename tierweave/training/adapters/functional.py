@@ -1,0 +1,254 @@
+"""A functional block adapter with explicit recompute or retain policy.
+
+The generic task runtime accepts arbitrary actions. This adapter deliberately
+accepts a single Tensor input/output and pure modules without registered
+buffers. Recompute keeps boundary activations and RNG state; retain keeps the
+forward autograd graph and its weight lease until backward has completed. The
+training compiler manages weight storage and lifetimes for either policy.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Mapping
+
+from ...core.weights import WeightView
+from ..block_contracts import GradientSink
+from ..precision_contracts import AdapterPrecisionProfile
+
+
+@dataclass
+class ForwardRecord:
+    input: Any
+    output: Any
+    version: int
+    cpu_rng: Any
+    cuda_rng: Any
+    training: tuple[bool, ...]
+    consumed: bool = False
+    activation_policy: str = "recompute"
+    graph_output: Any = None
+    parameters: dict[str, Any] | None = None
+    weight_lease: WeightView | None = None
+    input_version: int | None = None
+
+    def release(self) -> None:
+        """CPU cleanup task after backward completion and output consumption."""
+        if not self.consumed:
+            raise RuntimeError("Cannot release a forward record before backward")
+        self.input = None
+        self.output = None
+        self.cpu_rng = None
+        self.cuda_rng = None
+        self.graph_output = None
+        self.parameters = None
+        self.weight_lease = None
+
+
+class FunctionalBlock:
+    """Functional parameter injection with a per-block activation policy.
+
+    ``parameter_names`` maps every module-local parameter name to a unique
+    ParameterStore key. Shared aliases must map to the same key. Modules must
+    not mutate parameters, inputs, Python state, or use external RNG generators.
+    The default CPU/CUDA generators and ordinary dropout are replayed exactly.
+    Input mutation checks use tensor version counters without copying storage;
+    raw writes bypassing those counters remain outside this contract.
+    ``recompute`` is the default; ``retain`` differentiates the original graph
+    and requires the forward weight lease to remain valid through backward.
+    CUDA actions are submitted from one host thread by the backend.
+    Optional ``precision_profile`` records the module author's recipe and
+    guarantees. It does not change autocast, choose kernels, or prove internal
+    arithmetic; changing the recipe requires constructing a new adapter/plan.
+    """
+
+    def __init__(
+        self, module: Any, parameter_names: Mapping[str, str], *, activation_policy: str = "recompute",
+        precision_profile: AdapterPrecisionProfile | None = None,
+    ) -> None:
+        if activation_policy not in ("recompute", "retain"):
+            raise ValueError("Activation policy must be 'recompute' or 'retain'")
+        if precision_profile is not None and not isinstance(precision_profile, AdapterPrecisionProfile):
+            raise TypeError("precision_profile must be an AdapterPrecisionProfile or None")
+        parameters = dict(module.named_parameters(remove_duplicate=False))
+        if set(parameters) != set(parameter_names):
+            raise ValueError("parameter_names must cover every module parameter name, including aliases")
+        if list(module.named_buffers()):
+            raise ValueError(
+                "FunctionalBlock requires a buffer-free module. Stateful/buffered modules need "
+                "an adapter with explicit forward/recompute buffer semantics."
+            )
+        identities: dict[int, str] = {}
+        for name, parameter in parameters.items():
+            key = parameter_names[name]
+            if id(parameter) in identities and identities[id(parameter)] != key:
+                raise ValueError("Aliases of a shared module parameter must use the same store key")
+            identities[id(parameter)] = key
+        self.module = module
+        self.parameter_names = dict(parameter_names)
+        self.parameter_keys = tuple(dict.fromkeys(parameter_names.values()))
+        self._activation_policy = activation_policy
+        self._precision_profile = precision_profile
+
+    @property
+    def activation_policy(self) -> str:
+        return self._activation_policy
+
+    @property
+    def precision_profile(self) -> AdapterPrecisionProfile | None:
+        return self._precision_profile
+
+    def _parameters(self, lease: WeightView, *, grad: bool) -> tuple[dict[str, Any], dict[str, Any]]:
+        if lease.released:
+            raise RuntimeError("Block cannot use a released weight lease")
+        missing = set(self.parameter_keys) - set(lease.tensors)
+        if missing:
+            raise ValueError(f"Block is missing parameter weights: {sorted(missing)}")
+        unique = {
+            key: lease.tensors[key].detach().requires_grad_(grad) for key in self.parameter_keys
+        }
+        return {name: unique[key] for name, key in self.parameter_names.items()}, unique
+
+    @staticmethod
+    def _preserve_weight_alias(value: Any, lease: WeightView) -> Any:
+        """Keep an escaping view alive after its weight slot is recycled.
+
+        Ordinary activations and input gradients already own independent
+        storage. Only a result sharing injected weight storage needs a copy.
+        """
+        import torch
+
+        if value.layout == torch.strided:
+            pointer = value.untyped_storage().data_ptr()
+            if any(weight.device == value.device and weight.layout == torch.strided
+                   and weight.untyped_storage().data_ptr() == pointer
+                   for weight in lease.tensors.values()):
+                return value.clone()
+        return value
+
+    @staticmethod
+    def _input_version(input: Any) -> int:
+        try:
+            return input._version
+        except RuntimeError as error:
+            raise RuntimeError(
+                "FunctionalBlock requires input version tracking; inference tensors are unsupported"
+            ) from error
+
+    def _check_input(self, input: Any, version: int | None, phase: str) -> None:
+        if self._input_version(input) != version:
+            raise RuntimeError(f"Block input was modified in place {phase}")
+
+    def forward(self, input: Any, lease: WeightView, version: int) -> ForwardRecord:
+        import torch
+
+        if not isinstance(input, torch.Tensor):
+            raise TypeError("FunctionalBlock expects one Tensor input")
+        if torch.is_inference_mode_enabled():
+            raise RuntimeError("FunctionalBlock training cannot run under inference_mode")
+        if lease.version != version:
+            raise RuntimeError("Forward weight version mismatch")
+        input_version = self._input_version(input)
+        retain = self.activation_policy == "retain"
+        parameters, unique = self._parameters(lease, grad=retain)
+        cpu_rng = torch.get_rng_state() if not retain else None
+        cuda_rng = (torch.cuda.get_rng_state(input.device)
+                    if not retain and input.device.type == "cuda" else None)
+        training = tuple(child.training for child in self.module.modules())
+        graph_input = input.detach()
+        if retain:
+            graph_input.requires_grad_(graph_input.is_floating_point() or graph_input.is_complex())
+        with torch.enable_grad() if retain else torch.no_grad():
+            output = torch.func.functional_call(
+                self.module, parameters, (graph_input if retain else input,), tie_weights=True, strict=True
+            )
+        self._check_input(graph_input, input_version, "during forward")
+        if not isinstance(output, torch.Tensor):
+            raise TypeError("FunctionalBlock expects one Tensor output")
+        visible_output = self._preserve_weight_alias(output.detach(), lease)
+        return ForwardRecord(
+            graph_input, visible_output.detach(), version, cpu_rng, cuda_rng, training,
+            activation_policy=self.activation_policy, graph_output=output if retain else None,
+            parameters=unique if retain else None, weight_lease=lease if retain else None,
+            input_version=input_version,
+        )
+
+    def backward(
+        self, record: ForwardRecord, grad_output: Any, lease: WeightView, store: GradientSink
+    ) -> Any:
+        """Differentiate the retained or recomputed graph and accumulate once.
+
+        Returns the input gradient, or None for nondifferentiable inputs. The
+        caller owns gradient normalization, loss scaling, and cross-rank SUM.
+        The sink selects accumulation storage, independently of each functional
+        parameter gradient's initial parameter dtype. FP32 accumulation does
+        not make BF16/FP16 GEMM weight-gradient production FP32; that requires a
+        kernel-specific adapter. BF16 accumulation storage rounds each submitted
+        contribution back to BF16 after the local FP32 addition. Input-gradient
+        and collective precision are separate from accumulation storage.
+        """
+        import torch
+
+        if torch.is_inference_mode_enabled():
+            raise RuntimeError("FunctionalBlock training cannot run under inference_mode")
+        if record.consumed:
+            raise RuntimeError("A forward invocation can be differentiated only once")
+        if record.activation_policy != self.activation_policy:
+            raise RuntimeError("Forward and backward activation policies differ")
+        if lease.released:
+            raise RuntimeError("Block cannot use a released weight lease")
+        if lease.version != record.version:
+            raise RuntimeError("Backward must use the original forward weight version")
+        if tuple(child.training for child in self.module.modules()) != record.training:
+            raise RuntimeError("Module training mode changed between forward and backward")
+        for key in self.parameter_keys:
+            if store.parameter_version(key) != record.version:
+                raise RuntimeError(f"Parameter {key} was updated before all backward uses completed")
+        self._check_input(record.input, record.input_version, "between forward and backward")
+        retain = self.activation_policy == "retain"
+        if retain:
+            if record.weight_lease is not lease or record.parameters is None or record.graph_output is None:
+                raise RuntimeError("Retained backward requires its original forward weight lease and graph")
+            input, unique = record.input, record.parameters
+        else:
+            parameters, unique = self._parameters(lease, grad=True)
+            input = record.input.detach()
+        differentiable_input = input.is_floating_point() or input.is_complex()
+        if not retain:
+            input.requires_grad_(differentiable_input)
+
+        def differentiate(output: Any) -> tuple[Any, ...]:
+            if not isinstance(grad_output, torch.Tensor) or grad_output.shape != output.shape:
+                raise ValueError("Output gradient must be a Tensor with the output shape")
+            targets = list(unique.values()) + ([input] if differentiable_input else [])
+            if output.requires_grad and targets:
+                return torch.autograd.grad(
+                    output, targets, grad_outputs=grad_output,
+                    allow_unused=True, retain_graph=False, create_graph=False,
+                )
+            return (None,) * len(targets)
+
+        if retain:
+            gradients = differentiate(record.graph_output)
+        else:
+            devices = [input.device.index] if input.device.type == "cuda" else []
+            # Only replay is invisible to the caller's RNG. A custom backward
+            # may sample randomness and must consume the current state normally.
+            with torch.random.fork_rng(devices=devices), torch.enable_grad():
+                torch.set_rng_state(record.cpu_rng)
+                if record.cuda_rng is not None:
+                    torch.cuda.set_rng_state(record.cuda_rng, input.device)
+                output = torch.func.functional_call(
+                    self.module, parameters, (input,), tie_weights=True, strict=True
+                )
+                self._check_input(input, record.input_version, "during recomputation")
+            gradients = differentiate(output)
+        self._check_input(input, record.input_version, "during backward")
+        for key, gradient in zip(unique, gradients):
+            store.accumulate(key, gradient)
+        record.consumed = True
+        if not differentiable_input:
+            return None
+        # An otherwise differentiable block may ignore its input. Its upstream
+        # derivative is zero, not a missing gradient that breaks the chain.
+        result = gradients[-1] if gradients[-1] is not None else torch.zeros_like(input)
+        return self._preserve_weight_alias(result, lease)

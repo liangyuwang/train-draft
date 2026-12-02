@@ -12,10 +12,13 @@ from typing import Mapping, Sequence
 import warnings
 
 from ..configuration import ConfigRegistry, ConstraintSpec, EffectSpec, OptionSpec, ValidationIssue
-from ..core.blocks import Invocation
-from ..core.layout import ParameterLayoutSpec
-from ..core.precision import (
-    AdapterPrecisionProfile, ParameterPrecision, PrecisionPolicy, ResolvedBlockPrecision,
+from .block_contracts import Invocation
+from .layout import ParameterLayoutSpec
+from .precision_contracts import (
+    AdapterPrecisionProfile,
+    ParameterPrecision,
+    PrecisionPolicy,
+    ResolvedBlockPrecision,
     DEFAULT_GRAD_STORAGE_DTYPE,
 )
 from ..runtime.weights import Residency

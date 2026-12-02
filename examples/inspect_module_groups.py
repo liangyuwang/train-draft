@@ -4,10 +4,9 @@ This example declares an EP-shaped mapping, not an EP implementation. It neither
 imports PyTorch nor implements routing, dispatch/combine, or a fused kernel.
 Run: python -m examples.inspect_module_groups
 """
-from tierweave.core import (
-    BlockCommunication, FusedOpContract, GroupRegistry, GroupSpec, ParallelTopology,
-    ParameterPlacement, SchedulingPolicy,
-)
+from tierweave.training.block_contracts import BlockCommunication
+from tierweave.core import FusedOpContract, GroupRegistry, GroupSpec, ParallelTopology, SchedulingPolicy
+from tierweave.training.parameter_contracts import ParameterPlacement
 from tierweave.training.preview import (
     InvocationDescription, ParameterDescription, RankDescription, TrainingDescription,
     compile_training_preview,
