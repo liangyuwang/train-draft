@@ -34,6 +34,7 @@ counted once, while each use contributes computation, activations and gradients.
 | Fused operation interface | Block phase contracts join PP/update planning, with registered completion adapters and certified resource admission; no bundled fused kernels |
 | Recovery primitives | Drained-boundary owner-sharded state serialization and validated restore |
 | Reference GPT | Replaceable component/block/model factories, default pre-norm GPT, causal SDPA/eager attention, and explicit training boundaries |
+| Module parallelism | EP token dispatch/combine and CP causal Attention using native PyTorch operations, with declared training communication protocols |
 
 Separate streams permit overlap; they do not create bandwidth or guarantee that
 all transfers are hidden. Link contention, kernel occupancy and the available
@@ -52,6 +53,8 @@ tierweave/
   compiler/           Generic rank-graph certification and inert plan descriptions
   configuration/      Option schemas, validation and capability metadata
   modeling/           Reference GPT and replaceable mathematical components
+    gpt/components/   Embedding, Attention, MLP/MoE, normalization and head factories
+    communication.py  Explicit native group bindings for component declarations
   training/           Training contracts, state, engine, offload and 1F1B/PP
     adapters/         Functional/recomputing PyTorch adapter and GPT partitioning
     planning/         Training placement, bucket ownership and storage planning
@@ -124,13 +127,29 @@ model = build_gpt(
 )
 ```
 
-Decorator-registered factories provide embedding, attention, MLP, norm and output
-projection implementations. Ordinary block/model factories can change residual
-structure, mix layer implementations, or own cross-layer data flow. Existing
+Registered names or directly supplied factories provide embedding, attention,
+MLP, norm and output projection implementations. Ordinary block/model factories
+can change residual structure, mix layer implementations, or own cross-layer data flow. Existing
 libraries can be used through the same interfaces. The default GPT is unchanged.
 `training.adapters.gpt_invocations` uses declared execution boundaries or wraps
 the whole model, without introducing training dependencies into modeling. See
 [the GPT component guide](docs/gpt.md) and [training example](examples/train_gpt.py).
+See [EP/CP module implementations](docs/module_parallelism.md) for already-sharded
+input contracts, parameter replicas and distributed training integration.
+These are ordinary Attention/MoE components: explicit module declarations feed
+the existing group and communication contracts through the training adapter.
+
+Optional FlashAttention-2, Liger and ScatterMoE implementations use the same
+component interface. Their registered training/prefill/decode capabilities can
+be listed without loading PyTorch or kernel dependencies:
+
+```sh
+python -m examples.list_components --mode training
+python -m examples.list_components --kind norm --json
+```
+
+See [component backends and capabilities](docs/component_backends.md) for
+properties, installation and explicit selection. Inference remains unimplemented.
 
 ## Configuration and plan inspection
 
@@ -232,8 +251,9 @@ executor inside a callback. Arbitrary MoE routing still requires an explicit
 adapter; its `Invocation.communication` declares whole forward/backward protocols
 for the joint planner, including replay when selected. The global block registry
 and scheduling policy are explicit; callbacks may not hide collectives. Existing
-primitives include variable-split all-to-all, reduce, broadcast and batched P2P,
-but there is no bundled MoE router or specialized grouped-GEMM kernel.
+primitives include variable-split all-to-all, reduce, broadcast and batched P2P.
+The bundled EP module supplies reference routing with native all-to-all and
+per-expert computation; specialized grouped-GEMM kernels remain external.
 
 Placement chooses contiguous partitions and keeps all uses of a shared parameter
 in one stage; cross-stage parameter replicas are not automatically synthesized.

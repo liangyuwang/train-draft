@@ -22,8 +22,12 @@ def main() -> None:
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--residency", choices=("resident", "streamed"), default="resident")
     parser.add_argument("--activation-policy", choices=("recompute", "retain"), default="recompute")
-    parser.add_argument("--norm", choices=("layer_norm", "rms_norm"), default="layer_norm")
-    parser.add_argument("--mlp", choices=("gelu", "swiglu"), default="gelu")
+    parser.add_argument("--attention", choices=("sdpa", "eager", "flash_attn"), default="sdpa")
+    parser.add_argument("--norm", choices=("layer_norm", "rms_norm", "torch_rms_norm",
+                                          "liger_layer_norm", "liger_rms_norm"), default="layer_norm")
+    parser.add_argument("--mlp", choices=("gelu", "swiglu", "liger_swiglu", "scattermoe"), default="gelu")
+    parser.add_argument("--dtype", choices=("float32", "bfloat16", "float16"), default="float32",
+                        help="Compute-weight dtype; FlashAttention requires float16 or bfloat16")
     parser.add_argument("--steps", type=int, default=3)
     parser.add_argument("--batch-size", type=int, default=2)
     parser.add_argument("--microbatches", type=int, default=2)
@@ -44,18 +48,18 @@ def main() -> None:
 
     torch.manual_seed(1234)
     config = GPTConfig(vocab_size=64, max_seq_len=16, num_layers=2, hidden_size=32, num_heads=4)
-    model = build_gpt(config, components=GPTComponents(norm=args.norm, mlp=args.mlp))
+    model = build_gpt(config, components=GPTComponents(attention=args.attention, norm=args.norm, mlp=args.mlp))
     calls = gpt_invocations(model, activation_policy=args.activation_policy)
     policy = Residency(args.residency)
     group = GroupSpec("world", "dp", (0,))
     initial_values = {name: value.detach() for name, value in model.named_parameters()}
     optimizer = OptimizerConfig(kind="adamw", lr=1e-3)
-    specs = {name: ParameterSpec(name, residency=policy, optimizer=optimizer, dtype="float32")
+    specs = {name: ParameterSpec(name, residency=policy, optimizer=optimizer, dtype=args.dtype)
              for name in initial_values}
     ready_order = {key: len(calls) - index - 1
                    for index, call in enumerate(calls) for key in call.block.parameter_keys}
     descriptions = [ParameterLayoutSpec(
-        name, tuple(value.shape), 0, group.name, residency=policy.value, dtype="float32",
+        name, tuple(value.shape), 0, group.name, residency=policy.value, dtype=args.dtype,
         state_names=("first_moment", "second_moment"), ready_order=ready_order[name],
     ) for name, value in initial_values.items()]
     plan = plan_bucket_layout(descriptions, (group,), rank_stages={0: 0}, bucket_target_bytes=64 << 10)

@@ -318,6 +318,12 @@ matrices, remain complete optimization units.
 
 ## External validation
 
+The bundled [EP/CP modules](module_parallelism.md) use this interface through a
+context-aware functional adapter and completion-only registrations for native
+PyTorch operations. Their [recorded validation](validation.md) includes CPU
+Gloo training; it does not establish support for an arbitrary external kernel
+or its asynchronous stream protocol.
+
 Before enabling a native implementation, run the contract and graph regression
 tests in an existing compatible Python environment, then test the actual kernel
 on its target CUDA/communication backend. Verify multiple steps, rank-skewed

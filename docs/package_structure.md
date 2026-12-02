@@ -46,6 +46,14 @@ tierweave/
     capabilities.py        Declared support and separate validation evidence
   modeling/
     gpt/                   GPT config, component/block/model factories and reference math
+      components/
+        __init__.py        Unified component exports; no optional library imports
+        registry.py        Factory registration, scoped selection and inert capability queries
+        attention.py       Dense and context-parallel Attention implementations
+        mlp.py, moe.py      Dense MLP and expert-parallel MoE implementations
+        embedding.py       Token and position embeddings
+        norm.py, head.py   Normalization and output projection
+    communication.py       Caller-owned native group bindings for component declarations
     functional.py          Lazy compatibility exports of the training adapter
   training/
     block_contracts.py     Forward/backward blocks, saved state and gradient sinks
@@ -57,6 +65,7 @@ tierweave/
     adapters/
       functional.py        Functional/recomputing PyTorch training adapter
       gpt.py               GPT execution-block partition and parameter mapping
+      parallel.py          Context-aware native module protocols and completion registrations
     planning/
       profiles.py          Parameter, invocation and bandwidth training profiles
       cost_model.py        Typed segment summaries and training cost accounting

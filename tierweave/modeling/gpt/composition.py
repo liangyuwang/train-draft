@@ -5,11 +5,13 @@ imports those libraries nor decides their forward signatures or data flow.
 """
 from __future__ import annotations
 
-from typing import Any, Callable, Sequence
+from copy import copy
+from dataclasses import replace
+from typing import Any, Callable, Mapping, Sequence
 from weakref import WeakValueDictionary
 
-from .config import GPTComponents, GPTConfig
-from .components import resolve_components
+from .config import ComponentFactory, GPTComponents, GPTConfig
+from .components import get_component_info, resolve_components
 
 
 BlockFactory = Callable[["GPTBuilder", int], Any]
@@ -50,6 +52,16 @@ class GPTBuilder:
         self._component_modules: WeakValueDictionary[int, Any] = WeakValueDictionary()
         self._block_modules: WeakValueDictionary[int, Any] = WeakValueDictionary()
 
+    def _with_components(self, overrides: Mapping[str, str | ComponentFactory]) -> GPTBuilder:
+        # A view keeps factory-specific builder state and shares the freshness
+        # trackers, so nested scopes cannot accidentally reuse live modules.
+        scoped = copy(self)
+        scoped.components = replace(self.components, **overrides)
+        scoped.layer_components = tuple(replace(choice, **overrides) for choice in self.layer_components)
+        scoped._factories = resolve_components(scoped.components)
+        scoped._layer_factories = tuple(resolve_components(choice) for choice in scoped.layer_components)
+        return scoped
+
     def _check_index(self, index: int) -> None:
         if type(index) is not int or not 0 <= index < self.config.num_layers:
             raise ValueError("layer_index must be an integer within the configured layers")
@@ -64,16 +76,21 @@ class GPTBuilder:
 
     def component(self, kind: str, *, layer_index: int | None = None) -> Any:
         factories = self._factories
+        choices = self.components
         if layer_index is not None:
             self._check_index(layer_index)
             factories = self._layer_factories[layer_index]
+            choices = self.layer_components[layer_index]
         if kind not in factories:
             raise ValueError(f"Unknown GPT component kind: {kind!r}")
+        info = get_component_info(kind, getattr(choices, kind))
         module = factories[kind](self.config)
         children = self._modules(module, kind)
         if any(id(child) in self._component_modules for child in children):
             raise ValueError("GPT factories must return fresh modules for every component")
         self._component_modules.update((id(child), child) for child in children)
+        if info is not None:
+            module._tierweave_component_info = info
         return module
 
     def block(self, layer_index: int) -> Any:

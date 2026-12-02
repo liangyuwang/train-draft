@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import Any, Callable, Mapping
 
+from ...modeling.gpt.components.registry import ComponentInfo
 from ..block_contracts import Invocation
 from .functional import FunctionalBlock
 
@@ -23,7 +24,12 @@ def gpt_invocations(
     whose composition must equal the model's forward. Without this declaration,
     the whole model becomes one invocation named ``model``. Store keys always
     remain the model's full parameter paths, including in the whole-model case.
-    The default adapter requires pure, buffer-free, single-Tensor boundaries.
+    The default adapter requires pure, buffer-free, single-Tensor boundaries
+    and rejects communication declarations. Use the parallel invocation factory
+    or a dedicated custom adapter for components with declared collectives.
+    Registered component capabilities attached by GPTBuilder must include
+    training, including when a custom invocation factory is supplied. Directly
+    constructed and unregistered modules retain the caller's adapter contract.
 
     A custom ``invocation_factory(id, module, parameter_names,
     activation_policy=...)`` can supply another adapter and its communication
@@ -36,6 +42,19 @@ def gpt_invocations(
         raise ValueError("Activation policy must be 'recompute' or 'retain'")
     if invocation_factory is not None and not callable(invocation_factory):
         raise TypeError("invocation_factory must be callable")
+    for _, child in model.named_modules():
+        info = getattr(child, "_tierweave_component_info", None)
+        if info is not None:
+            if not isinstance(info, ComponentInfo):
+                raise TypeError("Component capabilities must be ComponentInfo")
+            if not info.supports("training"):
+                raise ValueError(f"Component {info.kind}/{info.name} does not support training")
+        if invocation_factory is None:
+            if hasattr(child, "parallel_group") or hasattr(child, "parallel_signature"):
+                raise ValueError(
+                    "Communicating modules require make_parallel_invocation_factory() "
+                    "or a custom invocation_factory; the default FunctionalBlock cannot hide collectives"
+                )
     declaration = getattr(model, "execution_blocks", None)
     if declaration is not None and not callable(declaration):
         raise TypeError("execution_blocks must be callable")

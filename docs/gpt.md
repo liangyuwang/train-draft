@@ -11,9 +11,10 @@ hidden = hidden + dropout(mlp(mlp_norm(hidden)))
 
 The model maps integer token IDs `[batch, sequence]` to logits
 `[batch, sequence, vocab_size]`. Loss and label shifting belong to the caller.
-Positions start at zero; inputs are full, unpadded sequences. No cache, packed
-sequence mask, weight tying, TP/SP/CP implementation, inference engine or RL
-system is introduced here.
+Positions start at zero; default inputs are full, unpadded sequences. Alternative
+EP/CP components are available below; the default GPT has no distributed layout
+policy. No cache, packed sequence mask, weight tying, TP/SP implementation,
+inference engine or RL system is introduced here.
 
 ## Construct and replace components
 
@@ -27,7 +28,8 @@ model = build_gpt(config, GPTComponents(
 ))
 ```
 
-All five slots use the same factory signature, `factory(config) -> nn.Module`.
+All five slots accept a registered name or an ordinary callable with the same
+factory signature, `factory(config) -> nn.Module`.
 Norm, attention and MLP preserve `[batch, sequence, hidden]`; embedding consumes
 token IDs; head produces vocabulary logits. Attention owns causal masking.
 Residual connections and residual dropout stay in the default block. Norm and
@@ -47,7 +49,8 @@ use ordinary PyTorch parameter initialization. RMSNorm always has a scale and
 no bias; `bias` controls linear layers and LayerNorm. `dropout` controls embedding,
 attention probabilities and both residual branches, and is disabled by `eval()`.
 
-A decorator registers an implementation; the component selection chooses it:
+`@register_component` publishes an implementation; `GPTComponents` or
+`@use_components` selects it for construction:
 
 ```python
 from tierweave.modeling.gpt import register_component
@@ -71,6 +74,32 @@ checkpoint compatibility: its own parameter schema may differ. SDPA and eager
 attention deliberately share a schema; whole models can exchange `state_dict()`
 when their other choices agree. Save architecture/component choices alongside
 the state dictionary and rebuild the model to load it.
+
+Pass a callable directly when an implementation needs explicit construction
+settings or group handles. For example:
+
+```python
+from functools import partial
+from tierweave.modeling.gpt.components import build_expert_parallel_moe
+
+components = GPTComponents(
+    mlp=partial(build_expert_parallel_moe, group=ep_group, num_experts=8, top_k=2),
+)
+```
+
+`ep_group` is a caller-created `ParallelGroup`; no process group is discovered
+from global state or inserted into the component registry. The same choices work
+in `layer_components`. Factories must still return fresh modules. Persist the
+factory's construction recipe and rebuild its native group bindings when loading;
+callables and process-group handles are not a serializable architecture config.
+See [module parallelism](module_parallelism.md) for CP inputs and training setup.
+
+Registered implementations also declare immutable kernel capabilities, including
+`training`, `prefill` and `decode` modes. Query `list_components(kind, mode=...)`
+or `get_component_info(kind, name)` without importing any backend. See
+[component backends and capabilities](component_backends.md) for the full
+property list, optional FlashAttention/Liger/ScatterMoE implementations and
+selection examples. The original default selections remain unchanged.
 
 ## Compose blocks and models
 
@@ -101,6 +130,53 @@ can use selected components, wrap an existing library block, or compose a
 different residual/multi-branch structure. A factory may select different block
 implementations by layer index. Global component choices control the default
 embedding and head; per-layer choices control the default transformer blocks.
+
+Use `@use_components` to bind implementation choices to a Block or Model
+factory without changing its composition:
+
+```python
+from tierweave.modeling.gpt import (
+    build_sequential_gpt, build_transformer_block, use_components,
+)
+
+@use_components(attention="eager", mlp="swiglu")
+def my_block(builder, layer_index):
+    return build_transformer_block(builder, layer_index)
+
+@use_components(norm="rms_norm")
+def my_model(builder):
+    return build_sequential_gpt(builder)
+
+model = build_gpt(config, block_factory=my_block, model_factory=my_model)
+```
+
+The same decorator is exported by `tierweave.modeling.gpt.components`. Each
+keyword accepts the same registered name, callable or bound `partial` as
+`GPTComponents`. For example, `@use_components(mlp=partial(
+build_expert_parallel_moe, group=ep_group, num_experts=8))` binds an existing
+group without creating one or changing the training adapter requirements.
+
+The decorated factory receives a local builder view. Explicit fields override
+both global and per-layer selections within that call; omitted fields retain
+their inherited values, including differences between layers. A Model decorator
+therefore reaches its child blocks and global embedding/head construction. A
+Block decorator changes only its own construction scope, leaving sibling blocks
+and the model's final norm/head unaffected. For nested or stacked decorators,
+the inner decorator wins on overlapping fields. Factory arguments and return
+values are otherwise unchanged.
+
+Selection uses `GPTComponents` validation and the existing resolver. Slot names
+and value types are checked at decoration; registered names resolve when the
+factory is called, so their implementations may be registered later. Decoration
+does not import kernels or construct modules. Parent builders and registry
+defaults are never modified, including when construction raises. Fresh-module
+checks remain shared across nested scopes.
+
+The default model's `components` and `layer_components` describe its Model
+construction scope. They do not record further local overrides inside custom
+Block factories; constructed registered components retain their actual
+`ComponentInfo`. Persist the decorated factories' construction recipe along
+with any explicit choices when saving a model.
 
 A custom model owns its entire `forward`: it may carry multiple streams, pass
 token/position context explicitly, or reuse differentiable intermediate tensors
@@ -157,14 +233,32 @@ For a distributed or stateful library, pass
 and, when applicable, its `BlockCommunication`. The helper preserves the declared
 IDs, parameter mapping and activation policy. A custom adapter owns explicit
 buffer/replay semantics, gradient contributions and asynchronous completion.
-`FunctionalBlock` itself is still the pure buffer-free reference adapter; merely
-registering a distributed component does not declare its collectives.
+`FunctionalBlock` itself is still the pure buffer-free reference adapter. The
+default `gpt_invocations` path rejects explicit parallel declarations unless a
+suitable invocation factory is supplied. Registering a component name alone
+does not declare its collectives.
+
+The bundled EP MoE and CP Attention factories are exposed by
+`gpt/components/__init__.py`, with their math in `components/moe.py` and
+`components/attention.py`. Embedding, MLP, normalization and head implementations
+also live in that directory; configuration and block/model composition stay at
+the `gpt/` level. Existing `from tierweave.modeling.gpt.components import ...`
+imports use the same entry point.
+They carry explicit group/signature declarations. The native training factory
+`make_parallel_invocation_factory()` reads these declarations per execution unit
+and builds the existing communication contracts; the runtime continues to own
+group creation, scheduling and completion. There is no separate modeling
+parallel-strategy registry.
 
 See [parallel contracts](parallel_contracts.md). Module participant groups differ
 from parameter replica groups. Parameters still represent complete optimizer
 units: TP-sharded optimization, including Muon's full-matrix semantics, is not
 established by injecting an Attention implementation. This refactor adds no
-parallel kernels, HC, Engram, YOCO, inference engine or automatic sparse loading.
+custom parallel kernels, HC, Engram, YOCO, inference engine or automatic sparse loading.
+Executable EP/CP modules and their training adapter are now available through
+[module parallelism](module_parallelism.md); TP/SP remains deferred. CP Attention
+expects caller-supplied sequence shards, including a consistent global position
+policy in the surrounding model.
 
 Run the complete synthetic next-token example in a PyTorch environment:
 

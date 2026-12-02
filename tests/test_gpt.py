@@ -14,6 +14,27 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class GPTConfigurationTests(unittest.TestCase):
+    def test_bound_component_factories_resolve_without_registration_or_execution(self):
+        from functools import partial
+        from tierweave.core import GroupSpec
+        from tierweave.modeling import ParallelGroup
+        from tierweave.modeling.gpt import build_context_parallel_attention
+        from tierweave.modeling.gpt.components import resolve_components
+
+        first = ParallelGroup(GroupSpec("first", "module", (0, 1)), object())
+        second = ParallelGroup(GroupSpec("second", "module", (0, 1)), object())
+        left = partial(build_context_parallel_attention, group=first)
+        right = partial(build_context_parallel_attention, group=second)
+        self.assertIs(resolve_components(GPTComponents(attention=left))["attention"], left)
+        self.assertIs(resolve_components(GPTComponents(attention=right))["attention"], right)
+        self.assertIs(left.keywords["group"], first)
+        self.assertIs(right.keywords["group"], second)
+        with self.assertRaises(ValueError):
+            resolve_components(GPTComponents(attention="first"))
+        for invalid in (None, 0, [], {}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                GPTComponents(mlp=invalid)
+
     def test_invalid_dimensions_and_numerical_options_are_rejected(self):
         for field in ("vocab_size", "max_seq_len", "num_layers", "hidden_size", "num_heads",
                       "intermediate_size"):
@@ -51,10 +72,23 @@ class GPTConfigurationTests(unittest.TestCase):
                             raise AssertionError('Model metadata imported ' + fullname)
 
             sys.meta_path.insert(0, ForbiddenImports())
-            from tierweave.modeling.gpt import GPTConfig, GPTComponents, build_gpt, register_component
+            from functools import partial
+            from tierweave.core import GroupSpec
+            from tierweave.modeling import ParallelGroup
+            from tierweave.modeling.gpt import (
+                GPTConfig, GPTComponents, build_gpt, register_component,
+                build_context_parallel_attention, build_expert_parallel_moe,
+            )
+            from tierweave.modeling.gpt.components import resolve_components
             config = GPTConfig(vocab_size=19, hidden_size=8, num_heads=2)
             components = GPTComponents(attention='eager')
             assert config.vocab_size == 19 and components.attention == 'eager'
+
+            group = ParallelGroup(GroupSpec('cp', 'module', (0, 1)), None)
+            bound = partial(build_context_parallel_attention, group=group)
+            selected = GPTComponents(attention=bound)
+            assert resolve_components(selected)['attention'] is bound
+            assert callable(build_expert_parallel_moe)
 
             @register_component('mlp', 'isolated_test_factory')
             def factory(config):

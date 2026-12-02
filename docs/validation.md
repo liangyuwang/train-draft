@@ -1,5 +1,115 @@
 # Validation boundaries
 
+## Scoped component selection decorators (2026-12-02)
+
+All 47 focused GPT, composition, registry and parallel-adapter tests passed on
+Python 3.11.10/PyTorch 2.5.1 CPU, including seven new `use_components` tests.
+They cover Block/Model selection equivalence, nested precedence, inherited
+per-layer choices, explicit partial bindings, capability checks, exception
+isolation, shared fresh-module checks, late registration and lazy imports.
+
+Both the unchanged explicit-configuration path and equivalent decorated Block
+and Model factories matched all 57 stored baseline records exactly: parameter
+initialization/paths, logits, gradients, RNG and two streamed AdamW steps with
+retain/recompute, for default, alternate and dropout configurations. Static
+checks passed for 228 Python files and 107 project modules, with zero errors;
+`git diff --check` passed. The full-suite results below are from the preceding
+backend integration; this change used the focused regression suite.
+
+## Optional training kernels and capability metadata (2026-12-02)
+
+The first optional backend batch adds FlashAttention-2, Liger RMSNorm/LayerNorm
+and SwiGLU, ScatterMoE, and opt-in native PyTorch RMSNorm. All implementations
+register immutable capability metadata; registration and catalogue queries are
+tested with PyTorch and optional library imports blocked. Mode tests cover
+training/prefill/decode filtering, multi-mode baselines, partial-bound factories,
+legacy aliases, and rejection of non-training declarations at the GPT training
+adapter boundary. This does not implement inference.
+
+All 40 new tests completed: 36 passed and 4 real-CUDA tests were skipped because
+this environment has no CUDA device or these optional GPU libraries. CPU tests
+use explicitly substituted PyTorch math for FlashAttention/Liger/ScatterMoE to
+check wrapper layouts, routing, initialization/parameter schemas, functional
+weight injection, retain/recompute gradients and unsupported input rejection.
+They are integration checks, not validation of the external GPU kernels.
+The conditional CUDA tests exercise actual upstream forward/backward, including
+FlashAttention dropout replay, when run in an appropriate installed environment.
+
+The 57-record default/alternate/dropout GPT comparison remained exactly equal
+for initialization, parameter paths, logits, gradients, RNG and two streamed
+AdamW steps under retain/recompute. The CPU native RMSNorm training example also
+completed two streamed BF16 steps, with losses 4.291332 and 4.267273. Those are
+synthetic execution checks, not convergence or throughput evidence.
+
+The final full suite ran 986 tests with 13 skips, 1 failure and 7 errors. Its
+failure/error cases exactly match the unchanged `4315889` baseline below; the
+four added skips are the explicit optional CUDA tests. Static validation checked
+227 Python files and 107 project modules with zero errors; diff whitespace and
+77 local documentation links passed. No external GPU backend was installed here.
+See [component backends](component_backends.md) for the attribute list, supported
+input contracts and separate optional dependency declarations.
+
+## Component package and communication binding refactor (2026-12-02)
+
+Component implementations now share `modeling/gpt/components/`, with a stable
+package import entry point. Factory selections accept registered names or direct
+callables, including explicitly bound group handles. Communication declarations
+remain on the components; the training factory resolves them independently for
+each execution unit. The default pure adapter rejects declared collectives.
+
+The same 57-record GPT comparison described below remained exactly equal,
+including initialization, parameter paths, logits, gradients, RNG and two-step
+retain/recompute AdamW updates. Actual CP subgroup, EP routing and combined
+CP/EP training checks also passed through the component factory path. New tests
+cover independent per-model/per-layer factory bindings, fresh module ownership,
+per-unit group discovery, malformed/mixed declarations and the pure-adapter
+guard. The implementations retain their prior CPU-only validation boundary.
+
+After the final directory migration, all 39 relevant GPT/component/parallel
+tests passed. The complete suite ran 946 tests with 9 skips, 1 failure and 7
+errors, matching exactly the failing cases in the unchanged `4315889` baseline
+recorded below. Static checks passed for 221 Python files and 106 project
+modules, with zero errors; `git diff --check` and 71 local documentation links
+also passed. No CUDA/NCCL or performance claim is added by this refactor.
+
+## EP/CP module validation (2026-12-02)
+
+The 12 new module/adapter/integration tests passed with Python 3.11.10,
+PyTorch 2.5.1 and NumPy 1.26.4 on macOS ARM64 CPU. NumPy was added only to the
+isolated temporary test environment for PyTorch's distributed object exchange.
+Local Gloo communication and shared memory were enabled for these tests.
+
+Actual multiprocess checks cover:
+
+- CP outputs, local input gradients and SUM-reduced parameter gradients against
+  dense causal Attention, using a two-member `(1, 2)` subgroup in a three-rank
+  world. They also cover global causal positions, meta parameter injection and
+  collective rejection of inconsistent input shards.
+- EP outputs, input gradients, summed router gradients and local expert gradients
+  against a dense MoE, including uneven token counts, empty sources/destinations,
+  entirely empty batches and frozen-router/no-input-gradient participation.
+  Input shape/dtype disagreement is rejected before dispatch.
+- CP+EP composed through the existing TrainingEngine: two AdamW steps match the
+  dense reference under retain/recompute crossed with resident/streamed weights.
+  Loss, every local backing/owner master, versions and released leases are checked.
+- Lazy imports, native group/protocol binding, declaration drift rejection and
+  completion-only backend registration. CP requires dropout zero.
+
+The CP-only and EP-only two-process `torchrun` example branches each completed
+two steps. The full suite ran 939 tests with 9 skips, 1 failure and 7 errors.
+An isolated checkout of the unchanged baseline (`4315889`, 927 tests) reproduced
+the identical failing cases under the same environment and permissions: old
+tests omit `bucket_target_bytes` and one old checkpoint assertion omits
+`optimizer_plan_signature`. The previous OpenMP shared-memory failure no longer
+occurs with local IPC enabled. No unrelated tests or training behavior were
+changed to remove these baseline failures.
+
+Static checks passed for 218 Python files and 103 project modules, with zero
+errors; `git diff --check` passed. CUDA/NCCL, mixed precision, communication
+overlap and throughput were not validated. These are native PyTorch reference
+implementations, not evidence of an optimized grouped-GEMM or ring-attention
+backend. TP/SP, inference and KV cache execution remain unimplemented.
+
 ## GPT composition refactor validation (2026-12-02)
 
 The component/block/model factory refactor was compared against an isolated
