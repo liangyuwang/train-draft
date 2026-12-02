@@ -29,7 +29,7 @@ from ..runtime.distributed import Communicator, ProcessGroups
 from ..runtime.weights import DEFAULT_MAX_PINNED_BYTES, Residency
 from .contracts import EngineConfig, Microbatch, PipelineConfig
 from .engine import TrainingEngine
-from .optim import OptimizerConfig
+from .optim import OptimizerConfig, get_optimizer
 from .state import ParameterSpec
 from .buffers import TEMPORARY_DEVICE_SLOT_GROUPS, buffer_slot_bytes
 from .precision import resolve_invocation_precision
@@ -66,8 +66,7 @@ class ParameterDescription:
             raise TypeError("optimizer must be an OptimizerConfig")
         if self.gradient_residency not in {"device", "cpu"}:
             raise ValueError("gradient_residency must be device or cpu")
-        if self.optimizer.kind == "muon" and len(self.placement.shape) < 2:
-            raise ValueError("Muon descriptions require complete matrices, as does ParameterStore")
+        get_optimizer(self.optimizer).plan(self.placement.shape, self.optimizer)
         ParameterSpec(self.placement.key, self.placement.owner_rank, self.residency,
                       self.optimizer, self.placement.dtype,
                       gradient_residency=self.gradient_residency,
@@ -215,8 +214,8 @@ class TrainingDescription:
             specifications = {spec.key: spec for spec in self.layout_plan.parameters}
             for parameter in parameters:
                 spec = specifications[parameter.placement.key]
-                state_names = (("momentum",) if parameter.optimizer.kind == "muon"
-                               else ("first_moment", "second_moment"))
+                state_names = get_optimizer(parameter.optimizer).plan(parameter.placement.shape,
+                                                                      parameter.optimizer).state_names
                 if (spec.residency != parameter.residency.value or set(spec.state_names) != set(state_names)
                         or spec.gradient_residency != parameter.gradient_residency
                         or spec.master_weight_residency != parameter.master_weight_residency
@@ -380,16 +379,30 @@ def _parameter_precision_report(parameter: ParameterPrecision, device: str) -> d
             "owner_only": True, "control": "fixed_dtype",
         },
     }
-    if parameter.optimizer_kind == "muon":
-        # CPU-gradient/BOTHCPU keeps momentum preparation on CPU but runs the
-        # matrix iterations on the configured compute device.
+    boundary = parameter.optimizer_cpu_offload_boundary
+    phases = []
+    for index, phase in enumerate(parameter.optimizer_phases):
+        phase_device = (device if not cpu_optimizer or boundary is not None and index >= boundary else "cpu")
+        phases.append({"name": phase.name, "kind": phase.kind,
+            "input_dtype": phase.input_dtype, "output_dtype": phase.output_dtype,
+            "device": phase_device, "supported_devices": list(phase.supported_devices),
+            "reads_state": phase.reads_state, "writes_state": phase.writes_state,
+            "accumulation_dtype": "backend_defined"})
+    if phases:
+        roles["update_direction"]["math"]["device"] = phases[-1]["device"]
+    if parameter.muon_orthogonal_dtype is not None:
+        # Preserve the established report key as a legacy alias. New callers
+        # inspect the algorithm's phase sequence instead of inferring a path
+        # from its name or an optimizer-state field.
         roles["muon_orthogonalization"] = {
             "math": {"tensor_dtype": parameter.muon_orthogonal_dtype, "device": device,
                      "accumulation_dtype": "backend_defined"},
             "owner_only": True, "control": "configurable_tensor_dtype",
         }
-        roles["update_direction"]["math"]["device"] = device
-    return {**parameter.to_dict(), "roles": roles}
+    return {**parameter.to_dict(), "roles": roles, "optimizer_execution": {
+        "recipe": parameter.optimizer_recipe, "phases": phases,
+        "cpu_offload_boundary": boundary, "owner_only": True,
+    }}
 
 
 def _describe_invocation(call: InvocationDescription, resolved: Invocation, device: str) -> dict[str, Any]:
@@ -428,8 +441,11 @@ def _describe_store(description: TrainingDescription, rank: int, budget: int) ->
         backing = _TensorMetadata(placement.shape, placement.dtype)
         fp32 = _TensorMetadata(placement.shape, "float32")
         gradient = _TensorMetadata(placement.shape, parameter.grad_storage_dtype)
-        state_names = ("momentum",) if parameter.optimizer.kind == "muon" else ("first_moment", "second_moment")
-        state = {name: fp32 for name in state_names} if rank == placement.owner_rank else {}
+        plan = get_optimizer(parameter.optimizer).plan(placement.shape, parameter.optimizer)
+        plan.validate_execution(description.device_type, cpu_offload=(parameter.gradient_residency == "cpu"
+            and parameter.master_weight_residency == "cpu" and parameter.optimizer_state_residency == "cpu"))
+        state = ({item.name: _TensorMetadata(item.shape, item.dtype) for item in plan.states}
+                 if rank == placement.owner_rank else {})
         entries[placement.key] = _ParameterMetadata(
             spec, backing, gradient, MappingProxyType(state), fp32 if rank == placement.owner_rank else None,
         )

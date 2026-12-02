@@ -64,6 +64,9 @@ automatic repartitioning is not implemented. A rejected greedy assignment does
 not prove no feasible assignment exists.
 
 `ParameterLayoutSpec.state_names` describes persistent optimizer fields.
+Obtain these from `get_optimizer(config).plan(shape, config).state_names` when
+using a registered algorithm; state field names do not determine its execution
+path. The current arena contract supports same-shape FP32 state fields.
 `ParameterStore.from_plan` checks these against the selected optimizer and uses
 the plan's owner as authoritative. FP32 master initialization uses original CPU
 values, before compute-dtype rounding. Only local tensors are allocated, even

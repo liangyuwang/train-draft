@@ -19,6 +19,7 @@ from ..core.layout import BucketLayout, ParameterRegion
 from .state import ParameterStore
 from .step_bindings import require_step_bindings
 from .norms import accepted_coefficient, finite_statistics, merge_statistics, squared_norm_statistics
+from .optim import get_optimizer
 
 
 class UpdateConfig(Protocol):
@@ -427,16 +428,18 @@ class UpdateGraphBuilder:
 
                     prepared = add(f"optimizer/{key}/cpu_prepare", Lane.CPU, prepare_cpu, prepare_deps)
                     source = prepared
-                    has_muon = any(self.store.entries[member].spec.optimizer.kind == "muon" for member in bucket.keys)
-                    if has_muon:
-                        loaded = add(f"optimizer/{key}/muon_load", Lane.H2D,
-                            lambda ctx, src=prepared: self.store.load_cpu_muon(ctx.get(src), ctx), (prepared,))
-                        computed = add(f"optimizer/{key}/muon_compute", Lane.OPTIMIZER,
-                            lambda ctx, src=loaded: self.store.compute_cpu_muon(ctx.get(src), ctx), (loaded,))
-                        copied = add(f"optimizer/{key}/muon_copy", Lane.D2H,
-                            lambda ctx, src=computed: self.store.copy_cpu_muon(ctx.get(src), ctx), (computed,))
-                        retired = add(f"optimizer/{key}/muon_retire", Lane.CPU,
-                            lambda ctx, src=copied: self.store.retire_cpu_muon(ctx.get(src)), (copied,), priority=20)
+                    has_transform = any(get_optimizer(entry.spec.optimizer).plan(
+                        tuple(entry.backing.shape), entry.spec.optimizer).has_cpu_transform
+                        for entry in (self.store.entries[member] for member in bucket.keys))
+                    if has_transform:
+                        loaded = add(f"optimizer/{key}/transform_load", Lane.H2D,
+                            lambda ctx, src=prepared: self.store.load_cpu_transform(ctx.get(src), ctx), (prepared,))
+                        computed = add(f"optimizer/{key}/transform_compute", Lane.OPTIMIZER,
+                            lambda ctx, src=loaded: self.store.compute_cpu_transform(ctx.get(src), ctx), (loaded,))
+                        copied = add(f"optimizer/{key}/transform_copy", Lane.D2H,
+                            lambda ctx, src=computed: self.store.copy_cpu_transform(ctx.get(src), ctx), (computed,))
+                        retired = add(f"optimizer/{key}/transform_retire", Lane.CPU,
+                            lambda ctx, src=copied: self.store.retire_cpu_transform(ctx.get(src)), (copied,), priority=20)
                         cleanup.append(retired)
                         source = copied
                         retire_deps = (retired,)

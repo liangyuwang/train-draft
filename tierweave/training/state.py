@@ -14,6 +14,7 @@ from typing import Any, Iterable, Mapping, Sequence
 
 from ..core import TaskContext
 from ..core.precision import DEFAULT_WEIGHT_DTYPE, DEFAULT_GRAD_STORAGE_DTYPE
+from ..core.optimizer import OptimizerPlan
 from ..core.layout import BucketLayout, BucketLayoutPlan, ParameterRegion, PersistentBufferSpec
 from ..runtime.memory import HostBatch, PinnedPool
 from ..runtime.profiling import profile_lock, profile_span
@@ -23,7 +24,7 @@ from ..runtime.weights import (
     WeightSpec, WeightStaging, WeightStore,
 )
 from .buffers import TEMPORARY_DEVICE_SLOT_GROUPS, buffer_slot_bytes, buffer_slot_layouts
-from .optim import OptimizerConfig, finish_muon, initial_state, prepare_muon, update_direction
+from .optim import OptimizerConfig, get_optimizer, initial_state, update_direction
 
 
 @dataclass(frozen=True)
@@ -395,10 +396,8 @@ class ParameterStore:
                         or spec.optimizer_state_residency != bucket.optimizer_state_residency
                         or spec.grad_storage_dtype != bucket.grad_storage_dtype):
                     raise ValueError(f"Parameter dtype/residency differs from the layout: {key}")
-                if spec.optimizer.kind == "muon" and initial.ndim < 2:
-                    raise ValueError("Muon parameters must consist of complete matrices")
-                expected_states = ({"momentum"} if spec.optimizer.kind == "muon"
-                                   else {"first_moment", "second_moment"})
+                optimizer_plan = store._optimizer_plan(spec, tuple(initial.shape))
+                expected_states = set(optimizer_plan.state_names)
                 declared = declared_parameters[key]
                 if set(declared.state_names) != expected_states:
                     raise ValueError(f"Optimizer state schema differs from the layout: {key}")
@@ -452,8 +451,9 @@ class ParameterStore:
                 if spec.owner_rank == rank:
                     master = view(key, "master")
                     master.copy_(initial)
-                    names = ("momentum",) if spec.optimizer.kind == "muon" else ("first_moment", "second_moment")
+                    names = get_optimizer(spec.optimizer).plan(tuple(initial.shape), spec.optimizer).state_names
                     states = {name: view(key, "state", name) for name in names}
+                    get_optimizer(spec.optimizer).initialize_state_(master, states, spec.optimizer)
                 store.weights.entries[key] = weight
                 store.entries[key] = ParameterEntry(spec, weight, view(key, "gradient"), master, states)
             for bucket in plan.buckets:
@@ -532,8 +532,7 @@ class ParameterStore:
                 raise ValueError("Register floating CPU tensors before GPU execution starts")
             if initial.numel() == 0:
                 raise ValueError("Empty parameters are unsupported")
-            if spec.optimizer.kind == "muon" and initial.ndim < 2:
-                raise ValueError("Muon parameters must consist of complete matrices")
+            self._optimizer_plan(spec, tuple(initial.shape))
             if spec.grad_storage_dtype == "bfloat16":
                 self._warn_bf16_gradients((spec.key,))
             master_device = self.device if spec.master_weight_residency == "device" else "cpu"
@@ -621,7 +620,10 @@ class ParameterStore:
                                    prefetch_depth, optimizer_window, invocation_keys,
                                    retained_keys=retained_keys, grad_transfer_window=grad_transfer_window,
                                    gradient_residencies={key: entry.spec.gradient_residency
-                                                        for key, entry in self.entries.items()})
+                                                        for key, entry in self.entries.items()},
+                                   optimizer_plans={key: get_optimizer(entry.spec.optimizer).plan(
+                                       tuple(entry.backing.shape), entry.spec.optimizer)
+                                       for key, entry in self.entries.items()})
 
     @staticmethod
     def _slot_bytes(layouts: Mapping[str, tuple[Mapping[str, int], int]]) -> int:
@@ -794,57 +796,67 @@ class ParameterStore:
                     raise RuntimeError("CPU optimizer input has an unpublished version")
                 versions.add(entry.version)
                 steps.add(entry.optimizer_step + 1)
-                gradient = entry.gradient if coefficient == 1.0 else entry.gradient * coefficient
-                if entry.spec.optimizer.kind == "muon":
-                    inputs[key], momentum = prepare_muon(gradient, entry.optimizer_state["momentum"], entry.spec.optimizer)
-                    states[key] = {"momentum": momentum}
+                algorithm = get_optimizer(entry.spec.optimizer)
+                plan = algorithm.plan(tuple(entry.backing.shape), entry.spec.optimizer)
+                gradient = algorithm.scale_gradient(entry.gradient, coefficient)
+                prepared, states[key] = algorithm.prepare(
+                    gradient, entry.optimizer_state, entry.spec.optimizer, entry.optimizer_step + 1)
+                if plan.has_cpu_transform:
+                    inputs[key] = prepared
                 else:
-                    directions[key], states[key] = update_direction(
-                        gradient, entry.optimizer_state, entry.spec.optimizer, entry.optimizer_step + 1)
+                    directions[key] = prepared
             if len(versions) != 1 or len(steps) != 1:
                 raise RuntimeError("CPU optimizer bucket has inconsistent versions/steps")
             host = None
             if inputs:
-                host = self.pool.allocate(inputs, group="cpu_muon_in" if self.weights.slots_configured else None)
+                host = self.pool.allocate(inputs, group="optimizer_transform_in" if self.weights.slots_configured else None)
                 for key, value in inputs.items():
                     host.tensors[key].copy_(value)
             return CpuOptimizerUpdate(bucket_id, versions.pop(), steps.pop(), directions, states, host)
 
-    def load_cpu_muon(self, update: CpuOptimizerUpdate, ctx: TaskContext) -> CpuOptimizerUpdate:
+    def load_cpu_transform(self, update: CpuOptimizerUpdate, ctx: TaskContext) -> CpuOptimizerUpdate:
         if update.host_input is not None:
-            update.device_input = self.weights.device_pool.allocate(update.host_input.tensors, group="cpu_muon_in")
+            update.device_input = self.weights.device_pool.allocate(update.host_input.tensors, group="optimizer_transform_in")
             for key, value in update.device_input.tensors.items():
                 value.copy_(update.host_input.tensors[key], non_blocking=True)
         ctx.retain(update)
         return update
 
-    def compute_cpu_muon(self, update: CpuOptimizerUpdate, ctx: TaskContext) -> CpuOptimizerUpdate:
+    def compute_cpu_transform(self, update: CpuOptimizerUpdate, ctx: TaskContext) -> CpuOptimizerUpdate:
         import torch
 
         if update.device_input is not None:
             templates = {key: torch.empty(tuple(value.shape), dtype=torch.float32, device="meta")
                          for key, value in update.device_input.tensors.items()}
-            update.device_output = self.weights.device_pool.allocate(templates, group="cpu_muon_out")
+            update.device_output = self.weights.device_pool.allocate(templates, group="optimizer_transform_out")
             for key, value in update.device_input.tensors.items():
-                update.device_output.tensors[key].copy_(finish_muon(value, self.entries[key].spec.optimizer))
+                config = self.entries[key].spec.optimizer
+                update.device_output.tensors[key].copy_(
+                    get_optimizer(config).finish(value, config, update.step))
         ctx.retain(update)
         return update
 
-    def copy_cpu_muon(self, update: CpuOptimizerUpdate, ctx: TaskContext) -> CpuOptimizerUpdate:
+    def copy_cpu_transform(self, update: CpuOptimizerUpdate, ctx: TaskContext) -> CpuOptimizerUpdate:
         if update.device_output is not None:
-            update.host_output = self.pool.allocate(update.device_output.tensors, group="cpu_muon_out")
+            update.host_output = self.pool.allocate(update.device_output.tensors, group="optimizer_transform_out")
             for key, value in update.device_output.tensors.items():
                 update.host_output.tensors[key].copy_(value, non_blocking=True)
         ctx.retain(update)
         return update
 
-    def retire_cpu_muon(self, update: CpuOptimizerUpdate) -> None:
+    def retire_cpu_transform(self, update: CpuOptimizerUpdate) -> None:
         """After output D2H, release DMA input/device slots before CPU commit."""
         for name in ("host_input", "device_input", "device_output"):
             batch = getattr(update, name)
             if batch is not None:
                 batch.release()
                 setattr(update, name, None)
+
+    # Compatibility aliases for callers of the former Muon-specific split path.
+    load_cpu_muon = load_cpu_transform
+    compute_cpu_muon = compute_cpu_transform
+    copy_cpu_muon = copy_cpu_transform
+    retire_cpu_muon = retire_cpu_transform
 
     def apply_cpu_update(self, update: CpuOptimizerUpdate) -> int:
         import torch
@@ -864,8 +876,7 @@ class ParameterStore:
                 direction = (update.directions[key] if key in update.directions
                              else update.host_output.tensors[key])
                 config = entry.spec.optimizer
-                entry.master.mul_(1 - config.lr * config.weight_decay)
-                entry.master.add_(direction, alpha=-config.lr)
+                get_optimizer(config).apply_master_(entry.master, direction, config)
                 for name, state in entry.optimizer_state.items():
                     state.copy_(update.states[key][name])
                 entry.optimizer_step = update.step
@@ -951,10 +962,8 @@ class ParameterStore:
                     raise RuntimeError("Component optimizer inputs have a stale version")
                 gradient = (update.inputs[f"gradient:{key}"] if entry.spec.gradient_residency == "cpu"
                             else entry.gradient)
-                if update.coefficient != 1.0:
-                    # Scaling happens in FP32 optimizer math, never by rounding
-                    # an in-place clipping result into BF16 gradient storage.
-                    gradient = gradient.float() * update.coefficient
+                # Apply clipping in FP32; never write it back to BF16 storage.
+                gradient = get_optimizer(entry.spec.optimizer).scale_gradient(gradient, update.coefficient)
                 states = (entry.optimizer_state if entry.spec.optimizer_state_residency == "device"
                           else {name: update.inputs[f"state:{key}:{name}"] for name in entry.optimizer_state})
                 direction, new_states = update_direction(gradient, states, entry.spec.optimizer, update.step)
@@ -992,8 +1001,7 @@ class ParameterStore:
                 entry = self.entries[key]
                 if entry.spec.master_weight_residency == "device":
                     config = entry.spec.optimizer
-                    entry.master.mul_(1 - config.lr * config.weight_decay)
-                    entry.master.add_(update.outputs[f"direction:{key}"], alpha=-config.lr)
+                    get_optimizer(config).apply_master_(entry.master, update.outputs[f"direction:{key}"], config)
                     update.outputs[f"backing:{key}"].copy_(entry.master)
                 if entry.spec.optimizer_state_residency == "device":
                     for name, target in entry.optimizer_state.items():
@@ -1035,8 +1043,7 @@ class ParameterStore:
                 entry = self.entries[key]
                 if entry.spec.master_weight_residency == "cpu":
                     config = entry.spec.optimizer
-                    entry.master.mul_(1 - config.lr * config.weight_decay)
-                    entry.master.add_(update.host_output.tensors[f"direction:{key}"], alpha=-config.lr)
+                    get_optimizer(config).apply_master_(entry.master, update.host_output.tensors[f"direction:{key}"], config)
                 if entry.spec.optimizer_state_residency == "cpu":
                     for name, target in entry.optimizer_state.items():
                         target.copy_(update.host_output.tensors[f"state:{key}:{name}"])
@@ -1206,8 +1213,7 @@ class ParameterStore:
                 raise RuntimeError("Stale or out-of-order optimizer update")
             if commit:
                 config = entry.spec.optimizer
-                entry.master.mul_(1 - config.lr * config.weight_decay)
-                entry.master.add_(update.host.tensors["direction"], alpha=-config.lr)
+                get_optimizer(config).apply_master_(entry.master, update.host.tensors["direction"], config)
                 for name, state in entry.optimizer_state.items():
                     state.copy_(update.host.tensors[f"state:{name}"])
                 entry.optimizer_step = update.step
@@ -1288,10 +1294,8 @@ class ParameterStore:
                 raise RuntimeError("Optimizer state does not match parameter/version")
             inputs = {name: loaded.states[name].narrow(0, region.offset_elements, region.numel).view(region.shape)
                       for name in entry.optimizer_state}
-            # No flat-bucket Muon: every update sees its original complete shape.
-            gradient = entry.gradient
-            if not isinstance(coefficient, (int, float)) or coefficient != 1.0:
-                gradient = gradient.float() * coefficient
+            # Every optimizer sees the original complete optimization unit.
+            gradient = get_optimizer(entry.spec.optimizer).scale_gradient(entry.gradient, coefficient)
             direction, new_states = update_direction(gradient, inputs, entry.spec.optimizer, loaded.step)
             tensors["direction"].narrow(0, region.offset_elements, region.numel).view(region.shape).copy_(direction)
             for name, value in new_states.items():
@@ -1333,8 +1337,7 @@ class ParameterStore:
                     entry = self.entries[region.key]
                     config = entry.spec.optimizer
                     direction = update.host.tensors["direction"].narrow(0, region.offset_elements, region.numel).view(region.shape)
-                    entry.master.mul_(1 - config.lr * config.weight_decay)
-                    entry.master.add_(direction, alpha=-config.lr)
+                    get_optimizer(config).apply_master_(entry.master, direction, config)
                     for name, state in entry.optimizer_state.items():
                         state.copy_(update.host.tensors[f"state:{name}"].narrow(
                             0, region.offset_elements, region.numel).view(region.shape))
@@ -1524,6 +1527,8 @@ class ParameterStore:
                     key: {
                         "owner_rank": entry.spec.owner_rank,
                         "optimizer": asdict(entry.spec.optimizer),
+                        "optimizer_plan_signature": get_optimizer(entry.spec.optimizer).plan(
+                            tuple(entry.backing.shape), entry.spec.optimizer).signature,
                         "version": entry.version,
                         "optimizer_step": entry.optimizer_step,
                         "backing": entry.backing.detach().to(device="cpu", copy=True),
@@ -1618,6 +1623,12 @@ class ParameterStore:
                 raise ValueError(f"Optimizer ownership changed for {key}")
             if saved["optimizer"] != asdict(entry.spec.optimizer):
                 raise ValueError(f"Optimizer configuration changed for {key}")
+            # Older v1 checkpoints have no phase metadata. New checkpoints
+            # also reject changed algorithm recipes or state/phase layouts.
+            if ("optimizer_plan_signature" in saved and saved["optimizer_plan_signature"]
+                    != get_optimizer(entry.spec.optimizer).plan(
+                        tuple(entry.backing.shape), entry.spec.optimizer).signature):
+                raise ValueError(f"Optimizer implementation plan changed for {key}")
             if (isinstance(saved["version"], bool) or not isinstance(saved["version"], int)
                     or saved["version"] < 0):
                 raise ValueError("Checkpoint versions must be nonnegative integers")
@@ -1642,6 +1653,13 @@ class ParameterStore:
             if len(versions) != 1 or len(steps) != 1:
                 raise ValueError("Checkpoint bucket members must have matching versions and optimizer steps")
         return parameters
+
+    def _optimizer_plan(self, spec: ParameterSpec, shape: tuple[int, ...]) -> OptimizerPlan:
+        plan = get_optimizer(spec.optimizer).plan(shape, spec.optimizer)
+        cpu_offload = (spec.gradient_residency == "cpu" and spec.master_weight_residency == "cpu"
+                       and spec.optimizer_state_residency == "cpu")
+        plan.validate_execution(self.device.type, cpu_offload=cpu_offload)
+        return plan
 
     @staticmethod
     def _require_owner(entry: ParameterEntry) -> None:

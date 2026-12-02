@@ -39,6 +39,7 @@ from .tensors import (
 )
 from .schedules import PipelineScheduleView, ScheduledOperation, VirtualPipelineScheduleView
 from .pipeline_layout import PipelineLayout, normalize_pipeline_chunks, normalize_stage_costs
+from .optimizer import OptimizerPhaseSpec, OptimizerPlan, OptimizerStateSpec
 from .topology import MemoryDomain, ResourceTopology, TopologyLink
 from .fused import FusedOpContract, SchedulingPolicy, ordered_completion_predecessors
 from .precision import (
@@ -75,6 +76,9 @@ __all__ = [
     "ParallelLayout",
     "PipelinePath",
     "PipelineLayout",
+    "OptimizerPhaseSpec",
+    "OptimizerPlan",
+    "OptimizerStateSpec",
     "normalize_pipeline_chunks",
     "normalize_stage_costs",
     "as_parallel_topology",

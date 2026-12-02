@@ -12,6 +12,8 @@ import re
 from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
+from .optimizer import OptimizerPhaseSpec
+
 
 DEFAULT_WEIGHT_DTYPE = "bfloat16"
 DEFAULT_GRAD_STORAGE_DTYPE = "float32"
@@ -99,9 +101,9 @@ class PrecisionPolicy(_PrecisionMetadata):
 class ParameterPrecision(_PrecisionMetadata):
     """Effective precision and placement of one complete local optimization unit.
 
-    Master weights, optimizer states, local gradient adds and elementwise
-    optimizer arithmetic are FP32. Muon's orthogonalization precision is the
-    explicit exception. Global norm precision is a framework-wide constant.
+    Master weights, optimizer states and local gradient adds are FP32.
+    The registered algorithm declares phase tensor dtypes independently of
+    placement. Global norm precision is a framework-wide constant.
     """
 
     key: str
@@ -113,6 +115,9 @@ class ParameterPrecision(_PrecisionMetadata):
     optimizer_state_residency: str
     optimizer_kind: str
     muon_orthogonal_dtype: str | None = None
+    optimizer_recipe: str | None = None
+    optimizer_phases: tuple[OptimizerPhaseSpec, ...] = ()
+    optimizer_cpu_offload_boundary: int | None = None
 
     def __post_init__(self) -> None:
         _text(self.key, "parameter key")
@@ -121,15 +126,33 @@ class ParameterPrecision(_PrecisionMetadata):
         _choice(self.weight_residency, frozenset({"resident", "streamed"}), "weight_residency")
         for name in ("gradient_residency", "master_weight_residency", "optimizer_state_residency"):
             _choice(getattr(self, name), frozenset({"cpu", "device"}), name)
-        _choice(self.optimizer_kind, frozenset({"muon", "adamw"}), "optimizer_kind")
+        _text(self.optimizer_kind, "optimizer_kind")
         if self.gradient_residency == "cpu" and self.grad_storage_dtype != "float32":
             raise ValueError("CPU gradients require float32 storage")
         if self.master_weight_residency == "device" and self.weight_residency != "resident":
             raise ValueError("Device master weights require resident compute weights")
-        if self.optimizer_kind == "muon":
-            _choice(self.muon_orthogonal_dtype, _ACCUMULATION_DTYPES, "muon_orthogonal_dtype")
-        elif self.muon_orthogonal_dtype is not None:
-            raise ValueError("AdamW precision must have muon_orthogonal_dtype=None")
+        phases = tuple(self.optimizer_phases)
+        if any(not isinstance(phase, OptimizerPhaseSpec) for phase in phases):
+            raise TypeError("optimizer_phases must contain OptimizerPhaseSpec values")
+        if phases:
+            _versioned(self.optimizer_recipe, "optimizer_recipe")
+            if len({phase.name for phase in phases}) != len(phases):
+                raise ValueError("Optimizer phase names must be unique")
+            boundary = self.optimizer_cpu_offload_boundary
+            if boundary is not None and (type(boundary) is not int or not 0 <= boundary < len(phases)):
+                raise ValueError("Optimizer offload boundary must identify an existing phase")
+            if self.muon_orthogonal_dtype is not None:
+                _choice(self.muon_orthogonal_dtype, _ACCUMULATION_DTYPES, "muon_orthogonal_dtype")
+        else:
+            # Compatibility for hand-authored records predating phase metadata.
+            # New/custom algorithms must supply their complete declarations.
+            if self.optimizer_recipe is not None or self.optimizer_cpu_offload_boundary is not None:
+                raise ValueError("Optimizer recipe and offload boundary require phase declarations")
+            if self.optimizer_kind == "muon":
+                _choice(self.muon_orthogonal_dtype, _ACCUMULATION_DTYPES, "muon_orthogonal_dtype")
+            elif self.optimizer_kind != "adamw" or self.muon_orthogonal_dtype is not None:
+                raise ValueError("Custom optimizers require phases; legacy AdamW has no Muon precision")
+        object.__setattr__(self, "optimizer_phases", phases)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -139,6 +162,13 @@ class ParameterPrecision(_PrecisionMetadata):
             "master_weight_residency": self.master_weight_residency,
             "optimizer_state_residency": self.optimizer_state_residency,
             "optimizer_kind": self.optimizer_kind, "muon_orthogonal_dtype": self.muon_orthogonal_dtype,
+            "optimizer_recipe": self.optimizer_recipe,
+            "optimizer_phases": [{"name": phase.name, "kind": phase.kind,
+                "input_dtype": phase.input_dtype, "output_dtype": phase.output_dtype,
+                "supported_devices": list(phase.supported_devices),
+                "reads_state": phase.reads_state, "writes_state": phase.writes_state}
+                for phase in self.optimizer_phases],
+            "optimizer_cpu_offload_boundary": self.optimizer_cpu_offload_boundary,
             "master_weight_dtype": MASTER_WEIGHT_DTYPE, "optimizer_state_dtype": OPTIMIZER_STATE_DTYPE,
             "gradient_add_dtype": GRADIENT_ADD_DTYPE,
             "optimizer_elementwise_dtype": OPTIMIZER_ELEMENTWISE_DTYPE,

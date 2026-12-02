@@ -26,6 +26,7 @@ from .validation import (
     validate_chunk_invocations, validate_pipeline_registry, validate_precision_boundaries,
 )
 from .precision import resolve_invocation_precision
+from .optim import get_optimizer
 from .buffers import buffer_slot_bytes, buffer_slot_layouts
 from .schedules import make_interleaved_1f1b_schedule
 from .step_bindings import StepBindings, bind_step_graph
@@ -240,6 +241,11 @@ class TrainingEngine:
                 group, _ = communicator.groups.resolve(self.parameter_groups[key])
                 if spec.owner_rank not in group.ranks or store.rank not in group.ranks:
                     raise ValueError("Owner and replica must both belong to the parameter group")
+            if spec.owner_rank == store.rank:
+                plan = get_optimizer(spec.optimizer).plan(tuple(store.entries[key].backing.shape), spec.optimizer)
+                plan.validate_execution(store.device.type, cpu_offload=(spec.gradient_residency == "cpu"
+                    and getattr(spec, "master_weight_residency", "cpu") == "cpu"
+                    and getattr(spec, "optimizer_state_residency", "cpu") == "cpu"))
         versions = {entry.version for entry in store.entries.values()}
         if len(versions) != 1:
             raise ValueError("All local parameters must start at the same committed version")
@@ -317,7 +323,7 @@ class TrainingEngine:
                       getattr(entry.spec, "master_weight_residency", "cpu"),
                       getattr(entry.spec, "optimizer_state_residency", "cpu"),
                       getattr(entry.spec, "grad_storage_dtype", "float32"),
-                      entry.spec.optimizer.orthogonal_dtype if entry.spec.optimizer.kind == "muon" else None,
+                      get_optimizer(entry.spec.optimizer).plan(tuple(entry.backing.shape), entry.spec.optimizer).signature,
                       tuple(entry.optimizer_state))
                      for key, entry in sorted(self.store.entries.items()))
 
@@ -419,6 +425,8 @@ class TrainingEngine:
             retained_keys=self.retained_keys,
             gradient_residencies={key: entry.spec.gradient_residency for key, entry in self.store.entries.items()},
             grad_transfer_window=selected.config.grad_transfer_window,
+            optimizer_plans={key: get_optimizer(entry.spec.optimizer).plan(tuple(entry.backing.shape), entry.spec.optimizer)
+                             for key, entry in self.store.entries.items()},
         )
 
     def retained_memory(self, microbatches: int, *, phase: str = "default") -> dict[str, Any]:

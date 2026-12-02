@@ -21,6 +21,7 @@ from ..core.precision import (
 from ..runtime.weights import Residency
 from .offload import OffloadPolicy
 from .state import ParameterSpec
+from .optim import get_optimizer
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -76,6 +77,7 @@ class AppliedBlockConfig:
 def resolve_parameter_precision(spec: ParameterSpec) -> ParameterPrecision:
     """Describe actual store metadata, including fixed framework arithmetic."""
     optimizer = spec.optimizer
+    algorithm = get_optimizer(optimizer)
     residency = spec.residency.value if isinstance(spec.residency, Residency) else spec.residency
     return ParameterPrecision(
         key=spec.key, weight_dtype=spec.dtype,
@@ -84,7 +86,9 @@ def resolve_parameter_precision(spec: ParameterSpec) -> ParameterPrecision:
         master_weight_residency=getattr(spec, "master_weight_residency", "cpu"),
         optimizer_state_residency=getattr(spec, "optimizer_state_residency", "cpu"),
         optimizer_kind=optimizer.kind,
-        muon_orthogonal_dtype=optimizer.orthogonal_dtype if optimizer.kind == "muon" else None,
+        muon_orthogonal_dtype=algorithm.legacy_precision(optimizer),
+        optimizer_recipe=algorithm.recipe, optimizer_phases=algorithm.phases(optimizer),
+        optimizer_cpu_offload_boundary=algorithm.cpu_offload_boundary(optimizer),
     )
 
 
@@ -203,8 +207,9 @@ def apply_block_config(
                 overrides["dtype"] = precision.weight_dtype
             residency = (Residency.STREAMED if offload.weight else Residency.RESIDENT) if offload is not None else spec.residency
             optimizer = spec.optimizer
-            if optimizer.kind == "muon" and precision.muon_orthogonal_dtype is not None:
-                optimizer = replace(optimizer, orthogonal_dtype=precision.muon_orthogonal_dtype)
+            optimizer = get_optimizer(optimizer).apply_precision_overrides(
+                optimizer, muon_orthogonal_dtype=precision.muon_orthogonal_dtype,
+            )
             new_spec = replace(spec, residency=residency, optimizer=optimizer, **overrides)
             new_layout = replace(layout, **overrides, **({"residency": residency.value} if offload is not None else {}))
             for name in ("dtype", "gradient_residency", "master_weight_residency", "optimizer_state_residency", "grad_storage_dtype"):
