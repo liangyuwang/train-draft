@@ -253,7 +253,7 @@ class VirtualPipelineEngineTests(unittest.TestCase):
             captured.append(instance)
             return instance
 
-        with patch("tierweave.training.engine.FunctionalStageLowerer", side_effect=lowerer):
+        with patch("tierweave.training.step_compilation.FunctionalStageLowerer", side_effect=lowerer):
             _, plans = compile_engines(model)
         self.assertEqual(len(captured), model.mesh.world_size)
         for rank_lowerer, plan in zip(captured, plans.values()):

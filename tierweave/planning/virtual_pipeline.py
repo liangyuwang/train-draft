@@ -17,10 +17,12 @@ from typing import Callable, Mapping, Sequence
 from ..core.communication import ParallelLayout, as_parallel_topology
 from ..core.pipeline_layout import PipelineLayout
 from ..core.schedules import VirtualPipelineScheduleView
-from .placement import (
+from .profiles import (
     BandwidthProfile, InfeasiblePlacementError, InvocationProfile, ParameterProfile,
     _nonnegative_integer,
 )
+
+from .cost_model import ProfileModel, segment_cost, streaming_buffer_bytes, workspace_bytes
 
 
 class PipelineSearchLimitError(ValueError):
@@ -135,34 +137,16 @@ class _Problem:
                  topology: ParallelLayout, config: VirtualPipelineConfig, factory: _ScheduleFactory) -> None:
         if not isinstance(config, VirtualPipelineConfig):
             raise TypeError("config must be a VirtualPipelineConfig")
-        if any(not isinstance(item, ParameterProfile) for item in parameters):
-            raise TypeError("parameters must contain ParameterProfile values")
-        if any(not isinstance(item, InvocationProfile) for item in invocations):
-            raise TypeError("invocations must contain InvocationProfile values")
         self.topology = as_parallel_topology(topology)
         self.config = config
-        self.parameters = {item.id: item for item in parameters}
-        self.calls = tuple(invocations)
-        if not self.parameters or len(self.parameters) != len(parameters):
-            raise ValueError("Parameter profiles must be nonempty and unique")
-        if not self.calls or len({call.id for call in self.calls}) != len(self.calls):
-            raise ValueError("Invocation profiles must be nonempty and unique")
-        if set(config.residency) - self.parameters.keys():
-            raise ValueError("Residency references unknown parameters")
+        self.profiles = ProfileModel(parameters, invocations, config.residency, input_bytes=config.input_bytes)
+        if not self.profiles.parameters:
+            raise ValueError("Parameter profiles must be nonempty")
+        self.calls = self.profiles.invocations
         if set(config.rank_memory_bytes) != set(range(self.topology.world_size)):
             raise ValueError("rank_memory_bytes must cover every physical global rank exactly once")
-        first, last = {}, {}
-        for index, call in enumerate(self.calls):
-            for key in call.parameters:
-                if key not in self.parameters:
-                    raise ValueError(f"Unknown profile parameter {key!r}")
-                first.setdefault(key, index)
-                last[key] = index
-        if set(first) != set(self.parameters):
-            raise ValueError("Every parameter profile must be used")
         self.logical_stages = self.topology.pp_degree * config.virtual_chunks
-        self.legal_cuts = tuple(cut for cut in range(1, len(self.calls))
-                                if not any(first[key] < cut <= last[key] for key in first))
+        self.legal_cuts = self.profiles.legal_cuts[1:-1]
         if len(self.legal_cuts) < self.logical_stages - 1:
             raise InfeasiblePlacementError("Not enough nonempty chunks satisfying shared-parameter affinity")
         self.total_partitions = math.comb(len(self.legal_cuts), self.logical_stages - 1)
@@ -175,51 +159,6 @@ class _Problem:
         self.operations = tuple(self.schedule.topological_order())
         self.dependencies = self.schedule.dependencies()
         self.slots = tuple(self.schedule.activation_slots(stage) for stage in range(self.topology.pp_degree))
-        self._segment_cache = {}
-
-    def _segment(self, start: int, stop: int) -> dict:
-        key = start, stop
-        if key in self._segment_cache:
-            return self._segment_cache[key]
-        calls = self.calls[start:stop]
-        keys = {key for call in calls for key in call.parameters}
-        streamed = {key for key in keys if self.config.residency.get(key, "resident") == "streamed"}
-        cached = {key for call in calls if call.activation_policy == "retain" for key in call.parameters if key in streamed}
-        working = tuple(sum(self.parameters[key].weight_bytes for key in call.parameters if key in streamed - cached)
-                        for call in calls)
-        working_by_dtype = {dtype: max((sum(self.parameters[key].weight_bytes for key in call.parameters
-            if key in streamed - cached and self.parameters[key].weight_dtype == dtype) for call in calls), default=0)
-            for dtype in {self.parameters[key].weight_dtype for key in streamed - cached}}
-        retained = sum(self.parameters[key].weight_bytes for key in cached)
-        incoming = self.calls[start - 1].output_bytes if start else self.config.input_bytes
-        outgoing = calls[-1].output_bytes if stop < len(self.calls) else 0
-        wire = (incoming if start else 0) + outgoing
-        # P=1 has local virtual boundaries and no physical PP wire traffic.
-        if self.topology.pp_degree == 1:
-            wire = 0
-        h2d = sum(working)
-        if (h2d or retained) and self.config.bandwidth.h2d_bytes_per_second is None:
-            raise ValueError("Streamed parameters require a measured H2D bandwidth")
-        if wire and self.config.bandwidth.pipeline_bytes_per_second is None:
-            raise ValueError("PP boundaries require a measured pipeline bandwidth")
-        transfer = ((h2d / self.config.bandwidth.h2d_bytes_per_second * (1 - self.config.h2d_overlap_fraction)) if h2d else 0)
-        transfer += ((wire / self.config.bandwidth.pipeline_bytes_per_second * (1 - self.config.pipeline_overlap_fraction)) if wire else 0)
-        cache = (retained / self.config.microbatches / self.config.bandwidth.h2d_bytes_per_second
-                 * (1 - self.config.h2d_overlap_fraction)) if retained else 0
-        result = dict(
-            keys=keys, resident=sum(self.parameters[key].weight_bytes for key in keys - streamed),
-            gradient=sum(self.parameters[key].gradient_bytes for key in keys), retained=retained,
-            working_by_dtype=working_by_dtype, activation=sum(call.activation_bytes for call in calls),
-            workspace=max((call.workspace_bytes for call in calls), default=0),
-            optim_workspace=sum(self.parameters[key].optimizer_workspace_bytes for key in keys),
-            cpu_backing=sum(self.parameters[key].weight_bytes for key in keys),
-            cpu_state=sum(self.parameters[key].optimizer_state_bytes for key in keys),
-            incoming=incoming, outgoing=outgoing,
-            forward=sum(call.forward_seconds for call in calls) + transfer + cache,
-            backward=sum(call.backward_seconds for call in calls) + transfer,
-        )
-        self._segment_cache[key] = result
-        return result
 
     def evaluate(self, cuts: Sequence[int]) -> VirtualPipelinePlan:
         cuts = tuple(cuts)
@@ -228,9 +167,14 @@ class _Problem:
                 or not set(cuts[:-1]) <= set(self.legal_cuts)):
             raise ValueError("cuts must be increasing legal chunk stops ending at the model length")
         starts = (0, *cuts[:-1])
-        segments = tuple(self._segment(start, stop) for start, stop in zip(starts, cuts))
-        chunk_ids = tuple(tuple(call.id for call in self.calls[start:stop]) for start, stop in zip(starts, cuts))
+        segments = tuple(self.profiles.segment(start, stop) for start, stop in zip(starts, cuts))
+        chunk_ids = tuple(segment.invocations for segment in segments)
         physical = self.topology.pp_degree
+        summaries = tuple(segment_cost(segment, self.config.bandwidth, self.config.microbatches,
+            h2d_overlap_fraction=self.config.h2d_overlap_fraction,
+            pipeline_overlap_fraction=self.config.pipeline_overlap_fraction,
+            physical_pipeline=physical > 1) for segment in segments)
+        costs = tuple((cost.forward_seconds, cost.backward_seconds) for cost in summaries)
         layout = PipelineLayout(self.topology, self.config.virtual_chunks,
             tuple(tuple(chunk_ids[stage] for stage in range(self.topology.stage_of(rank), self.logical_stages, physical))
                   for rank in range(self.topology.world_size)))
@@ -240,28 +184,25 @@ class _Problem:
             local = [segments[stage] for stage in hosted]
             slot_activation, slot_inputs = {}, {}
             for (stage, _), slot in self.slots[self.topology.stage_of(rank)].items():
-                slot_activation[slot] = max(slot_activation.get(slot, 0), segments[stage]["activation"])
-                slot_inputs[slot] = max(slot_inputs.get(slot, 0), segments[stage]["incoming"])
+                slot_activation[slot] = max(slot_activation.get(slot, 0), segments[stage].activation_bytes)
+                slot_inputs[slot] = max(slot_inputs.get(slot, 0), segments[stage].input_bytes)
             # Incoming activations follow shared physical slots; output-gradient
             # receives use the compiler's two-operation window. Counting all
             # outbound sources is deliberately conservative and avoids assuming
             # that communication completion coincides with compute retirement.
-            outbound = self.config.microbatches * sum(item["outgoing"] + item["incoming"] for item in local)
-            boundary = sum(slot_inputs.values()) + 2 * max((item["outgoing"] for item in local), default=0) + outbound
+            outbound = self.config.microbatches * sum(item.output_bytes + item.input_bytes for item in local)
+            boundary = sum(slot_inputs.values()) + 2 * max((item.output_bytes for item in local), default=0) + outbound
             report = PipelineRankMemory(rank, hosted, self.config.rank_memory_bytes[rank],
-                sum(item["resident"] for item in local), sum(item["gradient"] for item in local),
-                sum(item["retained"] for item in local),
-                self.config.streaming_slots * sum(max(item["working_by_dtype"].get(dtype, 0) for item in local)
-                    for dtype in {dtype for item in local for dtype in item["working_by_dtype"]}),
+                sum(item.resident_weight_bytes for item in local), sum(item.gradient_bytes for item in local),
+                sum(item.retained_weight_bytes for item in local),
+                streaming_buffer_bytes(local, self.config.streaming_slots),
                 sum(slot_activation.values()), boundary,
-                self.config.fixed_workspace_bytes + max((item["workspace"] for item in local), default=0)
-                + self.config.optimizer_slots * sum(item["optim_workspace"] for item in local),
-                sum(item["cpu_backing"] for item in local), sum(item["cpu_state"] for item in local))
+                workspace_bytes(local, self.config.optimizer_slots, self.config.fixed_workspace_bytes),
+                sum(item.cpu_weight_backing_bytes for item in local), sum(item.cpu_optimizer_bytes_unsharded for item in local))
             if report.modeled_device_bytes > report.limit_bytes:
                 raise InfeasiblePlacementError(f"Physical rank {rank} needs {report.modeled_device_bytes} modeled bytes, "
                                                f"exceeding {report.limit_bytes}; all chunks share this budget")
             memory.append(report)
-        costs = tuple((item["forward"], item["backward"]) for item in segments)
         finishes = {}
         for op in self.operations:
             if op.phase not in {"forward", "backward"}:

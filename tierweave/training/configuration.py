@@ -7,7 +7,7 @@ from typing import Any, Mapping
 
 from ..compiler.preview import ExecutionPlanPreview
 from ..configuration import ValidationIssue, ValidationResult
-from .engine import EngineConfig
+from .contracts import EngineConfig
 from .options import get_training_registry
 from .preview import TrainingDescription, compile_training_preview
 

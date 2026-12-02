@@ -19,98 +19,12 @@ from typing import Callable, Mapping, Sequence
 from ..core.schedules import PipelineScheduleView
 
 
-class InfeasiblePlacementError(ValueError):
-    """A valid candidate cannot satisfy this planner's placement constraints."""
-
-
-def _nonnegative_integer(name: str, value: int) -> None:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        raise ValueError(f"{name} must be a nonnegative integer")
-
-
-def _nonnegative_seconds(name: str, value: float) -> None:
-    if not math.isfinite(value) or value < 0:
-        raise ValueError(f"{name} must be finite and nonnegative")
-
-
-@dataclass(frozen=True)
-class ParameterProfile:
-    """Storage for one unique local parameter, not one use of that parameter.
-
-    ``optimizer_workspace_bytes`` includes the temporary GPU state, update and
-    kernel workspaces for this complete optimization unit. It is separate from
-    persistent CPU ``optimizer_state_bytes`` (including any FP32 master).
-    For packed buckets, include a per-parameter upper bound on state-schema
-    padding as well; native algorithm state bytes alone are insufficient when
-    different optimizers share a bucket. ``weight_dtype`` identifies separate
-    compute-weight transfer slot families; byte counts are still explicit.
-    """
-
-    id: str
-    weight_bytes: int
-    gradient_bytes: int
-    optimizer_state_bytes: int = 0
-    optimizer_seconds: float = 0.0
-    optimizer_workspace_bytes: int = 0
-    weight_dtype: str = "float32"
-
-    def __post_init__(self) -> None:
-        if not self.id:
-            raise ValueError("Parameter id cannot be empty")
-        for name in ("weight_bytes", "gradient_bytes", "optimizer_state_bytes",
-                     "optimizer_workspace_bytes"):
-            _nonnegative_integer(name, getattr(self, name))
-        _nonnegative_seconds("optimizer_seconds", self.optimizer_seconds)
-        if self.weight_dtype not in {"float32", "float16", "bfloat16"}:
-            raise ValueError("weight_dtype must describe a supported compute-weight storage dtype")
-
-
-@dataclass(frozen=True)
-class InvocationProfile:
-    """One execution site; repeated sites may reference the same parameters.
-
-    ``activation_bytes`` is the retained storage per outstanding microbatch
-    under the selected activation policy. ``workspace_bytes`` excludes retained
-    activations. Times include the block's measured computation and any local
-    communication that cannot overlap with it. ``output_bytes`` sizes a PP
-    boundary; its backward gradient is assumed the same size in this model.
-    Backward duration includes replay only when activation_policy="recompute".
-    """
-
-    id: str
-    parameters: tuple[str, ...]
-    forward_seconds: float
-    backward_seconds: float
-    activation_bytes: int = 0
-    workspace_bytes: int = 0
-    output_bytes: int = 0
-    activation_policy: str = "recompute"
-
-    def __post_init__(self) -> None:
-        if not self.id:
-            raise ValueError("Invocation id cannot be empty")
-        if self.activation_policy not in ("recompute", "retain"):
-            raise ValueError("activation_policy must be 'recompute' or 'retain'")
-        if len(set(self.parameters)) != len(self.parameters):
-            raise ValueError(f"Invocation {self.id!r} repeats a parameter id")
-        for name in ("forward_seconds", "backward_seconds"):
-            _nonnegative_seconds(name, getattr(self, name))
-        for name in ("activation_bytes", "workspace_bytes", "output_bytes"):
-            _nonnegative_integer(name, getattr(self, name))
-
-
-@dataclass(frozen=True)
-class BandwidthProfile:
-    """Sustained bandwidth measured under the intended concurrent workload."""
-
-    h2d_bytes_per_second: float | None = None
-    pipeline_bytes_per_second: float | None = None
-
-    def __post_init__(self) -> None:
-        for name in ("h2d_bytes_per_second", "pipeline_bytes_per_second"):
-            value = getattr(self, name)
-            if value is not None and (not math.isfinite(value) or value <= 0):
-                raise ValueError(f"{name} must be finite and positive when supplied")
+# Re-export the established module-level profile imports for compatibility.
+from .profiles import (
+    BandwidthProfile, InfeasiblePlacementError, InvocationProfile, ParameterProfile,
+    _nonnegative_integer,
+)
+from .cost_model import ProfileModel, segment_cost, streaming_buffer_bytes, workspace_bytes
 
 
 @dataclass(frozen=True)
@@ -244,80 +158,35 @@ def partition_pipeline(
     or imports the training package. This cost model describes forward and
     backward work; supplying a policy does not change its numerical model.
     """
-    parameter_map = {parameter.id: parameter for parameter in parameters}
-    if len(parameter_map) != len(parameters):
-        raise ValueError("Parameter ids must be unique")
-    if not invocations or len({op.id for op in invocations}) != len(invocations):
-        raise ValueError("Invocation ids must be unique and nonempty")
-    if set(config.residency) - parameter_map.keys():
-        raise ValueError("Residency references unknown parameters")
-    first: dict[str, int] = {}
-    last: dict[str, int] = {}
-    for index, operation in enumerate(invocations):
-        for key in operation.parameters:
-            if key not in parameter_map:
-                raise ValueError(f"Invocation {operation.id} references unknown parameter {key}")
-            first.setdefault(key, index)
-            last[key] = index
-    if parameter_map.keys() != first.keys():
-        raise ValueError("Every parameter profile must be used by an invocation")
-    count, num_stages = len(invocations), len(config.stage_memory_bytes)
+    model = ProfileModel(parameters, invocations, config.residency)
+    count, num_stages = len(model.invocations), len(config.stage_memory_bytes)
     if num_stages > count:
         raise InfeasiblePlacementError("Cannot create more nonempty stages than invocations")
-    legal_cuts = {cut for cut in range(count + 1)
-                  if not any(first[key] < cut <= last[key] for key in first)}
+    legal_cuts = frozenset(model.legal_cuts)
     schedule = schedule_factory(num_stages, config.microbatches)
     if schedule.stages != num_stages or schedule.microbatches != config.microbatches:
         raise ValueError("Schedule dimensions must match the placement candidate")
     schedule.validate()
 
     def segment(stage: int, start: int, stop: int) -> StagePlacement:
-        operations = invocations[start:stop]
-        keys = tuple(sorted({key for operation in operations for key in operation.parameters}))
-        streamed = {key for key in keys if config.residency.get(key, "resident") == "streamed"}
-        cached = {key for operation in operations if operation.activation_policy == "retain"
-                  for key in operation.parameters if key in streamed}
-        retained_weights = sum(parameter_map[key].weight_bytes for key in cached)
-        resident_bytes = sum(parameter_map[key].weight_bytes for key in keys if key not in streamed)
-        streamed_working_sets = [sum(parameter_map[key].weight_bytes for key in operation.parameters
-                                    if key in streamed - cached) for operation in operations]
-        stream_buffer = max(streamed_working_sets, default=0) * config.streaming_slots
-        # Recurring transfers reload uncached streamed weights for F and B.
-        # The shared retained cache loads once per step, not per microbatch.
-        h2d_bytes = 2 * sum(streamed_working_sets)
+        profile = model.segment(start, stop)
+        cost = segment_cost(profile, config.bandwidth, config.microbatches,
+                            h2d_overlap_fraction=config.h2d_overlap_fraction,
+                            pipeline_overlap_fraction=config.pipeline_overlap_fraction)
         peak_live = schedule.max_live_microbatches(stage)
-        activation = peak_live * sum(operation.activation_bytes for operation in operations)
-        workspace = (config.fixed_workspace_bytes +
-                     max((operation.workspace_bytes for operation in operations), default=0) +
-                     config.optimizer_slots *
-                     max((parameter_map[key].optimizer_workspace_bytes for key in keys), default=0))
-        # Charge both directions at both boundaries. This intentionally models
-        # serial boundary traffic, before the caller's measured overlap factor.
-        boundary_bytes = ((invocations[start - 1].output_bytes if start else 0) +
-                          (operations[-1].output_bytes if stop < count else 0))
-        pipeline_bytes = 2 * boundary_bytes
-        h2d_seconds = cache_seconds = pipeline_seconds = 0.0
-        if h2d_bytes or retained_weights:
-            bandwidth = config.bandwidth.h2d_bytes_per_second
-            if bandwidth is None:
-                raise ValueError("Streamed parameters require a measured H2D bandwidth")
-            h2d_seconds = h2d_bytes / bandwidth * (1 - config.h2d_overlap_fraction)
-            cache_seconds = retained_weights / config.microbatches / bandwidth * (1 - config.h2d_overlap_fraction)
-        if pipeline_bytes:
-            bandwidth = config.bandwidth.pipeline_bytes_per_second
-            if bandwidth is None:
-                raise ValueError("PP boundary tensors require a measured pipeline bandwidth")
-            pipeline_seconds = pipeline_bytes / bandwidth * (1 - config.pipeline_overlap_fraction)
-        transfer_half = (h2d_seconds + pipeline_seconds) / 2
         return StagePlacement(
-            stage, start, stop, tuple(operation.id for operation in operations), keys,
-            resident_bytes, sum(parameter_map[key].gradient_bytes for key in keys),
-            stream_buffer, activation, workspace,
-            sum(parameter_map[key].weight_bytes for key in streamed),
-            sum(parameter_map[key].optimizer_state_bytes for key in keys), peak_live,
-            sum(operation.forward_seconds for operation in operations) + transfer_half + cache_seconds,
-            sum(operation.backward_seconds for operation in operations) + transfer_half,
-            h2d_bytes, pipeline_bytes, retained_weight_bytes=retained_weights,
+            stage=stage, start=start, stop=stop, invocations=profile.invocations,
+            parameters=profile.parameters, resident_weight_bytes=profile.resident_weight_bytes,
+            gradient_bytes=profile.gradient_bytes,
+            streaming_buffer_bytes=streaming_buffer_bytes((profile,), config.streaming_slots),
+            activation_bytes=peak_live * profile.activation_bytes,
+            workspace_bytes=workspace_bytes((profile,), config.optimizer_slots, config.fixed_workspace_bytes),
+            cpu_weight_backing_bytes=profile.cpu_weight_backing_bytes,
+            cpu_optimizer_bytes_unsharded=profile.cpu_optimizer_bytes_unsharded,
+            max_live_microbatches=peak_live, forward_seconds=cost.forward_seconds,
+            backward_seconds=cost.backward_seconds, h2d_bytes_per_microbatch=cost.h2d_bytes_per_microbatch,
+            pipeline_bytes_per_microbatch=cost.pipeline_bytes_per_microbatch,
+            retained_weight_bytes=profile.retained_weight_bytes,
         )
 
     # State: (number of placed stages, consumed invocation prefix). The tuple of

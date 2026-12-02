@@ -37,6 +37,9 @@ tierweave/
     functional.py          Concrete functional/recomputing PyTorch adapter
   training/
     engine.py              Training phases, template cache and orchestration
+    contracts.py           Configuration and step input/result records
+    step_compilation.py    Explicit compile request to combined training graph
+    validation.py          Pure registry, chunk, boundary and bucket checks
     step_bindings.py       Per-execution inputs/version for unbound templates
     state.py               Gradients, owner state and training checkpoints
     offload.py             Init-time block component placement resolution
@@ -55,6 +58,8 @@ tierweave/
     preview.py             Explicit metadata adapter to the existing compiler
     configuration.py       Candidate validation with training-plan context
   planning/
+    profiles.py            Shared parameter, invocation and bandwidth profiles
+    cost_model.py          Typed segment summaries and common cost accounting
     placement.py           Profile-driven placement and owner assignment
     virtual_pipeline.py    Profile-driven chunks with shared physical-rank budgets
     buckets.py             Bucket-first ownership and persistent arena planning
@@ -101,6 +106,17 @@ batches, loss, version and stream event to a fresh graph copy; cached templates
 do not own those execution values. See [reusable schedules](scheduling.md) for
 phase compatibility and lifecycle rules.
 
+`training.contracts` defines configuration and step records; existing imports
+from `training` and `training.engine` continue to resolve to the same classes.
+The engine checks current lifecycle and mutation guards, then supplies an
+explicit `StepCompileRequest` to `training.step_compilation`. That compiler
+combines blocks, PP, optimizer work and publication into one graph without an
+engine reference. Runtime actions capture only the storage and execution data
+they need; a dynamic template does not retain its compilation request or input
+batches. `training.validation` checks resolved metadata without owning a store
+or communicating with other ranks. Certification and cache state remain in the
+engine.
+
 Generic configuration code has no training dependency. `training.options`
 registers the engine's actual controls, and `EngineConfig` consumes that schema's
 defaults and rules. `training.configuration` resolves candidates and delegates
@@ -116,14 +132,22 @@ it does not infer training policy or perform runtime measurements.
 does not import training. Its current costs and activation accounting still
 describe forward/backward training workloads.
 
+Both placement planners use `planning.profiles` and `planning.cost_model` for
+shared-parameter affinity, typed `SegmentProfile` summaries, H2D/PP traffic,
+per-dtype streaming windows and optimizer workspace. Ordinary PP and VPP retain
+their own search objectives and schedule-dependent memory aggregation; shared
+statistics do not imply identical liveness or boundary-buffer models.
+
 VPP follows the same separation. `core.PipelineLayout` owns the immutable
 logical-to-physical mapping and invocation registry. The virtual planner accepts
 the core `VirtualPipelineScheduleView` returned by
 `training.make_interleaved_1f1b_schedule`; it evaluates boundaries without
 importing training or allocating tensors. `training` consumes the resulting
 layout and stage costs. Its `RankLoweringContext` owns shared prefetch/gradient
-windows, retained caches and retirement state; chunk lowerers own only their
-local invocation records. Neither placement nor chunk lowering creates another
+dependencies, retained-cache lifetime and retirement state; chunk lowerers own
+their local invocation records. `FunctionalStageLowerer` coordinates those
+chunks through composition and delegates ordinary PP to its one owned chunk.
+Neither placement nor chunk lowering creates another
 physical communicator topology or parameter store.
 
 ## Actual weight and training-state composition

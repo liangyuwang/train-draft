@@ -20,7 +20,7 @@ def ancestors(graph, key):
     return result
 
 
-def lower_chunks(*, window=1, loss=False, dynamic=False, communicating=False):
+def lower_chunks(*, window=1, loss=False, dynamic=False, communicating=False, setup_coordinator=False):
     entries = {
         key: SimpleNamespace(spec=ParameterSpec(key, gradient_residency=residency))
         for key, residency in (("a", "cpu"), ("b", "device"), ("c", "cpu"), ("d", "device"))
@@ -43,6 +43,8 @@ def lower_chunks(*, window=1, loss=False, dynamic=False, communicating=False):
         chunks={0: calls[:2], 2: calls[2:]},
     )
     graph = TaskGraph()
+    if setup_coordinator:
+        lowerer.setup(graph)
     for child in lowerer.chunk_lowerers.values():
         child.setup(graph)
     previous = lowerer.begin_id
@@ -174,6 +176,27 @@ class VirtualChunkLoweringTests(unittest.TestCase):
             child.setup(TaskGraph())
         with self.assertRaisesRegex(ValueError, "chunk_lowerers"):
             lowerer.forward(lowerer.graph, "invalid", 0, "input", ())
+
+    def test_rank_setup_and_chunk_setup_share_one_initialization(self):
+        for dynamic in (False, True):
+            with self.subTest(dynamic=dynamic):
+                _, expected = lower_chunks(loss=True, dynamic=dynamic)
+                lowerer, actual = lower_chunks(loss=True, dynamic=dynamic, setup_coordinator=True)
+                self.assertEqual(actual.execution_signature(), expected.execution_signature())
+                self.assertEqual([key for key in actual.tasks if key.endswith("/begin")], [lowerer.begin_id])
+                with self.assertRaisesRegex(RuntimeError, "compiled twice"):
+                    lowerer.setup(actual)
+
+    def test_rank_facade_rejects_ambiguous_virtual_stage_operations(self):
+        lowerer, graph = lower_chunks()
+        for invoke in (
+            lambda: lowerer.input(graph, "input", 0, ()),
+            lambda: lowerer.forward(graph, "forward", 0, "input", ()),
+            lambda: lowerer.loss_gradient(graph, "loss", 0, "forward"),
+            lambda: lowerer.backward(graph, "backward", 0, "gradient", ()),
+        ):
+            with self.assertRaisesRegex(ValueError, "chunk_lowerers"):
+                invoke()
 
     def test_module_protocols_bind_to_their_actual_chunk_tasks(self):
         lowerer, graph = lower_chunks(communicating=True)

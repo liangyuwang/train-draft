@@ -6,10 +6,10 @@ import unittest
 from tierweave.core import ParallelMesh
 from tierweave.planning import (
     BandwidthProfile, InfeasiblePlacementError, InvocationProfile, ParameterProfile,
-    PipelineSearchLimitError, VirtualPipelineConfig, evaluate_virtual_pipeline,
-    partition_virtual_pipeline, search_virtual_pipeline_plans,
+    PipelineSearchLimitError, PlacementConfig, VirtualPipelineConfig, evaluate_virtual_pipeline,
+    partition_pipeline, partition_virtual_pipeline, search_virtual_pipeline_plans,
 )
-from tierweave.training import make_interleaved_1f1b_schedule
+from tierweave.training import make_1f1b_schedule, make_interleaved_1f1b_schedule
 
 
 def model(costs, *, weight=100, gradient=200, activation=10):
@@ -38,6 +38,41 @@ def manual(parameters, calls, cuts, topology=None, config=None):
 
 
 class VirtualPipelinePlanningTests(unittest.TestCase):
+    def test_v1_uses_the_same_segment_accounting_as_ordinary_pp(self):
+        parameters = tuple(ParameterProfile(f"p{i}", 20 * (i + 1), 40, 80,
+            optimizer_workspace_bytes=10 * (i + 1), weight_dtype="float32" if i % 2 else "bfloat16")
+            for i in range(6))
+        calls = tuple(InvocationProfile(f"b{i}", (f"p{i}",), 1 + i, 2 + i,
+            activation_bytes=10, workspace_bytes=7 * i, output_bytes=16,
+            activation_policy="retain" if i == 1 else "recompute") for i in range(6))
+        shared = dict(microbatches=4, streaming_slots=2, optimizer_slots=2,
+            fixed_workspace_bytes=128, residency={f"p{i}": "streamed" for i in (0, 1, 2, 4, 5)},
+            bandwidth=BandwidthProfile(h2d_bytes_per_second=1000, pipeline_bytes_per_second=2000),
+            h2d_overlap_fraction=.2, pipeline_overlap_fraction=.3)
+        for physical in (1, 2):
+            ordinary = partition_pipeline(parameters, calls,
+                PlacementConfig((10000,) * physical, **shared), schedule_factory=make_1f1b_schedule)
+            virtual = evaluate_virtual_pipeline(parameters, calls, mesh(physical),
+                VirtualPipelineConfig({rank: 10000 for rank in range(physical)}, virtual_chunks=1, **shared),
+                cuts=tuple(stage.stop for stage in ordinary.stages),
+                schedule_factory=make_interleaved_1f1b_schedule)
+            self.assertEqual(virtual.stage_costs,
+                tuple((stage.forward_seconds, stage.backward_seconds) for stage in ordinary.stages))
+            for stage, report in zip(ordinary.stages, virtual.rank_memory):
+                for name in ("resident_weight_bytes", "gradient_bytes", "retained_weight_bytes",
+                             "streaming_buffer_bytes", "activation_bytes", "workspace_bytes",
+                             "cpu_weight_backing_bytes", "cpu_optimizer_bytes_unsharded"):
+                    with self.subTest(physical=physical, rank=report.rank, field=name):
+                        self.assertEqual(getattr(stage, name), getattr(report, name))
+                self.assertEqual(report.modeled_device_bytes,
+                                 stage.peak_gpu_bytes + report.boundary_buffer_bytes)
+
+    def test_profile_module_keeps_existing_import_identity(self):
+        from tierweave.planning.placement import ParameterProfile as legacy
+        from tierweave.planning.profiles import ParameterProfile as shared
+        self.assertIs(ParameterProfile, legacy)
+        self.assertIs(legacy, shared)
+
     def test_nonuniform_costs_produce_unequal_whole_block_chunks(self):
         parameters, calls = model((1, 1, 6, 1, 1, 1))
         plan = automatic(parameters, calls)
@@ -143,6 +178,8 @@ class VirtualPipelinePlanningTests(unittest.TestCase):
         calls = tuple(replace(call, output_bytes=100) for call in calls)
         with self.assertRaisesRegex(ValueError, "pipeline bandwidth"):
             automatic(parameters, calls)
+        with self.assertRaisesRegex(ValueError, "pipeline bandwidth"):
+            automatic(parameters, calls, config=VirtualPipelineConfig({0: 0, 1: 0}, 4))
         config = VirtualPipelineConfig({0: 10000, 1: 10000}, 4,
                                        bandwidth=BandwidthProfile(pipeline_bytes_per_second=100))
         plan = automatic(parameters, calls, config=config)

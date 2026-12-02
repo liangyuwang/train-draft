@@ -1,11 +1,8 @@
 """Pure placement and ownership planning from explicit profiles."""
 
+from .profiles import BandwidthProfile, InfeasiblePlacementError, InvocationProfile, ParameterProfile
 from .placement import (
-    BandwidthProfile,
-    InfeasiblePlacementError,
-    InvocationProfile,
     OwnerAssignment,
-    ParameterProfile,
     PlacementConfig,
     PlacementPlan,
     StagePlacement,

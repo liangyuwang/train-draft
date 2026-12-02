@@ -27,7 +27,8 @@ from ..core.precision import (
 from ..core.tensors import TensorSpec
 from ..runtime.distributed import Communicator, ProcessGroups
 from ..runtime.weights import DEFAULT_MAX_PINNED_BYTES, Residency
-from .engine import EngineConfig, Microbatch, PipelineConfig, TrainingEngine
+from .contracts import EngineConfig, Microbatch, PipelineConfig
+from .engine import TrainingEngine
 from .optim import OptimizerConfig
 from .state import ParameterSpec
 from .buffers import TEMPORARY_DEVICE_SLOT_GROUPS, buffer_slot_bytes
