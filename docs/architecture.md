@@ -86,10 +86,11 @@ holds FP32 master and momentum/Adam state, each independently placed on CPU or
 device. Both default to CPU; device master weights require resident compute
 weights. See [component placement](cpu_offload.md).
 
-Logical parallel coordinates, physical hosts and CPU memory domains are separate
-contracts. `ResourceTopology` supplies sharing capabilities and optional path
-metadata; `ParallelMesh` supplies logical groups and rank mapping. The bucket
-plan uses domains for capacity, accumulation groups for sharing, and declared
+Module participation, parameter replicas, pipeline paths, physical hosts and CPU
+memory domains are separate contracts. `ResourceTopology` supplies sharing
+capabilities and optional path metadata; `ParallelTopology` supplies a group
+registry and explicit PP paths. `ParallelMesh` remains a compatibility builder.
+The bucket plan uses domains for capacity, accumulation groups for sharing, and declared
 access costs for placement and balanced owner/representative preferences. The
 runtime's shared-memory backend must implement the declared domain, so physical
 host identity alone is no longer the universal sharing boundary. See
@@ -235,10 +236,12 @@ and the limits of this extension.
 
 ## Distributed topology and normalization
 
-`ParallelMesh` maps `(replica, pipeline_stage, local_gpu)` to a global rank:
-EP groups remain in one node; Expert DP groups contain matching expert ranks at
-the same stage; dense DP groups contain all dense replicas at that stage; PP
-groups connect matching local ranks across stages in one replica.
+`ParallelTopology` registers named groups and equal-length, stage-ordered PP
+paths. Block contracts select their module participant groups; parameter records
+select the actual replica groups and optimizer owners. Group labels do not
+implement parallel algorithms or imply physical co-location. `ParallelMesh`
+converts its legacy replica/stage/expert-lane coordinates to the same explicit
+relationships. See [parallel contracts](parallel_contracts.md).
 
 The application initializes distributed state and binds the CUDA device first.
 Group creation is explicit and identically ordered on all ranks, including

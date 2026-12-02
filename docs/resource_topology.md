@@ -9,7 +9,10 @@ the runtime backend implements those capabilities.
 ## Declaring domains and logical ranks
 
 ```python
-from tierweave.core import MemoryDomain, ParallelMesh, ResourceTopology, TopologyLink
+from tierweave.core import (
+    GroupRegistry, GroupSpec, MemoryDomain, ParallelTopology, PipelinePath,
+    ResourceTopology, TopologyLink,
+)
 
 topology = ResourceTopology(
     rank_hosts={0: 0, 1: 0, 2: 1, 3: 1},
@@ -17,34 +20,40 @@ topology = ResourceTopology(
         MemoryDomain("shared_cpu", (0, 1, 2, 3), backend="coherent_fabric"),
     ),
     links=(
-        TopologyLink("device", 0, 2),  # declared path; no measured cost supplied
+        TopologyLink("device", 0, 2),
         TopologyLink("device", 2, 0),
     ),
 )
-mesh = ParallelMesh.from_logical_shape(
-    expert_dp_degree=1, pp_degree=2, ep_degree=2,
-    rank_order=(0, 2, 1, 3), topology=topology,
-)
+parallel = ParallelTopology(GroupRegistry(4, (
+    GroupSpec("pipeline/first", "pipeline", (0, 1)),
+    GroupSpec("pipeline/second", "pipeline", (2, 3)),
+    GroupSpec("module/stage0", "module", (0, 2)),
+    GroupSpec("module/stage1", "module", (1, 3)),
+)), pipeline_paths=(
+    PipelinePath((0, 1), "pipeline/first"),
+    PipelinePath((2, 3), "pipeline/second"),
+), topology=topology)
 ```
 
 This is an unexecuted metadata example. Its custom `coherent_fabric` backend is
 not bundled: actual allocation requires an implementation of the shared-memory
 contract below. Fast communication alone does not establish coherent sharing.
 
-`rank_order` lists global ranks in expert-replica/pipeline-stage/expert-lane
-order. In this example stage 0 contains ranks 0 and 2, while its physical hosts
-remain 0 and 1. Pipeline peers follow logical coordinates rather than subgroup
-rank positions. Process groups still use ascending global-rank order so roots,
-split vectors and communication manifests remain consistent.
-All ranks must supply the same mesh before process-group creation, as in the
-existing setup contract; later graph certification cannot repair inconsistent
-subgroup creation.
+Paths list ranks in pipeline stage order. In this example stage 0 contains ranks
+0 and 2, while its physical hosts remain 0 and 1. Module participation and
+parameter replicas are separate declarations; a module group need not be a
+parameter replica group. Pipeline peers follow explicit paths rather than
+subgroup rank positions. Process groups use ascending global-rank order so
+roots, split vectors and communication manifests remain consistent.
+All ranks must supply the same registry and ordered paths before process-group
+creation; later certification cannot repair inconsistent subgroup creation.
 
-`ParallelMesh(nodes, gpus_per_node, pp_degree)` remains a compatibility entry
-point for the original layout. It supplies both the old logical geometry and
-one POSIX CPU domain per host. Explicit logical construction without a topology
-does not infer physical hosts or sharing from EP/PP axes. `mesh.ep_degree` is the
-logical expert-lane width; it is independent of a host's GPU count.
+`ParallelMesh(nodes, gpus_per_node, pp_degree)` and
+`ParallelMesh.from_logical_shape(...)` remain compatibility constructors for the
+former expert-replica/stage/expert-lane layout. `mesh.to_topology()` preserves its
+groups and PP paths in the neutral representation. Legacy physical defaults are
+retained, while explicit `ParallelTopology` never infers hosts or CPU sharing
+from a group name or pipeline path. See [parallel contracts](parallel_contracts.md).
 
 ## Sharing domains and bucket ownership
 

@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 import heapq
 from typing import Mapping, Sequence
 
-from ..core.communication import CommunicationCall, ParallelMesh, validate_manifests
+from ..core.communication import CommunicationCall, ParallelLayout, validate_manifests
 from ..core.graph import TaskGraph
 from ..core.fused import FusedOpContract, ordered_completion_predecessors
 
@@ -82,7 +82,7 @@ def describe_rank_graph(graph: TaskGraph) -> RankGraphDescription:
 
 
 def validate_joint_graphs(
-    mesh: ParallelMesh,
+    mesh: ParallelLayout,
     descriptions: Mapping[int, RankGraphDescription],
     manifests: Mapping[int, Sequence[CommunicationCall]],
 ) -> None:
@@ -211,7 +211,7 @@ def validate_joint_graphs(
 
 
 def certify_rank_graph(
-    mesh: ParallelMesh, rank: int, graph: TaskGraph,
+    mesh: ParallelLayout, rank: int, graph: TaskGraph,
     descriptions: Mapping[int, RankGraphDescription],
     manifests: Mapping[int, Sequence[CommunicationCall]],
 ) -> TaskGraph:
@@ -222,7 +222,7 @@ def certify_rank_graph(
     execution. The certificate covers declared structure, not kernel semantics
     or backend availability; registered implementations remain trusted code.
     """
-    mesh.coordinates(rank)
+    mesh.stage_of(rank)
     snapshot = graph.copy()
     if descriptions.get(rank) != describe_rank_graph(snapshot):
         raise ValueError("Local graph differs from the description being certified")
@@ -232,7 +232,7 @@ def certify_rank_graph(
 
 
 def certify_distributed_graphs(
-    mesh: ParallelMesh, graphs: Mapping[int, TaskGraph],
+    mesh: ParallelLayout, graphs: Mapping[int, TaskGraph],
     manifests: Mapping[int, Sequence[CommunicationCall]],
 ) -> dict[int, TaskGraph]:
     """Return certified snapshots when all rank graphs are available locally."""

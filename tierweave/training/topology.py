@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import Mapping, Sequence
 
-from ..core.communication import CommunicationCall, ParallelMesh
+from ..core.communication import CommunicationCall, ParallelLayout
 from ..core.graph import Lane, TaskGraph
 from ..core.layout import BucketLayoutPlan
 from ..core.topology import ResourceTopology
@@ -92,7 +92,7 @@ class _ResourceIndex:
 
 
 def bind_topology_resources(
-    graph: TaskGraph, *, rank: int, mesh: ParallelMesh | None,
+    graph: TaskGraph, *, rank: int, mesh: ParallelLayout | None,
     layout: BucketLayoutPlan | None, manifest: Sequence[CommunicationCall],
     cpu_buckets: Mapping[str, str], device_type: str,
 ) -> None:

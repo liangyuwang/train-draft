@@ -13,7 +13,7 @@ import math
 from types import MappingProxyType
 from typing import Any
 
-from ..core.communication import CommunicationCall, ParallelMesh
+from ..core.communication import CommunicationCall, ParallelLayout, ParallelMesh, ParallelTopology
 from ..core.graph import Lane, TaskGraph
 from .validation import describe_rank_graph, validate_joint_graphs
 
@@ -203,7 +203,7 @@ def _rank_preview(
 def describe_execution_plan(
     graphs: Mapping[int, TaskGraph], *,
     manifests: Mapping[int, Sequence[CommunicationCall]] | None = None,
-    mesh: ParallelMesh | None = None,
+    mesh: ParallelLayout | None = None,
     configuration: Mapping[str, Any] | None = None,
     metadata: Mapping[str, Any] | None = None,
 ) -> ExecutionPlanPreview:
@@ -232,12 +232,12 @@ def describe_execution_plan(
         raise ValueError("An execution-plan preview requires at least one rank graph")
     for rank in graphs:
         _rank(rank)
-    if mesh is not None and not isinstance(mesh, ParallelMesh):
-        raise TypeError("mesh must be a ParallelMesh")
+    if mesh is not None and not isinstance(mesh, (ParallelMesh, ParallelTopology)):
+        raise TypeError("mesh must be a ParallelTopology or ParallelMesh")
     snapshots = {}
     for rank in sorted(graphs):
         if mesh is not None:
-            mesh.coordinates(rank)
+            mesh.stage_of(rank)
         if not isinstance(graphs[rank], TaskGraph):
             raise TypeError("Graph values must be TaskGraph instances")
         graph = graphs[rank].copy()
@@ -284,18 +284,23 @@ def describe_execution_plan(
     ranks = [_rank_preview(rank, graph, None if ordered_manifests is None else ordered_manifests[rank])
              for rank, graph in snapshots.items()]
     mesh_description = None if mesh is None else {
-        "nodes": mesh.nodes,
-        "gpus_per_node": mesh.gpus_per_node,
         "pp_degree": mesh.pp_degree,
-        "ep_degree": mesh.ep_degree,
-        "expert_dp_degree": mesh.expert_dp_degree,
-        "logical_shape": mesh.shape,
-        "rank_order": mesh.rank_order,
+        "pipeline_width": mesh.pipeline_width,
+        "pipeline_paths": [{"ranks": path.ranks, "group": path.group}
+                           for path in mesh.pipeline_paths],
         "topology": None if mesh.topology is None else mesh.topology.to_dict(),
         "world_size": mesh.world_size,
         "groups": [{"name": group.name, "kind": group.kind, "ranks": group.ranks}
                    for group in sorted(mesh.groups(), key=lambda group: group.name)],
     }
+    if isinstance(mesh, ParallelMesh):
+        # Preserve compatibility metadata only for the legacy constructor.
+        # Explicit paths do not imply expert axes or physical machine geometry.
+        mesh_description.update({
+            "nodes": mesh.nodes, "gpus_per_node": mesh.gpus_per_node,
+            "ep_degree": mesh.ep_degree, "expert_dp_degree": mesh.expert_dp_degree,
+            "logical_shape": mesh.shape, "rank_order": mesh.rank_order,
+        })
     return ExecutionPlanPreview({
         "schema": "tierweave.execution_plan",
         "schema_version": _SCHEMA_VERSION,

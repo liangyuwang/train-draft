@@ -28,6 +28,14 @@ from .optim import OptimizerConfig, finish_muon, initial_state, prepare_muon, up
 
 @dataclass(frozen=True)
 class ParameterSpec:
+    """One complete registered parameter with one optimizer owner.
+
+    A block may register multiple parameters with different owners. Ownership
+    and offload move whole units; they do not split a matrix across ranks.
+    The adapter is responsible for registering the intended complete Muon
+    matrix or batch of matrices rather than an unreported external slice.
+    """
+
     key: str
     owner_rank: int = 0
     residency: Residency = Residency.RESIDENT

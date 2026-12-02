@@ -23,7 +23,8 @@ counted once, while each use contributes computation, activations and gradients.
 | CPU/GPU overlap | Dedicated compute, H2D, D2H, communication and optimizer CUDA streams, plus CPU workers |
 | Dependency safety | Device event waits, actual completion before CPU consumers, bounded windows and explicit versions |
 | Distributed safety | Certified cross-rank launch order, independent device communication queues and collectively negotiated serial fallback |
-| Pipeline parallelism | 1F1B, per-block resident/streamed offload, owner updates and P2P compiled into one graph and one executor |
+| Pipeline parallelism | Explicit stage-ordered rank paths, 1F1B, offload, owner updates and P2P compiled into one graph |
+| Parallel contracts | Module participant groups and whole-parameter replica groups supplied independently; legacy mesh conversion |
 | Placement | Profile-driven contiguous stage partitioning under memory constraints, shared-parameter affinity and whole-parameter owner balancing |
 | Profiling | Measured-cost database, resource simulator, host traces and opt-in staging/lock/CUDA transfer-lane timings |
 | Configuration and inspection | Registered controls, declared capabilities, structured candidate validation and immutable plan previews |
@@ -63,6 +64,12 @@ training `ParameterStore` composes it with gradients, owner masters and optimize
 state. The model adapter consumes core block protocols rather than importing a
 training store. Generic graph certification lives in `compiler`; 1F1B scheduling
 and PP/update ordering remain training-specific.
+
+`ParallelTopology` receives a neutral group registry and explicit pipeline paths.
+Adapters declare module participants; parameter records independently declare
+replicas and optimizer owners. `ParallelMesh` remains a compatibility constructor.
+See [parallel contracts](docs/parallel_contracts.md) and the metadata-only
+[module-group example](examples/inspect_module_groups.py).
 
 Use explicit subpackage APIs:
 

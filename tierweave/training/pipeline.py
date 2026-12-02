@@ -11,7 +11,7 @@ from dataclasses import dataclass, field, replace
 import heapq
 from typing import Any, Callable, Mapping, Protocol, Sequence
 
-from ..core.communication import CommunicationCall, P2PMessage, P2PTransfer, ParallelMesh
+from ..core.communication import CommunicationCall, P2PMessage, P2PTransfer, ParallelLayout, as_parallel_topology
 from ..runtime.distributed import Communicator
 from ..core.graph import Lane, Task, TaskContext, TaskGraph
 from ..core.tensors import TensorSpec
@@ -172,15 +172,21 @@ class PipelineGraphBuilder:
 
     One boundary carries one contiguous tensor; encode multi-tensor state with
     an adapter or extend the graph with explicitly described additional payloads.
+    Peers follow explicit pipeline paths, independently of module participation
+    and parameter replica groups. Boundary adapters must agree on tensor layout;
+    this compiler does not infer repartitioning from shapes or group labels.
     """
 
     def __init__(
-        self, mesh: ParallelMesh, rank: int, boundaries: Sequence[TensorSpec],
+        self, mesh: ParallelLayout, rank: int, boundaries: Sequence[TensorSpec],
         communicator: Communicator, *, gradient_boundaries: Sequence[TensorSpec] | None = None,
     ) -> None:
+        mesh = as_parallel_topology(mesh)
         self.mesh = mesh
         self.rank = rank
-        self.replica, self.stage, self.local_rank = mesh.coordinates(rank)
+        self.path_index = mesh.path_index(rank)
+        self.path = mesh.path_for_rank(rank)
+        self.stage = mesh.stage_of(rank)
         self.boundaries = tuple(boundaries)
         self.gradient_boundaries = tuple(gradient_boundaries) if gradient_boundaries is not None else self.boundaries
         if len(self.boundaries) != mesh.pp_degree - 1 or len(self.gradient_boundaries) != len(self.boundaries):
@@ -188,7 +194,11 @@ class PipelineGraphBuilder:
         if any(activation.shape != gradient.shape
                for activation, gradient in zip(self.boundaries, self.gradient_boundaries)):
             raise ValueError("A boundary's activation and gradient shapes must match")
-        if communicator.groups.rank != rank or communicator.groups.mesh != mesh:
+        communication_layout = getattr(communicator.groups, "parallel", None)
+        if communication_layout is None:
+            communication_layout = getattr(communicator.groups, "mesh", None)
+        if (communicator.groups.rank != rank
+                or as_parallel_topology(communication_layout) != mesh):
             raise ValueError("Communicator rank/mesh does not match the pipeline")
         self.communicator = communicator
 
@@ -338,40 +348,39 @@ class PipelineGraphBuilder:
         order = _topological_order(dependencies)
         communication = tuple(key for key in order if key in transfers or key in exchanges)
         transfer_order = {key: index for index, key in enumerate(communication)}
-        groups_per_mesh = self.mesh.expert_dp_degree * self.mesh.ep_degree
+        path_count = self.mesh.pipeline_width
 
-        def ordinal(key: str, replica: int, local_rank: int) -> int:
-            return transfer_order[key] * groups_per_mesh + replica * self.mesh.ep_degree + local_rank
+        def ordinal(key: str, path_index: int) -> int:
+            return transfer_order[key] * path_count + path_index
 
         manifests: dict[int, list[CommunicationCall]] = {rank: [] for rank in range(self.mesh.world_size)}
         for key in communication:
             members = exchanges[key] if key in exchanges else (transfers[key],)
             transfer = members[0]
-            for replica in range(self.mesh.expert_dp_degree):
-                for local_rank in range(self.mesh.ep_degree):
-                    source = self.mesh.rank(replica, transfer.source_stage, local_rank)
-                    destination = self.mesh.rank(replica, transfer.destination_stage, local_rank)
-                    group = self.mesh.group_for_rank("pp", source).name
-                    serial = ordinal(key, replica, local_rank)
-                    if key in exchanges:
-                        forward, backward = members
-                        manifests[source].append(CommunicationCall(
-                            serial, group, "batch_p2p", (), "batch", transfers=(
-                                P2PMessage("send", destination, forward.spec.shape, forward.spec.dtype),
-                                P2PMessage("recv", destination, backward.spec.shape, backward.spec.dtype),
-                            ), communication_queue=group,
-                        ))
-                        manifests[destination].append(CommunicationCall(
-                            serial, group, "batch_p2p", (), "batch", transfers=(
-                                P2PMessage("recv", source, forward.spec.shape, forward.spec.dtype),
-                                P2PMessage("send", source, backward.spec.shape, backward.spec.dtype),
-                            ), communication_queue=group,
-                        ))
-                    else:
-                        manifests[source].append(CommunicationCall(serial, group, "send", transfer.spec.shape,
-                            transfer.spec.dtype, peer=destination, communication_queue=group))
-                        manifests[destination].append(CommunicationCall(serial, group, "recv", transfer.spec.shape,
-                            transfer.spec.dtype, peer=source, communication_queue=group))
+            for path_index, path in enumerate(self.mesh.pipeline_paths):
+                source = path.ranks[transfer.source_stage]
+                destination = path.ranks[transfer.destination_stage]
+                group = path.group
+                serial = ordinal(key, path_index)
+                if key in exchanges:
+                    forward, backward = members
+                    manifests[source].append(CommunicationCall(
+                        serial, group, "batch_p2p", (), "batch", transfers=(
+                            P2PMessage("send", destination, forward.spec.shape, forward.spec.dtype),
+                            P2PMessage("recv", destination, backward.spec.shape, backward.spec.dtype),
+                        ), communication_queue=group,
+                    ))
+                    manifests[destination].append(CommunicationCall(
+                        serial, group, "batch_p2p", (), "batch", transfers=(
+                            P2PMessage("recv", source, forward.spec.shape, forward.spec.dtype),
+                            P2PMessage("send", source, backward.spec.shape, backward.spec.dtype),
+                        ), communication_queue=group,
+                    ))
+                else:
+                    manifests[source].append(CommunicationCall(serial, group, "send", transfer.spec.shape,
+                        transfer.spec.dtype, peer=destination, communication_queue=group))
+                    manifests[destination].append(CommunicationCall(serial, group, "recv", transfer.spec.shape,
+                        transfer.spec.dtype, peer=source, communication_queue=group))
 
         graph = TaskGraph()
         if lowerer is not None:
@@ -412,8 +421,8 @@ class PipelineGraphBuilder:
                     continue
                 peer_stage = (forward.destination_stage if self.stage == forward.source_stage
                               else forward.source_stage)
-                peer = self.mesh.rank(self.replica, peer_stage, self.local_rank)
-                group = self.mesh.group_for_rank("pp", self.rank).name
+                peer = self.path.ranks[peer_stage]
+                group = self.path.group
                 send_transfer = next(member for member in members if member.source_stage == self.stage)
                 receive_transfer = next(member for member in members if member.destination_stage == self.stage)
                 deps = (send_transfer.source_task,)
@@ -439,7 +448,7 @@ class PipelineGraphBuilder:
                     return received
 
                 graph.add(Task(key, Lane.COMM, exchange, deps,
-                               communication_order=ordinal(key, self.replica, self.local_rank),
+                               communication_order=ordinal(key, self.path_index),
                                communication_queue=group))
                 generated_communication.add(key)
                 continue
@@ -449,8 +458,8 @@ class PipelineGraphBuilder:
                     continue
                 sending = self.stage == transfer.source_stage
                 peer_stage = transfer.destination_stage if sending else transfer.source_stage
-                peer = self.mesh.rank(self.replica, peer_stage, self.local_rank)
-                group = self.mesh.group_for_rank("pp", self.rank).name
+                peer = self.path.ranks[peer_stage]
+                group = self.path.group
                 if sending:
                     deps = (transfer.source_task,)
 
@@ -471,7 +480,7 @@ class PipelineGraphBuilder:
 
                     action = receive
                 graph.add(Task(localize(key), Lane.COMM, action, deps,
-                               communication_order=ordinal(key, self.replica, self.local_rank),
+                               communication_order=ordinal(key, self.path_index),
                                communication_queue=group))
                 generated_communication.add(localize(key))
                 continue
@@ -551,7 +560,7 @@ class PipelineGraphBuilder:
         completion_id = f"pipeline.stage{self.stage}.complete"
         if synchronize_step:
             fence_id = f"pipeline.stage{self.stage}.step_fence"
-            fence_order = len(communication) * groups_per_mesh
+            fence_order = len(communication) * path_count
 
             def fence(ctx):
                 torch = ctx.backend.torch

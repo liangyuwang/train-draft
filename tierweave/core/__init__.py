@@ -20,10 +20,15 @@ from .blocks import (
 )
 from .communication import (
     CommunicationCall,
+    GroupRegistry,
     GroupSpec,
     P2PMessage,
     P2PTransfer,
     ParallelMesh,
+    ParallelTopology,
+    ParallelLayout,
+    PipelinePath,
+    as_parallel_topology,
     validate_manifests,
 )
 from .parameters import (
@@ -60,10 +65,15 @@ __all__ = [
     "Invocation",
     "WeightView",
     "CommunicationCall",
+    "GroupRegistry",
     "GroupSpec",
     "P2PMessage",
     "P2PTransfer",
     "ParallelMesh",
+    "ParallelTopology",
+    "ParallelLayout",
+    "PipelinePath",
+    "as_parallel_topology",
     "validate_manifests",
     "ParameterPlacement",
     "TensorSpec",
