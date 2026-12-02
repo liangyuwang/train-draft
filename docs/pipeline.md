@@ -6,7 +6,7 @@ semantics. Generic dependency ordering and rank-graph certification belong to
 `tierweave.compiler`; tensor/mesh contracts belong to `core`, and process
 groups and communication execution belong to `runtime`.
 
-`PipelineGraphBuilder` lowers a synchronous, non-interleaved 1F1B schedule to an
+`PipelineGraphBuilder` lowers a synchronous ordinary or interleaved 1F1B schedule to an
 executable rank-local `TaskGraph`. It handles warmup, steady state, drain,
 activation sends/receives, backward-gradient sends/receives, and a step-version
 fence. It uses the same `Executor`, `TorchBackend`, and `Communicator` as the
@@ -83,6 +83,170 @@ For inspection without execution, `engine.compile_step(...)` returns a
 configuration `certificate`. The `pipeline_plan` retains its PP compilation
 metadata; use `CompiledStep.graph` and `manifest` for the complete reordered
 training step, including offload updates and the version-commit fence.
+
+## Virtual pipeline chunks
+
+Set `PipelineConfig.virtual_chunks=V` to use static interleaved 1F1B. The physical
+`ParallelTopology` and its process groups remain unchanged. Logical stage
+`c * P + p` belongs to physical stage `p` on each PP path, where `P` is physical
+PP degree and `c` is the local chunk index. For `P=4, V=2`, rank-stage 0 owns
+logical stages 0 and 4; the forward boundary 3 → 4 wraps from physical stage 3
+to physical stage 0. A parameter's `stage` now denotes its **logical** stage.
+
+The schedule requires equal positive chunk counts on all ranks, nonempty
+chunks of complete blocks, and `microbatches % P == 0` when `V > 1`. Chunk sizes,
+parameter counts and execution costs may differ. Boundaries can be selected
+automatically from profiles or supplied explicitly. `V=1`
+preserves the existing schedule, task identities and communication manifests,
+including arbitrary positive microbatch counts. `P=1, V>1` is supported with
+local boundary edges and no self-send, but provides no pipeline speedup.
+
+`core.PipelineLayout` is the immutable logical/physical mapping shared by
+planning, engine, PP lowering and joint communication certification. To specify
+boundaries manually, declare each rank's ordered chunk invocation IDs once:
+
+```python
+# Two physical stages, one path, two chunks per rank:
+# forward model order: block0 -> block1 -> block2 -> block3.
+from tierweave.core import PipelineLayout
+
+layout = PipelineLayout(
+    topology,
+    virtual_chunks=2,
+    chunks=(
+        (("block0",), ("block2",)),          # global rank 0
+        (("block1",), ("block3",)),          # global rank 1
+    ),
+)
+pipeline = PipelineConfig(
+    boundaries=(boundary_0_1, boundary_1_2, boundary_2_3),
+    parameters=global_parameter_registry,   # logical stages 0, 1, 2, 3
+    layout=layout,
+)
+# Rank 0 passes invocations [block0, block2]; rank 1 passes [block1, block3].
+# Each rank creates ONE store, engine and executor for all its local chunks.
+storage_layout = plan_bucket_layout(
+    parameter_layout_specs, topology.groups(),
+    rank_stages=layout.rank_stages,
+    bucket_target_bytes=bucket_bytes,
+)
+```
+
+For arbitrary rank ordering or multiple paths, `layout.stages_for_rank(rank)`
+resolves hosted logical stages. Legacy `PipelineConfig(virtual_chunks=..., chunks=...)`
+inputs remain supported and resolve to the same contract and certificate.
+Replica groups must
+belong to the corresponding physical stage; module participation groups retain
+their explicit adapter contracts. Block communication plans list the same
+flattened invocation order as each rank's chunks. Parameter sharing within a
+chunk is supported; using a parameter from another chunk is rejected. Complete
+matrix shapes and unique optimizer owners are unchanged for both Muon and AdamW.
+
+`RankLoweringContext` owns one `begin_step` and the shared dependency state for
+retained-weight lifetime, weight prefetch and gradient transfers. The rank's
+single store owns their buffers and the optimizer window. Activation slots are shared
+across chunks; reuse waits for the former occupant's actual CPU retirement.
+The declared saved-activation bound sums each physical slot's largest possible
+chunk occupant, then adds retained weights once. It is a conservative payload
+bound and excludes boundary buffers, inputs and kernel workspace. Gradient
+receive buffers use a separate shared two-operation window.
+
+The VPP compiler builds one physical-rank compute order and matched transfer
+events before assigning communication ordinals. PP wraparound, adapter calls,
+parameter reductions and publication join the existing global certification
+and serial/concurrent backend policy. Gradient reductions remain chunk-ready;
+publication ordering conservatively waits for all chunks on its replica ranks.
+CPU-offloaded optimizer state is staged only after all local chunks and records
+retire. Local FP32 norm statistics retain their final-gradient dependencies;
+global clipping and one version commit apply to the entire step.
+
+`TrainingDescription(pipeline_layout=layout, stage_costs=costs, ...)` uses the same
+contract for offline preview; legacy `virtual_chunks` and `chunks` remain accepted.
+Low-level `PipelineGraphBuilder(..., layout=layout, stage_costs=costs)` accepts
+`lowerer={logical_stage: lowerer}` or a corresponding `StageCallbacks` mapping.
+Its task maps use `(logical_stage, microbatch)` keys for `V>1`, and retain integer
+microbatch keys for `V=1`. Use `make_interleaved_1f1b_schedule(P, M, V)` to inspect
+`per_rank`, `per_stage`, `max_live_on_rank()` and `activation_slots()` without a
+tensor runtime. Bucket layouts with multiple hosted stages use schema 6; ordinary
+layouts retain their existing schema 5 signatures.
+
+## Automatic chunk boundaries
+
+`planning.partition_virtual_pipeline` chooses contiguous nonempty chunks of
+whole invocations from supplied profiles. It evaluates the full logical F/B
+schedule critical path and checks the combined memory of every physical rank,
+including all of that rank's chunks. Shared-parameter affinity forbids cutting
+between uses of the same parameter. It does not force equal block counts.
+
+```python
+from tierweave.planning import VirtualPipelineConfig, partition_virtual_pipeline
+from tierweave.training import make_interleaved_1f1b_schedule
+
+plan = partition_virtual_pipeline(
+    parameter_profiles, invocation_profiles, topology,
+    VirtualPipelineConfig(
+        rank_memory_bytes=device_budgets,  # global rank -> available device bytes
+        microbatches=8, virtual_chunks=2,
+        bandwidth=measured_bandwidth,
+    ),
+    schedule_factory=make_interleaved_1f1b_schedule,
+)
+pipeline = PipelineConfig(
+    boundaries=selected_boundary_specs,
+    parameters=selected_parameter_registry,
+    layout=plan.layout,
+    stage_costs=plan.stage_costs,
+)
+```
+
+The adapter derives boundary TensorSpecs and parameter replica/owner declarations
+at the chosen `plan.cuts`; these are not inferred from byte counts or group names.
+The same selected layout supplies bucket planning's `rank_stages` and rank-local
+invocation order. Explicit `evaluate_virtual_pipeline(..., cuts=...)` validates
+manual cuts with the same model; `search_virtual_pipeline_plans` compares supplied
+V/window candidates for the same topology and microbatch workload.
+
+`plan.search_complete` reports whether all legal cuts were evaluated. Beyond
+`max_candidates`, the planner uses a work-balanced seed and deterministic samples;
+it does not claim optimality. An unsuccessful incomplete search raises
+`PipelineSearchLimitError`, distinct from infeasibility under an exhaustively
+checked model. Planning occurs before storage allocation and graph certification;
+changing boundaries during a step is not supported.
+
+`stage_costs` are shared per-logical-stage F/B estimates. The VPP communication
+ordering consumes these values; without profiles it retains its F=1/B=2 fallback.
+They participate in the immutable config and cross-rank certificate. Whole block
+task durations remain their own invocation estimates, so stage summaries are not
+added a second time in the functional lowerer.
+
+See [the planning model](planning.md#virtual-pipeline-planning) for budget details
+and explicit limitations. Profiles are caller-supplied; this does not run an
+automatic profiler or claim measured throughput.
+
+VPP reduces pipeline bubbles at the cost of more chunk boundary traffic and
+different activation lifetimes. It does not reduce CPU staging bytes by itself.
+The existing executor admission limit (`max_in_flight`) can introduce additional
+waiting when more chunk tasks share a rank. Its effect must be measured together
+with offload windows and memory budgets; VPP does not silently increase it.
+The static graph tests establish scheduling contracts, not target-device speedup.
+The runnable offload example accepts `--virtual-chunks`; its `--verify` mode
+compares against serial AdamW using FP32 norm and the same clipping epsilon.
+
+For an existing four-GPU single-host environment, this small synthetic example
+exercises PP=4, V=2 (it does not download a model or data):
+
+```bash
+torchrun --standalone --nproc-per-node=4 -m examples.train_pipeline_offload \
+  --device cuda --gpus-per-node 4 --pp 4 --virtual-chunks 2 \
+  --microbatches 8 --global-batch-size 64 --residency mixed --verify
+```
+
+Opt-in two-rank numerical tests cover Gloo and, when available, NCCL, two cached
+steps, mixed retain/recompute and window sizes 1/2:
+
+```bash
+TIERWEAVE_RUN_VPP_TESTS=1 python -m unittest discover -s tests -p test_vpp_runtime.py
+```
 
 ## Stage adapter contract
 
@@ -288,10 +452,11 @@ One rank owns one stage; the mesh's one-GPU nodes are logical for this demo and
 can be on the same physical host. This demonstrates PP independently of the
 offload store. It downloads and installs nothing.
 
-The development machine has no PyTorch/CUDA training environment. Regression
-tests cover graph cycles, matching peer order, buffer-window retirement,
-compile-time lowering contracts, boundary metadata, and a single-stage callback
-run through the standard-library backend. For the current package refactor, only the AST-based
-`python3 scripts/check_structure.py` validation is used; these tests and
-examples have **not** been executed. Numerical equivalence and CUDA overlap
-remain to be validated in the target environment.
+The development machine has no PyTorch/CUDA training environment. The executed
+standard-library regressions cover graph cycles, matching peer order,
+buffer-window retirement, compile-time lowering contracts, boundary metadata,
+automatic chunk planning and complete rank-graph certification. The metadata-only
+example and `python3 scripts/check_structure.py` also run without installing
+dependencies. Optional tensor and distributed tests are skipped locally;
+numerical equivalence and CUDA overlap remain to be validated in the target
+environment.

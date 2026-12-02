@@ -73,7 +73,7 @@ def _accumulation_groups(topology: ResourceTopology, members: Sequence[int]) -> 
 
 def plan_bucket_layout(
     parameters: Sequence[ParameterLayoutSpec], groups: Sequence[GroupSpec], *,
-    rank_stages: Mapping[int, int], bucket_target_bytes: int,
+    rank_stages: Mapping[int, int | Sequence[int]], bucket_target_bytes: int,
     state_memory_limits: Mapping[int, int] | None = None,
     balance_by: str = "state_bytes",
     rank_hosts: Mapping[int, int] | None = None,
@@ -85,6 +85,9 @@ def plan_bucket_layout(
     intact. Every referenced replica group must lie in the declared PP stage;
     group names/kinds carry no implicit dense/expert semantics. Smaller replica
     domains are assigned first and all domains share global-rank load counters.
+    ``rank_stages`` assigns one logical stage or a sequence of logical VPP
+    stages to each physical rank. Chunk boundaries keep parameters and buckets
+    whole; all chunks on a rank share the same owner-memory limits and loads.
 
     Owner limits include FP32 masters and all declared state tensors across CPU
     and device locations; CPU-domain capacity counts only CPU allocations. Allocation
@@ -125,15 +128,28 @@ def plan_bucket_layout(
         raise ValueError("Parameter keys and group names must be unique")
     if not isinstance(rank_stages, Mapping):
         raise TypeError("rank_stages must map global ranks to PP stages")
-    for rank, stage in rank_stages.items():
+    stages_by_rank: dict[int, tuple[int, ...]] = {}
+    for rank, stages in rank_stages.items():
         _integer(rank, "rank")
-        _integer(stage, "stage")
+        if isinstance(stages, int):
+            stages = (stages,)
+        elif isinstance(stages, (str, bytes)) or not isinstance(stages, Sequence):
+            raise TypeError("rank_stages values must be a stage or a sequence of stages")
+        else:
+            stages = tuple(stages)
+        if not stages:
+            raise ValueError("Every rank must host at least one logical PP stage")
+        for stage in stages:
+            _integer(stage, "stage")
+        if len(set(stages)) != len(stages):
+            raise ValueError("A rank's logical PP stages must be unique")
+        stages_by_rank[rank] = stages
     used_groups = {}
     for parameter in parameters:
         group = by_group.get(parameter.group)
         if group is None:
             raise ValueError(f"Unknown replica group for {parameter.key!r}")
-        if any(rank_stages.get(rank) != parameter.stage for rank in group.ranks):
+        if any(parameter.stage not in stages_by_rank.get(rank, ()) for rank in group.ranks):
             raise ValueError(f"Replica group for {parameter.key!r} must stay within its PP stage")
         if parameter.owner_rank is not None and parameter.owner_rank not in group.ranks:
             raise ValueError(f"Owner constraint for {parameter.key!r} is outside its replica group")
@@ -410,6 +426,8 @@ def plan_bucket_layout(
         tuple(used_groups[name] for name in sorted(used_groups)), buckets, shards, tuple(buffers),
         state_bytes, {rank: None if rank in unknown_seconds else seconds[rank] for rank in ranks},
         hosts, tuple(hierarchies), topology,
+        rank_stages=({rank: stages_by_rank[rank] for rank in ranks}
+                     if any(len(stages_by_rank[rank]) > 1 for rank in ranks) else {}),
     )
 
 

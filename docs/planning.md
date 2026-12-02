@@ -17,6 +17,8 @@ the weight storage multiple times.
 `ParameterProfile` records:
 
 - Compute weight and accumulated gradient bytes.
+- Compute-weight storage dtype (`weight_dtype`, default `float32`), used by the
+  virtual planner to budget independent typed transfer-slot families.
 - Persistent CPU optimizer state bytes, including the master weight when used.
 - Measured optimization time and temporary GPU optimizer workspace bytes.
 
@@ -104,6 +106,67 @@ CPU optimizer bytes are reported **before DP owner sharding**. CPU streamed
 weight backing bytes are reported separately. These quantities are not a total
 host-RAM budget: pinned staging pools, inputs, checkpoints and operating-system
 memory need separate limits.
+
+## Virtual pipeline planning
+
+`partition_virtual_pipeline(parameters, invocations, topology, config,
+schedule_factory=...)` chooses contiguous, nonempty chunks for an explicit
+physical topology and virtual chunk count. Pass `VirtualPipelineConfig` and
+`training.make_interleaved_1f1b_schedule`. Every physical rank hosts the same
+number of chunks; invocation counts, byte sizes and service times may differ.
+No parameter is split, and all uses of a shared parameter stay in one chunk.
+
+The result contains a canonical `PipelineLayout`, chunk stop offsets (`cuts`),
+per-stage forward/backward costs, and a memory report for every physical rank.
+Feed `plan.layout` and `plan.stage_costs` into `PipelineConfig`, or into
+`TrainingDescription.pipeline_layout` and `stage_costs` for inspection. Adapters
+still declare actual boundary shapes, parameter replicas and module groups.
+The planner does not infer those contracts from profiles. See the runnable
+[metadata-only example](../examples/inspect_virtual_pipeline.py).
+
+Unlike ordinary stage partitioning, all chunks on one physical GPU share one
+`rank_memory_bytes` limit. Accounting sums their persistent weights, gradients
+and retained caches, then adds shared windows and workspace. Streaming windows
+use the largest local working set **per dtype**, multiplied by
+`streaming_slots`. Retained activations and input buffers use the maximum byte
+size of all occupants of each physical activation slot in the supplied schedule.
+Boundary accounting additionally reserves the receive window and conservatively
+counts possible outbound payloads for the entire step; it can overestimate
+actual peak usage.
+
+Supply endpoint `input_bytes` explicitly. Optimizer scratch is conservatively
+bounded by the sum of local per-parameter workspace profiles per optimizer slot;
+profiles must include padding from the packed bucket's state schema. Targets,
+weight publication buffers, input conversions, allocator fragmentation,
+CUDA/NCCL storage and unprofiled workspace need `fixed_workspace_bytes` or an
+equivalent deduction from the available limit. The memory report is a bound on
+the **declared model**, not proof that an arbitrary runtime configuration fits.
+
+This planner currently models device-resident accumulated gradients and CPU
+authoritative master/optimizer state, with resident or streamed compute weights.
+Those modeling assumptions are narrower than the runtime's placement options.
+Profiles describe a representative path after module-level partitioning and are
+repeated across PP paths; use conservative bounds when paths differ. CPU state
+bytes are reported before replica-owner sharding. The planner neither selects
+EP/TP mappings nor changes parameter ownership.
+
+Selection minimizes the full forward/backward schedule's estimated critical
+path, with declared H2D/PP costs and overlap fractions. It excludes DP reduction,
+the optimizer tail, resource-admission delays and shared hardware contention.
+Retained-cache loading is amortized across microbatches. Missing bandwidth for
+nonzero traffic is rejected. Supplied `stage_costs` also guide the deterministic
+communication ordering; manually constructed layouts without costs retain the
+unit-forward/double-backward heuristic.
+
+Small spaces are exhaustively evaluated. Above `max_candidates`, the planner
+uses a work-balanced seed and bounded deterministic sampling. Check
+`search_complete`, `evaluated_candidates`, and `total_partitions`: an incomplete
+search does not establish the best partition or prove infeasibility.
+`PipelineSearchLimitError` distinguishes an unsuccessful bounded search from
+`InfeasiblePlacementError`. `evaluate_virtual_pipeline(..., cuts=...)` validates
+manual boundaries using the same model. `search_virtual_pipeline_plans` compares
+explicit V/config candidates on the same topology and microbatch workload.
+There is no automatic profiling, experiment loop or repartition during a step.
 
 ## Communication cost model
 

@@ -14,6 +14,10 @@ from .placement import (
     search_pipeline_plans,
 )
 from .buckets import plan_bucket_layout
+from .virtual_pipeline import (
+    PipelineRankMemory, PipelineSearchLimitError, VirtualPipelineConfig, VirtualPipelinePlan,
+    evaluate_virtual_pipeline, partition_virtual_pipeline, search_virtual_pipeline_plans,
+)
 
 __all__ = [
     "BandwidthProfile",
@@ -28,4 +32,11 @@ __all__ = [
     "partition_pipeline",
     "search_pipeline_plans",
     "plan_bucket_layout",
+    "PipelineRankMemory",
+    "PipelineSearchLimitError",
+    "VirtualPipelineConfig",
+    "VirtualPipelinePlan",
+    "evaluate_virtual_pipeline",
+    "partition_virtual_pipeline",
+    "search_virtual_pipeline_plans",
 ]

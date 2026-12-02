@@ -399,7 +399,12 @@ class BucketHierarchy:
 
 @dataclass(frozen=True)
 class BucketLayoutPlan:
-    """Complete immutable ownership and allocation manifest for every rank."""
+    """Complete immutable ownership and allocation manifest for every rank.
+
+    VPP layouts explicitly declare the logical stages hosted by each physical
+    replica rank. An omitted mapping retains the single-stage-per-rank contract.
+    All persistent-storage accounting always aggregates by physical rank.
+    """
 
     parameters: tuple[ParameterLayoutSpec, ...]
     groups: tuple[GroupSpec, ...]
@@ -411,6 +416,7 @@ class BucketLayoutPlan:
     rank_hosts: Mapping[int, int] = field(default_factory=dict)
     hierarchies: tuple[BucketHierarchy, ...] = ()
     topology: ResourceTopology | None = None
+    rank_stages: Mapping[int, tuple[int, ...]] = field(default_factory=dict)
     _region_index: Mapping[tuple[str, str, str | None], tuple[PersistentBufferSpec, ParameterRegion]] = field(
         init=False, repr=False, compare=False)
     _bucket_index: Mapping[str, BucketLayout] = field(init=False, repr=False, compare=False)
@@ -433,13 +439,32 @@ class BucketLayoutPlan:
             raise ValueError("Bucket ids must be unique")
         if len(set(self.parameter_order)) != len(self.parameter_order) or set(self.parameter_order) != set(parameters):
             raise ValueError("Buckets must partition the complete parameter registry")
+        if not isinstance(self.rank_stages, Mapping):
+            raise TypeError("rank_stages must map physical ranks to hosted logical stages")
+        hosted_stages: dict[int, tuple[int, ...]] = {}
+        for rank, values in self.rank_stages.items():
+            _integer(rank, "stage rank")
+            stages = _tuple(values, "hosted stages")
+            if not stages:
+                raise ValueError("Every rank must host at least one logical PP stage")
+            for stage in stages:
+                _integer(stage, "logical stage")
+            if len(set(stages)) != len(stages):
+                raise ValueError("A rank's logical PP stages must be unique")
+            hosted_stages[rank] = tuple(sorted(stages))
+        if hosted_stages and set(hosted_stages) != {rank for group in self.groups for rank in group.ranks}:
+            raise ValueError("Hosted stages must cover exactly the declared replica-group ranks")
+        object.__setattr__(self, "rank_stages", MappingProxyType(hosted_stages))
         owners: dict[str, int] = {}
         stages_by_rank: dict[int, int] = {}
         for bucket in self.buckets:
             if bucket.group not in groups or bucket.owner_rank not in groups[bucket.group].ranks:
                 raise ValueError("Bucket owner must belong to its declared replica group")
             for rank in groups[bucket.group].ranks:
-                if stages_by_rank.setdefault(rank, bucket.stage) != bucket.stage:
+                if hosted_stages:
+                    if bucket.stage not in hosted_stages[rank]:
+                        raise ValueError("Bucket's logical PP stage is not hosted by a replica rank")
+                elif stages_by_rank.setdefault(rank, bucket.stage) != bucket.stage:
                     raise ValueError("A replica rank cannot span multiple PP stages")
             for region in bucket.regions:
                 spec = parameters[region.key]
@@ -754,7 +779,10 @@ class BucketLayoutPlan:
         except ValueError:
             by_host = None
         return {
-            "schema_version": 5, "kind": "tierweave.bucket_layout", "offset_unit": "elements",
+            "schema_version": 6 if self.rank_stages else 5,
+            "kind": "tierweave.bucket_layout", "offset_unit": "elements",
+            **({"rank_stages": {str(rank): list(stages) for rank, stages in sorted(self.rank_stages.items())}}
+               if self.rank_stages else {}),
             "parameters": [{"key": item.key, "shape": list(item.shape), "stage": item.stage,
                             "group": item.group, "dtype": item.dtype, "residency": item.residency,
                             "state_names": list(item.state_names), "owner_rank": item.owner_rank,

@@ -16,6 +16,7 @@ tierweave/
     topology.py            Physical placement, CPU memory domains and transfer-path metadata
     parameters.py          ParameterPlacement registry metadata
     layout.py              Immutable buckets, optimizer shards and arena regions
+    pipeline_layout.py     Immutable logical chunks and physical-rank mapping
     schedules.py           Schedule-view protocols
   runtime/
     executor.py            Incremental ready queues, traces and ThreadBackend
@@ -42,10 +43,12 @@ tierweave/
     buffers.py             Shared pure transfer-slot sizing for runtime/preview
     topology.py            Declared path/access envelopes for existing task admission
     optim.py               Functional Muon and AdamW update kernels
-    lowering.py            Block/offload graph construction and retirement
+    lowering.py            Rank-owned windows/cache and per-chunk block lowering
     updates.py             Reduction, owner update and publication tasks
-    schedules.py           Synchronous 1F1B policy
-    pipeline.py            Stage lowering and matched PP transfers
+    schedules.py           Ordinary/interleaved synchronous 1F1B policy
+    pipeline_common.py     Shared PP contracts and dependency/retirement helpers
+    pipeline.py            Stage lowering and ordinary matched PP transfers
+    vpp_pipeline.py        Interleaved chunk/rank projection and bounded PP slots
     joint_schedule.py      Combined PP/reduction/publication ordering
     options.py             Launch/offload schemas, effects and shared validation
     capabilities.py        Training implementation conditions and limitations
@@ -53,6 +56,7 @@ tierweave/
     configuration.py       Candidate validation with training-plan context
   planning/
     placement.py           Profile-driven placement and owner assignment
+    virtual_pipeline.py    Profile-driven chunks with shared physical-rank budgets
     buckets.py             Bucket-first ownership and persistent arena planning
   profiling/
     database.py            Measured cost database and graph estimates
@@ -111,6 +115,16 @@ it does not infer training policy or perform runtime measurements.
 `training.make_1f1b_schedule` for the implemented training policy, so the planner
 does not import training. Its current costs and activation accounting still
 describe forward/backward training workloads.
+
+VPP follows the same separation. `core.PipelineLayout` owns the immutable
+logical-to-physical mapping and invocation registry. The virtual planner accepts
+the core `VirtualPipelineScheduleView` returned by
+`training.make_interleaved_1f1b_schedule`; it evaluates boundaries without
+importing training or allocating tensors. `training` consumes the resulting
+layout and stage costs. Its `RankLoweringContext` owns shared prefetch/gradient
+windows, retained caches and retirement state; chunk lowerers own only their
+local invocation records. Neither placement nor chunk lowering creates another
+physical communicator topology or parameter store.
 
 ## Actual weight and training-state composition
 

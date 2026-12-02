@@ -27,6 +27,7 @@ from .schedules import (
     PipelineOperation,
     PipelineSchedule,
     make_1f1b_schedule,
+    make_interleaved_1f1b_schedule,
 )
 from .updates import (
     UpdateGraphBuilder,
@@ -73,6 +74,7 @@ __all__ = [
     "PipelineOperation",
     "PipelineSchedule",
     "make_1f1b_schedule",
+    "make_interleaved_1f1b_schedule",
     "UpdateGraphBuilder",
     "UpdateGraphPlan",
     "JointCommunicationPlan",
