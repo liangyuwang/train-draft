@@ -52,7 +52,7 @@ class CpuUpdateGraphTests(unittest.TestCase):
         self.assertEqual(graph.tasks["step0/reduce/cpu"].lane, Lane.CPU_COMM)
         self.assertEqual(graph.tasks["step0/optimizer/cpu/cpu_prepare"].lane, Lane.CPU)
         self.assertNotIn("step0/device_statistics_host", graph.tasks)
-        self.assertFalse(any("/muon_" in task for task in graph.tasks))
+        self.assertFalse(any("/transform_" in task for task in graph.tasks))
         self.assertFalse(any(task.lane in {Lane.H2D, Lane.D2H, Lane.OPTIMIZER}
                              for task in graph.tasks.values()))
 
@@ -120,11 +120,11 @@ class CpuUpdateGraphTests(unittest.TestCase):
 
     def test_muon_transfer_slots_retire_before_commit_and_old_reader_gates_apply(self):
         graph, _ = update_graph(optimizer="muon")
-        self.assertEqual(graph.tasks["step0/optimizer/cpu/muon_load"].lane, Lane.H2D)
-        self.assertEqual(graph.tasks["step0/optimizer/cpu/muon_compute"].lane, Lane.OPTIMIZER)
-        self.assertEqual(graph.tasks["step0/optimizer/cpu/muon_copy"].lane, Lane.D2H)
+        self.assertEqual(graph.tasks["step0/optimizer/cpu/transform_load"].lane, Lane.H2D)
+        self.assertEqual(graph.tasks["step0/optimizer/cpu/transform_compute"].lane, Lane.OPTIMIZER)
+        self.assertEqual(graph.tasks["step0/optimizer/cpu/transform_copy"].lane, Lane.D2H)
         apply = graph.tasks["step0/optimizer/cpu/cpu_apply"]
-        self.assertIn("step0/optimizer/cpu/muon_retire", apply.dependencies)
+        self.assertIn("step0/optimizer/cpu/transform_retire", apply.dependencies)
         self.assertIn("reader/cpu", apply.dependencies)
 
     def test_singleton_preview_accepts_legacy_cpu_gradient_without_group_setup(self):

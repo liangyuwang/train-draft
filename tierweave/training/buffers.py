@@ -4,13 +4,14 @@ from __future__ import annotations
 from typing import Mapping, Sequence
 
 from ..core.layout import BucketLayout
+from ..core.optimizer import OptimizerPlan
 
 
 # Optimizer scratch is scoped to completed transfer leases, not the lifetime
 # of the engine. Authoritative device-resident master/state is separate.
 TEMPORARY_DEVICE_SLOT_GROUPS = frozenset({
     "optimizer_in", "optimizer_out", "component_in", "component_out",
-    "cpu_muon_in", "cpu_muon_out",
+    "optimizer_transform_in", "optimizer_transform_out",
 })
 
 
@@ -19,6 +20,7 @@ def buffer_slot_layouts(
     buckets: Sequence[BucketLayout], rank: int, prefetch_depth: int, optimizer_window: int,
     invocation_keys: Sequence[Sequence[str]] = (), *, retained_keys: Sequence[str] = (),
     gradient_residencies: Mapping[str, str] | None = None, grad_transfer_window: int = 2,
+    optimizer_plans: Mapping[str, OptimizerPlan] | None = None,
 ) -> tuple[dict[str, tuple[dict[str, int], int]], dict[str, tuple[dict[str, int], int]]]:
     """Parameter values are (numel, compute dtype, residency, owner state names).
 
@@ -33,6 +35,9 @@ def buffer_slot_layouts(
     Gradient receives reserve each produced compute dtype plus FP32, without a
     GPU casting/packing buffer. An adapter may produce FP32 weight gradients
     even when its compute weights are low precision.
+    CPU-gradient owners with CPU master/state require explicit optimizer plans.
+    A declared state-free transform tail reserves only its actual input/output
+    payloads; state field names never select a computation or device transfer.
     """
     for count in (prefetch_depth, optimizer_window, grad_transfer_window):
         if isinstance(count, bool) or not isinstance(count, int) or count < 1:
@@ -56,6 +61,13 @@ def buffer_slot_layouts(
         raise ValueError("Gradient residencies must map local keys to device or cpu")
     if any(gradient_residencies.get(key, "device") != value for key, value in planned_gradients.items()):
         raise ValueError("Gradient transfer placement differs from its bucket layout")
+    if optimizer_plans is not None and not isinstance(optimizer_plans, Mapping):
+        raise TypeError("optimizer_plans must map parameter keys to OptimizerPlan values")
+    optimizer_plans = {} if optimizer_plans is None else optimizer_plans
+    if set(optimizer_plans) - parameters.keys():
+        raise ValueError("Optimizer plans reference unknown local parameters")
+    if any(not isinstance(plan, OptimizerPlan) for plan in optimizer_plans.values()):
+        raise TypeError("optimizer_plans must contain OptimizerPlan values")
     gradient_receives: dict[str, int] = {}
     weights: dict[str, int] = {}
     for keys in calls:
@@ -72,7 +84,9 @@ def buffer_slot_layouts(
             weights[dtype] = max(weights.get(dtype, 0), numel)
         for dtype, numel in gradient_sizes.items():
             gradient_receives[dtype] = max(gradient_receives.get(dtype, 0), numel)
-    opt_in = opt_out = cpu_muon = 0
+    opt_in = opt_out = 0
+    transform_in: dict[str, int] = {}
+    transform_out: dict[str, int] = {}
     component_in: dict[str, int] = {}
     component_host_out: dict[str, int] = {}
     component_device_out: dict[str, int] = {}
@@ -102,8 +116,25 @@ def buffer_slot_layouts(
                     component_device_out[dtype] = max(component_device_out.get(dtype, 0), numel)
                 continue
             if cpu_gradient:
-                if "momentum" in names:
-                    cpu_muon = max(cpu_muon, bucket.numel)
+                incoming, outgoing = {}, {}
+                shapes = {region.key: region.shape for region in bucket.regions}
+                for key in bucket.keys:
+                    if key not in optimizer_plans:
+                        raise ValueError(f"CPU optimizer transfer planning requires an explicit plan for {key}")
+                    plan = optimizer_plans[key]
+                    if set(plan.state_names) != set(parameters[key][3]):
+                        raise ValueError(f"Optimizer plan state schema differs from local metadata: {key}")
+                    if plan.parameter_shape != shapes[key]:
+                        raise ValueError(f"Optimizer plan parameter shape differs from its bucket region: {key}")
+                    if plan.has_cpu_transform:
+                        numel = parameters[key][0]
+                        source, destination = plan.transform_input_dtype, plan.transform_output_dtype
+                        incoming[source] = incoming.get(source, 0) + numel
+                        outgoing[destination] = outgoing.get(destination, 0) + numel
+                for dtype, numel in incoming.items():
+                    transform_in[dtype] = max(transform_in.get(dtype, 0), numel)
+                for dtype, numel in outgoing.items():
+                    transform_out[dtype] = max(transform_out.get(dtype, 0), numel)
             else:
                 opt_in = max(opt_in, bucket.numel * len(names))
                 opt_out = max(opt_out, bucket.numel * (len(names) + 1))
@@ -124,11 +155,11 @@ def buffer_slot_layouts(
         device["component_in"] = (component_in, optimizer_window)
         host["component_out"] = (component_host_out, optimizer_window)
         device["component_out"] = (component_device_out, optimizer_window)
-    if cpu_muon:
-        host["cpu_muon_in"] = ({"float32": cpu_muon, "bfloat16": cpu_muon}, optimizer_window)
-        host["cpu_muon_out"] = ({"float32": cpu_muon}, optimizer_window)
-        device["cpu_muon_in"] = host["cpu_muon_in"]
-        device["cpu_muon_out"] = host["cpu_muon_out"]
+    if transform_in:
+        host["optimizer_transform_in"] = (transform_in, optimizer_window)
+        host["optimizer_transform_out"] = (transform_out, optimizer_window)
+        device["optimizer_transform_in"] = host["optimizer_transform_in"]
+        device["optimizer_transform_out"] = host["optimizer_transform_out"]
     if gradient_receives:
         host["gradients"] = (gradient_receives, grad_transfer_window)
     return host, device

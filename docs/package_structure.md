@@ -17,6 +17,7 @@ tierweave/
     parameters.py          ParameterPlacement registry metadata
     layout.py              Immutable buckets, optimizer shards and arena regions
     pipeline_layout.py     Immutable logical chunks and physical-rank mapping
+    optimizer.py           Optimizer state, phase and execution-plan contracts
     schedules.py           Schedule-view protocols
   runtime/
     executor.py            Incremental ready queues, traces and ThreadBackend
@@ -45,7 +46,8 @@ tierweave/
     offload.py             Init-time block component placement resolution
     buffers.py             Shared pure transfer-slot sizing for runtime/preview
     topology.py            Declared path/access envelopes for existing task admission
-    optim.py               Functional Muon and AdamW update kernels
+    optim.py               Compatible functional optimizer entry points
+    optimizers/            Common lifecycle, registry and AdamW/Muon phase math
     lowering.py            Rank-owned windows/cache and per-chunk block lowering
     updates.py             Reduction, owner update and publication tasks
     schedules.py           Ordinary/interleaved synchronous 1F1B policy

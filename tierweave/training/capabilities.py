@@ -91,6 +91,19 @@ _CAPABILITIES = CapabilityCatalog((
         evidence=_tests("tests/test_cpu_hierarchy.py") + _tests("tests/test_cpu_updates.py"),
     ),
     CapabilitySpec(
+        "training.optimizer_algorithms", "implemented",
+        "Registered optimizers compose declared elementwise, reduction and matrix phases over a shared lifecycle.",
+        conditions=("Every participant registers the same versioned implementation before setup.",
+                    "Whole-parameter state, shape, precision and supported execution devices match the plan.",
+                    "A CPU-offload continuation must be explicitly declared and state-free."),
+        limitations=("State fields and phase payloads retain the complete parameter shape; state is FP32.",
+                     "Phases cannot hide collectives, mutate authoritative inputs or couple different parameters.",
+                     "Kernel workspace can be unknown and still requires profiles or a reserve.",
+                     "Declarations do not prove device arithmetic or fused-kernel performance."),
+        evidence=(_tests("tests/test_optimizer_protocol.py") + _tests("tests/test_optimizer_precision.py")
+                  + _tests("tests/test_optimizer_transfer_plans.py") + _tests("tests/test_optimizer_store_extension.py")),
+    ),
+    CapabilitySpec(
         "planning.resource_topology", "implemented",
         "Logical ranks, coherent domains, accumulation partitions and CPU allocation targets have independent contracts.",
         conditions=("CPU sharing requires a backend implementing coherent allocations for the declared domain.",

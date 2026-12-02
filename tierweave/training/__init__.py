@@ -13,7 +13,12 @@ from .state import (
     ParameterStore,
 )
 from .optim import (
+    Optimizer,
+    AdamWOptimizer,
+    MuonOptimizer,
     OptimizerConfig,
+    get_optimizer,
+    register_optimizer,
 )
 from .pipeline import (
     PipelineGraphBuilder,
@@ -65,6 +70,11 @@ __all__ = [
     "ParameterSpec",
     "ParameterStore",
     "OptimizerConfig",
+    "Optimizer",
+    "AdamWOptimizer",
+    "MuonOptimizer",
+    "get_optimizer",
+    "register_optimizer",
     "PipelineGraphBuilder",
     "PipelineGraphPlan",
     "StageCallbacks",

@@ -7,6 +7,14 @@ in `tierweave.core.precision`; the layout, store, optimizer and preview share
 these definitions. Precision changes require store recreation and coordinated
 engine rebuilding, not mutation of a running engine.
 
+Optimizer precision records also contain the versioned recipe, semantic phase
+sequence, payload dtypes and optional CPU-offload boundary. These declarations
+come from the registered optimizer, independently of model-adapter internals.
+The legacy `muon_orthogonal_dtype` override is handled by the Muon implementation.
+Explicit resolved records produced before phase metadata was introduced must be
+resolved again before execution; global certified records are never silently
+rewritten. See [optimizer contracts](optimizers.md).
+
 ## Configure before allocation
 
 `BlockConfig` combines placement, a `PrecisionPolicy`, and an optional adapter
