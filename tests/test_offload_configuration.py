@@ -171,7 +171,7 @@ class OffloadConfigurationTests(unittest.TestCase):
         self.assertFalse(result.valid)
         self.assertEqual([(issue.option, issue.code) for issue in result.errors],
                          [("offload.weight", "unknown_option")])
-        with patch("tierweave.training.configuration.compile_training_preview",
+        with patch('tierweave.training.inspection.configuration.compile_training_preview',
                    side_effect=AssertionError("An unapplied placement option must not compile a preview")):
             validation = validate_training_candidate(candidate)
         self.assertEqual(validation.status, "invalid")

@@ -16,10 +16,10 @@ from tierweave.core import (
     TensorSpec,
     validate_manifests,
 )
-from tierweave.training.parameter_contracts import ParameterPlacement
-from tierweave.training.pipeline import PipelineGraphBuilder, StageCallbacks, _topological_order
-from tierweave.training.joint_schedule import plan_joint_communication
-from tierweave.training.schedules import Phase, make_1f1b_schedule, make_interleaved_1f1b_schedule
+from tierweave.training.state.ownership import ParameterPlacement
+from tierweave.training.pipeline.builder import PipelineGraphBuilder, StageCallbacks, _topological_order
+from tierweave.training.compilation.joint import plan_joint_communication
+from tierweave.training.pipeline.schedules import Phase, make_1f1b_schedule, make_interleaved_1f1b_schedule
 
 
 def build(layout, rank, microbatches, chunks, *, lowerers=None, fence=True, costs=()):

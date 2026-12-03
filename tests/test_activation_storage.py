@@ -2,11 +2,11 @@
 import importlib.util
 import unittest
 
-from tierweave.training.layout import BucketLayout
+from tierweave.training.state.layout import BucketLayout
 from tierweave.core import ParameterRegion, TaskContext
 from tierweave.runtime import Residency
 from tierweave.training import OptimizerConfig, ParameterSpec, ParameterStore
-from tierweave.training.buffers import buffer_slot_bytes, buffer_slot_layouts
+from tierweave.training.state.buffers import buffer_slot_bytes, buffer_slot_layouts
 
 
 class RetainedBufferLayoutTests(unittest.TestCase):

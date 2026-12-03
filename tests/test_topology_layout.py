@@ -2,7 +2,7 @@
 from dataclasses import replace
 import unittest
 
-from tierweave.training.layout import BucketHierarchy, ParameterLayoutSpec
+from tierweave.training.state.layout import BucketHierarchy, ParameterLayoutSpec
 from tierweave.core import GroupSpec
 from tierweave.core.topology import MemoryDomain, ResourceTopology, TopologyLink
 from tierweave.training.planning.profiles import InfeasiblePlacementError

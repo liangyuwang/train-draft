@@ -14,7 +14,7 @@ from typing import Any, Callable
 from ...core.communication import GroupSpec
 from ...core.graph import Lane, TaskContext
 from ...runtime.fused import FusedImplementation
-from ..block_contracts import Invocation
+from .contracts import Invocation
 from .functional import FunctionalBlock
 from .parallel import _ParallelFunctionalBlock, _UNDECLARED, _make_parallel_invocation_factory
 

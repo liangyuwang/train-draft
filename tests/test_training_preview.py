@@ -6,16 +6,13 @@ import unittest
 from unittest.mock import patch
 
 from tierweave.core.communication import ParallelMesh
-from tierweave.training.parameter_contracts import ParameterPlacement
+from tierweave.training.state.ownership import ParameterPlacement
 from tierweave.core.tensors import TensorSpec
 from tierweave.runtime.distributed import ProcessGroups
 from tierweave.runtime.weights import Residency
-from tierweave.training.engine import EngineConfig, TrainingEngine
+from tierweave.training.engine.engine import EngineConfig, TrainingEngine
 from tierweave.training.optimizers import OptimizerConfig
-from tierweave.training.preview import (
-    InvocationDescription, ParameterDescription, RankDescription, TrainingDescription,
-    compile_training_preview,
-)
+from tierweave.training.inspection.preview import InvocationDescription, ParameterDescription, RankDescription, TrainingDescription, compile_training_preview
 
 
 def description(stages=2, *, replicas=2, microbatches=3, device_type="cuda"):
@@ -44,7 +41,7 @@ def description(stages=2, *, replicas=2, microbatches=3, device_type="cuda"):
 class TrainingPreviewTests(unittest.TestCase):
     def test_coalescing_preview_exposes_candidates_and_joint_pp_rewrite_certifies(self):
         from tierweave.compiler import describe_rank_graph, validate_joint_graphs
-        from tierweave.training.coalescing import agreed_batches, apply_batches
+        from tierweave.training.engine.coalescing import agreed_batches, apply_batches
 
         model = description()
         original = TrainingEngine.compile_step

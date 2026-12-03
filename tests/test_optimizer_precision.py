@@ -2,11 +2,11 @@
 from dataclasses import replace
 import unittest
 
-from tierweave.training.optimizer_contracts import OptimizerPhaseSpec, OptimizerStateSpec
+from tierweave.training.optimizers.contracts import OptimizerPhaseSpec, OptimizerStateSpec
 from tierweave.training import EngineConfig, TrainingEngine, compile_training_preview
 from tierweave.training.optimizers import Optimizer, OptimizerConfig, register_optimizer
-from tierweave.training.precision import resolve_parameter_precision
-from tierweave.training.state import ParameterSpec
+from tierweave.training.policy.precision import resolve_parameter_precision
+from tierweave.training.state.store import ParameterSpec
 
 from test_block_precision_preview import cpu_gradient_description
 from test_training_plan_cache import metadata_engine

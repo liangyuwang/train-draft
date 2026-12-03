@@ -5,10 +5,10 @@ from types import SimpleNamespace
 import unittest
 import warnings
 
-from tierweave.training.block_contracts import Invocation
-from tierweave.training.layout import ParameterLayoutSpec
+from tierweave.training.adapters.contracts import Invocation
+from tierweave.training.state.layout import ParameterLayoutSpec
 from tierweave.core.precision import AdapterComputePrecision, AdapterPhasePrecision
-from tierweave.training.precision_contracts import AdapterPrecisionProfile
+from tierweave.training.policy.contracts import AdapterPrecisionProfile
 from tierweave.runtime import Residency
 from tierweave.training import (
     BlockConfig, OffloadPolicy, OptimizerConfig, ParameterSpec, PrecisionPolicy,

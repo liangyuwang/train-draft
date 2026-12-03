@@ -6,12 +6,12 @@ import unittest
 from unittest.mock import Mock, patch
 import weakref
 
-from tierweave.training.block_contracts import Invocation
+from tierweave.training.adapters.contracts import Invocation
 from tierweave.core import Lane, Task, TaskContext, TaskGraph
 from tierweave.runtime import Residency
 from tierweave.training import ParameterSpec, UpdateGraphBuilder
-from tierweave.training.lowering import FunctionalStageLowerer
-from tierweave.training.step_bindings import StepBindings, bind_step_graph
+from tierweave.training.compilation.blocks import FunctionalStageLowerer
+from tierweave.training.compilation.bindings import StepBindings, bind_step_graph
 
 
 class Payload:

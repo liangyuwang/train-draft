@@ -14,7 +14,7 @@ from ...core.fused import FusedOpContract
 from ...core.graph import Lane, TaskContext
 from ...runtime.fused import FusedImplementation
 from ...modeling.gpt.components.registry import get_component_binding
-from ..block_contracts import BlockCommunication, GradientSink, Invocation
+from .contracts import BlockCommunication, GradientSink, Invocation
 from .functional import ForwardRecord, FunctionalBlock
 
 

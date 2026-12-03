@@ -12,14 +12,9 @@ from tierweave.core import (
     GroupSpec,
     ParallelMesh,
 )
-from tierweave.training.precision_contracts import (
-    AdapterPrecisionProfile,
-    ParameterPrecision,
-    PrecisionPolicy,
-    ResolvedBlockPrecision,
-)
-from tierweave.training.block_contracts import BlockCommunication, BlockPlan, Invocation
-from tierweave.training.joint_schedule import normalize_block_plans
+from tierweave.training.policy.contracts import AdapterPrecisionProfile, ParameterPrecision, PrecisionPolicy, ResolvedBlockPrecision
+from tierweave.training.adapters.contracts import BlockCommunication, BlockPlan, Invocation
+from tierweave.training.compilation.joint import normalize_block_plans
 
 
 def parameter(key="weight", **changes):

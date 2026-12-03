@@ -70,7 +70,7 @@ class LayerBoundaryTests(unittest.TestCase):
             sys.meta_path.insert(0, ForbiddenImports())
             from tierweave.training import make_1f1b_schedule
             from tierweave.training.adapters import FunctionalBlock, gpt_invocations
-            from tierweave.training.block_contracts import Invocation
+            from tierweave.training.adapters.contracts import Invocation
             from tierweave.training.planning import plan_bucket_layout, partition_pipeline
 
             schedule = make_1f1b_schedule(2, 4)

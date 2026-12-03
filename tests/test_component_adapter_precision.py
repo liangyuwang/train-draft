@@ -11,9 +11,9 @@ from tierweave.modeling.gpt.components.contracts import ComponentCommunication, 
 from tierweave.modeling.gpt.components.registry import ComponentInfo, bind_component_contract
 from tierweave.training.adapters.functional import FunctionalBlock
 from tierweave.training.adapters.parallel import make_parallel_invocation_factory
-from tierweave.training.block_contracts import Invocation
-from tierweave.training.precision import resolve_invocation_precision
-from tierweave.training.state import ParameterSpec
+from tierweave.training.adapters.contracts import Invocation
+from tierweave.training.policy.precision import resolve_invocation_precision
+from tierweave.training.state.store import ParameterSpec
 
 
 def recipe(dtype="float32", *, name=None, modes=("training",), communication=(), token_dtype=None):

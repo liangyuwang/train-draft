@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from examples.inspect_module_groups import module_description
 from tierweave.compiler import describe_execution_plan
-from tierweave.training.block_contracts import BlockCommunication
+from tierweave.training.adapters.contracts import BlockCommunication
 from tierweave.core import (
     FusedOpContract,
     GroupRegistry,
@@ -19,7 +19,7 @@ from tierweave.core import (
     TaskGraph,
 )
 from tierweave.runtime import ProcessGroups
-from tierweave.training.preview import compile_training_preview
+from tierweave.training.inspection.preview import compile_training_preview
 from test_training_preview import description
 
 

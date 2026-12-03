@@ -2,10 +2,12 @@
 
 TierWeave uses one Python namespace and one distribution. Shared execution
 mechanisms are independent of training contracts, state and scheduling. The
-training adapters and profile-driven planners belong to `training`. Imports use
-the owning package directly; development-stage API moves do not retain old-path facades. The structure below contains existing
-modules only. Modeling now includes a reference GPT; inference and RL remain
-unimplemented.
+training adapters and profile-driven planners belong to `training`. Internal
+imports use the owning leaf module. The public `tierweave.training` exports,
+the `engine`/`state`/`pipeline` package entries and the small `training.contracts`
+record facade remain available; other former flat module paths have moved to
+their functional packages. The structure below contains existing modules only.
+Modeling includes a reference GPT; inference and RL remain unimplemented.
 
 [Future inference and KV cache ownership](inference_design.md) records the planned
 boundary: modeling owns cache computation and cross-layer state semantics,
@@ -64,48 +66,18 @@ tierweave/
         head/
           linear.py        Untied vocabulary projection
   training/
-    block_contracts.py     Forward/backward blocks, saved state and gradient sinks
-    parameter_contracts.py Complete units, parameter replicas and optimizer subgroup owners
-    optimizer_contracts.py Optimizer state, phase and execution-plan contracts
-    schedule_contracts.py  Training schedule views and forward/backward costs
-    precision_contracts.py Training precision policies, profiles and resolved records
-    layout.py              Buckets, state copies, CPU routes and ownership validation
-    adapters/
-      functional.py        Functional/recomputing PyTorch training adapter
-      component.py         Explicit component bindings to validated training precision profiles
-      gpt.py               GPT execution-block partition and parameter mapping
-      parallel.py          Context-aware native module protocols and completion registrations
-      transformer_engine.py TE stream completion and failure cleanup
-      deep_ep.py           DeepEP buffer lifetime, completion and failure cleanup
-      flash_comm.py        FlashComm context lifetime and completion binding
-    planning/
-      profiles.py          Parameter, invocation and bandwidth training profiles
-      cost_model.py        Typed segment summaries and training cost accounting
-      placement.py         Profile-driven stage placement and owner assignment
-      virtual_pipeline.py  Chunks with shared physical-rank budgets
-      buckets.py           Complete-unit sharding scope, owner assignment and arena planning
-    engine.py              Training phases, template cache and orchestration
-    contracts.py           Configuration and step input/result records
-    step_compilation.py    Explicit compile request to combined training graph
-    coalescing.py          DP tensor bindings and collective batch agreement
-    validation.py          Pure registry, chunk, boundary and bucket checks
-    step_bindings.py       Per-execution inputs/version for unbound templates
-    state.py               Gradients, accumulation epochs, owner state and training checkpoints
-    offload.py             Component placement policy; precision is configured separately
-    buffers.py             Shared pure transfer-slot sizing for runtime/preview
-    topology.py            Declared path/access envelopes for existing task admission
-    optimizers/            Common lifecycle, registry and AdamW/Muon phase math
-    lowering.py            Rank-owned windows/cache and per-chunk block lowering
-    updates.py             Reduction, owner update and publication tasks
-    schedules.py           Ordinary/interleaved synchronous 1F1B policy
-    pipeline_common.py     Shared PP contracts and dependency/retirement helpers
-    pipeline.py            Stage lowering and ordinary matched PP transfers
-    vpp_pipeline.py        Interleaved chunk/rank projection and bounded PP slots
-    joint_schedule.py      Combined PP/reduction/publication ordering
-    options.py             Launch/offload schemas, effects and shared validation
-    capabilities.py        Training implementation conditions and limitations
-    preview.py             Explicit metadata adapter to the existing compiler
-    configuration.py       Candidate validation with training-plan context
+    README.md              Start points, functional package map and dependency boundaries
+    __init__.py            Stable public training exports
+    contracts.py           Compatibility exports for configuration and step records
+    engine/                Lifecycle, phase guards, template cache and distributed agreement
+    state/                 Parameter storage, ownership/layout, gradients and publication
+    planning/              Placement, bucket/arena planning and profile-based costs
+    compilation/           Block/update lowering, joint communication and step graph assembly
+    pipeline/              Ordinary/VPP builders, schedule contracts and 1F1B policies
+    policy/                Engine configuration, offload and precision policies
+    inspection/            Metadata preview, candidate validation and capability catalogue
+    optimizers/            Optimizer contracts, registry, gradient statistics and phase math
+    adapters/              Block protocols, model mapping and external-backend completion
   profiling/
     database.py            Measured cost database and graph estimates
     simulation.py          Lane/resource timing simulation
@@ -116,6 +88,11 @@ and exports. Backend variants share their family's implementation file; dense
 MLP and MoE share the `ffn` directory and retain the public `mlp` selection slot.
 See [component navigation and capabilities](component_backends.md) for the
 maintenance convention and complete implementation catalogue.
+
+The [training source map](../tierweave/training/README.md) links each functional
+package's short file guide. Read the relevant package guide before opening its
+implementation files. Contracts live with the feature that owns them; the
+compatibility `training.contracts` module contains no implementations.
 
 ## Dependency rules
 
@@ -150,10 +127,11 @@ and kernel interfaces into training invocations. Bucket planning exposes one
 `plan_bucket_layout` entry point; private functions in the same file handle
 packing, owner assignment and storage layout. Its optional `optimizer_shard_groups`
 mapping partitions a parameter replica group without changing logical parameter
-keys or splitting matrices. `parameter_contracts.OptimizerOwnership` records the
-subgroup owners; `layout` validates replicated state arenas and projects the
-required subgroup/owner groups and CPU communication routes. `updates` synchronizes
-owners, accounts norm once per logical parameter and publishes within subgroups;
+keys or splitting matrices. `state.ownership.OptimizerOwnership` records the
+subgroup owners; `state.layout` validates replicated state arenas and projects the
+required subgroup/owner groups and CPU communication routes.
+`compilation.updates` synchronizes owners, accounts norm once per logical
+parameter and publishes within subgroups;
 `state` owns initialization and checkpoint agreement. See
 [optimizer sharding scope](optimizer_sharding.md) for the public setup API.
 PP and VPP share profile accounting
@@ -162,8 +140,8 @@ but retain their distinct schedule and memory models.
 Generic certification belongs in `compiler.validation`: it inspects dependency
 metadata, merges matching communication endpoints and checks the complete graph.
 It does not decide when backward, clipping or publication should occur. Those
-decisions belong to `training.schedules`, `training.pipeline` and
-`training.joint_schedule`.
+decisions belong to `training.pipeline.schedules`, `training.pipeline` and
+`training.compilation.joint`.
 
 [Collective coalescing](collective_coalescing.md) follows the same ownership
 boundary: training proposes batches of its typed DP collectives; generic graph
@@ -176,7 +154,7 @@ Reusable scheduling follows the same split. `core.graph` caches immutable
 action-free graph analysis, and `runtime.executor` maintains ready tasks using
 submission/completion dependencies and resource admission. `training.engine`
 owns the bounded template cache, registered phase selection and distributed
-selection/certification protocol. `training.step_bindings` attaches current
+selection/certification protocol. `training.compilation.bindings` attaches current
 batches, loss, version and stream event to a fresh graph copy; cached templates
 do not own those execution values. See [reusable schedules](scheduling.md) for
 phase compatibility and lifecycle rules.
@@ -188,22 +166,26 @@ visibility and completion mechanisms. `Lane.AUX_COMPUTE` is an independent
 accelerator compute stream; training assigns optimizer and gradient-statistics
 work to it without making the runtime aware of update policy.
 
-`training.contracts` defines configuration and step records; existing imports
-from `training` and `training.engine` continue to resolve to the same classes.
+`training.policy.config` defines `EngineConfig`, `training.pipeline.config`
+defines `PipelineConfig`, and `training.compilation.contracts` defines step
+input/result and compiled-plan records. The small `training.contracts` facade
+re-exports those classes; imports from `training` and `training.engine` remain
+available, including legacy engine pickle globals.
 The engine checks current lifecycle and mutation guards, then supplies an
-explicit `StepCompileRequest` to `training.step_compilation`. That compiler
+explicit `StepCompileRequest` to `training.compilation.step`. That compiler
 combines blocks, PP, optimizer work and publication into one graph without an
 engine reference. Runtime actions capture only the storage and execution data
 they need; a dynamic template does not retain its compilation request or input
-batches. `training.validation` checks resolved metadata without owning a store
-or communicating with other ranks. Certification and cache state remain in the
-engine.
+batches. `training.compilation.validation` checks resolved metadata without
+owning a store or communicating with other ranks. Certification and cache state
+remain in the engine.
 
-Generic configuration code has no training dependency. `training.options`
+Generic configuration code has no training dependency. `training.policy.options`
 registers the engine's actual controls, and `EngineConfig` consumes that schema's
-defaults and rules. `training.configuration` resolves candidates and delegates
-to `training.preview`, which constructs metadata stores and invokes the existing
-engine compiler. The engine never imports the preview/candidate adapter. Generic
+defaults and rules. `training.inspection.configuration` resolves candidates and
+delegates to `training.inspection.preview`, which constructs metadata stores and
+invokes the existing engine compiler. The engine never imports the
+preview/candidate adapter. Generic
 `compiler.preview` strips executable actions and validates complete rank graphs;
 it does not infer training policy or perform runtime measurements.
 
@@ -257,7 +239,7 @@ publication commits on both sources and receiving replicas. Training checkpoint
 metadata and optimizer restore remain in `training.state`; drained weight
 restore belongs to `runtime.weights`.
 
-CPU gradient offload keeps the same boundaries: `training.offload` resolves
+CPU gradient offload keeps the same boundaries: `training.policy.offload` resolves
 block choices to one placement per unique parameter before allocation;
 `training.planning.buckets` derives accumulation-group intersections and representative ranks
 from explicit replica groups. `core.topology` describes domains independently
@@ -274,7 +256,7 @@ or parallelism framework. See [CPU offload](cpu_offload.md) and
 Locality planning keeps coherent capability domains separate from selected
 accumulation groups and records each persistent CPU arena's target endpoint.
 Backend admission decides whether that target/strict locality can be honored.
-`training.topology` binds declared path resources to the existing task graph;
+`training.compilation.resources` binds declared path resources to the existing task graph;
 `runtime.executor` retains its per-rank capacity mechanism. It adds neither a
 network router nor a distributed resource-lock service.
 
@@ -286,7 +268,7 @@ optimizer code.
 
 `core.storage.StorageArena` validates storage geometry, dtype, rank visibility
 and allocation endpoints. It does not require a gradient, master or optimizer
-arena. `training.layout.PersistentBufferSpec` adds training roles and projects
+arena. `training.state.layout.PersistentBufferSpec` adds training roles and projects
 its generic arena through `.storage`; `BucketLayoutPlan` retains the existing
 training-specific completeness, ownership and precision checks. Its
 `cpu_communication_plan()` projects only the groups, payloads, representatives

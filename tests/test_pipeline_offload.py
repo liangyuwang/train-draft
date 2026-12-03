@@ -14,8 +14,8 @@ from tierweave.runtime import Communicator, ProcessGroups
 from tierweave.core import ParallelMesh
 from tierweave.core import Lane
 from tierweave.training import EngineConfig, Microbatch, PipelineConfig, TrainingEngine
-from tierweave.training.block_contracts import Invocation
-from tierweave.training.parameter_contracts import ParameterPlacement
+from tierweave.training.adapters.contracts import Invocation
+from tierweave.training.state.ownership import ParameterPlacement
 from tierweave.compiler import describe_rank_graph, validate_joint_graphs
 from tierweave.core import TensorSpec
 from tierweave.training import ParameterSpec

@@ -4,8 +4,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from tierweave.training.layout import BucketLayout
-from tierweave.training.block_contracts import Invocation
+from tierweave.training.state.layout import BucketLayout
+from tierweave.training.adapters.contracts import Invocation
 from tierweave.core import Lane, ParameterRegion, SchedulingPolicy, TaskContext
 from tierweave.training import (
     EngineConfig, Microbatch, TrainingEngine, UpdateGraphBuilder,
@@ -84,7 +84,7 @@ class BlockGradientStatisticsTests(unittest.TestCase):
             seen.extend(gradients)
             return "summary"
 
-        with patch("tierweave.training.updates.squared_norm_statistics", calculate):
+        with patch('tierweave.training.compilation.updates.squared_norm_statistics', calculate):
             result = build_update(graph, store, ready, readers, communicator=communicator)
         self.assertEqual(set(result.local_statistics_ids), {"a", "b"})
         for partial in set(result.local_statistics_ids.values()):
@@ -135,7 +135,7 @@ class BlockGradientStatisticsTests(unittest.TestCase):
         graph, store, ready, readers = graph_fixture(keys=("first", "second"))
         communicator = SimpleNamespace(groups=SimpleNamespace(
             resolve=lambda _: (SimpleNamespace(ranks=(0, 1)), None)))
-        with patch("tierweave.training.updates.squared_norm_statistics",
+        with patch('tierweave.training.compilation.updates.squared_norm_statistics',
                    side_effect=AssertionError("Finite-only plans must not request norms")):
             result = build_update(graph, store, ready, readers, clipping=None, communicator=communicator)
         self.assertEqual(set(result.local_statistics_ids), {"first", "second"})

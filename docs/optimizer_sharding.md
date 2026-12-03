@@ -22,7 +22,7 @@ tensors and creates no native process groups.
 import sys
 
 from tierweave.core import GroupRegistry, GroupSpec, ParallelTopology
-from tierweave.training.layout import ParameterLayoutSpec
+from tierweave.training.state.layout import ParameterLayoutSpec
 from tierweave.training.planning import plan_bucket_layout
 
 replicas = GroupSpec("replicas", "replica", (0, 1, 2, 3))

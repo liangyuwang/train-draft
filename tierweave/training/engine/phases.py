@@ -1,0 +1,285 @@
+"""Phase registration, setup immutability and training admission.
+
+Navigation: register_phase selects validated invocation/configuration variants;
+slot_layouts and retained_memory describe admission bounds; _validate_step
+rechecks mutable adapter/storage evidence before compilation or cache reuse.
+These private method groups share the one TrainingEngine instance and own no
+separate runtime state. They never import the concrete engine."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import inspect
+import math
+from typing import Any, Callable, Mapping, Sequence
+from ..adapters.contracts import BlockPlan, Invocation
+from ..compilation.joint import normalize_block_plans
+from ..compilation.contracts import Microbatch
+from ..policy.config import EngineConfig
+from ..compilation.validation import chunk_invocations, matches_block_plans, validate_chunk_invocations, validate_pipeline_registry, validate_precision_boundaries
+from ..policy.precision import resolve_invocation_precision
+from ..optimizers import get_optimizer
+from ..state.buffers import buffer_slot_bytes, buffer_slot_layouts
+from ..pipeline.schedules import make_interleaved_1f1b_schedule
+from ...runtime.weights import Residency
+
+
+@dataclass(frozen=True)
+class _Phase:
+    invocations: tuple[Invocation, ...]
+    config: EngineConfig
+    block_plans: Mapping[int, tuple[BlockPlan, ...]] | None
+    local_plans: tuple[BlockPlan, ...]
+    activation_signature: tuple[Any, ...]
+    block_signature: tuple[Any, ...]
+    parameter_keys: tuple[tuple[str, ...], ...]
+
+
+class _PhaseOperations:
+    """Private methods sharing TrainingEngine ownership and lifecycle."""
+
+    def _current_storage_signature(self) -> tuple[Any, ...]:
+        # Runtime optimizer scalars (notably LR) do not change graph structure.
+        # Changing the state schema or placement requires new storage.
+        return tuple((key, tuple(entry.backing.shape), entry.spec.dtype,
+                      entry.spec.owner_rank, entry.spec.residency.value,
+                      entry.spec.gradient_residency, entry.spec.optimizer.kind,
+                      getattr(entry.spec, "master_weight_residency", "cpu"),
+                      getattr(entry.spec, "optimizer_state_residency", "cpu"),
+                      getattr(entry.spec, "grad_storage_dtype", "float32"),
+                      get_optimizer(entry.spec.optimizer).plan(tuple(entry.backing.shape), entry.spec.optimizer).signature,
+                      tuple(entry.optimizer_state))
+                     for key, entry in sorted(self.store.entries.items()))
+
+    def _current_setup_signature(self) -> tuple[Any, ...]:
+        groups = None if self.communicator is None else self.communicator.groups
+        return (self.invocations, self.config, self.block_plans, self.scheduling,
+                self.pipeline, self._pipeline_layout, self.layout_plan, self.parameter_order,
+                tuple(self.parameter_groups.items()), self.keys, self.retained_keys,
+                tuple(sorted(getattr(self.executor, "capacities", {}).items())),
+                getattr(self.executor, "max_in_flight", None),
+                id(groups), getattr(groups, "mesh", None), getattr(groups, "parallel", None),
+                self._mesh, getattr(groups, "rank", None),
+                id(self.store), id(self.communicator), id(self.executor))
+
+    def register_phase(
+        self, name: str, invocations: Sequence[Invocation] | None = None, *,
+        config: EngineConfig | None = None,
+        block_plans: Mapping[int, Sequence[BlockPlan]] | None = None,
+    ) -> None:
+        """Register a local plan variant at a drained step boundary.
+
+        Every rank registers/selects the same phase name. The first selection
+        certifies their combined graphs. Parameter storage and retained weight
+        membership stay fixed; transfer requirements must fit reserved slots.
+        """
+        if self._running or self._failed:
+            raise RuntimeError("Register phases only on a healthy, drained engine")
+        if (self._current_setup_signature() != self._setup_signature
+                or self._current_storage_signature() != self._storage_signature):
+            raise ValueError("Engine setup changed; rebuild before registering phases")
+        if not isinstance(name, str) or not name or name in self._phases:
+            raise ValueError("Phase names must be nonempty and unique")
+        calls = self.invocations if invocations is None else tuple(invocations)
+        if not calls or len({call.id for call in calls}) != len(calls):
+            raise ValueError("Phase invocations must have unique ids and cannot be empty")
+        if {key for call in calls for key in call.block.parameter_keys} != set(self.keys):
+            raise ValueError("A phase must reference exactly the existing store keys")
+        calls = resolve_invocation_precision(
+            calls, {key: entry.spec for key, entry in self.store.entries.items()}, rank=self.store.rank,
+        )
+        selected_config = self.config if config is None else config
+        if not isinstance(selected_config, EngineConfig):
+            raise TypeError("config must be an EngineConfig")
+        retained = {key for call in calls if call.activation_policy == "retain"
+                    for key in call.block.parameter_keys
+                    if self.store.entries[key].spec.residency is Residency.STREAMED}
+        if retained != set(self.retained_keys):
+            raise ValueError("Phase changes retained weight storage; rebuild the store and engine")
+        mesh = self._mesh
+        if block_plans is not None and mesh is None:
+            raise ValueError("Block communication plans require an explicit communicator mesh")
+        plans = (self.block_plans if block_plans is None
+                 else normalize_block_plans(mesh, block_plans))
+        local_plans = tuple(call.plan for call in calls)
+        if plans is not None and not matches_block_plans(local_plans, plans[self.store.rank]):
+            raise ValueError("Phase invocations differ from the global block communication plan")
+        if plans is None and any(call.communication is not None for call in calls):
+            raise ValueError("Declared phase communication requires global block_plans")
+        if plans is not None and any(plan.communication is not None for group in plans.values() for plan in group):
+            if self.scheduling is None or self.pipeline is None:
+                raise ValueError("Communicating phases require SchedulingPolicy and PipelineConfig at engine setup")
+            for call in calls:
+                for phase, arity in (("forward", 3), ("backward", 4)):
+                    if call.plan.contract(phase) is not None:
+                        try:
+                            inspect.signature(getattr(call.block, phase, None)).bind(*([None] * arity), context=None)
+                        except (TypeError, ValueError) as error:
+                            raise TypeError(f"Communicating block {call.id!r} {phase} must accept context=") from error
+        self._validate_chunk_invocations(calls, plans)
+        self._validate_precision_boundaries(calls)
+        self._phases[name] = _Phase(
+            tuple(calls), selected_config, plans, local_plans,
+            tuple((call.id, call.activation_policy, call.activation_bytes) for call in calls),
+            () if plans is None else tuple((rank, tuple(plan.signature for plan in group))
+                                          for rank, group in plans.items()),
+            tuple(tuple(call.block.parameter_keys) for call in calls),
+        )
+        try:
+            for required, reserved in zip(self.slot_layouts(phase=name), self._reserved_slots):
+                for family, (sizes, count) in required.items():
+                    available, slots = reserved.get(family, ({}, 0))
+                    if any(size > 0 and (count > slots or size > available.get(dtype, 0))
+                           for dtype, size in sizes.items()):
+                        raise ValueError(f"Phase exceeds reserved {family} slots; rebuild the store and engine")
+        except BaseException:
+            del self._phases[name]
+            raise
+
+    def slot_layouts(self, *, phase: str = "default") -> tuple[dict[str, Any], dict[str, Any]]:
+        """The same pure slot-capacity description used by ParameterStore."""
+        selected = self._phases[phase]
+        parameters = {
+            key: (entry.backing.numel(), entry.spec.dtype, entry.spec.residency.value,
+                  tuple(entry.optimizer_state)) for key, entry in self.store.entries.items()
+        }
+        return buffer_slot_layouts(
+            parameters, self.buckets, self.store.rank, selected.config.prefetch_depth,
+            selected.config.optimizer_window, tuple(call.block.parameter_keys for call in selected.invocations),
+            retained_keys=self.retained_keys,
+            gradient_residencies={key: entry.spec.gradient_residency for key, entry in self.store.entries.items()},
+            grad_transfer_window=selected.config.grad_transfer_window,
+            optimizer_plans={key: get_optimizer(entry.spec.optimizer).plan(tuple(entry.backing.shape), entry.spec.optimizer)
+                             for key, entry in self.store.entries.items()},
+        )
+
+    def retained_memory(self, microbatches: int, *, phase: str = "default") -> dict[str, Any]:
+        """Declared saved-forward storage plus exact cached-weight capacity.
+
+        Saved-state bytes are caller-supplied per-invocation bounds. Unknown
+        declarations remain unknown; this is not a total device-memory budget.
+        """
+        if isinstance(microbatches, bool) or not isinstance(microbatches, int) or microbatches < 1:
+            raise ValueError("microbatches must be a positive integer")
+        selected = self._phases[phase]
+        live = 1
+        schedule = None
+        if self.pipeline is not None:
+            mesh = self._mesh
+            stage = mesh.stage_of(self.store.rank)
+            schedule = make_interleaved_1f1b_schedule(mesh.pp_degree, microbatches,
+                                                     self.pipeline.virtual_chunks)
+            if self.pipeline.virtual_chunks == 1:
+                live = schedule.max_live_microbatches(stage)
+            else:
+                live = schedule.max_live_on_rank(stage)
+        weights = sum(self.store.entries[key].backing.numel() * self.store.entries[key].backing.element_size()
+                      for key in self.retained_keys)
+        declared = tuple(call.activation_bytes for call in selected.invocations)
+        saved = None if any(value is None for value in declared) else live * sum(declared)
+        if saved is not None and self.pipeline is not None and self.pipeline.virtual_chunks > 1:
+            # The compiler reuses physical slots across chunks after actual CPU
+            # retirement. Bound each slot by its largest possible occupant,
+            # including delayed releases, using the same canonical assignment.
+            chunk_bytes = {logical: sum(call.activation_bytes for call in calls)
+                           for logical, calls in self._chunk_invocations(selected.invocations).items()}
+            slot_bytes: dict[int, int] = {}
+            for (logical, _), slot in schedule.activation_slots(stage).items():
+                slot_bytes[slot] = max(slot_bytes.get(slot, 0), chunk_bytes[logical])
+            saved = sum(slot_bytes.values())
+        return {
+            "max_live_microbatches": live,
+            "retained_weight_bytes": weights,
+            "saved_activation_bytes": saved,
+            "required_retained_bytes": None if saved is None else weights + saved,
+            "max_retained_bytes": selected.config.max_retained_bytes,
+        }
+
+    def required_staging_bytes(self) -> int:
+        """Reserved host slot bytes; excludes inputs, activations and workspace."""
+        return buffer_slot_bytes(self.slot_layouts()[0])
+
+    def _validate_staging_budget(self) -> None:
+        needed = self.required_staging_bytes()
+        if self.store.pool.capacity_bytes < needed:
+            raise ValueError(f"Pinned staging budget requires at least {needed} bytes for these windows")
+
+    def _validate_pipeline_registry(self) -> None:
+        assert self.pipeline is not None and self.communicator is not None
+        validate_pipeline_registry(
+            layout=self._pipeline_layout, rank=self.store.rank, parameters=self.pipeline.parameters,
+            entries=self.store.entries, parameter_groups=self.parameter_groups,
+            parameter_order=self.parameter_order,
+        )
+        self._validate_chunk_invocations(self.invocations, self.block_plans)
+
+    def _chunk_invocations(self, calls: Sequence[Invocation]) -> dict[int, tuple[Invocation, ...]]:
+        return chunk_invocations(
+            None if self.pipeline is None else self._pipeline_layout, self.store.rank, calls,
+        )
+
+    def _validate_chunk_invocations(
+        self, calls: Sequence[Invocation], plans: Mapping[int, Sequence[BlockPlan]] | None,
+    ) -> None:
+        if self.pipeline is not None:
+            validate_chunk_invocations(
+                layout=self._pipeline_layout, rank=self.store.rank, calls=calls,
+                parameters=self.pipeline.parameters, block_plans=plans,
+            )
+
+    def _validate_precision_boundaries(self, calls: Sequence[Invocation]) -> None:
+        if self.pipeline is not None:
+            validate_precision_boundaries(
+                chunks=self._chunk_invocations(calls), rank=self.store.rank,
+                boundaries=self.pipeline.boundaries, gradient_boundaries=self.pipeline.gradient_boundaries,
+            )
+
+    def _validate_step(
+        self, batches: Sequence[Microbatch], loss_fn: Callable[[Any, Any], Any] | None,
+        loss_scale: float, phase: str,
+    ) -> _Phase:
+        if phase not in self._phases:
+            raise ValueError(f"Unknown training phase: {phase!r}")
+        selected = self._phases[phase]
+        if (not batches or isinstance(loss_scale, bool) or not isinstance(loss_scale, (int, float))
+                or not math.isfinite(loss_scale) or loss_scale <= 0):
+            raise ValueError("Nonempty microbatches and a positive finite loss_scale are required")
+        if self._failed:
+            raise RuntimeError("Engine failed; recreate it and restore a drained checkpoint")
+        if self._current_setup_signature() != self._setup_signature:
+            raise ValueError("Engine setup changed; register a phase or rebuild and certify collectively")
+        if tuple((call.id, getattr(call.block, "activation_policy", "recompute"), call.activation_bytes)
+                 for call in selected.invocations) != selected.activation_signature:
+            raise ValueError("Activation policies changed; rebuild the engine and its storage collectively")
+        if tuple(call.plan for call in selected.invocations) != selected.local_plans:
+            raise ValueError("Block communication or precision changed; rebuild and certify the engine collectively")
+        if tuple(tuple(call.block.parameter_keys) for call in selected.invocations) != selected.parameter_keys:
+            raise ValueError("Block parameter keys changed; register a phase or rebuild storage and engine")
+        if self._current_storage_signature() != self._storage_signature:
+            raise ValueError("Parameter placement or optimizer state schema changed; rebuild storage and engine")
+        # Adapter acknowledgments are mutable model attributes. Recheck them
+        # even when graph structure comes from an already certified cache entry.
+        resolve_invocation_precision(
+            selected.invocations, {key: entry.spec for key, entry in self.store.entries.items()},
+            rank=self.store.rank,
+        )
+        memory = self.retained_memory(len(batches), phase=phase)
+        if selected.config.max_retained_bytes is not None:
+            required = memory["required_retained_bytes"]
+            if required is None:
+                raise ValueError("max_retained_bytes requires activation_bytes for every invocation")
+            if required > selected.config.max_retained_bytes:
+                raise ValueError(f"Saved activations and retained weights require {required} bytes; "
+                                 "increase max_retained_bytes or change block policies")
+        stage = 0
+        stages = 1
+        if self.pipeline is not None:
+            mesh = self._mesh
+            stage = mesh.stage_of(self.store.rank)
+            stages = mesh.pp_degree
+        if stage == stages - 1 and not callable(loss_fn):
+            raise ValueError("The last stage requires loss_fn")
+        if stage != stages - 1 and loss_fn is not None:
+            raise ValueError("Only the last pipeline stage may define loss_fn")
+        if stage == 0 and any(batch.input is None for batch in batches):
+            raise ValueError("First-stage microbatches require inputs")
+        return selected

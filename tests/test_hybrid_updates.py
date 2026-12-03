@@ -9,8 +9,8 @@ from tierweave.core.communication import validate_manifests
 from tierweave.core.storage import ParameterRegion
 from tierweave.runtime import Residency
 from tierweave.training import OptimizerConfig, UpdateGraphBuilder
-from tierweave.training.layout import BucketLayout
-from tierweave.training.parameter_contracts import OptimizerOwnership
+from tierweave.training.state.layout import BucketLayout
+from tierweave.training.state.ownership import OptimizerOwnership
 
 
 class RecordingCommunicator:

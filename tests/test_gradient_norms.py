@@ -3,9 +3,7 @@ import importlib.util
 import unittest
 from unittest.mock import patch
 
-from tierweave.training.norms import (
-    accepted_coefficient, finite_statistics, merge_statistics, squared_norm_statistics,
-)
+from tierweave.training.optimizers.norms import accepted_coefficient, finite_statistics, merge_statistics, squared_norm_statistics
 
 
 class AcceptedCoefficientTests(unittest.TestCase):

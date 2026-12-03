@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 
 from tierweave.core import GroupSpec, ParallelMesh
-from tierweave.training.layout import ParameterLayoutSpec
+from tierweave.training.state.layout import ParameterLayoutSpec
 from tierweave.training.planning import plan_bucket_layout
 
 

@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import patch
 
 from tierweave.core import GroupSpec, TaskContext
-from tierweave.training.layout import ParameterLayoutSpec
+from tierweave.training.state.layout import ParameterLayoutSpec
 from tierweave.training.planning.buckets import plan_bucket_layout
 from tierweave.runtime import Residency
 from tierweave.training import OptimizerConfig, ParameterSpec, ParameterStore

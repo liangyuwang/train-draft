@@ -2,10 +2,10 @@
 from dataclasses import replace
 import unittest
 
-from tierweave.training.layout import BucketLayout
+from tierweave.training.state.layout import BucketLayout
 from tierweave.core import ParameterRegion
 from tierweave.training.optimizers import OptimizerConfig, get_optimizer
-from tierweave.training.buffers import buffer_slot_bytes, buffer_slot_layouts
+from tierweave.training.state.buffers import buffer_slot_bytes, buffer_slot_layouts
 
 
 def bucket(identifier, items):

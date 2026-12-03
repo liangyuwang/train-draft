@@ -1,0 +1,205 @@
+"""Parameter specifications, state views and transient update records.
+
+Records describe one ParameterStore's persistent entries or bounded transfer
+leases. They do not allocate stores, initialize process groups or execute math.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+from ...core.precision import DEFAULT_WEIGHT_DTYPE
+from ..policy.contracts import DEFAULT_GRAD_STORAGE_DTYPE
+from ...runtime.memory import HostBatch
+from ...runtime.weights import Residency, WeightEntry, WeightSpec
+from ..optimizers import OptimizerConfig
+
+
+@dataclass(frozen=True)
+class ParameterSpec:
+    """One complete registered parameter with this rank's optimizer owner.
+
+    A block may register multiple parameters with different owners. Ownership
+    and offload move whole units; they do not split a matrix across ranks.
+    A planned optimizer subgroup resolves this owner locally; the global layout
+    retains every state replica and its canonical norm owner. The adapter is
+    responsible for registering the intended complete Muon
+    matrix or batch of matrices rather than an unreported external slice.
+    """
+
+    key: str
+    owner_rank: int = 0
+    residency: Residency = Residency.RESIDENT
+    optimizer: OptimizerConfig = field(default_factory=OptimizerConfig)
+    dtype: str = DEFAULT_WEIGHT_DTYPE
+    gradient_residency: str = "device"
+    master_weight_residency: str = "cpu"
+    optimizer_state_residency: str = "cpu"
+    grad_storage_dtype: str = DEFAULT_GRAD_STORAGE_DTYPE
+
+    def __post_init__(self) -> None:
+        WeightSpec(self.key, self.owner_rank, self.residency, self.dtype)
+        if not isinstance(self.optimizer, OptimizerConfig):
+            raise TypeError("optimizer must be an OptimizerConfig")
+        if self.gradient_residency not in {"device", "cpu"}:
+            raise ValueError("gradient_residency must be device or cpu")
+        if self.master_weight_residency not in {"device", "cpu"}:
+            raise ValueError("master_weight_residency must be device or cpu")
+        if self.optimizer_state_residency not in {"device", "cpu"}:
+            raise ValueError("optimizer_state_residency must be device or cpu")
+        if self.grad_storage_dtype not in {"float32", "bfloat16"}:
+            raise ValueError("grad_storage_dtype must be float32 or bfloat16")
+        if self.gradient_residency == "cpu" and self.grad_storage_dtype != "float32":
+            raise ValueError("CPU gradients require float32 storage")
+        if self.master_weight_residency == "device" and self.residency is not Residency.RESIDENT:
+            raise ValueError("Device master weights require resident compute weights")
+
+    def weight_spec(self) -> WeightSpec:
+        return WeightSpec(self.key, self.owner_rank, self.residency, self.dtype)
+
+@dataclass
+class ParameterEntry:
+    """Training state with an explicit view of its shared weight entry."""
+
+    spec: ParameterSpec
+    weight: WeightEntry
+    gradient: Any
+    master: Any = None
+    optimizer_state: dict[str, Any] = field(default_factory=dict)
+    optimizer_step: int = 0
+    master_version: int = 0
+
+    @property
+    def backing(self) -> Any:
+        return self.weight.backing
+
+    @backing.setter
+    def backing(self, value: Any) -> None:
+        self.weight.backing = value
+
+    @property
+    def version(self) -> int:
+        return self.weight.version
+
+    @version.setter
+    def version(self, value: int) -> None:
+        self.weight.version = value
+
+    @property
+    def gpu_version(self) -> int:
+        return self.weight.gpu_version
+
+    @gpu_version.setter
+    def gpu_version(self, value: int) -> None:
+        self.weight.gpu_version = value
+
+    @property
+    def gpu_weight(self) -> Any:
+        return self.weight.gpu_weight
+
+    @gpu_weight.setter
+    def gpu_weight(self, value: Any) -> None:
+        self.weight.gpu_weight = value
+
+    @property
+    def active_leases(self) -> int:
+        return self.weight.active_leases
+
+    @active_leases.setter
+    def active_leases(self, value: int) -> None:
+        self.weight.active_leases = value
+
+@dataclass
+class OptimizerStaging:
+    key: str
+    version: int
+    step: int
+    host: HostBatch
+
+    def release(self) -> None:
+        self.host.release()
+
+@dataclass
+class DeviceOptimizerState:
+    key: str
+    version: int
+    step: int
+    states: dict[str, Any]
+    buffers: HostBatch | None = None
+
+    def release(self) -> None:
+        """CPU cleanup after the optimizer kernel no longer uses these states."""
+        self.states.clear()
+        if self.buffers is not None:
+            self.buffers.release()
+
+@dataclass
+class DeviceUpdate:
+    key: str
+    version: int
+    step: int
+    direction: Any
+    states: dict[str, Any]
+    buffers: HostBatch | None = None
+
+    def release(self) -> None:
+        """CPU cleanup after D2H copies finish."""
+        self.direction = None
+        self.states.clear()
+        if self.buffers is not None:
+            self.buffers.release()
+
+@dataclass
+class HostUpdate:
+    key: str
+    version: int
+    step: int
+    host: HostBatch
+    consumed: bool = False
+
+@dataclass
+class GradientTransfer:
+    version: int
+    keys: tuple[str, ...]
+    host: HostBatch
+    gradients: dict[str, Any] = field(default_factory=dict)
+
+@dataclass
+class CpuOptimizerUpdate:
+    key: str
+    version: int
+    step: int
+    directions: dict[str, Any]
+    states: dict[str, dict[str, Any]]
+    host_input: HostBatch | None = None
+    device_input: HostBatch | None = None
+    device_output: HostBatch | None = None
+    host_output: HostBatch | None = None
+    consumed: bool = False
+
+@dataclass
+class ComponentOptimizerUpdate:
+    """Bounded candidate update when master weights or state live on device.
+
+    Authoritative tensors remain unchanged until commit_component_device and
+    apply_component_update run after global acceptance and old-reader retirement.
+    """
+
+    key: str
+    version: int
+    step: int
+    coefficient: float
+    host_input: HostBatch | None = None
+    device_input: HostBatch | None = None
+    device_output: HostBatch | None = None
+    host_output: HostBatch | None = None
+    inputs: dict[str, Any] = field(default_factory=dict)
+    outputs: dict[str, Any] = field(default_factory=dict)
+    loaded: bool = False
+    computed: bool = False
+    device_committed: bool = False
+    copied: bool = False
+    consumed: bool = False
+
+
+__all__ = ('ParameterSpec', 'ParameterEntry', 'OptimizerStaging', 'DeviceOptimizerState', 'DeviceUpdate', 'HostUpdate', 'GradientTransfer', 'CpuOptimizerUpdate', 'ComponentOptimizerUpdate')

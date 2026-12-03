@@ -3,11 +3,11 @@ from types import SimpleNamespace
 import unittest
 
 from tierweave.compiler import describe_rank_graph, validate_joint_graphs
-from tierweave.training.layout import BucketLayout
+from tierweave.training.state.layout import BucketLayout
 from tierweave.core import Lane, ParameterRegion, ParallelMesh, SchedulingPolicy, Task, TaskContext, TaskGraph
-from tierweave.training.parameter_contracts import ParameterPlacement
+from tierweave.training.state.ownership import ParameterPlacement
 from tierweave.training import EngineConfig, Microbatch, UpdateGraphBuilder, plan_joint_communication
-from tierweave.training.pipeline import communication_retirement_tasks
+from tierweave.training.pipeline.builder import communication_retirement_tasks
 
 from test_joint_schedule import pipeline_metadata
 from test_pipeline import _plan

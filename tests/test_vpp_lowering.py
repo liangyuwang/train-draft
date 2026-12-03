@@ -3,11 +3,11 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from tierweave.training.block_contracts import BlockCommunication, Invocation
+from tierweave.training.adapters.contracts import BlockCommunication, Invocation
 from tierweave.core import FusedOpContract, Lane, Task, TaskGraph
 from tierweave.training import ParameterSpec
-from tierweave.training.lowering import FunctionalStageLowerer
-from tierweave.training.step_bindings import StepBindings
+from tierweave.training.compilation.blocks import FunctionalStageLowerer
+from tierweave.training.compilation.bindings import StepBindings
 
 
 def ancestors(graph, key):

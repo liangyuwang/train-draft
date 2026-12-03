@@ -14,16 +14,11 @@ from tierweave.training import (
     StageCallbacks, TrainingEngine, plan_joint_communication,
 )
 from tierweave.compiler import describe_rank_graph, validate_joint_graphs
-from tierweave.training.layout import ParameterLayoutSpec
+from tierweave.training.state.layout import ParameterLayoutSpec
 from tierweave.training.planning import plan_bucket_layout
-from tierweave.training.preview import (
-    InvocationDescription, ParameterDescription, RankDescription, TrainingDescription,
-    _describe_store, compile_training_preview,
-)
-from tierweave.training.topology import bind_topology_resources
-from tierweave.training.validation import (
-    validate_bucket_layout, validate_optimizer_ownership, validate_pipeline_registry,
-)
+from tierweave.training.inspection.preview import InvocationDescription, ParameterDescription, RankDescription, TrainingDescription, _describe_store, compile_training_preview
+from tierweave.training.compilation.resources import bind_topology_resources
+from tierweave.training.compilation.validation import validate_bucket_layout, validate_optimizer_ownership, validate_pipeline_registry
 from tierweave.runtime import Communicator, ProcessGroups, Residency
 
 

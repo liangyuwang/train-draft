@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import replace
 import unittest
 
-from tierweave.training.layout import BucketHierarchy, ParameterLayoutSpec
+from tierweave.training.state.layout import BucketHierarchy, ParameterLayoutSpec
 from tierweave.core import GroupSpec, ParallelMesh
 from tierweave.training.planning.buckets import plan_bucket_layout
 

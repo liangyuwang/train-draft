@@ -1,5 +1,28 @@
 # Validation boundaries
 
+## Functional training packages (2026-12-03)
+
+Training now has nine functional packages: engine, state, planning, compilation,
+pipeline, policy, inspection, optimizers and adapters. The
+[source map](../tierweave/training/README.md) indexes their responsibilities and
+file entry points. Contracts live with their feature; the original aggregate
+step/configuration facade remains. The 71 top-level public exports retain their
+names and order, and legacy engine configuration/step pickle globals resolve.
+
+The engine and store were split into private method groups sharing their
+existing instance state. All 29 engine and 79 store methods have identical
+ASTs before and after extraction, excluding source locations. This changes
+source organization, not training behavior or checkpoint capabilities.
+
+The full suite ran **1199 tests with 20 skips and no failures** in 21.947 seconds,
+including the multi-process Gloo regressions and imports with PyTorch forbidden.
+The existing 57 numerical baseline records remained exactly equal for
+initialization, parameter paths, outputs, gradients, RNG and two streamed AdamW
+steps under retain/recompute. Static validation checked 268 Python files and
+125 project modules with zero errors; `git diff --check` passed. Validation used
+the existing Python 3.11.10/PyTorch 2.5.1 CPU environment; CUDA/NCCL execution
+was unavailable. No dependency was installed or vendored.
+
 ## Planned DP collective coalescing (2026-12-03)
 
 The opt-in `EngineConfig.coalescing_mode` selects `off`, `safe` or `ready`.

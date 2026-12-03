@@ -7,7 +7,7 @@ from dataclasses import replace
 from unittest.mock import patch
 
 from tierweave.training import EngineConfig, Microbatch, ParameterSpec, TrainingEngine
-from tierweave.training.block_contracts import Invocation
+from tierweave.training.adapters.contracts import Invocation
 from tierweave.core import ParallelMesh, ResourceTopology
 from tierweave.runtime import Residency
 
