@@ -146,7 +146,7 @@ def bind_topology_resources(
         if groups is None:
             groups = {} if mesh is None else {group.name: group.ranks for group in mesh.groups()}
             if layout is not None:
-                groups.update((group.name, group.ranks) for group in layout.groups)
+                groups.update((group.name, group.ranks) for group in (*layout.groups, *layout.optimizer_groups))
         return groups[name]
 
     calls = {call.order: call for call in manifest}
@@ -163,6 +163,8 @@ def bind_topology_resources(
                                                       label="local pinned transfer")
                   for lane in (Lane.H2D, Lane.D2H)} if device_type == "cuda" else {})
     replacements = {}
+    cpu_plan = None
+    buckets = None
     for key, task in graph.tasks.items():
         claims = set(accesses) if device_type == "cpu" or task.lane in {Lane.CPU, Lane.CPU_COMM} else set()
         claims.update(transfers.get(task.lane, ()))
@@ -182,9 +184,12 @@ def bind_topology_resources(
                 claims.update(paths.path_resources(kind, pairs, complete=True, label=f"{call.operation}/{call.group}"))
             else:
                 if call.domain == "cpu" and layout is not None and key in cpu_buckets:
-                    hierarchy = layout.hierarchy(cpu_buckets[key])
-                    members = (*tuple(group.ranks for group in hierarchy.local_groups),
-                               hierarchy.representative_group.ranks)
+                    if cpu_plan is None:
+                        cpu_plan = layout.cpu_communication_plan()
+                        buckets = {bucket.id: bucket for bucket in layout.buckets}
+                    route = cpu_plan.route(buckets[cpu_buckets[key]].cpu_route_for(rank))
+                    members = (*tuple(group.ranks for group in route.local_groups),
+                               route.representative_group.ranks)
                 else:
                     members = (group_members(call.group),)
                 claims.update(paths.group_resources(kind, members, label=f"{call.operation}/{call.group}"))

@@ -18,6 +18,7 @@ from .layout import BucketLayout, ParameterRegion
 from .block_contracts import BlockPlan
 from ..core.pipeline_layout import PipelineLayout
 from ..compiler.validation import deterministic_topological_order as _topological
+from .validation import validate_optimizer_ownership
 
 
 def _integer(value: int, name: str, *, positive: bool = False) -> None:
@@ -119,6 +120,10 @@ def plan_joint_communication(
     precedence, so reduction ordering does not deliberately delay an already
     ready upstream activation gradient.
 
+    Explicit optimizer sharding requires planned buckets. Disjoint subgroups
+    share each bucket's reduce/publish ordinal, then the owners synchronize
+    their reduced gradients before statistics or any publication.
+
     A paired pipeline exchange occupies one ordinal: its constituent transfers
     are posted together and must not acquire sequential completion edges here.
     Publication order follows the supplied bucket order (legacy parameters are
@@ -205,10 +210,13 @@ def plan_joint_communication(
         group = groups.get(placement.group)
         if group is None or placement.owner_rank not in group.ranks:
             raise ValueError(f"Invalid replica group/owner for {placement.key}")
+        validate_optimizer_ownership(placement, groups)
         if any(not layout.hosts(rank, placement.stage) for rank in group.ranks):
             raise ValueError(f"Parameter {placement.key} spans pipeline stages")
 
     if buckets is None:
+        if any(placement.optimizer_owners for placement in placements):
+            raise ValueError("Explicit optimizer ownership requires planned buckets from a BucketLayoutPlan")
         buckets = tuple(BucketLayout(
             key, (key,), registry[key].group, registry[key].stage, registry[key].owner_rank,
             registry[key].dtype, "resident", math.prod(registry[key].shape),
@@ -226,7 +234,7 @@ def plan_joint_communication(
             placement = registry[region.key]
             if (placement.group, placement.stage, placement.owner_rank, placement.dtype, placement.shape) != (
                 bucket.group, bucket.stage, bucket.owner_rank, bucket.dtype, region.shape
-            ):
+            ) or placement.optimizer_owners != bucket.optimizer_owners:
                 raise ValueError(f"Bucket {bucket.id} differs from member placement {region.key}")
 
     logical = dict(pipeline_plan.global_dependencies)
@@ -323,6 +331,7 @@ def plan_joint_communication(
         return node
 
     update_nodes: dict[str, str] = {}
+    ready_nodes: dict[str, str] = {}
     previous_publication: str | None = None
     for index, bucket in enumerate(buckets):
         key = bucket.id
@@ -336,15 +345,22 @@ def plan_joint_communication(
         ))
         priority[reduction] = (1, index)
         update_nodes[reduction] = reduction
+        ready_nodes[key] = reduction
+        if bucket.owner_group is not None and bucket.owner_group.size > 1:
+            synchronization = f"owner_sync/{key}"
+            dependencies[synchronization] = (reduction,)
+            priority[synchronization] = (2, index)
+            update_nodes[synchronization] = synchronization
+            ready_nodes[key] = synchronization
     if statistics:
-        reduction_nodes = tuple(f"reduce/{bucket.id}" for bucket in buckets)
+        reduction_nodes = tuple(ready_nodes[bucket.id] for bucket in buckets)
         dependencies["statistics"] = reduction_nodes
         priority["statistics"] = (3, 0)
         update_nodes["statistics"] = "statistics"
     for index, bucket in enumerate(buckets):
         key = bucket.id
         publication = f"publish/{key}"
-        deps = [f"reduce/{key}"]
+        deps = [ready_nodes[key]]
         if statistics:
             deps.append("statistics")
         if virtual_chunks > 1:
@@ -385,16 +401,25 @@ def plan_joint_communication(
         group = groups[bucket.group]
         domain = "cpu" if bucket.gradient_residency == "cpu" else "device"
         for rank in group.ranks:
+            shard = bucket.optimizer_group_for(rank) or group
             manifests[rank].append(CommunicationCall(
-                update_orders[f"reduce/{key}"], bucket.group, "reduce",
-                (bucket.numel,), bucket.grad_storage_dtype, root=bucket.owner_rank, domain=domain,
-                communication_queue=bucket.group if domain == "device" else None,
+                update_orders[f"reduce/{key}"], shard.name, "reduce",
+                (bucket.numel,), bucket.grad_storage_dtype, root=bucket.owner_for(rank), domain=domain,
+                communication_queue=shard.name if domain == "device" else None,
             ))
-            if group.size > 1 or bucket.gradient_residency == "cpu":
+            if shard.size > 1 or bucket.gradient_residency == "cpu":
                 manifests[rank].append(CommunicationCall(
-                    update_orders[f"publish/{key}"], bucket.group, "broadcast",
-                    (bucket.numel,), bucket.dtype, root=bucket.owner_rank, domain=domain,
-                    communication_queue=bucket.group if domain == "device" else None,
+                    update_orders[f"publish/{key}"], shard.name, "broadcast",
+                    (bucket.numel,), bucket.dtype, root=bucket.owner_for(rank), domain=domain,
+                    communication_queue=shard.name if domain == "device" else None,
+                ))
+        owners = bucket.owner_group
+        if owners is not None and owners.size > 1:
+            for rank in owners.ranks:
+                manifests[rank].append(CommunicationCall(
+                    update_orders[f"owner_sync/{key}"], owners.name, "all_reduce_sum",
+                    (bucket.numel,), bucket.grad_storage_dtype, domain=domain,
+                    communication_queue=owners.name if domain == "device" else None,
                 ))
     for calls in manifests.values():
         if statistics:

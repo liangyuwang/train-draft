@@ -10,6 +10,7 @@ from ..layout import (
     BucketHierarchy, BucketLayout, BucketLayoutPlan, OptimizerShardLayout, ParameterLayoutSpec,
     ParameterRegion, PersistentBufferSpec,
 )
+from ..parameter_contracts import OptimizerOwnership
 from ...core.topology import MemoryDomain, ResourceTopology
 from .profiles import InfeasiblePlacementError
 
@@ -67,9 +68,16 @@ def _complete_costs(values: Mapping[int, float | None]) -> Mapping[int, float] |
     }
 
 
-def _accumulation_groups(topology: ResourceTopology, members: Sequence[int]) -> tuple[tuple[int, ...], ...]:
-    return tuple(sorted({tuple(rank for rank in topology.accumulation_group(member) if rank in members)
-                         for member in members}))
+def _accumulation_groups(
+    topology: ResourceTopology, members: Sequence[int], shard_groups: Sequence[GroupSpec] = (),
+) -> tuple[tuple[int, ...], ...]:
+    intersections = {tuple(rank for rank in topology.accumulation_group(member) if rank in members)
+                     for member in members}
+    if shard_groups:
+        intersections = {tuple(rank for rank in selected if rank in group.ranks)
+                         for selected in intersections for group in shard_groups
+                         if set(selected).intersection(group.ranks)}
+    return tuple(sorted(intersections))
 
 
 def _pack_parameters(
@@ -104,6 +112,7 @@ def _assign_owners(
     candidates: Sequence[_BucketCandidate], parameters: Sequence[ParameterLayoutSpec],
     used_groups: Mapping[str, GroupSpec], ranks: Sequence[int], *,
     limits: Mapping[int, int] | None, topology: ResourceTopology | None, balance_by: str,
+    optimizer_shard_groups: Mapping[str, tuple[GroupSpec, ...]],
 ) -> tuple[dict[int, int], dict[int, int], dict[int, float | None]]:
     """Choose bucket owners within rank and CPU-domain capacity limits."""
     state_bytes = {rank: 0 for rank in ranks}
@@ -123,7 +132,8 @@ def _assign_owners(
             size = parameter.numel * _DTYPE_WIDTH[parameter.dtype]
             if parameter.gradient_residency == "cpu":
                 identifiers = [topology.cpu_domain(selected[0]).id
-                               for selected in _accumulation_groups(topology, members)]
+                               for selected in _accumulation_groups(
+                                   topology, members, optimizer_shard_groups.get(parameter.group, ()))]
                 size += parameter.numel * 4
             for identifier in identifiers:
                 domain_bytes[identifier] = domain_bytes.get(identifier, 0) + size
@@ -214,6 +224,7 @@ def _plan_storage(
     # The initialization rank, reduction representative and optimizer owner
     # have separate responsibilities and need not be the same rank.
     locations: dict[_PlacementDomain, tuple[int, ...]] = {}
+    partitions = {bucket.group: tuple(value.group for value in bucket.optimizer_owners) for bucket in buckets}
     for domain, items in domains.items():
         if domain[4] != "cpu":
             continue
@@ -221,7 +232,7 @@ def _plan_storage(
         gradient_bytes = sum(item.numel * 4 for item in items)
         backing_bytes = sum(item.numel * _DTYPE_WIDTH[item.dtype] for item in items)
         by_rank = {}
-        for selected in _accumulation_groups(topology, members):
+        for selected in _accumulation_groups(topology, members, partitions[domain[1]]):
             costs = {}
             for target in selected:
                 accesses = [_round_trip_cost(topology, "cpu", source, target, gradient_bytes, backing_bytes)
@@ -232,8 +243,8 @@ def _plan_storage(
             by_rank.update({rank: target for rank in selected})
         locations[domain] = tuple(by_rank[rank] for rank in members)
 
-    # Each accumulation intersection shares one partial per bucket. Distribute
-    # representative work without changing the global optimizer owner.
+    # Each accumulation/sharding intersection shares one partial per bucket.
+    # Every subgroup owner represents its own intersection.
     accumulated_bytes = {rank: 0 for rank in cpu_ranks}
     hierarchies: list[BucketHierarchy] = []
     for bucket in buckets:
@@ -241,7 +252,8 @@ def _plan_storage(
             continue
         local_groups: list[GroupSpec] = []
         representatives: list[int] = []
-        for members in _accumulation_groups(topology, used_groups[bucket.group].ranks):
+        for members in _accumulation_groups(topology, used_groups[bucket.group].ranks, partitions[bucket.group]):
+            owner = bucket.owner_for(members[0])
             domain = _placement_domain(bucket)
             replica_members = used_groups[bucket.group].ranks
             target = locations[domain][replica_members.index(members[0])]
@@ -249,11 +261,11 @@ def _plan_storage(
             for rank in members:
                 storage = _round_trip_cost(topology, "cpu", target, rank,
                                            bucket.numel * 4, bucket.numel * _DTYPE_WIDTH[bucket.dtype])
-                wire = _round_trip_cost(topology, "cpu", rank, bucket.owner_rank,
+                wire = _round_trip_cost(topology, "cpu", rank, owner,
                                         bucket.numel * 4, bucket.numel * _DTYPE_WIDTH[bucket.dtype])
                 costs[rank] = None if storage is None or wire is None else storage + wire
             complete = _complete_costs(costs)
-            representative = (bucket.owner_rank if bucket.owner_rank in members else
+            representative = (owner if owner in members else
                               min(members, key=lambda rank: (accumulated_bytes[rank],
                                                             0.0 if complete is None else complete[rank], rank)))
             accumulated_bytes[representative] += bucket.numel * 4
@@ -261,12 +273,12 @@ def _plan_storage(
             representatives.append(representative)
         hierarchies.append(BucketHierarchy(bucket.id, tuple(local_groups), tuple(representatives)))
 
-    shard_buckets: dict[tuple[int, str, int], list[BucketLayout]] = {}
+    shard_buckets: dict[tuple[int, str, int, tuple[int, ...]], list[BucketLayout]] = {}
     for bucket in buckets:
-        shard_buckets.setdefault((bucket.stage, bucket.group, bucket.owner_rank), []).append(bucket)
+        shard_buckets.setdefault((bucket.stage, bucket.group, bucket.owner_rank, bucket.owner_ranks), []).append(bucket)
     shards = tuple(OptimizerShardLayout(f"shard{index}", group, stage, owner,
-                                        tuple(bucket.id for bucket in members))
-                   for index, ((stage, group, owner), members) in enumerate(sorted(shard_buckets.items())))
+                                        tuple(bucket.id for bucket in members), owners)
+                   for index, ((stage, group, owner, owners), members) in enumerate(sorted(shard_buckets.items())))
 
     buffers: list[PersistentBufferSpec] = []
     for index, domain in enumerate(sorted(domains)):
@@ -289,7 +301,7 @@ def _plan_storage(
             masters = [item for item in items if item.master_weight_residency == location]
             suffix = f"/{location}" if len(master_locations) > 1 else ""
             buffers.append(PersistentBufferSpec(f"{shard.id}/master{suffix}", "master", "float32",
-                sum(item.numel for item in masters), (shard.owner_rank,), _regions(masters), location=location))
+                sum(item.numel for item in masters), shard.owner_ranks, _regions(masters), location=location))
         for name in sorted({name for item in items for name in item.state_names}):
             states = [item for item in items if name in item.state_names]
             state_locations = sorted({item.optimizer_state_residency for item in states})
@@ -297,7 +309,7 @@ def _plan_storage(
                 selected = [item for item in states if item.optimizer_state_residency == location]
                 suffix = f"/{location}" if len(state_locations) > 1 else ""
                 buffers.append(PersistentBufferSpec(f"{shard.id}/state/{name}{suffix}", "state", "float32",
-                    sum(item.numel for item in selected), (shard.owner_rank,), _regions(selected), name,
+                    sum(item.numel for item in selected), shard.owner_ranks, _regions(selected), name,
                     location=location))
     return shards, tuple(buffers), tuple(hierarchies)
 
@@ -309,8 +321,16 @@ def plan_bucket_layout(
     balance_by: str = "state_bytes",
     rank_hosts: Mapping[int, int] | None = None,
     topology: ResourceTopology | None = None,
+    optimizer_shard_groups: Mapping[str, Sequence[GroupSpec]] | None = None,
 ) -> BucketLayoutPlan:
     """Pack compatible whole parameters, assign whole buckets, then lay out arenas.
+
+    optimizer_shard_groups optionally maps a replica-group name to a complete,
+    disjoint partition of explicit GroupSpecs. Each subgroup gets one owner per
+    bucket and one complete copy of its master/optimizer state. Parameters keep
+    one logical key. owner_rank constraints identify the canonical norm owner;
+    other subgroups choose their own owners. Omitting a group retains ordinary
+    full-replica-group owner sharding. State capacity and timing count all copies.
 
     The soft bucket target counts the declared gradient storage bytes. Oversized parameters stay
     intact. Every referenced replica group must lie in the declared PP stage;
@@ -327,8 +347,11 @@ def plan_bucket_layout(
     buckets; no parameter or matrix is silently split. Timing balance requires
     an explicit finite estimate for every parameter.
 
-    CPU gradients use each replica group's intersection with declared shared
-    memory domains. Domain partial sums reduce to the global optimizer owner.
+    CPU gradients use each replica group's intersection with selected shared
+    accumulation groups and optimizer subgroups. Shared-memory topology remains
+    independent of optimizer scope; a sharing intersection never crosses a
+    selected optimizer subgroup. Each route reduces partial sums to that
+    subgroup's optimizer owner before owner synchronization.
     Legacy rank_hosts constructs one domain per physical host. A topology can
     instead describe multiple domains on one host or a domain spanning hosts;
     the runtime must support its declared memory backend. Domain capacities
@@ -388,6 +411,33 @@ def plan_bucket_layout(
             raise ValueError("Timing balance requires optimizer_seconds for every parameter")
         used_groups[group.name] = group
     ranks = sorted({rank for group in used_groups.values() for rank in group.ranks})
+    partitions: dict[str, tuple[GroupSpec, ...]] = {}
+    if optimizer_shard_groups is not None:
+        if not isinstance(optimizer_shard_groups, Mapping):
+            raise TypeError("optimizer_shard_groups must map replica group names to GroupSpec partitions")
+        if set(optimizer_shard_groups) - used_groups.keys():
+            raise ValueError("Optimizer sharding partitions refer to unknown or unused replica groups")
+        known_groups = dict(by_group)
+        for name, selection in optimizer_shard_groups.items():
+            if isinstance(selection, (str, bytes)) or not isinstance(selection, Sequence):
+                raise TypeError("Optimizer sharding partitions must contain GroupSpec entries")
+            selected = tuple(selection)
+            if not selected or any(not isinstance(group, GroupSpec) for group in selected):
+                raise ValueError("Optimizer sharding partitions require nonempty GroupSpec entries")
+            seen = set()
+            for group in selected:
+                if seen.intersection(group.ranks):
+                    raise ValueError("Optimizer sharding groups must form a disjoint partition")
+                seen.update(group.ranks)
+                if group.ranks != tuple(sorted(group.ranks)):
+                    raise ValueError("Optimizer sharding group ranks must be sorted")
+                if known_groups.setdefault(group.name, group) != group:
+                    raise ValueError("Optimizer sharding group name denotes different memberships")
+            if seen != set(used_groups[name].ranks):
+                raise ValueError("Optimizer sharding groups must partition the complete replica group")
+            if len({group.name for group in selected}) != len(selected):
+                raise ValueError("Optimizer sharding groups must have unique names")
+            partitions[name] = tuple(sorted(selected, key=lambda group: group.name))
     cpu_ranks = {rank for parameter in parameters if parameter.gradient_residency == "cpu"
                  for rank in used_groups[parameter.group].ranks}
     if topology is not None and not isinstance(topology, ResourceTopology):
@@ -442,14 +492,27 @@ def plan_bucket_layout(
         domain = _placement_domain(parameter)
         domains.setdefault(domain, []).append(parameter)
     candidates = _pack_parameters(domains, bucket_target_bytes)
-    owners, state_bytes, seconds = _assign_owners(
-        candidates, parameters, used_groups, ranks,
-        limits=limits, topology=topology, balance_by=balance_by,
+    owner_candidates, owner_groups, candidate_copies = [], dict(used_groups), []
+    for domain, items, constraint in candidates:
+        copies = []
+        for group in partitions.get(domain[1], (used_groups[domain[1]],)):
+            owner_groups[group.name] = group
+            copies.append((len(owner_candidates), group))
+            owner_candidates.append(((domain[0], group.name, *domain[2:]), items,
+                                     constraint if constraint in group.ranks else None))
+        candidate_copies.append(copies)
+    assigned, state_bytes, seconds = _assign_owners(
+        owner_candidates, parameters, owner_groups, ranks,
+        limits=limits, topology=topology, balance_by=balance_by, optimizer_shard_groups=partitions,
     )
+    owners = {index: constraint if constraint is not None else assigned[candidate_copies[index][0][0]]
+              for index, (_, _, constraint) in enumerate(candidates)}
+    bindings = {index: tuple(OptimizerOwnership(group, assigned[copy]) for copy, group in candidate_copies[index])
+                if domain[1] in partitions else () for index, (domain, _, _) in enumerate(candidates)}
     buckets = tuple(BucketLayout(
         f"bucket{index}", tuple(item.key for item in items), domain[1], domain[0], owners[index],
         domain[2], domain[3], sum(item.numel for item in items), _regions(items),
-        domain[4], domain[5], domain[6], domain[7],
+        domain[4], domain[5], domain[6], domain[7], bindings[index],
     ) for index, (domain, items, _) in enumerate(candidates))
 
     shards, buffers, hierarchies = _plan_storage(buckets, domains, used_groups, by_key, topology, cpu_ranks)

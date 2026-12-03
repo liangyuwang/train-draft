@@ -59,9 +59,12 @@ class UpdateGraphPlan:
     publication_ids: Mapping[str, str]
     statistics_id: str | None
     acceptance_id: str | None
-    # Each unique owner parameter maps to exactly one local statistics task.
+    # Each local optimizer-owner parameter maps to one local statistics task.
     # Parameters sharing a final contribution and bucket share that task.
     local_statistics_ids: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
+    # Actual subgroup reductions, before any owner-copy synchronization. CPU
+    # hierarchy resource binding applies to these tasks, not owner_sync tasks.
+    subgroup_reduction_ids: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
 
 
 def _task_ids(values: Sequence[str], label: str) -> tuple[str, ...]:
@@ -116,13 +119,15 @@ class UpdateGraphBuilder:
     work. Reduction dependencies can add a shared prerequisite when required.
 
     A caller integrating P2P and collectives supplies globally agreed order IDs
-    under ``reduce/{bucket_id}``, ``statistics`` and ``publish/{bucket_id}``. Otherwise the
-    default ordering is all reductions, optional statistics, then publications.
+    under ``reduce/{bucket_id}``, ``owner_sync/{bucket_id}`` (hybrid owners only),
+    ``statistics`` and ``publish/{bucket_id}``. Otherwise the default ordering is
+    subgroup reductions, owner synchronization, statistics, then publications.
     Only local keys (and statistics when enabled) need custom entries. Keys are
     processed in the supplied order to bound optimizer/publication windows;
     custom communication order must be compatible with those slot lifetimes.
 
-    This compiler uses SUM and counts only owner gradients in global statistics.
+    This compiler uses SUM and counts each parameter's canonical owner once in
+    the global norm. Every optimizer owner contributes its finite flag.
     Loss normalization and choosing actual replica groups remain caller duties.
     Local statistics are partitioned by final block contribution and reduction
     bucket, so each partition can run as soon as its own reduction completes.
@@ -169,16 +174,36 @@ class UpdateGraphBuilder:
             layout.buckets if layout is not None else self.buckets))
         self.bucket_order = layout.bucket_ids if layout is not None else self.parameter_order
         index = {key: position for position, key in enumerate(self.bucket_order)}
+        self.local_owners = MappingProxyType({bucket.id: bucket.owner_for(store.rank)
+                                              for bucket in self.buckets})
+        self.update_groups = MappingProxyType({
+            bucket.id: (bucket.optimizer_group_for(store.rank).name
+                        if bucket.optimizer_group_for(store.rank) is not None else bucket.group)
+            for bucket in self.buckets
+        })
+        self.owner_groups = MappingProxyType({
+            bucket.id: bucket.owner_group for bucket in self.buckets
+            if bucket.owner_group is not None and bucket.owner_group.size > 1
+        })
         required = [token for bucket in self.buckets
                     for token in (f"reduce/{bucket.id}", f"publish/{bucket.id}")]
+        required.extend(f"owner_sync/{bucket.id}" for bucket in self.buckets
+                        if bucket.id in self.owner_groups and self.local_owners[bucket.id] == store.rank)
         if self.settings.check_finite or self.settings.max_grad_norm is not None:
             required.append("statistics")
         if communication_orders is None:
+            # Use the global layout even on ranks that own no replica. A fixed
+            # bucket-sized interval keeps the statistics order world-consistent.
+            has_owner_sync = any(getattr(bucket, "owner_group", None) is not None and bucket.owner_group.size > 1
+                                 for bucket in (layout.buckets if layout is not None else self.buckets))
+            statistics_order = len(index) * (2 if has_owner_sync else 1)
             orders = {
                 **{f"reduce/{bucket.id}": index[bucket.id] for bucket in self.buckets},
-                **{f"publish/{bucket.id}": len(index) + 1 + index[bucket.id]
+                **{f"owner_sync/{bucket.id}": len(index) + index[bucket.id]
+                   for bucket in self.buckets if bucket.id in self.owner_groups},
+                **{f"publish/{bucket.id}": statistics_order + 1 + index[bucket.id]
                    for bucket in self.buckets},
-                "statistics": len(index),
+                "statistics": statistics_order,
             }
         else:
             orders = dict(communication_orders)
@@ -192,19 +217,26 @@ class UpdateGraphBuilder:
         self.orders = MappingProxyType(orders)
         local_publications = set()
         for bucket in self.buckets:
-            owner = bucket.owner_rank
+            owner = self.local_owners[bucket.id]
             if any(store.entries[key].spec.owner_rank != owner for key in bucket.keys):
-                raise ValueError("All bucket members must share one optimizer owner")
+                raise ValueError("All bucket members must share their local optimizer owner")
             if communicator is None:
-                if owner != store.rank:
+                if owner != store.rank or bucket.id in self.owner_groups:
                     raise ValueError("Remote owners require a communicator")
                 local_publications.add(bucket.id)
             else:
                 if any(self.parameter_groups.get(key) != bucket.group for key in bucket.keys):
                     raise ValueError(f"Bucket {bucket.id} members must share its replica group")
-                group, _ = communicator.groups.resolve(bucket.group)
+                replica_group, _ = communicator.groups.resolve(bucket.group)
+                group, _ = communicator.groups.resolve(self.update_groups[bucket.id])
+                if not set(group.ranks) <= set(replica_group.ranks):
+                    raise ValueError("Optimizer subgroup must belong to the parameter replica group")
                 if store.rank not in group.ranks or owner not in group.ranks:
-                    raise ValueError(f"Bucket {bucket.id} owner and local rank must belong to its replica group")
+                    raise ValueError(f"Bucket {bucket.id} owner and local rank must belong to its optimizer group")
+                if bucket.id in self.owner_groups and owner == store.rank:
+                    owner_group, _ = communicator.groups.resolve(self.owner_groups[bucket.id].name)
+                    if tuple(owner_group.ranks) != self.owner_groups[bucket.id].ranks:
+                        raise ValueError("Optimizer-owner synchronization group differs from the layout")
                 if len(group.ranks) == 1:
                     local_publications.add(bucket.id)
         self.local_publications = frozenset(local_publications)
@@ -253,6 +285,7 @@ class UpdateGraphBuilder:
 
         manifest: list[CommunicationCall] = []
         reductions: dict[str, str] = {}
+        subgroup_reductions: dict[str, str] = {}
         publications: dict[str, str] = {}
         cleanup: list[str] = []
         for bucket in self.buckets:
@@ -262,22 +295,42 @@ class UpdateGraphBuilder:
                 gradient = self.store.bucket_gradient(bucket.id)
                 if self.communicator is not None:
                     if bucket.gradient_residency == "cpu":
-                        return self.communicator.host_reduce(ctx, bucket.id, gradient)
+                        return self.communicator.host_reduce(ctx, bucket.cpu_route_for(self.store.rank), gradient)
                     return self.communicator.reduce_to_owner(
-                        ctx, gradient, group=bucket.group, owner=bucket.owner_rank,
+                        ctx, gradient, group=self.update_groups[bucket.id], owner=self.local_owners[bucket.id],
                     )
                 return gradient
 
             order = self.orders[f"reduce/{key}"]
             cpu = bucket.gradient_residency == "cpu"
+            group = self.update_groups[key]
+            owner = self.local_owners[key]
             reductions[key] = add(f"reduce/{key}", Lane.CPU_COMM if cpu else Lane.COMM, reduce,
                                   (*(last_backward[member] for member in bucket.keys),
                                    *reduction_dependencies), order=order,
-                                  communication_queue=bucket.group if not cpu and self.communicator is not None else None)
+                                  communication_queue=group if not cpu and self.communicator is not None else None)
+            subgroup_reductions[key] = reductions[key]
             if self.communicator is not None:
-                manifest.append(CommunicationCall(order, bucket.group, "reduce",
-                    (bucket.numel,), bucket.grad_storage_dtype, root=bucket.owner_rank,
-                    domain="cpu" if cpu else "device", communication_queue=None if cpu else bucket.group))
+                manifest.append(CommunicationCall(order, group, "reduce",
+                    (bucket.numel,), bucket.grad_storage_dtype, root=owner,
+                    domain="cpu" if cpu else "device", communication_queue=None if cpu else group))
+            if key in self.owner_groups and owner == self.store.rank:
+                owner_group = self.owner_groups[key].name
+
+                def synchronize_owners(ctx: TaskContext, bucket: BucketLayout = bucket,
+                                       group: str = owner_group) -> Any:
+                    gradient = self.store.bucket_gradient(bucket.id)
+                    operation = (self.communicator.cpu_all_reduce if bucket.gradient_residency == "cpu"
+                                 else self.communicator.all_reduce)
+                    return operation(ctx, gradient, group=group, operation="sum")
+
+                order = self.orders[f"owner_sync/{key}"]
+                reductions[key] = add(f"owner_sync/{key}", Lane.CPU_COMM if cpu else Lane.COMM,
+                    synchronize_owners, (reductions[key],), order=order,
+                    communication_queue=None if cpu else owner_group)
+                manifest.append(CommunicationCall(order, owner_group, "all_reduce_sum",
+                    (bucket.numel,), bucket.grad_storage_dtype,
+                    domain="cpu" if cpu else "device", communication_queue=None if cpu else owner_group))
 
         norm_id: str | None = None
         acceptance_id: str | None = None
@@ -297,7 +350,7 @@ class UpdateGraphBuilder:
             operation, size = ("sum", 2) if clipping else ("max", 1)
             partials: dict[str, list[str]] = {"cpu": [], "device": []}
             for bucket in self.buckets:
-                if bucket.owner_rank != self.store.rank:
+                if self.local_owners[bucket.id] != self.store.rank:
                     continue
                 # The lowerer records the FINAL contribution, including all
                 # shared uses and microbatches. A CPU key points at its final
@@ -311,10 +364,23 @@ class UpdateGraphBuilder:
                 device = "cpu" if cpu else self.store.device
                 for keys in by_ready.values():
                     entries = tuple(self.store.entries[key] for key in keys)
+
+                    def statistics(ctx: TaskContext, entries=entries, device=device,
+                                   canonical: bool = bucket.owner_rank == self.store.rank) -> Any:
+                        gradients = (entry.gradient for entry in entries)
+                        if not clipping or canonical:
+                            return calculation(gradients, device=device)
+                        import torch
+
+                        # Replicated optimizer owners must not multiply the
+                        # squared norm, but each still reports nonfinite data.
+                        result = torch.zeros(2, dtype=torch.float32, device=device)
+                        result[1:].copy_(finite_statistics(gradients, device=device))
+                        return result
+
                     partial = add(f"gradient_statistics/part{sum(map(len, partials.values()))}",
                         Lane.CPU if cpu else Lane.AUX_COMPUTE,
-                        lambda ctx, entries=entries, device=device: calculation(
-                            (entry.gradient for entry in entries), device=device),
+                        statistics,
                         (reductions[bucket.id],), priority=10)
                     partials["cpu" if cpu else "device"].append(partial)
                     local_statistics_ids.update((key, partial) for key in keys)
@@ -371,7 +437,7 @@ class UpdateGraphBuilder:
             acceptance_id = add("accept_gradients", Lane.CPU, accept, (host_stats,))
 
         optimizer_phase: str | None = None
-        if any(bucket.owner_rank == self.store.rank and bucket.optimizer_state_residency == "cpu"
+        if any(self.local_owners[bucket.id] == self.store.rank and bucket.optimizer_state_residency == "cpu"
                for bucket in self.buckets):
             optimizer_phase = add("optimizer_phase_ready", Lane.CPU, lambda ctx: None,
                 (begin_id, *optimizer_dependencies, *(last_backward[key] for key in self.keys),
@@ -381,6 +447,8 @@ class UpdateGraphBuilder:
         previous_device_publication: str | None = None
         for position, bucket in enumerate(self.buckets):
             key = bucket.id
+            owner = self.local_owners[key]
+            group = self.update_groups[key]
             bucket_releases = tuple(dict.fromkeys(
                 task for member in bucket.keys for task in releases[member]
             ))
@@ -388,14 +456,14 @@ class UpdateGraphBuilder:
                 (commits[position - self.settings.optimizer_window],)
                 if position >= self.settings.optimizer_window else (begin_id,)
             )
-            if (bucket.owner_rank == self.store.rank and bucket.optimizer_state_residency == "cpu"
+            if (owner == self.store.rank and bucket.optimizer_state_residency == "cpu"
                     and optimizer_phase is not None):
                 slot_deps = (*slot_deps, optimizer_phase)
             update_deps: tuple[str, ...] = slot_deps
             component_update = (bucket.master_weight_residency == "device"
                                 or bucket.optimizer_state_residency == "device")
             if component_update:
-                if bucket.owner_rank == self.store.rank:
+                if owner == self.store.rank:
                     def stage_component(ctx: TaskContext, key: str = key) -> Any:
                         coefficient = ctx.get(acceptance_id) if acceptance_id is not None else 1.0
                         return self.store.stage_component_update(key, coefficient)
@@ -418,7 +486,7 @@ class UpdateGraphBuilder:
                 elif acceptance_id is not None:
                     update_deps = (*slot_deps, acceptance_id)
             if bucket.gradient_residency == "cpu":
-                if not component_update and bucket.owner_rank == self.store.rank:
+                if not component_update and owner == self.store.rank:
                     prepare_deps = (*slot_deps, reductions[key],
                                     *((acceptance_id,) if acceptance_id is not None else ()))
 
@@ -452,13 +520,14 @@ class UpdateGraphBuilder:
                 elif not component_update and acceptance_id is not None:
                     update_deps = (*slot_deps, acceptance_id)
 
-                def publish_cpu(ctx: TaskContext, key: str = key) -> Any:
+                def publish_cpu(ctx: TaskContext, key: str = key,
+                                route: str = bucket.cpu_route_for(self.store.rank)) -> Any:
                     tensor = self.store.bucket_backing(key)
                     prepare = lambda: self.store.prepare_cpu_publication(key, self._version(ctx) + 1)
                     if self.communicator is None:
                         prepare()
                     else:
-                        self.communicator.host_broadcast(ctx, key, tensor, prepare=prepare)
+                        self.communicator.host_broadcast(ctx, route, tensor, prepare=prepare)
                     return tensor
 
                 order = self.orders[f"publish/{key}"]
@@ -466,8 +535,8 @@ class UpdateGraphBuilder:
                     (*update_deps, reductions[key], *bucket_releases, *commit_dependencies), order=order)
                 publications[key] = published
                 if self.communicator is not None:
-                    manifest.append(CommunicationCall(order, bucket.group, "broadcast", (bucket.numel,), bucket.dtype,
-                                                      root=bucket.owner_rank, domain="cpu"))
+                    manifest.append(CommunicationCall(order, group, "broadcast", (bucket.numel,), bucket.dtype,
+                                                      root=owner, domain="cpu"))
                 if bucket.residency == Residency.RESIDENT.value:
                     staged = add(f"publish/{key}/cpu_stage", Lane.CPU,
                         lambda ctx, key=key: self.store.stage_cpu_publication(key, self._version(ctx) + 1), (published,))
@@ -482,7 +551,7 @@ class UpdateGraphBuilder:
                 commits.append(add(f"publish/{key}/commit", Lane.CPU,
                     lambda ctx, key=key: self.store.commit_cpu_publication(key, self._version(ctx) + 1), publication_deps))
                 continue
-            if not component_update and bucket.owner_rank == self.store.rank:
+            if not component_update and owner == self.store.rank:
                 staged = add(f"optimizer/{key}/stage", Lane.CPU,
                              lambda ctx, key=key: self.store.stage_optimizer_bucket(key), slot_deps)
                 loaded = add(f"optimizer/{key}/load", Lane.H2D,
@@ -551,7 +620,8 @@ class UpdateGraphBuilder:
             def publish(ctx: TaskContext, bucket: BucketLayout = bucket, source: str = loaded_pub) -> Any:
                 tensor = ctx.get(source)
                 if self.communicator is not None:
-                    self.communicator.broadcast(ctx, tensor, group=bucket.group, owner=bucket.owner_rank)
+                    self.communicator.broadcast(ctx, tensor, group=self.update_groups[bucket.id],
+                                                owner=self.local_owners[bucket.id])
                 return tensor
 
             order = self.orders[f"publish/{key}"]
@@ -559,7 +629,7 @@ class UpdateGraphBuilder:
                                  else (previous_device_publication,))
             published = add(f"publish/{key}/broadcast", Lane.COMM, publish,
                             (loaded_pub, *publication_order), order=order,
-                            communication_queue=bucket.group if self.communicator is not None else None)
+                            communication_queue=group if self.communicator is not None else None)
             publications[key] = published
             # The global planner's publication order and the optimizer window
             # use the same bucket order. Keep its completion chain explicit
@@ -569,9 +639,9 @@ class UpdateGraphBuilder:
                 lambda ctx: None, (published,), priority=20)
             cleanup.append(previous_device_publication)
             if self.communicator is not None:
-                manifest.append(CommunicationCall(order, bucket.group, "broadcast",
-                    (bucket.numel,), bucket.dtype, root=bucket.owner_rank, communication_queue=bucket.group))
-            if bucket.owner_rank == self.store.rank:
+                manifest.append(CommunicationCall(order, group, "broadcast",
+                    (bucket.numel,), bucket.dtype, root=owner, communication_queue=group))
+            if owner == self.store.rank:
                 commits.append(add(f"publish/{key}/commit", Lane.CPU,
                     lambda ctx, key=key, source=published: self.store.commit_owner_bucket_publication(
                         key, self._version(ctx) + 1, ctx.get(source)), (published, pub_release)))
@@ -593,5 +663,5 @@ class UpdateGraphBuilder:
         return UpdateGraphPlan(
             tuple(commits), tuple(cleanup), tuple(sorted(manifest, key=lambda call: call.order)),
             MappingProxyType(reductions), MappingProxyType(publications), norm_id, acceptance_id,
-            MappingProxyType(local_statistics_ids),
+            MappingProxyType(local_statistics_ids), MappingProxyType(subgroup_reductions),
         )

@@ -88,8 +88,9 @@ def validate_joint_graphs(
 ) -> None:
     """Validate complete rank graphs, including their local compute and lifetime gates.
 
-    Joint communication ordinals identify the same atomic operation globally.
-    Matching communication completions are merged; launch/readiness nodes stay
+    Joint communication ordinals identify one atomic operation, or matching
+    reductions/publications over disjoint optimizer sharding groups. Matching
+    completions are merged per group; launch/readiness nodes stay
     rank-local. A launch-order edge never becomes a prior-completion edge.
     Fused graphs include deterministic lane and resource admission dependencies
     in their descriptions, so those waits also participate in cycle detection.
@@ -101,9 +102,9 @@ def validate_joint_graphs(
         raise ValueError("All rank graphs must agree on the communication concurrency mode")
     communication_concurrency = modes[0]
     validate_manifests(mesh.groups(), manifests, communication_concurrency=communication_concurrency)
-    identities: dict[int, tuple[object, ...]] = {}
-    participants: dict[int, set[int]] = {}
-    expected_participants: dict[int, set[int]] = {}
+    identities: dict[int, dict[str, tuple[object, ...]]] = {}
+    participants: dict[tuple[int, str], set[int]] = {}
+    expected_participants: dict[tuple[int, str], set[int]] = {}
     groups = {group.name: group for group in mesh.groups()}
     dependencies: dict[str, tuple[str, ...]] = {}
     for rank, description in descriptions.items():
@@ -163,9 +164,10 @@ def validate_joint_graphs(
             if queues.get(key) != calls[ordinal].communication_queue:
                 raise ValueError("Graph communication queue differs from its declared manifest")
         for call in calls.values():
+            operation_key = (call.order, call.group)
             if call.operation == "fused":
                 identity = (call.group, "fused", call.fused)
-                expected_participants[call.order] = set(groups[call.group].ranks)
+                expected_participants[operation_key] = set(groups[call.group].ranks)
             elif call.operation == "batch_p2p":
                 # The manifest validator verifies complementary message order.
                 # Preserve that order in the canonical identity and collapse
@@ -177,24 +179,36 @@ def validate_joint_graphs(
                     for message in call.transfers
                 )
                 identity = (call.group, "batch_p2p", messages)
-                expected_participants[call.order] = {rank, call.transfers[0].peer}
+                expected_participants[operation_key] = {rank, call.transfers[0].peer}
             elif call.operation in {"send", "recv"}:
                 assert call.peer is not None  # Validated by validate_manifests.
                 identity = (call.group, "p2p", tuple(sorted((rank, call.peer))), call.shape, call.dtype)
-                expected_participants[call.order] = {rank, call.peer}
+                expected_participants[operation_key] = {rank, call.peer}
             else:
                 # All-to-all participants may have different leading input
                 # sizes; the manifest validator already verifies every split.
                 shape = call.shape[1:] if call.operation == "all_to_all" else call.shape
                 identity = (call.group, call.operation, call.root, shape, call.dtype, call.domain)
-                expected_participants[call.order] = set(groups[call.group].ranks)
-            if call.order in identities and identities[call.order] != identity:
-                raise ValueError("Joint ordinals must identify one global communication operation")
-            identities[call.order] = identity
-            participants.setdefault(call.order, set()).add(rank)
+                expected_participants[operation_key] = set(groups[call.group].ranks)
+            simultaneous = identities.setdefault(call.order, {})
+            if call.group in simultaneous:
+                if simultaneous[call.group] != identity:
+                    raise ValueError("Joint ordinals must identify one global communication operation")
+            else:
+                for other_group, other in simultaneous.items():
+                    if (call.operation not in {"reduce", "broadcast"} or other[1] != call.operation
+                            or other[3:] != identity[3:]
+                            or set(groups[other_group].ranks).intersection(groups[call.group].ranks)):
+                        raise ValueError("Joint ordinals must identify one global communication operation "
+                                         "or matching reductions/publications on disjoint groups")
+                simultaneous[call.group] = identity
+            participants.setdefault(operation_key, set()).add(rank)
 
         def completion(key: str) -> str:
-            return f"communication/{communication[key]}" if key in communication else f"done/rank{rank}/{key}"
+            if key in communication:
+                ordinal = communication[key]
+                return f"communication/{ordinal}/{calls[ordinal].group}"
+            return f"done/rank{rank}/{key}"
 
         def launch(key: str) -> str:
             return f"launch/rank{rank}/{key}"

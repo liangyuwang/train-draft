@@ -1,0 +1,232 @@
+"""Real four-rank optimizer replicas, shared CPU gradients and checkpoint fences."""
+from copy import deepcopy
+from contextlib import ExitStack
+from datetime import timedelta
+import importlib.util
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+
+def _worker(rank, rendezvous):
+    import faulthandler
+    faulthandler.dump_traceback_later(30, repeat=True)
+    import torch
+    import torch.distributed as dist
+    from tierweave.core import GroupRegistry, GroupSpec, MemoryDomain, ParallelTopology, ResourceTopology
+    from tierweave.runtime import Communicator, Executor, ProcessGroups, Residency, TorchBackend
+    from tierweave.training import EngineConfig, Microbatch, OptimizerConfig, ParameterSpec, ParameterStore, TrainingEngine
+    from tierweave.training.adapters import gpt_invocations
+    from tierweave.training.layout import ParameterLayoutSpec
+    from tierweave.training.optimizers import get_optimizer
+    from tierweave.training.planning import plan_bucket_layout
+
+    torch.set_num_threads(1)
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=4,
+                            timeout=timedelta(seconds=60))
+    replica = GroupSpec("replicas", "replica", (0, 1, 2, 3))
+    # One selected shared arena domain intentionally crosses every optimizer
+    # partition. Planning must refine it, without altering the topology input.
+    topology = ResourceTopology(dict.fromkeys(range(4), 0), (MemoryDomain("shared", (0, 1, 2, 3)),))
+
+    def model():
+        torch.manual_seed(207)
+        return torch.nn.Sequential(torch.nn.Linear(2, 3, bias=False), torch.nn.Linear(3, 2, bias=False))
+
+    def batch(member, step):
+        value = torch.tensor([[0.2, 0.7], [0.4, -0.3]]) + member * 0.3 + step * 0.1
+        return value, value.flip(-1) * 0.6
+
+    def loss(output, target):
+        return (output - target).square().sum()
+
+    cases = (
+        ("device", "cpu", "streamed", "adamw", ((0, 1), (2, 3))),
+        ("cpu", "cpu", "streamed", "adamw", ((0, 2), (1, 3))),
+        ("device", "device", "resident", "muon", ((0, 1), (2, 3))),
+        ("cpu", "device", "resident", "adamw", ((0,), (1,), (2,), (3,))),
+        ("device", "cpu", "streamed", "adamw", ((0,), (1, 2, 3))),
+    )
+    try:
+        for case, (gradient_where, state_where, residency, algorithm, partitions) in enumerate(cases):
+            print(f"rank={rank} case={case} setup", flush=True)
+            config = OptimizerConfig(kind=algorithm, lr=0.012, weight_decay=0.03, orthogonal_dtype="float32")
+            implementation = get_optimizer(config)
+            module, reference = model(), model()
+            initial = {key: value.detach().clone() for key, value in module.named_parameters()}
+            declarations = tuple(ParameterLayoutSpec(
+                key, tuple(value.shape), 0, replica.name, dtype="float32", residency=residency,
+                state_names=implementation.plan(value.shape, config).state_names,
+                gradient_residency=gradient_where, master_weight_residency=state_where,
+                optimizer_state_residency=state_where,
+            ) for key, value in initial.items())
+            subgroups = tuple(GroupSpec(f"optimizer/shard{index}", "optimizer_shard", ranks)
+                             for index, ranks in enumerate(partitions))
+            layout = plan_bucket_layout(
+                declarations, (replica,), rank_stages=dict.fromkeys(range(4), 0),
+                bucket_target_bytes=24, topology=topology,
+                optimizer_shard_groups={replica.name: subgroups},
+            )
+            parallel = ParallelTopology(GroupRegistry(4, (replica, *layout.optimizer_groups)))
+            groups = ProcessGroups.create(parallel, backend="gloo", warmup=False)
+            communicator = Communicator(groups)
+            specs = {key: ParameterSpec(
+                key, dtype="float32", residency=Residency(residency), optimizer=config,
+                gradient_residency=gradient_where, master_weight_residency=state_where,
+                optimizer_state_residency=state_where,
+            ) for key in initial}
+            store = None
+            try:
+                if case == 0:
+                    bad_initial = {key: value.clone() for key, value in initial.items()}
+                    if rank == 3:
+                        bad_initial["0.weight"].add_(1)
+                    try:
+                        ParameterStore.from_plan(layout, specs, bad_initial, device="cpu", rank=rank,
+                                                 communicator=communicator)
+                    except ValueError as error:
+                        assert "initial values or recipe" in str(error), str(error)
+                    else:
+                        raise AssertionError("Divergent initial optimizer replicas were accepted")
+                    initialize = type(implementation).initialize_state_
+
+                    def divergent(optimizer, master, state, settings):
+                        initialize(optimizer, master, state, settings)
+                        next(iter(state.values())).add_(rank)
+
+                    with patch.object(type(implementation), "initialize_state_", divergent):
+                        try:
+                            ParameterStore.from_plan(layout, specs, initial, device="cpu", rank=rank,
+                                                     communicator=communicator)
+                        except ValueError as error:
+                            assert "Initialized optimizer state replicas disagree" in str(error), str(error)
+                        else:
+                            raise AssertionError("Divergent optimizer initialization was accepted")
+                store = ParameterStore.from_plan(layout, specs, initial, device="cpu", rank=rank,
+                                                  communicator=communicator)
+                print(f"rank={rank} case={case} allocated", flush=True)
+                for key, entry in store.entries.items():
+                    bucket = layout.bucket_for_parameter(key)
+                    assert (entry.master is not None) == (rank in bucket.owner_ranks)
+                    assert entry.spec.owner_rank == bucket.owner_for(rank)
+                    assert tuple(entry.backing.shape) == tuple(initial[key].shape)
+                if gradient_where == "cpu":
+                    for hierarchy in layout.hierarchies:
+                        assert all(any(set(local.ranks) <= set(shard.ranks) for shard in subgroups)
+                                   for local in hierarchy.local_groups)
+                states = {key: implementation.initial_state(value, config)
+                          for key, value in reference.named_parameters()}
+                with TorchBackend("cpu", cpu_workers=2) as backend:
+                    engine = TrainingEngine(
+                        store, gpt_invocations(module, activation_policy="retain" if case % 2 else "recompute"),
+                        Executor(backend), communicator=communicator,
+                        config=EngineConfig(max_grad_norm=0.15),
+                    )
+                    for step in range(2):
+                        reference.zero_grad(set_to_none=True)
+                        expected_loss = sum(loss(reference(batch(member, step)[0]), batch(member, step)[1])
+                                            for member in range(4)) / 4
+                        expected_loss.backward()
+                        torch.nn.utils.clip_grad_norm_(reference.parameters(), 0.15)
+                        for key, value in reference.named_parameters():
+                            direction, states[key] = implementation.update_direction(value.grad, states[key], config, step + 1)
+                            implementation.apply_master_(value, direction, config)
+                        value, target = batch(rank, step)
+                        print(f"rank={rank} case={case} step={step} training", flush=True)
+                        result = engine.train_step([Microbatch(value, target)], loss, loss_scale=0.25,
+                                                   control_group=dist.group.WORLD)
+                        print(f"rank={rank} case={case} step={step} trained", flush=True)
+                        actual_loss = torch.tensor(result.local_loss)
+                        dist.all_reduce(actual_loss)
+                        torch.testing.assert_close(actual_loss, expected_loss.detach(), rtol=2e-5, atol=2e-6)
+                        for key, expected in reference.named_parameters():
+                            entry = store.entries[key]
+                            torch.testing.assert_close(entry.backing, expected, rtol=3e-5, atol=3e-6)
+                            if entry.master is not None:
+                                torch.testing.assert_close(entry.master, expected, rtol=3e-5, atol=3e-6)
+                                for name, expected_state in states[key].items():
+                                    torch.testing.assert_close(entry.optimizer_state[name], expected_state,
+                                                               rtol=3e-5, atol=3e-6)
+                            assert entry.version == step + 1 and entry.active_leases == 0
+                        checkpoint = store.state_dict()
+                        assert checkpoint["format_version"] == 2
+                        store.load_state_dict(checkpoint)
+                        print(f"rank={rank} case={case} step={step} restored", flush=True)
+                        if step == 0:
+                            corrupted = deepcopy(checkpoint)
+                            bucket = layout.bucket_for_parameter("0.weight")
+                            if rank == bucket.owner_ranks[-1]:
+                                state = next(iter(corrupted["parameters"]["0.weight"]["optimizer_state"].values()))
+                                state.add_(1)
+                            try:
+                                store.load_state_dict(corrupted)
+                            except ValueError as error:
+                                assert "state replicas disagree" in str(error), str(error)
+                            else:
+                                raise AssertionError("Divergent checkpoint state replicas were accepted")
+                            # A rejected collective restore cannot partially alter any owner.
+                            for key, entry in store.entries.items():
+                                for name, state in entry.optimizer_state.items():
+                                    torch.testing.assert_close(state, checkpoint["parameters"][key]["optimizer_state"][name])
+                            if case == 0:
+                                topology_changed = deepcopy(checkpoint)
+                                if rank == 0:
+                                    topology_changed["optimizer_ownership"] = {}
+                                try:
+                                    store.load_state_dict(topology_changed)
+                                except ValueError as error:
+                                    assert "shard groups or owners changed" in str(error), str(error)
+                                else:
+                                    raise AssertionError("Checkpoint accepted changed optimizer groups")
+                        assert store.pool.active_leases == 0
+            finally:
+                if store is not None:
+                    store.close()
+                groups.close()
+    finally:
+        faulthandler.cancel_dump_traceback_later()
+        dist.destroy_process_group()
+
+
+@unittest.skipUnless(importlib.util.find_spec("torch") and importlib.util.find_spec("numpy"),
+                     "Requires existing PyTorch/NumPy for distributed certification")
+class OptimizerShardingTrainingTests(unittest.TestCase):
+    def test_four_rank_training_and_collective_checkpoint_consistency(self):
+        environment = dict(os.environ, OMP_NUM_THREADS="1", MKL_NUM_THREADS="1")
+        with tempfile.TemporaryDirectory(prefix="tierweave-optimizer-sharding-") as directory, ExitStack() as stack:
+            rendezvous = (Path(directory) / "rendezvous").as_uri()
+            paths = [Path(directory) / f"rank{rank}.log" for rank in range(4)]
+            logs = [stack.enter_context(path.open("w")) for path in paths]
+            print(f"Worker logs: {directory}", flush=True)
+            workers = [subprocess.Popen(
+                [sys.executable, "-B", "-m", "tests.test_optimizer_sharding_training", "worker", str(rank), rendezvous],
+                cwd=Path(__file__).resolve().parents[1], env=environment,
+                stdout=logs[rank], stderr=subprocess.STDOUT, text=True,
+            ) for rank in range(4)]
+            try:
+                deadline = time.monotonic() + 120
+                while any(worker.poll() is None for worker in workers):
+                    if any(worker.returncode not in (None, 0) for worker in workers):
+                        break
+                    if time.monotonic() >= deadline:
+                        self.fail("Worker timeout:\n" + "\n".join(path.read_text() for path in paths))
+                    time.sleep(0.05)
+                self.assertTrue(all(worker.returncode == 0 for worker in workers),
+                                "\n".join(path.read_text() for path in paths))
+            finally:
+                for worker in workers:
+                    if worker.poll() is None:
+                        worker.kill()
+                    worker.communicate(timeout=5)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "worker":
+        _worker(int(sys.argv[2]), sys.argv[3])
+    else:
+        unittest.main()

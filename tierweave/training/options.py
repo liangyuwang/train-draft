@@ -90,7 +90,7 @@ _ENGINE_OPTIONS = (
     ),
     OptionSpec(
         "engine.max_grad_norm", float, None,
-        description="Optional global norm clipping bound, counting each reduced gradient on its unique owner.",
+        description="Optional global norm clipping bound, counting each reduced gradient on its canonical owner.",
         unit="gradient_norm", minimum=0, minimum_inclusive=False, nullable=True,
         scope="global", change_timing="rebuild_engine_collectively",
         effects=(

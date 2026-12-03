@@ -17,7 +17,9 @@ from typing import Any
 from ..core.communication import GroupSpec
 from ..core.collectives import CpuCommunicationPlan, SharedCollectiveRoute
 from ..core.storage import ParameterRegion, StorageArena
-from .parameter_contracts import ParameterPlacement
+from .parameter_contracts import (
+    OptimizerOwnership, ParameterPlacement, _OptimizerOwnershipView, _optimizer_owners,
+)
 from ..core.precision import DEFAULT_WEIGHT_DTYPE
 from .precision_contracts import DEFAULT_GRAD_STORAGE_DTYPE
 from ..core.topology import MemoryDomain, ResourceTopology
@@ -225,11 +227,13 @@ class PersistentBufferSpec:
 
 
 @dataclass(frozen=True)
-class BucketLayout:
-    """One complete-unit, single-owner communication bucket.
+class BucketLayout(_OptimizerOwnershipView):
+    """One complete-unit bucket with a canonical norm owner.
 
     Regions are relative to this bucket; persistent buffer regions use the
     containing arena's absolute offsets. The wire shape is always flat.
+    An explicit optimizer_owners partition replicates complete master/state
+    copies across subgroups; the default retains one owner for the whole group.
     """
 
     id: str
@@ -245,6 +249,7 @@ class BucketLayout:
     master_weight_residency: str = "cpu"
     optimizer_state_residency: str = "cpu"
     grad_storage_dtype: str = DEFAULT_GRAD_STORAGE_DTYPE
+    optimizer_owners: tuple[OptimizerOwnership, ...] = ()
 
     def __post_init__(self) -> None:
         _text(self.id, "bucket id")
@@ -277,6 +282,11 @@ class BucketLayout:
         object.__setattr__(self, "gradient_residency", _gradient_residency(self.gradient_residency))
         _component_storage(self.residency, self.gradient_residency, self.master_weight_residency,
                            self.optimizer_state_residency, self.grad_storage_dtype)
+        object.__setattr__(self, "optimizer_owners", _optimizer_owners(self.optimizer_owners, self.owner_rank))
+
+    def cpu_route_for(self, rank: int) -> str:
+        group = self.optimizer_group_for(rank)
+        return self.id if group is None else f"{self.id}/optimizer/{group.name}"
 
     @property
     def shape(self) -> tuple[int, ...]:
@@ -289,11 +299,13 @@ class BucketLayout:
 
 @dataclass(frozen=True)
 class OptimizerShardLayout:
+    """Packed complete-unit state, privately allocated on every owner rank."""
     id: str
     group: str
     stage: int
     owner_rank: int
     bucket_ids: tuple[str, ...]
+    owner_ranks: tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
         _text(self.id, "shard id")
@@ -306,6 +318,12 @@ class OptimizerShardLayout:
         if not ids or len(set(ids)) != len(ids):
             raise ValueError("Shard bucket ids must be nonempty and unique")
         object.__setattr__(self, "bucket_ids", ids)
+        owners = tuple(self.owner_ranks) or (self.owner_rank,)
+        for owner in owners:
+            _integer(owner, "shard owner")
+        if len(set(owners)) != len(owners) or self.owner_rank not in owners:
+            raise ValueError("Shard owners must be unique and include its canonical owner")
+        object.__setattr__(self, "owner_ranks", tuple(sorted(owners)))
 
 
 @dataclass(frozen=True)
@@ -315,8 +333,9 @@ class BucketHierarchy:
     ``local_groups`` retains its original API name but means the intersection
     of the bucket's replica group and a selected accumulation group inside a
     coherent CPU memory domain, not a physical host.
-    Representatives own its partial sum, not necessarily the optimizer state.
-    The global bucket owner must be one representative.
+    Optimizer subgroups further refine these intersections when selected.
+    Representatives own partial sums, not necessarily optimizer state. Every
+    optimizer owner must represent its own refined accumulation intersection.
     """
 
     bucket_id: str
@@ -418,11 +437,20 @@ class BucketLayoutPlan:
         if hosted_stages and set(hosted_stages) != {rank for group in self.groups for rank in group.ranks}:
             raise ValueError("Hosted stages must cover exactly the declared replica-group ranks")
         object.__setattr__(self, "rank_stages", MappingProxyType(hosted_stages))
-        owners: dict[str, int] = {}
+        owners: dict[str, tuple[int, ...]] = {}
+        optimizer_partitions: dict[str, tuple[GroupSpec, ...]] = {}
         stages_by_rank: dict[int, int] = {}
         for bucket in self.buckets:
             if bucket.group not in groups or bucket.owner_rank not in groups[bucket.group].ranks:
                 raise ValueError("Bucket owner must belong to its declared replica group")
+            if bucket.optimizer_owners:
+                partition = tuple(value.group for value in bucket.optimizer_owners)
+                if {rank for group in partition for rank in group.ranks} != set(groups[bucket.group].ranks):
+                    raise ValueError("Optimizer sharding groups must partition the complete replica group")
+            else:
+                partition = ()
+            if optimizer_partitions.setdefault(bucket.group, partition) != partition:
+                raise ValueError("Buckets in one replica group must share its optimizer sharding partition")
             for rank in groups[bucket.group].ranks:
                 if hosted_stages:
                     if bucket.stage not in hosted_stages[rank]:
@@ -437,7 +465,7 @@ class BucketLayoutPlan:
                     bucket.master_weight_residency, bucket.optimizer_state_residency, bucket.grad_storage_dtype
                 ) or spec.owner_rank not in (None, bucket.owner_rank):
                     raise ValueError("Bucket differs from a parameter's placement or owner constraint")
-                owners[spec.key] = bucket.owner_rank
+                owners[spec.key] = bucket.owner_ranks
         object.__setattr__(self, "_bucket_index", MappingProxyType({
             key: bucket for bucket in self.buckets for key in bucket.keys
         }))
@@ -447,8 +475,8 @@ class BucketLayoutPlan:
         for shard in self.shards:
             for identifier in shard.bucket_ids:
                 bucket = buckets.get(identifier)
-                if bucket is None or (bucket.group, bucket.stage, bucket.owner_rank) != (
-                    shard.group, shard.stage, shard.owner_rank
+                if bucket is None or (bucket.group, bucket.stage, bucket.owner_rank, bucket.owner_ranks) != (
+                    shard.group, shard.stage, shard.owner_rank, shard.owner_ranks
                 ):
                     raise ValueError("Shard buckets must share group, stage and owner")
                 assigned.append(identifier)
@@ -473,7 +501,7 @@ class BucketLayoutPlan:
                 region_index[identity] = (buffer, region)
                 expected_dtype = (spec.dtype if buffer.kind in {"backing", "resident"} else
                                   spec.grad_storage_dtype if buffer.kind == "gradient" else "float32")
-                expected_ranks = ((owners[spec.key],) if buffer.kind in {"master", "state"}
+                expected_ranks = (owners[spec.key] if buffer.kind in {"master", "state"}
                                   else groups[spec.group].ranks)
                 expected_location = (spec.gradient_residency if buffer.kind == "gradient" else
                                      spec.master_weight_residency if buffer.kind == "master" else
@@ -518,7 +546,8 @@ class BucketLayoutPlan:
         expected_bytes = {rank: 0 for rank in ranks}
         for buffer in self.buffers:
             if buffer.kind in {"master", "state"}:
-                expected_bytes[buffer.ranks[0]] += buffer.nbytes
+                for rank in buffer.ranks:
+                    expected_bytes[rank] += buffer.nbytes
         if state_bytes != expected_bytes:
             raise ValueError("Owner state accounting differs from the actual buffer capacities")
         seconds = {rank: _seconds(value) for rank, value in self.seconds_by_rank.items()}
@@ -571,10 +600,14 @@ class BucketLayoutPlan:
                     raise ValueError("A local group cannot cross selected accumulation groups")
             expected = {tuple(rank for rank in selected if rank in members)
                         for selected in {topology.accumulation_group(rank) for rank in members}}
+            if bucket.optimizer_owners:
+                expected = {tuple(rank for rank in selected if rank in binding.group.ranks)
+                            for selected in expected for binding in bucket.optimizer_owners
+                            if set(selected).intersection(binding.group.ranks)}
             if {group.ranks for group in hierarchy.local_groups} != expected:
                 raise ValueError("Each accumulation intersection must have exactly one local group per bucket")
-            if bucket.owner_rank not in hierarchy.representatives:
-                raise ValueError("The global optimizer owner must represent its memory domain")
+            if not set(bucket.owner_ranks).issubset(hierarchy.representatives):
+                raise ValueError("Every optimizer owner must represent its accumulation intersection")
         object.__setattr__(self, "rank_hosts", MappingProxyType(hosts))
         object.__setattr__(self, "hierarchies", hierarchies)
         normalized_buffers = []
@@ -584,15 +617,26 @@ class BucketLayoutPlan:
                 continue
             bucket = self.bucket_for_parameter(buffer.regions[0].key)
             shared = buffer.kind in {"backing", "gradient"} and bucket.gradient_residency == "cpu"
+            if shared:
+                # One shared allocation has one membership/endpoint vector.
+                # Different replica groups can place parameters in that arena
+                # only when every region agrees on the actual sharing groups.
+                buffer_hierarchies = tuple(by_bucket[identifier] for identifier in dict.fromkeys(
+                    self.bucket_for_parameter(region.key).id for region in buffer.regions))
+                partition = {group.ranks for group in buffer_hierarchies[0].local_groups}
+                if any({group.ranks for group in hierarchy.local_groups} != partition
+                       for hierarchy in buffer_hierarchies[1:]):
+                    raise ValueError("Shared arena parameters must have the same accumulation partition")
             if not buffer.cpu_locations:
                 targets = ({rank: group.ranks[0] for group in by_bucket[bucket.id].local_groups for rank in group.ranks}
                            if shared else {rank: rank for rank in buffer.ranks})
                 buffer = replace(buffer, cpu_locations=tuple(targets[rank] for rank in buffer.ranks))
             if shared:
-                for group in by_bucket[bucket.id].local_groups:
-                    targets = {buffer.cpu_location(rank) for rank in group.ranks}
-                    if len(targets) != 1 or not targets.issubset(group.ranks):
-                        raise ValueError("Shared arena consumers must select one allocation target in their accumulation group")
+                for hierarchy in buffer_hierarchies:
+                    for group in hierarchy.local_groups:
+                        targets = {buffer.cpu_location(rank) for rank in group.ranks}
+                        if len(targets) != 1 or not targets.issubset(group.ranks):
+                            raise ValueError("Shared arena consumers must select one allocation target in their accumulation group")
             elif buffer.cpu_locations != buffer.ranks:
                 raise ValueError("Private CPU arenas must be allocated at their owning rank")
             normalized_buffers.append(buffer)
@@ -607,6 +651,7 @@ class BucketLayoutPlan:
             if backing.cpu_locations != gradient.cpu_locations:
                 raise ValueError("Shared backing and gradient arenas must use the same CPU locations")
         # Validate reusable physical communicator identities during planning.
+        self.optimizer_groups
         self.cpu_groups
         if topology is not None:
             required = self.cpu_bytes_by_domain
@@ -628,7 +673,7 @@ class BucketLayoutPlan:
     def placements(self) -> tuple[ParameterPlacement, ...]:
         parameters = {spec.key: spec for spec in self.parameters}
         return tuple(ParameterPlacement(key, bucket.stage, bucket.group, bucket.owner_rank,
-                                        parameters[key].shape, bucket.dtype)
+                                        parameters[key].shape, bucket.dtype, bucket.optimizer_owners)
                      for bucket in self.buckets for key in bucket.keys)
 
     def buffers_for_rank(self, rank: int) -> tuple[PersistentBufferSpec, ...]:
@@ -647,29 +692,60 @@ class BucketLayoutPlan:
     @property
     def cpu_groups(self) -> tuple[GroupSpec, ...]:
         groups: dict[str, GroupSpec] = {}
-        for hierarchy in self.hierarchies:
-            for group in (*hierarchy.local_groups, hierarchy.representative_group):
+        by_route = {bucket.cpu_route_for(owner): bucket for bucket in self.buckets
+                    if bucket.gradient_residency == "cpu" for owner in bucket.owner_ranks}
+        for route in self._cpu_routes():
+            bucket = by_route[route.id]
+            for group in (*route.local_groups, route.representative_group,
+                          *((route.group, bucket.owner_group) if bucket.optimizer_owners else ())):
                 previous = groups.setdefault(group.name, group)
                 if previous != group:
                     raise ValueError("CPU group name denotes different memberships")
-        if set(groups).intersection(group.name for group in self.groups):
+        declared_groups = {group.name: group for group in (*self.groups, *self.optimizer_groups)}
+        if any(name in declared_groups and groups[name] != declared_groups[name] for name in groups):
             raise ValueError("Derived CPU group names collide with parameter replica groups")
         return tuple(groups[name] for name in sorted(groups))
 
-    def cpu_communication_plan(self) -> CpuCommunicationPlan:
-        """Project only the execution routes needed by shared CPU collectives."""
+    @property
+    def optimizer_groups(self) -> tuple[GroupSpec, ...]:
+        """Explicit sharding subgroups and owner cohorts needed by the runtime."""
+        groups = {}
+        replicas = {group.name: group for group in self.groups}
+        for bucket in self.buckets:
+            if not bucket.optimizer_owners:
+                continue
+            for group in (*(value.group for value in bucket.optimizer_owners), bucket.owner_group):
+                previous = groups.setdefault(group.name, group)
+                if previous != group or (group.name in replicas and replicas[group.name] != group):
+                    raise ValueError("Optimizer group name denotes different memberships")
+        return tuple(groups[name] for name in sorted(groups))
+
+    def _cpu_routes(self) -> tuple[SharedCollectiveRoute, ...]:
         groups = {group.name: group for group in self.groups}
         routes = []
         for bucket in self.buckets:
             if bucket.gradient_residency != "cpu":
                 continue
             hierarchy = self.hierarchy(bucket.id)
-            routes.append(SharedCollectiveRoute(
-                bucket.id, groups[bucket.group], bucket.numel, bucket.owner_rank,
-                bucket.grad_storage_dtype, bucket.dtype, hierarchy.local_groups,
-                hierarchy.representatives, hierarchy.representative_group,
-            ))
-        return CpuCommunicationPlan((*self.groups, *self.cpu_groups), tuple(routes), self.signature)
+            bindings = bucket.optimizer_owners or (OptimizerOwnership(groups[bucket.group], bucket.owner_rank),)
+            for binding in bindings:
+                selected = tuple((group, representative) for group, representative in
+                                 zip(hierarchy.local_groups, hierarchy.representatives)
+                                 if set(group.ranks).issubset(binding.group.ranks))
+                local_groups = tuple(group for group, _ in selected)
+                representatives = tuple(representative for _, representative in selected)
+                route_hierarchy = BucketHierarchy(bucket.cpu_route_for(binding.owner_rank), local_groups, representatives)
+                routes.append(SharedCollectiveRoute(
+                    route_hierarchy.bucket_id, binding.group, bucket.numel, binding.owner_rank,
+                    bucket.grad_storage_dtype, bucket.dtype, local_groups,
+                    representatives, route_hierarchy.representative_group,
+                ))
+        return tuple(routes)
+
+    def cpu_communication_plan(self) -> CpuCommunicationPlan:
+        """Project only the execution routes needed by shared CPU collectives."""
+        groups = {group.name: group for group in (*self.groups, *self.cpu_groups)}
+        return CpuCommunicationPlan(tuple(groups.values()), self._cpu_routes(), self.signature)
 
     @property
     def shared_cpu_bytes_by_domain(self) -> Mapping[str, int]:
@@ -757,7 +833,7 @@ class BucketLayoutPlan:
         except ValueError:
             by_host = None
         return {
-            "schema_version": 6 if self.rank_stages else 5,
+            "schema_version": 7 if any(bucket.optimizer_owners for bucket in self.buckets) else 6 if self.rank_stages else 5,
             "kind": "tierweave.bucket_layout", "offset_unit": "elements",
             **({"rank_stages": {str(rank): list(stages) for rank, stages in sorted(self.rank_stages.items())}}
                if self.rank_stages else {}),
@@ -777,10 +853,17 @@ class BucketLayoutPlan:
                          "gradient_residency": item.gradient_residency,
                          "master_weight_residency": item.master_weight_residency,
                          "optimizer_state_residency": item.optimizer_state_residency,
-                         "grad_storage_dtype": item.grad_storage_dtype}
+                         "grad_storage_dtype": item.grad_storage_dtype,
+                         **({"optimizer_owners": [{"group": {"name": value.group.name, "kind": value.group.kind,
+                                                               "ranks": list(value.group.ranks)},
+                                                    "owner_rank": value.owner_rank}
+                                                   for value in item.optimizer_owners]}
+                            if item.optimizer_owners else {})}
                         for item in self.buckets],
             "shards": [{"id": item.id, "group": item.group, "stage": item.stage,
-                        "owner_rank": item.owner_rank, "bucket_ids": list(item.bucket_ids)} for item in self.shards],
+                        "owner_rank": item.owner_rank, "bucket_ids": list(item.bucket_ids),
+                        **({"owner_ranks": list(item.owner_ranks)} if len(item.owner_ranks) > 1 else {})}
+                       for item in self.shards],
             "buffers": [{"id": item.id, "kind": item.kind, "dtype": item.dtype, "numel": item.numel,
                          "ranks": list(item.ranks), "regions": [region(value) for value in item.regions],
                          "state_name": item.state_name, "location": item.location,

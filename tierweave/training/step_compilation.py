@@ -194,7 +194,7 @@ def compile_training_step(request: StepCompileRequest) -> CompiledStep:
                    tuple(dict.fromkeys((*final_dependencies, *lowerer.loss_copies)))))
     bind_topology_resources(
         graph, rank=request.store.rank, mesh=distributed_mesh, layout=request.layout_plan, manifest=manifest,
-        cpu_buckets={task: bucket for identifiers in (updates.reduction_ids, updates.publication_ids)
+        cpu_buckets={task: bucket for identifiers in (updates.subgroup_reduction_ids, updates.publication_ids)
                      for bucket, task in identifiers.items()}, device_type=request.store.device.type,
     )
     graph.validate()

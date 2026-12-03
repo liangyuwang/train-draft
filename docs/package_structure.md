@@ -63,11 +63,11 @@ tierweave/
           linear.py        Untied vocabulary projection
   training/
     block_contracts.py     Forward/backward blocks, saved state and gradient sinks
-    parameter_contracts.py Complete optimization units, replicas and owners
+    parameter_contracts.py Complete units, parameter replicas and optimizer subgroup owners
     optimizer_contracts.py Optimizer state, phase and execution-plan contracts
     schedule_contracts.py  Training schedule views and forward/backward costs
     precision_contracts.py Training precision policies, profiles and resolved records
-    layout.py              Buckets, training arenas and owner-state validation
+    layout.py              Buckets, state copies, CPU routes and ownership validation
     adapters/
       functional.py        Functional/recomputing PyTorch training adapter
       component.py         Explicit component bindings to validated training precision profiles
@@ -81,7 +81,7 @@ tierweave/
       cost_model.py        Typed segment summaries and training cost accounting
       placement.py         Profile-driven stage placement and owner assignment
       virtual_pipeline.py  Chunks with shared physical-rank budgets
-      buckets.py           Bucket-first ownership and training arena planning
+      buckets.py           Complete-unit sharding scope, owner assignment and arena planning
     engine.py              Training phases, template cache and orchestration
     contracts.py           Configuration and step input/result records
     step_compilation.py    Explicit compile request to combined training graph
@@ -145,7 +145,15 @@ checker enforces these dependencies without special compatibility exceptions.
 partitions, bucket ownership and storage layouts, while adapters translate model
 and kernel interfaces into training invocations. Bucket planning exposes one
 `plan_bucket_layout` entry point; private functions in the same file handle
-packing, owner assignment and storage layout. PP and VPP share profile accounting
+packing, owner assignment and storage layout. Its optional `optimizer_shard_groups`
+mapping partitions a parameter replica group without changing logical parameter
+keys or splitting matrices. `parameter_contracts.OptimizerOwnership` records the
+subgroup owners; `layout` validates replicated state arenas and projects the
+required subgroup/owner groups and CPU communication routes. `updates` synchronizes
+owners, accounts norm once per logical parameter and publishes within subgroups;
+`state` owns initialization and checkpoint agreement. See
+[optimizer sharding scope](optimizer_sharding.md) for the public setup API.
+PP and VPP share profile accounting
 but retain their distinct schedule and memory models.
 
 Generic certification belongs in `compiler.validation`: it inspects dependency
