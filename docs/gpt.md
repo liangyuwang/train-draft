@@ -83,12 +83,14 @@ from functools import partial
 from tierweave.modeling.gpt.components import build_expert_parallel_moe
 
 components = GPTComponents(
-    mlp=partial(build_expert_parallel_moe, group=ep_group, num_experts=8, top_k=2),
+    mlp=partial(build_expert_parallel_moe, group=ep_group, process_group=ep_process_group,
+                num_experts=8, top_k=2),
 )
 ```
 
-`ep_group` is a caller-created `ParallelGroup`; no process group is discovered
-from global state or inserted into the component registry. The same choices work
+`ep_group` is an existing `core.GroupSpec`, and `ep_process_group` is its native
+handle; `process_groups.resolve(name)` returns both directly. No wrapper or
+process-group creation is inserted into the component registry. The same choices work
 in `layer_components`. Factories must still return fresh modules. Persist the
 factory's construction recipe and rebuild its native group bindings when loading;
 callables and process-group handles are not a serializable architecture config.
@@ -153,7 +155,7 @@ model = build_gpt(config, block_factory=my_block, model_factory=my_model)
 The same decorator is exported by `tierweave.modeling.gpt.components`. Each
 keyword accepts the same registered name, callable or bound `partial` as
 `GPTComponents`. For example, `@use_components(mlp=partial(
-build_expert_parallel_moe, group=ep_group, num_experts=8))` binds an existing
+build_expert_parallel_moe, group=ep_group, process_group=ep_process_group, num_experts=8))` binds an existing
 group without creating one or changing the training adapter requirements.
 
 The decorated factory receives a local builder view. Explicit fields override

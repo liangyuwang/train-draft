@@ -9,9 +9,9 @@ from __future__ import annotations
 from ast import literal_eval
 from typing import Any, Callable, Mapping
 
+from ...core.communication import GroupSpec
 from ...core.fused import FusedOpContract
 from ...core.graph import Lane, TaskContext
-from ...modeling.communication import ParallelGroup
 from ...runtime.fused import FusedImplementation
 from ..block_contracts import BlockCommunication, GradientSink, Invocation
 from .functional import ForwardRecord, FunctionalBlock
@@ -22,55 +22,95 @@ _BACKWARD = "tierweave.parallel.backward.v1"
 _UNDECLARED = object()
 
 
+def _validate_process_group(group: GroupSpec, process_group: Any) -> Any:
+    """Resolve explicit WORLD and validate the native binding at each use."""
+    import torch.distributed as dist
+
+    if not dist.is_available() or not dist.is_initialized():
+        raise RuntimeError("Initialize torch.distributed before binding parallel invocations")
+    handle = dist.group.WORLD if process_group is None else process_group
+    if handle is dist.GroupMember.NON_GROUP_MEMBER:
+        raise ValueError("This rank is not a member of the module group")
+    members = tuple(dist.get_process_group_ranks(handle))
+    if members != group.ranks or dist.get_rank() not in members:
+        raise ValueError("Native process-group membership/order must match the declared GroupSpec")
+    if dist.get_backend(handle) not in ("gloo", "nccl"):
+        raise ValueError("Parallel adapters support Gloo or NCCL groups")
+    return handle
+
+
 def _describe(
-    module: Any, group: ParallelGroup | None = None,
-) -> tuple[ParallelGroup | None, tuple[tuple[str, str], ...]]:
+    module: Any, group: GroupSpec | None = None, process_group: Any = _UNDECLARED, *,
+    supported_adapters: tuple[str, ...] = ("native",),
+) -> tuple[GroupSpec | None, Any, tuple[tuple[str, str], ...]]:
     descriptions = []
     for path, child in module.named_modules():
         binding = getattr(child, "parallel_group", _UNDECLARED)
+        handle = getattr(child, "parallel_process_group", _UNDECLARED)
         signature = getattr(child, "parallel_signature", _UNDECLARED)
-        if binding is _UNDECLARED and signature is _UNDECLARED:
+        adapter = getattr(child, "parallel_adapter", _UNDECLARED)
+        if (binding is _UNDECLARED and handle is _UNDECLARED
+                and signature is _UNDECLARED and adapter is _UNDECLARED):
             continue
-        if not isinstance(binding, ParallelGroup):
-            raise TypeError("Parallel module markers require a ParallelGroup")
+        if not isinstance(binding, GroupSpec):
+            raise TypeError("Parallel module markers require a GroupSpec")
+        if handle is _UNDECLARED:
+            raise ValueError("Parallel module markers require an explicit parallel_process_group")
         if not isinstance(signature, str) or not signature.strip():
             raise ValueError("Parallel module markers require a nonempty parallel_signature")
+        adapter = "native" if adapter is _UNDECLARED else adapter
+        if not isinstance(adapter, str) or not adapter.strip():
+            raise ValueError("parallel_adapter must be a nonempty adapter name")
+        if adapter not in supported_adapters:
+            if adapter == "transformer_engine":
+                raise ValueError(
+                    "Transformer Engine communication requires "
+                    "make_transformer_engine_invocation_factory() and its fused implementations"
+                )
+            raise ValueError(f"Unsupported parallel_adapter {adapter!r}; use its dedicated adapter")
         if group is None:
             group = binding
-        if binding.spec != group.spec:
+        if binding != group:
             raise ValueError(
                 "One atomic invocation must use one declared parallel group; "
                 "split execution units or supply a custom multi-group adapter"
             )
-        binding.validate()
-        group.validate()
-        import torch.distributed as dist
+        actual = _validate_process_group(binding, handle)
+        if process_group is None:
+            import torch.distributed as dist
 
-        actual = dist.group.WORLD if binding.process_group is None else binding.process_group
-        expected = dist.group.WORLD if group.process_group is None else group.process_group
-        if actual is not expected:
+            process_group = dist.group.WORLD
+        if process_group is not _UNDECLARED and actual is not process_group:
             raise ValueError("Parallel module process-group handle differs from the declared binding")
-        descriptions.append((path, signature))
-    return group, tuple(descriptions)
+        process_group = actual
+        # Preserve native signatures while binding an external implementation's
+        # completion capability as part of its protocol declaration.
+        descriptions.append((path, signature if adapter == "native" else repr((adapter, signature))))
+    return group, process_group, tuple(descriptions)
 
 
 class _ParallelFunctionalBlock(FunctionalBlock):
+    protocols = (_FORWARD, _BACKWARD)
+    supported_adapters = ("native",)
+
     def __init__(
         self, module: Any, parameter_names: Mapping[str, str], *, activation_policy: str,
-        invocation_id: str, group: ParallelGroup, descriptions: tuple[tuple[str, str], ...],
+        invocation_id: str, group: GroupSpec, process_group: Any,
+        descriptions: tuple[tuple[str, str], ...],
     ) -> None:
         super().__init__(module, parameter_names, activation_policy=activation_policy)
         self._invocation_id = invocation_id
         self._group = group
+        self._process_group = process_group
         self._descriptions = descriptions
         self._signature = repr(descriptions)
 
     def _validate_context(self, context: TaskContext, phase: str) -> None:
-        protocol = _FORWARD if phase == "forward" else _BACKWARD
+        protocol = self.protocols[0 if phase == "forward" else 1]
         contract = context.fused
         if (context.lane is not Lane.COMPUTE or context.communication_order is None
                 or contract is None or contract.protocol != protocol
-                or contract.group != self._group.spec.name or contract.ordering != "completion"):
+                or contract.group != self._group.name or contract.ordering != "completion"):
             raise ValueError("Parallel adapter requires its declared compute-phase communication context")
         expected = (self._invocation_id, phase,
                     self.activation_policy if phase == "backward" else None, self._signature)
@@ -82,10 +122,12 @@ class _ParallelFunctionalBlock(FunctionalBlock):
         # four fields; it must not change the invocation or module protocol.
         if not isinstance(bound, tuple) or len(bound) not in (4, 5) or bound[:4] != expected:
             raise ValueError("Parallel adapter protocol signature differs from its bound invocation")
-        _, descriptions = _describe(self.module, self._group)
+        _, _, descriptions = _describe(
+            self.module, self._group, self._process_group, supported_adapters=self.supported_adapters,
+        )
         if descriptions != self._descriptions:
             raise RuntimeError("Parallel module declarations changed after invocation construction")
-        context.retain(self.module, self._group)
+        context.retain(self.module, self._group, self._process_group)
 
     def forward(self, input: Any, lease: Any, version: int, *, context: TaskContext) -> ForwardRecord:
         self._validate_context(context, "forward")
@@ -99,37 +141,52 @@ class _ParallelFunctionalBlock(FunctionalBlock):
         return super().backward(record, grad_output, lease, store)
 
 
-def make_parallel_invocation_factory(group: ParallelGroup | None = None) -> Callable[..., Invocation]:
+def make_parallel_invocation_factory(
+    group: GroupSpec | None = None, process_group: Any = _UNDECLARED,
+) -> Callable[..., Invocation]:
     """Return a factory accepted by ``gpt_invocations(invocation_factory=...)``.
 
     Pure execution units retain the ordinary FunctionalBlock path. Units with
-    ``parallel_group``/``parallel_signature`` markers declare one complete
-    forward and replay-plus-backward protocol over their declared native group.
+    ``parallel_group``/``parallel_process_group``/``parallel_signature`` markers
+    declare one complete forward and replay-plus-backward protocol over their
+    declared native group.
     With no group argument, each invocation resolves its own explicit nested
     declarations; distinct execution units may use different groups. Supplying
-    a group additionally requires every communicating unit to match it. Mixed
-    groups inside one atomic unit require a dedicated multi-group adapter.
+    a GroupSpec requires every communicating unit to match it. Supplying a
+    process_group additionally constrains its native handle; explicit None
+    means the initialized WORLD group, while omission discovers the handle.
+    ``make_parallel_invocation_factory(*process_groups.resolve(name))`` binds
+    both. Mixed groups inside one atomic unit require a dedicated multi-group adapter.
     Discovery binds declarations, not algorithm names or undeclared collectives.
     The caller still supplies parameter replica groups, global block plans,
     scheduling and backend registrations to TrainingEngine.
     """
-    if group is not None and not isinstance(group, ParallelGroup):
-        raise TypeError("group must be a ParallelGroup or None")
+    return _make_parallel_invocation_factory(group, process_group, _ParallelFunctionalBlock)
+
+
+def _make_parallel_invocation_factory(
+    group: GroupSpec | None, process_group: Any, block_type: type[_ParallelFunctionalBlock],
+) -> Callable[..., Invocation]:
+    """Share declaration binding without widening native completion guarantees."""
+    if group is not None and not isinstance(group, GroupSpec):
+        raise TypeError("group must be a GroupSpec or None")
 
     def factory(
         id: str, module: Any, parameter_names: Mapping[str, str], *, activation_policy: str,
     ) -> Invocation:
-        selected_group, descriptions = _describe(module, group)
+        selected_group, selected_handle, descriptions = _describe(
+            module, group, process_group, supported_adapters=block_type.supported_adapters,
+        )
         if not descriptions:
             return Invocation(id, FunctionalBlock(module, parameter_names, activation_policy=activation_policy))
-        block = _ParallelFunctionalBlock(
+        block = block_type(
             module, parameter_names, activation_policy=activation_policy,
-            invocation_id=id, group=selected_group, descriptions=descriptions,
+            invocation_id=id, group=selected_group, process_group=selected_handle, descriptions=descriptions,
         )
         signature = repr(descriptions)
         communication = BlockCommunication(
-            forward=FusedOpContract(_FORWARD, selected_group.spec.name, signature),
-            backward=FusedOpContract(_BACKWARD, selected_group.spec.name, signature),
+            forward=FusedOpContract(block_type.protocols[0], selected_group.name, signature),
+            backward=FusedOpContract(block_type.protocols[1], selected_group.name, signature),
         )
         return Invocation(id, block, communication=communication)
 

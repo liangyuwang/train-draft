@@ -50,10 +50,10 @@ tierweave/
         __init__.py        Unified component exports; no optional library imports
         registry.py        Factory registration, scoped selection and inert capability queries
         attention.py       Dense and context-parallel Attention implementations
+        utils.py           Lazy optional-backend loading and validation helpers
         mlp.py, moe.py      Dense MLP and expert-parallel MoE implementations
         embedding.py       Token and position embeddings
         norm.py, head.py   Normalization and output projection
-    communication.py       Caller-owned native group bindings for component declarations
     functional.py          Lazy compatibility exports of the training adapter
   training/
     block_contracts.py     Forward/backward blocks, saved state and gradient sinks

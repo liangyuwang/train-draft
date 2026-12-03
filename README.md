@@ -54,7 +54,6 @@ tierweave/
   configuration/      Option schemas, validation and capability metadata
   modeling/           Reference GPT and replaceable mathematical components
     gpt/components/   Embedding, Attention, MLP/MoE, normalization and head factories
-    communication.py  Explicit native group bindings for component declarations
   training/           Training contracts, state, engine, offload and 1F1B/PP
     adapters/         Functional/recomputing PyTorch adapter and GPT partitioning
     planning/         Training placement, bucket ownership and storage planning
@@ -139,8 +138,10 @@ input contracts, parameter replicas and distributed training integration.
 These are ordinary Attention/MoE components: explicit module declarations feed
 the existing group and communication contracts through the training adapter.
 
-Optional FlashAttention-2, Liger and ScatterMoE implementations use the same
-component interface. Their registered training/prefill/decode capabilities can
+Optional FlashAttention-2/4, Transformer Engine CP, Liger and ScatterMoE
+implementations use the same component interface and `use_components` selection.
+TE CP requires explicit DualChunkSwap inputs and its dedicated training adapter.
+Their registered training/prefill/decode capabilities can
 be listed without loading PyTorch or kernel dependencies:
 
 ```sh

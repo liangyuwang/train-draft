@@ -22,7 +22,7 @@ def main() -> None:
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--residency", choices=("resident", "streamed"), default="resident")
     parser.add_argument("--activation-policy", choices=("recompute", "retain"), default="recompute")
-    parser.add_argument("--attention", choices=("sdpa", "eager", "flash_attn"), default="sdpa")
+    parser.add_argument("--attention", choices=("sdpa", "eager", "flash_attn", "flash_attn4"), default="sdpa")
     parser.add_argument("--norm", choices=("layer_norm", "rms_norm", "torch_rms_norm",
                                           "liger_layer_norm", "liger_rms_norm"), default="layer_norm")
     parser.add_argument("--mlp", choices=("gelu", "swiglu", "liger_swiglu", "scattermoe"), default="gelu")

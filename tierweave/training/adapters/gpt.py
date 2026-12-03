@@ -50,7 +50,9 @@ def gpt_invocations(
             if not info.supports("training"):
                 raise ValueError(f"Component {info.kind}/{info.name} does not support training")
         if invocation_factory is None:
-            if hasattr(child, "parallel_group") or hasattr(child, "parallel_signature"):
+            if any(hasattr(child, marker) for marker in (
+                "parallel_group", "parallel_process_group", "parallel_signature", "parallel_adapter",
+            )):
                 raise ValueError(
                     "Communicating modules require make_parallel_invocation_factory() "
                     "or a custom invocation_factory; the default FunctionalBlock cannot hide collectives"

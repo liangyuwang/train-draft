@@ -10,7 +10,6 @@ from unittest.mock import patch
 
 from tierweave.core.communication import GroupSpec
 from tierweave.core.graph import Lane, TaskContext
-from tierweave.modeling.communication import ParallelGroup
 from tierweave.training.adapters import (
     FunctionalBlock, gpt_invocations, make_parallel_invocation_factory, parallel_fused_implementations,
 )
@@ -50,27 +49,33 @@ class ModuleMetadata:
 class ParallelAdapterTests(unittest.TestCase):
     def setUp(self):
         self.handle = object()
-        self.group = ParallelGroup(GroupSpec("module", "cp", (0, 1)), self.handle)
+        self.group = GroupSpec("module", "cp", (0, 1))
+        self.members = {self.handle: self.group.ranks}
         torch = ModuleType("torch")
         distributed = ModuleType("torch.distributed")
         distributed.group = SimpleNamespace(WORLD=self.handle)
+        distributed.GroupMember = SimpleNamespace(NON_GROUP_MEMBER=object())
+        distributed.is_available = lambda: True
+        distributed.is_initialized = lambda: True
+        distributed.get_process_group_ranks = lambda handle: self.members[handle]
+        distributed.get_rank = lambda: 0
+        distributed.get_backend = lambda handle: "gloo"
+        self.distributed = distributed
         torch.distributed = distributed
         self.modules = patch.dict(sys.modules, {"torch": torch, "torch.distributed": distributed})
         self.modules.start()
         self.addCleanup(self.modules.stop)
-        self.validation = patch.object(ParallelGroup, "validate", return_value=self.group)
-        self.validation.start()
-        self.addCleanup(self.validation.stop)
 
-    def marked(self, *, signature="cp.v1;heads=2;layout=contiguous-sequence", group=None):
+    def marked(self, *, signature="cp.v1;heads=2;layout=contiguous-sequence", group=None, process_group=None):
         module = ModuleMetadata()
         module.parallel_group = self.group if group is None else group
+        module.parallel_process_group = process_group
         module.parallel_signature = signature
         return module
 
     def invocation(self, module=None, policy="recompute"):
         module = self.marked() if module is None else module
-        return make_parallel_invocation_factory(self.group)(
+        return make_parallel_invocation_factory(self.group, self.handle)(
             "block0", module,
             {name: f"blocks.0.{name}" for name, _ in module.named_parameters()}, activation_policy=policy,
         )
@@ -88,15 +93,14 @@ class ParallelAdapterTests(unittest.TestCase):
                     if fullname == 'torch' or fullname.startswith('torch.'):
                         raise AssertionError('Eager PyTorch import: ' + fullname)
             sys.meta_path.insert(0, NoTorch())
-            from tierweave.modeling.communication import ParallelGroup
+            import tierweave.modeling
             assert 'tierweave.training' not in sys.modules
             assert 'tierweave.runtime' not in sys.modules
             from tierweave.core import GroupSpec
             from tierweave.training.adapters import (
                 make_parallel_invocation_factory, parallel_fused_implementations,
             )
-            factory = make_parallel_invocation_factory(
-                ParallelGroup(GroupSpec('module', 'cp', (0,)), None))
+            factory = make_parallel_invocation_factory(GroupSpec('module', 'cp', (0,)), None)
             assert callable(factory)
             class PureModule:
                 def named_modules(self):
@@ -132,26 +136,33 @@ class ParallelAdapterTests(unittest.TestCase):
         self.assertEqual(call.communication.backward.signature, call.communication.forward.signature)
         for phase in ("forward", "backward"):
             contract = call.plan.contract(phase)
-            self.assertEqual(contract.group, self.group.spec.name)
+            self.assertEqual(contract.group, self.group.name)
             self.assertEqual(contract.ordering, "completion")
             self.assertIsNone(contract.launch_domain)
             self.assertIn("block0", contract.signature)
 
     def test_marker_and_native_binding_mismatches_fail_before_execution(self):
-        different_group = ParallelGroup(GroupSpec("other", "cp", (0, 1)), self.handle)
-        different_handle = ParallelGroup(self.group.spec, object())
-        for group in (different_group, different_handle, object()):
+        different_group = GroupSpec("other", "cp", (0, 1))
+        for group in (different_group, object()):
             with self.subTest(group=group), self.assertRaises((ValueError, TypeError)):
                 self.invocation(self.marked(group=group))
         with self.assertRaises(ValueError):
             self.invocation(self.marked(signature=""))
+        different_handle = object()
+        self.members[different_handle] = self.group.ranks
+        with self.assertRaisesRegex(ValueError, "handle differs"):
+            self.invocation(self.marked(process_group=different_handle))
         # Explicit WORLD and the initialized default handle denote one binding.
-        self.invocation(self.marked(group=ParallelGroup(self.group.spec, None)))
+        self.invocation(self.marked(process_group=None))
+        self.invocation(self.marked(process_group=self.handle))
 
     def test_optional_group_resolves_distinct_execution_units_independently(self):
-        other = ParallelGroup(GroupSpec("experts", "ep", (0, 1)), object())
+        other = GroupSpec("experts", "ep", (0, 1))
+        other_handle = object()
+        self.members[other_handle] = other.ranks
         cp = ModuleMetadata((("attention", self.marked()),))
-        ep = ModuleMetadata((("mlp", self.marked(group=other, signature="ep.v1;experts=4")),))
+        ep = ModuleMetadata((("mlp", self.marked(group=other, process_group=other_handle,
+                                               signature="ep.v1;experts=4")),))
         plain = ModuleMetadata()
         model = ModuleMetadata((("cp", cp), ("ep", ep), ("plain", plain)))
         model.weight = None
@@ -168,8 +179,69 @@ class ParallelAdapterTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             gpt_invocations(model, invocation_factory=make_parallel_invocation_factory(self.group))
 
+    def test_omitted_and_explicit_world_handle_constraints_are_distinct(self):
+        other_handle = object()
+        self.members[other_handle] = self.group.ranks
+        module = self.marked(process_group=other_handle)
+        for factory in (make_parallel_invocation_factory(),
+                        make_parallel_invocation_factory(self.group),
+                        make_parallel_invocation_factory(process_group=other_handle),
+                        make_parallel_invocation_factory(self.group, other_handle)):
+            call = factory("block", module, {"weight": "weight"}, activation_policy="recompute")
+            self.assertIs(call.block._process_group, other_handle)
+        for factory in (make_parallel_invocation_factory(process_group=None),
+                        make_parallel_invocation_factory(self.group, None)):
+            with self.assertRaisesRegex(ValueError, "handle differs"):
+                factory("block", module, {"weight": "weight"}, activation_policy="recompute")
+        module.parallel_process_group = None
+        call = make_parallel_invocation_factory(self.group, None)(
+            "block", module, {"weight": "weight"}, activation_policy="recompute",
+        )
+        self.assertIs(call.block._process_group, self.handle)
+
+    def test_membership_order_and_initialization_are_checked_before_execution(self):
+        for method, result in (("is_initialized", False), ("is_available", False),
+                               ("get_process_group_ranks", (1, 0)),
+                               ("get_process_group_ranks", (0, 2)),
+                               ("get_rank", 2), ("get_backend", "unsupported")):
+            with self.subTest(method=method, result=result), patch.object(self.distributed, method, return_value=result):
+                with self.assertRaises((ValueError, RuntimeError)):
+                    self.invocation()
+        module = self.marked(process_group=self.distributed.GroupMember.NON_GROUP_MEMBER)
+        with self.assertRaisesRegex(ValueError, "not a member"):
+            self.invocation(module)
+
+    def test_native_binding_and_membership_cannot_drift_after_construction(self):
+        other_handle = object()
+        self.members[other_handle] = self.group.ranks
+        module = self.marked()
+        call = self.invocation(module)
+        module.parallel_process_group = other_handle
+        for phase in ("forward", "backward"):
+            with patch.object(FunctionalBlock, phase) as operation, self.assertRaisesRegex(ValueError, "handle differs"):
+                if phase == "forward":
+                    call.block.forward(None, None, 0, context=self.context(call, phase))
+                else:
+                    call.block.backward(None, None, None, None, context=self.context(call, phase))
+            operation.assert_not_called()
+        # None and the same WORLD object remain equivalent declarations.
+        module.parallel_process_group = self.handle
+        with patch.object(FunctionalBlock, "forward"):
+            call.block.forward(None, None, 0, context=self.context(call, "forward"))
+        self.members[self.handle] = (1, 0)
+        with patch.object(FunctionalBlock, "forward") as operation, self.assertRaisesRegex(ValueError, "membership/order"):
+            call.block.forward(None, None, 0, context=self.context(call, "forward"))
+        operation.assert_not_called()
+
+    def test_one_atomic_group_cannot_use_distinct_handles_with_equal_members(self):
+        other_handle = object()
+        self.members[other_handle] = self.group.ranks
+        module = ModuleMetadata((("a", self.marked()), ("b", self.marked(process_group=other_handle))))
+        with self.assertRaisesRegex(ValueError, "handle differs"):
+            make_parallel_invocation_factory()("block", module, {}, activation_policy="recompute")
+
     def test_mixed_groups_inside_one_atomic_unit_require_custom_adapter(self):
-        other = ParallelGroup(GroupSpec("experts", "ep", (0, 1)), object())
+        other = GroupSpec("experts", "ep", (0, 1))
         module = ModuleMetadata((("attention", self.marked()), ("mlp", self.marked(group=other))))
         with self.assertRaisesRegex(ValueError, "atomic invocation"):
             make_parallel_invocation_factory()("mixed", module, {}, activation_policy="recompute")
@@ -177,9 +249,11 @@ class ParallelAdapterTests(unittest.TestCase):
     def test_incomplete_or_none_markers_are_not_silently_treated_as_pure(self):
         marker_pairs = (
             {"parallel_group": self.group},
+            {"parallel_process_group": None},
             {"parallel_signature": "cp.v1"},
+            {"parallel_group": self.group, "parallel_signature": "cp.v1"},
             {"parallel_group": None, "parallel_signature": None},
-            {"parallel_group": self.group, "parallel_signature": 12},
+            {"parallel_group": self.group, "parallel_process_group": None, "parallel_signature": 12},
         )
         factory = make_parallel_invocation_factory()
         for markers in marker_pairs:
@@ -194,6 +268,12 @@ class ParallelAdapterTests(unittest.TestCase):
         model = ModuleMetadata((("container", ModuleMetadata((("attention", child),))),))
         with self.assertRaisesRegex(ValueError, "invocation_factory"):
             gpt_invocations(model)
+        for marker in ("parallel_process_group", "parallel_adapter"):
+            child = ModuleMetadata()
+            setattr(child, marker, None)
+            model = ModuleMetadata((("attention", child),))
+            with self.subTest(marker=marker), self.assertRaisesRegex(ValueError, "invocation_factory"):
+                gpt_invocations(model)
         child.parallel_group = None
         child.parallel_signature = None
         with self.assertRaisesRegex(ValueError, "invocation_factory"):
@@ -218,6 +298,7 @@ class ParallelAdapterTests(unittest.TestCase):
             self.assertIs(result, sentinel)
             self.assertIn(call.block.module, context.retained)
             self.assertIn(self.group, context.retained)
+            self.assertIn(self.handle, context.retained)
 
         context = self.context(call, "forward")
         cases = (

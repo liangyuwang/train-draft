@@ -17,18 +17,19 @@ class GPTConfigurationTests(unittest.TestCase):
     def test_bound_component_factories_resolve_without_registration_or_execution(self):
         from functools import partial
         from tierweave.core import GroupSpec
-        from tierweave.modeling import ParallelGroup
         from tierweave.modeling.gpt import build_context_parallel_attention
         from tierweave.modeling.gpt.components import resolve_components
 
-        first = ParallelGroup(GroupSpec("first", "module", (0, 1)), object())
-        second = ParallelGroup(GroupSpec("second", "module", (0, 1)), object())
-        left = partial(build_context_parallel_attention, group=first)
-        right = partial(build_context_parallel_attention, group=second)
+        first, second = GroupSpec("first", "module", (0, 1)), GroupSpec("second", "module", (0, 1))
+        first_handle, second_handle = object(), object()
+        left = partial(build_context_parallel_attention, group=first, process_group=first_handle)
+        right = partial(build_context_parallel_attention, group=second, process_group=second_handle)
         self.assertIs(resolve_components(GPTComponents(attention=left))["attention"], left)
         self.assertIs(resolve_components(GPTComponents(attention=right))["attention"], right)
         self.assertIs(left.keywords["group"], first)
         self.assertIs(right.keywords["group"], second)
+        self.assertIs(left.keywords["process_group"], first_handle)
+        self.assertIs(right.keywords["process_group"], second_handle)
         with self.assertRaises(ValueError):
             resolve_components(GPTComponents(attention="first"))
         for invalid in (None, 0, [], {}):
@@ -74,7 +75,6 @@ class GPTConfigurationTests(unittest.TestCase):
             sys.meta_path.insert(0, ForbiddenImports())
             from functools import partial
             from tierweave.core import GroupSpec
-            from tierweave.modeling import ParallelGroup
             from tierweave.modeling.gpt import (
                 GPTConfig, GPTComponents, build_gpt, register_component,
                 build_context_parallel_attention, build_expert_parallel_moe,
@@ -84,8 +84,8 @@ class GPTConfigurationTests(unittest.TestCase):
             components = GPTComponents(attention='eager')
             assert config.vocab_size == 19 and components.attention == 'eager'
 
-            group = ParallelGroup(GroupSpec('cp', 'module', (0, 1)), None)
-            bound = partial(build_context_parallel_attention, group=group)
+            group = GroupSpec('cp', 'module', (0, 1))
+            bound = partial(build_context_parallel_attention, group=group, process_group=None)
             selected = GPTComponents(attention=bound)
             assert resolve_components(selected)['attention'] is bound
             assert callable(build_expert_parallel_moe)
