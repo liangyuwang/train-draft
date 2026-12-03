@@ -41,6 +41,7 @@ from .state import ParameterSpec
 from .buffers import TEMPORARY_DEVICE_SLOT_GROUPS, buffer_slot_bytes
 from .precision import resolve_invocation_precision
 from .schedules import make_interleaved_1f1b_schedule
+from .validation import validate_optimizer_ownership
 
 
 def _integer(value: int, name: str, *, positive: bool = False) -> None:
@@ -184,6 +185,8 @@ class TrainingDescription:
         if not parameters or any(not isinstance(item, ParameterDescription) for item in parameters):
             raise ValueError("parameters must contain nonempty ParameterDescription entries")
         placements = tuple(item.placement for item in parameters)
+        if self.layout_plan is None and any(placement.optimizer_owners for placement in placements):
+            raise ValueError("Explicit optimizer ownership requires layout_plan (BucketLayoutPlan)")
         pipeline = PipelineConfig(boundaries, placements, gradients, self.virtual_chunks, self.chunks,
                                   layout=self.pipeline_layout, stage_costs=self.stage_costs)
         layout = pipeline.resolve_layout(self.mesh)
@@ -214,7 +217,9 @@ class TrainingDescription:
             planned = {placement.key: placement for placement in self.layout_plan.placements}
             if {placement.key: placement for placement in placements} != planned:
                 raise ValueError("Parameter descriptions must match the bucket layout placements")
-            plan_groups = {group.name: group for group in self.layout_plan.groups}
+            plan_groups = {group.name: group for group in (
+                *self.layout_plan.groups, *self.layout_plan.optimizer_groups,
+            )}
             mesh_groups = {group.name: group for group in self.mesh.groups()}
             if any(mesh_groups.get(name) != group for name, group in plan_groups.items()):
                 raise ValueError("Bucket layout groups differ from the training mesh")
@@ -239,6 +244,7 @@ class TrainingDescription:
             group = groups.get(placement.group)
             if group is None or placement.owner_rank not in group.ranks:
                 raise ValueError(f"Invalid replica group or owner for {placement.key!r}")
+            validate_optimizer_ownership(placement, groups)
             if any(not layout.hosts(rank, placement.stage) for rank in group.ranks):
                 raise ValueError(f"Parameter {placement.key!r} cannot span pipeline stages")
             for rank in group.ranks:
@@ -439,7 +445,8 @@ def _describe_store(description: TrainingDescription, rank: int, budget: int) ->
         placement = parameter.placement
         if rank not in groups[placement.group].ranks:
             continue
-        spec = ParameterSpec(placement.key, placement.owner_rank, parameter.residency,
+        owner = placement.owner_for(rank)
+        spec = ParameterSpec(placement.key, owner, parameter.residency,
                              parameter.optimizer, placement.dtype,
                              gradient_residency=parameter.gradient_residency,
                              master_weight_residency=parameter.master_weight_residency,
@@ -452,9 +459,9 @@ def _describe_store(description: TrainingDescription, rank: int, budget: int) ->
         plan.validate_execution(description.device_type, cpu_offload=(parameter.gradient_residency == "cpu"
             and parameter.master_weight_residency == "cpu" and parameter.optimizer_state_residency == "cpu"))
         state = ({item.name: _TensorMetadata(item.shape, item.dtype) for item in plan.states}
-                 if rank == placement.owner_rank else {})
+                 if rank == owner else {})
         entries[placement.key] = _ParameterMetadata(
-            spec, backing, gradient, MappingProxyType(state), fp32 if rank == placement.owner_rank else None,
+            spec, backing, gradient, MappingProxyType(state), fp32 if rank == owner else None,
         )
     if description.layout_plan is not None:
         buckets = tuple(bucket for bucket in description.layout_plan.buckets
@@ -469,6 +476,7 @@ def _describe_store(description: TrainingDescription, rank: int, budget: int) ->
             master_weight_residency=entries[key].spec.master_weight_residency,
             optimizer_state_residency=entries[key].spec.optimizer_state_residency,
             grad_storage_dtype=entries[key].spec.grad_storage_dtype,
+            optimizer_owners=placements[key].optimizer_owners,
         ) for key in description.parameter_order if key in entries)
     return _StoreMetadata(rank, _DeviceMetadata(description.device_type), _PoolMetadata(budget),
                           MappingProxyType(entries), MappingProxyType({bucket.id: bucket for bucket in buckets}),
@@ -686,6 +694,8 @@ def compile_training_preview(
         ]} for rank in description.ranks],
         "gradient_statistics": {
             "scope": "world", "parameter_counting": "owner_only",
+            "norm_parameter_counting": "canonical_owner_only",
+            "finite_parameter_counting": "all_optimizer_owners",
             "enabled": config.check_finite or config.max_grad_norm is not None,
             "accumulation_dtype": GLOBAL_NORM_DTYPE, "wire_dtype": GLOBAL_NORM_DTYPE,
             "check_finite": config.check_finite,

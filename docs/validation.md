@@ -1,5 +1,44 @@
 # Validation boundaries
 
+## Configurable optimizer sharding scope (2026-12-03)
+
+`plan_bucket_layout(..., optimizer_shard_groups=...)` now separates complete
+parameter replicas from optimizer-state sharding subgroups. Each subgroup owns
+one complete master/state copy per parameter. Subgroup gradient reductions feed
+an owner-cohort SUM all-reduce; every state copy updates from the full gradient,
+then publishes within its subgroup. Only the canonical owner contributes each
+logical parameter to the global norm; all state owners contribute finite checks.
+See [optimizer sharding](optimizer_sharding.md) for the public API and setup.
+
+The full suite ran **1141 tests with 19 skips and no failures** using the existing
+Python 3.11.10/PyTorch 2.5.1 CPU environment. Real multi-process tests ran outside
+the sandbox because of its shared-memory/network restrictions. New four-rank
+Gloo execution covers equal, interleaved, unequal and singleton subgroups;
+device-path and shared CPU gradients; streamed and resident weights; CPU and
+device-designated state; retain and recompute; clipping; and two-step AdamW/Muon
+updates against a full-gradient reference. The device-designated paths executed
+on CPU here and are not CUDA/NCCL evidence.
+
+Initialization rejects disagreeing parameter/optimizer recipes and actual state
+copies, including a deliberately divergent custom initializer. Collective
+checkpoint tests restore valid copies and reject mismatched state or ownership
+metadata before changing any authoritative state. Shared CPU arenas are refined
+by optimizer subgroup and reject manual layouts that merge incompatible sharing
+partitions. Capacity regressions cover all owners' persistent and temporary
+storage, mixed component placement and BF16 CPU transform buffers. PP/VPP and
+preview regressions validate explicit groups, owner-sync dependencies, collective
+manifests, independent subgroup completion and resource bindings; they do not
+establish numerical PP/VPP execution for this new scope.
+
+The 57 existing default-behavior baseline records remain exactly equal:
+initialization, parameter paths, outputs, gradients, RNG and two streamed AdamW
+steps under retain/recompute. Static validation checked 244 Python files and
+105 project modules with zero errors; `git diff --check` passed. Default layout
+serialization and v1 checkpoints remain supported; explicitly scoped local
+parameters use v2 checkpoints and require matching ownership topology. Automatic
+checkpoint resharding, GPU numerical behavior and performance remain unvalidated.
+No dependency was installed or added.
+
 ## Component mode, precision and communication contracts (2026-12-03)
 
 All 21 builtin component registrations now contain 69 correlated contracts.

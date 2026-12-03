@@ -98,7 +98,7 @@ def buffer_slot_layouts(
             publications_in[bucket.dtype] = max(publications_in.get(bucket.dtype, 0), bucket.numel)
         if not cpu_gradient:
             publications_out[bucket.dtype] = max(publications_out.get(bucket.dtype, 0), bucket.numel)
-        if bucket.owner_rank == rank:
+        if bucket.owner_for(rank) == rank:
             names = set().union(*(parameters[key][3] for key in bucket.keys))
             if bucket.master_weight_residency == "device" or bucket.optimizer_state_residency == "device":
                 states = sum(parameters[key][0] * len(parameters[key][3]) for key in bucket.keys)

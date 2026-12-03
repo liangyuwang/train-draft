@@ -2,7 +2,7 @@
 
 `training.Optimizer` owns the common numerical lifecycle. `AdamWOptimizer` and
 `MuonOptimizer` implement their mathematical phases. The framework owns parameter
-placement, unique owners, communication, temporary leases, acceptance of global
+placement, complete-unit owners, communication, temporary leases, acceptance of global
 gradient statistics, and versioned publication.
 
 | Algorithm | Declared phases |
@@ -45,6 +45,14 @@ The versioned recipe identifies internal numerical behavior. Global norm remains
 owner-deduplicated FP32 reduction; its coefficient is applied in optimizer FP32 math
 without writing clipped values back to BF16 gradients.
 
+The default owner is unique across the full parameter replica group. Optional
+[optimizer sharding scope](optimizer_sharding.md) assigns one complete state
+copy to an owner in each subgroup. Those owners consume the same full-replica
+gradient and execute the same algorithm, recipe and optimizer step. The
+canonical owner alone contributes that logical parameter's norm term. State
+copies consume additional memory and optimizer work; they do not change Muon's
+matrix dimensions or introduce optimizer-internal collectives.
+
 ## Placement and offload
 
 `cpu_offload_boundary` explicitly identifies a state-free continuation. With CPU
@@ -59,9 +67,10 @@ A matrix phase or a state named `momentum` alone never requests a device continu
 
 `optimizer_transform_in/out` slots count only parameters needing a continuation,
 separately by dtype, and share bounded windows across buckets. Device storage is leased
-only in the optimizer phase and released after use. Clipping dependencies, owner
-uniqueness, PP/DP/VPP certification, reader retirement and version fences remain
-framework responsibilities. No phase may hide collectives or duplicate owner work.
+only in the optimizer phase and released after use. Clipping dependencies,
+declared state-copy ownership, PP/DP/VPP certification, reader retirement and
+version fences remain framework responsibilities. Each declared state copy is
+updated once. No optimizer phase may hide collectives.
 
 Semantic phases execute inside existing optimizer tasks; declaring a phase does not
 create a separate executor task or promise a fused CUDA kernel.
@@ -115,9 +124,13 @@ reports now include recipe and phases. Explicit resolved precision records must 
 regenerated before execution; certified global registries are not silently upgraded.
 Structural signatures include state/phase layout and recipe; LR changes stay compatible.
 
-New v1 checkpoints include an optimizer plan signature and reject changed recipes or
-state/phase layouts. Existing v1 checkpoints without this optional field retain their
-previous configuration/tensor checks.
+Default-scope v1 checkpoints include an optimizer plan signature and reject changed
+recipes or state/phase layouts. Existing v1 checkpoints without this optional field
+retain their previous configuration/tensor checks. Explicitly scoped parameters
+use v2 checkpoints with the subgroup and owner identities. Replicated state restore
+collectively checks versions and tensor fingerprints before writing; topology
+changes require a separate checkpoint conversion. Planned initialization also
+checks that custom initializers produce identical master/state copies.
 
 Metadata tests cover custom registration, mixed algorithms, typed slots, non-owner
 behavior and VPP/module-group certification. Optional PyTorch tests compare independent

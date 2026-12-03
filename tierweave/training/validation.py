@@ -77,6 +77,7 @@ def validate_pipeline_registry(
         group = groups.get(placement.group)
         if group is None or placement.owner_rank not in group.ranks:
             raise ValueError(f"Invalid replica group or owner for {placement.key}")
+        validate_optimizer_ownership(placement, groups)
         if any(not layout.hosts(participant, placement.stage) for participant in group.ranks):
             raise ValueError(f"Parameter {placement.key} spans pipeline stages")
         if rank not in group.ranks:
@@ -86,13 +87,31 @@ def validate_pipeline_registry(
             raise ValueError(f"Missing local parameter {placement.key} for its assigned stage")
         entry = entries[placement.key]
         if (tuple(entry.backing.shape) != placement.shape or entry.spec.dtype != placement.dtype
-                or entry.spec.owner_rank != placement.owner_rank
+                or entry.spec.owner_rank != placement.owner_for(rank)
                 or parameter_groups[placement.key] != placement.group):
             raise ValueError(f"Local parameter metadata differs from the registry: {placement.key}")
     if expected != set(entries):
         raise ValueError("Local store must contain exactly this rank's registered parameter replicas")
     if set(parameter_order) != {spec.key for spec in parameters}:
         raise ValueError("Parameter order must cover the global pipeline registry exactly")
+
+
+def validate_optimizer_ownership(
+    placement: ParameterPlacement | BucketLayout, groups: Mapping[str, GroupSpec],
+) -> None:
+    """Require explicit optimizer partitions to cover the true replica group.
+
+    Sharding groups and the owner cohort are registered communication groups;
+    neither replaces the full parameter replica group or its canonical owner.
+    """
+    if not placement.optimizer_owners:
+        return
+    members = {rank for binding in placement.optimizer_owners for rank in binding.group.ranks}
+    if members != set(groups[placement.group].ranks):
+        raise ValueError("Optimizer sharding groups must partition the parameter replica group")
+    for group in (*(binding.group for binding in placement.optimizer_owners), placement.owner_group):
+        if groups.get(group.name) != group:
+            raise ValueError(f"Optimizer group {group.name!r} must be explicitly registered with matching membership")
 
 
 def validate_precision_boundaries(
@@ -128,7 +147,7 @@ def validate_bucket_layout(
     *, plan: BucketLayoutPlan, entries: Mapping[str, Any], keys: Sequence[str],
     parameter_groups: Mapping[str, str], local_buckets: Sequence[BucketLayout],
     pipeline_layout: PipelineLayout | None, parameters: Sequence[ParameterPlacement] | None,
-    actual_groups: Mapping[str, GroupSpec] | None,
+    actual_groups: Mapping[str, GroupSpec] | None, rank: int | None = None,
 ) -> None:
     """Match a bucket plan to resolved groups, pipeline stages and local storage.
 
@@ -137,6 +156,7 @@ def validate_bucket_layout(
     check; process-group handles never enter the validator.
     """
     layout_groups = {group.name: group for group in plan.groups}
+    optimizer_groups = {**layout_groups, **{group.name: group for group in plan.optimizer_groups}}
     if pipeline_layout is not None:
         mesh = pipeline_layout.topology
         if any(rank in mesh.rank_hosts and mesh.rank_hosts[rank] != host
@@ -151,18 +171,32 @@ def validate_bucket_layout(
             if placements is not None:
                 if any(placements[key].stage != bucket.stage for key in bucket.keys):
                     raise ValueError("Bucket layout differs from the parameter's logical pipeline stage")
+                if any(placements[key].optimizer_owners != bucket.optimizer_owners
+                       or placements[key].owner_rank != bucket.owner_rank for key in bucket.keys):
+                    raise ValueError("Bucket layout differs from the parameter's optimizer ownership")
     for bucket in local_buckets:
         declared = layout_groups[bucket.group]
         if actual_groups is None and len(declared.ranks) != 1:
             raise ValueError("Multi-rank bucket replicas require a communicator")
         if actual_groups is not None and actual_groups[bucket.group].ranks != declared.ranks:
             raise ValueError("Bucket layout replica membership differs from the communicator")
+        if bucket.optimizer_owners:
+            if rank is None:
+                raise ValueError("Optimizer sharding validation requires the local rank")
+            if actual_groups is None:
+                raise ValueError("Explicit optimizer groups require a communicator")
+            validate_optimizer_ownership(bucket, optimizer_groups)
+            local_group = bucket.optimizer_group_for(rank)
+            required = (local_group, *((bucket.owner_group,) if rank in bucket.owner_ranks else ()))
+            if any(actual_groups.get(group.name) != group for group in required):
+                raise ValueError("Bucket layout optimizer membership differs from the communicator")
     expected = {placement.key: placement for placement in plan.placements}
     for key in keys:
         placement = expected[key]
         entry = entries[key]
         bucket = plan.bucket_for_parameter(key)
-        if (placement.owner_rank != entry.spec.owner_rank or placement.dtype != entry.spec.dtype
+        owner = placement.owner_rank if rank is None else placement.owner_for(rank)
+        if (owner != entry.spec.owner_rank or placement.dtype != entry.spec.dtype
                 or placement.shape != tuple(entry.backing.shape)
                 or parameter_groups.get(key, placement.group) != placement.group
                 or bucket.gradient_residency != entry.spec.gradient_residency

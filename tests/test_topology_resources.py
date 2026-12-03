@@ -38,6 +38,14 @@ def bind(graph, mesh, manifest=(), *, rank=0, layout=None, cpu_buckets=None, dev
                             cpu_buckets={} if cpu_buckets is None else cpu_buckets, device_type=device_type)
 
 
+def route_layout(topology, routes):
+    return SimpleNamespace(
+        topology=topology, groups=(), optimizer_groups=(), buffers_for_rank=lambda _: (),
+        buckets=tuple(SimpleNamespace(id=key, cpu_route_for=lambda _, key=key: key) for key in routes),
+        cpu_communication_plan=lambda: SimpleNamespace(route=routes.__getitem__),
+    )
+
+
 class TopologyResourceTests(unittest.TestCase):
     def test_p2p_uses_direction_and_merges_whole_task_claims(self):
         mesh = mesh_with_links((TopologyLink("device", 0, 1, transport="nvlink", resources=("fabric",)),
@@ -71,7 +79,7 @@ class TopologyResourceTests(unittest.TestCase):
         hierarchy = SimpleNamespace(
             local_groups=(GroupSpec("local0", "cpu", (0, 1)), GroupSpec("local1", "cpu", (2, 3))),
             representative_group=GroupSpec("representatives", "cpu", (0, 2)))
-        layout = SimpleNamespace(topology=topology, groups=(), buffers_for_rank=lambda _: (), hierarchy=lambda _: hierarchy)
+        layout = route_layout(topology, {"bucket": hierarchy})
         graph = task_graph(("reduce", Lane.CPU_COMM, 0, {}), capacities={"cpu_fabric": 1})
         bind(graph, mesh, (CommunicationCall(0, "world", "reduce", (4,), "float32", root=0, domain="cpu"),),
              layout=layout, cpu_buckets={"reduce": "bucket"})
@@ -127,7 +135,7 @@ class TopologyResourceTests(unittest.TestCase):
                    for kind, resource in (("cpu", "cpu_network"), ("device", "nvlink"))
                    for a, b in ((0, 1), (1, 0))))
         mesh = mesh_with_links(links)
-        layout = SimpleNamespace(topology=mesh.topology, groups=(), buffers_for_rank=lambda _: (
+        layout = SimpleNamespace(topology=mesh.topology, groups=(), optimizer_groups=(), buffers_for_rank=lambda _: (
             SimpleNamespace(location="cpu", cpu_location=lambda _: 0),))
         graph = task_graph(("compute", Lane.COMPUTE, None, {}), ("optimizer", Lane.AUX_COMPUTE, None, {}),
                            ("load", Lane.H2D, None, {}), ("copy", Lane.D2H, None, {}),
@@ -221,7 +229,7 @@ class TopologyBindingWorkTests(unittest.TestCase):
         hierarchy = SimpleNamespace(
             local_groups=(GroupSpec("a", "cpu", (0, 1)), GroupSpec("b", "cpu", (2, 3))),
             representative_group=GroupSpec("r", "cpu", (0, 2)))
-        layout = SimpleNamespace(topology=mesh.topology, groups=(), buffers_for_rank=lambda _: (), hierarchy=lambda _: hierarchy)
+        layout = route_layout(mesh.topology, {"bucket": hierarchy})
         graph = task_graph(("collective", Lane.CPU_COMM, 0, {}), capacities={"fabric": 1})
         original = graph.tasks["collective"]
         with self.assertRaisesRegex(ValueError, "require complete cpu paths"):
@@ -287,8 +295,7 @@ class TopologyBindingWorkTests(unittest.TestCase):
             "a": SimpleNamespace(local_groups=local, representative_group=GroupSpec("ra", "cpu", (0, 2))),
             "b": SimpleNamespace(local_groups=local, representative_group=GroupSpec("rb", "cpu", (1, 3))),
         }
-        layout = SimpleNamespace(topology=mesh.topology, groups=(), buffers_for_rank=lambda _: (),
-                                 hierarchy=hierarchies.__getitem__)
+        layout = route_layout(mesh.topology, hierarchies)
         graph = task_graph(("a", Lane.CPU_COMM, 0, {}), ("b", Lane.CPU_COMM, 1, {}),
                            capacities={"local": 1, "first": 1, "second": 1})
         manifest = tuple(CommunicationCall(order, "world", "reduce", (4,), "float32", root=order, domain="cpu")

@@ -1,6 +1,6 @@
 # Module participation, parameter replicas and pipeline paths
 
-`ParallelTopology` separates three relationships. It contains an immutable
+`ParallelTopology` separates four relationships. It contains an immutable
 `GroupRegistry` and explicit `PipelinePath` values; physical hosts and shared
 memory domains remain in `ResourceTopology`. The framework does not interpret a
 group's name or `kind` as an EP, TP, CP, or SP algorithm.
@@ -8,7 +8,8 @@ group's name or `kind` as an EP, TP, CP, or SP algorithm.
 | Relationship | Declaration | Framework responsibility |
 | --- | --- | --- |
 | Module participation | A block's forward/backward `FusedOpContract.group` references a registered group | Joint order, resource admission and whole-task completion |
-| Parameter replicas | `ParameterPlacement.group` identifies copies of one complete parameter; `owner_rank` belongs to that group | SUM reduction, unique owner update, weight publication and norm deduplication |
+| Parameter replicas | `ParameterPlacement.group` identifies copies of one complete parameter | Complete-replica gradient SUM and one logical identity |
+| Optimizer sharding scope | Optional `optimizer_owners` partitions that replica group, with one state owner per subgroup; `owner_rank` is the canonical norm owner | Owner synchronization, updates of complete state copies, subgroup publication and norm deduplication |
 | Pipeline path | `PipelinePath.ranks` lists ranks in stage order and `group` names their P2P communicator | 1F1B and paired forward/backward P2P |
 
 A registry may contain overlapping groups. Identical rank membership does not
@@ -91,15 +92,26 @@ does not automatically change the PP paths.
 The framework moves and updates complete registered parameters. Buckets and
 owner assignment do not partition a parameter matrix. A block can contain
 several parameters whose optimizer owners differ; this does not split an
-individual parameter. Module placement determines where a parameter is used,
-while optimizer ownership chooses the unique rank responsible for its update.
+individual parameter. Module placement determines where a parameter is used.
+By default, optimizer ownership chooses one update owner across the complete
+parameter replica group. An explicit optimizer sharding partition chooses one
+owner in each subgroup and replicates complete master/state copies across them.
 
-Consequently this topology refactor leaves Muon's matrix inputs and owner-only
-computation unchanged. An adapter must register each complete logical optimizer
+Muon still consumes complete matrices at each declared owner. An adapter must
+register each complete logical optimizer
 unit and submit its complete gradient. The framework cannot inspect an opaque
 tensor to prove it was not externally sliced. True tensor-sharded optimization
 would require a separate explicit optimizer contract; it is not introduced by
 a group label or by these topology declarations.
+
+Configure scope with `plan_bucket_layout(optimizer_shard_groups=...)`, then add
+`plan.optimizer_groups` to the explicit `GroupRegistry` before native setup.
+Subgroup owners synchronize their gradient sums before updating; the parameter
+replica group and loss normalization remain unchanged. `owner_rank` counts the
+logical parameter once for global norm, while `owner_for(rank)` resolves the
+local update/publication owner. CPU shared-memory accumulation is independently
+refined at subgroup boundaries. See [optimizer sharding scope](optimizer_sharding.md)
+for an executable metadata example, memory accounting and checkpoint semantics.
 
 ## External component implementations
 

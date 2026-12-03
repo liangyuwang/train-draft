@@ -7,8 +7,9 @@ on the repository's other development branches.
 
 The implementation separates **what exists**, **where it lives**, and **when it
 executes**. There are no model-size, expert-count, or named-architecture presets.
-Unique parameter identities and execution invocations are separate: storage is
-counted once, while each use contributes computation, activations and gradients.
+Unique parameter identities and execution invocations are separate: repeated
+uses share parameter storage, while each use contributes computation,
+activations and gradients.
 
 ## Implemented components
 
@@ -19,7 +20,7 @@ counted once, while each use contributes computation, activations and gradients.
 | Mixed residency | Both policies in the same store and training step |
 | Optimizer placement | CPU/GPU master and optimizer state choices, bounded component transfers, accepted owner updates and versioned weight publication |
 | Optimizer extension | Common lifecycle with registered elementwise/reduction/matrix phase composition; built-in AdamW and Muon |
-| Bucketized ZeRO-1 | Whole-parameter buckets, SUM reduction and broadcast per bucket; owner-only optimizer shards with dense/expert load balancing |
+| Bucketized ZeRO-1 | Whole-parameter buckets; configurable subgroup sharding with synchronized state copies across subgroups, or full-replica-group sharding by default |
 | Planned memory layout | Shared contiguous replica arenas, compact owner state arenas and bounded reusable host/device transfer slots |
 | Activation policy | Per-block recompute/retain, with separate streamed-weight caches, reader retirement and declared saved-state budgets |
 | CPU/GPU overlap | Dedicated compute, H2D, D2H, communication and optimizer CUDA streams, plus CPU workers |
@@ -85,6 +86,13 @@ Adapters declare module participants; parameter records independently declare
 replicas and optimizer owners. `ParallelMesh` remains a compatibility constructor.
 See [parallel contracts](docs/parallel_contracts.md) and the metadata-only
 [module-group example](examples/inspect_module_groups.py).
+
+Optimizer sharding scope is independently configurable with
+`plan_bucket_layout(optimizer_shard_groups=...)`. Each subgroup owns a sharded
+set of complete parameters' master/state copies; corresponding owners synchronize
+gradients across subgroups. The full parameter replica group still determines
+the training update and loss normalization. See the executable metadata example
+in [optimizer sharding scope](docs/optimizer_sharding.md).
 
 PP also supports [static interleaved virtual chunks](docs/pipeline.md#virtual-pipeline-chunks).
 Chunks share one rank's storage and offload windows; `V=1` preserves ordinary
@@ -242,8 +250,9 @@ execution in the development environment. See [validation](docs/validation.md).
 `TrainingEngine` composes a block sequence on every pipeline stage with repeated
 parameter uses, mixed residency, gradient accumulation, owner reduction and
 publication. Adding `PipelineConfig` selects the integrated 1F1B path. A global
-`ParameterPlacement` registry defines each unique key's stage, replica group and
-owner; each rank supplies only its local blocks and store. `FunctionalBlock`
+`ParameterPlacement` registry defines each unique key's stage, replica group,
+canonical norm owner and optional optimizer subgroup owners; each rank supplies
+only its local blocks and store. `FunctionalBlock`
 accepts one Tensor input and
 output and pure buffer-free modules. Each block selects `recompute` or `retain`;
 retained graphs use resident weights or a separate shared streamed-weight cache.
@@ -266,7 +275,8 @@ per-expert computation; specialized grouped-GEMM kernels remain external.
 Placement chooses contiguous partitions and keeps all uses of a shared parameter
 in one stage; cross-stage parameter replicas are not automatically synthesized.
 Optimizer communication uses contiguous whole-parameter buckets with
-reduce/broadcast; reduce-scatter/all-gather is not implemented. Build a
+reduce/broadcast and, for replicated state, an owner-group all-reduce;
+reduce-scatter/all-gather is not implemented. Build a
 `BucketLayoutPlan` before `ParameterStore.from_plan` to allocate final arenas and
 derive optimizer ownership together. Incremental registration retains singleton
 buckets. See [bucket layout and ZeRO-1](docs/bucket_layout.md) for allocation,

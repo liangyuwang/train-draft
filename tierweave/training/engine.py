@@ -125,6 +125,11 @@ class TrainingEngine:
                 and communicator.groups.rank != store.rank):
             raise ValueError("Store and communicator global ranks differ")
         self.layout_plan = getattr(store, "layout_plan", None)
+        if self.layout_plan is None and (
+            (pipeline is not None and any(item.optimizer_owners for item in pipeline.parameters))
+            or any(bucket.optimizer_owners for bucket in getattr(store, "buckets", {}).values())
+        ):
+            raise ValueError("Explicit optimizer ownership requires a BucketLayoutPlan-backed store")
         self._offload_signature = tuple(
             (key, entry.spec.residency.value, entry.spec.gradient_residency,
              getattr(entry.spec, "master_weight_residency", "cpu"),
@@ -273,15 +278,21 @@ class TrainingEngine:
             self._validate_pipeline_registry()
             self._validate_precision_boundaries(self.invocations)
         if self.layout_plan is not None:
-            actual_groups = (None if communicator is None else {
-                bucket.group: communicator.groups.resolve(bucket.group)[0] for bucket in self.buckets
-            })
+            local_group_names = {bucket.group for bucket in self.buckets}
+            local_group_names.update(group.name for group in self.layout_plan.optimizer_groups
+                                     if store.rank in group.ranks)
+            try:
+                actual_groups = (None if communicator is None else {
+                    name: communicator.groups.resolve(name)[0] for name in local_group_names
+                })
+            except KeyError as error:
+                raise ValueError("Bucket layout requires explicitly registered replica and optimizer groups") from error
             validate_bucket_layout(
                 plan=self.layout_plan, entries=store.entries, keys=self.keys,
                 parameter_groups=self.parameter_groups, local_buckets=self.buckets,
                 pipeline_layout=self._pipeline_layout,
                 parameters=None if self.pipeline is None else self.pipeline.parameters,
-                actual_groups=actual_groups,
+                actual_groups=actual_groups, rank=store.rank,
             )
         self._validate_staging_budget()
         retained_bytes = sum(store.entries[key].backing.numel() * store.entries[key].backing.element_size()

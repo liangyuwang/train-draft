@@ -1,7 +1,7 @@
 """Training orchestration, state, optimization and synchronous pipeline policies."""
 
 from .block_contracts import Block, BlockCommunication, BlockPlan, ForwardState, GradientSink, Invocation
-from .parameter_contracts import ParameterPlacement
+from .parameter_contracts import OptimizerOwnership, ParameterPlacement
 from .optimizer_contracts import OptimizerPhaseSpec, OptimizerPlan, OptimizerStateSpec
 from .schedule_contracts import PipelineScheduleView, ScheduledOperation, VirtualPipelineScheduleView
 from .precision_contracts import AdapterPrecisionProfile, ParameterPrecision, ResolvedBlockPrecision
@@ -78,6 +78,7 @@ __all__ = [
     "GradientSink",
     "Invocation",
     "ParameterPlacement",
+    "OptimizerOwnership",
     "OptimizerPhaseSpec",
     "OptimizerPlan",
     "OptimizerStateSpec",

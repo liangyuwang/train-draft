@@ -7,6 +7,8 @@ versions; it can be used without constructing any of this training state.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field, replace
+import ctypes
+import hashlib
 import math
 import traceback
 import warnings
@@ -28,13 +30,25 @@ from .buffers import TEMPORARY_DEVICE_SLOT_GROUPS, buffer_slot_bytes, buffer_slo
 from .optimizers import OptimizerConfig, get_optimizer
 
 
+def _tensor_fingerprint(tensor: Any) -> tuple[Any, ...]:
+    """Bounded host reads at setup/checkpoint boundaries; never a step operation."""
+    value = tensor.detach().to(device="cpu").contiguous()
+    digest = hashlib.sha256()
+    size = value.numel() * value.element_size()
+    for offset in range(0, size, 1 << 20):
+        digest.update(ctypes.string_at(value.data_ptr() + offset, min(1 << 20, size - offset)))
+    return tuple(value.shape), str(value.dtype), digest.hexdigest()
+
+
 @dataclass(frozen=True)
 class ParameterSpec:
-    """One complete registered parameter with one optimizer owner.
+    """One complete registered parameter with this rank's optimizer owner.
 
     A block may register multiple parameters with different owners. Ownership
     and offload move whole units; they do not split a matrix across ranks.
-    The adapter is responsible for registering the intended complete Muon
+    A planned optimizer subgroup resolves this owner locally; the global layout
+    retains every state replica and its canonical norm owner. The adapter is
+    responsible for registering the intended complete Muon
     matrix or batch of matrices rather than an unreported external slice.
     """
 
@@ -293,13 +307,16 @@ class ParameterStore:
             raise TypeError("plan must be a BucketLayoutPlan")
         store = cls(device=device, rank=rank, max_pinned_bytes=max_pinned_bytes)
         store._communicator = communicator
+        replicated_optimizers = any(len(bucket.owner_ranks) > 1 for bucket in plan.buckets)
+        if replicated_optimizers and communicator is None:
+            raise ValueError("Replicated optimizer state requires communicator= on every world rank")
         cpu_buckets = tuple(bucket for bucket in plan.buckets if bucket.gradient_residency == "cpu")
         explicit_placement = plan.topology is not None and any(
             buffer.location == "cpu" and any(
                 plan.topology.cpu_locality(buffer.cpu_location(member)) is not None for member in buffer.ranks
             ) for buffer in plan.buffers
         )
-        cpu_setup = bool(cpu_buckets) or explicit_placement
+        cpu_setup = bool(cpu_buckets) or explicit_placement or replicated_optimizers
         if cpu_setup and communicator is not None:
             communicator.groups.configure_cpu(plan.cpu_communication_plan())
         if cpu_buckets and communicator is None and any(
@@ -402,7 +419,7 @@ class ParameterStore:
                 declared = declared_parameters[key]
                 if set(declared.state_names) != expected_states:
                     raise ValueError(f"Optimizer state schema differs from the layout: {key}")
-                specs[key] = replace(spec, owner_rank=bucket.owner_rank)
+                specs[key] = replace(spec, owner_rank=bucket.owner_for(rank))
             # Keep warning-as-error failures inside the collective setup error
             # exchange before any rank starts allocating shared storage.
             store._warn_bf16_gradients(key for key, spec in specs.items()
@@ -410,6 +427,35 @@ class ParameterStore:
         except Exception as error:
             failure = error
         finish_setup(failure, "setup")
+
+        if replicated_optimizers:
+            # Distinct optimizer owners must start from the same complete
+            # parameters and algorithm. Exchange fingerprints, not model data.
+            records, failure = {}, None
+            try:
+                records = {
+                    key: (_tensor_fingerprint(initial_values[key]), asdict(spec.optimizer),
+                          store._optimizer_plan(spec, tuple(initial_values[key].shape)).signature)
+                    for key, spec in specs.items()
+                    if plan.bucket_for_parameter(key).optimizer_owners
+                }
+            except Exception as error:
+                failure = error
+            finish_setup(failure, "optimizer replica initialization")
+            packets = communicator.groups.exchange_cpu_metadata((rank, records))
+            try:
+                by_rank = dict(packets)
+                replica_groups = {group.name: group for group in plan.groups}
+                for bucket in plan.buckets:
+                    if not bucket.optimizer_owners:
+                        continue
+                    for key in bucket.keys:
+                        values = [by_rank[member][key] for member in replica_groups[bucket.group].ranks]
+                        if any(value != values[0] for value in values[1:]):
+                            raise ValueError(f"Optimizer replicas disagree on initial values or recipe for {key}")
+            except BaseException:
+                store.close()
+                raise
 
         def allocate(buffer: PersistentBufferSpec) -> None:
             bucket = plan.bucket_for_parameter(buffer.regions[0].key)
@@ -419,7 +465,7 @@ class ParameterStore:
                 assert backend is not None and domain is not None
                 target, locality, placed = allocations[buffer.id]
                 owner = plan.hierarchy(bucket.id).local_group(rank).ranks[0] if shared else rank
-                handle = (communicator.groups.cpu_local(bucket.id)[1]
+                handle = (communicator.groups.cpu_local(bucket.cpu_route_for(rank))[1]
                           if shared and communicator is not None else None)
                 placement = {"allocation_rank": target, "locality": locality} if placed else {}
                 arena = backend.create(buffer.numel, buffer.dtype, domain=domain, rank=rank,
@@ -498,6 +544,31 @@ class ParameterStore:
                 # The initialization exchange also fences all shared backing
                 # writes before any rank refreshes resident device weights.
                 finish_setup(failure, phase)
+                if phase == "initialization" and replicated_optimizers:
+                    records, failure = {}, None
+                    try:
+                        records = {
+                            key: (_tensor_fingerprint(entry.master), tuple(
+                                (name, _tensor_fingerprint(value))
+                                for name, value in sorted(entry.optimizer_state.items())))
+                            for key, entry in store.entries.items()
+                            if entry.master is not None and plan.bucket_for_parameter(key).optimizer_owners
+                        }
+                    except Exception as error:
+                        failure = error
+                    finish_setup(failure, "initialized optimizer state")
+                    packets = communicator.groups.exchange_cpu_metadata(records)
+                    try:
+                        for bucket in plan.buckets:
+                            if not bucket.optimizer_owners:
+                                continue
+                            for key in bucket.keys:
+                                states = [packets[owner][key] for owner in bucket.owner_ranks]
+                                if any(value != states[0] for value in states[1:]):
+                                    raise ValueError(f"Initialized optimizer state replicas disagree for {key}")
+                    except BaseException:
+                        store.close()
+                        raise
         store.layout_plan = plan
         store.bucket_order = tuple(store.buckets)
         return store
@@ -1393,11 +1464,11 @@ class ParameterStore:
                 if (entry.active_leases or version != entry.version + 1
                         or entry.weight.pending_version not in (None, version)):
                     raise RuntimeError("Bucket publication conflicts with readers or version ordering")
-                if bucket.owner_rank == self.rank and (
+                if bucket.owner_for(self.rank) == self.rank and (
                         entry.master_version != version or entry.weight.backing_version != version
                         or entry.weight.pending_version != version):
                     raise RuntimeError("Owner update must precede bucket publication")
-            templates = {"payload": self._bucket_backings[bucket_id]} if bucket.owner_rank == self.rank else {}
+            templates = {"payload": self._bucket_backings[bucket_id]} if bucket.owner_for(self.rank) == self.rank else {}
             host = self.pool.allocate(templates, copy=True,
                                       group="publication_in" if self.weights.slots_configured and templates else None)
             for key in bucket.keys:
@@ -1427,7 +1498,7 @@ class ParameterStore:
                 tensor = buffers.tensors["payload"]
             else:
                 tensor = torch.empty(bucket.numel, dtype=getattr(torch, bucket.dtype), device=self.device)
-            if bucket.owner_rank == self.rank:
+            if bucket.owner_for(self.rank) == self.rank:
                 tensor.copy_(staging.host.tensors["payload"], non_blocking=True)
         ctx.retain(staging, tensor)
         return tensor
@@ -1437,7 +1508,7 @@ class ParameterStore:
     ) -> HostPublication:
         with self.lock:
             bucket = self.buckets[bucket_id]
-            if bucket.owner_rank == self.rank:
+            if bucket.owner_for(self.rank) == self.rank:
                 raise RuntimeError("Owners already have current CPU backing; commit without D2H")
             if (tuple(tensor.shape) != (bucket.numel,) or tensor.dtype != self._bucket_backings[bucket_id].dtype
                     or tensor.device != self.device):
@@ -1481,7 +1552,7 @@ class ParameterStore:
             if publication.consumed or publication.host.released:
                 raise RuntimeError("Bucket publication has already been consumed")
             bucket = self.buckets[publication.key]
-            if bucket.owner_rank == self.rank:
+            if bucket.owner_for(self.rank) == self.rank:
                 raise RuntimeError("Use the owner publication commit without D2H")
             self._validate_bucket_commit(bucket.id, publication.version)
             self._bucket_backings[bucket.id].copy_(publication.host.tensors["payload"])
@@ -1495,7 +1566,7 @@ class ParameterStore:
         """CPU task after H2D/broadcast completion; owner backing needs no D2H."""
         with self.lock:
             bucket = self.buckets[bucket_id]
-            if bucket.owner_rank != self.rank:
+            if bucket.owner_for(self.rank) != self.rank:
                 raise RuntimeError("Only the owner can commit its authoritative backing")
             self._validate_bucket_commit(bucket_id, version)
             for key in bucket.keys:
@@ -1513,6 +1584,15 @@ class ParameterStore:
         """Singleton streamed buckets publish CPU backing without a device trip."""
         return self.commit_owner_bucket_publication(bucket_id, version, tensor)
 
+    def _checkpoint_optimizer_ownership(self) -> dict[str, Any]:
+        """Global state-copy identities for local parameters, without native handles."""
+        return {
+            key: (bucket.owner_rank, tuple(
+                (item.group.name, item.group.kind, item.group.ranks, item.owner_rank)
+                for item in bucket.optimizer_owners))
+            for bucket in self.buckets.values() if bucket.optimizer_owners for key in bucket.keys
+        }
+
     def state_dict(self) -> dict[str, Any]:
         """CPU checkpoint at a drained step boundary.
 
@@ -1528,8 +1608,10 @@ class ParameterStore:
                 for entry in self.entries.values()
             ):
                 raise RuntimeError("Checkpoint cannot contain an uncommitted weight publication")
+            ownership = self._checkpoint_optimizer_ownership()
             return {
-                "format_version": 1,
+                "format_version": 2 if ownership else 1,
+                **({"optimizer_ownership": ownership} if ownership else {}),
                 "rank": self.rank,
                 "parameters": {
                     key: {
@@ -1555,32 +1637,61 @@ class ParameterStore:
         CPU-to-device copies. Resharding belongs to a checkpoint adapter and is
         never guessed from rank numbers. With a CPU hierarchy, ALL world ranks
         restore collectively: validation and shared writes are fenced before
-        any rank can reuse a gradient epoch. The checkpoint schema remains v1.
+        any rank can reuse a gradient epoch. Replicated optimizer layouts also
+        restore collectively and validate all state copies before writing;
+        they use schema v2 with explicit shard memberships and owner identities.
+        Legacy layouts retain the v1 schema.
         """
         import torch
 
         with self.lock, torch.no_grad():
-            parameters, failure = {}, None
+            parameters, failure, fingerprints = {}, None, {}
+            replicated = (self.layout_plan is not None and
+                          any(len(bucket.owner_ranks) > 1 for bucket in self.layout_plan.buckets))
             try:
                 parameters = self._validate_checkpoint(checkpoint)
+                if replicated:
+                    for bucket in self.buckets.values():
+                        if not bucket.optimizer_owners:
+                            continue
+                        for key in bucket.keys:
+                            saved = parameters[key]
+                            owner_state = None if saved["master"] is None else (
+                                saved["optimizer_step"], _tensor_fingerprint(saved["master"]),
+                                tuple((name, _tensor_fingerprint(value))
+                                      for name, value in sorted(saved["optimizer_state"].items())),
+                            )
+                            fingerprints[key] = _tensor_fingerprint(saved["backing"]), owner_state
             except Exception as error:
                 failure = error
             collective = (self._communicator is not None and self.layout_plan is not None
-                          and bool(self.layout_plan.hierarchies))
+                          and (bool(self.layout_plan.hierarchies) or replicated))
             if collective:
                 packet = (None if failure is None else f"{type(failure).__name__}: {failure}",
-                          {key: saved["version"] for key, saved in parameters.items()})
+                          {key: saved["version"] for key, saved in parameters.items()}, fingerprints)
                 # Explicit checkpoint boundary: propagate local validation
                 # failures and retire every rank before changing shared bytes.
                 packets = self._communicator.groups.exchange_cpu_metadata(packet)
-                failures = [message for message, _ in packets if message is not None]
+                failures = [packet[0] for packet in packets if packet[0] is not None]
                 if failures:
                     raise ValueError("Distributed checkpoint validation failed: " + "; ".join(failures)) from failure
                 versions = {}
-                for _, saved_versions in packets:
+                for _, saved_versions, _ in packets:
                     for key, version in saved_versions.items():
                         if versions.setdefault(key, version) != version:
                             raise ValueError("Checkpoint replicas disagree on parameter versions")
+                if replicated:
+                    groups = {group.name: group for group in self.layout_plan.groups}
+                    for bucket in self.layout_plan.buckets:
+                        if not bucket.optimizer_owners:
+                            continue
+                        for key in bucket.keys:
+                            backings = [packets[rank][2][key][0] for rank in groups[bucket.group].ranks]
+                            states = [packets[rank][2][key][1] for rank in bucket.owner_ranks]
+                            if any(value != backings[0] for value in backings[1:]):
+                                raise ValueError(f"Checkpoint replicas disagree on parameter backing for {key}")
+                            if any(value != states[0] for value in states[1:]):
+                                raise ValueError(f"Checkpoint optimizer state replicas disagree for {key}")
             elif failure is not None:
                 raise failure
             self.weights.restore_many({
@@ -1622,8 +1733,12 @@ class ParameterStore:
         import torch
 
         self.weights.require_drained()
-        if checkpoint.get("format_version") != 1 or checkpoint.get("rank") != self.rank:
+        ownership = self._checkpoint_optimizer_ownership()
+        if (checkpoint.get("format_version") != (2 if ownership else 1)
+                or checkpoint.get("rank") != self.rank):
             raise ValueError("Checkpoint format or rank does not match")
+        if checkpoint.get("optimizer_ownership", {}) != ownership:
+            raise ValueError("Checkpoint optimizer shard groups or owners changed")
         parameters = checkpoint.get("parameters", {})
         if set(parameters) != set(self.entries):
             raise ValueError("Checkpoint parameter identities do not match")
