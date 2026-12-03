@@ -96,8 +96,8 @@ compatibility `training.contracts` module contains no implementations.
 
 ## Dependency rules
 
-The table lists allowed dependencies between package layers; dependencies inside
-one layer are permitted. Standard-library imports are omitted.
+The table lists allowed dependencies between package layers. Training also has
+the feature-level rules below. Standard-library imports are omitted.
 
 | Layer | Other package layers it may import | Responsibility |
 | --- | --- | --- |
@@ -120,6 +120,44 @@ Ordinary imports of `core`, `runtime`, `compiler`, `configuration`, `profiling`
 and `modeling` do not load `training` or PyTorch. Training contracts, adapters
 and planners are imported from their training-owned modules. The structure
 checker enforces these dependencies without special compatibility exceptions.
+
+### Training feature boundaries
+
+`scripts/check_structure.py` enforces `TRAINING_DEPENDENCIES` for explicit
+imports between training features. Imports within the same declared feature are
+allowed; the table lists the other training features each may import.
+
+| Feature | Other training features it may import |
+| --- | --- |
+| `optimizers` | None |
+| `adapters` | `policy` |
+| `state` | `optimizers`, `policy` |
+| `pipeline` | `state` |
+| `planning` | `pipeline`, `state` |
+| `policy` | `adapters`, `optimizers`, `state` |
+| `compilation` | `adapters`, `optimizers`, `pipeline`, `policy`, `state` |
+| `engine` | `adapters`, `compilation`, `optimizers`, `pipeline`, `policy`, `state` |
+| `inspection` | `adapters`, `compilation`, `engine`, `optimizers`, `pipeline`, `policy`, `state` |
+
+For example, state cannot import engine, compilation cannot import inspection,
+and adapters use the gradient/weight protocols rather than a concrete store.
+Adding a feature or dependency requires updating the rule table and reviewing
+its ownership. Policy contracts are used by state and adapters; policy
+resolution also consumes their metadata. These package-level relationships are
+allowed, while concrete module import cycles remain forbidden.
+
+Only the public `training` initializer and compatibility `training.contracts`
+facade may aggregate feature implementations without these restrictions.
+Internal feature code must not import either aggregate facade, even for an
+otherwise permitted symbol; it must name the owning module. Feature-level
+initializers obey the same rules as their other files. External callers,
+examples and tests may continue to use the public facades.
+
+The checks cover absolute, relative, star and statically resolved dynamic
+imports, including imports inside functions. Implicit Python ancestor-package
+loads are included in cycle detection but are not mistaken for explicit
+facade use. This source check does not infer arbitrary runtime attribute access
+or evaluate imported code.
 
 `training.planning` stays alongside `training.adapters`: planners choose pipeline
 partitions, bucket ownership and storage layouts, while adapters translate model
@@ -357,7 +395,8 @@ python3 scripts/check_structure.py
 ```
 
 It parses and compiles source without executing it, resolves internal modules
-and names, checks exports and dependency cycles, enforces the layer table and
+and names, checks exports and dependency cycles, enforces the package-layer and
+training-feature dependency tables, and
 detects eager PyTorch imports and undefined global references. It also checks
 source/text whitespace.
 The checker itself imports or runs no framework module, test, example or

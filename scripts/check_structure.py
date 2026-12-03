@@ -29,6 +29,22 @@ LAYERS = {
     "profiling": frozenset({"core", "profiling"}),
     "configuration": frozenset({"core", "configuration"}),
 }
+# Cross-feature imports only; a declared feature may always import itself.
+# Contracts and resolution share feature ownership, so this is not a package
+# DAG (e.g. state uses policy contracts; policy resolves state metadata).
+# Concrete module cycles are still rejected independently below.
+TRAINING_DEPENDENCIES = {
+    "optimizers": frozenset(),
+    "adapters": frozenset({"policy"}),
+    "state": frozenset({"optimizers", "policy"}),
+    "pipeline": frozenset({"state"}),
+    "planning": frozenset({"pipeline", "state"}),
+    "policy": frozenset({"adapters", "optimizers", "state"}),
+    "compilation": frozenset({"adapters", "optimizers", "pipeline", "policy", "state"}),
+    "engine": frozenset({"adapters", "compilation", "optimizers", "pipeline", "policy", "state"}),
+    "inspection": frozenset({"adapters", "compilation", "engine", "optimizers", "pipeline", "policy", "state"}),
+}
+TRAINING_FACADES = frozenset({"tierweave.training", "tierweave.training.contracts"})
 IGNORED_DIRECTORIES = frozenset({
     ".git", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache",
     ".ruff_cache", "node_modules", "build", "dist",
@@ -361,6 +377,24 @@ def check_repository(root: Path) -> Report:
     def dependency(source: Source, target: str, line: int) -> None:
         if source.module is None or target not in modules:
             return
+        # Check the explicitly imported module, not its implicit initializers:
+        # every leaf import loads training's public facade as a Python ancestor.
+        # Facades may aggregate implementations, but feature code must import
+        # the owner directly. Feature __init__.py files are not exempt.
+        if (source.module.startswith("tierweave.training.")
+                and source.module not in TRAINING_FACADES
+                and (target == "tierweave.training" or target.startswith("tierweave.training."))):
+            owner = source.module.split(".")[2]
+            if target in TRAINING_FACADES:
+                error(source.relative_path, line, "training-layer",
+                      f"training.{owner} cannot depend on aggregate facade {target}; import the owning module")
+            else:
+                destination_owner = target.split(".")[2]
+                allowed = TRAINING_DEPENDENCIES.get(owner)
+                if allowed is None or (destination_owner != owner and destination_owner not in allowed):
+                    error(source.relative_path, line, "training-layer",
+                          f"training.{owner} cannot depend on training.{destination_owner}: {target}; "
+                          "cross-feature dependencies must be declared in TRAINING_DEPENDENCIES")
         # Importing an external package child first executes its initializers.
         # Ancestor initializers of the importing module are already active;
         # adding them unconditionally creates false cycles for normal reexports.

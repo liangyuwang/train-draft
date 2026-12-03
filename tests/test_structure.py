@@ -226,6 +226,149 @@ class StructureCheckerTests(unittest.TestCase):
         })
         self.assertTrue(report.ok, report.diagnostics)
 
+    def training_packages(self):
+        files = {"tierweave/training/__init__.py": ""}
+        for package in ("optimizers", "adapters", "state", "pipeline", "planning",
+                        "policy", "compilation", "engine", "inspection"):
+            files[f"tierweave/training/{package}/__init__.py"] = ""
+            files[f"tierweave/training/{package}/api.py"] = "class Value: pass\n"
+        return files
+
+    def test_training_metadata_dependencies_and_same_feature_imports_are_allowed(self):
+        # Contracts and their resolution can belong to the same feature while
+        # producing valid dependencies in both directions between packages.
+        pairs = (
+            ("state", "policy"), ("policy", "state"),
+            ("adapters", "policy"), ("policy", "adapters"),
+            ("state", "optimizers"), ("pipeline", "state"),
+            ("planning", "pipeline"), ("compilation", "pipeline"),
+            ("engine", "compilation"), ("inspection", "engine"),
+        )
+        for source, target in pairs:
+            with self.subTest(source=source, target=target):
+                report = self.check({
+                    **self.training_packages(),
+                    f"tierweave/training/{source}/consumer.py":
+                        f"from ..{target}.api import Value\n",
+                })
+                self.assertTrue(report.ok, report.diagnostics)
+        files = self.training_packages()
+        for package in ("optimizers", "adapters", "state", "pipeline", "planning",
+                        "policy", "compilation", "engine", "inspection"):
+            files[f"tierweave/training/{package}/consumer.py"] = "from .api import Value\n"
+        report = self.check(files)
+        self.assertTrue(report.ok, report.diagnostics)
+
+    def test_training_reverse_dependencies_are_rejected_at_the_source(self):
+        for source, target in (
+            ("state", "engine"), ("engine", "inspection"),
+            ("pipeline", "compilation"), ("planning", "engine"),
+            ("optimizers", "policy"), ("adapters", "state"),
+            ("compilation", "inspection"),
+        ):
+            with self.subTest(source=source, target=target):
+                path = f"tierweave/training/{source}/consumer.py"
+                report = self.check({
+                    **self.training_packages(),
+                    path: f"from ..{target}.api import Value\n",
+                })
+                violations = [item for item in report.diagnostics if item.code == "training-layer"]
+                self.assertEqual(len(violations), 1, report.diagnostics)
+                self.assertEqual((violations[0].path, violations[0].line), (path, 1))
+                self.assertIn(f"training.{source}", violations[0].message)
+                self.assertIn(f"training.{target}", violations[0].message)
+
+    def test_training_rules_cover_named_module_star_and_dynamic_imports(self):
+        forms = (
+            ("from tierweave.training.engine.api import Value\n", 1),
+            ("from ..engine.api import Value\n", 1),
+            ("from ..engine.api import *\n", 1),
+            ("import tierweave.training.engine.api as api\n", 1),
+            ("from ..engine import api\n", 1),
+            ("from .. import engine\n", 1),
+            ("from importlib import import_module as load\n"
+             "value = load('tierweave.training.engine.api')\n", 2),
+            ("import importlib as imports\n"
+             "value = imports.import_module('..engine.api', package=__package__)\n", 2),
+            ("value = __import__('tierweave.training.engine.api')\n", 1),
+            ("def deferred():\n    from ..engine.api import Value\n    return Value\n", 2),
+        )
+        path = "tierweave/training/state/consumer.py"
+        for source, line in forms:
+            with self.subTest(source=source):
+                report = self.check({**self.training_packages(), path: source})
+                violations = [item for item in report.diagnostics if item.code == "training-layer"]
+                self.assertEqual(len(violations), 1, report.diagnostics)
+                self.assertEqual((violations[0].path, violations[0].line), (path, line))
+
+    def test_training_feature_initializers_cannot_reexport_forbidden_dependencies(self):
+        path = "tierweave/training/state/__init__.py"
+        report = self.check({
+            **self.training_packages(),
+            path: "from ..engine.api import Value\n__all__ = ('Value',)\n",
+        })
+        self.assertTrue(any(item.code == "training-layer" and item.path == path
+                            for item in report.diagnostics), report.diagnostics)
+
+    def test_training_internal_imports_cannot_bypass_owners_through_facades(self):
+        forms = (
+            "from tierweave.training import Value\n",
+            "from .. import Value\n",
+            "from .. import *\n",
+            "import tierweave.training as training\n",
+            "from .. import contracts\n",
+            "from ..contracts import Value\n",
+            "from importlib import import_module as load\n"
+            "value = load('tierweave.training.contracts')\n",
+        )
+        path = "tierweave/training/state/consumer.py"
+        for source in forms:
+            with self.subTest(source=source):
+                report = self.check({
+                    **self.training_packages(),
+                    "tierweave/training/__init__.py": "from .policy.api import Value\n",
+                    "tierweave/training/contracts.py": "from .policy.api import Value\n",
+                    path: source,
+                })
+                self.assertTrue(any(item.code == "training-layer" and item.path == path
+                                    for item in report.diagnostics), report.diagnostics)
+
+    def test_training_public_facades_remain_available_to_external_callers(self):
+        report = self.check({
+            **self.training_packages(),
+            "tierweave/training/__init__.py": "from .engine.api import Value\n",
+            "tierweave/training/contracts.py": "from .policy.api import Value\n",
+            "examples/train.py": (
+                "from tierweave.training import Value\n"
+                "from tierweave.training.contracts import Value as Config\n"
+            ),
+            "tests/test_training.py": "from tierweave.training import *\n",
+        })
+        self.assertTrue(report.ok, report.diagnostics)
+
+    def test_training_unknown_features_require_explicit_dependency_rules(self):
+        for source, target in (("state", "checkpoint"), ("checkpoint", "state"),
+                               ("checkpoint", "checkpoint")):
+            with self.subTest(source=source, target=target):
+                path = f"tierweave/training/{source}/consumer.py"
+                report = self.check({
+                    **self.training_packages(),
+                    "tierweave/training/checkpoint/__init__.py": "",
+                    "tierweave/training/checkpoint/api.py": "class Value: pass\n",
+                    path: f"from tierweave.training.{target}.api import Value\n",
+                })
+                self.assertTrue(any(item.code == "training-layer" and item.path == path
+                                    for item in report.diagnostics), report.diagnostics)
+
+    def test_training_implicit_ancestors_and_own_reexports_are_allowed(self):
+        report = self.check({
+            **self.training_packages(),
+            "tierweave/training/__init__.py": "from .engine.api import Value\n",
+            "tierweave/training/optimizers/__init__.py": "from .api import Value\n",
+            "tierweave/training/state/consumer.py": "from ..optimizers.api import Value\n",
+        })
+        self.assertTrue(report.ok, report.diagnostics)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -27,6 +27,18 @@ preserves the aggregate configuration/step-record imports; new internal code
 uses their canonical modules. Subpackage initializers are API facades, not
 places to put cross-feature implementation.
 
+Run `python3 scripts/check_structure.py` from the repository root to enforce
+the [feature dependency table](../../docs/package_structure.md#training-feature-boundaries).
+Internal feature code cannot import this package's aggregate public API or
+`training.contracts` to bypass those boundaries.
+
+The private engine/store method groups organize source files but still share
+one `self`; they do not provide independent state encapsulation. If one group
+needs a separate lifecycle, reuse or independent testing, first define its
+required inputs, owned state and collaborator protocol. Extract that interface
+without passing the whole engine/store into a new helper. Until then, preserve
+the single state owner and existing lock/version rules.
+
 The current checkpoint boundary is [state/snapshots.py](state/snapshots.py):
 drained state export and same-layout restore. Durable checkpointing, resharding
 and full training resume have not been added by this structural refactor.
