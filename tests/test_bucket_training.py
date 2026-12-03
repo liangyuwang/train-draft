@@ -8,9 +8,10 @@ from dataclasses import replace
 import unittest
 from unittest.mock import patch
 
-from tierweave.core import Invocation, ParallelMesh, TensorSpec
-from tierweave.core.layout import ParameterLayoutSpec
-from tierweave.planning.buckets import plan_bucket_layout
+from tierweave.training.block_contracts import Invocation
+from tierweave.core import ParallelMesh, TensorSpec
+from tierweave.training.layout import ParameterLayoutSpec
+from tierweave.training.planning.buckets import plan_bucket_layout
 from tierweave.runtime import Communicator, ProcessGroups, Residency
 from tierweave.training import EngineConfig, Microbatch, OptimizerConfig, PipelineConfig, TrainingEngine
 from tierweave.training.preview import (

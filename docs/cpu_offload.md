@@ -1,13 +1,11 @@
 # Component placement and CPU gradient accumulation
 
 Each block declares a list of offloaded components before bucket planning or
-tensor allocation. Four component names select CPU placement; the old
-`master_grad` name remains a compatibility alias:
+tensor allocation. Four component names select CPU placement:
 
 | Component | Meaning |
 | --- | --- |
 | `master_weight` | Authoritative FP32 optimizer weight on its owner's CPU; otherwise on its device. |
-| `master_grad` | Compatibility alias for `grad`, not a second independently placed gradient buffer. |
 | `weight` | Compute-precision weights, streamed from CPU backing when selected. |
 | `grad` | CPU FP32 gradient accumulation, with backward contributions transferred through bounded receive slots; otherwise device accumulation. |
 | `optim_state` | Authoritative FP32 optimizer state on its owner's CPU, with bounded GPU scratch only during its optimizer phase; otherwise authoritative state stays on its device. |
@@ -37,28 +35,26 @@ allocator-reserved bytes may remain cached and are not a promise of live tensor
 storage. Preview distinguishes preallocated device bytes from admitted temporary
 capacity. Optimizer kernel workspaces still require additional memory.
 
-Use `grad` alone to request CPU FP32 accumulation. Old lists containing both
-`grad` and `master_grad` still work. A typed policy or registry candidate may
-omit `master_grad`/set it to `None`, or supply the same boolean as `grad`; the
-resolved alias is canonicalized to `grad`. Selecting only `master_grad`, or
-explicitly supplying contradictory values, raises `ValueError` explaining the
-replacement. There is no separate device-gradient/CPU-master-gradient mode.
+Use `grad` alone to request CPU FP32 accumulation. There is no separate
+device-gradient/CPU-master-gradient mode.
 
-Omitted blocks use `default=["master_weight", "optim_state"]` unless a different
-default is supplied. An explicit empty list selects resident compute weights,
-device master weights/state, and device FP32 gradients. This selects the
-authoritative placements; the initial implementation may still retain CPU
-compute-weight backing for publication and checkpoints. It does not promise
-zero CPU storage or copies. Mode strings such as `"none"` and `"both"` are not accepted.
-Lists are order-independent, while duplicate or unknown component names are
-rejected. A typed `OffloadPolicy` with keyword arguments is also accepted.
+`BlockConfig(offload=...)` accepts either a component list or a typed
+`OffloadPolicy`. Lists are complete selections, order-independent, and reject
+duplicate or unknown names. An empty list selects resident compute weights,
+device master weights/state and device gradient accumulation. Precision is
+configured separately. CPU compute-weight backing may still be retained for
+publication and checkpoints. Mode strings such as `"none"` and `"both"` are not accepted.
+
+Omitted block settings inherit the supplied default `BlockConfig`, then existing
+parameter metadata. To apply CPU master/state placement as the default, supply
+`default=BlockConfig(offload=OffloadPolicy())` to `apply_block_config`.
 
 Compute-weight streaming remains independent of gradient placement.
 Activation `recompute`/`retain` remains a separate policy. Shared aliases must
 have one canonical parameter key, and every block using that key must resolve
 to the same complete offload policy, including uses relying on the default.
 
-`get_offload_registry()` exposes these choices and `grad_storage_dtype` through the existing
+`get_offload_registry()` exposes the four placement choices through the existing
 `OptionSpec`/`EffectSpec` configuration API, including scope, change timing,
 defaults, supported combinations and numerical/memory/performance effects.
 `OffloadPolicy` consumes the same defaults and constraints. This is an init-time
@@ -70,12 +66,12 @@ CPU gradient accumulation always stores FP32. Device accumulation accepts
 select the latter:
 
 ```python
-from tierweave.training import OffloadPolicy
+from tierweave.training import BlockConfig, OffloadPolicy, PrecisionPolicy
 
 gpu = OffloadPolicy.from_components([])
 cpu_grad = OffloadPolicy.from_components(["grad"])
-gpu_bf16_grad = OffloadPolicy(
-    master_weight=False, optim_state=False, grad_storage_dtype="bfloat16",
+gpu_bf16_grad = BlockConfig(
+    offload=gpu, precision=PrecisionPolicy(grad_storage_dtype="bfloat16"),
 )
 ```
 
@@ -94,8 +90,8 @@ tensors matching the accumulator's shape and device. PyTorch's [CUDA ufunc gener
 uses the [FP32 opmath type for BF16](https://github.com/pytorch/pytorch/blob/v2.5.1/aten/src/ATen/OpMathType.h#L20)
 inside the kernel before writing the storage dtype.
 
-The registry reports `bf16_gradient_accumulation`, and typed policy construction
-emits a `RuntimeWarning` before execution. Direct `ParameterStore.register` and
+The precision registry reports `bf16_gradient_accumulation`, and applying the
+block configuration emits a `RuntimeWarning` before execution. Direct `ParameterStore.register` and
 `ParameterStore.from_plan` setup also warn once per store, naming affected local
 parameters; callers using both setup APIs may see both policy and store warnings.
 The warning is not emitted on every training step. Device gradient reductions
@@ -124,7 +120,7 @@ from tierweave.training.layout import ParameterLayoutSpec
 from tierweave.training.planning import plan_bucket_layout
 from tierweave.runtime import Communicator, ProcessGroups
 from tierweave.training import (
-    EngineConfig, OptimizerConfig, ParameterSpec, ParameterStore, apply_block_offload,
+    BlockConfig, EngineConfig, OptimizerConfig, ParameterSpec, ParameterStore, apply_block_config,
 )
 
 mesh = ParallelMesh(nodes=2, gpus_per_node=4, pp_degree=1)
@@ -159,15 +155,16 @@ store_specs = {
 
 # Apply policies to BOTH metadata registries before allocation. Resolving only
 # the store or only the layout would leave conflicting placement declarations.
-layout_specs, store_specs = apply_block_offload(
+configured = apply_block_config(
     layout_specs, store_specs, block_parameters,
     {
-        "block0": ["master_weight", "optim_state"],
-        "block1": ["master_weight", "optim_state", "weight"],
-        "block2": ["master_weight", "optim_state", "grad"],
-        "block3": ["master_weight", "optim_state", "weight", "grad"],
+        "block0": BlockConfig(offload=["master_weight", "optim_state"]),
+        "block1": BlockConfig(offload=["master_weight", "optim_state", "weight"]),
+        "block2": BlockConfig(offload=["master_weight", "optim_state", "grad"]),
+        "block3": BlockConfig(offload=["master_weight", "optim_state", "weight", "grad"]),
     },
 )
+layout_specs, store_specs = configured.parameters, configured.parameter_specs
 layout = plan_bucket_layout(
     layout_specs, mesh.groups(),
     rank_stages={r: mesh.coordinates(r)[1] for r in range(mesh.world_size)},
@@ -189,7 +186,7 @@ bucket ownership nor ZeRO sharding; only designated owners retain those values.
 At the lower metadata layer, `gradient_residency` selects CPU/device accumulation,
 `grad_storage_dtype` selects its storage precision, and
 `master_weight_residency`/`optimizer_state_residency` independently select owner
-storage. `apply_block_offload` updates all these fields in both registries before
+storage. `apply_block_config` updates the selected fields in both registries before
 planning; changing only one registry would leave inconsistent metadata.
 
 `ResourceTopology` separates physical `rank_hosts` from coherent CPU memory

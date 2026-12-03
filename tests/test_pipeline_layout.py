@@ -5,9 +5,16 @@ from types import SimpleNamespace
 import unittest
 
 from tierweave.core import (
-    GroupRegistry, GroupSpec, ParallelMesh, ParallelTopology, PipelineLayout,
-    PipelinePath, TensorSpec, normalize_pipeline_chunks, normalize_stage_costs,
+    GroupRegistry,
+    GroupSpec,
+    ParallelMesh,
+    ParallelTopology,
+    PipelineLayout,
+    PipelinePath,
+    TensorSpec,
+    normalize_pipeline_chunks,
 )
+from tierweave.training.schedule_contracts import normalize_stage_costs
 from tierweave.training import PipelineGraphBuilder, StageCallbacks
 
 

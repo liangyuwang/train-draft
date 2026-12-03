@@ -7,8 +7,7 @@ planning in `training/planning/buckets.py`. Training profile contracts live in
 segment summaries, affinity validation, transfer costs and shared-window
 accounting to both ordinary PP and VPP.
 The planners retain their own search policy and schedule-liveness aggregation.
-Existing imports from `tierweave.planning` and its leaf modules remain valid
-through lazy compatibility exports; new callers use `tierweave.training.planning`.
+Import planners directly from `tierweave.training.planning`.
 The model separates
 unique parameter storage from execution invocations. There are no built-in
 assumptions about layer count, model size, expert count, or a named model family.

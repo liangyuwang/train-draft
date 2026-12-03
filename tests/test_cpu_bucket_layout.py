@@ -4,8 +4,9 @@ from __future__ import annotations
 from dataclasses import replace
 import unittest
 
-from tierweave.core import BucketHierarchy, GroupSpec, ParameterLayoutSpec, ParallelMesh
-from tierweave.planning.buckets import plan_bucket_layout
+from tierweave.training.layout import BucketHierarchy, ParameterLayoutSpec
+from tierweave.core import GroupSpec, ParallelMesh
+from tierweave.training.planning.buckets import plan_bucket_layout
 
 
 def parameter(key, *, group="replicas", gradient="cpu", weight="streamed", owner=None, order=0):

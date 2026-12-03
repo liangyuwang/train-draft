@@ -6,6 +6,7 @@ from typing import Any
 
 from ..config import GPTConfig
 from .registry import register_component
+from .utils import _validate_liger_tensors
 
 
 @register_component("mlp", "gelu", backend="torch", dependencies=("torch",),
@@ -53,7 +54,6 @@ def swiglu_mlp(config: GPTConfig) -> Any:
 def liger_swiglu_mlp(config: GPTConfig) -> Any:
     """Fuse gate activation and multiplication, preserving gate/up/down parameters."""
     from torch import nn
-    from .norm import _validate_liger_tensors
 
     try:
         from liger_kernel.ops.swiglu import LigerSiLUMulFunction

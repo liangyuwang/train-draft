@@ -11,7 +11,7 @@ import unittest
 class WeightAliasTests(unittest.TestCase):
     def test_forward_weight_view_survives_slot_overwrite(self):
         import torch
-        from tierweave.modeling import FunctionalBlock
+        from tierweave.training.adapters.functional import FunctionalBlock
 
         class WeightViewModule(torch.nn.Module):
             def __init__(self):
@@ -32,7 +32,7 @@ class WeightAliasTests(unittest.TestCase):
 
     def test_independent_activation_keeps_its_storage(self):
         import torch
-        from tierweave.modeling import FunctionalBlock
+        from tierweave.training.adapters.functional import FunctionalBlock
 
         class IdentityModule(torch.nn.Module):
             def __init__(self):
@@ -50,7 +50,7 @@ class WeightAliasTests(unittest.TestCase):
 
     def test_custom_backward_weight_view_survives_slot_overwrite(self):
         import torch
-        from tierweave.modeling import FunctionalBlock
+        from tierweave.training.adapters.functional import FunctionalBlock
 
         class WeightGradient(torch.autograd.Function):
             @staticmethod

@@ -3,11 +3,10 @@ from dataclasses import replace
 import itertools
 import unittest
 
-from tierweave.core import (
-    BucketLayout, GroupSpec, MemoryDomain, ParameterLayoutSpec, ParameterRegion,
-    PersistentBufferSpec, ResourceTopology,
-)
-from tierweave.planning import InfeasiblePlacementError, plan_bucket_layout
+from tierweave.training.layout import BucketLayout, ParameterLayoutSpec, PersistentBufferSpec
+from tierweave.core import GroupSpec, MemoryDomain, ParameterRegion, ResourceTopology
+from tierweave.training.planning.profiles import InfeasiblePlacementError
+from tierweave.training.planning.buckets import plan_bucket_layout
 
 
 def parameter(key="weight", **kwargs):

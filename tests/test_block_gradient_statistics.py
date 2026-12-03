@@ -4,9 +4,9 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from tierweave.core import (
-    BucketLayout, Invocation, Lane, ParameterRegion, SchedulingPolicy, TaskContext,
-)
+from tierweave.training.layout import BucketLayout
+from tierweave.training.block_contracts import Invocation
+from tierweave.core import Lane, ParameterRegion, SchedulingPolicy, TaskContext
 from tierweave.training import (
     EngineConfig, Microbatch, TrainingEngine, UpdateGraphBuilder,
     compile_training_preview,

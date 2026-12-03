@@ -24,14 +24,14 @@ _CAPABILITIES = CapabilityCatalog((
     CapabilitySpec(
         "training.offload_policy", "implemented",
         "Per-block component lists resolve complete placement choices before bucket planning and allocation.",
-        conditions=("Components are master_weight, weight, grad and optim_state; master_grad is a compatibility alias for grad.",
+        conditions=("Components are master_weight, weight, grad and optim_state.",
                     "The frozen offload registry supplies the policy's defaults, validation and declared effects.",
-                    "Offloaded weight requires master_weight; an explicit master_grad alias must agree with grad.",
-                    "Every shared-parameter use resolves to the same complete policy."),
+                    "Offloaded weight requires master_weight; gradient precision is selected separately.",
+                    "Every shared-parameter use resolves to the same effective placement and precision."),
         limitations=("Master weights and optimizer state independently select owner CPU/device storage; CPU compute-weight backing remains.",
                      "CPU gradients use FP32 storage; device gradients use FP32 or BF16 storage with per-contribution rounding.",
                      "BF16 gradient reduction uses BF16 wire storage and does not claim FP32 collective arithmetic.",
-                     "Omitted blocks default to master_weight/optim_state; explicit lists never gain implicit components.",
+                     "BlockConfig omissions inherit declared metadata or an explicit default; component lists are complete selections.",
                      "Activation recompute/retain is configured separately."),
         evidence=(_tests("tests/test_cpu_grad_lowering.py") + _tests("tests/test_offload_configuration.py")
                   + _tests("tests/test_component_state.py")),

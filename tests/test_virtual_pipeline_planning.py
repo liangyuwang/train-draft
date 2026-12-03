@@ -4,11 +4,20 @@ from itertools import combinations
 import unittest
 
 from tierweave.core import ParallelMesh
-from tierweave.planning import (
-    BandwidthProfile, InfeasiblePlacementError, InvocationProfile, ParameterProfile,
-    PipelineSearchLimitError, PlacementConfig, VirtualPipelineConfig, evaluate_virtual_pipeline,
-    partition_pipeline, partition_virtual_pipeline, search_virtual_pipeline_plans,
+from tierweave.training.planning.profiles import (
+    BandwidthProfile,
+    InfeasiblePlacementError,
+    InvocationProfile,
+    ParameterProfile,
 )
+from tierweave.training.planning.virtual_pipeline import (
+    PipelineSearchLimitError,
+    VirtualPipelineConfig,
+    evaluate_virtual_pipeline,
+    partition_virtual_pipeline,
+    search_virtual_pipeline_plans,
+)
+from tierweave.training.planning.placement import PlacementConfig, partition_pipeline
 from tierweave.training import make_1f1b_schedule, make_interleaved_1f1b_schedule
 
 
@@ -66,12 +75,6 @@ class VirtualPipelinePlanningTests(unittest.TestCase):
                         self.assertEqual(getattr(stage, name), getattr(report, name))
                 self.assertEqual(report.modeled_device_bytes,
                                  stage.peak_gpu_bytes + report.boundary_buffer_bytes)
-
-    def test_profile_module_keeps_existing_import_identity(self):
-        from tierweave.planning.placement import ParameterProfile as legacy
-        from tierweave.planning.profiles import ParameterProfile as shared
-        self.assertIs(ParameterProfile, legacy)
-        self.assertIs(legacy, shared)
 
     def test_nonuniform_costs_produce_unequal_whole_block_chunks(self):
         parameters, calls = model((1, 1, 6, 1, 1, 1))

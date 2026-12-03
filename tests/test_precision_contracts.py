@@ -5,10 +5,20 @@ from types import SimpleNamespace
 import unittest
 
 from tierweave.core import (
-    AdapterCommunicationPrecision, AdapterComputePrecision, AdapterPhasePrecision,
-    AdapterPrecisionProfile, BlockCommunication, BlockPlan, FusedOpContract,
-    GroupSpec, Invocation, ParallelMesh, ParameterPrecision, PrecisionPolicy, ResolvedBlockPrecision,
+    AdapterCommunicationPrecision,
+    AdapterComputePrecision,
+    AdapterPhasePrecision,
+    FusedOpContract,
+    GroupSpec,
+    ParallelMesh,
 )
+from tierweave.training.precision_contracts import (
+    AdapterPrecisionProfile,
+    ParameterPrecision,
+    PrecisionPolicy,
+    ResolvedBlockPrecision,
+)
+from tierweave.training.block_contracts import BlockCommunication, BlockPlan, Invocation
 from tierweave.training.joint_schedule import normalize_block_plans
 
 

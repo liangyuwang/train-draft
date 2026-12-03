@@ -241,16 +241,13 @@ inputs without an extra BF16 gradient writeback. FP32 rounding and backend
 reduction order still apply; this is not a claim of bitwise equivalence to FP64
 or to Megatron's in-place gradient scaling.
 
-## Compatibility
+## Configuration ownership
 
-`apply_block_offload`, `OffloadPolicy.grad_storage_dtype` and
-`OptimizerConfig.orthogonal_dtype` remain usable. New block configuration should
-use `PrecisionPolicy` as the central input. Explicit old/new gradient dtype
-selectors must agree, including an explicitly supplied old `"float32"` value.
-An omitted/null legacy selector retains its effective FP32 default but does not
-override an explicit new policy. When reconstructing `OffloadPolicy` from a
-registry result for use with `BlockConfig`, omit the legacy dtype field if its
-origin is `"default"`; this preserves whether it was explicitly selected.
+`OffloadPolicy` selects component placement. `PrecisionPolicy` selects gradient
+storage and block precision overrides; `apply_block_config` resolves both into
+consistent layout and store records before allocation. Omitted precision fields
+inherit the default block configuration and then the existing parameter metadata.
+Optimizer-specific configuration remains owned by its registered algorithm.
 
 `get_precision_registry()` exports scalar precision controls and BF16 rounding
 warnings. Joint placement constraints are checked by `apply_block_config`.

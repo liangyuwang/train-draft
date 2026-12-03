@@ -2,7 +2,8 @@
 import importlib.util
 import unittest
 
-from tierweave.core import BucketLayout, ParameterRegion, TaskContext
+from tierweave.training.layout import BucketLayout
+from tierweave.core import ParameterRegion, TaskContext
 from tierweave.runtime import Residency
 from tierweave.training import OptimizerConfig, ParameterSpec, ParameterStore
 from tierweave.training.buffers import buffer_slot_bytes, buffer_slot_layouts

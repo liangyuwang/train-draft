@@ -4,7 +4,9 @@ import unittest
 from unittest.mock import Mock, patch
 
 from tierweave.compiler import describe_rank_graph, validate_joint_graphs
-from tierweave.core import Invocation, ParameterPlacement, ParallelMesh, TensorSpec
+from tierweave.training.block_contracts import Invocation
+from tierweave.training.parameter_contracts import ParameterPlacement
+from tierweave.core import ParallelMesh, TensorSpec
 from tierweave.runtime import Communicator, ExecutionResult, ProcessGroups, Residency
 from tierweave.training import EngineConfig, Microbatch, ParameterSpec, PipelineConfig, TrainingEngine
 

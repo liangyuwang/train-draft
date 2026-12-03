@@ -25,7 +25,7 @@ from ..runtime.weights import (
     WeightSpec, WeightStaging, WeightStore,
 )
 from .buffers import TEMPORARY_DEVICE_SLOT_GROUPS, buffer_slot_bytes, buffer_slot_layouts
-from .optim import OptimizerConfig, get_optimizer, initial_state, update_direction
+from .optimizers import OptimizerConfig, get_optimizer
 
 
 @dataclass(frozen=True)
@@ -542,7 +542,8 @@ class ParameterStore:
                       if self.rank == spec.owner_rank else None)
             gradient = torch.zeros(initial.shape, dtype=getattr(torch, spec.grad_storage_dtype),
                                    device="cpu" if spec.gradient_residency == "cpu" else self.device)
-            optimizer_state = initial_state(master, spec.optimizer, device=state_device) if master is not None else {}
+            optimizer_state = (get_optimizer(spec.optimizer).initial_state(master, spec.optimizer, device=state_device)
+                               if master is not None else {})
             # Allocate training tensors before publishing the weight entry, so
             # a failed allocation cannot leave a half-registered parameter.
             weight = self.weights.register(spec.weight_spec(), initial)
@@ -853,12 +854,6 @@ class ParameterStore:
                 batch.release()
                 setattr(update, name, None)
 
-    # Compatibility aliases for callers of the former Muon-specific split path.
-    load_cpu_muon = load_cpu_transform
-    compute_cpu_muon = compute_cpu_transform
-    copy_cpu_muon = copy_cpu_transform
-    retire_cpu_muon = retire_cpu_transform
-
     def apply_cpu_update(self, update: CpuOptimizerUpdate) -> int:
         import torch
 
@@ -967,7 +962,8 @@ class ParameterStore:
                 gradient = get_optimizer(entry.spec.optimizer).scale_gradient(gradient, update.coefficient)
                 states = (entry.optimizer_state if entry.spec.optimizer_state_residency == "device"
                           else {name: update.inputs[f"state:{key}:{name}"] for name in entry.optimizer_state})
-                direction, new_states = update_direction(gradient, states, entry.spec.optimizer, update.step)
+                direction, new_states = get_optimizer(entry.spec.optimizer).update_direction(
+                    gradient, states, entry.spec.optimizer, update.step)
                 update.outputs[f"direction:{key}"].copy_(direction)
                 for name, value in new_states.items():
                     update.outputs[f"state:{key}:{name}"].copy_(value)
@@ -1178,7 +1174,8 @@ class ParameterStore:
         self._require_owner(entry)
         if loaded.key != key or loaded.version != entry.version:
             raise RuntimeError("Optimizer state does not match parameter/version")
-        direction, states = update_direction(entry.gradient, loaded.states, entry.spec.optimizer, loaded.step)
+        direction, states = get_optimizer(entry.spec.optimizer).update_direction(
+            entry.gradient, loaded.states, entry.spec.optimizer, loaded.step)
         result = DeviceUpdate(key, loaded.version, loaded.step, direction, states)
         ctx.retain(loaded, result, entry.gradient)
         return result
@@ -1297,7 +1294,8 @@ class ParameterStore:
                       for name in entry.optimizer_state}
             # Every optimizer sees the original complete optimization unit.
             gradient = get_optimizer(entry.spec.optimizer).scale_gradient(entry.gradient, coefficient)
-            direction, new_states = update_direction(gradient, inputs, entry.spec.optimizer, loaded.step)
+            direction, new_states = get_optimizer(entry.spec.optimizer).update_direction(
+                gradient, inputs, entry.spec.optimizer, loaded.step)
             tensors["direction"].narrow(0, region.offset_elements, region.numel).view(region.shape).copy_(direction)
             for name, value in new_states.items():
                 states[name].narrow(0, region.offset_elements, region.numel).view(region.shape).copy_(value)

@@ -3,10 +3,9 @@ from types import SimpleNamespace
 import unittest
 
 from tierweave.compiler import describe_rank_graph, validate_joint_graphs
-from tierweave.core import (
-    BucketLayout, Lane, ParameterPlacement, ParameterRegion, ParallelMesh,
-    SchedulingPolicy, Task, TaskContext, TaskGraph,
-)
+from tierweave.training.layout import BucketLayout
+from tierweave.core import Lane, ParameterRegion, ParallelMesh, SchedulingPolicy, Task, TaskContext, TaskGraph
+from tierweave.training.parameter_contracts import ParameterPlacement
 from tierweave.training import EngineConfig, Microbatch, UpdateGraphBuilder, plan_joint_communication
 from tierweave.training.pipeline import communication_retirement_tasks
 

@@ -24,7 +24,7 @@ from .precision_contracts import (
 from ..runtime.weights import Residency
 from .offload import OffloadPolicy
 from .state import ParameterSpec
-from .optim import get_optimizer
+from .optimizers import get_optimizer
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -192,10 +192,6 @@ def apply_block_config(
         precision = PrecisionPolicy(**{name: (value if value is not None else getattr(default.precision, name))
                                        for name, value in config.precision.to_dict().items()})
         grad_dtype = precision.grad_storage_dtype
-        if offload is not None and offload.has_explicit_gradient_dtype:
-            if grad_dtype is not None and grad_dtype != offload.grad_storage_dtype:
-                raise ValueError(f"Block {block!r} has conflicting legacy and precision grad_storage_dtype")
-            grad_dtype = offload.grad_storage_dtype
         local = []
         for key in keys:
             layout, spec = layouts[key], parameter_specs[key]

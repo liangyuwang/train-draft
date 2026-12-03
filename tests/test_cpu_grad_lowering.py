@@ -3,9 +3,11 @@ from types import SimpleNamespace
 import unittest
 import warnings
 
-from tierweave.core import Invocation, Lane, ParameterLayoutSpec, Task, TaskGraph
+from tierweave.training.block_contracts import Invocation
+from tierweave.core import Lane, Task, TaskGraph
+from tierweave.training.layout import ParameterLayoutSpec
 from tierweave.runtime import Residency
-from tierweave.training import OffloadPolicy, ParameterSpec, apply_block_offload, resolve_block_offload
+from tierweave.training import BlockConfig, OffloadPolicy, ParameterSpec, PrecisionPolicy, apply_block_config
 from tierweave.training.lowering import FunctionalStageLowerer
 
 
@@ -75,21 +77,34 @@ class CpuGradLoweringTests(unittest.TestCase):
 
 
 class OffloadPolicyTests(unittest.TestCase):
+    def apply(self, configs, *, uses=None, default=None):
+        uses = {"block": ("tied",)} if uses is None else uses
+        keys = tuple(dict.fromkeys(key for values in uses.values() for key in values))
+        if default is None:
+            default = BlockConfig(offload=OffloadPolicy(),
+                                  precision=PrecisionPolicy(grad_storage_dtype="float32"))
+        return apply_block_config(
+            tuple(ParameterLayoutSpec(key, (2, 2), 0, "replicas") for key in keys),
+            {key: ParameterSpec(key) for key in keys}, uses, configs, default=default,
+        )
+
     def test_weight_and_gradient_choices_update_both_metadata_registries(self):
         baseline = ["master_weight", "optim_state"]
         policies = {
             "gpu": [],
             "baseline": baseline,
             "weight": [*baseline, "weight"],
-            "gradients": [*baseline, "grad", "master_grad"],
-            "all": [*baseline, "weight", "grad", "master_grad"],
+            "gradients": [*baseline, "grad"],
+            "all": [*baseline, "weight", "grad"],
         }
         keys = tuple(policies)
         parameters = tuple(ParameterLayoutSpec(key, (2, 2), 0, "replicas") for key in keys)
         specifications = {key: ParameterSpec(key) for key in keys}
-        layouts, stores = apply_block_offload(parameters, specifications,
-            {key: (key,) for key in keys}, policies)
-        for spec in layouts:
+        result = apply_block_config(parameters, specifications,
+            {key: (key,) for key in keys}, {key: BlockConfig(offload=policy) for key, policy in policies.items()},
+            default=BlockConfig(offload=OffloadPolicy(), precision=PrecisionPolicy(grad_storage_dtype="float32")))
+        stores = result.parameter_specs
+        for spec in result.parameters:
             self.assertEqual(spec.residency, "streamed" if spec.key in {"weight", "all"} else "resident")
             self.assertEqual(spec.gradient_residency, "cpu" if spec.key in {"gradients", "all"} else "device")
             self.assertEqual(stores[spec.key].residency, Residency(spec.residency))
@@ -98,6 +113,7 @@ class OffloadPolicyTests(unittest.TestCase):
             for field in ("master_weight_residency", "optimizer_state_residency"):
                 self.assertEqual(getattr(spec, field), expected_owner)
                 self.assertEqual(getattr(stores[spec.key], field), expected_owner)
+            self.assertEqual(spec.grad_storage_dtype, "float32")
             self.assertEqual(stores[spec.key].grad_storage_dtype, spec.grad_storage_dtype)
         self.assertTrue(all(spec.gradient_residency == "device" for spec in parameters))
         self.assertTrue(all(spec.residency == "resident" for spec in parameters))
@@ -106,26 +122,29 @@ class OffloadPolicyTests(unittest.TestCase):
 
     def test_shared_parameter_conflicts_include_default_policy(self):
         blocks = {"first": ("tied",), "second": ("tied",)}
-        components = ["master_weight", "master_grad", "weight", "grad", "optim_state"]
+        components = ["master_weight", "weight", "grad", "optim_state"]
         with self.assertRaisesRegex(ValueError, "Shared parameter"):
-            resolve_block_offload(blocks, {"first": components})
-        policy = OffloadPolicy(weight=True, grad=True, master_grad=True)
-        result = resolve_block_offload(blocks, {"first": components, "second": policy})
-        self.assertEqual(result, {"tied": policy})
+            self.apply({"first": BlockConfig(offload=components)}, uses=blocks)
+        policy = OffloadPolicy(weight=True, grad=True)
+        result = self.apply({"first": BlockConfig(offload=components), "second": BlockConfig(offload=policy)}, uses=blocks)
+        expected = ParameterSpec("tied", residency=Residency.STREAMED, gradient_residency="cpu")
+        self.assertEqual(result.parameter_specs["tied"], expected)
         # Order is not a placement difference, and list mutation cannot change
         # a resolved shared-parameter policy.
-        result = resolve_block_offload(blocks, {"first": components, "second": components[::-1]})
+        result = self.apply({"first": BlockConfig(offload=components),
+                             "second": BlockConfig(offload=components[::-1])}, uses=blocks)
         components.clear()
-        self.assertEqual(result, {"tied": policy})
+        self.assertEqual(result.parameter_specs["tied"], expected)
 
     def test_default_list_is_complete_and_applies_to_every_unspecified_use(self):
         blocks = {"first": ("tied",), "second": ("tied",)}
         baseline = ["master_weight", "optim_state"]
-        self.assertEqual(resolve_block_offload(blocks, {}), {"tied": OffloadPolicy()})
-        self.assertEqual(resolve_block_offload(blocks, {"first": baseline}, default=baseline),
-                         {"tied": OffloadPolicy()})
+        self.assertEqual(self.apply({}, uses=blocks).parameter_specs["tied"], ParameterSpec("tied"))
+        default = BlockConfig(offload=baseline, precision=PrecisionPolicy(grad_storage_dtype="float32"))
+        result = self.apply({"first": BlockConfig(offload=baseline)}, uses=blocks, default=default)
+        self.assertEqual(result.parameter_specs["tied"], ParameterSpec("tied"))
         with self.assertRaises(ValueError):
-            resolve_block_offload(blocks, {"first": ["weight"]}, default=baseline)
+            BlockConfig(offload=["weight"])
 
     def test_device_master_and_optimizer_state_are_independent_choices(self):
         for components in ([], ["master_weight"], ["optim_state"], ["master_weight", "weight"]):
@@ -137,67 +156,57 @@ class OffloadPolicyTests(unittest.TestCase):
             with self.subTest(field=field):
                 self.assertFalse(getattr(OffloadPolicy(**{field: False}), field))
 
-    def test_weight_requires_cpu_master_and_explicit_gradient_alias_must_agree(self):
+    def test_weight_requires_cpu_master(self):
         with self.assertRaises(ValueError):
             OffloadPolicy.from_components(["optim_state", "weight"])
-        for values in ({"weight": True, "master_weight": False},
-                       {"grad": True, "master_grad": False}):
-            with self.subTest(values=values), self.assertRaises(ValueError):
-                OffloadPolicy(**values)
+        with self.assertRaises(ValueError):
+            OffloadPolicy(weight=True, master_weight=False)
 
     def test_master_offload_does_not_imply_compute_component_offload(self):
         baseline = OffloadPolicy.from_components(["master_weight", "optim_state"])
         self.assertTrue(baseline.master_weight)
         self.assertFalse(baseline.weight)
-        # The obsolete separate master-gradient selector has one canonical
-        # replacement: grad selects CPU FP32 contribution accumulation.
-        with self.assertRaisesRegex(ValueError, "master_grad-only offload is obsolete"):
-            OffloadPolicy.from_components(["master_weight", "optim_state", "master_grad"])
-        with self.assertRaisesRegex(ValueError, "compatibility alias"):
-            OffloadPolicy(master_grad=True, grad=False)
+        self.assertFalse(baseline.grad)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)
             self.assertEqual(OffloadPolicy.from_components(["grad"]),
                              OffloadPolicy(master_weight=False, optim_state=False, grad=True))
 
     def test_gpu_gradient_dtype_and_owner_placements_reach_both_specifications(self):
+        config = BlockConfig(offload=OffloadPolicy(master_weight=False, optim_state=True),
+                             precision=PrecisionPolicy(grad_storage_dtype="bfloat16"))
         with self.assertWarnsRegex(RuntimeWarning, "BF16"):
-            policy = OffloadPolicy(master_weight=False, optim_state=True, grad_storage_dtype="bfloat16")
-        layouts, stores = apply_block_offload(
-            (ParameterLayoutSpec("a", (2, 2), 0, "replicas"),), {"a": ParameterSpec("a")},
-            {"block": ("a",)}, {"block": policy})
-        for spec in (layouts[0], stores["a"]):
+            result = self.apply({"block": config})
+        for spec in (result.parameters[0], result.parameter_specs["tied"]):
             self.assertEqual(spec.master_weight_residency, "device")
             self.assertEqual(spec.optimizer_state_residency, "cpu")
             self.assertEqual(spec.gradient_residency, "device")
             self.assertEqual(spec.grad_storage_dtype, "bfloat16")
 
     def test_shared_aliases_must_agree_on_gradient_storage_dtype(self):
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
-            bf16 = OffloadPolicy(grad_storage_dtype="bfloat16")
+        bf16 = BlockConfig(precision=PrecisionPolicy(grad_storage_dtype="bfloat16"))
         with self.assertRaisesRegex(ValueError, "Shared parameter"):
-            resolve_block_offload({"a": ("tied",), "b": ("tied",)}, {"a": bf16})
+            self.apply({"a": bf16}, uses={"a": ("tied",), "b": ("tied",)})
 
     def test_modes_invalid_components_and_nonboolean_fields_are_rejected(self):
         for components in ("none", "weight", "grad", "both", b"weight", None,
                            {"master_weight", "optim_state"}, ["master_weight", "optim_state", 1]):
             with self.subTest(components=components), self.assertRaises(TypeError):
-                resolve_block_offload({"block": ("a",)}, {"block": components})
+                OffloadPolicy.from_components(components)
         for components in (["master_weight", "optim_state", "weight", "weight"],
                            ["master_weight", "optim_state", "activation"]):
             with self.subTest(components=components), self.assertRaises(ValueError):
                 OffloadPolicy.from_components(components)
-        for field in ("master_weight", "master_grad", "weight", "grad", "optim_state"):
+        for field in ("master_weight", "weight", "grad", "optim_state"):
             with self.subTest(field=field), self.assertRaises(TypeError):
                 OffloadPolicy(**{field: 1})
 
     def test_incomplete_or_unknown_registry_cannot_hide_shared_uses(self):
         with self.assertRaisesRegex(ValueError, "unknown blocks"):
-            resolve_block_offload({"block": ("a",)}, {"typo": ["master_weight", "optim_state"]})
+            self.apply({"typo": BlockConfig(offload=["master_weight", "optim_state"])})
         with self.assertRaisesRegex(ValueError, "cover exactly"):
-            apply_block_offload((ParameterLayoutSpec("a", (2, 2), 0, "replicas"),),
-                                {"a": ParameterSpec("a")}, {}, {})
+            apply_block_config((ParameterLayoutSpec("a", (2, 2), 0, "replicas"),),
+                               {"a": ParameterSpec("a")}, {}, {})
 
 
 if __name__ == "__main__":

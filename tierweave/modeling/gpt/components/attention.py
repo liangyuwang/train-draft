@@ -67,6 +67,20 @@ def eager_attention(config: GPTConfig) -> Any:
     return _attention(config, sdpa=False)
 
 
+def _check_flash_attention_input(name: str, hidden: Any, module: Any, config: GPTConfig) -> None:
+    import torch
+    from torch.distributed.tensor import DTensor
+
+    if not isinstance(hidden, torch.Tensor):
+        raise TypeError(f"{name} attention expects a Tensor")
+    if any(isinstance(value, DTensor) for value in (hidden, *module.parameters())):
+        raise TypeError(f"{name} attention requires local tensors; DTensor communication needs an explicit adapter")
+    if (hidden.ndim != 3 or hidden.shape[-1] != config.hidden_size
+            or min(hidden.shape[:2]) < 1 or not hidden.is_floating_point()
+            or hidden.layout != torch.strided):
+        raise ValueError(f"{name} attention requires nonempty floating-point [batch, sequence, hidden_size] input")
+
+
 def _check_flash_attention_tensor(qkv: Any) -> None:
     """Validate the CUDA kernel boundary, after any projection autocast."""
     import torch
@@ -111,7 +125,6 @@ def flash_attention(config: GPTConfig) -> Any:
         ) from error
     import torch
     from torch import nn
-    from torch.distributed.tensor import DTensor
 
     class FlashAttention(nn.Module):
         def __init__(self):
@@ -120,14 +133,7 @@ def flash_attention(config: GPTConfig) -> Any:
             self.projection = nn.Linear(config.hidden_size, config.hidden_size, bias=config.bias)
 
         def forward(self, hidden):
-            if not isinstance(hidden, torch.Tensor):
-                raise TypeError("flash_attn attention expects a Tensor")
-            if any(isinstance(value, DTensor) for value in (hidden, *self.parameters())):
-                raise TypeError("flash_attn attention requires local tensors; DTensor communication needs an explicit adapter")
-            if (hidden.ndim != 3 or hidden.shape[-1] != config.hidden_size
-                    or min(hidden.shape[:2]) < 1 or not hidden.is_floating_point()
-                    or hidden.layout != torch.strided):
-                raise ValueError("flash_attn attention requires nonempty floating-point [batch, sequence, hidden_size] input")
+            _check_flash_attention_input("flash_attn", hidden, self, config)
             batch, length, width = hidden.shape
             qkv = self.qkv(hidden).reshape(batch, length, 3, config.num_heads, head_size)
             _check_flash_attention_tensor(qkv)
@@ -288,7 +294,6 @@ def flash_attention4(config: GPTConfig) -> Any:
         ) from error
     import torch
     from torch import nn
-    from torch.distributed.tensor import DTensor
 
     class FlashAttention4(nn.Module):
         def __init__(self):
@@ -297,14 +302,7 @@ def flash_attention4(config: GPTConfig) -> Any:
             self.projection = nn.Linear(config.hidden_size, config.hidden_size, bias=config.bias)
 
         def forward(self, hidden):
-            if not isinstance(hidden, torch.Tensor):
-                raise TypeError("flash_attn4 attention expects a Tensor")
-            if any(isinstance(value, DTensor) for value in (hidden, *self.parameters())):
-                raise TypeError("flash_attn4 attention requires local tensors; DTensor communication needs an explicit adapter")
-            if (hidden.ndim != 3 or hidden.shape[-1] != config.hidden_size
-                    or min(hidden.shape[:2]) < 1 or not hidden.is_floating_point()
-                    or hidden.layout != torch.strided):
-                raise ValueError("flash_attn4 attention requires nonempty floating-point [batch, sequence, hidden_size] input")
+            _check_flash_attention_input("flash_attn4", hidden, self, config)
             batch, length, width = hidden.shape
             qkv = self.qkv(hidden).reshape(batch, length, 3, config.num_heads, head_size)
             _check_flash_attention4_tensor(qkv)

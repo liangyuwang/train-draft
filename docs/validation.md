@@ -1,5 +1,44 @@
 # Validation boundaries
 
+## Development API cleanup and local simplification (2026-12-02)
+
+Removed old import facades under `core`, `modeling` and the top-level `planning`
+package, together with their loader and static-checker exceptions. Optimizer
+callers now use registered algorithm methods directly. Offload configuration
+contains four placement controls; gradient precision and placement are applied
+through `BlockConfig`/`apply_block_config`. Old import paths, method aliases and
+offload-only configuration helpers are no longer supported. Historical results
+below describe the interfaces that existed when those checks ran.
+
+Liger validation now lives in the existing component utilities, and FA2/FA4
+share their identical input checks. Bucket planning retains one public entry
+point with private packing, owner-assignment and storage-layout functions in
+the same file. No numerical kernel, scheduler or communication completion
+semantics changed.
+
+The full suite ran 1014 tests with 15 skips and no failures on the existing
+Python 3.11.10/PyTorch 2.5.1 CPU environment. The skipped CUDA/optional-backend
+cases remain unvalidated on real GPUs. Three stale test files were updated to
+supply the already-required bucket target and assert the existing optimizer
+plan signature; their original numerical/state checks remain intact.
+
+Direct pre/post comparisons passed:
+
+- All 57 stored GPT records match exactly: parameter initialization/paths,
+  logits, gradients, RNG and two streamed AdamW steps under retain/recompute,
+  across default, alternate and dropout configurations.
+- Running 52 existing bucket-planning tests against both implementations
+  produced 72 identical layouts/signatures and 28 identical rejections.
+- 120 valid old offload configurations migrated to the central block API
+  produced identical layout/store metadata. Migration explicitly supplies the
+  former FP32 gradient default where applicable. Another 78 existing canonical
+  block configurations produced identical results or errors.
+
+Static validation checked 218 Python files, 94 project modules and 243 text
+files with zero errors. `git diff --check` passed. Shared/modeling imports remain
+independent of training and PyTorch; training metadata/adapters still import
+without loading PyTorch. No inference or RL implementation was added.
+
 ## Direct module group arguments (2026-12-02)
 
 Communicating components and adapters now consume the existing `GroupSpec`

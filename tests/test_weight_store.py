@@ -307,6 +307,8 @@ class TrainingStorageCompositionTests(unittest.TestCase):
                                             checkpoint["parameters"]["weight"]["backing"])
 
     def test_checkpoint_v1_schema_survives_composition_and_residency_change(self):
+        from tierweave.training.optimizers import get_optimizer
+
         store = self.make_store()
         store.apply_update(self.tentative_update(store))
         self.publish(store)
@@ -315,7 +317,11 @@ class TrainingStorageCompositionTests(unittest.TestCase):
         self.assertEqual(checkpoint["format_version"], 1)
         self.assertEqual(set(checkpoint["parameters"]["weight"]), {
             "owner_rank", "optimizer", "version", "optimizer_step", "backing", "master", "optimizer_state",
+            "optimizer_plan_signature",
         })
+        config = store.entries["weight"].spec.optimizer
+        self.assertEqual(checkpoint["parameters"]["weight"]["optimizer_plan_signature"],
+                         get_optimizer(config).plan((2, 2), config).signature)
         restored = self.make_store(residency=self.Residency.RESIDENT)
         restored.load_state_dict(checkpoint)
         entry = restored.entries["weight"]

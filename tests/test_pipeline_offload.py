@@ -14,8 +14,8 @@ from tierweave.runtime import Communicator, ProcessGroups
 from tierweave.core import ParallelMesh
 from tierweave.core import Lane
 from tierweave.training import EngineConfig, Microbatch, PipelineConfig, TrainingEngine
-from tierweave.core import Invocation
-from tierweave.core import ParameterPlacement
+from tierweave.training.block_contracts import Invocation
+from tierweave.training.parameter_contracts import ParameterPlacement
 from tierweave.compiler import describe_rank_graph, validate_joint_graphs
 from tierweave.core import TensorSpec
 from tierweave.training import ParameterSpec
@@ -315,7 +315,7 @@ class PipelineOffloadNumericsTests(unittest.TestCase):
         """Exercise the unified PP path with real tensors and singleton groups."""
         import copy
         import torch
-        from tierweave.modeling import FunctionalBlock
+        from tierweave.training.adapters.functional import FunctionalBlock
         from tierweave.runtime import Executor
         from tierweave.training import OptimizerConfig
         from tierweave.training import ParameterStore

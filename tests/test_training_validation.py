@@ -3,14 +3,13 @@ from dataclasses import replace
 from types import SimpleNamespace
 import unittest
 
-from tierweave.core import (
-    BlockPlan, GroupSpec, Invocation, ParallelMesh, ParameterLayoutSpec,
-    ParameterPlacement, PipelineLayout, TensorSpec,
-)
-from tierweave.core.precision import (
-    AdapterComputePrecision, AdapterPhasePrecision, AdapterPrecisionProfile, ResolvedBlockPrecision,
-)
-from tierweave.planning import plan_bucket_layout
+from tierweave.training.block_contracts import BlockPlan, Invocation
+from tierweave.core import GroupSpec, ParallelMesh, PipelineLayout, TensorSpec
+from tierweave.training.layout import ParameterLayoutSpec
+from tierweave.training.parameter_contracts import ParameterPlacement
+from tierweave.core.precision import AdapterComputePrecision, AdapterPhasePrecision
+from tierweave.training.precision_contracts import AdapterPrecisionProfile, ResolvedBlockPrecision
+from tierweave.training.planning.buckets import plan_bucket_layout
 from tierweave.runtime import Residency
 from tierweave.training.validation import (
     chunk_invocations, matches_block_plans, validate_bucket_layout,

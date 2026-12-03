@@ -103,12 +103,12 @@ outputs are FP32; intermediate payloads can be FP32 or BF16. Factored states,
 master-dependent direction phases, cross-parameter algorithms and optimizer-internal
 collectives require additional contracts and are not silently supported.
 
-## Compatibility and verification
+## Algorithm API and verification
 
-`OptimizerConfig(kind="adamw"/"muon")` retains its fields/defaults. Existing functional
-entry points (`initial_state`, `update_direction`, `prepare_muon`, `finish_muon`)
-delegate to the same algorithms. Old store split-method names remain aliases;
-generated task and slot names now use `transform`.
+`OptimizerConfig(kind="adamw"/"muon")` retains its fields/defaults. Call
+`get_optimizer(config).initial_state(...)`, `.update_direction(...)`, `.prepare(...)`
+and `.finish(...)` on the registered algorithm. Store split-phase methods,
+generated task names and slots use `transform`.
 
 The legacy `muon_orthogonal_dtype` override is handled by the Muon adapter. Precision
 reports now include recipe and phases. Explicit resolved precision records must be

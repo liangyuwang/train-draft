@@ -4,8 +4,9 @@ from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from tierweave.core import GroupRegistry, GroupSpec, ParallelMesh, ParallelTopology, ParameterLayoutSpec
-from tierweave.planning import plan_bucket_layout
+from tierweave.core import GroupRegistry, GroupSpec, ParallelMesh, ParallelTopology
+from tierweave.training.layout import ParameterLayoutSpec
+from tierweave.training.planning.buckets import plan_bucket_layout
 from tierweave.runtime import Communicator, ProcessGroups
 from tierweave.training import Microbatch, TrainingEngine
 

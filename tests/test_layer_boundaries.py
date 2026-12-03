@@ -32,7 +32,8 @@ class LayerBoundaryTests(unittest.TestCase):
             sys.meta_path.insert(0, ForbiddenImports())
             for name in ('tierweave', 'tierweave.core', 'tierweave.runtime',
                          'tierweave.compiler', 'tierweave.configuration',
-                         'tierweave.profiling', 'tierweave.modeling', 'tierweave.planning'):
+                         'tierweave.profiling', 'tierweave.modeling',
+                         'tierweave.modeling.gpt', 'tierweave.modeling.gpt.components'):
                 importlib.import_module(name)
             from tierweave.runtime import Executor, ThreadBackend
             from tierweave.core import Lane, Task, TaskGraph
@@ -57,30 +58,26 @@ class LayerBoundaryTests(unittest.TestCase):
             assert 'torch' not in sys.modules
         """)
 
-    def test_legacy_exports_are_identical_to_their_canonical_definitions(self):
+    def test_training_metadata_and_adapters_import_without_torch(self):
         self.run_python("""
-            import importlib
-            import pickle
             import sys
-            for name in ('tierweave.core', 'tierweave.core.blocks', 'tierweave.core.parameters',
-                         'tierweave.core.optimizer', 'tierweave.core.schedules',
-                         'tierweave.core.pipeline_layout', 'tierweave.core.precision',
-                         'tierweave.core.layout', 'tierweave.modeling',
-                         'tierweave.modeling.functional', 'tierweave.planning',
-                         'tierweave.planning.profiles', 'tierweave.planning.placement',
-                         'tierweave.planning.buckets', 'tierweave.planning.cost_model',
-                         'tierweave.planning.virtual_pipeline'):
-                module = importlib.import_module(name)
-                for symbol, (target, attribute) in module.__compat_exports__.items():
-                    assert getattr(module, symbol) is getattr(importlib.import_module(target), attribute), (name, symbol)
-                    legacy_global = ('c' + name + '\\n' + symbol + '\\n.').encode('ascii')
-                    assert pickle.loads(legacy_global) is getattr(module, symbol), (name, symbol)
-                try:
-                    getattr(module, '_missing_migration_export')
-                except AttributeError:
-                    pass
-                else:
-                    raise AssertionError('Unknown attribute was accepted: ' + name)
+
+            class ForbiddenImports:
+                def find_spec(self, fullname, path=None, target=None):
+                    if fullname == 'torch' or fullname.startswith('torch.'):
+                        raise AssertionError('Metadata import attempted: ' + fullname)
+
+            sys.meta_path.insert(0, ForbiddenImports())
+            from tierweave.training import make_1f1b_schedule
+            from tierweave.training.adapters import FunctionalBlock, gpt_invocations
+            from tierweave.training.block_contracts import Invocation
+            from tierweave.training.planning import plan_bucket_layout, partition_pipeline
+
+            schedule = make_1f1b_schedule(2, 4)
+            schedule.validate()
+            assert schedule.stages == 2 and schedule.microbatches == 4
+            assert all(callable(value) for value in (FunctionalBlock, gpt_invocations,
+                Invocation, plan_bucket_layout, partition_pipeline))
             assert 'torch' not in sys.modules
         """)
 

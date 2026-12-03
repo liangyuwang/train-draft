@@ -2,11 +2,14 @@
 from dataclasses import replace
 import unittest
 
-from tierweave.core import ParameterPlacement, ParallelMesh
+from tierweave.training.parameter_contracts import ParameterPlacement
+from tierweave.core import ParallelMesh
 from tierweave.core.precision import (
-    AdapterComputePrecision, AdapterCommunicationPrecision, AdapterPhasePrecision,
-    AdapterPrecisionProfile, ResolvedBlockPrecision,
+    AdapterComputePrecision,
+    AdapterCommunicationPrecision,
+    AdapterPhasePrecision,
 )
+from tierweave.training.precision_contracts import AdapterPrecisionProfile, ResolvedBlockPrecision
 from tierweave.training import (
     EngineConfig, InvocationDescription, OptimizerConfig, ParameterDescription,
     RankDescription, TrainingDescription, compile_training_preview,

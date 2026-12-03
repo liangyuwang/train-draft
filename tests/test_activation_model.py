@@ -6,7 +6,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from tierweave.core import Invocation, TaskContext
+from tierweave.training.block_contracts import Invocation
+from tierweave.core import TaskContext
 
 
 class InvocationActivationTests(unittest.TestCase):
@@ -36,7 +37,7 @@ class InvocationActivationTests(unittest.TestCase):
 class FunctionalActivationTests(unittest.TestCase):
     def setUp(self):
         import torch
-        from tierweave.modeling import FunctionalBlock
+        from tierweave.training.adapters.functional import FunctionalBlock
         from tierweave.runtime import Residency
         from tierweave.training import OptimizerConfig, ParameterSpec, ParameterStore
 

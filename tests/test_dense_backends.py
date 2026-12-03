@@ -29,7 +29,17 @@ ROOT = Path(__file__).resolve().parents[1]
 @contextmanager
 def liger_substitutes(torch, *, allow_cpu=True):
     """Mirror the invoked APIs with PyTorch arithmetic and record the contract."""
+    from tierweave.modeling.gpt.components.utils import _validate_liger_tensors
+
     calls = {"rms_init": [], "rms": [], "layer": [], "swiglu": []}
+
+    def validate_cpu_substitute(component, *args, **kwargs):
+        try:
+            _validate_liger_tensors(component, *args, **kwargs)
+        except ValueError as error:
+            # Keep every input check; only permit CPU for the substitute kernels.
+            if str(error) != f"{component} requires CUDA tensors, got cpu":
+                raise
 
     class RMSNorm(torch.nn.Module):
         def __init__(self, hidden_size, **options):
@@ -72,7 +82,9 @@ def liger_substitutes(torch, *, allow_cpu=True):
     with ExitStack() as stack:
         stack.enter_context(patch.dict(sys.modules, modules))
         if allow_cpu:
-            stack.enter_context(patch("tierweave.modeling.gpt.components.norm._require_liger_cuda"))
+            for component in ("norm", "mlp"):
+                stack.enter_context(patch(f"tierweave.modeling.gpt.components.{component}._validate_liger_tensors",
+                                          side_effect=validate_cpu_substitute))
         yield calls
 
 

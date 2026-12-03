@@ -8,7 +8,9 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from tierweave.core import BucketLayout, Lane, ParameterPlacement, ParameterRegion, ParallelMesh, Task, TaskContext, TaskGraph
+from tierweave.training.layout import BucketLayout
+from tierweave.core import Lane, ParameterRegion, ParallelMesh, Task, TaskContext, TaskGraph
+from tierweave.training.parameter_contracts import ParameterPlacement
 from tierweave.runtime import Residency
 from tierweave.training import (
     EngineConfig, InvocationDescription, OptimizerConfig, ParameterDescription, ParameterSpec,
@@ -143,7 +145,7 @@ class CpuUpdateGraphTests(unittest.TestCase):
 class CpuOptimizerNumericalTests(unittest.TestCase):
     def test_split_muon_preserves_complete_shapes_nesterov_and_configured_precision(self):
         import torch
-        from tierweave.training.optim import finish_muon, prepare_muon
+        from tierweave.training.optimizers import get_optimizer
 
         for shape in ((5, 3), (3, 5), (2, 5, 3)):
             for dtype in ("float32", "bfloat16"):
@@ -167,11 +169,12 @@ class CpuOptimizerNumericalTests(unittest.TestCase):
                             expected = 3.4445 * expected + (-4.775 * gram + 2.0315 * (gram @ gram)) @ expected
                         expected = expected.transpose(-2, -1) if transpose else expected
                         expected = expected.float() * math.sqrt(max(1.0, shape[-2] / shape[-1]))
-                        prepared, actual_state = prepare_muon(gradient, momentum, config)
+                        algorithm = get_optimizer(config)
+                        prepared, actual_state = algorithm.prepare(gradient, {"momentum": momentum}, config, 1)
                         self.assertEqual(tuple(prepared.shape), shape)
                         self.assertEqual(prepared.dtype, getattr(torch, dtype))
-                        torch.testing.assert_close(actual_state, state)
-                        torch.testing.assert_close(finish_muon(prepared, config), expected)
+                        torch.testing.assert_close(actual_state["momentum"], state)
+                        torch.testing.assert_close(algorithm.finish(prepared, config, 1), expected)
                         torch.testing.assert_close(gradient, before_grad)
                         torch.testing.assert_close(momentum, before_momentum)
 
