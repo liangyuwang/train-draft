@@ -134,6 +134,11 @@ class GradientSink(Protocol):
 
     Contribution dtype and accumulator storage dtype are separate contracts.
     Neither specifies activation/input-gradient dtype or collective arithmetic.
+
+    Sinks may additionally implement accumulate_packed(ParameterPack, gradient)
+    for one canonical physical contribution. Logical members are submitted
+    exactly once, through either that method or accumulate, never both. The
+    optional method retains the same dtype, readiness and lifetime rules.
     """
 
     def parameter_version(self, key: str) -> int: ...

@@ -24,7 +24,7 @@ def main() -> None:
     parser.add_argument("--activation-policy", choices=("recompute", "retain"), default="recompute")
     parser.add_argument("--attention", choices=("sdpa", "eager", "flash_attn", "flash_attn4"), default="sdpa")
     parser.add_argument("--norm", choices=("rms_norm", "torch_rms_norm", "liger_rms_norm"), default="rms_norm")
-    parser.add_argument("--mlp", choices=("gelu", "swiglu", "liger_swiglu", "scattermoe"), default="gelu")
+    parser.add_argument("--mlp", choices=("gelu", "swiglu", "liger_swiglu", "scattermoe", "sonicmoe"), default="gelu")
     parser.add_argument("--dtype", choices=("float32", "bfloat16", "float16"), default="float32",
                         help="Compute-weight dtype; FlashAttention requires float16 or bfloat16")
     parser.add_argument("--steps", type=int, default=3)
@@ -42,7 +42,7 @@ def main() -> None:
         EngineConfig, Microbatch, OptimizerConfig, ParameterLayoutSpec,
         ParameterSpec, ParameterStore, TrainingEngine,
     )
-    from tierweave.training.adapters import gpt_invocations
+    from tierweave.training.adapters import gpt_invocations, collect_parameter_layouts
     from tierweave.training.planning import plan_bucket_layout
 
     torch.manual_seed(1234)
@@ -61,7 +61,8 @@ def main() -> None:
         name, tuple(value.shape), 0, group.name, residency=policy.value, dtype=args.dtype,
         state_names=("first_moment", "second_moment"), ready_order=ready_order[name],
     ) for name, value in initial_values.items()]
-    plan = plan_bucket_layout(descriptions, (group,), rank_stages={0: 0}, bucket_target_bytes=64 << 10)
+    plan = plan_bucket_layout(descriptions, (group,), rank_stages={0: 0}, bucket_target_bytes=64 << 10,
+                              parameter_layouts=collect_parameter_layouts(calls))
     store = ParameterStore.from_plan(plan, specs, initial_values, device=args.device, rank=0,
                                      max_pinned_bytes=64 << 20)
     # FunctionalBlock retains the architecture; ParameterStore owns the weights.

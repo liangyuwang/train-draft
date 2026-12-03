@@ -17,6 +17,7 @@ from typing import Any
 from ...core.communication import GroupSpec
 from ...core.collectives import CpuCommunicationPlan, SharedCollectiveRoute
 from ...core.storage import ParameterRegion, StorageArena
+from ...core.parameter_layout import ParameterPack
 from .ownership import OptimizerOwnership, ParameterPlacement, _OptimizerOwnershipView, _optimizer_owners
 from ...core.precision import DEFAULT_WEIGHT_DTYPE
 from ..policy.contracts import DEFAULT_GRAD_STORAGE_DTYPE
@@ -159,6 +160,44 @@ class ParameterLayoutSpec:
     @property
     def owner_device_state_bytes(self) -> int:
         return self.owner_state_bytes - self.owner_cpu_state_bytes
+
+
+def validate_parameter_layouts(
+    parameters: Mapping[str, ParameterLayoutSpec], layouts: Sequence[ParameterPack],
+) -> tuple[ParameterPack, ...]:
+    """Validate physical packs without changing logical optimization units.
+
+    Every member must share a readiness boundary and the complete placement
+    domain used by persistent arenas. Owner constraints and optimizer state
+    schemas remain independent; packing does not merge those semantics.
+    """
+    layouts = _tuple(layouts, "parameter_layouts")
+    if any(not isinstance(layout, ParameterPack) for layout in layouts):
+        raise TypeError("parameter_layouts must contain ParameterPack entries")
+    names, members = set(), set()
+    for layout in layouts:
+        if layout.name in names:
+            raise ValueError("Physical parameter layout names must be unique")
+        names.add(layout.name)
+        if members.intersection(layout.keys):
+            raise ValueError("Physical parameter layouts must not overlap")
+        members.update(layout.keys)
+        domain = None
+        for member in layout.members:
+            parameter = parameters.get(member.key)
+            if parameter is None:
+                raise ValueError(f"Physical parameter layout references an unknown key: {member.key}")
+            if member.shape != parameter.shape:
+                raise ValueError(f"Physical parameter layout shape differs from parameter: {member.key}")
+            current = (parameter.stage, parameter.group, parameter.dtype, parameter.residency,
+                       parameter.gradient_residency, parameter.master_weight_residency,
+                       parameter.optimizer_state_residency, parameter.grad_storage_dtype,
+                       parameter.ready_order)
+            if domain is not None and current != domain:
+                raise ValueError("Physical parameter layout members must share one placement domain "
+                                 "and ready_order boundary")
+            domain = current
+    return tuple(sorted(layouts, key=lambda layout: layout.name))
 
 
 @dataclass(frozen=True)
@@ -397,6 +436,7 @@ class BucketLayoutPlan:
     hierarchies: tuple[BucketHierarchy, ...] = ()
     topology: ResourceTopology | None = None
     rank_stages: Mapping[int, tuple[int, ...]] = field(default_factory=dict)
+    parameter_layouts: tuple[ParameterPack, ...] = ()
     _region_index: Mapping[tuple[str, str, str | None], tuple[PersistentBufferSpec, ParameterRegion]] = field(
         init=False, repr=False, compare=False)
     _bucket_index: Mapping[str, BucketLayout] = field(init=False, repr=False, compare=False)
@@ -415,6 +455,7 @@ class BucketLayoutPlan:
         buckets = {item.id: item for item in self.buckets}
         if len(parameters) != len(self.parameters) or len(groups) != len(self.groups):
             raise ValueError("Parameter keys and group names must be unique")
+        object.__setattr__(self, "parameter_layouts", validate_parameter_layouts(parameters, self.parameter_layouts))
         if len(buckets) != len(self.buckets):
             raise ValueError("Bucket ids must be unique")
         if len(set(self.parameter_order)) != len(self.parameter_order) or set(self.parameter_order) != set(parameters):
@@ -534,6 +575,18 @@ class BucketLayoutPlan:
                 gradient, grad_region = self.region(key, "gradient")
                 if backing.numel != gradient.numel or weight_region.offset_elements != grad_region.offset_elements:
                     raise ValueError("Backing and gradient arenas must have the same logical element layout")
+        for layout in self.parameter_layouts:
+            resident = parameters[layout.keys[0]].residency == "resident"
+            for kind in ("backing", "gradient", *(("resident",) if resident else ())):
+                first_buffer, first_region = self.region(layout.keys[0], kind)
+                if first_region.offset_elements * _DTYPE_BYTES[first_buffer.dtype] % layout.alignment_bytes:
+                    raise ValueError(f"Physical parameter layout {layout.name!r} has a misaligned {kind} offset")
+                for member in layout.members:
+                    buffer, region = self.region(member.key, kind)
+                    if (buffer.id != first_buffer.id or region.offset_elements !=
+                            first_region.offset_elements + member.offset_elements):
+                        raise ValueError("Physical parameter layouts must occupy contiguous arena regions "
+                                         "in their declared member order")
         ranks = {rank for group in self.groups for rank in group.ranks}
         if set(self.state_bytes_by_rank) != ranks or set(self.seconds_by_rank) != ranks:
             raise ValueError("Rank costs must cover exactly the declared replica-group ranks")
@@ -831,8 +884,12 @@ class BucketLayoutPlan:
         except ValueError:
             by_host = None
         return {
-            "schema_version": 7 if any(bucket.optimizer_owners for bucket in self.buckets) else 6 if self.rank_stages else 5,
+            "schema_version": (8 if self.parameter_layouts else
+                               7 if any(bucket.optimizer_owners for bucket in self.buckets) else
+                               6 if self.rank_stages else 5),
             "kind": "tierweave.bucket_layout", "offset_unit": "elements",
+            **({"parameter_layouts": [layout.to_dict() for layout in self.parameter_layouts]}
+               if self.parameter_layouts else {}),
             **({"rank_stages": {str(rank): list(stages) for rank, stages in sorted(self.rank_stages.items())}}
                if self.rank_stages else {}),
             "parameters": [{"key": item.key, "shape": list(item.shape), "stage": item.stage,

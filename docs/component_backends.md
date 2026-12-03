@@ -77,6 +77,8 @@ below use existing community kernels.
 | `contracts` | Complete named mode/precision/communication combinations. `None` means unknown; every builtin has explicit contracts. |
 | `constraints` | Shape, layout, precision, autograd and required construction-argument restrictions. |
 | `parameter_schema` | A parameter recipe identifier. Matching dimensions, flags and subfactories are still required for compatible weights. |
+| `parameter_layout_kind` | `direct`, `packed` or `unknown`. Every builtin explicitly declares its default layout. Unknown does not imply direct compatibility. |
+| `parameter_layout_recipe` | Versioned recipe for a known layout. The constructed module resolves a complete `ParameterLayoutContract`, including direct parameters and any packs; [layout planning](parameter_layouts.md) checks it and binds packs to storage/autograd. |
 
 Modes describe the component's calculation, not availability of an engine:
 
@@ -325,8 +327,13 @@ softmax. Top-k one has zero router gradient. Their reference is
 expert_signature="torch.swiglu_mlp.v1")` with matching expert count, top-k and
 bias. Native EP defaults to GELU, so its default weights are **not** interchangeable
 with these SwiGLU variants. Global expert IDs and complete two-dimensional
-`router`, `experts.<id>.gate`, `up`, `down` weights are preserved; differentiable
-packing on each forward respects functional weight injection and Muon units.
+`router`, `experts.<id>.gate`, `up`, `down` weights are preserved. With a
+[physical parameter layout plan](parameter_layouts.md), functional calls use
+autograd-connected views of the already arranged weight storage and submit
+packed gradients. Standalone calls and legacy plans retain differentiable
+packing on each forward. Both paths preserve functional weight injection and
+complete Muon matrix units. ScatterMoE supports the same layout mechanism for
+its GELU expert weights and optional biases.
 Casting/gate placement and reduction orders differ across implementations.
 
 The DeepEP wrapper implements the dispatch/combine adjoints explicitly; raw

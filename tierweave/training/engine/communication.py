@@ -41,7 +41,8 @@ class _CommunicationOperations:
                           dict(description.coalesced_tasks),
                           description.scheduling, self.slot_layouts(), self._activation_signature,
                           self.retained_keys, self.config.max_retained_bytes, self._block_signature,
-                          self._offload_signature))
+                          self._offload_signature,
+                          tuple(layout.signature for layout in getattr(self.store, "parameter_layouts", ()))))
 
     def _certify_pipeline(
         self, plan: CompiledStep | None, control_group: Any, *, error: Exception | None = None,

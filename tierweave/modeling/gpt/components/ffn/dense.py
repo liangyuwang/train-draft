@@ -17,6 +17,8 @@ Implementation index (slot: mlp; all support training/prefill/decode):
 These implementations perform no communication. Whole MoE implementations use
 the same mlp slot but live in moe.py. Liger input validation is in ../utils.py;
 exact dependencies and dtype constraints are in each register_component record.
+Every factory declares all projection weights and biases as direct contiguous
+parameters; a containing MoE may explicitly replace that physical arrangement.
 """
 from __future__ import annotations
 
@@ -24,6 +26,7 @@ from collections import OrderedDict
 from typing import Any
 
 from ...config import GPTConfig
+from .....core.parameter_layout import declare_parameter_layout
 from ..precision_recipes import _matching_contracts
 from ..registry import register_component
 from ..utils import _validate_liger_tensors
@@ -34,15 +37,17 @@ from ..utils import _validate_liger_tensors
                     contracts=_matching_contracts(
                         "tierweave.ffn.gelu", forward_guarantees={"arithmetic": "backend_defined"},
                         backward_guarantees={"arithmetic": "backend_defined"}),
-                    devices=("cpu", "cuda"), parameter_schema="gelu.up_down.v1")
+                    devices=("cpu", "cuda"), parameter_schema="gelu.up_down.v1",
+                    parameter_layout_kind="direct", parameter_layout_recipe="ffn.gelu.direct.v1")
 def gelu_mlp(config: GPTConfig) -> Any:
     from torch import nn
 
-    return nn.Sequential(OrderedDict((
+    module = nn.Sequential(OrderedDict((
         ("up", nn.Linear(config.hidden_size, config.intermediate_size, bias=config.bias)),
         ("activation", nn.GELU()),
         ("down", nn.Linear(config.intermediate_size, config.hidden_size, bias=config.bias)),
     )))
+    return declare_parameter_layout(module, "ffn.gelu.direct.v1")
 
 
 @register_component("mlp", "swiglu", backend="torch", dependencies=("torch",),
@@ -50,7 +55,8 @@ def gelu_mlp(config: GPTConfig) -> Any:
                     contracts=_matching_contracts(
                         "tierweave.ffn.swiglu", forward_guarantees={"arithmetic": "backend_defined"},
                         backward_guarantees={"arithmetic": "backend_defined"}),
-                    devices=("cpu", "cuda"), parameter_schema="swiglu.gate_up_down.v1")
+                    devices=("cpu", "cuda"), parameter_schema="swiglu.gate_up_down.v1",
+                    parameter_layout_kind="direct", parameter_layout_recipe="ffn.swiglu.direct.v1")
 def swiglu_mlp(config: GPTConfig) -> Any:
     from torch import nn
     from torch.nn import functional as F
@@ -65,7 +71,7 @@ def swiglu_mlp(config: GPTConfig) -> Any:
         def forward(self, hidden):
             return self.down(F.silu(self.gate(hidden)) * self.up(hidden))
 
-    return SwiGLU()
+    return declare_parameter_layout(SwiGLU(), "ffn.swiglu.direct.v1")
 
 
 @register_component(
@@ -78,6 +84,7 @@ def swiglu_mlp(config: GPTConfig) -> Any:
         constraints=("First-order autograd; one backward per forward.",)),
     devices=("cuda",), dtypes=("float16", "bfloat16", "float32"),
     parameter_schema="swiglu.gate_up_down.v1",
+    parameter_layout_kind="direct", parameter_layout_recipe="ffn.swiglu.direct.v1",
     constraints=("Nonempty plain local strided tensors on one CUDA device.",
                  "Fuses SiLU and multiplication, not the surrounding GEMMs.",
                  "First-order autograd; backward may overwrite private gate/up intermediates once."),
@@ -105,7 +112,7 @@ def liger_swiglu_mlp(config: GPTConfig) -> Any:
             _validate_liger_tensors("mlp/liger_swiglu", hidden, *self.parameters())
             return self.down(LigerSiLUMulFunction.apply(self.gate(hidden), self.up(hidden)))
 
-    return LigerSwiGLU()
+    return declare_parameter_layout(LigerSwiGLU(), "ffn.swiglu.direct.v1")
 
 
 __all__ = ("gelu_mlp", "swiglu_mlp", "liger_swiglu_mlp")
