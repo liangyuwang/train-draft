@@ -16,13 +16,48 @@ constructs them. `@use_components(...)` applies local overrides to a Block or
 Model factory through that same configuration and resolution path; see
 [construction scopes and precedence](gpt.md#compose-blocks-and-models).
 No additional component dispatcher or base class is required.
-Each component keeps one implementation file, including `attention.py` for
-SDPA, FlashAttention and TE CP. Backend loading and validation helpers live in
-`components/utils.py`; training completion adapters remain in `training/adapters`.
+Functional directories group the components; each mathematical family keeps its
+reference and optional backend implementations in one file:
 
-The existing defaults remain learned embeddings, SDPA, GELU MLP, LayerNorm and
-a linear head. Their parameter initialization, computation and training behavior
-are unchanged. The optional backends below use existing community kernels.
+| Functional directory | Mathematical family and source | Implementations |
+| --- | --- | --- |
+| `attention/` | [softmax attention](../tierweave/modeling/gpt/components/attention/softmax.py) | SDPA, eager, FlashAttention-2/4, native CP and TE CP |
+| `ffn/` | [dense feed-forward](../tierweave/modeling/gpt/components/ffn/dense.py) | GELU, SwiGLU and Liger SwiGLU |
+| `ffn/` | [mixture of experts](../tierweave/modeling/gpt/components/ffn/moe.py) | Native EP and ScatterMoE |
+| `norm/` | [RMS normalization](../tierweave/modeling/gpt/components/norm/rms.py) | Reference, PyTorch and Liger RMSNorm |
+| `embedding/` | [learned embeddings](../tierweave/modeling/gpt/components/embedding/learned.py) | Token and absolute-position embeddings |
+| `head/` | [linear projection](../tierweave/modeling/gpt/components/head/linear.py) | Untied vocabulary projection |
+
+`GPTComponents.mlp` and catalogue `kind="mlp"` remain the selection interface for
+both dense FFN and MoE. Backend loading and validation helpers stay in
+`components/utils.py`; training completion adapters remain in `training/adapters`.
+Future mathematical families can add files within the appropriate functional
+directory. Head counts, activation choices and backend names do not create
+further directory levels. This organization adds no new high-performance backend.
+
+For source navigation, start with the file map at the top of
+[`components/__init__.py`](../tierweave/modeling/gpt/components/__init__.py).
+Each functional package maps its family files, and each implementation file opens
+with a compact implementation index: registered name, factory symbol, backend,
+modes and integration-critical limits such as communication or input layout.
+Search for the named factory instead of reading the whole file;
+indices use symbols rather than line numbers. `registry.py` and `utils.py` list
+their helper entry points in the same place. Update the package maps and file
+index alongside each implementation. Only implemented entries belong in these
+indices; planned backends are not capability declarations. Exact dependency versions, dtype lists
+and full constraints remain in `register_component` records, available through
+the existing catalogue queries below.
+
+Alternative backends for the same operation are mathematically equivalent when
+their configuration, parameters and input/output layout mappings agree. Different
+floating-point arithmetic, reduction orders and casting recipes can still produce
+different results; mathematical equivalence does not promise bitwise equality.
+GELU and SwiGLU remain distinct configured operations within the dense FFN family.
+Automatic precision alignment across backends is future work and is not implemented.
+
+The defaults are learned embeddings, SDPA, GELU MLP, RMSNorm and a linear head.
+LayerNorm and `liger_layer_norm` are no longer provided. The optional backends
+below use existing community kernels.
 
 ## Declared properties
 
@@ -82,16 +117,16 @@ python -m examples.list_components --mode decode --json
 python -m examples.list_components --kind mlp --mode training
 ```
 
-The initial catalogue contains:
+The catalogue contains:
 
 | Slot | Names | Modes |
 | --- | --- | --- |
 | Embedding | `learned` | training, prefill |
 | Attention | `sdpa`, `eager`, `flash_attn`, `flash_attn4`, `context_parallel` | training, prefill |
 | TE CP Attention | `te_context_parallel` | training |
-| MLP | `gelu`, `swiglu`, `liger_swiglu` | training, prefill, decode |
-| MoE (MLP slot) | `expert_parallel`, `scattermoe` | training, prefill, decode |
-| Norm | `layer_norm`, `rms_norm`, `torch_rms_norm`, `liger_layer_norm`, `liger_rms_norm` | training, prefill, decode |
+| Dense FFN (`mlp` slot) | `gelu`, `swiglu`, `liger_swiglu` | training, prefill, decode |
+| MoE (`mlp` slot) | `expert_parallel`, `scattermoe` | training, prefill, decode |
+| Norm | `rms_norm`, `torch_rms_norm`, `liger_rms_norm` | training, prefill, decode |
 | Head | `linear` | training, prefill, decode |
 
 `context_parallel` needs explicit `group` (`GroupSpec`) and `process_group`
@@ -110,7 +145,6 @@ alone or with arbitrary combinations of arguments.
 | `attention/te_context_parallel` | Transformer Engine 2.21 public `DotProductAttention` | Complete QKV/projection parameters. Explicit NCCL group, DualChunkSwap shards, FP16/BF16, dropout zero; `p2p`, `all_gather` or `a2a`. Dedicated completion adapter; no FP8 or inference. |
 | `norm/torch_rms_norm` | Installed PyTorch `nn.RMSNorm` | Same scale parameter as reference RMSNorm. Native reduction/casting can differ; whether PyTorch uses a fused kernel is version/device dependent. |
 | `norm/liger_rms_norm` | Liger RMSNorm with Llama casting, unit scale initialization and zero offset | Same scale parameter. Requires matching input/weight dtype. `in_place=False` prevents overwriting the incoming gradient. |
-| `norm/liger_layer_norm` | Liger low-level LayerNorm autograd Function | Same `nn.LayerNorm` weight and optional bias. `bias=False` supplies a temporary zero to the kernel, without introducing a parameter or buffer. |
 | `mlp/liger_swiglu` | Liger SiLU-and-multiply autograd Function between ordinary Linear layers | Same `gate`, `up`, `down` parameters and initialization. Fuses activation/multiply; it does not fuse all three GEMMs. Backward may reuse private gate/up intermediates. |
 | `mlp/scattermoe` | ScatterMoE 0.3 route layout and grouped expert linear functions | Same selected-top-k softmax, GELU experts and global expert IDs as the single-rank EP reference. No auxiliary loss, token dropping or EP communication. Matching explicit input/parameter dtypes; no CUDA autocast. |
 
@@ -165,7 +199,6 @@ router-gradient behavior.
 The implementation interfaces are based on the upstream
 [FlashAttention packed-QKV API](https://github.com/Dao-AILab/flash-attention),
 [Liger RMSNorm](https://github.com/linkedin/Liger-Kernel/blob/main/src/liger_kernel/transformers/rms_norm.py),
-[Liger LayerNorm](https://github.com/linkedin/Liger-Kernel/blob/main/src/liger_kernel/ops/layer_norm.py),
 [Liger SwiGLU](https://github.com/linkedin/Liger-Kernel/blob/main/src/liger_kernel/ops/swiglu.py)
 and [ScatterMoE functional expert API](https://github.com/shawntan/scattermoe/blob/2d15f319232892ce9389c437fc7c045dd9bc68d4/scattermoe/parallel_experts.py).
 Selected dependencies must provide those APIs; an import/ABI failure preserves
@@ -208,12 +241,12 @@ model = build_gpt(config, GPTComponents(
 
 This selection uses the RMSNorm/SwiGLU architecture. To compare implementations,
 use the same architecture with `attention="sdpa"`, `norm="rms_norm"`,
-`mlp="swiglu"`, and load the same matching weights. Changing GELU to SwiGLU or
-LayerNorm to RMSNorm changes the model; selecting a different kernel does not
-establish numerical identity across precision/reduction recipes.
+`mlp="swiglu"`, and load the same matching weights. Changing GELU to SwiGLU
+changes the model; selecting a different kernel for the same operation does not
+establish bitwise identity across precision/reduction recipes.
 
 The existing training example accepts explicit implementation and weight-dtype
-choices, with its original defaults unchanged:
+choices, with RMSNorm as its default normalization:
 
 ```sh
 python -m examples.train_gpt --device cuda --dtype bfloat16 \

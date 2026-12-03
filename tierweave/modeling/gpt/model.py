@@ -76,8 +76,8 @@ def build_gpt(
 ) -> Any:
     """Construct a model, using ordinary callables for block/model composition.
 
-    The default maps token IDs [B,T] to logits [B,T,V] with the original GPT
-    initialization, parameter paths and operations. A custom block factory takes
+    The default maps token IDs [B,T] to logits [B,T,V] through RMSNorm pre-norm
+    blocks and a normalized linear head. A custom block factory takes
     (builder, layer_index); a custom model factory takes (builder). Factories can
     close over external-library settings or explicit parallel group handles.
     No distributed state, training adapter or kernel library is inferred here.

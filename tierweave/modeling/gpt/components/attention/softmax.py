@@ -1,17 +1,46 @@
-"""Dense and context-parallel causal attention components.
+"""Causal softmax attention with local and context-parallel implementations.
 
-Dense attention consumes full sequences. The native CP reference consumes
-contiguous sequence shards; Transformer Engine CP consumes DualChunkSwap
-shards and owns its optimized communication. Both keep complete parameters.
+Math family: project Q/K/V, apply softmax(QK^T / sqrt(head_dim) + causal_mask)
+to V, then project the result. Compare implementations with matching parameters,
+head configuration, mask, dropout and positions, after mapping CP shards to the
+same global sequence. Backend arithmetic may differ in floating-point rounding.
+
+Implementation index (slot: attention; names are registry selections):
+    sdpa -> sdpa_attention
+        PyTorch SDPA; local full sequences; training/prefill.
+    eager -> eager_attention
+        PyTorch explicit causal reference; local full sequences; training/prefill.
+    flash_attn -> flash_attention
+        FlashAttention-2; local CUDA kernel; training/prefill; no CP.
+    context_parallel -> build_context_parallel_attention
+        PyTorch K/V exchange reference; equal contiguous shards;
+        training/prefill; explicit group/handle; dropout=0.
+    flash_attn4 -> flash_attention4
+        FlashAttention-4 CuTe; local CUDA kernel; training/prefill;
+        Hopper/Blackwell; dropout=0; no CP.
+    te_context_parallel -> build_transformer_engine_attention
+        Transformer Engine CP; CUDA/NCCL; equal DualChunkSwap shards;
+        training only; explicit group/handle and TE training adapter;
+        p2p/all_gather/a2a; dropout=0; no FP8.
+
+Helpers: _attention shares SDPA/eager construction; _check_flash_attention_input
+and _check_flash_attention_tensor guard FA inputs; _check_flash_attention4_tensor
+adds FA4 checks. Shared TE/group helpers live in ../utils.py. Training communication
+binding lives in training/adapters/parallel.py and transformer_engine.py.
+
+All implementations keep complete QKV/projection parameters. Callers partition
+CP inputs; local FA wrappers do not provide CP. No entry accepts historical KV
+or implements incremental decode. Dependencies load only at construction;
+exact versions, dtypes and shape limits are in each register_component record.
 """
 from __future__ import annotations
 
 from typing import Any
 
-from ..config import GPTConfig
-from ....core.communication import GroupSpec
-from .registry import register_component
-from .utils import (
+from ...config import GPTConfig
+from .....core.communication import GroupSpec
+from ..registry import register_component
+from ..utils import (
     _check_te_precision, _check_te_qkv, _check_te_tensor, _load_transformer_engine, _validate_process_group,
 )
 

@@ -11,7 +11,7 @@ import unittest
 from unittest import mock
 
 from tierweave.modeling.gpt import GPTConfig
-from tierweave.modeling.gpt.components.moe import build_scattermoe
+from tierweave.modeling.gpt.components.ffn import build_scattermoe
 
 
 class MoEBackendMetadataTests(unittest.TestCase):
@@ -23,7 +23,7 @@ class MoEBackendMetadataTests(unittest.TestCase):
                     if fullname.split('.')[0] in ('torch', 'scattermoe', 'triton'):
                         raise AssertionError(fullname)
             sys.meta_path.insert(0, ForbiddenImports())
-            from tierweave.modeling.gpt.components.moe import build_scattermoe
+            from tierweave.modeling.gpt.components.ffn import build_scattermoe
             from tierweave.modeling.gpt import GPTConfig
             for kwargs in ({'num_experts': 0}, {'top_k': 5}, {'top_k': True}):
                 try:
@@ -41,7 +41,7 @@ class MoEBackendMetadataTests(unittest.TestCase):
 
 def _dense_moe(config, num_experts=4, top_k=2):
     import torch
-    from tierweave.modeling.gpt.components.mlp import gelu_mlp
+    from tierweave.modeling.gpt.components.ffn import gelu_mlp
 
     class ReferenceMoE(torch.nn.Module):
         def __init__(self):

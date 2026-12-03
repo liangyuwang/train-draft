@@ -93,7 +93,7 @@ class MockFlashAttention4Tests(unittest.TestCase):
 
     def setUp(self):
         import torch
-        from tierweave.modeling.gpt.components import attention as flash4
+        from tierweave.modeling.gpt.components.attention import softmax as flash4
         from tierweave.modeling.gpt.components.attention import sdpa_attention
 
         self.torch, self.flash4, self.sdpa = torch, flash4, sdpa_attention

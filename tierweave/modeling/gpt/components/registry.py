@@ -1,5 +1,14 @@
 """Construction-time selection and dependency-free capability queries.
 
+Symbol index:
+    ComponentInfo        Immutable modes/backend/dependencies/constraints/schema.
+    register_component   Register a factory and its capability record.
+    get_component_info   Inspect one name, factory or bound partial.
+    list_components      Filter declarations by kind and execution mode.
+    resolve_components   Resolve GPTComponents selections to factories.
+    use_components       Apply local overrides to a Block or Model factory.
+    _text/_strings/_kind/_mode  Private declaration validation.
+
 Modes describe a wrapper's input/state contract, not an inference engine,
 installed dependencies, or measured kernel performance. Registration never
 imports a kernel library, calls its factory, or changes the callable.

@@ -120,15 +120,15 @@ class UseComponentsConstructionTests(unittest.TestCase):
     def test_stacked_and_nested_scopes_override_explicit_fields_only(self):
         torch = self.torch
         global_choices = GPTComponents()
-        layers = (GPTComponents(mlp="swiglu", norm="rms_norm"), GPTComponents(attention="eager"))
+        layers = (GPTComponents(mlp="swiglu", norm="torch_rms_norm"), GPTComponents(attention="eager"))
         seen_models, seen_blocks = [], []
 
-        @use_components(norm="layer_norm")
+        @use_components(norm="torch_rms_norm")
         def block_factory(builder, layer_index):
             seen_blocks.append((builder.components, builder.layer_components))
             return build_transformer_block(builder, layer_index)
 
-        @use_components(attention="eager", norm="layer_norm")
+        @use_components(attention="eager", norm="torch_rms_norm")
         @use_components(norm="rms_norm")
         def model_factory(builder):
             seen_models.append(builder)
@@ -143,17 +143,17 @@ class UseComponentsConstructionTests(unittest.TestCase):
         self.assertEqual(seen_models[0].components, expected_global)
         self.assertEqual(seen_models[0].layer_components, expected_layers)
         for selected, per_layer in seen_blocks:
-            self.assertEqual(selected, replace(expected_global, norm="layer_norm"))
-            self.assertEqual(per_layer, tuple(replace(choice, norm="layer_norm") for choice in expected_layers))
-        self.assertTrue(all(isinstance(block.attention_norm, torch.nn.LayerNorm) for block in model.blocks))
-        self.assertFalse(isinstance(model.head.norm, torch.nn.LayerNorm))
+            self.assertEqual(selected, replace(expected_global, norm="torch_rms_norm"))
+            self.assertEqual(per_layer, tuple(replace(choice, norm="torch_rms_norm") for choice in expected_layers))
+        self.assertTrue(all(isinstance(block.attention_norm, torch.nn.RMSNorm) for block in model.blocks))
+        self.assertEqual(model.head.norm._tierweave_component_info.name, "rms_norm")
         self.assertTrue(hasattr(model.blocks[0].mlp, "gate"))
         self.assertIsInstance(model.blocks[1].mlp.activation, torch.nn.GELU)
         # The original selections still work independently after all nested scopes.
         plain = build_gpt(self.config, global_choices, layer_components=layers)
         self.assertEqual(plain.components, global_choices)
         self.assertEqual(plain.layer_components, layers)
-        self.assertIsInstance(plain.head.norm, torch.nn.LayerNorm)
+        self.assertEqual(plain.head.norm._tierweave_component_info.name, "rms_norm")
 
     def test_partial_identity_capabilities_and_training_guard_survive_scope(self):
         from tierweave.modeling.gpt.components import get_component_info, register_component
@@ -194,7 +194,7 @@ class UseComponentsConstructionTests(unittest.TestCase):
         parent = GPTBuilder(self.config, choices, build_transformer_block, layer_components=layers)
         retained = []
 
-        @use_components(mlp="swiglu", norm="rms_norm")
+        @use_components(mlp="swiglu", norm="torch_rms_norm")
         def fail(builder):
             retained.append(builder.component("mlp", layer_index=0))
             raise RuntimeError("factory failed")
@@ -205,7 +205,7 @@ class UseComponentsConstructionTests(unittest.TestCase):
         self.assertEqual(parent.layer_components, layers)
         self.assertIsInstance(parent.component("mlp", layer_index=0).activation, torch.nn.GELU)
         self.assertTrue(hasattr(parent.component("mlp", layer_index=1), "gate"))
-        self.assertIsInstance(parent.component("norm"), torch.nn.LayerNorm)
+        self.assertEqual(parent.component("norm")._tierweave_component_info.name, "rms_norm")
         self.assertTrue(hasattr(retained[0], "gate"))
 
     def test_component_and_block_freshness_is_shared_across_scoped_builders(self):

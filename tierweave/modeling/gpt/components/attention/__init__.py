@@ -1,0 +1,16 @@
+"""Attention families and their public factories (slot: attention).
+
+Family index:
+    softmax.py  Causal softmax attention: eager/SDPA, FA2/FA4, native CP and TE CP.
+
+Read the family's opening contract/index, then locate the selected factory.
+Head configuration and parallel layout are choices within a mathematical family.
+"""
+
+from .softmax import (
+    build_context_parallel_attention, build_transformer_engine_attention,
+    eager_attention, flash_attention, flash_attention4, sdpa_attention,
+)
+
+__all__ = ("sdpa_attention", "eager_attention", "flash_attention", "flash_attention4",
+           "build_context_parallel_attention", "build_transformer_engine_attention")

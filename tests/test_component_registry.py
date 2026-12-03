@@ -45,6 +45,18 @@ class ComponentRegistryTests(unittest.TestCase):
         self.assertTrue(rows)
         self.assertTrue(all("decode" in row["modes"] for row in rows))
         self.assertFalse(any(row["kind"] in ("attention", "embedding") for row in rows))
+        self.assertEqual({row["name"] for row in rows if row["kind"] == "norm"},
+                         {"rms_norm", "torch_rms_norm", "liger_rms_norm"})
+
+    def test_removed_layernorm_names_are_rejected(self):
+        from tierweave.modeling.gpt.components import resolve_components
+
+        for name in ("layer_norm", "liger_layer_norm"):
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(ValueError, "Unknown GPT norm"):
+                    get_component_info("norm", name)
+                with self.assertRaisesRegex(ValueError, "Unknown GPT norm"):
+                    resolve_components(GPTComponents(norm=name))
 
     def test_modes_describe_input_contract_and_allow_multiple_uses(self):
         for kind, name in (("norm", "rms_norm"), ("mlp", "gelu"), ("head", "linear")):
@@ -111,7 +123,7 @@ class ComponentModeIntegrationTests(unittest.TestCase):
 
         @register_component("norm", "registry_decode_norm", modes=("decode",))
         def decode_norm(config, *, eps=1e-5):
-            return nn.LayerNorm(config.hidden_size, eps=eps)
+            return nn.RMSNorm(config.hidden_size, eps=eps)
 
         config = GPTConfig(vocab_size=19, num_layers=1, hidden_size=8, num_heads=2)
         for selection in ("registry_decode_norm", partial(decode_norm, eps=1e-4)):
@@ -125,11 +137,11 @@ class ComponentModeIntegrationTests(unittest.TestCase):
         mixed = build_gpt(config, layer_components=(GPTComponents(norm=decode_norm),))
         with self.assertRaisesRegex(ValueError, "does not support training"):
             gpt_invocations(mixed)
-        plain = build_gpt(config, GPTComponents(norm=lambda config: nn.LayerNorm(config.hidden_size)))
+        plain = build_gpt(config, GPTComponents(norm=lambda config: nn.RMSNorm(config.hidden_size)))
         self.assertFalse(hasattr(plain.blocks[0].attention_norm, "_tierweave_component_info"))
         self.assertTrue(gpt_invocations(plain))
 
-    def test_registered_factory_selection_and_default_schema_stay_unchanged(self):
+    def test_rmsnorm_factory_selection_preserves_parameter_schema_and_training(self):
         import torch
         from tierweave.training.adapters import gpt_invocations
 

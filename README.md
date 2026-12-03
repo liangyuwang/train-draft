@@ -53,7 +53,7 @@ tierweave/
   compiler/           Generic rank-graph certification and inert plan descriptions
   configuration/      Option schemas, validation and capability metadata
   modeling/           Reference GPT and replaceable mathematical components
-    gpt/components/   Embedding, Attention, MLP/MoE, normalization and head factories
+    gpt/components/   Functional packages: attention, ffn, norm, embedding and head
   training/           Training contracts, state, engine, offload and 1F1B/PP
     adapters/         Functional/recomputing PyTorch adapter and GPT partitioning
     planning/         Training placement, bucket ownership and storage planning
@@ -126,7 +126,11 @@ model = build_gpt(
 Registered names or directly supplied factories provide embedding, attention,
 MLP, norm and output projection implementations. Ordinary block/model factories
 can change residual structure, mix layer implementations, or own cross-layer data flow. Existing
-libraries can be used through the same interfaces. The default GPT is unchanged.
+libraries can be used through the same interfaces. The default GPT uses learned
+embeddings, SDPA, GELU MLP, RMSNorm and an untied linear head. LayerNorm and its
+Liger implementation have been removed. Components are organized by function,
+with one file per mathematical family; dense MLP and MoE live under `ffn` while
+retaining the `mlp` selection slot. See the [component source map](docs/component_backends.md).
 `training.adapters.gpt_invocations` uses declared execution boundaries or wraps
 the whole model, without introducing training dependencies into modeling. See
 [the GPT component guide](docs/gpt.md) and [training example](examples/train_gpt.py).

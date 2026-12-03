@@ -1,20 +1,28 @@
-"""Buffer-free normalization components."""
+"""Buffer-free RMS normalization implementations.
+
+Math family: x * rsqrt(mean(x^2, last_dim) + eps) * weight, without centering
+or bias. Compare with matching eps, scale parameters and inputs; reduction and
+casting policies may produce floating-point differences between backends.
+
+Implementation index (slot: norm; all support training/prefill/decode):
+    rms_norm -> rms_norm
+        PyTorch reference with explicit FP32 reduction; CPU/CUDA.
+    torch_rms_norm -> torch_rms_norm
+        Native PyTorch RMSNorm; CPU/CUDA; native reduction/casting semantics.
+    liger_rms_norm -> liger_rms_norm
+        Liger/Triton RMSNorm; CUDA; matching input/weight dtype, safe backward.
+
+No communication or persistent buffers. Liger requires plain local tensors and
+first-order, one-backward-per-forward use; shared validation is in ../utils.py.
+Exact dependencies and dtype constraints are in each register_component record.
+"""
 from __future__ import annotations
 
 from typing import Any
 
-from ..config import GPTConfig
-from .registry import register_component
-from .utils import _validate_liger_tensors
-
-
-@register_component("norm", "layer_norm", backend="torch", dependencies=("torch",),
-                    modes=("training", "prefill", "decode"),
-                    devices=("cpu", "cuda"), parameter_schema="layer_norm.weight_optional_bias.v1")
-def layer_norm(config: GPTConfig) -> Any:
-    from torch import nn
-
-    return nn.LayerNorm(config.hidden_size, eps=config.norm_eps, bias=config.bias)
+from ...config import GPTConfig
+from ..registry import register_component
+from ..utils import _validate_liger_tensors
 
 
 @register_component("norm", "rms_norm", backend="torch", dependencies=("torch",),
@@ -84,38 +92,4 @@ def liger_rms_norm(config: GPTConfig) -> Any:
                         casting_mode="llama", init_fn="ones", in_place=False)
 
 
-@register_component(
-    "norm", "liger_layer_norm", backend="liger", dependencies=("torch", "liger-kernel", "triton"),
-    modes=("training", "prefill", "decode"),
-    devices=("cuda",), dtypes=("float16", "bfloat16", "float32"),
-    parameter_schema="layer_norm.weight_optional_bias.v1",
-    constraints=("Plain local strided tensors on one CUDA device; bias=False uses an ephemeral zero tensor.",
-                 "Nonempty input with configured feature width and one-dimensional norm parameters.",
-                 "First-order autograd; one backward per forward."),
-)
-def liger_layer_norm(config: GPTConfig) -> Any:
-    """Use Liger's autograd kernel while retaining nn.LayerNorm parameter semantics."""
-    import torch
-    from torch import nn
-
-    try:
-        from liger_kernel.ops.layer_norm import LigerLayerNormFunction
-    except ImportError as error:
-        raise ImportError(
-            "norm/liger_layer_norm could not import LigerLayerNormFunction; install a "
-            "compatible liger-kernel with its GPU dependencies."
-        ) from error
-
-    class LocalLayerNorm(nn.LayerNorm):
-        def forward(self, hidden):
-            _validate_liger_tensors("norm/liger_layer_norm", hidden, self.weight, self.bias,
-                                   norm_size=config.hidden_size)
-            # LigerLayerNorm's public module always owns a trainable bias. The kernel
-            # accepts a tensor, so supply a temporary zero for GPT's bias-free case.
-            bias = self.bias if self.bias is not None else torch.zeros_like(self.weight)
-            return LigerLayerNormFunction.apply(hidden, self.weight, bias, self.eps)
-
-    return LocalLayerNorm(config.hidden_size, eps=config.norm_eps, bias=config.bias)
-
-
-__all__ = ("layer_norm", "rms_norm", "torch_rms_norm", "liger_rms_norm", "liger_layer_norm")
+__all__ = ("rms_norm", "torch_rms_norm", "liger_rms_norm")

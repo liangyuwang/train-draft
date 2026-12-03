@@ -125,6 +125,21 @@ class GPTNumericsTests(unittest.TestCase):
         self.config = GPTConfig(vocab_size=19, max_seq_len=8, num_layers=2,
                                 hidden_size=8, num_heads=2, intermediate_size=16)
 
+    def test_default_gpt_uses_rmsnorm_at_every_normalization_boundary(self):
+        torch = self.torch
+        self.assertEqual(GPTComponents().norm, "rms_norm")
+        model = build_gpt(self.config)
+        norms = [model.head.norm]
+        for block in model.blocks:
+            norms.extend((block.attention_norm, block.mlp_norm))
+        hidden = torch.arange(1, self.config.hidden_size + 1, dtype=torch.float32).reshape(1, 1, -1)
+        expected = hidden * torch.rsqrt(hidden.square().mean(-1, keepdim=True) + self.config.norm_eps)
+        for index, norm in enumerate(norms):
+            with self.subTest(boundary=index):
+                self.assertEqual(norm._tierweave_component_info.name, "rms_norm")
+                self.assertEqual(set(dict(norm.named_parameters())), {"weight"})
+                torch.testing.assert_close(norm(hidden), expected)
+
     def test_future_tokens_do_not_change_prefix_logits(self):
         torch = self.torch
         model = build_gpt(self.config).eval()

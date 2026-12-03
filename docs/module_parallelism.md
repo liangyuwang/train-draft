@@ -78,8 +78,12 @@ translation remains independent of GPT-specific helpers. Group creation stays
 with the caller/runtime. Bound factories capture construction settings and native
 handles; model composition still owns sequence layout and position handling.
 
-All component implementations live in `gpt/components/`, including
-`attention.py` and `moe.py`. The package's `__init__.py` provides their common
+All component implementations live in functional directories under
+`gpt/components/`, including
+[`attention/softmax.py`](../tierweave/modeling/gpt/components/attention/softmax.py)
+and [`ffn/moe.py`](../tierweave/modeling/gpt/components/ffn/moe.py).
+Each mathematical family keeps its backend variants in one file.
+The package's `__init__.py` provides their common
 construction entry point and optional name registration. Built-in
 string selections and application-supplied callables can be mixed globally or
 per layer. A high-performance library wrapper uses the same slots; it does not
