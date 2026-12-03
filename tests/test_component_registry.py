@@ -1,5 +1,5 @@
 """Capability metadata must remain inert and survive component construction."""
-from dataclasses import FrozenInstanceError, asdict
+from dataclasses import FrozenInstanceError
 from functools import partial
 import importlib.util
 import json
@@ -26,7 +26,8 @@ class ComponentRegistryTests(unittest.TestCase):
             class ForbiddenImports:
                 def find_spec(self, fullname, path=None, target=None):
                     if fullname.split('.')[0] in ('torch', 'flash_attn', 'liger_kernel',
-                                                   'scattermoe', 'triton'):
+                                                   'scattermoe', 'triton', 'sonicmoe', 'deep_ep',
+                                                   'deep_gemm', 'flash_comm', 'fla'):
                         raise AssertionError('Dependency was probed: ' + fullname)
             sys.meta_path.insert(0, ForbiddenImports())
             from tierweave.modeling.gpt import get_component_info, list_components
@@ -80,7 +81,7 @@ class ComponentRegistryTests(unittest.TestCase):
                              dependencies=["example-kernels"], devices=["cuda"])
         self.assertEqual(info.modes, ("training", "decode"))
         self.assertEqual(info.dependencies, ("example-kernels",))
-        self.assertEqual(json.loads(json.dumps(asdict(info)))["devices"], ["cuda"])
+        self.assertEqual(json.loads(json.dumps(info.to_dict()))["devices"], ["cuda"])
         with self.assertRaises(FrozenInstanceError):
             info.backend = "changed"
         for kwargs in ({"modes": ()}, {"modes": ("unknown",)}, {"modes": ("training", "training")},

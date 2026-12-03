@@ -21,12 +21,20 @@ from __future__ import annotations
 from typing import Any
 
 from ...config import GPTConfig
+from ..precision_recipes import _matching_contracts
 from ..registry import register_component
 from ..utils import _validate_liger_tensors
 
 
 @register_component("norm", "rms_norm", backend="torch", dependencies=("torch",),
                     modes=("training", "prefill", "decode"),
+                    contracts=_matching_contracts(
+                        "tierweave.norm.rms_reference",
+                        forward_guarantees={"normalization_operands": "float32", "mean_square": "float32",
+                                            "inverse_rms": "float32", "reduction_accumulation": "backend_defined"},
+                        backward_guarantees={"normalization_operands": "float32",
+                                             "reduction_accumulation": "backend_defined"},
+                        constraints=("Normalization explicitly converts even float64 input to float32 before casting back and applying scale.",)),
                     devices=("cpu", "cuda"), parameter_schema="rms_norm.weight.v1")
 def rms_norm(config: GPTConfig) -> Any:
     import torch
@@ -48,6 +56,9 @@ def rms_norm(config: GPTConfig) -> Any:
 @register_component(
     "norm", "torch_rms_norm", backend="torch", dependencies=("torch",),
     modes=("training", "prefill", "decode"),
+    contracts=_matching_contracts(
+        "tierweave.norm.torch_rms", forward_guarantees={"normalization_arithmetic": "backend_defined"},
+        backward_guarantees={"normalization_arithmetic": "backend_defined"}),
     devices=("cpu", "cuda"), parameter_schema="rms_norm.weight.v1",
     constraints=("Requires torch.nn.RMSNorm; native reduction and casting may differ from rms_norm.",),
 )
@@ -63,6 +74,11 @@ def torch_rms_norm(config: GPTConfig) -> Any:
 @register_component(
     "norm", "liger_rms_norm", backend="liger", dependencies=("torch", "liger-kernel", "triton"),
     modes=("training", "prefill", "decode"),
+    contracts=_matching_contracts(
+        "tierweave.norm.liger_rms", dtypes=("float16", "bfloat16", "float32"),
+        forward_guarantees={"normalization_arithmetic": "backend_defined"},
+        backward_guarantees={"normalization_arithmetic": "backend_defined"},
+        constraints=("Liger llama casting with zero offset; first-order autograd, one backward per forward.",)),
     devices=("cuda",), dtypes=("float16", "bfloat16", "float32"),
     parameter_schema="rms_norm.weight.v1",
     constraints=("Plain local strided tensors on one CUDA device; input and weight must have the same dtype.",

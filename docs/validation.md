@@ -1,5 +1,88 @@
 # Validation boundaries
 
+## Component mode, precision and communication contracts (2026-12-03)
+
+All 21 builtin component registrations now contain 69 correlated contracts.
+Records distinguish forward/backward ports and arithmetic guarantees, logical
+communication slots, payload dtypes, protocols and backend requirements.
+Catalogue queries and JSON export remain independent of PyTorch and optional
+libraries. Explicit bindings feed the existing training precision profiles;
+unbound modules retain their previous execution behavior.
+
+The final full suite ran **1103 tests with 19 skips and no failures** in the
+existing Python 3.11.10/PyTorch 2.5.1 CPU environment. Multi-process Gloo/OpenMP
+cases ran outside the sandbox because of its shared-memory/network restrictions.
+New regressions cover correlated filtering, immutable export, unknown versus
+local declarations, integer embedding inputs, group/adapter/backend binding,
+nested communication declarations, final storage and actual lease validation,
+autocast conflicts, recipe drift and rank-independent shared precision identity.
+An actual default GPT with explicitly bound BF16 components matches native BF16
+logits and all parameter gradients under both retain and recompute, while the
+model's original parameters remain FP32. A CPU audit of 40 local builtin
+combinations also matched declared output/input-gradient/parameter-gradient
+dtypes. None of these checks proves a backend's internal accumulation arithmetic.
+
+All 57 pre-existing baseline records still match exactly, including initialization,
+parameter paths, outputs, gradients, RNG and two streamed AdamW updates under
+retain/recompute. Static validation checked 240 Python files and 105 project
+modules with zero errors; `git diff --check` passed.
+
+Composite invocation profiles preserve namespaced component declarations and
+validate their weights; they do not infer dataflow or inspect intermediate
+activation tensors. Bindings do not cast tensors or configure kernels. FP64
+metadata support does not extend training weight storage. CUDA/backend numerical
+validation, automatic precision alignment and inference execution remain outside
+this change; external libraries were neither installed nor added to the repo.
+
+## Gated DeltaNet and additional MoE adapters (2026-12-03)
+
+Added `attention/gated_delta.py` with the PyTorch Gated DeltaNet reference and
+FLA chunk variant, plus SonicMoE, DeepEP/DeepGEMM and FlashComm implementations
+in `ffn/moe.py`. Package maps and all 21 factory indices are current. Optional
+libraries remain external: no vendored sources, submodules, binaries, automatic
+installation or new packaging extras were added. Reviewed source pins and
+environment constraints are in [component backends](component_backends.md).
+
+The full suite ran **1068 tests with 19 skips and no failures** using Python
+3.11.10/PyTorch 2.5.1 CPU. Multi-process Gloo/OpenMP tests ran outside the sandbox
+because its shared-memory/network restrictions prevented those cases. The four
+new real-backend CUDA tests (FLA, SonicMoE, two-GPU DeepEP/DG and two-GPU
+FlashComm) skipped because compatible libraries/hardware are absent; existing
+GPU/optional-runtime skips remain. No dependency was installed for this work.
+
+New execution evidence covers:
+
+- An independent matrix-form Gated Delta recurrence substitute, FP64
+  recurrence/module gradcheck, causality, zero initial state, exact initialization
+  and parameter recipes, and FLA gate/scale/layout/return-contract wiring.
+- SonicMoE's public API layout, router/expert gradients, bias, top-k and empty
+  local batches, current stream selection and dependency failures.
+- DeepEP dispatch/combine adjoints using a CPU substitute with real two-rank
+  Gloo exchanges, padding, empty experts/source ranks, router gradient SUM,
+  unchanged graph handles across multiple forwards and explicit input rejection.
+- FlashComm forward substitutes with real two-rank native all-to-all backward,
+  BF16 SwiGLU experts and router gradients. Unsupported empty source/destination
+  ranks are collectively rejected before fused calls; individual empty experts
+  work. Tests check int32 upstream routes, layout/capacity binding and a malformed
+  router's device without moving collective control metadata to that device.
+- Retain/recompute with fresh functional parameter versions and meta modules,
+  complete expert matrices, buffer-free model state, lazy imports, dedicated
+  distributed protocol binding, borrowed-context lifetime and failure cleanup.
+
+The 57 existing baseline records remain exactly equal: parameter initialization,
+names, logits, gradients, RNG and two streamed AdamW updates under retain and
+recompute for default, alternate and dropout GPTs. Static validation checked
+235 Python files and 102 project modules with zero errors; all 65 local links
+in the updated component/package guides resolved, and `git diff --check` passed.
+
+CPU substitutes validate TierWeave's mathematics, API arguments and integration
+logic, not external CUDA code. GPU numerical behavior, topology-specific
+communication, end-to-end memory use and speedups remain unvalidated here.
+DeepEP/DG uses BF16 forward/input gradients with PyTorch FP32 weight gradients;
+FlashComm fuses only forward and uses native/PyTorch replay backward. No FP8,
+automatic precision alignment, inference engine or decode-state implementation
+was added.
+
 ## Component families and RMSNorm default (2026-12-03)
 
 Components now use functional packages with mathematical-family files:

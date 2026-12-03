@@ -181,6 +181,70 @@ Shard identity, duplicate-gradient accounting and full-matrix optimizer
 semantics remain the adapter obligations described in
 [fused operations](fused_operations.md).
 
+## Component recipe bindings
+
+GPT component registrations expose `ComponentContract` records built from the
+same `AdapterComputePrecision` and `AdapterCommunicationPrecision` types. Each
+record is one valid combination of mode, input/weight/output dtypes, arithmetic
+guarantees and communication requirements, with separate forward and backward
+descriptions. The `dtypes` catalogue field is only a summary. Unknown arithmetic
+is omitted or `backend_defined`; no FP32 accumulator is inferred from a BF16
+input or an FP32 temporary. FP64 ports describe reference implementations, but
+the training store still supports only FP16, BF16 and FP32 compute weights.
+
+Select a recipe explicitly before constructing training invocations:
+
+```python
+from tierweave.modeling.gpt import (
+    GPTConfig, build_gpt, bind_component_contract,
+)
+from tierweave.training.adapters import gpt_invocations
+
+model = build_gpt(GPTConfig(vocab_size=128, hidden_size=32, num_heads=4))
+for component in model.modules():
+    info = getattr(component, "_tierweave_component_info", None)
+    if info is not None:
+        recipe = "int64-bfloat16" if info.kind == "embedding" else "bfloat16"
+        bind_component_contract(component, recipe, mode="training")
+calls = gpt_invocations(model)
+# Configure final ParameterSpecs / BlockConfig for bfloat16 compute weights.
+# The modules' initially FP32 tensors do not determine the selected recipe.
+```
+
+`FunctionalBlock` derives its existing `AdapterPrecisionProfile` from explicit
+bindings. Without bindings, its prior behavior remains unchanged. A separately
+supplied profile must equal the derived declaration. Binding neither casts
+tensors nor configures autocast or kernel arithmetic; the current built-in
+recipes describe equal activation/parameter dtypes with autocast disabled
+(embedding inputs are integer indices). Other previously accepted autocast
+combinations remain outside this declared subset.
+
+Plan resolution checks selected per-parameter dtypes against final storage and
+gradient sinks. Execution checks actual leased weights, parameter gradients,
+autocast state and binding drift. A root component also checks its activation
+input/output and backward gradient ports. For composite units, profiles retain
+namespaced component ports and validate covered parameters, but do not infer
+internal dataflow or check intermediate activation tensors. Outermost bindings
+describe the complete component; nested implementation details do not add
+independent recipes. Changing a selection requires rebuilding the adapter and
+plan. Recipes and group bindings enter the existing precision identity without
+putting rank-local expert parameter keys into shared communication signatures.
+
+Logical communication slots (`cp`, `ep`) bind to caller-provided `GroupSpec`s;
+native process-group handles stay on the module. The matching training adapter
+validates protocols and backend support. Catalogue queries and binding do not
+create or probe process groups. Empty communication means local execution;
+`contracts=None` means unknown. Native EP instances built with a custom
+`expert_factory` cannot bind the stock recipes and may remain unbound; a dedicated
+custom component implementation can provide its own declarations. These are
+module-internal groups, independent of weight replicas
+and gradient synchronization. Multiple slots can be described by metadata but
+the existing single-group invocation adapters do not execute multi-group recipes.
+
+See [component capabilities](component_backends.md) for queries, dependencies and
+registration examples. These contracts support inspection and validation;
+automatic precision alignment is not implemented.
+
 ## FP32 norm and clipping
 
 Statistics count each reduced parameter once, on its unique optimizer owner.

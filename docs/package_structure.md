@@ -46,12 +46,15 @@ tierweave/
       components/
         __init__.py        Unified component exports; no optional library imports
         registry.py        Factory registration, scoped selection and inert capability queries
+        contracts.py       Correlated mode/precision recipes and logical communication groups
+        precision_recipes.py Shared declarations explicitly selected by component factories
         utils.py           Lazy optional-backend loading and validation helpers
         attention/
           softmax.py       Softmax attention: SDPA, eager, FlashAttention and CP
+          gated_delta.py   Gated DeltaNet reference recurrence and optional FLA kernel
         ffn/
           dense.py         GELU and SwiGLU dense feed-forward implementations
-          moe.py           Expert-parallel and ScatterMoE implementations
+          moe.py           Native EP, ScatterMoE, SonicMoE, DeepEP/DG and FlashComm
         norm/
           rms.py           Reference, PyTorch and Liger RMSNorm
         embedding/
@@ -67,9 +70,12 @@ tierweave/
     layout.py              Buckets, training arenas and owner-state validation
     adapters/
       functional.py        Functional/recomputing PyTorch training adapter
+      component.py         Explicit component bindings to validated training precision profiles
       gpt.py               GPT execution-block partition and parameter mapping
       parallel.py          Context-aware native module protocols and completion registrations
       transformer_engine.py TE stream completion and failure cleanup
+      deep_ep.py           DeepEP buffer lifetime, completion and failure cleanup
+      flash_comm.py        FlashComm context lifetime and completion binding
     planning/
       profiles.py          Parameter, invocation and bandwidth training profiles
       cost_model.py        Typed segment summaries and training cost accounting

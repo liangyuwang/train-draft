@@ -2,11 +2,14 @@
 
 Source map (functional package -> math family -> implementation):
     embedding/    learned.py: token and position tables; slot: embedding.
-    attention/    softmax.py: local and CP causal attention; slot: attention.
+    attention/    softmax.py: local and CP causal softmax attention;
+                  gated_delta.py: PyTorch/FLA Gated DeltaNet; slot: attention.
     ffn/          dense.py and moe.py: dense/routed feed-forward; slot: mlp.
     norm/         rms.py: reference, PyTorch and Liger RMSNorm; slot: norm.
     head/         linear.py: vocabulary projection; slot: head.
     registry.py   Capability records, registration, queries and use_components.
+    contracts.py  Valid mode/precision combinations and logical group requirements.
+    precision_recipes.py  Shared declarations used explicitly by family factories.
     utils.py      Shared backend loading and input/group validation helpers.
 
 Locate an indexed symbol with ``rg -n '^def <factory>' <file>``. Each factory's
@@ -24,21 +27,30 @@ Only constructing a selected implementation loads its dependencies.
 from ..config import ComponentFactory
 from .registry import (
     COMPONENT_MODES, ComponentInfo, get_component_info, list_components, register_component, resolve_components,
-    use_components,
+    use_components, bind_component_contract, get_component_binding,
 )
+from .contracts import ComponentContract, ComponentCommunication, BoundComponentContract
 from .attention import (
     build_context_parallel_attention, build_transformer_engine_attention, eager_attention,
     flash_attention, flash_attention4, sdpa_attention,
+    gated_delta_attention, fla_gated_delta_attention,
 )
 from .embedding import learned_embedding
 from .head import linear_head
-from .ffn import build_expert_parallel_moe, build_scattermoe, gelu_mlp, liger_swiglu_mlp, swiglu_mlp
+from .ffn import (
+    build_expert_parallel_moe, build_scattermoe, build_sonicmoe,
+    build_deep_ep_deepgemm_moe, build_flash_comm_moe, gelu_mlp, liger_swiglu_mlp, swiglu_mlp,
+)
 from .norm import liger_rms_norm, rms_norm, torch_rms_norm
 
 
 __all__ = ("ComponentFactory", "COMPONENT_MODES", "ComponentInfo", "register_component", "use_components",
+           "ComponentContract", "ComponentCommunication", "BoundComponentContract",
+           "bind_component_contract", "get_component_binding",
            "get_component_info", "list_components", "resolve_components", "learned_embedding",
            "sdpa_attention", "eager_attention", "flash_attention", "flash_attention4", "gelu_mlp", "swiglu_mlp",
            "liger_swiglu_mlp", "rms_norm", "torch_rms_norm",
            "liger_rms_norm", "linear_head", "build_context_parallel_attention",
-           "build_expert_parallel_moe", "build_scattermoe", "build_transformer_engine_attention")
+           "build_expert_parallel_moe", "build_scattermoe", "build_transformer_engine_attention",
+           "build_sonicmoe", "build_deep_ep_deepgemm_moe", "build_flash_comm_moe",
+           "gated_delta_attention", "fla_gated_delta_attention")

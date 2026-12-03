@@ -145,13 +145,26 @@ class AdapterPrecisionTests(unittest.TestCase):
     def test_unknown_arithmetic_is_explicit_not_a_wire_or_port_dtype(self):
         compute = AdapterComputePrecision("test.compute.v1", guarantees={"gemm_accumulator": "unknown"})
         self.assertEqual(compute.to_dict()["guarantees"]["gemm_accumulator"], "unknown")
-        for kwargs in ({"inputs": {"activation": "unknown"}}, {"outputs": {"activation": "float64"}}):
+        for kwargs in ({"inputs": {"activation": "unknown"}}, {"outputs": {"activation": "float128"}}):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 AdapterComputePrecision("test.compute.v1", **kwargs)
         with self.assertRaises(ValueError):
             AdapterCommunicationPrecision("gradient", "backend_defined")
         declared = AdapterCommunicationPrecision("gradient", "bfloat16", reduction="sum")
         self.assertEqual(declared.reduction_dtype, "backend_defined")
+
+    def test_float64_reference_ports_do_not_expand_training_storage_precision(self):
+        compute = AdapterComputePrecision(
+            "test.float64_reference.v1", inputs={"activation": "float64", "weight": "float64"},
+            outputs={"activation": "float64"}, guarantees={"recurrence_state": "float64"},
+        )
+        self.assertEqual(compute.inputs["activation"], "float64")
+        self.assertEqual(compute.outputs["activation"], "float64")
+        json.dumps(compute.to_dict())
+        with self.assertRaises(ValueError):
+            PrecisionPolicy(weight_dtype="float64")
+        with self.assertRaises(ValueError):
+            parameter(weight_dtype="float64")
 
     def test_quantized_payload_declares_scale_and_decode_reduction(self):
         payload = AdapterCommunicationPrecision("gradient", "uint8", codec="vendor.int8.v2",

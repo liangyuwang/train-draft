@@ -241,7 +241,7 @@ under that same group. Separate execution units may use different groups.
 Passing `make_parallel_invocation_factory(group, process_group)` optionally constrains every
 communicating unit to that explicit declaration and handle. Omitting the handle
 leaves it to per-invocation discovery; explicitly passing `None` constrains it to
-WORLD. The TE factory follows the same rule. Different groups within one atomic
+WORLD. The TE, DeepEP and FlashComm factories follow the same rule. Different groups within one atomic
 unit are rejected; split the execution boundary or supply a separate explicit
 self-contained protocol covering all participants.
 
@@ -251,6 +251,14 @@ wrap their collectives in a communication-free execution unit. This native
 adapter covers only the documented synchronous/current-stream operations;
 external asynchronous libraries still need their own adapter and completion
 implementation. Module authors remain responsible for declaring all collectives.
+
+The bundled `deep_ep_deepgemm` and `flash_comm` MoE components have their own
+completion adapters and borrowed communication contexts. See
+[additional MoE backends](component_backends.md#additional-moe-backends) for
+factory arguments, external dependency pins, buffer lifetime and the explicit
+reference-gradient portions of each implementation. Select their matching
+invocation factory and register its fused implementations; the native adapter
+does not certify these libraries.
 
 The caller also supplies the existing global parameter layout, rank block plans,
 `SchedulingPolicy`, backend protocol registrations and Gloo control group for
@@ -279,7 +287,7 @@ python -m unittest tests.test_parallel_attention tests.test_parallel_experts \
   tests.test_parallel_adapter tests.test_parallel_training -v
 ```
 
-This is a correctness-oriented integration: CP materializes full K/V; EP uses
+The native implementations above are correctness-oriented: CP materializes full K/V; EP uses
 per-expert PyTorch calls rather than a grouped-GEMM kernel. Metadata/count
 exchanges include host synchronization. Neither implementation promises ring
 attention memory savings, communication overlap or production throughput.

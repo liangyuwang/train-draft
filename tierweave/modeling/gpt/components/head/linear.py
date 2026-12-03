@@ -16,12 +16,16 @@ from __future__ import annotations
 from typing import Any
 
 from ...config import GPTConfig
+from ..precision_recipes import _matching_contracts
 from ..registry import register_component
 
 
 @register_component(
     "head", "linear", modes=("training", "prefill", "decode"), backend="torch",
     dependencies=("torch",), devices=("cpu", "cuda"), parameter_schema="head.linear_weight.v1",
+    contracts=_matching_contracts(
+        "tierweave.head.linear", forward_guarantees={"gemm_arithmetic": "backend_defined"},
+        backward_guarantees={"gemm_arithmetic": "backend_defined"}),
     constraints=("Returns logits; loss and sampling are caller-owned.",),
 )
 def linear_head(config: GPTConfig) -> Any:

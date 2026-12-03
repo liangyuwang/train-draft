@@ -13,6 +13,7 @@ from ...core.communication import GroupSpec
 from ...core.fused import FusedOpContract
 from ...core.graph import Lane, TaskContext
 from ...runtime.fused import FusedImplementation
+from ...modeling.gpt.components.registry import get_component_binding
 from ..block_contracts import BlockCommunication, GradientSink, Invocation
 from .functional import ForwardRecord, FunctionalBlock
 
@@ -76,6 +77,13 @@ def _describe(
                 "split execution units or supply a custom multi-group adapter"
             )
         actual = _validate_process_group(binding, handle)
+        component = get_component_binding(child)
+        if component is not None:
+            import torch.distributed as dist
+
+            backend = dist.get_backend(actual)
+            if any(backend not in item.backends for item in component.contract.communication):
+                raise ValueError("Native process-group backend is unsupported by the bound component contract")
         if process_group is None:
             import torch.distributed as dist
 
@@ -98,9 +106,9 @@ class _ParallelFunctionalBlock(FunctionalBlock):
         invocation_id: str, group: GroupSpec, process_group: Any,
         descriptions: tuple[tuple[str, str], ...],
     ) -> None:
+        self._group = group
         super().__init__(module, parameter_names, activation_policy=activation_policy)
         self._invocation_id = invocation_id
-        self._group = group
         self._process_group = process_group
         self._descriptions = descriptions
         self._signature = repr(descriptions)
