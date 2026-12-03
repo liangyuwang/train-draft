@@ -16,6 +16,9 @@ constructs them. `@use_components(...)` applies local overrides to a Block or
 Model factory through that same configuration and resolution path; see
 [construction scopes and precedence](gpt.md#compose-blocks-and-models).
 No additional component dispatcher or base class is required.
+Each component keeps one implementation file, including `attention.py` for
+SDPA, FlashAttention and TE CP. Backend loading and validation helpers live in
+`components/utils.py`; training completion adapters remain in `training/adapters`.
 
 The existing defaults remain learned embeddings, SDPA, GELU MLP, LayerNorm and
 a linear head. Their parameter initialization, computation and training behavior
@@ -84,14 +87,17 @@ The initial catalogue contains:
 | Slot | Names | Modes |
 | --- | --- | --- |
 | Embedding | `learned` | training, prefill |
-| Attention | `sdpa`, `eager`, `flash_attn`, `context_parallel` | training, prefill |
+| Attention | `sdpa`, `eager`, `flash_attn`, `flash_attn4`, `context_parallel` | training, prefill |
+| TE CP Attention | `te_context_parallel` | training |
 | MLP | `gelu`, `swiglu`, `liger_swiglu` | training, prefill, decode |
 | MoE (MLP slot) | `expert_parallel`, `scattermoe` | training, prefill, decode |
 | Norm | `layer_norm`, `rms_norm`, `torch_rms_norm`, `liger_layer_norm`, `liger_rms_norm` | training, prefill, decode |
 | Head | `linear` | training, prefill, decode |
 
-`context_parallel` needs an explicit `group`; `expert_parallel` needs `group`
-and `num_experts`. Bind them with `partial` as in [module parallelism](module_parallelism.md).
+`context_parallel` needs explicit `group` (`GroupSpec`) and `process_group`
+(native handle); `expert_parallel` additionally needs `num_experts`.
+Bind them with `partial` as in [module parallelism](module_parallelism.md).
+`te_context_parallel` uses the same pair and requires the TE training adapter.
 Catalogue membership does not imply every factory can be invoked with config
 alone or with arbitrary combinations of arguments.
 
@@ -100,27 +106,45 @@ alone or with arbitrary combinations of arguments.
 | Registered name | Actual implementation | Preserved parameter recipe and limits |
 | --- | --- | --- |
 | `attention/flash_attn` | FlashAttention-2 public packed-QKV autograd API | Same `qkv` and `projection` names and initialization as SDPA. NVIDIA GPU, FP16/BF16 projections, head dimension at most 256; dimensions above 192 require dropout zero. This wrapper has no CP or cache. |
+| `attention/flash_attn4` | FlashAttention-4 public CuTe autograd API | Same QKV/projection recipe. NVIDIA GPU, FP16/BF16, head dimension 8..128 divisible by 8, dropout zero, input on current CUDA device. No CP or cache in this local wrapper. |
+| `attention/te_context_parallel` | Transformer Engine 2.21 public `DotProductAttention` | Complete QKV/projection parameters. Explicit NCCL group, DualChunkSwap shards, FP16/BF16, dropout zero; `p2p`, `all_gather` or `a2a`. Dedicated completion adapter; no FP8 or inference. |
 | `norm/torch_rms_norm` | Installed PyTorch `nn.RMSNorm` | Same scale parameter as reference RMSNorm. Native reduction/casting can differ; whether PyTorch uses a fused kernel is version/device dependent. |
 | `norm/liger_rms_norm` | Liger RMSNorm with Llama casting, unit scale initialization and zero offset | Same scale parameter. Requires matching input/weight dtype. `in_place=False` prevents overwriting the incoming gradient. |
 | `norm/liger_layer_norm` | Liger low-level LayerNorm autograd Function | Same `nn.LayerNorm` weight and optional bias. `bias=False` supplies a temporary zero to the kernel, without introducing a parameter or buffer. |
 | `mlp/liger_swiglu` | Liger SiLU-and-multiply autograd Function between ordinary Linear layers | Same `gate`, `up`, `down` parameters and initialization. Fuses activation/multiply; it does not fuse all three GEMMs. Backward may reuse private gate/up intermediates. |
 | `mlp/scattermoe` | ScatterMoE 0.3 route layout and grouped expert linear functions | Same selected-top-k softmax, GELU experts and global expert IDs as the single-rank EP reference. No auxiliary loss, token dropping or EP communication. Matching explicit input/parameter dtypes; no CUDA autocast. |
 
-The `flash_attn` registration selects this repository's local FA2 wrapper; it
-does not select FA4 or automatically enable CP. The standard upstream
+The `flash_attn` and `flash_attn4` registrations select local FA2 and FA4 wrappers;
+neither automatically enables CP. The standard upstream
 [FA2](https://github.com/Dao-AILab/flash-attention/blob/main/flash_attn/flash_attn_interface.py)
 and [FA4](https://github.com/Dao-AILab/flash-attention/blob/main/flash_attn/cute/interface.py)
 entry points do not take a process group or orchestrate cross-rank communication.
 Existing integrations can supply that orchestration: Transformer Engine's
 [FlashAttention backend](https://github.com/NVIDIA/TransformerEngine/blob/main/transformer_engine/pytorch/attention/dot_product_attention/backends.py)
-routes supported FA2/FA4 configurations through CP with an explicit group and
-communication policy. Such an integration belongs in the Attention component,
-using its library's layout and completion contracts; it need not reimplement
-CP kernels. No such backend is registered here yet.
+routes supported configurations through CP with an explicit group and
+communication policy. `te_context_parallel` uses this public TE dispatcher:
+TE chooses an installed compatible FlashAttention or cuDNN implementation.
+It does not promise FA4 specifically, mutate backend environment switches, or
+fall back to the repository's reference CP. See [TE CP setup](module_parallelism.md#transformer-engine-cp).
+
+FA4's reviewed [public training API](https://github.com/Dao-AILab/flash-attention/blob/fa4-v4.0.0.beta28/flash_attn/cute/interface.py)
+has no dropout argument and returns `(output, logsumexp)`. The wrapper validates
+that return contract and forwards PyTorch's deterministic setting. The supported
+subset is intentionally narrower than all upstream hardware/head-size variants.
+TE is restricted to the reviewed 2.21 release family for its communication and
+completion contracts. Quantized initialization, FP8 execution and calibration
+contexts are rejected instead of adding hidden precision state.
+
+TE's core has no trainable parameters or registered buffers in this mode, but
+retains upstream dispatch metadata and an empty `core_attention._extra_state`
+checkpoint entry. QKV/projection parameter compatibility does not imply identical
+full `state_dict` keys. ParameterStore still owns only the complete parameters;
+the wrapper neither caches weights nor introduces KV state.
 
 All external backends reject unsupported local/distributed tensor inputs instead
 of invoking implicit DTensor communication. They use the ordinary functional
-training path with complete parameters and no persistent weight caches. Optional
+parameter-injection path with complete parameters and no persistent weight caches;
+TE CP additionally uses its explicit communication/completion adapter. Optional
 libraries with asynchronous communication, mutable precision state or different
 buffer semantics require dedicated adapters.
 
@@ -157,6 +181,17 @@ pip install -e '.[flash-attn,liger]'
 pip install -e '.[scattermoe]'
 ```
 
+Additional optional installations (use a CUDA/PyTorch combination supported by
+the upstream packages):
+
+```sh
+pip install -e '.[flash-attn4]'
+pip install -e '.[transformer-engine]'
+```
+
+The FA4 distribution is `flash-attn-4`, distinct from FA2's `flash-attn`;
+upstream also provides a `[cu13]` extra for CUDA 13 installations.
+
 Install/build them in an appropriate CUDA environment following upstream
 requirements. These factories do not select a device, move weights or create
 process groups; optional library imports may perform their own initialization.
@@ -186,6 +221,7 @@ python -m examples.train_gpt --device cuda --dtype bfloat16 \
   --residency streamed --activation-policy recompute
 python -m examples.train_gpt --device cuda --dtype bfloat16 --mlp scattermoe
 python -m examples.train_gpt --device cpu --norm torch_rms_norm
+python -m examples.train_gpt --device cuda --dtype bfloat16 --attention flash_attn4
 ```
 
 ## Register another implementation
@@ -223,6 +259,6 @@ for an explicit inference interface.
 
 Larger fusions such as residual+norm and norm+MLP belong in the existing Block
 factory. Linear+cross-entropy needs an explicit head/loss training boundary.
-DeepEP, TE CP, Ring/USP and fused distributed MoE need their own completion and
-group adapters; these are not implied by registering a library name. This first
-batch does not add those adapters or an inference implementation.
+DeepEP, Ring/USP and fused distributed MoE still need their own completion and
+group adapters; these are not implied by registering a library name. TE CP now
+has a dedicated adapter for the documented subset. No inference is implemented.

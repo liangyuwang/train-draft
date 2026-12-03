@@ -17,28 +17,28 @@ def _worker(rank, rendezvous):
     from tierweave.modeling.gpt import GPTConfig
     from tierweave.modeling.gpt.components import sdpa_attention
     from tierweave.modeling.gpt.components import build_context_parallel_attention
-    from tierweave.modeling import ParallelGroup
 
     torch.set_num_threads(1)
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=3,
                             timeout=timedelta(seconds=30))
     try:
         handle = dist.new_group(ranks=(1, 2), backend="gloo", timeout=timedelta(seconds=30))
-        group = ParallelGroup(GroupSpec("cp", "module", (1, 2)), handle)
+        group = GroupSpec("cp", "module", (1, 2))
         config = GPTConfig(vocab_size=17, hidden_size=8, num_heads=2, num_layers=1)
         if rank == 0:
             try:
-                build_context_parallel_attention(config, group)
+                build_context_parallel_attention(config, group, handle)
             except ValueError:
                 pass
             else:
                 raise AssertionError("CP accepted a nonmember process")
             dist.barrier()
             return
-        rank = group.rank
+        rank = dist.get_rank(handle)
         torch.manual_seed(718)
         full = sdpa_attention(config)
-        local = build_context_parallel_attention(config, group)
+        local = build_context_parallel_attention(config, group, handle)
+        assert local.parallel_group is group and local.parallel_process_group is handle
         local.load_state_dict(full.state_dict())
         assert not list(local.named_buffers())
         assert tuple(local.state_dict()) == tuple(full.state_dict())
@@ -55,7 +55,7 @@ def _worker(rank, rendezvous):
                                    rtol=2e-4, atol=2e-6)
         for name, parameter in local.named_parameters():
             gradient = parameter.grad.clone()
-            dist.all_reduce(gradient, group=group.process_group)
+            dist.all_reduce(gradient, group=handle)
             torch.testing.assert_close(gradient, dict(full.named_parameters())[name].grad,
                                        rtol=2e-4, atol=3e-6)
 
@@ -103,11 +103,10 @@ class ContextParallelConfigurationTests(unittest.TestCase):
         from tierweave.core import GroupSpec
         from tierweave.modeling.gpt import GPTConfig
         from tierweave.modeling.gpt.components import build_context_parallel_attention
-        from tierweave.modeling import ParallelGroup
 
-        group = ParallelGroup(GroupSpec("cp", "module", (0, 1)), None)
+        group = GroupSpec("cp", "module", (0, 1))
         with self.assertRaisesRegex(ValueError, "dropout=0"):
-            build_context_parallel_attention(GPTConfig(vocab_size=17, dropout=0.1), group)
+            build_context_parallel_attention(GPTConfig(vocab_size=17, dropout=0.1), group, None)
 
 
 @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch is not installed")

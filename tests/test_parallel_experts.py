@@ -16,7 +16,6 @@ def _expert_worker(rank: int, rendezvous: str) -> None:
     from tierweave.core import GroupSpec
     from tierweave.modeling.gpt import GPTConfig
     from tierweave.modeling.gpt.components import gelu_mlp
-    from tierweave.modeling import ParallelGroup
     from tierweave.modeling.gpt.components import build_expert_parallel_moe
 
     torch.set_num_threads(1)
@@ -24,7 +23,8 @@ def _expert_worker(rank: int, rendezvous: str) -> None:
                             timeout=timedelta(seconds=30))
     try:
         config = GPTConfig(vocab_size=11, hidden_size=4, num_heads=2, intermediate_size=7)
-        group = ParallelGroup(GroupSpec("ep", "module", (0, 1)), dist.group.WORLD)
+        group = GroupSpec("ep", "module", (0, 1))
+        process_group = dist.group.WORLD
 
         class DenseMoE(torch.nn.Module):
             def __init__(self):
@@ -54,7 +54,8 @@ def _expert_worker(rank: int, rendezvous: str) -> None:
         )
         for name, counts, inputs, input_grad in cases:
             reference = DenseMoE()
-            module = build_expert_parallel_moe(config, group, num_experts=4, top_k=2)
+            module = build_expert_parallel_moe(config, group, process_group, num_experts=4, top_k=2)
+            assert module.parallel_group is group and module.parallel_process_group is process_group
             with torch.no_grad():
                 reference.router.weight.copy_(torch.tensor([
                     [3.0, 0.0, 0.0, 0.0], [2.0, 0.0, 0.0, 0.0],
@@ -86,7 +87,7 @@ def _expert_worker(rank: int, rendezvous: str) -> None:
                 router_grad = module.router.weight.grad
                 if router_grad is None:
                     router_grad = torch.zeros_like(module.router.weight)
-                dist.all_reduce(router_grad, group=group.process_group)
+                dist.all_reduce(router_grad, group=process_group)
                 expected_router = reference.router.weight.grad
                 if expected_router is None:
                     expected_router = torch.zeros_like(reference.router.weight)
@@ -106,7 +107,7 @@ def _expert_worker(rank: int, rendezvous: str) -> None:
             signatures = [torch.empty_like(signature), torch.empty_like(signature)]
             dist.all_gather(signatures, signature)
             assert torch.equal(signatures[0], signatures[1])
-        module = build_expert_parallel_moe(config, group, num_experts=4, top_k=2)
+        module = build_expert_parallel_moe(config, group, process_group, num_experts=4, top_k=2)
         mismatch = torch.ones(2, 4, dtype=torch.float32 if rank == 0 else torch.float64)
         try:
             module(mismatch)
@@ -130,17 +131,16 @@ class ExpertParallelMetadataTests(unittest.TestCase):
     def test_invalid_expert_layout_and_missing_custom_recipe_fail_before_execution(self):
         from tierweave.core import GroupSpec
         from tierweave.modeling.gpt import GPTConfig
-        from tierweave.modeling import ParallelGroup
         from tierweave.modeling.gpt.components import build_expert_parallel_moe
 
         config = GPTConfig(vocab_size=11, hidden_size=4, num_heads=2)
-        group = ParallelGroup(GroupSpec("ep", "module", (0, 1)), None)
+        group = GroupSpec("ep", "module", (0, 1))
         for options in ({"num_experts": 3}, {"num_experts": True},
                         {"num_experts": 4, "top_k": 0}, {"num_experts": 4, "top_k": 5},
                         {"num_experts": 4, "expert_factory": lambda _: None},
                         {"num_experts": 4, "expert_signature": "unused"}):
             with self.subTest(options=options), self.assertRaises((TypeError, ValueError)):
-                build_expert_parallel_moe(config, group, **options)
+                build_expert_parallel_moe(config, group, None, **options)
 
 
 @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch is not installed")

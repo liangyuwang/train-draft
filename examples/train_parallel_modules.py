@@ -28,25 +28,32 @@ def initialize_parameters(model: Any) -> None:
             parameter.copy_(torch.randn(parameter.shape, generator=generator) * 0.15)
 
 
-def build_parallel_model(config: GPTConfig, binding: Any, *, strategy: str, num_experts: int) -> Any:
+def build_parallel_model(
+    config: GPTConfig, group: Any, process_group: Any, *, strategy: str, num_experts: int,
+    attention: str = "context_parallel",
+) -> Any:
     from torch import nn
-    from tierweave.modeling.gpt import GPTComponents, build_gpt
+    from tierweave.modeling.gpt import build_gpt, use_components
     from tierweave.modeling.gpt.components import (
-        build_context_parallel_attention, build_expert_parallel_moe,
+        build_context_parallel_attention, build_expert_parallel_moe, build_transformer_engine_attention,
     )
 
     if strategy not in {"cp", "ep", "both"}:
         raise ValueError("strategy must be cp, ep or both")
+    if attention not in {"context_parallel", "te_context_parallel"}:
+        raise ValueError("Unknown parallel attention implementation")
+    attention_factory = (build_context_parallel_attention if attention == "context_parallel"
+                         else build_transformer_engine_attention)
 
     class ParallelChain(nn.Sequential):
         def execution_blocks(self):
             return tuple(self.named_children())
 
-    components = GPTComponents(
-        attention=partial(build_context_parallel_attention, group=binding),
-        mlp=partial(build_expert_parallel_moe, group=binding, num_experts=num_experts, top_k=2),
+    @use_components(
+        attention=partial(attention_factory, group=group, process_group=process_group),
+        mlp=partial(build_expert_parallel_moe, group=group, process_group=process_group,
+                    num_experts=num_experts, top_k=2),
     )
-
     def compose(builder):
         # The example selects a hidden-state chain; composition belongs to the
         # model, while each component owns its math and communication declaration.
@@ -57,7 +64,7 @@ def build_parallel_model(config: GPTConfig, binding: Any, *, strategy: str, num_
             modules["moe"] = builder.component("mlp")
         return ParallelChain(modules)
 
-    model = build_gpt(config, components, model_factory=compose)
+    model = build_gpt(config, model_factory=compose)
     initialize_parameters(model)
     return model
 
@@ -66,17 +73,19 @@ def build_parallel_model(config: GPTConfig, binding: Any, *, strategy: str, num_
 def training_session(
     config: GPTConfig, *, device: str = "cpu", strategy: str = "both", num_experts: int = 4,
     activation_policy: str = "recompute", residency: str = "streamed",
+    attention: str = "context_parallel", dtype: str = "float32",
 ):
     """Caller initializes distributed state; this session owns its subgroups/store."""
+    import torch
     import torch.distributed as dist
     from tierweave.core import GroupRegistry, GroupSpec, ParallelTopology, SchedulingPolicy
-    from tierweave.modeling import ParallelGroup
     from tierweave.runtime import Communicator, Executor, ProcessGroups, Residency, TorchBackend
     from tierweave.training import (
         OptimizerConfig, ParameterLayoutSpec, ParameterSpec, ParameterStore, PipelineConfig, TrainingEngine,
     )
     from tierweave.training.adapters import (
         gpt_invocations, make_parallel_invocation_factory, parallel_fused_implementations,
+        make_transformer_engine_invocation_factory, transformer_engine_fused_implementations,
     )
     from tierweave.training.planning import plan_bucket_layout
 
@@ -88,14 +97,19 @@ def training_session(
     groups = store = None
     try:
         groups = ProcessGroups.create(topology, backend="gloo" if device == "cpu" else "nccl")
-        binding = ParallelGroup(*groups.resolve("world"))
-        model = build_parallel_model(config, binding, strategy=strategy, num_experts=num_experts)
+        group, process_group = groups.resolve("world")
+        model = build_parallel_model(config, group, process_group, strategy=strategy, num_experts=num_experts,
+                                     attention=attention).to(dtype=getattr(torch, dtype))
+        te = attention == "te_context_parallel"
+        invocation_factory = (make_transformer_engine_invocation_factory if te
+                              else make_parallel_invocation_factory)
+        implementations = transformer_engine_fused_implementations if te else parallel_fused_implementations
         calls = gpt_invocations(model, activation_policy=activation_policy,
-                                invocation_factory=make_parallel_invocation_factory())
+                                invocation_factory=invocation_factory())
         initial = {name: value.detach() for name, value in model.named_parameters()}
         policy = Residency(residency)
         optimizer = OptimizerConfig(kind="adamw", lr=0.003, weight_decay=0.02)
-        specs = {name: ParameterSpec(name, residency=policy, optimizer=optimizer, dtype="float32")
+        specs = {name: ParameterSpec(name, residency=policy, optimizer=optimizer, dtype=dtype)
                  for name in initial}
         ready = {key: len(calls) - index - 1
                  for index, call in enumerate(calls) for key in call.block.parameter_keys}
@@ -108,7 +122,7 @@ def training_session(
                 owner = int(name.split(".")[2]) // (num_experts // world)
                 replica = f"expert-owner/{owner}"
             descriptions.append(ParameterLayoutSpec(
-                name, tuple(value.shape), 0, replica, dtype="float32", residency=policy.value,
+                name, tuple(value.shape), 0, replica, dtype=dtype, residency=policy.value,
                 state_names=("first_moment", "second_moment"), ready_order=ready[name],
             ))
         packets = [None] * world
@@ -133,7 +147,7 @@ def training_session(
         model.to("meta")
         del initial
         scheduling = SchedulingPolicy({}, max_in_flight=64)
-        with TorchBackend(device, fused_implementations=parallel_fused_implementations()) as backend:
+        with TorchBackend(device, fused_implementations=implementations()) as backend:
             engine = TrainingEngine(store, calls, Executor(backend, max_in_flight=64),
                 communicator=communicator, pipeline=PipelineConfig((), plan.placements),
                 block_plans=dict.fromkeys(range(world), local_plans), scheduling=scheduling)
@@ -162,12 +176,17 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--strategy", choices=("cp", "ep", "both"), default="both")
+    parser.add_argument("--attention", choices=("context_parallel", "te_context_parallel"), default="context_parallel")
+    parser.add_argument("--dtype", choices=("float32", "bfloat16", "float16"), default="float32")
     parser.add_argument("--activation-policy", choices=("recompute", "retain"), default="recompute")
     parser.add_argument("--residency", choices=("resident", "streamed"), default="streamed")
     parser.add_argument("--steps", type=int, default=2)
     args = parser.parse_args()
     if args.steps < 1:
         parser.error("steps must be positive")
+    if args.attention == "te_context_parallel" and (
+            args.device != "cuda" or args.dtype == "float32" or args.strategy == "ep"):
+        parser.error("TE CP requires --device cuda, --dtype bfloat16/float16 and --strategy cp/both")
     import torch
     import torch.distributed as dist
     from tierweave.runtime import prepare_nccl_environment
@@ -180,14 +199,24 @@ def main() -> None:
     dist.init_process_group("gloo" if args.device == "cpu" else "nccl")
     try:
         rank, world = dist.get_rank(), dist.get_world_size()
-        config = GPTConfig(vocab_size=17, hidden_size=8, num_heads=2, num_layers=1, bias=False)
+        te = args.attention == "te_context_parallel"
+        config = GPTConfig(vocab_size=17, hidden_size=128 if te else 8, num_heads=2, num_layers=1, bias=False)
         with training_session(config, device=device, strategy=args.strategy, num_experts=2 * world,
-                              activation_policy=args.activation_policy, residency=args.residency) as (engine, control):
+                              activation_policy=args.activation_policy, residency=args.residency,
+                              attention=args.attention, dtype=args.dtype) as (engine, control):
             for step in range(args.steps):
                 hidden, target = synthetic_batch(config, world, step)
                 # Sequence ownership is decided by the caller, never Attention.
-                shard = slice(rank * 4, (rank + 1) * 4)
-                batch = Microbatch(hidden[:, shard].contiguous(), target[:, shard].contiguous())
+                if te:
+                    # TE consumes chunks r and 2P-1-r from the 2P global chunks.
+                    indices = torch.cat((torch.arange(rank * 2, (rank + 1) * 2),
+                        torch.arange((2 * world - 1 - rank) * 2, (2 * world - rank) * 2)))
+                    local_hidden, local_target = hidden[:, indices], target[:, indices]
+                else:
+                    shard = slice(rank * 4, (rank + 1) * 4)
+                    local_hidden, local_target = hidden[:, shard], target[:, shard]
+                batch = Microbatch(local_hidden.to(dtype=getattr(torch, args.dtype)).contiguous(),
+                                   local_target.contiguous())
                 result = engine.train_step([batch], loss_sum, control_group=control,
                                            loss_scale=1 / target.numel())
                 print(f"rank={rank} version={result.version} local_loss={result.local_loss:.6f}")

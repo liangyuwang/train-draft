@@ -11,26 +11,29 @@ from typing import Any, Callable
 from ..config import GPTConfig
 from .mlp import gelu_mlp
 from .registry import register_component
-from ...communication import ParallelGroup
+from .utils import _validate_process_group
+from ....core.communication import GroupSpec
 
 
 @register_component(
     "mlp", "expert_parallel", modes=("training", "prefill", "decode"), backend="torch",
     dependencies=("torch",), devices=("cpu", "cuda"),
     dtypes=("float16", "bfloat16", "float32", "float64"),
-    constraints=("Explicit initialized process group and num_experts required",
+    constraints=("Explicit GroupSpec, native process_group and num_experts required",
                  "Equal partition of complete experts; independent local tokens",
                  "Selected-top-k softmax gates; no auxiliary loss or token dropping",
                  "Parameter schema describes default GELU experts; custom factories may change it"),
     parameter_schema="moe.router_global_experts.v1",
 )
 def build_expert_parallel_moe(
-    config: GPTConfig, group: ParallelGroup, *, num_experts: int, top_k: int = 2,
+    config: GPTConfig, group: GroupSpec, process_group: Any, *, num_experts: int, top_k: int = 2,
     expert_factory: Callable[[GPTConfig], Any] | None = None,
     expert_signature: str | None = None,
 ) -> Any:
     """Build a dropless MoE over independent local token batches.
 
+    group is the existing GroupSpec; process_group is its caller-owned native
+    handle (an explicit None denotes initialized WORLD).
     Each rank owns an equal contiguous range of complete experts. Router weights
     are replicas; their gradients are local token contributions that the caller
     must SUM over its router replica group. Expert gradients already include all
@@ -47,8 +50,8 @@ def build_expert_parallel_moe(
     Input Tensor shape/dtype validation is exchanged before dispatch. Supplying a
     non-Tensor or a device incompatible with the process group is a caller error.
     """
-    if not isinstance(config, GPTConfig) or not isinstance(group, ParallelGroup):
-        raise TypeError("Expected GPTConfig and ParallelGroup")
+    if not isinstance(config, GPTConfig) or not isinstance(group, GroupSpec):
+        raise TypeError("Expected GPTConfig and GroupSpec")
     if type(num_experts) is not int or num_experts < 1 or num_experts % group.size:
         raise ValueError("num_experts must be positive and divisible by the expert-parallel group size")
     if type(top_k) is not int or not 1 <= top_k <= num_experts:
@@ -62,7 +65,7 @@ def build_expert_parallel_moe(
     elif (not isinstance(expert_signature, str) or not expert_signature
           or expert_signature.strip() != expert_signature):
         raise ValueError("Custom expert factories need a nonempty expert_signature")
-    group.validate()
+    process_group = _validate_process_group(group, process_group)
 
     import torch
     from torch import nn
@@ -71,7 +74,7 @@ def build_expert_parallel_moe(
 
     factory = gelu_mlp if expert_factory is None else expert_factory
     local_count = num_experts // group.size
-    first_expert = group.rank * local_count
+    first_expert = dist.get_rank(process_group) * local_count
 
     class ExpertParallelMoE(nn.Module):
         def __init__(self):
@@ -90,6 +93,7 @@ def build_expert_parallel_moe(
                 experts[str(index)] = expert
             self.experts = nn.ModuleDict(experts)
             self.parallel_group = group
+            self.parallel_process_group = process_group
             self.parallel_signature = (
                 f"ep-moe.v1;hidden={config.hidden_size};intermediate={config.intermediate_size};"
                 f"experts={num_experts};top_k={top_k};bias={config.bias};ranks={group.size};"
@@ -107,7 +111,7 @@ def build_expert_parallel_moe(
                 config.hidden_size, dtype_ids.get(hidden.dtype, 0), int(hidden.layout == torch.strided),
             ), device=hidden.device, dtype=torch.long)
             gathered = [torch.empty_like(metadata) for _ in range(group.size)]
-            dist.all_gather(gathered, metadata, group=group.process_group)
+            dist.all_gather(gathered, metadata, group=process_group)
             layouts = [value.tolist() for value in gathered]
             if (any(not valid or width != configured or not dtype or not strided
                     for valid, width, configured, dtype, strided in layouts)
@@ -122,7 +126,7 @@ def build_expert_parallel_moe(
             order = destinations.argsort(stable=True)
             send_counts = torch.bincount(destinations, minlength=group.size)
             receive_counts = torch.empty_like(send_counts)
-            dist.all_to_all_single(receive_counts, send_counts, group=group.process_group)
+            dist.all_to_all_single(receive_counts, send_counts, group=process_group)
             # Native all_to_all_single uses host split vectors. Counts may vary
             # per rank and per call; reading them is an explicit control sync.
             send_splits = send_counts.tolist()
@@ -131,7 +135,7 @@ def build_expert_parallel_moe(
             dist.all_to_all_single(
                 received_ids, expert_ids[order].contiguous(),
                 output_split_sizes=receive_splits, input_split_sizes=send_splits,
-                group=group.process_group,
+                group=process_group,
             )
             # Even an empty local token batch must participate in backward.
             # Autograd collectives need a backward node even if this rank has
@@ -143,7 +147,7 @@ def build_expert_parallel_moe(
             received = all_to_all_single(
                 flat.new_empty((sum(receive_splits), config.hidden_size)), dispatched,
                 output_split_sizes=receive_splits, input_split_sizes=send_splits,
-                group=group.process_group,
+                group=process_group,
             )
             computed = received * 0.0
             for index, expert in self.experts.items():
@@ -156,7 +160,7 @@ def build_expert_parallel_moe(
             returned = all_to_all_single(
                 flat.new_empty((sum(send_splits), config.hidden_size)), computed,
                 output_split_sizes=send_splits, input_split_sizes=receive_splits,
-                group=group.process_group,
+                group=process_group,
             )
             weighted = returned * gates.reshape(-1)[order, None]
             result = flat.new_zeros(flat.shape).index_add(0, token_ids[order], weighted)

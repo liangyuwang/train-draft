@@ -118,7 +118,8 @@ contribution and completion contracts; construction alone does not register
 collectives or establish tensor-sharded optimizer semantics. The default
 `FunctionalBlock` remains the pure, buffer-free reference adapter.
 
-The bundled Attention/MoE components declare `parallel_group` and a stable
+The bundled Attention/MoE components declare `parallel_group` (`GroupSpec`),
+`parallel_process_group` (native handle), and a stable
 `parallel_signature`. `make_parallel_invocation_factory()` reads those explicit
 declarations and binds a group separately for each execution unit; it does not
 infer communication from an architecture name or create native groups. A unit

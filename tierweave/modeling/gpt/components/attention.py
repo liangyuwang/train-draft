@@ -1,17 +1,19 @@
 """Dense and context-parallel causal attention components.
 
-Dense attention consumes full sequences. CP attention consumes already-sharded,
-equal contiguous sequence intervals in group-rank order, gathers K/V rather
-than Q, and keeps complete parameter replicas. The CP implementation is a
-correctness reference, not an overlapped ring-attention kernel.
+Dense attention consumes full sequences. The native CP reference consumes
+contiguous sequence shards; Transformer Engine CP consumes DualChunkSwap
+shards and owns its optimized communication. Both keep complete parameters.
 """
 from __future__ import annotations
 
 from typing import Any
 
 from ..config import GPTConfig
-from ...communication import ParallelGroup
+from ....core.communication import GroupSpec
 from .registry import register_component
+from .utils import (
+    _check_te_precision, _check_te_qkv, _check_te_tensor, _load_transformer_engine, _validate_process_group,
+)
 
 
 def _attention(config: GPTConfig, *, sdpa: bool) -> Any:
@@ -141,13 +143,15 @@ def flash_attention(config: GPTConfig) -> Any:
 @register_component(
     "attention", "context_parallel", modes=("training", "prefill"), backend="torch",
     dependencies=("torch",), devices=("cpu", "cuda"),
-    constraints=("Explicit process group required", "Equal contiguous sequence shards; dropout=0",
+    constraints=("Explicit GroupSpec and native process_group required", "Equal contiguous sequence shards; dropout=0",
                  "All-gather KV reference; no KV cache or incremental decode"),
     parameter_schema="attention.qkv_projection.v1",
 )
-def build_context_parallel_attention(config: GPTConfig, group: ParallelGroup) -> Any:
+def build_context_parallel_attention(config: GPTConfig, group: GroupSpec, process_group: Any) -> Any:
     """Map local [batch, sequence, hidden] shards to equally sharded outputs.
 
+    Pass the existing GroupSpec and native handle directly. The required
+    process_group argument may explicitly be None for initialized WORLD.
     Every rank must call forward/backward in the same order. Each local loss
     covers only that rank's query positions. Differentiable K/V exchange sums
     their remote gradient contributions; complete parameter gradients must
@@ -157,11 +161,11 @@ def build_context_parallel_attention(config: GPTConfig, group: ParallelGroup) ->
     """
     if not isinstance(config, GPTConfig):
         raise TypeError("config must be a GPTConfig")
-    if not isinstance(group, ParallelGroup):
-        raise TypeError("group must be a ParallelGroup")
+    if not isinstance(group, GroupSpec):
+        raise TypeError("group must be a GroupSpec")
     if config.dropout != 0:
         raise ValueError("Context-parallel attention currently requires dropout=0")
-    group.validate()
+    process_group = _validate_process_group(group, process_group)
 
     import torch
     import torch.distributed as dist
@@ -175,10 +179,11 @@ def build_context_parallel_attention(config: GPTConfig, group: ParallelGroup) ->
             self.qkv = nn.Linear(config.hidden_size, 3 * config.hidden_size, bias=config.bias)
             self.projection = nn.Linear(config.hidden_size, config.hidden_size, bias=config.bias)
             self.parallel_group = group
+            self.parallel_process_group = process_group
             self.parallel_signature = (
                 f"cp_attention.v1;hidden={config.hidden_size};heads={config.num_heads};"
                 f"bias={config.bias};dropout=0;layout=equal-contiguous-sequence;"
-                f"backend={dist.get_backend(group.process_group)};kv=all-gather;"
+                f"backend={dist.get_backend(process_group)};kv=all-gather;"
                 "parameters=replicated;parameter-gradients=local-contributions"
             )
 
@@ -193,7 +198,7 @@ def build_context_parallel_attention(config: GPTConfig, group: ParallelGroup) ->
             packet = torch.tensor((*shape, dtype, int(hidden.layout == torch.strided)),
                                   device=hidden.device, dtype=torch.int64)
             packets = [torch.empty_like(packet) for _ in range(group.size)]
-            dist.all_gather(packets, packet, group=group.process_group)
+            dist.all_gather(packets, packet, group=process_group)
             metadata = [tuple(value.tolist()) for value in packets]
             if any(item != metadata[0] for item in metadata[1:]):
                 raise ValueError("CP attention requires equal batch/sequence/hidden shapes and dtypes across ranks")
@@ -203,7 +208,7 @@ def build_context_parallel_attention(config: GPTConfig, group: ParallelGroup) ->
             return batch, length, width
 
         def forward(self, hidden):
-            group.validate()
+            _validate_process_group(group, process_group)
             batch, length, width = self._check_shards(hidden)
             head_size = width // config.num_heads
             q, k, v = self.qkv(hidden).reshape(
@@ -212,19 +217,19 @@ def build_context_parallel_attention(config: GPTConfig, group: ParallelGroup) ->
             # One autograd collective keeps the backward communication order
             # identical for K and V on every participant.
             packed = torch.stack((k, v))
-            if dist.get_backend(group.process_group) == "gloo":
+            if dist.get_backend(process_group) == "gloo":
                 # PyTorch 2.5's Gloo all_gather backward uses a scatter fallback
                 # whose src assumes local ranks are global ranks. A native
                 # differentiable all_to_all_single supports arbitrary subgroups
                 # and sums the expanded input's gradients on the owning rank.
                 repeated = packed.unsqueeze(0).expand(group.size, *packed.shape).contiguous()
                 gathered = distributed.all_to_all_single(
-                    torch.empty_like(repeated), repeated, group=group.process_group,
+                    torch.empty_like(repeated), repeated, group=process_group,
                 ).unbind(0)
             else:
-                gathered = distributed.all_gather(packed, group=group.process_group)
+                gathered = distributed.all_gather(packed, group=process_group)
             keys, values = torch.cat(gathered, dim=3).unbind(0)
-            queries = group.rank * length + torch.arange(length, device=hidden.device)
+            queries = dist.get_rank(process_group) * length + torch.arange(length, device=hidden.device)
             history = torch.arange(group.size * length, device=hidden.device)
             visible = history.unsqueeze(0) <= queries.unsqueeze(1)
             attended = F.scaled_dot_product_attention(q, keys, values, attn_mask=visible, dropout_p=0.0)
@@ -233,4 +238,185 @@ def build_context_parallel_attention(config: GPTConfig, group: ParallelGroup) ->
     return ContextParallelAttention()
 
 
-__all__ = ("sdpa_attention", "eager_attention", "flash_attention", "build_context_parallel_attention")
+def _check_flash_attention4_tensor(qkv: Any) -> None:
+    """Check the native kernel boundary after projection/autocast."""
+    import torch
+
+    if qkv.device.type != "cuda" or torch.version.hip is not None:
+        raise ValueError("flash_attn4 attention requires NVIDIA CUDA tensors")
+    if qkv.dtype not in (torch.float16, torch.bfloat16):
+        raise ValueError("flash_attn4 attention requires FP16/BF16 QKV; use matching weights or autocast")
+    if torch.cuda.get_device_capability(qkv.device)[0] not in (9, 10):
+        raise ValueError("flash_attn4 attention currently supports CUDA-capable NVIDIA GPUs")
+    if qkv.device.index != torch.cuda.current_device():
+        raise ValueError("flash_attn4 attention requires the input device to be the current CUDA device")
+
+
+@register_component(
+    "attention", "flash_attn4", modes=("training", "prefill"), backend="flash_attn4",
+    dependencies=("torch", "flash-attn-4>=4.0.0b28,<4.1"), devices=("cuda",),
+    dtypes=("float16", "bfloat16"),
+    constraints=("NVIDIA GPU; input on the current CUDA device",
+                 "Head dimension 8..128, divisible by 8; dropout=0",
+                 "Local Tensor parameters and full sequences; no CP or KV cache",
+                 "First-order autograd; one backward per forward"),
+    parameter_schema="attention.qkv_projection.v1",
+)
+def flash_attention4(config: GPTConfig) -> Any:
+    """Use the public CuTe autograd API with unchanged dense weight layout.
+
+    The optional package is loaded only when this factory is selected. Its
+    ``flash_attn_func`` takes separate [batch, sequence, heads, head_dim] Q/K/V
+    and returns (output, logsumexp). The supported subset uses causal MHA with
+    no dropout, no distributed collectives and no persistent cache. Configure
+    the current CUDA device before execution, as required by upstream's device
+    architecture selection. No fallback kernel is selected implicitly.
+    """
+    if not isinstance(config, GPTConfig):
+        raise TypeError("config must be a GPTConfig")
+    head_size = config.hidden_size // config.num_heads
+    if not 8 <= head_size <= 128 or head_size % 8:
+        raise ValueError("flash_attn4 requires head dimension 8..128 divisible by 8")
+    if config.dropout != 0:
+        raise ValueError("flash_attn4 requires dropout=0; its public training API has no dropout argument")
+
+    try:
+        from flash_attn.cute import flash_attn_func
+    except (ImportError, OSError) as error:
+        raise ImportError(
+            "flash_attn4 attention requires a compatible optional flash-attn-4 >= 4.0.0b28 installation"
+        ) from error
+    import torch
+    from torch import nn
+    from torch.distributed.tensor import DTensor
+
+    class FlashAttention4(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.qkv = nn.Linear(config.hidden_size, 3 * config.hidden_size, bias=config.bias)
+            self.projection = nn.Linear(config.hidden_size, config.hidden_size, bias=config.bias)
+
+        def forward(self, hidden):
+            if not isinstance(hidden, torch.Tensor):
+                raise TypeError("flash_attn4 attention expects a Tensor")
+            if any(isinstance(value, DTensor) for value in (hidden, *self.parameters())):
+                raise TypeError("flash_attn4 attention requires local tensors; DTensor communication needs an explicit adapter")
+            if (hidden.ndim != 3 or hidden.shape[-1] != config.hidden_size
+                    or min(hidden.shape[:2]) < 1 or not hidden.is_floating_point()
+                    or hidden.layout != torch.strided):
+                raise ValueError("flash_attn4 attention requires nonempty floating-point [batch, sequence, hidden_size] input")
+            batch, length, width = hidden.shape
+            qkv = self.qkv(hidden).reshape(batch, length, 3, config.num_heads, head_size)
+            _check_flash_attention4_tensor(qkv)
+            q, k, v = qkv.unbind(2)
+            result = flash_attn_func(
+                q, k, v, causal=True,
+                deterministic=torch.are_deterministic_algorithms_enabled(),
+            )
+            # Do not unpack a Tensor: batch size two would silently appear to
+            # satisfy a two-value unpack after an incompatible upstream change.
+            if not isinstance(result, tuple) or len(result) != 2:
+                raise RuntimeError("flash_attn4 requires flash_attn.cute.flash_attn_func returning (output, logsumexp)")
+            value, _ = result
+            if (not isinstance(value, torch.Tensor) or value.shape != q.shape
+                    or value.dtype != q.dtype or value.device != q.device):
+                raise RuntimeError("flash_attn4 returned an incompatible output shape, dtype or device")
+            return self.projection(value.reshape(batch, length, width))
+
+    return FlashAttention4()
+
+
+@register_component(
+    "attention", "te_context_parallel", modes=("training",), backend="transformer_engine",
+    dependencies=("torch", "transformer-engine[pytorch]>=2.21,<2.22"),
+    devices=("cuda",), dtypes=("float16", "bfloat16"),
+    constraints=("Explicit GroupSpec and NCCL handle with at least two ranks; CUDA required at construction",
+                 "Equal DualChunkSwap BSHD shards, not contiguous sequence shards; dropout=0",
+                 "Head dimension a multiple of 8 and <=256; a2a requires heads divisible by CP size",
+                 "p2p, all_gather or a2a; TE selects a supported FlashAttention/cuDNN backend",
+                 "Requires the Transformer Engine training invocation/completion adapter",
+                 "No FP8, calibration, quantized parameters, KV cache or inference"),
+    parameter_schema="attention.qkv_projection.v1",
+)
+def build_transformer_engine_attention(
+    config: GPTConfig, group: GroupSpec, process_group: Any, *, cp_comm_type: str = "p2p", cp_stream: Any = None,
+) -> Any:
+    """Reuse TE 2.21's public DotProductAttention and complete parameter replicas.
+
+    group is the existing GroupSpec; process_group is its caller-owned native
+    handle (an explicit None denotes initialized WORLD).
+    The caller partitions each global sequence into 2P equal chunks. Rank r
+    supplies chunks r and 2P-1-r, concatenated in that order, and receives outputs
+    for those same positions. This factory neither scatters nor reorders input.
+    Use make_transformer_engine_invocation_factory and its fused implementations
+    when adapting to training; parameter replica SUM remains caller-declared.
+    """
+    if not isinstance(config, GPTConfig):
+        raise TypeError("config must be a GPTConfig")
+    if not isinstance(group, GroupSpec):
+        raise TypeError("group must be a GroupSpec")
+    if cp_comm_type not in ("p2p", "all_gather", "a2a"):
+        raise ValueError("cp_comm_type must be p2p, all_gather or a2a")
+    head_size = config.hidden_size // config.num_heads
+    if config.dropout != 0 or head_size % 8 or head_size > 256:
+        raise ValueError("te_context_parallel requires dropout=0 and head dimension divisible by 8 and <=256")
+    if group.size < 2 or (cp_comm_type == "a2a" and config.num_heads % group.size):
+        raise ValueError("te_context_parallel requires at least two ranks; a2a requires heads divisible by CP size")
+    process_group = _validate_process_group(group, process_group)
+
+    import torch
+    import torch.distributed as dist
+    from torch import nn
+
+    if dist.get_backend(process_group) != "nccl":
+        raise ValueError("te_context_parallel requires an NCCL process group")
+    DotProductAttention, FP8GlobalStateManager, installed = _load_transformer_engine()
+    _check_te_precision(FP8GlobalStateManager)
+    stream = torch.cuda.Stream() if cp_stream is None else cp_stream
+
+    class TransformerEngineAttention(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.qkv = nn.Linear(config.hidden_size, 3 * config.hidden_size, bias=config.bias)
+            self.projection = nn.Linear(config.hidden_size, config.hidden_size, bias=config.bias)
+            self.core_attention = DotProductAttention(
+                num_attention_heads=config.num_heads, kv_channels=head_size,
+                attention_dropout=0.0, qkv_format="bshd", attn_mask_type="causal",
+                tp_size=1, sequence_parallel=False, cp_group=process_group,
+                cp_global_ranks=list(group.ranks), cp_stream=stream, cp_comm_type=cp_comm_type,
+            )
+            if list(self.core_attention.parameters()) or list(self.core_attention.buffers()):
+                raise ValueError("TE CP core must have no parameters or registered buffers in this precision mode")
+            self.parallel_group = group
+            self.parallel_process_group = process_group
+            self.parallel_stream = stream
+            self.parallel_adapter = "transformer_engine"
+            self.parallel_signature = (
+                f"te_cp_attention.v1;te={installed};hidden={config.hidden_size};heads={config.num_heads};"
+                f"bias={config.bias};dropout=0;layout=dual-chunk-swap-bshd;comm={cp_comm_type};"
+                "backend=te-policy;precision=fp16-bf16;parameters=replicated;"
+                "parameter-gradients=local-contributions;completion=te-adapter.v1"
+            )
+
+        def forward(self, hidden):
+            _validate_process_group(group, process_group)
+            _check_te_precision(FP8GlobalStateManager)
+            _check_te_tensor(hidden, config, self)
+            batch, length, width = hidden.shape
+            qkv = self.qkv(hidden).reshape(batch, length, 3, config.num_heads, head_size)
+            _check_te_qkv(qkv, stream)
+            q, k, v = (value.contiguous() for value in qkv.unbind(2))
+            # TE's supported forward/backward paths join their internal work.
+            # Order the projection explicitly after the known auxiliary stream;
+            # the training adapter additionally owns failure cleanup/completion.
+            try:
+                attended = self.core_attention(q, k, v, attn_mask_type="causal")
+            finally:
+                torch.cuda.current_stream(qkv.device).wait_stream(stream)
+            return self.projection(attended.reshape(batch, length, width))
+
+    return TransformerEngineAttention()
+
+
+__all__ = ("sdpa_attention", "eager_attention", "flash_attention", "flash_attention4",
+           "build_context_parallel_attention", "build_transformer_engine_attention")

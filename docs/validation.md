@@ -1,5 +1,54 @@
 # Validation boundaries
 
+## Direct module group arguments (2026-12-02)
+
+Communicating components and adapters now consume the existing `GroupSpec`
+and native process-group handle directly. Tests preserve explicit WORLD
+normalization, subgroup-local rank semantics, exact membership/order, handle
+identity and per-phase declaration checks. Added cases distinguish an omitted
+adapter handle from an explicitly supplied WORLD handle and reject incomplete
+or changed declarations without weakening the pure adapter boundary.
+
+The complete suite ran 1023 tests with 15 skips, one failure and seven errors;
+the failure/error cases exactly match the pre-refactor suite. Actual Gloo
+subgroup CP, EP empty/uneven routing, two-step EP+CP training and the two-rank
+TE numerical substitute all passed. All 57 default/alternate/dropout GPT records
+remain exactly equal, including retain/recompute streamed AdamW updates. Static
+validation checked 232 Python files and 108 project modules with zero errors;
+`git diff --check` passed. Real CUDA validation boundaries remain unchanged.
+
+## FlashAttention-4 and Transformer Engine CP (2026-12-02)
+
+The 25 added tests completed with 23 passes and two real-GPU skips. FA4 CPU
+substitutions check the public tuple return contract, QKV layout, causality,
+input/parameter gradients, initialization/RNG, deterministic forwarding and
+functional meta-parameter injection under retain/recompute. A conditional test
+uses the actual FA4 FP16/BF16 kernel on a supported installed CUDA device.
+
+TE wrapper tests check explicit group/stream/backend arguments, lazy loading,
+version and precision restrictions, local Tensor guards, parameter schema and
+the upstream empty extra-state checkpoint entry. A two-rank Gloo numerical
+substitute for TE's public DPA restores DualChunkSwap positions and validates
+outputs, input gradients and SUM-reduced parameter gradients against full causal
+attention. It exercises `use_components`, all three communication selections,
+retain/recompute and two fresh parameter versions injected into a meta blueprint.
+The substitute checks wrapper/layout wiring; it does not execute TE's p2p,
+all-gather or all-to-all GPU implementations. A conditional two-GPU NCCL test
+executes those actual TE paths through the same training adapter.
+
+Completion tests check stream identity/device binding, native-adapter rejection,
+current-stream joins, phase failure cleanup and preservation of the original
+error. Both CUDA tests were skipped because this macOS CPU environment has no
+CUDA devices. No real GPU performance or throughput result is claimed.
+
+All 57 existing default/alternate/dropout GPT baseline records remained exactly
+equal, including two streamed AdamW steps under retain/recompute. The complete
+suite ran 1018 tests with 15 skips, one failure and seven errors; the failing
+cases exactly match the previously verified unchanged baseline below. Static
+validation passed for 233 Python files and 109 project modules with zero errors;
+`git diff --check` passed. Default attention, native EP/CP and training policies
+remain unchanged.
+
 ## Scoped component selection decorators (2026-12-02)
 
 All 47 focused GPT, composition, registry and parallel-adapter tests passed on

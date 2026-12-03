@@ -21,11 +21,12 @@ unchanged.
 | --- | --- | --- |
 | EP MoE | Independent local tokens, `[N,H]` or `[B,S,H]`; output has the same shape. Token counts may differ or be zero. | Router copies share one replica group. Each expert is a complete parameter set present only on its owner lane and any actual expert-DP replicas. |
 | CP Attention | Already-sharded `[B,S_local,H]`; equal-length, contiguous sequence intervals in group-rank order. Output contains the same local query positions. | Complete QKV and output-projection parameters are replicated over the sequence partitions and any actual DP replicas. |
+| TE CP Attention | Already-sharded `[B,S_local,H]` using DualChunkSwap: rank `r` owns global chunks `r` and `2P-1-r` out of `2P` chunks. Local length must be even. | Same complete replicated QKV/projection parameters; local gradient contributions are SUM-reduced once. |
 
 **The caller supplies the sequence shards. Attention does not scatter its input.**
 The input pipeline or an explicit layout transition performs slicing. CP
 Attention exchanges K/V and derives the global query offset as
-`group.rank * S_local` under this declared layout. It constructs the global
+`dist.get_rank(process_group) * S_local` under this declared layout. It constructs the global
 causal mask; a local `is_causal=True` triangle would be incorrect on later ranks.
 Inputs must have equal batch/sequence lengths across CP ranks and correspond to
 the same batch in the same order. Unequal or packed sequence layouts, padding
@@ -44,38 +45,38 @@ before constructing modules:
 
 ```python
 from functools import partial
-from tierweave.modeling import ParallelGroup
 from tierweave.modeling.gpt import GPTComponents
 from tierweave.modeling.gpt.components import (
     build_context_parallel_attention, build_expert_parallel_moe,
 )
 
-group = ParallelGroup(*process_groups.resolve("module/group0"))
-attention = build_context_parallel_attention(config, group)
-moe = build_expert_parallel_moe(config, group, num_experts=8, top_k=2)
+group, process_group = process_groups.resolve("module/group0")
+attention = build_context_parallel_attention(config, group, process_group)
+moe = build_expert_parallel_moe(config, group, process_group, num_experts=8, top_k=2)
 
 # The same constructors fit component slots without global registration.
 components = GPTComponents(
-    attention=partial(build_context_parallel_attention, group=group),
-    mlp=partial(build_expert_parallel_moe, group=group, num_experts=8, top_k=2),
+    attention=partial(build_context_parallel_attention, group=group, process_group=process_group),
+    mlp=partial(build_expert_parallel_moe, group=group, process_group=process_group,
+                num_experts=8, top_k=2),
 )
 # Pass components to build_gpt with the model's explicit input/composition policy.
 ```
 
-`ParallelGroup`, defined in `modeling.communication`, binds a declared `GroupSpec`
-to an existing native handle and checks its exact members and rank order. It
-creates no groups and selects no devices. Modeling imports neither runtime nor
-training. Bound factories capture construction settings and group handles;
-request state still belongs to explicit calls. Model composition owns the data
-flow, including sequence layout and position handling.
+Components receive the existing `core.GroupSpec` declaration and native process
+group directly, with no additional binding object or modeling communication
+layer. `ProcessGroups.resolve(name)` already returns this pair; callers may also
+supply them directly. The `process_group` argument is required; explicitly
+passing `None` denotes the initialized WORLD group. Standalone components check
+native membership and rank order through a small helper in `components/utils.py`.
+They create no groups, select no devices, and import neither runtime nor training.
 
-`modeling/communication.py` and `training/adapters/parallel.py` have separate
-roles. The former provides the group binding and validates native membership.
-The latter discovers component declarations and binds them to training's
-forward/recompute/backward protocols, atomic-invocation constraints and completion
-rules. It reuses `ParallelGroup` validation rather than managing a second set of
-groups. Keeping this translation in training lets modeling remain usable by
-other engines without importing training contracts.
+`training/adapters/parallel.py` reads these declarations, checks native membership
+and handle identity, and binds them to training's forward/recompute/backward
+protocols, atomic-invocation constraints and completion rules. This training
+translation remains independent of GPT-specific helpers. Group creation stays
+with the caller/runtime. Bound factories capture construction settings and native
+handles; model composition still owns sequence layout and position handling.
 
 All component implementations live in `gpt/components/`, including
 `attention.py` and `moe.py`. The package's `__init__.py` provides their common
@@ -86,11 +87,12 @@ need to register a new framework parallel strategy.
 
 ## Module communication declarations
 
-Bundled communicating components expose two construction-time attributes:
+Bundled communicating components expose three construction-time attributes:
 
 | Attribute | Meaning |
 | --- | --- |
-| `parallel_group` | The explicit `ParallelGroup` binding used by the component's collectives. |
+| `parallel_group` | The existing `core.GroupSpec` declaration for the component's participants. |
+| `parallel_process_group` | The native process-group handle used by its collectives. An explicit `None` denotes WORLD; omission is invalid. |
 | `parallel_signature` | A stable, rank-independent description of the complete communication recipe, including compatible shapes/layouts and implementation choices. |
 
 These declarations let the training adapter report nested component communication
@@ -111,6 +113,84 @@ fallback uses global source ranks in scatter. See the
 The backward exchange sums each K/V shard's contributions from all query ranks.
 CP currently requires `dropout=0`; distributed dropout/RNG semantics are not
 inferred from independent per-rank generators.
+
+## Transformer Engine CP
+
+`build_transformer_engine_attention` registers `attention/te_context_parallel`.
+It reuses Transformer Engine 2.21's public `DotProductAttention`, including its
+optimized forward/backward CP communication. The wrapper supports one explicit
+NCCL group with at least two ranks, FP16/BF16 QKV, dropout zero and head dimensions
+divisible by 8 up to 256. `cp_comm_type` selects `p2p` (default), `all_gather` or
+`a2a`; all-to-all also requires the head count to be divisible by group size.
+TE chooses an available compatible FlashAttention/cuDNN backend according to
+its own policy. The wrapper does not change process-global backend settings.
+
+Inputs must follow TE's **DualChunkSwap** layout. For two ranks and global tokens
+`0..7`, rank 0 supplies `[0,1,6,7]` and rank 1 supplies `[2,3,4,5]`. Outputs have
+that same local order. Positions, targets and masks in the surrounding model
+must follow that order as well; this is not the reference CP's contiguous layout.
+The caller performs the partition once. The wrapper does not scatter, gather
+hidden states, or silently reinterpret contiguous shards. TE's experimental THD
+no-load-balance partitioning is outside this interface.
+
+```python
+from functools import partial
+from tierweave.modeling.gpt import build_transformer_block, use_components
+from tierweave.modeling.gpt.components import build_transformer_engine_attention
+from tierweave.training.adapters import (
+    gpt_invocations, make_transformer_engine_invocation_factory,
+    transformer_engine_fused_implementations,
+)
+
+@use_components(attention=partial(
+    build_transformer_engine_attention, group=cp_group, process_group=cp_process_group,
+    cp_comm_type="p2p",
+))
+def cp_block(builder, layer_index):
+    return build_transformer_block(builder, layer_index)
+
+# Compose cp_block with a model/input path carrying the correct shard positions.
+calls = gpt_invocations(
+    model, activation_policy="recompute",
+    invocation_factory=make_transformer_engine_invocation_factory(),
+)
+# TorchBackend(..., fused_implementations=transformer_engine_fused_implementations())
+```
+
+Construction loads the optional TE package and creates its parameter-free core
+and a CUDA CP stream on the current device. Set the process's CUDA device first;
+an explicit `cp_stream` may be shared by components on that device. Parameters
+remain ordinary Linear weights and can subsequently move to `meta` for functional
+injection. The registered child is present before invocation construction.
+Active TE quantization/calibration contexts are rejected. No kernel or group
+is loaded/created merely by importing the catalogue or applying the decorator.
+
+The component declares `parallel_adapter="transformer_engine"` and its explicit
+`parallel_stream` alongside the group, native handle and signature. The native adapter rejects this
+capability; the dedicated adapter supports retain/recompute and preserves the
+one-group-per-atomic-unit rule. It also accepts native components on that group.
+TE's supported success paths finish internal work before exposing outputs or
+gradients, and the adapter joins declared streams before runtime completion.
+On a phase exception it drains the device to cover internal NCCL Work that TE
+may not yet have waited on. This is cleanup, not recovery from a failed
+distributed operation; no launch-overlap guarantee is registered.
+
+The executable example constructs components with `use_components`, partitions
+both hidden states and targets explicitly, declares parameter replicas and uses
+the dedicated adapter:
+
+```sh
+torchrun --standalone --nproc-per-node=2 -m examples.train_parallel_modules \
+  --device cuda --strategy cp --attention te_context_parallel --dtype bfloat16 \
+  --activation-policy recompute --residency streamed
+```
+
+The layout and completion contract follows the
+[TE 2.21 CP implementation](https://github.com/NVIDIA/TransformerEngine/blob/v2.21.0/transformer_engine/pytorch/attention/dot_product_attention/context_parallel.py)
+and [public DPA interface](https://github.com/NVIDIA/TransformerEngine/blob/v2.21.0/transformer_engine/pytorch/attention/dot_product_attention/dot_product_attention.py).
+See [validation](validation.md) for CPU adapter checks versus real CUDA/NCCL evidence.
+
+## Expert routing
 
 EP partitions experts evenly by global expert ID, so `num_experts` must be
 divisible by the group size. Native differentiable variable-split all-to-all
@@ -154,8 +234,10 @@ context-aware functional adapter with complete forward and backward
 selected. Pure units keep the existing FunctionalBlock path. The initial adapter
 supports one native participant group per invocation; CP and EP may be composed
 under that same group. Separate execution units may use different groups.
-Passing `make_parallel_invocation_factory(group)` optionally constrains every
-communicating unit to that explicit binding. Different groups within one atomic
+Passing `make_parallel_invocation_factory(group, process_group)` optionally constrains every
+communicating unit to that explicit declaration and handle. Omitting the handle
+leaves it to per-invocation discovery; explicitly passing `None` constrains it to
+WORLD. The TE factory follows the same rule. Different groups within one atomic
 unit are rejected; split the execution boundary or supply a separate explicit
 self-contained protocol covering all participants.
 
