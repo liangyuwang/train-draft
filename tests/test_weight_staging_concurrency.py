@@ -8,7 +8,7 @@ from unittest.mock import patch
 from tierweave.core import TaskContext
 from tierweave.runtime.memory import PinnedPool
 from tierweave.runtime.weights import Residency, WeightEntry, WeightSpec, WeightStore
-from tierweave.training.state import HostUpdate, ParameterEntry, ParameterSpec, ParameterStore
+from tierweave.training.state.store import HostUpdate, ParameterEntry, ParameterSpec, ParameterStore
 
 from test_staging_pool_concurrency import _CopyGate
 from test_temporary_optimizer_buffers import Tensor, TrackedTorch

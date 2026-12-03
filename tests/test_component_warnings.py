@@ -4,7 +4,7 @@ import unittest
 import warnings
 
 from tierweave.core import GroupSpec
-from tierweave.training.layout import ParameterLayoutSpec
+from tierweave.training.state.layout import ParameterLayoutSpec
 from tierweave.training.planning.buckets import plan_bucket_layout
 from tierweave.training import ParameterSpec, ParameterStore
 

@@ -5,14 +5,12 @@ import json
 import unittest
 from unittest.mock import patch
 
-from tierweave.training.block_contracts import BlockCommunication, BlockPlan
+from tierweave.training.adapters.contracts import BlockCommunication, BlockPlan
 from tierweave.core import FusedOpContract, GroupSpec, ParallelMesh, SchedulingPolicy
-from tierweave.training.parameter_contracts import ParameterPlacement
+from tierweave.training.state.ownership import ParameterPlacement
 from tierweave.core.tensors import TensorSpec
 from tierweave.runtime import ProcessGroups
-from tierweave.training.preview import (
-    InvocationDescription, ParameterDescription, RankDescription, TrainingDescription, compile_training_preview,
-)
+from tierweave.training.inspection.preview import InvocationDescription, ParameterDescription, RankDescription, TrainingDescription, compile_training_preview
 
 
 def communicating_description(stages=2, *, microbatches=3, policy="recompute", signature="float32[2,4]"):

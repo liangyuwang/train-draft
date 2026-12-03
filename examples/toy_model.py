@@ -13,8 +13,8 @@ def make_blocks(
     import torch
     from tierweave.training.adapters import FunctionalBlock
     from tierweave.core import GroupSpec
-    from tierweave.training.block_contracts import Invocation
-    from tierweave.training.layout import ParameterLayoutSpec
+    from tierweave.training.adapters.contracts import Invocation
+    from tierweave.training.state.layout import ParameterLayoutSpec
     from tierweave.training.planning import plan_bucket_layout
     from tierweave.training import OptimizerConfig
     from tierweave.training import ParameterSpec, ParameterStore

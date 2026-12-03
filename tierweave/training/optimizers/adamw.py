@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
-from ..optimizer_contracts import OptimizerPhaseSpec, OptimizerStateSpec
+from .contracts import OptimizerPhaseSpec, OptimizerStateSpec
 from .base import Optimizer
 from .config import OptimizerConfig
 

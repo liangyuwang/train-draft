@@ -6,11 +6,8 @@ from dataclasses import replace
 import math
 
 from ...core.communication import GroupSpec
-from ..layout import (
-    BucketHierarchy, BucketLayout, BucketLayoutPlan, OptimizerShardLayout, ParameterLayoutSpec,
-    ParameterRegion, PersistentBufferSpec,
-)
-from ..parameter_contracts import OptimizerOwnership
+from ..state.layout import BucketHierarchy, BucketLayout, BucketLayoutPlan, OptimizerShardLayout, ParameterLayoutSpec, ParameterRegion, PersistentBufferSpec
+from ..state.ownership import OptimizerOwnership
 from ...core.topology import MemoryDomain, ResourceTopology
 from .profiles import InfeasiblePlacementError
 

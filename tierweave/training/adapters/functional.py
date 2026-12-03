@@ -12,8 +12,8 @@ from dataclasses import dataclass
 from typing import Any, Mapping
 
 from ...core.weights import WeightView
-from ..block_contracts import GradientSink
-from ..precision_contracts import AdapterPrecisionProfile
+from .contracts import GradientSink
+from ..policy.contracts import AdapterPrecisionProfile
 from .component import ComponentBindings
 
 

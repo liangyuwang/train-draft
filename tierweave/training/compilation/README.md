@@ -1,0 +1,24 @@
+# Training graph compilation
+
+This package lowers explicit training metadata into one task graph. Start at
+[step.py](step.py); compilation constructs actions but does not execute them.
+
+| File | Responsibility |
+| --- | --- |
+| [contracts.py](contracts.py) | `Microbatch`, `CompiledStep` and `StepResult` records |
+| [step.py](step.py) | `StepCompileRequest` and complete step graph assembly |
+| [blocks.py](blocks.py) | Block/chunk forward-backward lowering and staging lifetimes |
+| [updates.py](updates.py) | Reduction, statistics, optimizer and publication tasks |
+| [joint.py](joint.py) | Combined PP/block/DP communication order and manifests |
+| [resources.py](resources.py) | Declared topology resources bound to graph tasks |
+| [validation.py](validation.py) | Registry, chunk, boundary and bucket checks |
+| [bindings.py](bindings.py) | Per-run inputs/version attached to unbound templates |
+
+Compilation consumes state, policy, adapters and pipeline contracts without
+owning an engine or its cache. Actions capture only their needed state and
+bindings. Keep the parameter-version, buffer-lifetime and communication-order
+dependencies visible in the graph.
+
+The separate `tierweave.compiler` package owns workload-independent graph
+validation, previews and coalescing transformations. Training-specific batch
+agreement belongs to [engine/coalescing.py](../engine/coalescing.py).

@@ -55,9 +55,16 @@ tierweave/
   configuration/      Option schemas, validation and capability metadata
   modeling/           Reference GPT and replaceable mathematical components
     gpt/components/   Functional packages: attention, ffn, norm, embedding and head
-  training/           Training contracts, state, engine, offload and 1F1B/PP
-    adapters/         Functional/recomputing PyTorch adapter and GPT partitioning
+  training/           Training API and functional packages (see training/README.md)
+    engine/           Step lifecycle, phase guards, plan cache and agreement
+    state/            Parameters, gradients, optimizer storage and publication
     planning/         Training placement, bucket ownership and storage planning
+    compilation/      Block/update lowering and complete step graph construction
+    pipeline/         Ordinary/VPP builders and 1F1B schedule policies
+    policy/           Engine options, offload and precision resolution
+    inspection/       Metadata previews, candidate validation and capabilities
+    optimizers/       Optimizer contracts, registry and numerical update rules
+    adapters/         Functional/recomputing PyTorch adapter and GPT partitioning
   profiling/          Measured-cost database and resource simulation
 examples/             Planning, single-device, DP, PP and integrated offload examples
 tests/                Dependency, storage, planning and optional numerical tests
@@ -77,7 +84,10 @@ ordering remain training-specific.
 
 Importing the shared packages or `modeling` does not load `training`. Training
 contracts, adapters and planners are imported directly from their owning
-training packages; old import paths are not retained. This package includes a small reference GPT; inference engines and RL are not implemented.
+training packages. The [training source map](tierweave/training/README.md)
+lists responsibilities and file entry points. Public `tierweave.training`
+exports remain stable; internal imports use the owning leaf module. This package
+includes a small reference GPT; inference engines and RL are not implemented.
 The [future inference and KV cache agreement](docs/inference_design.md) records
 model reuse, explicit cache access, cross-layer sharing and ownership boundaries.
 

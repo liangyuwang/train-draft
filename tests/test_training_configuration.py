@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from tierweave.configuration import EFFECT_DOMAINS
 from tierweave.core import ParallelMesh, TensorSpec
-from tierweave.training.parameter_contracts import ParameterPlacement
+from tierweave.training.state.ownership import ParameterPlacement
 from tierweave.runtime import Residency, WeightStore
 from tierweave.training import (
     CandidateValidation, EngineConfig, InvalidCandidateError, InvocationDescription,
@@ -77,7 +77,7 @@ class TrainingConfigurationTests(unittest.TestCase):
             "runtime.max_pinned_bytes": -1,
             "parallel.tp": 2,
         }
-        with patch("tierweave.training.configuration.compile_training_preview",
+        with patch('tierweave.training.inspection.configuration.compile_training_preview',
                    side_effect=AssertionError("Invalid scalar configuration must not compile")):
             result = validate_training_candidate(candidate, description=training_description())
         self.assertIsInstance(result, CandidateValidation)
@@ -100,7 +100,7 @@ class TrainingConfigurationTests(unittest.TestCase):
                 EngineConfig(**settings)
 
     def test_missing_context_is_explicit_and_does_not_claim_full_validation(self):
-        with patch("tierweave.training.configuration.compile_training_preview",
+        with patch('tierweave.training.inspection.configuration.compile_training_preview',
                    side_effect=AssertionError("Missing context must not compile")):
             result = validate_training_candidate({})
         self.assertTrue(result.configuration.valid)

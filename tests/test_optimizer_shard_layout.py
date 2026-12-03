@@ -7,7 +7,7 @@ from tierweave.core.communication import GroupSpec
 from tierweave.core.storage import ParameterRegion
 from tierweave.core.topology import MemoryDomain, ResourceTopology
 from tierweave.training import OptimizerOwnership
-from tierweave.training.layout import ParameterLayoutSpec
+from tierweave.training.state.layout import ParameterLayoutSpec
 from tierweave.training.planning.buckets import plan_bucket_layout
 from tierweave.training.planning.profiles import InfeasiblePlacementError
 

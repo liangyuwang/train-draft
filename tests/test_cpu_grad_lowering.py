@@ -3,12 +3,12 @@ from types import SimpleNamespace
 import unittest
 import warnings
 
-from tierweave.training.block_contracts import Invocation
+from tierweave.training.adapters.contracts import Invocation
 from tierweave.core import Lane, Task, TaskGraph
-from tierweave.training.layout import ParameterLayoutSpec
+from tierweave.training.state.layout import ParameterLayoutSpec
 from tierweave.runtime import Residency
 from tierweave.training import BlockConfig, OffloadPolicy, ParameterSpec, PrecisionPolicy, apply_block_config
-from tierweave.training.lowering import FunctionalStageLowerer
+from tierweave.training.compilation.blocks import FunctionalStageLowerer
 
 
 def ancestors(graph, key):

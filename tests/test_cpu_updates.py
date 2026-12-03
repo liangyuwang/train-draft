@@ -8,9 +8,9 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from tierweave.training.layout import BucketLayout
+from tierweave.training.state.layout import BucketLayout
 from tierweave.core import Lane, ParameterRegion, ParallelMesh, Task, TaskContext, TaskGraph
-from tierweave.training.parameter_contracts import ParameterPlacement
+from tierweave.training.state.ownership import ParameterPlacement
 from tierweave.runtime import Residency
 from tierweave.training import (
     EngineConfig, InvocationDescription, OptimizerConfig, ParameterDescription, ParameterSpec,
@@ -104,7 +104,7 @@ class CpuUpdateGraphTests(unittest.TestCase):
                         seen.append((tuple(statistics), device))
                         return "summary"
 
-                    with patch("tierweave.training.updates.merge_statistics", merge):
+                    with patch('tierweave.training.compilation.updates.merge_statistics', merge):
                         result = UpdateGraphBuilder(store, ("gpu",), ("gpu",), settings(clipping=clipping),
                             communicator, {"gpu": "dense_dp/0"}, 0).build(graph, begin_id="begin",
                                 last_backward=backward, reader_releases=readers)

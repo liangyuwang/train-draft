@@ -22,7 +22,7 @@ def _worker(rank, rendezvous):
     from tierweave.runtime import Communicator, Executor, ProcessGroups, Residency, TorchBackend
     from tierweave.training import EngineConfig, Microbatch, OptimizerConfig, ParameterSpec, ParameterStore, TrainingEngine
     from tierweave.training.adapters import gpt_invocations
-    from tierweave.training.layout import ParameterLayoutSpec
+    from tierweave.training.state.layout import ParameterLayoutSpec
     from tierweave.training.optimizers import get_optimizer
     from tierweave.training.planning import plan_bucket_layout
 

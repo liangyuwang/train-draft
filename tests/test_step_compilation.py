@@ -4,7 +4,8 @@ import pickle
 import unittest
 import weakref
 
-from tierweave.training import contracts, engine as engine_module
+from tierweave.training import contracts
+from tierweave.training import engine as engine_module
 from tierweave.training import Microbatch
 
 from test_training_plan_cache import TensorMetadata, metadata_engine

@@ -19,7 +19,7 @@ from typing import Any, Mapping
 from ...core.precision import AdapterComputePrecision, AdapterPhasePrecision
 from ...modeling.gpt.components.contracts import BoundComponentContract
 from ...modeling.gpt.components.registry import get_component_binding
-from ..precision_contracts import AdapterPrecisionProfile
+from ..policy.contracts import AdapterPrecisionProfile
 
 
 def collect_bindings(module: Any) -> tuple[tuple[str, Any, BoundComponentContract], ...]:

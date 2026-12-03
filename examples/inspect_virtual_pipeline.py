@@ -8,7 +8,7 @@ from dataclasses import asdict
 import json
 
 from tierweave.core import GroupRegistry, GroupSpec, ParallelTopology, PipelinePath, TensorSpec
-from tierweave.training.parameter_contracts import ParameterPlacement
+from tierweave.training.state.ownership import ParameterPlacement
 from tierweave.training.planning import (
     BandwidthProfile,
     InvocationProfile,

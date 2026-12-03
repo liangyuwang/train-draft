@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from tierweave.training.optimizer_contracts import OptimizerPhaseSpec, OptimizerPlan, OptimizerStateSpec
+from tierweave.training.optimizers.contracts import OptimizerPhaseSpec, OptimizerPlan, OptimizerStateSpec
 from tierweave.training.optimizers import (
     AdamWOptimizer, MuonOptimizer, Optimizer, OptimizerConfig, get_optimizer,
     register_optimizer,

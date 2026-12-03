@@ -3,7 +3,7 @@ from dataclasses import replace
 import itertools
 import unittest
 
-from tierweave.training.layout import BucketLayout, ParameterLayoutSpec, PersistentBufferSpec
+from tierweave.training.state.layout import BucketLayout, ParameterLayoutSpec, PersistentBufferSpec
 from tierweave.core import GroupSpec, MemoryDomain, ParameterRegion, ResourceTopology
 from tierweave.training.planning.profiles import InfeasiblePlacementError
 from tierweave.training.planning.buckets import plan_bucket_layout

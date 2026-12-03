@@ -3,8 +3,8 @@ import importlib.util
 import unittest
 
 from tierweave.core import GroupSpec, TaskContext
-from tierweave.training.optimizer_contracts import OptimizerPhaseSpec, OptimizerStateSpec
-from tierweave.training.layout import ParameterLayoutSpec
+from tierweave.training.optimizers.contracts import OptimizerPhaseSpec, OptimizerStateSpec
+from tierweave.training.state.layout import ParameterLayoutSpec
 from tierweave.training.planning.buckets import plan_bucket_layout
 from tierweave.runtime import Residency
 from tierweave.training import Optimizer, OptimizerConfig, ParameterSpec, ParameterStore, register_optimizer

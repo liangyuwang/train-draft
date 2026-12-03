@@ -14,7 +14,7 @@ from tierweave.core import (
     TensorSpec,
     normalize_pipeline_chunks,
 )
-from tierweave.training.schedule_contracts import normalize_stage_costs
+from tierweave.training.pipeline.schedule_contracts import normalize_stage_costs
 from tierweave.training import PipelineGraphBuilder, StageCallbacks
 
 

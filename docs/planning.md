@@ -68,8 +68,8 @@ candidates = search_pipeline_plans(
 These planners live in training because their costs and liveness describe
 forward/backward work. They retain an explicit schedule input rather than
 constructing a policy internally. Concrete 1F1B operations live in
-`training.schedules`, while the view contract lives in
-`training.schedule_contracts`. This refactor adds no inference placement
+`training.pipeline.schedules`, while the view contract lives in
+`training.pipeline.schedule_contracts`. This refactor adds no inference placement
 algorithm.
 
 Every reference to a shared parameter must stay in the same stage. A cut through

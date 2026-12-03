@@ -7,10 +7,10 @@ import unittest
 from unittest.mock import patch
 
 from tierweave.compiler import describe_rank_graph, validate_joint_graphs
-from tierweave.training.block_contracts import BlockCommunication, Invocation
+from tierweave.training.adapters.contracts import BlockCommunication, Invocation
 from tierweave.core import FusedOpContract, ParallelMesh, PipelineLayout, SchedulingPolicy, TensorSpec
-from tierweave.training.layout import ParameterLayoutSpec
-from tierweave.training.parameter_contracts import ParameterPlacement
+from tierweave.training.state.layout import ParameterLayoutSpec
+from tierweave.training.state.ownership import ParameterPlacement
 from tierweave.training.planning.buckets import plan_bucket_layout
 from tierweave.runtime import Communicator, ProcessGroups, Residency
 from tierweave.training import (
@@ -18,8 +18,8 @@ from tierweave.training import (
     PipelineConfig, RankDescription, TrainingDescription, TrainingEngine,
     compile_training_preview, make_interleaved_1f1b_schedule,
 )
-from tierweave.training.preview import _BlockMetadata, _describe_store
-from tierweave.training.lowering import FunctionalStageLowerer
+from tierweave.training.inspection.preview import _BlockMetadata, _describe_store
+from tierweave.training.compilation.blocks import FunctionalStageLowerer
 
 
 def description(physical=2, chunks=2, microbatches=4, *, replicas=2,
@@ -253,7 +253,7 @@ class VirtualPipelineEngineTests(unittest.TestCase):
             captured.append(instance)
             return instance
 
-        with patch("tierweave.training.step_compilation.FunctionalStageLowerer", side_effect=lowerer):
+        with patch('tierweave.training.compilation.step.FunctionalStageLowerer', side_effect=lowerer):
             _, plans = compile_engines(model)
         self.assertEqual(len(captured), model.mesh.world_size)
         for rank_lowerer, plan in zip(captured, plans.values()):

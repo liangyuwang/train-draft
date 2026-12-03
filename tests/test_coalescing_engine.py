@@ -10,7 +10,7 @@ from tierweave.runtime import ExecutionResult
 from tierweave.runtime.coalescing import CoalescingCapability
 from tierweave.runtime.communication_policy import CommunicationCapability
 from tierweave.training import CompiledStep, EngineConfig, Microbatch
-from tierweave.training.coalescing import agreed_batches, negotiate_batches
+from tierweave.training.engine.coalescing import agreed_batches, negotiate_batches
 
 from test_training_plan_cache import TensorMetadata, metadata_engine
 
@@ -115,7 +115,7 @@ class CoalescingAgreementTests(unittest.TestCase):
 
         dist.all_gather_object = gather
         with patch.dict("sys.modules", {"torch": torch, "torch.distributed": dist}):
-            with patch("tierweave.training.coalescing.proposals", side_effect=ValueError("broken producer")):
+            with patch('tierweave.training.engine.coalescing.proposals', side_effect=ValueError("broken producer")):
                 with self.assertRaisesRegex(RuntimeError, "rank 0.*broken producer"):
                     negotiate_batches(plan, ParallelMesh(2, 1), 0, object())
         self.assertEqual(len(sent), 1)

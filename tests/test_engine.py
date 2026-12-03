@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 from tierweave.core import CommunicationCall
 from tierweave.core import TaskGraph
 from tierweave.training import CompiledStep, EngineConfig, TrainingEngine, suggested_parameter_order
-from tierweave.training.block_contracts import Invocation
+from tierweave.training.adapters.contracts import Invocation
 from tierweave.runtime import ExecutionResult
 from tierweave.training import ParameterSpec
 from tierweave.runtime import Residency

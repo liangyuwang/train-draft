@@ -15,7 +15,7 @@ from tierweave.core import Lane, Task, TaskGraph
 from tierweave.runtime import Executor, ThreadBackend, profile_lock, profile_span
 from tierweave.runtime.backends.torch import _CudaCompletion
 from tierweave.runtime.profiling import RuntimeProfiler, profile_task
-from tierweave.training.state import GradientTransfer, ParameterStore
+from tierweave.training.state.store import GradientTransfer, ParameterStore
 from test_fused_runtime import backend_fixture
 
 

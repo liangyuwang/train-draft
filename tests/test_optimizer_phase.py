@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import unittest
 
 from tierweave.compiler import describe_rank_graph, validate_joint_graphs
-from tierweave.training.block_contracts import Invocation
+from tierweave.training.adapters.contracts import Invocation
 from tierweave.core import ParallelMesh, SchedulingPolicy, Task, Lane
 from tierweave.training import EngineConfig, Microbatch, TrainingEngine, UpdateGraphBuilder
 

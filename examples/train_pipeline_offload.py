@@ -121,7 +121,7 @@ def _make_block(torch: Any, args: argparse.Namespace, stage: int, block: int) ->
 
 
 def _registry(args: argparse.Namespace, mesh: Any) -> Any:
-    from tierweave.training.layout import ParameterLayoutSpec
+    from tierweave.training.state.layout import ParameterLayoutSpec
     from tierweave.training.planning import plan_bucket_layout
 
     parameters = []
@@ -159,7 +159,7 @@ def _chunk_registry(args: argparse.Namespace, mesh: Any) -> tuple:
 def _local_stage(torch: Any, args: argparse.Namespace, rank: int, stage: int,
                  device: str, layout_plan: Any) -> tuple[Any, tuple[Any, ...]]:
     from tierweave.training.adapters import FunctionalBlock
-    from tierweave.training.block_contracts import Invocation
+    from tierweave.training.adapters.contracts import Invocation
     from tierweave.training import OptimizerConfig
     from tierweave.training import ParameterSpec, ParameterStore
     from tierweave.runtime import Residency

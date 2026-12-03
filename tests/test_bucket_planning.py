@@ -6,7 +6,7 @@ import json
 import unittest
 
 from tierweave.core.communication import GroupSpec
-from tierweave.training.layout import BucketLayout, ParameterLayoutSpec, PersistentBufferSpec
+from tierweave.training.state.layout import BucketLayout, ParameterLayoutSpec, PersistentBufferSpec
 from tierweave.core.storage import ParameterRegion
 from tierweave.training.planning.buckets import plan_bucket_layout
 from tierweave.training.planning.profiles import InfeasiblePlacementError

@@ -10,7 +10,7 @@ from abc import ABC, abstractmethod
 from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
-from ..optimizer_contracts import OptimizerPhaseSpec, OptimizerPlan, OptimizerStateSpec
+from .contracts import OptimizerPhaseSpec, OptimizerPlan, OptimizerStateSpec
 from .config import OptimizerConfig
 
 

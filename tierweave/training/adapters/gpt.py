@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Any, Callable, Mapping
 
 from ...modeling.gpt.components.registry import ComponentInfo
-from ..block_contracts import Invocation
+from .contracts import Invocation
 from .functional import FunctionalBlock
 
 

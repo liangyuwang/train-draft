@@ -9,6 +9,14 @@ in `profiling`. The top-level package exports only basic graph
 types. Shared package imports do not load training or PyTorch. See
 [package structure](package_structure.md) for dependency rules and API ownership.
 
+Within training, functional packages separate persistent state, layout planning,
+pipeline policy, graph compilation, engine lifecycle and inspection. The
+[training source map](../tierweave/training/README.md) provides a short reading
+route for each responsibility. `training.planning` chooses placements and
+ownership; `training.compilation` lowers selected plans to tasks;
+`training.engine` selects, certifies and executes them. `training.inspection`
+uses that same compilation path with metadata-only inputs.
+
 ## Future inference boundary
 
 Future inference will reuse `modeling`. Attention/Model own cache representation,
@@ -79,6 +87,15 @@ provides bounded host staging. `training.ParameterStore` composes these runtime
 mechanisms with explicit gradient storage, owner-only master/optimizer state,
 updates and training checkpoint metadata; it remains the store passed to
 `TrainingEngine`.
+
+The public store remains one object with one authoritative entry mapping and
+one coordinated lock. Its private implementation groups separate gradient,
+optimizer-update, publication and snapshot methods inside `training.state`;
+they do not create additional stores or independent lifecycle state. Likewise,
+the engine's phase, plan-cache and communication helpers operate on the same
+engine instance. Existing drained snapshot export/restore lives in
+`training.state.snapshots`; durable checkpoint I/O, resharding and full training
+resume remain future work.
 
 Weight staging reserves source readers and destination slot/accounting before
 copying. The synchronous CPU copy runs outside the store and pool metadata

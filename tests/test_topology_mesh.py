@@ -6,7 +6,7 @@ import unittest
 
 from tierweave.compiler import describe_execution_plan
 from tierweave.core import GroupSpec, Lane, ParallelMesh, Task, TaskGraph, TensorSpec, validate_manifests
-from tierweave.training.parameter_contracts import ParameterPlacement
+from tierweave.training.state.ownership import ParameterPlacement
 from tierweave.core.topology import ResourceTopology
 from tierweave.training import PipelineGraphBuilder, StageCallbacks, plan_joint_communication
 

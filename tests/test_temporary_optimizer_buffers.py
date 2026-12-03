@@ -8,8 +8,8 @@ from unittest.mock import patch
 import weakref
 
 from tierweave.runtime.memory import PinnedPool
-from tierweave.training.buffers import TEMPORARY_DEVICE_SLOT_GROUPS
-from tierweave.training.state import DeviceOptimizerState, DeviceUpdate, ParameterStore
+from tierweave.training.state.buffers import TEMPORARY_DEVICE_SLOT_GROUPS
+from tierweave.training.state.store import DeviceOptimizerState, DeviceUpdate, ParameterStore
 
 
 class Storage:

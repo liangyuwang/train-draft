@@ -82,7 +82,7 @@ Registration cannot replace an existing identifier. This minimal example uses th
 common gradient scaling and master update:
 
 ```python
-from tierweave.training.optimizer_contracts import OptimizerPhaseSpec
+from tierweave.training.optimizers.contracts import OptimizerPhaseSpec
 from tierweave.training import Optimizer, OptimizerConfig, register_optimizer
 
 class GradientOptimizer(Optimizer):

@@ -4,12 +4,12 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from tierweave.training.layout import BucketLayout
-from tierweave.training.block_contracts import Invocation
+from tierweave.training.state.layout import BucketLayout
+from tierweave.training.adapters.contracts import Invocation
 from tierweave.core import ParameterRegion
 from tierweave.runtime import ExecutionResult, Residency
 from tierweave.training import EngineConfig, Microbatch, ParameterSpec, TrainingEngine
-from tierweave.training.buffers import buffer_slot_bytes, buffer_slot_layouts
+from tierweave.training.state.buffers import buffer_slot_bytes, buffer_slot_layouts
 
 
 def packet(identifier="bucket", *, dtype="bfloat16", master="device", state="device",

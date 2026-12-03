@@ -116,7 +116,7 @@ process-group and shared-storage setup in the same order.
 
 ```python
 from tierweave.core import ParallelMesh
-from tierweave.training.layout import ParameterLayoutSpec
+from tierweave.training.state.layout import ParameterLayoutSpec
 from tierweave.training.planning import plan_bucket_layout
 from tierweave.runtime import Communicator, ProcessGroups
 from tierweave.training import (

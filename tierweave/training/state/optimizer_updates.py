@@ -1,0 +1,511 @@
+"""Optimizer candidate staging, computation and authoritative-state commit.
+
+CPU-gradient, mixed-placement and device-gradient paths share the same store
+and its lock. Algorithm mathematics remain in training.optimizers; these
+methods manage versions, transfers, candidate lifetimes and accepted writes.
+"""
+from __future__ import annotations
+
+import math
+from typing import Any, Mapping
+
+from ...core import TaskContext
+from ...runtime.memory import HostBatch
+from ..optimizers import get_optimizer
+
+from .records import (
+    OptimizerStaging, DeviceOptimizerState, DeviceUpdate, HostUpdate,
+    CpuOptimizerUpdate, ComponentOptimizerUpdate,
+)
+
+
+class _OptimizerUpdates:
+    """Private implementation fragment sharing the authoritative store state."""
+
+    def prepare_cpu_update(self, bucket_id: str, coefficient: float = 1.0) -> CpuOptimizerUpdate:
+        """Prepare a bounded owner update without mutating authoritative state."""
+        import torch
+
+        bucket = self.buckets[bucket_id]
+        if bucket.gradient_residency != "cpu":
+            raise ValueError("CPU update requires CPU gradient placement")
+        directions, states, inputs = {}, {}, {}
+        versions, steps = set(), set()
+        with self.lock, torch.no_grad():
+            for key in bucket.keys:
+                entry = self.entries[key]
+                self._require_owner(entry)
+                self._require_cpu_components(entry)
+                if entry.master_version != entry.version or entry.weight.pending_version is not None:
+                    raise RuntimeError("CPU optimizer input has an unpublished version")
+                versions.add(entry.version)
+                steps.add(entry.optimizer_step + 1)
+                algorithm = get_optimizer(entry.spec.optimizer)
+                plan = algorithm.plan(tuple(entry.backing.shape), entry.spec.optimizer)
+                gradient = algorithm.scale_gradient(entry.gradient, coefficient)
+                prepared, states[key] = algorithm.prepare(
+                    gradient, entry.optimizer_state, entry.spec.optimizer, entry.optimizer_step + 1)
+                if plan.has_cpu_transform:
+                    inputs[key] = prepared
+                else:
+                    directions[key] = prepared
+            if len(versions) != 1 or len(steps) != 1:
+                raise RuntimeError("CPU optimizer bucket has inconsistent versions/steps")
+            host = None
+            if inputs:
+                host = self.pool.allocate(inputs, group="optimizer_transform_in" if self.weights.slots_configured else None)
+                for key, value in inputs.items():
+                    host.tensors[key].copy_(value)
+            return CpuOptimizerUpdate(bucket_id, versions.pop(), steps.pop(), directions, states, host)
+
+    def load_cpu_transform(self, update: CpuOptimizerUpdate, ctx: TaskContext) -> CpuOptimizerUpdate:
+        if update.host_input is not None:
+            update.device_input = self.weights.device_pool.allocate(update.host_input.tensors, group="optimizer_transform_in")
+            for key, value in update.device_input.tensors.items():
+                value.copy_(update.host_input.tensors[key], non_blocking=True)
+        ctx.retain(update)
+        return update
+
+    def compute_cpu_transform(self, update: CpuOptimizerUpdate, ctx: TaskContext) -> CpuOptimizerUpdate:
+        import torch
+
+        if update.device_input is not None:
+            templates = {key: torch.empty(tuple(value.shape), dtype=torch.float32, device="meta")
+                         for key, value in update.device_input.tensors.items()}
+            update.device_output = self.weights.device_pool.allocate(templates, group="optimizer_transform_out")
+            for key, value in update.device_input.tensors.items():
+                config = self.entries[key].spec.optimizer
+                update.device_output.tensors[key].copy_(
+                    get_optimizer(config).finish(value, config, update.step))
+        ctx.retain(update)
+        return update
+
+    def copy_cpu_transform(self, update: CpuOptimizerUpdate, ctx: TaskContext) -> CpuOptimizerUpdate:
+        if update.device_output is not None:
+            update.host_output = self.pool.allocate(update.device_output.tensors, group="optimizer_transform_out")
+            for key, value in update.device_output.tensors.items():
+                update.host_output.tensors[key].copy_(value, non_blocking=True)
+        ctx.retain(update)
+        return update
+
+    def retire_cpu_transform(self, update: CpuOptimizerUpdate) -> None:
+        """After output D2H, release DMA input/device slots before CPU commit."""
+        for name in ("host_input", "device_input", "device_output"):
+            batch = getattr(update, name)
+            if batch is not None:
+                batch.release()
+                setattr(update, name, None)
+
+    def apply_cpu_update(self, update: CpuOptimizerUpdate) -> int:
+        import torch
+
+        with self.lock, torch.no_grad():
+            if update.consumed:
+                raise RuntimeError("CPU optimizer update was already consumed")
+            bucket = self.buckets[update.key]
+            for key in bucket.keys:
+                entry = self.entries[key]
+                self._require_owner(entry)
+                if (entry.active_leases or entry.version != update.version
+                        or entry.master_version != update.version or entry.optimizer_step + 1 != update.step):
+                    raise RuntimeError("CPU optimizer commit conflicts with readers/version")
+            for key in bucket.keys:
+                entry = self.entries[key]
+                direction = (update.directions[key] if key in update.directions
+                             else update.host_output.tensors[key])
+                config = entry.spec.optimizer
+                get_optimizer(config).apply_master_(entry.master, direction, config)
+                for name, state in entry.optimizer_state.items():
+                    state.copy_(update.states[key][name])
+                entry.optimizer_step = update.step
+                entry.master_version = update.version + 1
+            # Shared backing is deliberately untouched until every local
+            # replica has finished reading its old weights (host publication).
+            if update.host_output is not None:
+                update.host_output.release()
+            update.states.clear()
+            update.directions.clear()
+            update.consumed = True
+            return update.version + 1
+
+    def stage_component_update(self, bucket_id: str, coefficient: float = 1.0) -> ComponentOptimizerUpdate:
+        """CPU task: stage only CPU-resident optimizer inputs after reduction."""
+        if (isinstance(coefficient, bool) or not isinstance(coefficient, (float, int))
+                or not math.isfinite(coefficient) or coefficient < 0):
+            raise ValueError("Gradient coefficient must be finite and nonnegative")
+        with self.lock:
+            bucket = self.buckets[bucket_id]
+            entries = [self.entries[key] for key in bucket.keys]
+            templates, versions, steps = {}, set(), set()
+            for entry in entries:
+                self._require_owner(entry)
+                if entry.master_version != entry.version or entry.weight.pending_version is not None:
+                    raise RuntimeError("Finish publication before staging another component update")
+                key = entry.spec.key
+                versions.add(entry.version)
+                steps.add(entry.optimizer_step + 1)
+                if entry.spec.gradient_residency == "cpu":
+                    templates[f"gradient:{key}"] = entry.gradient
+                if entry.spec.optimizer_state_residency == "cpu":
+                    templates.update({f"state:{key}:{name}": value
+                                      for name, value in entry.optimizer_state.items()})
+            if len(versions) != 1 or len(steps) != 1:
+                raise RuntimeError("Component bucket members must have matching versions and optimizer steps")
+            host = (self.pool.allocate(templates, copy=True,
+                    group="component_in" if self.weights.slots_configured else None) if templates else None)
+            return ComponentOptimizerUpdate(bucket_id, versions.pop(), steps.pop(), float(coefficient), host)
+
+    def _component_device_buffers(self, templates: Mapping[str, Any], group: str) -> tuple[HostBatch | None, dict[str, Any]]:
+        import torch
+
+        if self.weights.device_pool is not None:
+            batch = self.weights.device_pool.allocate(templates, group=group)
+            return batch, dict(batch.tensors)
+        return None, {name: torch.empty(tuple(value.shape), dtype=value.dtype, device=self.device)
+                      for name, value in templates.items()}
+
+    def load_component_update(self, update: ComponentOptimizerUpdate, ctx: TaskContext) -> ComponentOptimizerUpdate:
+        """H2D task: copy CPU inputs; device authoritative states stay in place."""
+        if update.loaded or update.consumed:
+            raise RuntimeError("Component inputs were already loaded or consumed")
+        if update.host_input is not None:
+            update.device_input, update.inputs = self._component_device_buffers(
+                update.host_input.tensors, "component_in")
+            for name, tensor in update.inputs.items():
+                tensor.copy_(update.host_input.tensors[name], non_blocking=True)
+        update.loaded = True
+        ctx.retain(update)
+        return update
+
+    def compute_component_update(self, update: ComponentOptimizerUpdate, ctx: TaskContext) -> ComponentOptimizerUpdate:
+        """Optimizer task: create candidates without changing authoritative state."""
+        import torch
+
+        if not update.loaded or update.computed or update.consumed:
+            raise RuntimeError("Component update requires fresh loaded inputs")
+        templates = {}
+        bucket = self.buckets[update.key]
+        for key in bucket.keys:
+            entry = self.entries[key]
+            template = torch.empty(tuple(entry.backing.shape), dtype=torch.float32, device="meta")
+            templates[f"direction:{key}"] = template
+            templates.update({f"state:{key}:{name}": template for name in entry.optimizer_state})
+            if entry.spec.master_weight_residency == "device":
+                templates[f"backing:{key}"] = entry.backing
+        update.device_output, update.outputs = self._component_device_buffers(templates, "component_out")
+        with torch.no_grad():
+            for key in bucket.keys:
+                entry = self.entries[key]
+                if update.version != entry.version or update.step != entry.optimizer_step + 1:
+                    raise RuntimeError("Component optimizer inputs have a stale version")
+                gradient = (update.inputs[f"gradient:{key}"] if entry.spec.gradient_residency == "cpu"
+                            else entry.gradient)
+                # Apply clipping in FP32; never write it back to BF16 storage.
+                gradient = get_optimizer(entry.spec.optimizer).scale_gradient(gradient, update.coefficient)
+                states = (entry.optimizer_state if entry.spec.optimizer_state_residency == "device"
+                          else {name: update.inputs[f"state:{key}:{name}"] for name in entry.optimizer_state})
+                direction, new_states = get_optimizer(entry.spec.optimizer).update_direction(
+                    gradient, states, entry.spec.optimizer, update.step)
+                update.outputs[f"direction:{key}"].copy_(direction)
+                for name, value in new_states.items():
+                    update.outputs[f"state:{key}:{name}"].copy_(value)
+        update.computed = True
+        ctx.retain(update)
+        return update
+
+    def _validate_component_commit(self, update: ComponentOptimizerUpdate) -> None:
+        if not update.computed or update.consumed:
+            raise RuntimeError("Component commit requires an unconsumed candidate update")
+        for key in self.buckets[update.key].keys:
+            entry = self.entries[key]
+            self._require_owner(entry)
+            if (entry.active_leases or update.version != entry.version
+                    or entry.master_version != entry.version or update.step != entry.optimizer_step + 1
+                    or entry.weight.backing_version != entry.version or entry.weight.pending_version is not None):
+                raise RuntimeError("Component update conflicts with readers or version ordering")
+
+    def commit_component_device(self, update: ComponentOptimizerUpdate, ctx: TaskContext) -> ComponentOptimizerUpdate:
+        """Optimizer task after acceptance/readers: commit only device components.
+
+        Version counters advance later, after these kernels and the required
+        D2H copies have actually completed and CPU components have committed.
+        """
+        import torch
+
+        with self.lock, torch.no_grad():
+            self._validate_component_commit(update)
+            if update.device_committed:
+                raise RuntimeError("Device components were already committed")
+            for key in self.buckets[update.key].keys:
+                entry = self.entries[key]
+                if entry.spec.master_weight_residency == "device":
+                    config = entry.spec.optimizer
+                    get_optimizer(config).apply_master_(entry.master, update.outputs[f"direction:{key}"], config)
+                    update.outputs[f"backing:{key}"].copy_(entry.master)
+                if entry.spec.optimizer_state_residency == "device":
+                    for name, target in entry.optimizer_state.items():
+                        target.copy_(update.outputs[f"state:{key}:{name}"])
+            update.device_committed = True
+        ctx.retain(update)
+        return update
+
+    def copy_component_update(self, update: ComponentOptimizerUpdate, ctx: TaskContext) -> ComponentOptimizerUpdate:
+        """D2H task: copy CPU components and a device-master publication mirror."""
+        if not update.device_committed or update.copied or update.consumed:
+            raise RuntimeError("Component output copy requires a fresh device commit")
+        templates = {}
+        for key in self.buckets[update.key].keys:
+            entry = self.entries[key]
+            name = f"direction:{key}" if entry.spec.master_weight_residency == "cpu" else f"backing:{key}"
+            templates[name] = update.outputs[name]
+            if entry.spec.optimizer_state_residency == "cpu":
+                templates.update({f"state:{key}:{name}": update.outputs[f"state:{key}:{name}"]
+                                  for name in entry.optimizer_state})
+        update.host_output = self.pool.allocate(
+            templates, group="component_out" if self.weights.slots_configured else None)
+        for name, value in templates.items():
+            update.host_output.tensors[name].copy_(value, non_blocking=True)
+        update.copied = True
+        ctx.retain(update)
+        return update
+
+    def apply_component_update(self, update: ComponentOptimizerUpdate) -> int:
+        """CPU task after device/DMA completion: finish the accepted update."""
+        import torch
+
+        with self.lock, torch.no_grad():
+            self._validate_component_commit(update)
+            if not update.copied or update.host_output is None or update.host_output.released:
+                raise RuntimeError("Component commit requires completed host output")
+            bucket = self.buckets[update.key]
+            for key in bucket.keys:
+                entry = self.entries[key]
+                if entry.spec.master_weight_residency == "cpu":
+                    config = entry.spec.optimizer
+                    get_optimizer(config).apply_master_(entry.master, update.host_output.tensors[f"direction:{key}"], config)
+                if entry.spec.optimizer_state_residency == "cpu":
+                    for name, target in entry.optimizer_state.items():
+                        target.copy_(update.host_output.tensors[f"state:{key}:{name}"])
+                entry.master_version = update.version + 1
+                entry.optimizer_step = update.step
+                if bucket.gradient_residency != "cpu":
+                    value = (entry.master if entry.spec.master_weight_residency == "cpu"
+                             else update.host_output.tensors[f"backing:{key}"])
+                    self.weights.prepare_publication(key, value, update.version + 1)
+            if bucket.gradient_residency == "cpu" and bucket.master_weight_residency == "device":
+                if bucket.id in self._cpu_publication_mirrors:
+                    raise RuntimeError("A CPU publication mirror is already pending")
+                # Shared backing must wait for every local rank's reader fence.
+                self._cpu_publication_mirrors[bucket.id] = update.version + 1, update.host_output
+                update.host_output = None
+            for name in ("host_input", "device_input", "device_output", "host_output"):
+                batch = getattr(update, name)
+                if batch is not None:
+                    batch.release()
+                    setattr(update, name, None)
+            update.inputs.clear()
+            update.outputs.clear()
+            update.consumed = True
+            return update.version + 1
+
+    def stage_optimizer(self, key: str) -> OptimizerStaging:
+        """CPU task: stage owner states only, never authoritative master weights."""
+        with self.lock:
+            entry = self.entries[key]
+            self._require_owner(entry)
+            self._require_cpu_components(entry)
+            if entry.master_version != entry.version:
+                raise RuntimeError("Finish weight publication before staging another optimizer step")
+            return OptimizerStaging(
+                key, entry.version, entry.optimizer_step + 1,
+                self.pool.allocate(entry.optimizer_state, copy=True),
+            )
+
+    def load_optimizer(self, staging: OptimizerStaging, ctx: TaskContext) -> DeviceOptimizerState:
+        if staging.host.released:
+            raise RuntimeError("Optimizer staging has already been released")
+        states = {
+            name: tensor.to(self.device, non_blocking=True, copy=True)
+            for name, tensor in staging.host.tensors.items()
+        }
+        result = DeviceOptimizerState(staging.key, staging.version, staging.step, states)
+        ctx.retain(staging, result)
+        return result
+
+    def compute_update(self, key: str, loaded: DeviceOptimizerState, ctx: TaskContext) -> DeviceUpdate:
+        entry = self.entries[key]
+        self._require_owner(entry)
+        if loaded.key != key or loaded.version != entry.version:
+            raise RuntimeError("Optimizer state does not match parameter/version")
+        direction, states = get_optimizer(entry.spec.optimizer).update_direction(
+            entry.gradient, loaded.states, entry.spec.optimizer, loaded.step)
+        result = DeviceUpdate(key, loaded.version, loaded.step, direction, states)
+        ctx.retain(loaded, result, entry.gradient)
+        return result
+
+    def copy_update_to_cpu(self, update: DeviceUpdate, ctx: TaskContext) -> HostUpdate:
+        """D2H task. Returned host buffers must not be read until event completion."""
+        templates = {"direction": update.direction, **{f"state:{k}": v for k, v in update.states.items()}}
+        host = self.pool.allocate(templates)
+        for key, tensor in templates.items():
+            host.tensors[key].copy_(tensor, non_blocking=True)
+        result = HostUpdate(update.key, update.version, update.step, host)
+        ctx.retain(update, result)
+        return result
+
+    def apply_update(self, update: HostUpdate, *, commit: bool = True) -> int:
+        """CPU task after D2H and global finite/clip decision. Commits once.
+
+        Clip reduced gradients before compute_update. ``commit=False`` discards
+        the tentative update without changing optimizer or parameter versions.
+        """
+        import torch
+
+        with self.lock, torch.no_grad():
+            if update.consumed or update.host.released:
+                raise RuntimeError("Update has already been consumed")
+            entry = self.entries[update.key]
+            self._require_owner(entry)
+            if entry.active_leases:
+                raise RuntimeError("Cannot update a parameter while old-version leases are active")
+            if (update.version != entry.version or update.step != entry.optimizer_step + 1
+                    or entry.master_version != entry.version or entry.weight.backing_version != entry.version
+                    or entry.weight.pending_version is not None):
+                raise RuntimeError("Stale or out-of-order optimizer update")
+            if commit:
+                config = entry.spec.optimizer
+                get_optimizer(config).apply_master_(entry.master, update.host.tensors["direction"], config)
+                for name, state in entry.optimizer_state.items():
+                    state.copy_(update.host.tensors[f"state:{name}"])
+                entry.optimizer_step = update.step
+                entry.master_version = update.version + 1
+                self.weights.prepare_publication(update.key, entry.master, entry.master_version)
+            update.consumed = True
+            update.host.release()
+            return entry.master_version if commit else entry.version
+
+    def stage_optimizer_bucket(self, bucket_id: str) -> OptimizerStaging:
+        """Stage owner state into a reusable flat packet, preserving unit shapes."""
+        import torch
+
+        with self.lock:
+            bucket = self.buckets[bucket_id]
+            entries = [self.entries[key] for key in bucket.keys]
+            for entry in entries:
+                self._require_owner(entry)
+                self._require_cpu_components(entry)
+                if entry.master_version != entry.version or entry.weight.pending_version is not None:
+                    raise RuntimeError("Finish publication before staging another bucket update")
+            versions = {entry.version for entry in entries}
+            steps = {entry.optimizer_step for entry in entries}
+            if len(versions) != 1 or len(steps) != 1:
+                raise RuntimeError("Bucket members must have matching versions and optimizer steps")
+            names = sorted(set().union(*(entry.optimizer_state for entry in entries)))
+            # Optimizer state remains FP32 even if gradient storage is BF16.
+            template = torch.empty(bucket.numel, dtype=torch.float32, device="meta")
+            host = self.pool.allocate({name: template for name in names},
+                                      group="optimizer_in" if self.weights.slots_configured else None)
+            for tensor in host.tensors.values():
+                tensor.zero_()
+            for region in bucket.regions:
+                for name, state in self.entries[region.key].optimizer_state.items():
+                    host.tensors[name].narrow(0, region.offset_elements, region.numel).view(region.shape).copy_(state)
+            return OptimizerStaging(bucket_id, next(iter(versions)), next(iter(steps)) + 1, host)
+
+    def load_optimizer_bucket(self, staging: OptimizerStaging, ctx: TaskContext) -> DeviceOptimizerState:
+        if staging.host.released:
+            raise RuntimeError("Optimizer staging has already been released")
+        buffers = None
+        if self.weights.device_pool is not None:
+            buffers = self.weights.device_pool.allocate(staging.host.tensors, group="optimizer_in")
+            states = dict(buffers.tensors)
+            for name, tensor in states.items():
+                tensor.copy_(staging.host.tensors[name], non_blocking=True)
+        else:
+            states = {name: tensor.to(self.device, non_blocking=True, copy=True)
+                      for name, tensor in staging.host.tensors.items()}
+        result = DeviceOptimizerState(staging.key, staging.version, staging.step, states, buffers)
+        ctx.retain(staging, result)
+        return result
+
+    def compute_bucket_update(
+        self, bucket_id: str, loaded: DeviceOptimizerState, ctx: TaskContext, *, coefficient: Any = 1.0,
+    ) -> DeviceUpdate:
+        import torch
+
+        bucket = self.buckets[bucket_id]
+        if loaded.key != bucket_id:
+            raise RuntimeError("Optimizer state belongs to another bucket")
+        template = torch.empty(bucket.numel, dtype=torch.float32, device="meta")
+        templates = {"direction": template, **{f"state:{name}": template for name in loaded.states}}
+        buffers = None
+        if self.weights.device_pool is not None:
+            buffers = self.weights.device_pool.allocate(templates, group="optimizer_out")
+            tensors = buffers.tensors
+        else:
+            tensors = {name: torch.empty_like(template, device=self.device) for name in templates}
+        states = {name: tensors[f"state:{name}"] for name in loaded.states}
+        # Unused fields in heterogeneous state-schema packets are deterministic.
+        for tensor in states.values():
+            tensor.zero_()
+        for region in bucket.regions:
+            entry = self.entries[region.key]
+            self._require_owner(entry)
+            if loaded.version != entry.version or loaded.step != entry.optimizer_step + 1:
+                raise RuntimeError("Optimizer state does not match parameter/version")
+            inputs = {name: loaded.states[name].narrow(0, region.offset_elements, region.numel).view(region.shape)
+                      for name in entry.optimizer_state}
+            # Every optimizer sees the original complete optimization unit.
+            gradient = get_optimizer(entry.spec.optimizer).scale_gradient(entry.gradient, coefficient)
+            direction, new_states = get_optimizer(entry.spec.optimizer).update_direction(
+                gradient, inputs, entry.spec.optimizer, loaded.step)
+            tensors["direction"].narrow(0, region.offset_elements, region.numel).view(region.shape).copy_(direction)
+            for name, value in new_states.items():
+                states[name].narrow(0, region.offset_elements, region.numel).view(region.shape).copy_(value)
+        result = DeviceUpdate(bucket_id, loaded.version, loaded.step, tensors["direction"], states, buffers)
+        ctx.retain(loaded, result, template)
+        return result
+
+    def copy_bucket_update_to_cpu(self, update: DeviceUpdate, ctx: TaskContext) -> HostUpdate:
+        templates = {"direction": update.direction, **{f"state:{name}": tensor for name, tensor in update.states.items()}}
+        host = self.pool.allocate(templates, group="optimizer_out" if self.weights.slots_configured else None)
+        for name, tensor in templates.items():
+            host.tensors[name].copy_(tensor, non_blocking=True)
+        result = HostUpdate(update.key, update.version, update.step, host)
+        ctx.retain(update, result)
+        return result
+
+    def release_bucket_update(self, update: DeviceUpdate, loaded: DeviceOptimizerState) -> None:
+        """CPU retirement after the optimizer and its output DMA have completed."""
+        update.release()
+        loaded.release()
+
+    def apply_bucket_update(self, update: HostUpdate, *, commit: bool = True) -> int:
+        import torch
+
+        with self.lock, torch.no_grad():
+            if update.consumed or update.host.released:
+                raise RuntimeError("Bucket update has already been consumed")
+            bucket = self.buckets[update.key]
+            for key in bucket.keys:
+                entry = self.entries[key]
+                self._require_owner(entry)
+                if (entry.active_leases or update.version != entry.version
+                        or update.step != entry.optimizer_step + 1 or entry.master_version != entry.version
+                        or entry.weight.backing_version != entry.version or entry.weight.pending_version is not None):
+                    raise RuntimeError("Bucket update conflicts with readers or version ordering")
+            if commit:
+                for region in bucket.regions:
+                    entry = self.entries[region.key]
+                    config = entry.spec.optimizer
+                    direction = update.host.tensors["direction"].narrow(0, region.offset_elements, region.numel).view(region.shape)
+                    get_optimizer(config).apply_master_(entry.master, direction, config)
+                    for name, state in entry.optimizer_state.items():
+                        state.copy_(update.host.tensors[f"state:{name}"].narrow(
+                            0, region.offset_elements, region.numel).view(region.shape))
+                    entry.optimizer_step = update.step
+                    entry.master_version = update.version + 1
+                    self.weights.prepare_publication(region.key, entry.master, entry.master_version)
+            update.host.release()
+            update.consumed = True
+            return update.version + int(commit)

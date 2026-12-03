@@ -16,7 +16,7 @@ import math
 from dataclasses import dataclass, field
 from typing import Callable, Mapping, Sequence
 
-from ..schedule_contracts import PipelineScheduleView
+from ..pipeline.schedule_contracts import PipelineScheduleView
 
 from .profiles import (
     BandwidthProfile, InfeasiblePlacementError, InvocationProfile, ParameterProfile,

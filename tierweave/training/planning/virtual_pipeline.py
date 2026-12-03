@@ -16,7 +16,7 @@ from typing import Callable, Mapping, Sequence
 
 from ...core.communication import ParallelLayout, as_parallel_topology
 from ...core.pipeline_layout import PipelineLayout
-from ..schedule_contracts import VirtualPipelineScheduleView
+from ..pipeline.schedule_contracts import VirtualPipelineScheduleView
 from .profiles import (
     BandwidthProfile, InfeasiblePlacementError, InvocationProfile, ParameterProfile,
     _nonnegative_integer,

@@ -13,7 +13,7 @@ def _hierarchy_worker(rank, world_size, rendezvous):
     import torch.distributed as dist
 
     from tierweave.core import Lane, MemoryDomain, ParallelMesh, ResourceTopology, TaskContext
-    from tierweave.training.layout import ParameterLayoutSpec
+    from tierweave.training.state.layout import ParameterLayoutSpec
     from tierweave.training.planning.buckets import plan_bucket_layout
     from tierweave.runtime import Communicator, ProcessGroups, Residency
     from tierweave.training import OptimizerConfig, ParameterSpec, ParameterStore
@@ -110,7 +110,7 @@ class SharedGradientEpochTests(unittest.TestCase):
 
         from tierweave.core import GroupSpec, TaskContext
         from tierweave.training import ParameterSpec, ParameterStore
-        from tierweave.training.layout import ParameterLayoutSpec
+        from tierweave.training.state.layout import ParameterLayoutSpec
         from tierweave.training.planning import plan_bucket_layout
 
         self.torch = torch

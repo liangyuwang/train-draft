@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from tierweave.core import Lane, Task, TaskContext, TaskGraph
-from tierweave.training.layout import BucketLayout
+from tierweave.training.state.layout import BucketLayout
 from tierweave.core.storage import ParameterRegion
 from tierweave.runtime import Residency
 from tierweave.training import UpdateGraphBuilder
@@ -147,7 +147,7 @@ class UpdateGraphTests(unittest.TestCase):
             self.assertIs(device, store.device)
             return "fp32-summary"
 
-        with patch("tierweave.training.updates.squared_norm_statistics", calculate):
+        with patch('tierweave.training.compilation.updates.squared_norm_statistics', calculate):
             result = self.builder(store, config=settings(clipping=1.0), communicator=communicator).build(
                 graph, begin_id="begin", last_backward=backward, reader_releases=releases)
         self.assertEqual(set(result.local_statistics_ids), {"right"})

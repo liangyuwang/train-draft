@@ -1,0 +1,599 @@
+"""ParameterStore construction, arena ownership and weight-transfer delegation.
+
+Navigation: records.py defines entries/transfer packets; gradients.py handles
+accumulation; optimizer_updates.py manages candidate updates; publication.py
+commits visible weights; snapshots.py implements drained state export/restore.
+Private implementation fragments share this one store and lock, own no state
+and do not initialize a separate lifecycle. WeightStore remains responsible
+for compute-weight copies, transfer leases and published versions.
+"""
+from __future__ import annotations
+
+from dataclasses import asdict, replace
+import traceback
+import warnings
+from typing import Any, Iterable, Mapping, Sequence
+
+from ...core import TaskContext
+from ..optimizers.contracts import OptimizerPlan
+from .layout import BucketLayout, BucketLayoutPlan, ParameterRegion, PersistentBufferSpec
+from ...runtime.memory import HostBatch, PinnedPool
+from ...runtime.profiling import profile_lock
+from ...runtime.host_memory import PosixSharedMemoryBackend, SharedArena, SharedMemoryBackend
+from ...runtime.weights import (
+    DEFAULT_MAX_PINNED_BYTES, Residency, WeightEntry, WeightLease, WeightStaging, WeightStore,
+)
+from .buffers import TEMPORARY_DEVICE_SLOT_GROUPS, buffer_slot_bytes, buffer_slot_layouts
+from ..optimizers import get_optimizer
+
+# Keep record aliases available to existing state.store callers; the private
+# lifecycle implementations import their records directly from records.py.
+from .records import (
+    ParameterSpec, ParameterEntry, OptimizerStaging, DeviceOptimizerState,
+    DeviceUpdate, HostUpdate, GradientTransfer, CpuOptimizerUpdate, ComponentOptimizerUpdate,
+)
+from .gradients import _GradientLifecycle
+from .optimizer_updates import _OptimizerUpdates
+from .publication import _PublicationLifecycle
+from .snapshots import _StateSnapshots, _tensor_fingerprint
+
+
+class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _PublicationLifecycle, _StateSnapshots):
+    """One rank's training state, with weights delegated to WeightStore.
+
+    Owner ranks are global ranks. Every replica must register the same initial
+    value or explicitly synchronize before training. Only owners allocate FP32
+    master parameters and optimizer state on their independently declared
+    CPU/device placements. CPU gradients use FP32 storage; device gradients
+    may use FP32 or BF16 storage with FP32 arithmetic in accumulation kernels.
+    Backward gradients are transient inputs to that accumulation buffer.
+    """
+
+    def __init__(self, device: Any = "cuda", rank: int = 0, max_pinned_bytes: int = DEFAULT_MAX_PINNED_BYTES) -> None:
+        self.weights = WeightStore(device=device, rank=rank, max_pinned_bytes=max_pinned_bytes)
+        self.entries: dict[str, ParameterEntry] = {}
+        self.layout_plan: BucketLayoutPlan | None = None
+        self.buckets: dict[str, BucketLayout] = {}
+        self.bucket_order: tuple[str, ...] = ()
+        self.arenas: dict[str, Any] = {}
+        self._bucket_backings: dict[str, Any] = {}
+        self._bucket_gradients: dict[str, Any] = {}
+        self._bucket_residents: dict[str, Any] = {}
+        self._publication_buffers: dict[str, HostBatch] = {}
+        self._slot_signature: Any = None
+        self._host_arenas: dict[str, SharedArena] = {}
+        self._gradient_arenas: dict[str, SharedArena] = {}
+        self._gradient_version = -1
+        self._communicator: Any = None
+        self._cpu_publication_mirrors: dict[str, tuple[int, HostBatch]] = {}
+        self._bf16_gradient_warning_emitted = False
+
+    def _warn_bf16_gradients(self, keys: Iterable[str]) -> None:
+        """Warn once during allocation setup, including callers without a policy."""
+        keys = tuple(sorted(set(keys)))
+        if not keys or self._bf16_gradient_warning_emitted:
+            return
+        shown = ", ".join(keys[:8])
+        if len(keys) > 8:
+            shown += f", ... ({len(keys)} parameters)"
+        warnings.warn(
+            f"BF16 gradient storage for {shown}: each FP32 addition rounds back to BF16. "
+            "Small contributions can be lost and later FP32 conversion cannot recover them; "
+            "validate convergence for the target training configuration. "
+            "Device gradient collectives also use the declared BF16 buffer dtype, not guaranteed FP32 arithmetic.",
+            RuntimeWarning, stacklevel=3,
+        )
+        self._bf16_gradient_warning_emitted = True
+
+    @classmethod
+    def from_plan(
+        cls, plan: BucketLayoutPlan, parameter_specs: Mapping[str, ParameterSpec],
+        initial_values: Mapping[str, Any], *, device: Any = "cuda", rank: int = 0,
+        max_pinned_bytes: int = DEFAULT_MAX_PINNED_BYTES,
+        communicator: Any = None,
+        shared_memory_backends: Mapping[str, SharedMemoryBackend] | None = None,
+    ) -> ParameterStore:
+        """Allocate final arenas once; the plan is authoritative for ownership.
+
+        Initial FP32 masters are copied from the original CPU values, never
+        reconstructed from rounded compute backing. Nonlocal values are ignored.
+        The built-in POSIX provider supports single-host memory domains. Other
+        domains require an explicitly supplied backend implementing coherent,
+        locally CPU-addressable shared storage; no remote allocator is inferred.
+        Planned shared targets choose initialization/first-touch responsibility.
+        Strict locality labels require provider admission, including private CPU
+        backing/master/state; unlabelled private allocations retain torch.empty.
+        """
+        import torch
+
+        if not isinstance(plan, BucketLayoutPlan):
+            raise TypeError("plan must be a BucketLayoutPlan")
+        store = cls(device=device, rank=rank, max_pinned_bytes=max_pinned_bytes)
+        store._communicator = communicator
+        replicated_optimizers = any(len(bucket.owner_ranks) > 1 for bucket in plan.buckets)
+        if replicated_optimizers and communicator is None:
+            raise ValueError("Replicated optimizer state requires communicator= on every world rank")
+        cpu_buckets = tuple(bucket for bucket in plan.buckets if bucket.gradient_residency == "cpu")
+        explicit_placement = plan.topology is not None and any(
+            buffer.location == "cpu" and any(
+                plan.topology.cpu_locality(buffer.cpu_location(member)) is not None for member in buffer.ranks
+            ) for buffer in plan.buffers
+        )
+        cpu_setup = bool(cpu_buckets) or explicit_placement or replicated_optimizers
+        if cpu_setup and communicator is not None:
+            communicator.groups.configure_cpu(plan.cpu_communication_plan())
+        if cpu_buckets and communicator is None and any(
+                len(group.ranks) > 1 for group in plan.groups
+                if group.name in {bucket.group for bucket in cpu_buckets}):
+            raise ValueError("Distributed CPU gradients require communicator= during from_plan setup on all ranks")
+        local_buffers = tuple(plan.buffers_for_rank(rank))
+        local_keys = {region.key for buffer in local_buffers if buffer.kind == "backing"
+                      for region in buffer.regions}
+        specs: dict[str, ParameterSpec] = {}
+        backend: SharedMemoryBackend | None = None
+        domain = None
+        allocations: dict[str, tuple[int, str | None, bool]] = {}
+
+        def finish_setup(failure: Exception | None, phase: str) -> None:
+            try:
+                if cpu_setup and communicator is not None:
+                    errors = communicator.groups.exchange_cpu_metadata(
+                        None if failure is None else f"{type(failure).__name__}: {failure}")
+                    if any(error is not None for error in errors):
+                        raise ValueError(f"CPU storage {phase} rejected: {errors}") from failure
+                elif failure is not None:
+                    raise failure
+            except BaseException:
+                if failure is not None:
+                    # Failed initializer frames may retain views into mmap arenas.
+                    # Clear those locals before closing the store's mappings.
+                    traceback.clear_frames(failure.__traceback__)
+                store.close()
+                raise
+
+        failure = None
+        try:
+            providers: dict[str, SharedMemoryBackend] = {"posix": PosixSharedMemoryBackend()}
+            if shared_memory_backends is not None:
+                if not isinstance(shared_memory_backends, Mapping):
+                    raise TypeError("shared_memory_backends must map backend identifiers to implementations")
+                for name, provider in shared_memory_backends.items():
+                    if not isinstance(name, str) or not name:
+                        raise ValueError("Shared-memory backend identifiers must be nonempty strings")
+                    if name == "posix":
+                        raise ValueError("The built-in posix shared-memory backend cannot be overridden")
+                    if not all(callable(getattr(provider, method, None)) for method in ("validate", "create")):
+                        raise TypeError("Shared-memory backends must implement validate() and create()")
+                    providers[name] = provider
+            for buffer in local_buffers:
+                if buffer.location != "cpu":
+                    continue
+                target = buffer.cpu_location(rank)
+                locality = None if plan.topology is None else plan.topology.cpu_locality(target)
+                bucket = plan.bucket_for_parameter(buffer.regions[0].key)
+                shared = bucket.gradient_residency == "cpu" and buffer.kind in {"gradient", "backing"}
+                if not shared and locality is None:
+                    continue
+                if plan.topology is None:
+                    raise ValueError("CPU shared/placed storage requires declared memory domains")
+                if backend is None:
+                    domain = plan.topology.cpu_domain(rank)
+                    backend = providers.get(domain.backend)
+                    if backend is None:
+                        raise ValueError(f"No shared-memory backend registered for {domain.backend!r}")
+                    backend.validate(domain, plan.topology.rank_hosts)
+                members = plan.hierarchy(bucket.id).local_group(rank).ranks if shared else (rank,)
+                validate_allocation = getattr(backend, "validate_allocation", None)
+                placed = callable(validate_allocation)
+                if placed:
+                    validate_allocation(domain, plan.topology.rank_hosts, ranks=members,
+                                        allocation_rank=target, locality=locality)
+                elif target != members[0] or locality is not None:
+                    raise ValueError("Shared-memory backend must implement validate_allocation() for CPU placement")
+                allocations[buffer.id] = target, locality, placed
+            if communicator is not None and communicator.groups.rank != rank:
+                raise ValueError("Store rank differs from its communicator")
+            mesh = None if communicator is None else getattr(communicator.groups, "mesh", None)
+            if mesh is not None and plan.topology is not None:
+                mesh_hosts = mesh.rank_hosts
+                if any(mesh_hosts[member] != host for member, host in plan.topology.rank_hosts.items()
+                       if member in mesh_hosts):
+                    raise ValueError("Physical host metadata differs between storage and communicator")
+            if local_keys - parameter_specs.keys() or local_keys - initial_values.keys():
+                raise ValueError("Every local planned parameter needs a specification and initial value")
+            declared_parameters = {parameter.key: parameter for parameter in plan.parameters}
+            for key in local_keys:
+                spec, initial = parameter_specs[key], initial_values[key]
+                bucket = plan.bucket_for_parameter(key)
+                _, region = plan.region(key, "backing")
+                if not isinstance(spec, ParameterSpec) or spec.key != key:
+                    raise ValueError("Parameter specification identity differs from its map key")
+                if (not isinstance(initial, torch.Tensor) or initial.device.type != "cpu"
+                        or not initial.is_floating_point() or tuple(initial.shape) != region.shape):
+                    raise ValueError(f"Initial value must be a matching floating CPU tensor: {key}")
+                if (spec.dtype != bucket.dtype or spec.residency.value != bucket.residency
+                        or spec.gradient_residency != bucket.gradient_residency
+                        or spec.master_weight_residency != bucket.master_weight_residency
+                        or spec.optimizer_state_residency != bucket.optimizer_state_residency
+                        or spec.grad_storage_dtype != bucket.grad_storage_dtype):
+                    raise ValueError(f"Parameter dtype/residency differs from the layout: {key}")
+                optimizer_plan = store._optimizer_plan(spec, tuple(initial.shape))
+                expected_states = set(optimizer_plan.state_names)
+                declared = declared_parameters[key]
+                if set(declared.state_names) != expected_states:
+                    raise ValueError(f"Optimizer state schema differs from the layout: {key}")
+                specs[key] = replace(spec, owner_rank=bucket.owner_for(rank))
+            # Keep warning-as-error failures inside the collective setup error
+            # exchange before any rank starts allocating shared storage.
+            store._warn_bf16_gradients(key for key, spec in specs.items()
+                                       if spec.grad_storage_dtype == "bfloat16")
+        except Exception as error:
+            failure = error
+        finish_setup(failure, "setup")
+
+        if replicated_optimizers:
+            # Distinct optimizer owners must start from the same complete
+            # parameters and algorithm. Exchange fingerprints, not model data.
+            records, failure = {}, None
+            try:
+                records = {
+                    key: (_tensor_fingerprint(initial_values[key]), asdict(spec.optimizer),
+                          store._optimizer_plan(spec, tuple(initial_values[key].shape)).signature)
+                    for key, spec in specs.items()
+                    if plan.bucket_for_parameter(key).optimizer_owners
+                }
+            except Exception as error:
+                failure = error
+            finish_setup(failure, "optimizer replica initialization")
+            packets = communicator.groups.exchange_cpu_metadata((rank, records))
+            try:
+                by_rank = dict(packets)
+                replica_groups = {group.name: group for group in plan.groups}
+                for bucket in plan.buckets:
+                    if not bucket.optimizer_owners:
+                        continue
+                    for key in bucket.keys:
+                        values = [by_rank[member][key] for member in replica_groups[bucket.group].ranks]
+                        if any(value != values[0] for value in values[1:]):
+                            raise ValueError(f"Optimizer replicas disagree on initial values or recipe for {key}")
+            except BaseException:
+                store.close()
+                raise
+
+        def allocate(buffer: PersistentBufferSpec) -> None:
+            bucket = plan.bucket_for_parameter(buffer.regions[0].key)
+            shared = bucket.gradient_residency == "cpu" and buffer.kind in {"gradient", "backing"}
+            where = store.device if buffer.location == "device" else "cpu"
+            if buffer.id in allocations:
+                assert backend is not None and domain is not None
+                target, locality, placed = allocations[buffer.id]
+                owner = plan.hierarchy(bucket.id).local_group(rank).ranks[0] if shared else rank
+                handle = (communicator.groups.cpu_local(bucket.cpu_route_for(rank))[1]
+                          if shared and communicator is not None else None)
+                placement = {"allocation_rank": target, "locality": locality} if placed else {}
+                arena = backend.create(buffer.numel, buffer.dtype, domain=domain, rank=rank,
+                                       owner=owner, group=handle, **placement)
+                store._host_arenas[buffer.id] = arena
+                store.arenas[buffer.id] = arena.tensor
+                if shared and buffer.kind == "gradient":
+                    for region in buffer.regions:
+                        store._gradient_arenas[region.key] = arena
+            else:
+                store.arenas[buffer.id] = torch.empty(buffer.numel, dtype=getattr(torch, buffer.dtype), device=where)
+            if buffer.kind in {"gradient", "state"} and not shared:
+                store.arenas[buffer.id].zero_()
+
+        def initialize() -> None:
+            def view(key: str, kind: str, state_name: str | None = None) -> Any:
+                buffer, region = plan.region(key, kind, state_name)
+                return store.arenas[buffer.id].narrow(0, region.offset_elements, region.numel).view(region.shape)
+
+            for key in (key for key in plan.parameter_order if key in local_keys):
+                spec, initial = specs[key], initial_values[key]
+                backing = view(key, "backing")
+                if spec.gradient_residency != "cpu" or plan.region(key, "backing")[0].cpu_location(rank) == rank:
+                    backing.copy_(initial)
+                resident = view(key, "resident") if spec.residency is Residency.RESIDENT else None
+                if resident is not None and spec.gradient_residency != "cpu":
+                    resident.copy_(backing)
+                weight = WeightEntry(spec.weight_spec(), backing, gpu_weight=resident)
+                master, states = None, {}
+                if spec.owner_rank == rank:
+                    master = view(key, "master")
+                    master.copy_(initial)
+                    names = get_optimizer(spec.optimizer).plan(tuple(initial.shape), spec.optimizer).state_names
+                    states = {name: view(key, "state", name) for name in names}
+                    get_optimizer(spec.optimizer).initialize_state_(master, states, spec.optimizer)
+                store.weights.entries[key] = weight
+                store.entries[key] = ParameterEntry(spec, weight, view(key, "gradient"), master, states)
+            for bucket in plan.buckets:
+                if not set(bucket.keys).issubset(local_keys):
+                    continue
+                store.buckets[bucket.id] = bucket
+                for kind, target in (("backing", store._bucket_backings),
+                                     ("gradient", store._bucket_gradients),
+                                     ("resident", store._bucket_residents)):
+                    if kind == "resident" and bucket.residency != Residency.RESIDENT.value:
+                        continue
+                    buffer, first = plan.region(bucket.keys[0], kind)
+                    for relative in bucket.regions:
+                        other_buffer, absolute = plan.region(relative.key, kind)
+                        if other_buffer.id != buffer.id or absolute.offset_elements != first.offset_elements + relative.offset_elements:
+                            raise ValueError("Bucket parameters must occupy one contiguous arena range")
+                    target[bucket.id] = store.arenas[buffer.id].narrow(0, first.offset_elements, bucket.numel)
+
+        def refresh_residents() -> None:
+            for bucket in store.buckets.values():
+                if bucket.gradient_residency == "cpu" and bucket.residency == Residency.RESIDENT.value:
+                    store._bucket_residents[bucket.id].copy_(store._bucket_backings[bucket.id])
+
+        with torch.no_grad():
+            # All ranks follow the same certified buffer order. A subgroup or
+            # private allocation failure cannot strand a later overlapping group.
+            for buffer in plan.buffers if cpu_setup and communicator is not None else local_buffers:
+                failure = None
+                try:
+                    if rank in buffer.ranks:
+                        allocate(buffer)
+                except Exception as error:
+                    failure = error
+                finish_setup(failure, f"allocation {buffer.id}")
+            for phase, action in (("initialization", initialize), ("resident refresh", refresh_residents)):
+                failure = None
+                try:
+                    action()
+                except Exception as error:
+                    failure = error
+                # The initialization exchange also fences all shared backing
+                # writes before any rank refreshes resident device weights.
+                finish_setup(failure, phase)
+                if phase == "initialization" and replicated_optimizers:
+                    records, failure = {}, None
+                    try:
+                        records = {
+                            key: (_tensor_fingerprint(entry.master), tuple(
+                                (name, _tensor_fingerprint(value))
+                                for name, value in sorted(entry.optimizer_state.items())))
+                            for key, entry in store.entries.items()
+                            if entry.master is not None and plan.bucket_for_parameter(key).optimizer_owners
+                        }
+                    except Exception as error:
+                        failure = error
+                    finish_setup(failure, "initialized optimizer state")
+                    packets = communicator.groups.exchange_cpu_metadata(records)
+                    try:
+                        for bucket in plan.buckets:
+                            if not bucket.optimizer_owners:
+                                continue
+                            for key in bucket.keys:
+                                states = [packets[owner][key] for owner in bucket.owner_ranks]
+                                if any(value != states[0] for value in states[1:]):
+                                    raise ValueError(f"Initialized optimizer state replicas disagree for {key}")
+                    except BaseException:
+                        store.close()
+                        raise
+        store.layout_plan = plan
+        store.bucket_order = tuple(store.buckets)
+        return store
+
+    @property
+    def device(self) -> Any:
+        return self.weights.device
+
+    @property
+    def rank(self) -> int:
+        return self.weights.rank
+
+    @property
+    def pool(self) -> PinnedPool:
+        return self.weights.pool
+
+    @property
+    def lock(self) -> Any:
+        # One lock protects both training mutations and weight publication.
+        return self.weights.lock
+
+    def register(self, spec: ParameterSpec, initial: Any) -> ParameterEntry:
+        import torch
+
+        with self.lock, torch.no_grad():
+            if self.layout_plan is not None or self._slot_signature is not None:
+                raise RuntimeError("Registration is closed after layout or slot configuration")
+            if not isinstance(spec, ParameterSpec):
+                raise TypeError("spec must be a ParameterSpec")
+            if spec.key in self.entries or spec.key in self.weights.entries:
+                raise ValueError(f"Duplicate parameter identity: {spec.key}")
+            if not isinstance(initial, torch.Tensor) or initial.device.type != "cpu" or not initial.is_floating_point():
+                raise ValueError("Register floating CPU tensors before GPU execution starts")
+            if initial.numel() == 0:
+                raise ValueError("Empty parameters are unsupported")
+            self._optimizer_plan(spec, tuple(initial.shape))
+            if spec.grad_storage_dtype == "bfloat16":
+                self._warn_bf16_gradients((spec.key,))
+            master_device = self.device if spec.master_weight_residency == "device" else "cpu"
+            state_device = self.device if spec.optimizer_state_residency == "device" else "cpu"
+            master = (initial.detach().to(device=master_device, dtype=torch.float32, copy=True)
+                      if self.rank == spec.owner_rank else None)
+            gradient = torch.zeros(initial.shape, dtype=getattr(torch, spec.grad_storage_dtype),
+                                   device="cpu" if spec.gradient_residency == "cpu" else self.device)
+            optimizer_state = (get_optimizer(spec.optimizer).initial_state(master, spec.optimizer, device=state_device)
+                               if master is not None else {})
+            # Allocate training tensors before publishing the weight entry, so
+            # a failed allocation cannot leave a half-registered parameter.
+            weight = self.weights.register(spec.weight_spec(), initial)
+            entry = ParameterEntry(spec, weight, gradient, master, optimizer_state)
+            self.entries[spec.key] = entry
+            region = ParameterRegion(spec.key, 0, initial.numel(), tuple(initial.shape))
+            self.buckets[spec.key] = BucketLayout(
+                id=spec.key, keys=(spec.key,), group=f"local/{self.rank}", stage=0,
+                owner_rank=spec.owner_rank, dtype=spec.dtype, residency=spec.residency.value,
+                numel=initial.numel(), regions=(region,),
+                gradient_residency=spec.gradient_residency,
+                master_weight_residency=spec.master_weight_residency,
+                optimizer_state_residency=spec.optimizer_state_residency,
+                grad_storage_dtype=spec.grad_storage_dtype,
+            )
+            self._bucket_backings[spec.key] = weight.backing.view(-1)
+            self._bucket_gradients[spec.key] = gradient.view(-1)
+            if weight.gpu_weight is not None:
+                self._bucket_residents[spec.key] = weight.gpu_weight.view(-1)
+            self.bucket_order = tuple(self.buckets)
+            return entry
+
+    def bind_bucket_groups(self, parameter_groups: Mapping[str, str]) -> None:
+        """Bind legacy singleton buckets; planned groups cannot be changed."""
+        with self.lock:
+            for bucket_id, bucket in tuple(self.buckets.items()):
+                groups = {parameter_groups[key] for key in bucket.keys if key in parameter_groups}
+                if not groups:
+                    continue
+                if len(groups) != 1:
+                    raise ValueError("A bucket cannot span different replica groups")
+                group = next(iter(groups))
+                if self.layout_plan is not None and group != bucket.group:
+                    raise ValueError("Runtime replica group differs from the planned bucket")
+                if self.layout_plan is None:
+                    self.buckets[bucket_id] = replace(bucket, group=group)
+
+    def bucket_gradient(self, bucket_id: str) -> Any:
+        """Return the persistent flat gradient view; never pack a temporary."""
+        return self._bucket_gradients[bucket_id]
+
+    def bucket_backing(self, bucket_id: str) -> Any:
+        return self._bucket_backings[bucket_id]
+
+    def close(self) -> None:
+        """Release host mappings after the executor and every reader are drained.
+
+        External tensor views must also be retired. The backing files were
+        already unlinked during initialization; closing releases local mappings
+        and file descriptors, and performs no collective or device synchronize.
+        """
+        with self.lock:
+            self.weights.require_drained()
+            self.entries.clear()
+            self.weights.entries.clear()
+            self._bucket_backings.clear()
+            self._bucket_gradients.clear()
+            self._bucket_residents.clear()
+            self._gradient_arenas.clear()
+            self.arenas.clear()
+            for arena in self._host_arenas.values():
+                arena.close()
+            self._host_arenas.clear()
+
+    def _slot_layouts(
+        self, prefetch_depth: int, optimizer_window: int,
+        invocation_keys: Sequence[Sequence[str]], *, retained_keys: Sequence[str] = (),
+        grad_transfer_window: int = 2,
+    ) -> tuple[dict[str, tuple[dict[str, int], int]], dict[str, tuple[dict[str, int], int]]]:
+        parameters = {
+            key: (entry.backing.numel(), entry.spec.dtype, entry.spec.residency.value,
+                  tuple(entry.optimizer_state))
+            for key, entry in self.entries.items()
+        }
+        return buffer_slot_layouts(parameters, tuple(self.buckets.values()), self.rank,
+                                   prefetch_depth, optimizer_window, invocation_keys,
+                                   retained_keys=retained_keys, grad_transfer_window=grad_transfer_window,
+                                   gradient_residencies={key: entry.spec.gradient_residency
+                                                        for key, entry in self.entries.items()},
+                                   optimizer_plans={key: get_optimizer(entry.spec.optimizer).plan(
+                                       tuple(entry.backing.shape), entry.spec.optimizer)
+                                       for key, entry in self.entries.items()})
+
+    @staticmethod
+    def _slot_bytes(layouts: Mapping[str, tuple[Mapping[str, int], int]]) -> int:
+        return buffer_slot_bytes(layouts)
+
+    def required_staging_bytes(
+        self, prefetch_depth: int, optimizer_window: int, *,
+        invocation_keys: Sequence[Sequence[str]] = (), retained_keys: Sequence[str] = (),
+        grad_transfer_window: int = 2,
+    ) -> int:
+        host, _ = self._slot_layouts(prefetch_depth, optimizer_window, invocation_keys,
+                                   retained_keys=retained_keys, grad_transfer_window=grad_transfer_window)
+        return self._slot_bytes(host)
+
+    def configure_slots(
+        self, prefetch_depth: int, optimizer_window: int, *,
+        invocation_keys: Sequence[Sequence[str]] = (), retained_keys: Sequence[str] = (),
+        grad_transfer_window: int = 2,
+    ) -> None:
+        """Configure bounded transfer slots, including CPU fallback.
+
+        Optimizer device scratch reserves capacity only; each completed lease
+        returns its tensor storage to the allocator for use by other phases.
+        Persistent gradients/resident weights and optimizer kernel workspaces
+        are additional device memory; these slots do not bound total GPU peak.
+        """
+        if isinstance(retained_keys, (str, bytes)):
+            raise ValueError("Retained weight keys must be a sequence of parameter keys")
+        retained_keys = tuple(dict.fromkeys(retained_keys))
+        host, device = self._slot_layouts(prefetch_depth, optimizer_window, invocation_keys,
+                                        retained_keys=retained_keys, grad_transfer_window=grad_transfer_window)
+        signature = (host, device, retained_keys)
+        with self.lock:
+            self.weights.require_drained()
+            if self._slot_signature is not None:
+                if self._slot_signature != signature:
+                    raise ValueError("Rebuild the store to change preallocated slot windows")
+                return
+            if self._slot_bytes(host) > self.pool.capacity_bytes:
+                raise ValueError("Pinned staging budget is smaller than the preallocated slot layout")
+            for group, (capacities, count) in host.items():
+                self.pool.prepare(group, capacities, count)
+            self.weights.device_pool = PinnedPool(max(1, self._slot_bytes(device)), pin=False, device=self.device)
+            for group, (capacities, count) in device.items():
+                self.weights.device_pool.prepare(
+                    group, capacities, count, persistent=group not in TEMPORARY_DEVICE_SLOT_GROUPS)
+            self.weights.configure_retained_weights(retained_keys)
+            self.weights.slots_configured = True
+            self._slot_signature = signature
+
+    def stage_weights(self, keys: Iterable[str], version: int) -> WeightStaging:
+        keys = tuple(dict.fromkeys(keys))
+        with profile_lock(self.lock, "weights.store"):
+            for key in keys:
+                entry = self.entries[key]
+                if entry.master is not None and entry.master_version != version:
+                    raise RuntimeError(f"Cannot read {key} while a new publication is pending")
+            read = self.weights.prepare_weight_staging(keys, version)
+        return read.copy()
+
+    def load_weights(self, staging: WeightStaging, ctx: TaskContext) -> WeightLease:
+        return self.weights.load_weights(staging, ctx)
+
+    def release_weights(self, lease: WeightLease) -> None:
+        self.weights.release_weights(lease)
+
+    def stage_retained_weights(self, version: int) -> WeightStaging:
+        with profile_lock(self.lock, "weights.store"):
+            for key in self.weights.retained_keys:
+                entry = self.entries[key]
+                if entry.master is not None and entry.master_version != version:
+                    raise RuntimeError("Cannot cache a weight while a new publication is pending")
+            read = self.weights.prepare_retained_staging(version)
+        return read.copy()
+
+    def load_retained_weights(self, staging: WeightStaging, ctx: TaskContext) -> None:
+        self.weights.load_retained_weights(staging, ctx)
+
+    def release_retained_weights(self) -> None:
+        self.weights.release_retained_weights()
+
+    def _optimizer_plan(self, spec: ParameterSpec, shape: tuple[int, ...]) -> OptimizerPlan:
+        plan = get_optimizer(spec.optimizer).plan(shape, spec.optimizer)
+        cpu_offload = (spec.gradient_residency == "cpu" and spec.master_weight_residency == "cpu"
+                       and spec.optimizer_state_residency == "cpu")
+        plan.validate_execution(self.device.type, cpu_offload=cpu_offload)
+        return plan
+
+    @staticmethod
+    def _require_owner(entry: ParameterEntry) -> None:
+        if entry.master is None:
+            raise RuntimeError(f"This rank does not own optimizer state for {entry.spec.key}")
+
+    @staticmethod
+    def _require_cpu_components(entry: ParameterEntry) -> None:
+        if entry.spec.master_weight_residency != "cpu" or entry.spec.optimizer_state_residency != "cpu":
+            raise ValueError("Device-resident components require the component update API")
