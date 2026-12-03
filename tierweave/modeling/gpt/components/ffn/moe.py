@@ -12,11 +12,21 @@ Implementation index (slot: mlp; all support training/prefill/decode):
     scattermoe -> build_scattermoe
         ScatterMoE grouped GELU experts; local CUDA compute, no EP communication;
         complete expert matrices packed each forward; no CUDA autocast.
+    sonicmoe -> build_sonicmoe
+        SonicMoE softmax-top-k router and grouped SwiGLU experts;
+        local FP16/BF16 CUDA-capable NVIDIA GPU compute; no EP communication.
+    deep_ep_deepgemm -> build_deep_ep_deepgemm_moe
+        DeepEP V2.6 expanded dispatch/combine; DeepGEMM BF16 grouped SwiGLU;
+        explicit EPBuffer, NCCL group and capacity; PyTorch FP32 weight gradients.
+    flash_comm -> build_flash_comm_moe
+        FlashComm fused dispatch/FC1 and FC2/combine forward; native all-to-all
+        and PyTorch replay backward; explicit caller-owned EPOverlapKernels.
 
-Both use selected-top-k softmax, with no auxiliary loss or token dropping;
+All use selected-top-k softmax, with no auxiliary loss or token dropping;
 top_k=1 gives zero router gradient. Parameters remain complete optimizer units.
 Callers own group setup and parameter replicas. Training communication binding
-is in training/adapters/parallel.py; no training engine is imported here.
+uses training/adapters/parallel.py (native), deep_ep.py or flash_comm.py;
+no training engine is imported here. External buffers remain caller-owned.
 Default expert construction is in dense.py; group validation is in ../utils.py.
 Exact dependencies, dtypes and constraints are in each register_component record.
 """
@@ -25,7 +35,9 @@ from __future__ import annotations
 from typing import Any, Callable
 
 from ...config import GPTConfig
-from .dense import gelu_mlp
+from .dense import gelu_mlp, swiglu_mlp
+from ..contracts import ComponentCommunication
+from ..precision_recipes import _channel, _matching_contracts
 from ..registry import register_component
 from ..utils import _validate_process_group
 from .....core.communication import GroupSpec
@@ -35,6 +47,23 @@ from .....core.communication import GroupSpec
     "mlp", "expert_parallel", modes=("training", "prefill", "decode"), backend="torch",
     dependencies=("torch",), devices=("cpu", "cuda"),
     dtypes=("float16", "bfloat16", "float32", "float64"),
+    contracts=_matching_contracts(
+        "tierweave.ffn.expert_parallel_gelu",
+        forward_guarantees=lambda dtype: {"router_logits": "float32", "selected_softmax": "float32",
+                                          "gates": dtype, "expert_arithmetic": "backend_defined",
+                                          "router_matmul_arithmetic": "backend_defined"},
+        backward_guarantees={"selected_softmax_operands": "float32", "arithmetic": "backend_defined"},
+        communication=lambda dtype: (ComponentCommunication(
+            group="ep", adapter="native",
+            forward_protocol="tierweave.parallel.forward.v1", backward_protocol="tierweave.parallel.backward.v1",
+            forward=(_channel("shape_metadata", "int64"), _channel("token_counts", "int64"),
+                     _channel("expert_indices", "int64"), _channel("dispatched_tokens", dtype),
+                     _channel("expert_outputs", dtype)),
+            backward=(_channel("expert_output_gradients", dtype), _channel("token_gradients", dtype)),
+            constraints=("Native all-to-all token dispatch/combine; gates remain local.",
+                         "Parameter replica reductions are caller-declared, outside this component."),
+        ),),
+        constraints=("Describes default GELU experts only; custom expert factories invalidate these contracts.",)),
     constraints=("Explicit GroupSpec, native process_group and num_experts required",
                  "Equal partition of complete experts; independent local tokens",
                  "Selected-top-k softmax gates; no auxiliary loss or token dropping",
@@ -182,13 +211,24 @@ def build_expert_parallel_moe(
             result = flat.new_zeros(flat.shape).index_add(0, token_ids[order], weighted)
             return result.reshape(hidden.shape)
 
-    return ExpertParallelMoE()
+    module = ExpertParallelMoE()
+    if expert_factory is not None:
+        # Arbitrary custom experts need their own arithmetic/port declarations.
+        module._tierweave_contracts_unknown = True
+    return module
 
 
 @register_component(
     "mlp", "scattermoe", modes=("training", "prefill", "decode"), backend="scattermoe",
     dependencies=("torch", "scattermoe>=0.3,<0.4"), devices=("cuda",),
     dtypes=("float16", "bfloat16", "float32"),
+    contracts=_matching_contracts(
+        "tierweave.ffn.scattermoe", dtypes=("float16", "bfloat16", "float32"),
+        forward_guarantees=lambda dtype: {"router_logits": "float32", "selected_softmax": "float32",
+                                          "gates": dtype, "expert_accumulation": "backend_defined",
+                                          "router_matmul_arithmetic": "backend_defined"},
+        backward_guarantees={"selected_softmax_operands": "float32", "expert_accumulation": "backend_defined",
+                             "router_matmul_arithmetic": "backend_defined"}),
     constraints=("ScatterMoE 0.3 functional API; local experts without EP communication",
                  "Selected-top-k softmax gates; no auxiliary loss or token dropping",
                  "Complete 2D expert parameters packed differentiably on each forward",
@@ -290,4 +330,624 @@ def build_scattermoe(config: GPTConfig, *, num_experts: int = 4, top_k: int = 2)
     return ScatterMoE()
 
 
-__all__ = ("build_expert_parallel_moe", "build_scattermoe")
+@register_component(
+    "mlp", "sonicmoe", modes=("training", "prefill", "decode"), backend="sonicmoe",
+    dependencies=("torch", "sonic-moe>=0.1.2,<0.2"), devices=("cuda",),
+    dtypes=("float16", "bfloat16"),
+    contracts=_matching_contracts(
+        "tierweave.ffn.sonicmoe", dtypes=("float16", "bfloat16"),
+        forward_guarantees={"gate_arithmetic": "float32", "kernel_accumulation": "backend_defined"},
+        backward_guarantees={"kernel_accumulation": "backend_defined"}),
+    constraints=("SonicMoE public moe_TC_softmax_topk_layer API; SwiGLU experts only",
+                 "NVIDIA GPU; hidden and intermediate widths divisible by 16",
+                 "Local experts without EP communication, auxiliary loss or token dropping",
+                 "Selected-top-k softmax; FP32 gate arithmetic follows the upstream kernel",
+                 "Complete gate/up/down matrices packed differentiably on each forward",
+                 "Plain local strided input/parameters on the current CUDA device with matching dtypes",
+                 "CUDA autocast and torch.compile unsupported; first-order autograd only",
+                 "No cache required: prefill/decode describe token-local computation, not an inference engine"),
+    parameter_schema="moe.router_global_swiglu_experts.v1",
+)
+def build_sonicmoe(config: GPTConfig, *, num_experts: int = 4, top_k: int = 2) -> Any:
+    """Build complete local SwiGLU experts around SonicMoE's public autograd API.
+
+    The reviewed API is ``sonicmoe.functional.moe_TC_softmax_topk_layer`` at
+    upstream release 0.1.2 (bf7e7a36f08a7128c2c03895b8e3681eb52a8102).
+    That release supports gated activations, not the reference's ungated GELU.
+    Parameters and initialization instead match reference EP constructed with
+    ``expert_factory=swiglu_mlp``. Kernel FP32 gates/reductions can round
+    differently; this is mathematical equivalence, not bitwise equality.
+
+    Gate/up/down weights remain separate complete matrices for optimizers.
+    Each call packs the current functional bindings into the upstream expert
+    layout; there is no persistent packed weight, buffer or captured stream.
+    Optional imports occur only when this factory is explicitly constructed.
+    Installing its compatible Python/PyTorch/CUDA dependencies is the caller's
+    responsibility; this function never installs dependencies or selects a
+    replacement backend. The upstream library owns its kernel compile caches.
+    """
+    if not isinstance(config, GPTConfig):
+        raise TypeError("Expected GPTConfig")
+    if type(num_experts) is not int or not 1 <= num_experts <= 32768:
+        raise ValueError("SonicMoE num_experts must be between one and 32768")
+    if type(top_k) is not int or not 1 <= top_k <= num_experts:
+        raise ValueError("top_k must be between one and num_experts")
+    if config.hidden_size % 16 or config.intermediate_size % 16:
+        raise ValueError("SonicMoE hidden and intermediate widths must be divisible by 16")
+
+    import torch
+    from torch import nn
+
+    try:
+        from sonicmoe.functional import moe_TC_softmax_topk_layer
+    except ModuleNotFoundError as error:
+        if error.name == "sonicmoe":
+            raise ImportError(
+                "The sonicmoe component requires optional dependency sonic-moe>=0.1.2,<0.2 "
+                "with its public autograd API; install a compatible CUDA build before selecting it"
+            ) from error
+        raise
+
+    class SonicMoE(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.router = nn.Linear(config.hidden_size, num_experts, bias=False)
+            self.experts = nn.ModuleDict({str(index): swiglu_mlp(config)
+                                          for index in range(num_experts)})
+
+        def forward(self, hidden):
+            if type(hidden) not in (torch.Tensor, nn.Parameter):
+                raise TypeError("SonicMoE input must be a plain local Tensor or Parameter")
+            if hidden.layout != torch.strided:
+                raise ValueError("SonicMoE input must use strided layout")
+            if hidden.ndim not in (2, 3) or hidden.shape[-1] != config.hidden_size:
+                raise ValueError("SonicMoE expects [tokens, hidden] or [batch, sequence, hidden]")
+            if not hidden.is_cuda or torch.version.hip is not None:
+                raise ValueError("SonicMoE requires NVIDIA CUDA tensors")
+            if hidden.dtype not in (torch.float16, torch.bfloat16):
+                raise ValueError("SonicMoE requires float16 or bfloat16 input")
+            if torch.cuda.get_device_capability(hidden.device) not in ((9, 0), (10, 0)):
+                raise ValueError("SonicMoE currently supports compatible NVIDIA GPUs")
+            if hidden.device.index != torch.cuda.current_device():
+                raise ValueError("SonicMoE input must use the current CUDA device")
+            if torch.is_autocast_enabled("cuda"):
+                raise ValueError("SonicMoE requires explicit matching dtypes, without CUDA autocast")
+            if torch.compiler.is_compiling():
+                raise ValueError("SonicMoE adapter does not support torch.compile")
+            for name, parameter in self.named_parameters():
+                if type(parameter) not in (torch.Tensor, nn.Parameter):
+                    raise TypeError(f"SonicMoE parameter {name} must be a plain local Tensor or Parameter")
+                if parameter.layout != torch.strided:
+                    raise ValueError(f"SonicMoE parameter {name} must use strided layout")
+                if parameter.dtype != hidden.dtype:
+                    raise ValueError(f"SonicMoE input and parameter dtypes must match: {name}")
+                if parameter.device != hidden.device:
+                    raise ValueError(f"SonicMoE input and parameter devices must match: {name}")
+            flat = hidden.reshape(-1, config.hidden_size).contiguous()
+            if flat.shape[0] * top_k >= 2 ** 31:
+                raise ValueError("SonicMoE routed token count exceeds int32 metadata capacity")
+            if not flat.shape[0]:
+                anchor = sum(parameter.reshape(-1)[0] * 0 for parameter in self.parameters())
+                return (flat + anchor).reshape(hidden.shape)
+
+            experts = tuple(self.experts.values())
+            # Upstream concatenated layout: [gate rows, up rows] per expert.
+            # The trailing expert axis is a view over contiguous [E, rows, H].
+            w1 = torch.stack([torch.cat((expert.gate.weight, expert.up.weight), dim=0)
+                              for expert in experts]).permute(1, 2, 0)
+            w2 = torch.stack([expert.down.weight for expert in experts]).permute(1, 2, 0)
+            b1 = (torch.stack([torch.cat((expert.gate.bias, expert.up.bias))
+                               for expert in experts]) if config.bias else None)
+            b2 = torch.stack([expert.down.bias for expert in experts]) if config.bias else None
+            output, _, _ = moe_TC_softmax_topk_layer(
+                flat, self.router.weight.contiguous(), w1, b1, w2, b2, top_k,
+                torch.cuda.current_stream(hidden.device).cuda_stream,
+                activation_type="swiglu", is_inference_mode_enabled=not torch.is_grad_enabled(),
+                is_softmax_over_topk=True, norm_topk_probs=False, concat_layout=True,
+            )
+            return output.reshape(hidden.shape)
+
+    return SonicMoE()
+
+
+__all__ = ("build_expert_parallel_moe", "build_scattermoe", "build_sonicmoe",
+           "build_deep_ep_deepgemm_moe", "build_flash_comm_moe")
+
+
+@register_component(
+    "mlp", "deep_ep_deepgemm", modes=("training", "prefill", "decode"),
+    backend="deep_ep+deep_gemm", dependencies=("torch>=2.10", "deep-ep", "deep-gemm"),
+    devices=("cuda",), dtypes=("bfloat16",),
+    contracts=_matching_contracts(
+        "tierweave.ffn.deep_ep_deepgemm", dtypes=("bfloat16",),
+        forward_guarantees={"router_logits": "float32", "selected_softmax": "float32",
+                            "dispatched_gates": "float32", "expert_weighting": "bfloat16",
+                            "grouped_gemm_accumulation": "backend_defined",
+                            "route_index": "backend_defined", "router_matmul_arithmetic": "backend_defined"},
+        backward_guarantees={"grouped_input_gradient_accumulation": "backend_defined",
+                             "weight_gradient_operands": "float32", "weight_gradient_temporary": "float32",
+                             "matmul_arithmetic": "backend_defined", "gate_gradient": "float32"},
+        communication=lambda dtype: (ComponentCommunication(
+            group="ep", adapter="deep_ep", backends=("nccl",),
+            forward_protocol="tierweave.deep_ep.forward.v1", backward_protocol="tierweave.deep_ep.backward.v1",
+            forward=(_channel("validity", "int32"), _channel("dispatched_tokens", dtype),
+                     _channel("expert_outputs", dtype), _channel("gates", "float32")),
+            backward=(_channel("expert_output_gradients", dtype), _channel("token_gradients", dtype),
+                      _channel("gate_gradients", "float32")),
+            constraints=("Caller-owned EPBuffer; expanded aligned dispatch/combine joined to the current stream.",
+                         "Route-index dtype is the installed DeepEP topk_idx_t alias; opaque control metadata is backend-defined.",
+                         "Parameter replica reductions are caller-declared, outside this component."),
+        ),),
+        constraints=("Grouped BF16 kernel accumulation is backend-defined; FP32 weight-gradient operands retain PyTorch matmul policy.",)),
+    parameter_schema="moe.router_global_swiglu_experts.v1",
+    constraints=("DeepEP V2.6 EPBuffer and DeepGEMM 2.9.4 grouped BF16 API; see dependency pins in docs",
+                 "Explicit NCCL group, caller-owned EPBuffer and positive token capacity",
+                 "NVIDIA GPU; hidden/intermediate widths divisible by 128; bias=False",
+                 "Selected-top-k softmax; complete bias-free SwiGLU experts; no token dropping",
+                 "BF16 forward/input gradients via DeepGEMM; weight gradients via per-expert FP32 torch matmul",
+                 "Current-stream joined dispatch/combine; dedicated deep_ep training adapter required",
+                 "First-order, one backward per forward; no autocast, torch.compile, FP8, CPU or DTensor",
+                 "No concurrent calls sharing a buffer; caller owns its external memory reservation"),
+)
+def build_deep_ep_deepgemm_moe(
+    config: GPTConfig, group: GroupSpec, process_group: Any, *, buffer: Any,
+    num_experts: int, max_tokens_per_rank: int, top_k: int = 2,
+) -> Any:
+    """DeepEP expanded dispatch/combine around DeepGEMM BF16 SwiGLU experts.
+
+    The caller creates an EPBuffer collectively, sizes it for these dimensions
+    and owns its teardown after all invocations have drained. This factory never
+    allocates a communication context. All ranks use the same recipe/capacity.
+    Router replicas require SUM gradient reduction; only replicas of the same
+    global expert may reduce expert gradients. No auxiliary loss is added.
+
+    Weights stay as complete gate/up/down matrices. Packing is differentiable
+    and repeated on every forward, including recomputation. DG's out-parameter
+    kernels are wrapped in first-order autograd, not treated as an upstream
+    autograd API. Quantized GEMMs are deliberately a different precision recipe.
+    """
+    if not isinstance(config, GPTConfig) or not isinstance(group, GroupSpec):
+        raise TypeError("Expected GPTConfig and GroupSpec")
+    if type(num_experts) is not int or num_experts < 1 or num_experts % group.size:
+        raise ValueError("num_experts must be positive and divisible by group size")
+    if type(top_k) is not int or not 1 <= top_k <= num_experts:
+        raise ValueError("top_k must be between one and num_experts")
+    if type(max_tokens_per_rank) is not int or max_tokens_per_rank < 1:
+        raise ValueError("max_tokens_per_rank must be positive")
+    if config.bias or config.hidden_size % 128 or config.intermediate_size % 128:
+        raise ValueError("deep_ep_deepgemm requires bias=False and widths divisible by 128")
+    import torch
+    from torch import nn
+    import torch.distributed as dist
+    from torch.nn import functional as F
+    from torch.autograd.function import once_differentiable
+    from .dense import swiglu_mlp
+
+    process_group = _validate_process_group(group, process_group)
+    if dist.get_backend(process_group) != "nccl":
+        raise ValueError("deep_ep_deepgemm requires NCCL")
+    try:
+        import deep_ep
+        import deep_gemm
+    except ImportError as error:
+        raise ImportError("Install the reviewed external DeepEP V2.6 and DeepGEMM BF16 builds; "
+                          "see docs/component_backends.md") from error
+    if not hasattr(deep_ep, "EPBuffer") or not isinstance(buffer, deep_ep.EPBuffer):
+        raise TypeError("buffer must be a caller-owned DeepEP V2.6 EPBuffer")
+    if buffer.group is not process_group or getattr(buffer, "runtime", None) is None:
+        raise ValueError("EPBuffer must be live and bound to the supplied process group")
+    if not callable(getattr(deep_gemm, "m_grouped_bf16_gemm_nt_contiguous", None)):
+        raise ImportError("DeepGEMM must provide m_grouped_bf16_gemm_nt_contiguous")
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] not in (9, 10):
+        raise ValueError("deep_ep_deepgemm requires a supported CUDA-capable NVIDIA GPU")
+    device = torch.device("cuda", torch.cuda.current_device())
+    minimum = buffer.get_buffer_size_hint(
+        process_group, max_tokens_per_rank, config.hidden_size, num_topk=top_k,
+        use_fp8_dispatch=False, allow_hybrid_mode=buffer.allow_hybrid_mode,
+        allow_multiple_reduction=buffer.allow_multiple_reduction,
+    )
+    if buffer.num_bytes < minimum:
+        raise ValueError("EPBuffer capacity is smaller than the configured BF16 routing requirement")
+    alignment = deep_gemm.get_mk_alignment_for_contiguous_layout()
+    if type(alignment) is not int or alignment < 1:
+        raise ValueError("DeepGEMM returned an invalid expert alignment")
+    local_count = num_experts // group.size
+    first_expert = dist.get_rank(process_group) * local_count
+    runtime = buffer.runtime
+    synchronous = dict(async_with_compute_stream=False, allocate_on_comm_stream=False,
+                       defer_epilogue=False)
+
+    class Dispatch(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x, ids, gates):
+            received, _, weights, handle, _ = buffer.dispatch(
+                x, ids, gates, num_experts=num_experts,
+                num_max_tokens_per_rank=max_tokens_per_rank, expert_alignment=alignment,
+                do_cpu_sync=True, do_expand=True, do_zero_padding=True, **synchronous,
+            )
+            ctx.handle = handle
+            return received, weights, handle
+
+        @staticmethod
+        @once_differentiable
+        def backward(ctx, dx, dgates, unused_handle):
+            dx, dgates, _ = buffer.combine(
+                dx.contiguous(), ctx.handle, topk_weights=dgates.contiguous(), **synchronous,
+            )
+            return dx, None, dgates
+
+    class Combine(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x, handle):
+            ctx.handle = handle
+            output, _, _ = buffer.combine(x, handle, **synchronous)
+            return output
+
+        @staticmethod
+        @once_differentiable
+        def backward(ctx, dy):
+            dx, _, _, _, _ = buffer.dispatch(
+                dy.contiguous(), handle=ctx.handle, num_experts=num_experts,
+                num_sms=ctx.handle.num_sms, do_expand=True, do_zero_padding=True,
+                **synchronous,
+            )
+            return dx, None
+
+    class GroupedLinear(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x, weight, layout):
+            ctx.save_for_backward(x, weight, layout)
+            output = x.new_zeros((x.shape[0], weight.shape[1]))
+            deep_gemm.m_grouped_bf16_gemm_nt_contiguous(
+                x.contiguous(), weight.contiguous(), output, layout, ensure_zero_padding=True,
+            )
+            return output
+
+        @staticmethod
+        @once_differentiable
+        def backward(ctx, dy):
+            x, weight, layout = ctx.saved_tensors
+            dx = x.new_zeros(x.shape)
+            deep_gemm.m_grouped_bf16_gemm_nt_contiguous(
+                dy.contiguous(), weight.transpose(1, 2).contiguous(), dx, layout,
+                ensure_zero_padding=True,
+            )
+            # Per-expert FP32 accumulation is an explicit reference wgrad path.
+            # Even unused experts return an ordinary complete zero gradient.
+            dw = torch.stack([
+                (dy[layout == index].float().T @ x[layout == index].float()).to(weight.dtype)
+                for index in range(local_count)
+            ])
+            return dx, dw, None
+
+    class DeepEPDeepGEMMMoE(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.router = nn.Linear(config.hidden_size, num_experts, bias=False)
+            self.experts = nn.ModuleDict({str(i): swiglu_mlp(config)
+                                         for i in range(first_expert, first_expert + local_count)})
+            self.parallel_group = group
+            self.parallel_process_group = process_group
+            self.parallel_adapter = "deep_ep"
+            self.parallel_buffer = buffer
+            self.parallel_signature = (
+                f"deep-ep-v2.6-deepgemm-bf16.v1;hidden={config.hidden_size};"
+                f"intermediate={config.intermediate_size};experts={num_experts};top_k={top_k};"
+                f"capacity={max_tokens_per_rank};alignment={alignment};ranks={group.size};"
+                "swiglu;bias=False;selected-softmax;sync-expand;wgrad=torch-fp32"
+            )
+
+        def forward(self, hidden):
+            if (self.parallel_buffer is not buffer or buffer.runtime is not runtime
+                    or buffer.group is not process_group):
+                raise RuntimeError("DeepEP buffer binding changed or was destroyed")
+            if deep_gemm.get_mk_alignment_for_contiguous_layout() != alignment:
+                raise RuntimeError("DeepGEMM global alignment changed after component construction")
+            valid = True
+            try:
+                _validate_deep_ep_tensors(hidden, self.parameters(), device, config.hidden_size)
+                valid = hidden.numel() // config.hidden_size <= max_tokens_per_rank
+            except (TypeError, ValueError):
+                valid = False
+            # No peer may enter dispatch while another rejects its local input.
+            metadata = torch.tensor([int(valid)], device=device, dtype=torch.int32)
+            checks = [torch.empty_like(metadata) for _ in range(group.size)]
+            dist.all_gather(checks, metadata, group=process_group)
+            if any(not item.item() for item in checks):
+                raise ValueError("DeepEP ranks need matching BF16 CUDA inputs/parameters without autocast or "
+                                 "torch.compile; Token count must not exceed max_tokens_per_rank")
+            flat = hidden.reshape(-1, config.hidden_size).contiguous()
+            selected, ids = self.router(flat).float().topk(top_k, dim=-1)
+            gates = selected.softmax(dim=-1)
+            received, weights, handle = Dispatch.apply(flat, ids.to(deep_ep.topk_idx_t), gates)
+            # Expanded psum stores aligned-start + actual-count for each expert.
+            # Its differences are NOT the unpadded expert counts.
+            ends = handle.psum_num_recv_tokens_per_expert
+            padded_ends = ((ends + alignment - 1) // alignment) * alignment
+            rows = torch.arange(received.shape[0], device=received.device)
+            owner = torch.bucketize(rows, padded_ends, right=True).clamp_max(local_count - 1)
+            layout = torch.where(rows < ends[owner], owner, -1).to(torch.int32).contiguous()
+            weights = weights.masked_fill(layout < 0, 0).to(received.dtype)
+            gate_up = torch.stack([torch.cat((e.gate.weight, e.up.weight), dim=0)
+                                   for e in self.experts.values()])
+            down = torch.stack([e.down.weight for e in self.experts.values()])
+            projected = GroupedLinear.apply(received, gate_up, layout)
+            gate, up = projected.chunk(2, dim=-1)
+            activated = F.silu(gate) * up
+            computed = GroupedLinear.apply(activated, down, layout)
+            return Combine.apply((computed * weights[:, None]).contiguous(), handle).reshape(hidden.shape)
+
+    return DeepEPDeepGEMMMoE()
+
+
+def _validate_deep_ep_tensors(hidden: Any, parameters: Any, device: Any, width: int) -> None:
+    """Validate the supported local tensor/precision recipe before EP launches."""
+    import torch
+    from torch import nn
+
+    if (type(hidden) is not torch.Tensor or hidden.layout != torch.strided
+            or hidden.ndim not in (2, 3) or hidden.shape[-1] != width):
+        raise ValueError("deep_ep_deepgemm requires plain strided [tokens, hidden] or [B,S,H]")
+    if (hidden.device != device or hidden.dtype != torch.bfloat16
+            or torch.cuda.current_device() != device.index or torch.is_autocast_enabled()
+            or torch.compiler.is_compiling()):
+        raise ValueError("deep_ep_deepgemm needs BF16 on its current CUDA device, without autocast/torch.compile")
+    if any(type(p) not in (torch.Tensor, nn.Parameter) or p.device != hidden.device
+           or p.dtype != hidden.dtype or p.layout != torch.strided for p in parameters):
+        raise ValueError("deep_ep_deepgemm parameters must be plain matching BF16 CUDA tensors")
+
+
+def _flash_comm_reference_replay(
+    hidden: Any, indices: Any, gates: Any, w1: Any, w2: Any,
+    process_group: Any, group_size: int, first_expert: int,
+) -> Any:
+    """Differentiable native EP replay for the FlashComm backward only."""
+    import torch
+    import torch.distributed as dist
+    from torch.distributed.nn.functional import all_to_all_single
+    from torch.nn import functional as F
+
+    local_count = w1.shape[0]
+    token_ids = torch.arange(hidden.shape[0], device=hidden.device).repeat_interleave(indices.shape[1])
+    expert_ids = indices.reshape(-1)
+    destinations = expert_ids // local_count
+    order = destinations.argsort(stable=True)
+    send_counts = torch.bincount(destinations, minlength=group_size)
+    receive_counts = torch.empty_like(send_counts)
+    dist.all_to_all_single(receive_counts, send_counts, group=process_group)
+    send_splits, receive_splits = send_counts.tolist(), receive_counts.tolist()
+    received_ids = torch.empty(sum(receive_splits), dtype=torch.long, device=hidden.device)
+    dist.all_to_all_single(received_ids, expert_ids[order].contiguous(),
+                          output_split_sizes=receive_splits, input_split_sizes=send_splits,
+                          group=process_group)
+    received = all_to_all_single(
+        hidden.new_empty((sum(receive_splits), hidden.shape[1])), hidden[token_ids[order]].contiguous(),
+        output_split_sizes=receive_splits, input_split_sizes=send_splits, group=process_group,
+    )
+    received_gates = all_to_all_single(
+        gates.new_empty((sum(receive_splits), 1)), gates.reshape(-1)[order, None].contiguous(),
+        output_split_sizes=receive_splits, input_split_sizes=send_splits, group=process_group,
+    )
+    # Keep both transport adjoints and all complete matrices in the graph even
+    # when this rank receives no tokens or has unused experts.
+    computed = (received * 0 + received_gates.to(received.dtype) * 0
+                + (w1.reshape(-1)[0] + w2.reshape(-1)[0]) * 0)
+    for index in range(local_count):
+        rows = (received_ids == first_expert + index).nonzero(as_tuple=False).flatten()
+        if rows.numel():
+            gate, up = F.linear(received.index_select(0, rows), w1[index]).chunk(2, -1)
+            weighted = (F.silu(gate).float() * up.float()
+                        * received_gates.index_select(0, rows)).to(received.dtype)
+            computed = computed.index_copy(0, rows, F.linear(weighted, w2[index]))
+    returned = all_to_all_single(
+        hidden.new_empty((sum(send_splits), hidden.shape[1])), computed,
+        output_split_sizes=send_splits, input_split_sizes=receive_splits, group=process_group,
+    )
+    return hidden.new_zeros(hidden.shape).index_add(0, token_ids[order], returned)
+
+
+@register_component(
+    "mlp", "flash_comm", modes=("training", "prefill", "decode"), backend="flash_comm",
+    dependencies=("torch", "flash-comm"), devices=("cuda",), dtypes=("bfloat16",),
+    contracts=_matching_contracts(
+        "tierweave.ffn.flash_comm", dtypes=("bfloat16",),
+        forward_guarantees={"router_logits": "float32", "selected_softmax": "float32", "gates": "float32",
+                            "silu_output": "bfloat16", "weighted_activation_temporary": "float32",
+                            "grouped_gemm_accumulation": "backend_defined", "router_matmul_arithmetic": "backend_defined"},
+        backward_guarantees={"replay_gates": "float32", "replay_weighted_activation_temporary": "float32",
+                             "matmul_arithmetic": "backend_defined"},
+        communication=lambda dtype: (ComponentCommunication(
+            group="ep", adapter="flash_comm", backends=("nccl",),
+            forward_protocol="tierweave.flash_comm.forward.v1", backward_protocol="tierweave.flash_comm.backward.v1",
+            forward=(_channel("validity", "int32"), _channel("global_expert_counts", "int64", reduction="sum"),
+                     _channel("expert_indices", "int32"), _channel("dispatched_tokens", dtype),
+                     _channel("expert_outputs", dtype), _channel("gates", "float32")),
+            backward=(_channel("replay_token_counts", "int64"), _channel("replay_expert_indices", "int64"),
+                      _channel("replay_tokens", dtype), _channel("replay_expert_outputs", dtype),
+                      _channel("replay_gates", "float32"), _channel("expert_output_gradients", dtype),
+                      _channel("token_gradients", dtype), _channel("gate_gradients", "float32")),
+            constraints=("Caller-owned EPOverlapKernels; fused forward, native all-to-all/PyTorch replay backward.",
+                         "Forward route indices are converted by FlashComm to int32; backward replay uses int64 indices.",
+                         "Parameter replica reductions are caller-declared, outside this component."),
+        ),)),
+    parameter_schema="moe.router_global_swiglu_experts.v1",
+    constraints=("Reviewed FlashComm EPOverlapKernels API; see source pin and build requirements in docs",
+                 "Explicit single-node NCCL group and caller-owned live EPOverlapKernels",
+                 "NVIDIA GPU, BF16 complete SwiGLU experts, bias=False; widths divisible by 128",
+                 "At most 1024 experts; int32 route metadata; CPU-polled dynamic receive counts only",
+                 "Every rank must supply tokens and receive at least one routed token; empty experts are allowed",
+                 "Selected-top-k softmax; FP32 gates; no auxiliary loss or token dropping",
+                 "Fused dispatch/FC1 and FC2/combine forward; native all-to-all/PyTorch replay backward",
+                 "Dedicated flash_comm training adapter; current-stream completion; no concurrent shared context use",
+                 "Plain local strided matching tensors; no autocast, torch.compile or higher-order gradients"),
+)
+def build_flash_comm_moe(
+    config: GPTConfig, group: GroupSpec, process_group: Any, *, kernels: Any,
+    num_experts: int, top_k: int = 2,
+) -> Any:
+    """Use FlashComm's forward kernels with an explicit native autograd replay.
+
+    Reviewed upstream: ByteDance-Seed/Triton-distributed commit
+    5faca681ba50fd6ac5fc7e99db6b885cdd0add2b, FlashComm/python/flash_comm/ep_overlap.
+    ``dispatch_group_gemm`` and ``group_gemm_combine`` have no upstream autograd
+    contract. This wrapper supplies a first-order backward using native
+    all-to-all and PyTorch expert replay; it does not claim a fused backward.
+    Bias-free linearity permits weighting the SwiGLU activation before FC2.
+    Its casting/reduction order can differ from another mathematically equal
+    backend. Router replicas still need SUM-reduced gradients.
+
+    The caller creates and finalizes EPOverlapKernels collectively. Construction
+    here only validates that borrowed context; it never allocates one or installs
+    a dependency. No context layout is retained for backward, and each forward
+    packs the current complete expert parameters. Calls sharing a context must
+    be ordered on the current stream through the dedicated training adapter.
+    Empty source ranks and empty destination ranks are collectively rejected
+    before fused execution because the reviewed kernels require nonzero launch
+    and TMA extents. Individual experts may receive no tokens.
+    """
+    if not isinstance(config, GPTConfig) or not isinstance(group, GroupSpec):
+        raise TypeError("Expected GPTConfig and GroupSpec")
+    if type(num_experts) is not int or not 1 <= num_experts <= 1024 or num_experts % group.size:
+        raise ValueError("flash_comm num_experts must be in 1..1024 and divisible by group size")
+    if type(top_k) is not int or not 1 <= top_k <= num_experts:
+        raise ValueError("top_k must be between one and num_experts")
+    if config.bias or config.hidden_size % 128 or config.intermediate_size % 128:
+        raise ValueError("flash_comm requires bias=False and widths divisible by 128")
+
+    import torch
+    from torch import nn
+    import torch.distributed as dist
+    from torch.nn import functional as F
+    from torch.autograd.function import once_differentiable
+
+    process_group = _validate_process_group(group, process_group)
+    if dist.get_backend(process_group) != "nccl":
+        raise ValueError("flash_comm requires an explicit NCCL process group")
+    try:
+        from flash_comm.ep_overlap import EPOverlapKernels
+    except ImportError as error:
+        raise ImportError("Install the reviewed external FlashComm EPOverlapKernels build; "
+                          "see docs/component_backends.md") from error
+    if not isinstance(kernels, EPOverlapKernels):
+        raise TypeError("kernels must be a caller-owned FlashComm EPOverlapKernels")
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((9, 0), (10, 0)):
+        raise ValueError("flash_comm requires a supported CUDA-capable NVIDIA GPU")
+    device_index = torch.cuda.current_device()
+    control_device = torch.device("cuda", device_index)
+    rank = dist.get_rank(process_group)
+    local_count, first_expert = num_experts // group.size, rank * (num_experts // group.size)
+
+    def context_signature():
+        if getattr(kernels, "_finalized", False) or kernels.ep_group is not process_group:
+            raise ValueError("FlashComm context must be live and use the supplied process group")
+        cfg = kernels.config
+        expected = (config.hidden_size, top_k, num_experts, group.size, group.size, 1, rank,
+                    torch.bfloat16, torch.float32, torch.int32)
+        actual = (cfg.hidden, cfg.topk, cfg.num_experts, cfg.world_size, cfg.local_world_size,
+                  cfg.nnodes, cfg.rank, cfg.token_dtype, cfg.weight_dtype, cfg.offset_dtype)
+        if actual != expected or type(cfg.max_m) is not int or cfg.max_m < 1:
+            raise ValueError("FlashComm context must match the single-node BF16 model/group and token capacity")
+        tile = EPOverlapKernels.cluster_tile_m
+        if kernels.expert_alignment < tile or kernels.expert_alignment % tile:
+            raise ValueError("FlashComm expert_alignment must be a multiple of cluster_tile_m")
+        if type(kernels.num_worst_tokens) is not int or kernels.num_worst_tokens > 0:
+            raise ValueError("FlashComm requires num_worst_tokens<=0 and CPU-polled receive counts")
+        return (actual, cfg.max_m, kernels.expert_alignment, kernels.num_worst_tokens,
+                kernels.check_num_worst_tokens, kernels.capacity_coeff)
+
+    bound_context = context_signature()
+
+    class FlashForward(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, hidden, indices, gates, w1, w2):
+            projected, received_gates, layout = kernels.dispatch_group_gemm(
+                hidden, indices.to(torch.int32), w1.permute(1, 2, 0), None, topk_weights=gates,
+            )
+            # Both metadata and padding may be context-owned or uninitialized.
+            # Consume them immediately; never use a numeric multiply to mask NaN.
+            valid = layout.token_src_rank_topk_and_indices != -1
+            gate, up = projected.chunk(2, -1)
+            safe_gate = torch.where(valid[:, None], gate, torch.zeros_like(gate))
+            safe_up = torch.where(valid[:, None], up, torch.zeros_like(up))
+            safe_weights = torch.where(valid, received_gates, torch.zeros_like(received_gates))
+            activated = (F.silu(safe_gate).float() * safe_up.float() * safe_weights[:, None])
+            output, _ = kernels.group_gemm_combine(
+                activated.to(hidden.dtype).contiguous(), w2.permute(1, 2, 0), layout, run_reduce=True,
+            )
+            ctx.save_for_backward(hidden, indices, gates, w1, w2)
+            return output
+
+        @staticmethod
+        @once_differentiable
+        def backward(ctx, grad_output):
+            hidden, indices, gates, w1, w2 = ctx.saved_tensors
+            with torch.enable_grad():
+                variables = tuple(value.detach().requires_grad_() for value in (hidden, gates, w1, w2))
+                output = _flash_comm_reference_replay(
+                    variables[0], indices, variables[1], variables[2], variables[3],
+                    process_group, group.size, first_expert,
+                )
+                dx, dgates, dw1, dw2 = torch.autograd.grad(output, variables, grad_output,
+                                                         create_graph=False, retain_graph=False)
+            return dx, None, dgates, dw1, dw2
+
+    class FlashCommMoE(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.router = nn.Linear(config.hidden_size, num_experts, bias=False)
+            self.experts = nn.ModuleDict({str(index): swiglu_mlp(config)
+                                          for index in range(first_expert, first_expert + local_count)})
+            self.parallel_group = group
+            self.parallel_process_group = process_group
+            self.parallel_adapter = "flash_comm"
+            self.parallel_buffer = kernels
+            self.parallel_signature = (
+                f"flash-comm-swiglu.v1;hidden={config.hidden_size};intermediate={config.intermediate_size};"
+                f"experts={num_experts};top_k={top_k};ranks={group.size};max_tokens={bound_context[1]};"
+                f"alignment={bound_context[2]};num_worst_tokens={bound_context[3]};"
+                f"check_num_worst_tokens={bound_context[4]};capacity={bound_context[5]};"
+                "gates=selected-softmax-fp32;forward=flashcomm;backward=native-all2all-replay;bias=False"
+            )
+
+        def forward(self, hidden):
+            if context_signature() != bound_context or self.parallel_buffer is not kernels:
+                raise ValueError("FlashComm context changed after module construction")
+            if _validate_process_group(group, process_group) is not process_group:
+                raise ValueError("FlashComm process-group binding changed")
+            parameters = tuple(self.parameters())
+            local = (type(hidden) in (torch.Tensor, nn.Parameter) and hidden.layout == torch.strided
+                     and hidden.ndim in (2, 3) and hidden.shape[-1] == config.hidden_size
+                     and hidden.is_cuda and hidden.dtype == torch.bfloat16
+                     and hidden.device.index == device_index == torch.cuda.current_device()
+                     and not torch.is_autocast_enabled("cuda") and not torch.compiler.is_compiling())
+            if local:
+                local = (0 < hidden.numel() // config.hidden_size <= bound_context[1]
+                         and all(type(value) in (torch.Tensor, nn.Parameter)
+                                 and value.layout == torch.strided and value.dtype == hidden.dtype
+                                 and value.device == hidden.device for value in parameters))
+            # Never take the control tensor device from the tensors being
+            # validated: a malformed injected router can live on CPU or meta.
+            validity = torch.tensor([int(local)], device=control_device, dtype=torch.int32)
+            checks = [torch.empty_like(validity) for _ in range(group.size)]
+            dist.all_gather(checks, validity, group=process_group)
+            if any(not check.item() for check in checks):
+                raise ValueError("flash_comm ranks require nonempty plain matching BF16 CUDA tensors within token capacity, "
+                                 "on the bound current device without autocast or torch.compile")
+            flat = hidden.reshape(-1, config.hidden_size).contiguous()
+            selected, indices = self.router(flat).float().topk(top_k, dim=-1)
+            # All ranks inspect the same global counts and therefore take the
+            # same rejection branch before a zero-extent fused dispatch/GEMM.
+            global_counts = torch.bincount(indices.reshape(-1), minlength=num_experts)
+            dist.all_reduce(global_counts, op=dist.ReduceOp.SUM, group=process_group)
+            alignment = bound_context[2]
+            aligned = ((global_counts + alignment - 1) // alignment) * alignment
+            if (aligned.reshape(group.size, local_count).sum(1) == 0).any().item():
+                raise ValueError("flash_comm requires every destination rank to receive at least one routed token")
+            gates = selected.softmax(-1).contiguous()
+            w1 = torch.stack([torch.cat((expert.gate.weight, expert.up.weight), 0)
+                              for expert in self.experts.values()])
+            w2 = torch.stack([expert.down.weight for expert in self.experts.values()])
+            output = FlashForward.apply(flat, indices.contiguous(), gates, w1, w2)
+            return output.reshape(hidden.shape)
+
+    return FlashCommMoE()

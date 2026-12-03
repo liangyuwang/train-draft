@@ -4,13 +4,21 @@ from .config import GPTComponents, GPTConfig
 from .components import (
     COMPONENT_MODES, ComponentFactory, ComponentInfo, build_context_parallel_attention,
     build_expert_parallel_moe, build_transformer_engine_attention, flash_attention4,
+    build_sonicmoe, build_deep_ep_deepgemm_moe, build_flash_comm_moe,
+    gated_delta_attention, fla_gated_delta_attention,
     get_component_info, list_components, register_component, use_components,
+    ComponentContract, ComponentCommunication, BoundComponentContract,
+    bind_component_contract, get_component_binding,
 )
 from .composition import BlockFactory, GPTBuilder, ModelFactory
 from .model import build_gpt, build_sequential_gpt, build_transformer_block
 
 __all__ = ("GPTConfig", "GPTComponents", "ComponentFactory", "register_component", "use_components", "build_gpt",
+           "ComponentContract", "ComponentCommunication", "BoundComponentContract",
+           "bind_component_contract", "get_component_binding",
            "GPTBuilder", "BlockFactory", "ModelFactory", "build_transformer_block", "build_sequential_gpt",
            "build_context_parallel_attention", "build_expert_parallel_moe",
            "build_transformer_engine_attention", "flash_attention4",
+           "build_sonicmoe", "build_deep_ep_deepgemm_moe", "build_flash_comm_moe",
+           "gated_delta_attention", "fla_gated_delta_attention",
            "COMPONENT_MODES", "ComponentInfo", "get_component_info", "list_components")

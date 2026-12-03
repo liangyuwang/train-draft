@@ -40,6 +40,7 @@ MLP factories must preserve causal token independence themselves.
 | --- | --- |
 | `embedding` | `learned`: token and absolute-position embeddings |
 | `attention` | `sdpa`, `eager`: causal multi-head attention with identical parameter names/shapes |
+| `attention` | `gated_delta`: causal Gated DeltaNet reference; optional `fla_gated_delta` shares its parameter recipe |
 | `mlp` | `gelu`, `swiglu` |
 | `norm` | `rms_norm` (default), `torch_rms_norm` |
 | `head` | `linear`: untied projection, without bias |
@@ -79,6 +80,12 @@ attention deliberately share a schema; whole models can exchange `state_dict()`
 when their other choices agree. Save architecture/component choices alongside
 the state dictionary and rebuild the model to load it.
 
+Gated DeltaNet is a separate mathematical family from softmax attention. Its
+reference and FLA implementations use the same no-short-convolution recipe,
+zero initial state per sequence and dropout zero. See
+[Gated DeltaNet and FLA](component_backends.md#gated-deltanet-reference-and-fla)
+for exact equations, factory options and external dependencies.
+
 Pass a callable directly when an implementation needs explicit construction
 settings or group handles. For example:
 
@@ -100,12 +107,20 @@ factory's construction recipe and rebuild its native group bindings when loading
 callables and process-group handles are not a serializable architecture config.
 See [module parallelism](module_parallelism.md) for CP inputs and training setup.
 
-Registered implementations also declare immutable kernel capabilities, including
-`training`, `prefill` and `decode` modes. Query `list_components(kind, mode=...)`
-or `get_component_info(kind, name)` without importing any backend. See
+Registered implementations also declare immutable kernel capabilities: supported
+`training`, `prefill` and `decode` modes, correlated input/weight/output precision
+recipes, forward/backward arithmetic guarantees and logical communication groups.
+Query `list_components(kind, mode=..., input_dtype=..., output_dtype=...)`
+or `get_component_info(kind, name).to_dict()` without importing any backend. See
 [component backends and capabilities](component_backends.md) for the full
-property list, optional FlashAttention/Liger/ScatterMoE implementations and
-selection examples. The original default selections remain unchanged.
+property list, optional attention and MoE implementations and
+selection examples. To validate a chosen recipe during training, call
+`bind_component_contract(component, "bfloat16", mode="training")` before
+constructing invocations. Learned embeddings instead use names such as
+`"int64-bfloat16"`. The final parameter storage must match the selection;
+the binding does not cast weights or infer precision from initial tensors.
+Composite execution units retain component-level declarations without inferring
+their outer activation dataflow. See [precision contracts](precision.md#component-recipe-bindings).
 
 ## Compose blocks and models
 

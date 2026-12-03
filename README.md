@@ -139,19 +139,25 @@ input contracts, parameter replicas and distributed training integration.
 These are ordinary Attention/MoE components: explicit module declarations feed
 the existing group and communication contracts through the training adapter.
 
-Optional FlashAttention-2/4, Transformer Engine CP, Liger and ScatterMoE
+Optional FlashAttention-2/4, Transformer Engine CP, Liger, ScatterMoE, SonicMoE,
+DeepEP + DeepGEMM, FlashComm and FLA Gated DeltaNet
 implementations use the same component interface and `use_components` selection.
 TE CP requires explicit DualChunkSwap inputs and its dedicated training adapter.
-Their registered training/prefill/decode capabilities can
-be listed without loading PyTorch or kernel dependencies:
+Each implementation declares supported mode/precision combinations, forward and
+backward arithmetic guarantees, and communication group requirements. These
+can be listed without loading PyTorch or kernel dependencies:
 
 ```sh
 python -m examples.list_components --mode training
 python -m examples.list_components --kind norm --json
+python -m examples.list_components --mode training --input-dtype bfloat16 --output-dtype bfloat16
 ```
 
 See [component backends and capabilities](docs/component_backends.md) for
 properties, installation and explicit selection. Inference remains unimplemented.
+Explicit `bind_component_contract` selections feed the existing training
+precision profiles and validate final weight storage and runtime tensors;
+selection does not cast tensors or enable automatic precision alignment.
 
 ## Configuration and plan inspection
 

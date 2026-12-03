@@ -17,6 +17,7 @@ DEFAULT_WEIGHT_DTYPE = "bfloat16"
 
 _WEIGHT_DTYPES = frozenset({"float16", "bfloat16", "float32"})
 _PORT_DTYPES = _WEIGHT_DTYPES | frozenset({
+    "float64",
     "float8_e4m3fn", "float8_e5m2", "float8_e4m3fnuz", "float8_e5m2fnuz",
     "int8", "uint8", "int16", "int32", "int64", "bool",
 })

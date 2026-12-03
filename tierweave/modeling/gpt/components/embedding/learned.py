@@ -16,12 +16,14 @@ from __future__ import annotations
 from typing import Any
 
 from ...config import GPTConfig
+from ..precision_recipes import _embedding_contracts
 from ..registry import register_component
 
 
 @register_component(
     "embedding", "learned", modes=("training", "prefill"), backend="torch",
     dependencies=("torch",), devices=("cpu", "cuda"), dtypes=("int32", "int64"),
+    contracts=_embedding_contracts(),
     parameter_schema="embedding.token_position.v1",
     constraints=("Full sequences with positions starting at zero; no decode position argument.",),
 )

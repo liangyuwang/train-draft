@@ -134,6 +134,9 @@ def resolve_invocation_precision(
         if len(set(keys)) != len(keys) or set(keys) - parameter_specs.keys():
             raise ValueError(f"Invalid parameter keys for invocation {call.id!r}")
         parameters = tuple(resolve_parameter_precision(parameter_specs[key]) for key in keys)
+        validate_parameters = getattr(call.block, "validate_parameter_precision", None)
+        if callable(validate_parameters):
+            validate_parameters(parameters)
         expected = ResolvedBlockPrecision(parameters)
         declared = call.precision
         if declared is not None and declared.parameters != expected.parameters:

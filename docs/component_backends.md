@@ -22,8 +22,9 @@ reference and optional backend implementations in one file:
 | Functional directory | Mathematical family and source | Implementations |
 | --- | --- | --- |
 | `attention/` | [softmax attention](../tierweave/modeling/gpt/components/attention/softmax.py) | SDPA, eager, FlashAttention-2/4, native CP and TE CP |
+| `attention/` | [Gated DeltaNet](../tierweave/modeling/gpt/components/attention/gated_delta.py) | PyTorch reference and FLA chunk recurrence |
 | `ffn/` | [dense feed-forward](../tierweave/modeling/gpt/components/ffn/dense.py) | GELU, SwiGLU and Liger SwiGLU |
-| `ffn/` | [mixture of experts](../tierweave/modeling/gpt/components/ffn/moe.py) | Native EP and ScatterMoE |
+| `ffn/` | [mixture of experts](../tierweave/modeling/gpt/components/ffn/moe.py) | Native EP, ScatterMoE, SonicMoE, DeepEP + DeepGEMM and FlashComm |
 | `norm/` | [RMS normalization](../tierweave/modeling/gpt/components/norm/rms.py) | Reference, PyTorch and Liger RMSNorm |
 | `embedding/` | [learned embeddings](../tierweave/modeling/gpt/components/embedding/learned.py) | Token and absolute-position embeddings |
 | `head/` | [linear projection](../tierweave/modeling/gpt/components/head/linear.py) | Untied vocabulary projection |
@@ -33,7 +34,7 @@ both dense FFN and MoE. Backend loading and validation helpers stay in
 `components/utils.py`; training completion adapters remain in `training/adapters`.
 Future mathematical families can add files within the appropriate functional
 directory. Head counts, activation choices and backend names do not create
-further directory levels. This organization adds no new high-performance backend.
+further directory levels.
 
 For source navigation, start with the file map at the top of
 [`components/__init__.py`](../tierweave/modeling/gpt/components/__init__.py).
@@ -44,9 +45,10 @@ Search for the named factory instead of reading the whole file;
 indices use symbols rather than line numbers. `registry.py` and `utils.py` list
 their helper entry points in the same place. Update the package maps and file
 index alongside each implementation. Only implemented entries belong in these
-indices; planned backends are not capability declarations. Exact dependency versions, dtype lists
-and full constraints remain in `register_component` records, available through
-the existing catalogue queries below.
+indices; planned backends are not capability declarations. Dependency names,
+precision contracts and constraints are in `register_component` records, available
+through the catalogue queries below. Exact release/source pins and build
+requirements also appear in each backend's documentation.
 
 Alternative backends for the same operation are mathematically equivalent when
 their configuration, parameters and input/output layout mappings agree. Different
@@ -71,7 +73,8 @@ below use existing community kernels.
 | `backend` | Implementation provider, such as `torch`, `flash_attn`, `liger` or `scattermoe`. |
 | `dependencies` | Distribution requirements, such as `flash-attn>=2.5.5,<3`; these are not import-module names. |
 | `devices` | Declared device types. Empty means unspecified, not universally supported. |
-| `dtypes` | Declared kernel/input dtypes; constraints clarify projection or parameter requirements. Empty means unspecified. |
+| `dtypes` | Legacy display summary of kernel/input dtypes. It does not specify parameter/output dtype or valid combinations; empty means unspecified. |
+| `contracts` | Complete named mode/precision/communication combinations. `None` means unknown; every builtin has explicit contracts. |
 | `constraints` | Shape, layout, precision, autograd and required construction-argument restrictions. |
 | `parameter_schema` | A parameter recipe identifier. Matching dimensions, flags and subfactories are still required for compatible weights. |
 
@@ -87,7 +90,8 @@ Modes describe the component's calculation, not availability of an engine:
   support this without implementing any cache themselves.
 
 The current full-sequence Attention factories have no cache/history argument,
-so they declare only training and prefill. Calling them with one token does not
+so none declares decode; TE CP is training-only, while the others also declare
+prefill. Calling them with one token does not
 make them an incremental decoder. Learned embeddings also omit decode because
 their positions always start at zero. No inference engine or KV cache execution
 is introduced. Mode tags do not change `nn.Module.training`, enable/disable
@@ -97,17 +101,119 @@ Capabilities are declarations, not evidence that a package is installed or a
 GPU kernel has been validated on this machine. Querying them does not probe the
 environment. See [validation](validation.md) for separate execution evidence.
 
+## Precision and communication contracts
+
+The 21 builtins declare 69 canonical combinations. Each `ComponentContract`
+describes one correlated choice, with the fields below. Records can cover more
+than one mode when their calculation and precision are identical.
+[`components/contracts.py`](../tierweave/modeling/gpt/components/contracts.py)
+defines the records; leaf registrations call the metadata-only builders in
+[`precision_recipes.py`](../tierweave/modeling/gpt/components/precision_recipes.py).
+The explicit training bridge is
+[`training/adapters/component.py`](../tierweave/training/adapters/component.py).
+
+| Field | Meaning |
+| --- | --- |
+| `name` | Selection identifier, usually `bfloat16`, `float16`, `float32` or `float64`; embeddings use names such as `int64-bfloat16`. |
+| `modes` | Supported subset of the implementation's modes. Every declared mode has at least one record. |
+| `forward` | Core `AdapterComputePrecision`: versioned `recipe`, typed `inputs`/`outputs`, and named internal `guarantees`. |
+| `backward` | Separate computation declaration, required for training. Its arithmetic can differ from forward. |
+| `communication` | Tuple of logical group requirements and phase payloads. An empty tuple explicitly declares local computation. |
+| `constraints` | Conditions on this combination in addition to the implementation's overall constraints. |
+| `autocast` | Declared autocast policy. All builtin records currently use `disabled`. |
+
+Forward's standard ports are `inputs["activation"]`, `inputs["weight"]` and
+`outputs["activation"]`. The weight port covers all trainable parameters in
+the builtin's canonical combination. Backward declares `output_gradient`, the
+saved `activation` and `weight` inputs, and `input_gradient`/`weight_gradient`
+outputs. Learned embeddings take integer token IDs at the activation input,
+produce floating activations and have no input-gradient port. Their eight
+combinations pair int32/int64 IDs with four floating table dtypes.
+
+All other current records describe matching activation/parameter/output dtypes
+with autocast disabled. This is an explicit supported subset, not an exhaustive
+enumeration of every direct-call or autocast combination accepted by PyTorch or
+an optional backend. In particular, the FlashAttention wrappers can still accept
+autocast projections outside these bound contracts. Registering the subset does
+not change their execution behavior. Float64 records describe standalone module
+ports; they do not extend the training store's supported weight-storage dtypes.
+
+`guarantees` names internal facts rather than deriving them from input dtype.
+For example, eager attention converts Q/K and softmax scores to float32 even
+with float64 input; reference RMSNorm also normalizes in float32 before casting
+back. Reference Gated DeltaNet retains float64 state for float64 input and uses
+float32 state for lower dtypes. DeepGEMM's wrapper uses float32 weight-gradient
+operands and temporaries, but PyTorch matmul policy still determines the actual
+arithmetic. The FLA and DeepGEMM kernel accumulation guarantees are
+`backend_defined`. Neither `unknown`, `backend_defined`, nor an omitted guarantee
+means float32 accumulation. A versioned recipe identifies the complete casting
+and arithmetic policy; these summaries are not a per-operation graph or a
+numerical-equivalence test.
+
+Each `ComponentCommunication` names a logical `group` slot, required `adapter`,
+supported `backends`, forward/backward protocol IDs, phase payloads and
+constraints. Payloads reuse `AdapterCommunicationPrecision`: channel name,
+wire dtype, versioned codec, optional scale schema, reduction operation and
+reduction precision. Backend-owned route/control encodings stay in constraints
+when their wire dtype is not guaranteed; DeepEP's `topk_idx_t` is one example.
+No tensor value, native handle or dynamic quantization scale is serialized.
+
+| Implementation | Logical slot | Adapter | Process-group backends |
+| --- | --- | --- | --- |
+| `context_parallel` | `cp` | `native` | Gloo, NCCL |
+| `expert_parallel` | `ep` | `native` | Gloo, NCCL |
+| `te_context_parallel` | `cp` | `transformer_engine` | NCCL |
+| `deep_ep_deepgemm` | `ep` | `deep_ep` | NCCL |
+| `flash_comm` | `ep` | `flash_comm` | NCCL |
+| Other builtins | None | Local computation | None |
+
+The logical slot is not a communicator name or rank set. Explicit binding maps
+it to the caller's actual `GroupSpec`; the module separately retains its native
+`process_group` handle. Existing adapters validate that live binding and own
+communication completion. These declarations never create groups or buffers.
+Parameter-replica reductions remain caller-declared and are separate from the
+component's internal CP/EP traffic.
+
+`contracts=None` for a custom registration means its precision and communication
+are unknown, including whether it is local. It is different from a known
+contract with `communication=()`. Native EP's registered contracts describe its
+default GELU experts. Supplying an arbitrary `expert_factory`, including a
+SwiGLU factory, marks that constructed module's contracts unknown; binding the
+default contract is rejected. That module can keep the existing unbound execution
+path; replacing its `ComponentInfo` alone does not remove the unknown marker.
+Declared precision for custom experts requires a dedicated custom implementation
+with its own verified contracts and adapter obligations.
+
 ## List or inspect implementations
 
 ```python
-from dataclasses import asdict
 from tierweave.modeling.gpt import get_component_info, list_components
 
 for info in list_components("attention", mode="training"):
     print(info.name, info.backend, info.modes)
 
-properties = asdict(get_component_info("norm", "liger_rms_norm"))
+info = get_component_info("norm", "liger_rms_norm")
+properties = info.to_dict()  # JSON-safe copies of immutable nested declarations.
+record = info.get_contract("bfloat16", mode="training")
+print(record.forward.inputs, record.forward.guarantees)
+
+matches = info.find_contracts(
+    mode="training", inputs={"activation": "bfloat16", "weight": "bfloat16"},
+    outputs={"activation": "bfloat16"},
+)
+selected = list_components(
+    "mlp", mode="decode", input_dtype="bfloat16",
+    output_dtype="bfloat16", weight_dtype="bfloat16",
+)
 ```
+
+Use `to_dict()` for JSON/export instead of `dataclasses.asdict`: the contracts
+contain immutable mapping proxies. All query conditions must match the **same
+record**. The query does not take a cross product of independently supported
+input, weight or output dtypes. A precision-filtered query excludes unknown
+contracts; an unfiltered catalogue can still show them. `list_components` and
+the CLI select implementations while retaining each implementation's full
+metadata; use `info.find_contracts(...)` to retrieve only its matching records.
 
 The command-line catalogue also works without PyTorch or any optional backend:
 
@@ -115,7 +221,15 @@ The command-line catalogue also works without PyTorch or any optional backend:
 python -m examples.list_components
 python -m examples.list_components --mode decode --json
 python -m examples.list_components --kind mlp --mode training
+python -m examples.list_components --kind embedding --input-dtype int64 \
+  --weight-dtype bfloat16 --output-dtype bfloat16 --json
+python -m examples.list_components --kind mlp --mode decode \
+  --input-dtype bfloat16 --weight-dtype bfloat16 --output-dtype bfloat16
 ```
+
+The text view shows contract counts and logical group slots. JSON includes all
+records and phase payloads; filters choose implementations with at least one
+matching record rather than removing their other records from the exported info.
 
 The catalogue contains:
 
@@ -124,8 +238,9 @@ The catalogue contains:
 | Embedding | `learned` | training, prefill |
 | Attention | `sdpa`, `eager`, `flash_attn`, `flash_attn4`, `context_parallel` | training, prefill |
 | TE CP Attention | `te_context_parallel` | training |
+| Gated DeltaNet | `gated_delta`, `fla_gated_delta` | training, prefill |
 | Dense FFN (`mlp` slot) | `gelu`, `swiglu`, `liger_swiglu` | training, prefill, decode |
-| MoE (`mlp` slot) | `expert_parallel`, `scattermoe` | training, prefill, decode |
+| MoE (`mlp` slot) | `expert_parallel`, `scattermoe`, `sonicmoe`, `deep_ep_deepgemm`, `flash_comm` | training, prefill, decode |
 | Norm | `rms_norm`, `torch_rms_norm`, `liger_rms_norm` | training, prefill, decode |
 | Head | `linear` | training, prefill, decode |
 
@@ -135,6 +250,186 @@ Bind them with `partial` as in [module parallelism](module_parallelism.md).
 `te_context_parallel` uses the same pair and requires the TE training adapter.
 Catalogue membership does not imply every factory can be invoked with config
 alone or with arbitrary combinations of arguments.
+
+## Gated DeltaNet reference and FLA
+
+`attention/gated_delta.py` is a separate mathematical family from softmax
+attention. It provides `gated_delta` (PyTorch reference) and `fla_gated_delta`
+(FLA chunk kernel) with the same parameters, initialization and pre/postprocessing.
+Both start each complete sequence from a zero state. For each head, define
+normalized SiLU query/key projections, SiLU values, learned negative log decay
+`g = -exp(A_log) * softplus(a_proj(x) + dt_bias)` and
+`beta = sigmoid(b_proj(x))`. The recurrence is:
+
+```text
+D_t = exp(g_t) * S_(t-1)
+S_t = D_t + beta_t * outer(k_t, v_t - k_t.T @ D_t)
+o_t = scale * q_t.T @ S_t
+```
+
+The output applies per-head RMSNorm, a SiLU output gate and a linear projection.
+Q/K normalization uses `x / sqrt(sum(x*x) + qk_norm_eps)` in the wrapper, so
+the FLA call disables its internal normalization. `scale` defaults to
+`head_dim**-0.5`. The reference preserves FP64 for checking derivatives and uses
+FP32 recurrence accumulation for lower input dtypes. Floating-point reduction
+and chunking differences are expected.
+
+This first subset omits short convolution, grouped value heads, padding masks,
+packed sequences, CP and persistent decode state, and requires `dropout=0`.
+It is not a drop-in checkpoint loader for an upstream full GatedDeltaNet layer.
+The two TierWeave implementations exchange weights directly when configuration
+and factory kwargs match. Future automatic precision alignment remains unimplemented.
+
+```python
+from functools import partial
+from tierweave.modeling.gpt import GPTComponents, build_gpt
+from tierweave.modeling.gpt.components import (
+    gated_delta_attention, fla_gated_delta_attention,
+)
+
+reference = build_gpt(config, GPTComponents(attention="gated_delta"))
+accelerated = build_gpt(config, GPTComponents(attention="fla_gated_delta"))
+accelerated.load_state_dict(reference.state_dict())
+# Optional matching widths/normalization/scale can be bound on either factory:
+selected = partial(fla_gated_delta_attention, head_dim=64, value_head_dim=128,
+                   qk_norm_eps=1e-6)
+```
+
+FLA requires a separately installed `flash-linear-attention` CUDA environment
+providing `fla.ops.gated_delta_rule.chunk_gated_delta_rule`. The reviewed
+[upstream source pin `4be5978`](https://github.com/fla-org/flash-linear-attention/tree/4be5978b2636e0d59d364931fb790b88c71ff3ec)
+uses `[B,T,H,D]` tensors and no `head_first` argument. Its CUDA extra specifies
+PyTorch ≥2.7, Triton ≥3.3 and Transformers ≥5.6.2,<6; follow its installation
+instructions outside this repository. The adapter supports compatible NVIDIA GPUs, FP16/BF16 and key/value head widths in `{16,32,64,128}` on the current
+CUDA device. Inputs and all parameters use explicit matching dtypes; autocast
+is rejected. There is no dependency download, fallback, cache or inference engine.
+
+## Additional MoE backends
+
+These adapters call separately installed upstream libraries. No dependency
+source, binary, submodule or installation hook is included in TierWeave. The
+new dependencies below are documented rather than added to the base install or
+new packaging extras. Importing the catalogue still imports none of them.
+
+| Name | Computation and supported subset | Training binding |
+| --- | --- | --- |
+| `sonicmoe` | SonicMoE's public router/top-k/experts autograd function; local SwiGLU experts, FP16/BF16, NVIDIA GPU, optional expert bias, widths divisible by 16 | Ordinary functional adapter; no EP communication |
+| `deep_ep_deepgemm` | DeepEP V2.6 expanded dispatch/combine plus DeepGEMM grouped BF16 forward and input-gradient GEMMs; weight gradients use per-expert FP32 PyTorch matmul; bias-free SwiGLU, widths divisible by 128 | `make_deep_ep_invocation_factory()` and `deep_ep_fused_implementations()` |
+| `flash_comm` | FlashComm fused dispatch/FC1 and FC2/combine **forward**; backward explicitly replays native all-to-all and PyTorch experts; single-node BF16, NVIDIA GPU, bias-free SwiGLU, widths divisible by 128 | `make_flash_comm_invocation_factory()` and `flash_comm_fused_implementations()` |
+
+All three select top-k logits and softmax over those selected logits. There is
+no implicit auxiliary loss, capacity-based token dropping or full-expert
+softmax. Top-k one has zero router gradient. Their reference is
+`build_expert_parallel_moe(..., expert_factory=swiglu_mlp,
+expert_signature="torch.swiglu_mlp.v1")` with matching expert count, top-k and
+bias. Native EP defaults to GELU, so its default weights are **not** interchangeable
+with these SwiGLU variants. Global expert IDs and complete two-dimensional
+`router`, `experts.<id>.gate`, `up`, `down` weights are preserved; differentiable
+packing on each forward respects functional weight injection and Muon units.
+Casting/gate placement and reduction orders differ across implementations.
+
+The DeepEP wrapper implements the dispatch/combine adjoints explicitly; raw
+DeepGEMM out-parameter GEMMs do not provide autograd. It does not use FP8/FP4
+or claim a quantized recipe is numerically interchangeable with BF16. FlashComm
+does not provide autograd for `EPOverlapKernels`; the wrapper's native backward
+is deliberate and has extra compute/communication cost. It is not the older
+`triton_dist.function.nvidia.ep_moe_fused` API, which has a separate global
+context and different restrictions. None of these adapters promises an
+end-to-end speedup; packing, reference gradients and control synchronization
+must be included in benchmarks.
+
+The reviewed dependency interfaces are:
+
+| External dependency | Reviewed source/build requirements |
+| --- | --- |
+| `sonic-moe` (import `sonicmoe`) | [0.1.2 public API](https://github.com/Dao-AILab/sonic-moe/blob/0.1.2/sonicmoe/functional/__init__.py), `moe_TC_softmax_topk_layer`; [release requirements](https://github.com/Dao-AILab/sonic-moe/blob/0.1.2/pyproject.toml) include Python ≥3.12, PyTorch ≥2.7.1 and ≤2.9.1, CUTLASS DSL 4.4.2 and quack ≥0.3.11. The release reports `0.1.2.post1`; later main uses newer dependencies despite a similar version string. |
+| `deep-ep` (import `deep_ep`) | [V2.6 source pin `091d508`](https://github.com/deepseek-ai/DeepEP/tree/091d508330867de3e77c00c2c1afda14bb6e1219), `EPBuffer`; this generation requires a supported NVIDIA GPU, CUDA ≥13.1, PyTorch ≥2.10 and NCCL ≥2.32.3/NCCL Gin. The old V1 `Buffer` API is not supported. |
+| `deep-gemm` (import `deep_gemm`) | [2.9.4 source pin `09e7d8e`](https://github.com/deepseek-ai/DeepGEMM/tree/09e7d8e7edfb12b84042526bff814844b2c1dbbf), `m_grouped_bf16_gemm_nt_contiguous` and `get_mk_alignment_for_contiguous_layout`; use the upstream DeepJIT/CUDA build on a supported NVIDIA GPU. |
+| `flash-comm` (import `flash_comm`) | [Triton-distributed source pin `5faca68`, FlashComm subtree](https://github.com/ByteDance-Seed/Triton-distributed/tree/5faca681ba50fd6ac5fc7e99db6b885cdd0add2b/FlashComm); build its separate CUDA/CuTeDSL extension and use `flash_comm.ep_overlap.EPOverlapKernels`. Installing `triton` alone is insufficient. Follow that source revision's build requirements. |
+
+Install each backend in an upstream-compatible environment; these constraints
+are not a single environment lock. In particular, the reviewed SonicMoE release
+and DeepEP V2.6 have different PyTorch requirements. Changing upstream revisions
+requires rechecking their public API and rerunning GPU validation.
+
+Local selection needs no distributed setup:
+
+```python
+from functools import partial
+from tierweave.modeling.gpt import GPTComponents
+from tierweave.modeling.gpt.components import build_sonicmoe
+
+components = GPTComponents(mlp=partial(build_sonicmoe, num_experts=8, top_k=2))
+```
+
+For DeepEP, the application first initializes the matching native NCCL group,
+sets its CUDA device and collectively creates the buffer. For example, with
+an existing `ep_group: GroupSpec`, `ep_process_group` and bias-free `config`:
+
+```python
+import deep_ep
+from functools import partial
+from tierweave.modeling.gpt import GPTComponents, build_gpt, bind_component_contract
+from tierweave.modeling.gpt.components import build_deep_ep_deepgemm_moe
+from tierweave.training.adapters import (
+    gpt_invocations, make_deep_ep_invocation_factory, deep_ep_fused_implementations,
+)
+
+buffer = deep_ep.EPBuffer(
+    ep_process_group, num_max_tokens_per_rank=4096,
+    hidden=config.hidden_size, num_topk=2, use_fp8_dispatch=False,
+    explicitly_destroy=True,
+)
+components = GPTComponents(mlp=partial(
+    build_deep_ep_deepgemm_moe, group=ep_group, process_group=ep_process_group,
+    buffer=buffer, num_experts=8, top_k=2, max_tokens_per_rank=4096,
+))
+invocation_factory = make_deep_ep_invocation_factory()
+implementations = deep_ep_fused_implementations()
+model = build_gpt(config, components)
+for block in model.blocks:
+    bind_component_contract(block.mlp, "bfloat16", groups={"ep": ep_group})
+calls = gpt_invocations(model, invocation_factory=invocation_factory)
+# Configure matching BF16 ParameterSpecs; pass implementations to TorchBackend.
+# Other components remain unbound until their recipes are selected explicitly.
+# After every task/saved handle has retired and the engine/backend are drained:
+# buffer.destroy()
+```
+
+FlashComm follows the same explicit setup pattern with caller-owned
+`EPOverlapKernels`, matching `max_m`, `hidden`, `topk`, `num_experts`,
+`local_world_size` and `ep_group`. Bind it via
+`partial(build_flash_comm_moe, group=ep_group, process_group=ep_process_group,
+kernels=kernels, num_experts=8, top_k=2)` and select the FlashComm adapter pair.
+All ranks finalize `kernels` collectively only after work is drained.
+Use `expert_alignment=EPOverlapKernels.cluster_tile_m` and
+`num_worst_tokens=-1` (dynamic count polling). This wrapper supports at most
+1024 experts and int32 upstream routing metadata; it converts top-k indices
+at the kernel boundary. Each rank must supply at least one local token, and
+each destination rank must receive at least one routed token. Collective checks
+reject unsupported empty source/destination ranks before fused launches;
+individual unused experts are allowed. Positive fixed `num_worst_tokens` is
+rejected because under-allocation in that upstream mode can overrun storage.
+The source and destination checks add collective/control overhead.
+
+Both distributed adapters declare completion-ordered whole forward/backward
+protocols, including recomputation. They retain borrowed contexts and check
+identity, group and device bindings. DeepEP calls explicitly join communication
+to the calling stream before returning; FlashComm includes the post-push barrier
+and reduce. Failed training phases drain the CUDA device before releasing
+retained state. Direct module calls outside these adapters do not provide that
+failure cleanup. They do not create groups, destroy resources or recover failed
+distributed operations. The native-only adapter rejects their declarations.
+
+One atomic execution unit uses one declared group and the selected adapter's
+supported backend(s). Native modules can share that group; mixing DeepEP,
+FlashComm and TE inside one atomic unit requires a dedicated combined adapter
+or separate execution units. Calls sharing external buffers must not overlap
+across engines/streams. Reserve their persistent memory outside TierWeave's
+parameter arenas and include it in available-memory planning. Router gradients
+require SUM over router replicas; expert gradients reduce only across replicas
+of the same global expert. Retain/recompute and first-order backward are
+supported; autocast, tensor subclasses and `torch.compile` are rejected.
 
 ## Initial optional integrations
 
@@ -257,15 +552,92 @@ python -m examples.train_gpt --device cpu --norm torch_rms_norm
 python -m examples.train_gpt --device cuda --dtype bfloat16 --attention flash_attn4
 ```
 
+## Bind a precision recipe before training
+
+Construction attaches the registered `ComponentInfo`; it does not select a
+precision contract. Select contracts before creating `gpt_invocations`, using
+the intended execution/storage precision instead of examining the freshly
+initialized parameters. This example selects BF16 for a default local model:
+
+```python
+from tierweave.modeling.gpt import build_gpt, bind_component_contract
+from tierweave.training.adapters import gpt_invocations
+
+model = build_gpt(config)
+bind_component_contract(model.embedding, "int64-bfloat16", mode="training")
+for block in model.blocks:
+    for component in (block.attention_norm, block.attention, block.mlp_norm, block.mlp):
+        bind_component_contract(component, "bfloat16", mode="training")
+bind_component_contract(model.head.norm, "bfloat16", mode="training")
+bind_component_contract(model.head.projection, "bfloat16", mode="training")
+calls = gpt_invocations(model, activation_policy="recompute")
+# Supply int64 token IDs; configure each ParameterSpec(dtype="bfloat16").
+# ParameterStore owns the eventual compute weights and their placement.
+```
+
+`bind_component_contract` returns a `BoundComponentContract` containing the
+selected record, mode and actual group mapping. It does not call `.to()`, enable
+autocast, change `module.training`, initialize communication or run a precision
+comparison. It intentionally does not infer a record from construction-time
+parameters: the eventual ParameterStore compute weights can have a different
+dtype from the model's initial tensors. Direct module execution still requires
+the caller to supply compatible tensors and parameters.
+
+For a communicating component, pass the actual group explicitly, for example
+`bind_component_contract(block.mlp, "bfloat16", groups={"ep": ep_group})`.
+The bound `GroupSpec` must match the one already attached by its factory. The
+native process-group handle stays on the module; it is not passed as a contract
+field. Omitting `groups` can reuse the component's single existing group, but
+does not create one. Choose the corresponding invocation/completion adapter as
+shown above for DeepEP, or in [module parallelism](module_parallelism.md) for
+native CP/EP and TE.
+
+Training adapters carry selected recipes into their precision profile and plan
+identity. They check storage/parameter-gradient declarations and runtime injected
+weight dtypes, the selected autocast policy, and relevant communication bindings.
+When the component itself is an execution boundary, they also validate its
+activation/output-gradient inputs and forward/input-gradient outputs. Within a
+larger composite invocation, component facts are namespaced; the adapter does
+not infer the composite's hidden activation dataflow. Only outermost selected
+components contribute when a selected component contains another selection.
+Changing a selection after adapter construction requires rebuilding the adapter
+and plan. Unselected components retain the existing adapter behavior; they are
+not assigned a guessed contract.
+
+These declarations and checks provide queryable precision choices. Automatic
+casting, backend selection, numerical comparison and precision alignment remain
+unimplemented. Selecting a record does not validate the optional kernel on the
+current machine or change supported execution modes.
+
 ## Register another implementation
 
 ```python
-from tierweave.modeling.gpt import register_component
+from tierweave.core.precision import AdapterComputePrecision
+from tierweave.modeling.gpt import ComponentContract, register_component
+
+bf16 = ComponentContract(
+    name="bfloat16", modes=("training", "prefill", "decode"),
+    forward=AdapterComputePrecision(
+        "my_kernels.rms.forward.v1",
+        inputs={"activation": "bfloat16", "weight": "bfloat16"},
+        outputs={"activation": "bfloat16"},
+        guarantees={"normalization_arithmetic": "backend_defined"},
+    ),
+    backward=AdapterComputePrecision(
+        "my_kernels.rms.backward.v1",
+        inputs={"output_gradient": "bfloat16", "activation": "bfloat16", "weight": "bfloat16"},
+        outputs={"input_gradient": "bfloat16", "weight_gradient": "bfloat16"},
+        guarantees={"normalization_arithmetic": "backend_defined"},
+    ),
+    communication=(), autocast="disabled",
+    constraints=("Matching BF16 activation/parameter dtype; autocast disabled.",),
+)
 
 @register_component(
     "norm", "my_norm", modes=("training", "prefill", "decode"),
     backend="my_kernels", dependencies=("my-kernels",),
     devices=("cuda",), dtypes=("bfloat16",),
+    contracts=(bf16,),
     parameter_schema="rms_norm.weight.v1",
     constraints=("Local tensors; first-order backward only.",),
 )
@@ -275,7 +647,10 @@ def my_norm(config):
 ```
 
 The decorator preserves the callable and never constructs a module. The old
-two-argument form still works and conservatively declares training only.
+two-argument form still works and conservatively declares training only, with
+`contracts=None`. A registration with explicit contracts must cover every mode;
+each training record must include backward computation and backward protocols
+for its communicating groups. State only guarantees the implementation provides.
 `get_component_info(kind, partial(registered_factory, ...))` exposes the original
 declaration; explicit bound arguments still have to satisfy its constraints.
 Aliases with identical declarations remain usable as callables. Conflicting
@@ -286,12 +661,15 @@ usable and have unknown metadata rather than inferred capabilities.
 `gpt_invocations` checks it, including nested/per-layer components and custom
 invocation factories, and rejects declarations that omit training. Direct calls
 to factories preserve their original behavior and do not automatically attach
-this construction metadata; hand-built or unregistered modules retain their
-author's adapter obligations. Neither `.eval()` nor a prefill tag can substitute
+this construction metadata; a hand-built module can explicitly attach the
+registered info as `_tierweave_component_info` before selecting a contract.
+Hand-built or unregistered modules retain their author's adapter obligations.
+Neither `.eval()` nor a prefill tag can substitute
 for an explicit inference interface.
 
 Larger fusions such as residual+norm and norm+MLP belong in the existing Block
 factory. Linear+cross-entropy needs an explicit head/loss training boundary.
-DeepEP, Ring/USP and fused distributed MoE still need their own completion and
-group adapters; these are not implied by registering a library name. TE CP now
-has a dedicated adapter for the documented subset. No inference is implemented.
+Ring/USP and unsupported distributed variants still need explicit completion
+and group adapters; these are not implied by registering a library name.
+TE CP, DeepEP and FlashComm have dedicated adapters for the subsets documented
+above. No inference engine is implemented.

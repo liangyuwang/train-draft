@@ -39,6 +39,8 @@ from typing import Any
 
 from ...config import GPTConfig
 from .....core.communication import GroupSpec
+from ..contracts import ComponentCommunication
+from ..precision_recipes import _channel, _matching_contracts
 from ..registry import register_component
 from ..utils import (
     _check_te_precision, _check_te_qkv, _check_te_tensor, _load_transformer_engine, _validate_process_group,
@@ -77,6 +79,10 @@ def _attention(config: GPTConfig, *, sdpa: bool) -> Any:
 
 @register_component(
     "attention", "sdpa", modes=("training", "prefill"), backend="torch",
+    contracts=_matching_contracts(
+        "tierweave.attention.sdpa", modes=("training", "prefill"),
+        forward_guarantees={"attention_arithmetic": "backend_defined", "projection_arithmetic": "backend_defined"},
+        backward_guarantees={"arithmetic": "backend_defined"}),
     dependencies=("torch",), devices=("cpu", "cuda"),
     constraints=("Full sequences; no KV cache or incremental decode",),
     parameter_schema="attention.qkv_projection.v1",
@@ -87,6 +93,13 @@ def sdpa_attention(config: GPTConfig) -> Any:
 
 @register_component(
     "attention", "eager", modes=("training", "prefill"), backend="torch",
+    contracts=_matching_contracts(
+        "tierweave.attention.eager", modes=("training", "prefill"),
+        forward_guarantees=lambda dtype: {
+            "qk_matmul_operands": "float32", "attention_scores": "float32", "softmax": "float32",
+            "probabilities": dtype, "matmul_arithmetic": "backend_defined"},
+        backward_guarantees={"softmax_operands": "float32", "matmul_arithmetic": "backend_defined"},
+        constraints=("Q/K and softmax explicitly use float32 even for float64 inputs; probabilities cast to V dtype.",)),
     dependencies=("torch",), devices=("cpu", "cuda"),
     constraints=("Full sequences; no KV cache or incremental decode",),
     parameter_schema="attention.qkv_projection.v1",
@@ -124,6 +137,10 @@ def _check_flash_attention_tensor(qkv: Any) -> None:
 
 @register_component(
     "attention", "flash_attn", modes=("training", "prefill"), backend="flash_attn",
+    contracts=_matching_contracts(
+        "tierweave.attention.flash_attn2", modes=("training", "prefill"), dtypes=("float16", "bfloat16"),
+        forward_guarantees={"kernel_accumulation": "backend_defined", "projection_arithmetic": "backend_defined"},
+        backward_guarantees={"kernel_accumulation": "backend_defined", "projection_arithmetic": "backend_defined"}),
     dependencies=("torch", "flash-attn>=2.5.5,<3"), devices=("cuda",), dtypes=("float16", "bfloat16"),
     constraints=("flash-attn >= 2.5.5; NVIDIA GPU",
                  "Head dimension <= 256; dimensions > 192 require dropout=0",
@@ -177,6 +194,19 @@ def flash_attention(config: GPTConfig) -> Any:
 
 @register_component(
     "attention", "context_parallel", modes=("training", "prefill"), backend="torch",
+    contracts=_matching_contracts(
+        "tierweave.attention.context_parallel", modes=("training", "prefill"),
+        forward_guarantees={"attention_arithmetic": "backend_defined", "projection_arithmetic": "backend_defined"},
+        backward_guarantees={"arithmetic": "backend_defined"},
+        communication=lambda dtype: (ComponentCommunication(
+            group="cp", adapter="native", forward_protocol="tierweave.parallel.forward.v1",
+            backward_protocol="tierweave.parallel.backward.v1", backends=("gloo", "nccl"),
+            forward=(_channel("shape_metadata", "int64"), _channel("key_value", dtype)),
+            backward=(_channel("key_value_gradient", dtype, reduction="sum"),),
+            constraints=("Equal contiguous sequence shards; NCCL all-gather or Gloo all-to-all emulation.",
+                         "Backward sums remote K/V gradient contributions; accumulation arithmetic is backend-defined.",
+                         "Parameter replica reductions are caller-declared, outside this component."),
+        ),)),
     dependencies=("torch",), devices=("cpu", "cuda"),
     constraints=("Explicit GroupSpec and native process_group required", "Equal contiguous sequence shards; dropout=0",
                  "All-gather KV reference; no KV cache or incremental decode"),
@@ -289,6 +319,10 @@ def _check_flash_attention4_tensor(qkv: Any) -> None:
 
 @register_component(
     "attention", "flash_attn4", modes=("training", "prefill"), backend="flash_attn4",
+    contracts=_matching_contracts(
+        "tierweave.attention.flash_attn4", modes=("training", "prefill"), dtypes=("float16", "bfloat16"),
+        forward_guarantees={"kernel_accumulation": "backend_defined", "projection_arithmetic": "backend_defined"},
+        backward_guarantees={"kernel_accumulation": "backend_defined", "projection_arithmetic": "backend_defined"}),
     dependencies=("torch", "flash-attn-4>=4.0.0b28,<4.1"), devices=("cuda",),
     dtypes=("float16", "bfloat16"),
     constraints=("NVIDIA GPU; input on the current CUDA device",
@@ -355,6 +389,20 @@ def flash_attention4(config: GPTConfig) -> Any:
 
 @register_component(
     "attention", "te_context_parallel", modes=("training",), backend="transformer_engine",
+    contracts=_matching_contracts(
+        "tierweave.attention.transformer_engine_cp", modes=("training",), dtypes=("float16", "bfloat16"),
+        forward_guarantees={"kernel_accumulation": "backend_defined", "projection_arithmetic": "backend_defined"},
+        backward_guarantees={"kernel_accumulation": "backend_defined", "projection_arithmetic": "backend_defined"},
+        communication=lambda dtype: (ComponentCommunication(
+            group="cp", adapter="transformer_engine", backends=("nccl",),
+            forward_protocol="tierweave.transformer_engine.cp.forward.v1",
+            backward_protocol="tierweave.transformer_engine.cp.backward.v1",
+            forward=(_channel("attention_values", dtype),),
+            backward=(_channel("attention_gradients", dtype),),
+            constraints=("Caller-owned CP group; equal DualChunkSwap shards; p2p, all_gather or a2a selected at construction.",
+                         "TE owns internal exchange packing and gradient reductions; accumulation is backend-defined.",
+                         "Parameter replica reductions are caller-declared, outside this component."),
+        ),)),
     dependencies=("torch", "transformer-engine[pytorch]>=2.21,<2.22"),
     devices=("cuda",), dtypes=("float16", "bfloat16"),
     constraints=("Explicit GroupSpec and NCCL handle with at least two ranks; CUDA required at construction",

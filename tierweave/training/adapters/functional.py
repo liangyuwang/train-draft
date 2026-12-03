@@ -14,6 +14,7 @@ from typing import Any, Mapping
 from ...core.weights import WeightView
 from ..block_contracts import GradientSink
 from ..precision_contracts import AdapterPrecisionProfile
+from .component import ComponentBindings
 
 
 @dataclass
@@ -87,6 +88,15 @@ class FunctionalBlock:
         self.parameter_names = dict(parameter_names)
         self.parameter_keys = tuple(dict.fromkeys(parameter_names.values()))
         self._activation_policy = activation_policy
+        self._component_bindings = ComponentBindings.from_module(
+            module, self.parameter_names, supported_adapters=getattr(self, "supported_adapters", ()),
+            group=getattr(self, "_group", None), protocols=getattr(self, "protocols", ()),
+        )
+        if self._component_bindings is not None:
+            derived = self._component_bindings.profile
+            if precision_profile is not None and precision_profile != derived:
+                raise ValueError("Explicit precision_profile conflicts with bound component contracts")
+            precision_profile = derived
         self._precision_profile = precision_profile
 
     @property
@@ -96,6 +106,11 @@ class FunctionalBlock:
     @property
     def precision_profile(self) -> AdapterPrecisionProfile | None:
         return self._precision_profile
+
+    def validate_parameter_precision(self, parameters: Any) -> None:
+        """Validate selected recipes against resolved store metadata, not initial tensors."""
+        if self._component_bindings is not None:
+            self._component_bindings.validate_parameters(self.module, parameters)
 
     def _parameters(self, lease: WeightView, *, grad: bool) -> tuple[dict[str, Any], dict[str, Any]]:
         if lease.released:
@@ -147,6 +162,8 @@ class FunctionalBlock:
             raise RuntimeError("FunctionalBlock training cannot run under inference_mode")
         if lease.version != version:
             raise RuntimeError("Forward weight version mismatch")
+        if self._component_bindings is not None:
+            self._component_bindings.validate_runtime(self.module, lease, input, phase="forward")
         input_version = self._input_version(input)
         retain = self.activation_policy == "retain"
         parameters, unique = self._parameters(lease, grad=retain)
@@ -164,6 +181,8 @@ class FunctionalBlock:
         self._check_input(graph_input, input_version, "during forward")
         if not isinstance(output, torch.Tensor):
             raise TypeError("FunctionalBlock expects one Tensor output")
+        if self._component_bindings is not None:
+            self._component_bindings.validate_output(output, phase="forward")
         visible_output = self._preserve_weight_alias(output.detach(), lease)
         return ForwardRecord(
             graph_input, visible_output.detach(), version, cpu_rng, cuda_rng, training,
@@ -198,6 +217,10 @@ class FunctionalBlock:
             raise RuntimeError("Block cannot use a released weight lease")
         if lease.version != record.version:
             raise RuntimeError("Backward must use the original forward weight version")
+        if self._component_bindings is not None:
+            self._component_bindings.validate_runtime(
+                self.module, lease, record.input, phase="backward", grad_output=grad_output,
+            )
         if tuple(child.training for child in self.module.modules()) != record.training:
             raise RuntimeError("Module training mode changed between forward and backward")
         for key in self.parameter_keys:
@@ -241,8 +264,17 @@ class FunctionalBlock:
                     self.module, parameters, (input,), tie_weights=True, strict=True
                 )
                 self._check_input(input, record.input_version, "during recomputation")
+                if self._component_bindings is not None:
+                    self._component_bindings.validate_output(output, phase="forward")
             gradients = differentiate(output)
         self._check_input(input, record.input_version, "during backward")
+        if self._component_bindings is not None:
+            for key, gradient in zip(unique, gradients):
+                self._component_bindings.validate_gradient(key, gradient)
+            if differentiable_input:
+                self._component_bindings.validate_output(
+                    gradients[-1] if gradients[-1] is not None else input, phase="backward",
+                )
         for key, gradient in zip(unique, gradients):
             store.accumulate(key, gradient)
         record.consumed = True

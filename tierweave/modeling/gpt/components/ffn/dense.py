@@ -24,12 +24,16 @@ from collections import OrderedDict
 from typing import Any
 
 from ...config import GPTConfig
+from ..precision_recipes import _matching_contracts
 from ..registry import register_component
 from ..utils import _validate_liger_tensors
 
 
 @register_component("mlp", "gelu", backend="torch", dependencies=("torch",),
                     modes=("training", "prefill", "decode"),
+                    contracts=_matching_contracts(
+                        "tierweave.ffn.gelu", forward_guarantees={"arithmetic": "backend_defined"},
+                        backward_guarantees={"arithmetic": "backend_defined"}),
                     devices=("cpu", "cuda"), parameter_schema="gelu.up_down.v1")
 def gelu_mlp(config: GPTConfig) -> Any:
     from torch import nn
@@ -43,6 +47,9 @@ def gelu_mlp(config: GPTConfig) -> Any:
 
 @register_component("mlp", "swiglu", backend="torch", dependencies=("torch",),
                     modes=("training", "prefill", "decode"),
+                    contracts=_matching_contracts(
+                        "tierweave.ffn.swiglu", forward_guarantees={"arithmetic": "backend_defined"},
+                        backward_guarantees={"arithmetic": "backend_defined"}),
                     devices=("cpu", "cuda"), parameter_schema="swiglu.gate_up_down.v1")
 def swiglu_mlp(config: GPTConfig) -> Any:
     from torch import nn
@@ -64,6 +71,11 @@ def swiglu_mlp(config: GPTConfig) -> Any:
 @register_component(
     "mlp", "liger_swiglu", backend="liger", dependencies=("torch", "liger-kernel", "triton"),
     modes=("training", "prefill", "decode"),
+    contracts=_matching_contracts(
+        "tierweave.ffn.liger_swiglu", dtypes=("float16", "bfloat16", "float32"),
+        forward_guarantees={"gemm_arithmetic": "backend_defined", "silu_multiply_arithmetic": "backend_defined"},
+        backward_guarantees={"arithmetic": "backend_defined"},
+        constraints=("First-order autograd; one backward per forward.",)),
     devices=("cuda",), dtypes=("float16", "bfloat16", "float32"),
     parameter_schema="swiglu.gate_up_down.v1",
     constraints=("Nonempty plain local strided tensors on one CUDA device.",

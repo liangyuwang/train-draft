@@ -1,10 +1,11 @@
 """Construction-time selection and dependency-free capability queries.
 
 Symbol index:
-    ComponentInfo        Immutable modes/backend/dependencies/constraints/schema.
+    ComponentInfo        Immutable capabilities and valid precision combinations.
     register_component   Register a factory and its capability record.
     get_component_info   Inspect one name, factory or bound partial.
     list_components      Filter declarations by kind and execution mode.
+    bind_component_contract/get_component_binding  Explicit recipe/group binding.
     resolve_components   Resolve GPTComponents selections to factories.
     use_components       Apply local overrides to a Block or Model factory.
     _text/_strings/_kind/_mode  Private declaration validation.
@@ -17,12 +18,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from functools import partial, wraps
-from typing import Any, Callable, TypeVar, cast
+from typing import Any, Callable, Mapping, TypeVar, cast
 
 from ..config import ComponentFactory, GPTComponents
+from .contracts import COMPONENT_MODES, BoundComponentContract, ComponentContract
+from ....core.communication import GroupSpec
+from ....core.precision import _PORT_DTYPES, _dtype_map
 
 
-COMPONENT_MODES = ("training", "prefill", "decode")
 _KINDS = ("embedding", "attention", "mlp", "norm", "head")
 _Factory = TypeVar("_Factory", bound=Callable[..., Any])
 
@@ -62,6 +65,10 @@ class ComponentInfo:
     parameter schema identifies a parameter recipe, not numerical equality or
     compatibility across different dimensions, flags or custom subfactories.
     Constraints include required factory arguments, layouts and precision rules.
+    ``contracts=None`` is unknown, while each known contract's empty communication
+    tuple explicitly means local computation. ``dtypes`` is only a catalogue
+    summary; complete combinations and compute guarantees live in contracts.
+    Use to_dict(), not dataclasses.asdict(), for the immutable nested maps.
     """
 
     kind: str
@@ -73,6 +80,7 @@ class ComponentInfo:
     dtypes: tuple[str, ...] = ()
     constraints: tuple[str, ...] = ()
     parameter_schema: str | None = None
+    contracts: tuple[ComponentContract, ...] | None = None
 
     def __post_init__(self) -> None:
         _kind(self.kind)
@@ -87,10 +95,58 @@ class ComponentInfo:
         object.__setattr__(self, "modes", tuple(mode for mode in COMPONENT_MODES if mode in self.modes))
         if self.parameter_schema is not None:
             _text(self.parameter_schema, "Parameter schema")
+        if self.contracts is not None:
+            if isinstance(self.contracts, (str, bytes)):
+                raise TypeError("contracts must be a sequence of ComponentContract")
+            contracts = tuple(self.contracts)
+            if not contracts:
+                raise ValueError("Known contracts must be nonempty; use None for unknown capabilities")
+            if any(not isinstance(item, ComponentContract) for item in contracts):
+                raise TypeError("contracts require ComponentContract entries")
+            if len({item.name for item in contracts}) != len(contracts):
+                raise ValueError("Component contract names must be unique")
+            if {mode for item in contracts for mode in item.modes} != set(self.modes):
+                raise ValueError("Component contracts must cover exactly its declared modes")
+            object.__setattr__(self, "contracts", contracts)
 
     def supports(self, mode: str) -> bool:
         _mode(mode)
         return mode in self.modes
+
+    def find_contracts(
+        self, *, mode: str | None = None, inputs: Mapping[str, str] | None = None,
+        outputs: Mapping[str, str] | None = None,
+    ) -> tuple[ComponentContract, ...]:
+        """Match requested forward ports within one complete supported record.
+
+        Unspecified ports are not filters. Multiple matching recipes remain
+        distinct; this query does not choose a backend, autocast setting or cast.
+        Unknown declarations produce no known matching contracts.
+        """
+        if mode is not None:
+            _mode(mode)
+        inputs = _dtype_map({} if inputs is None else inputs, "inputs", _PORT_DTYPES)
+        outputs = _dtype_map({} if outputs is None else outputs, "outputs", _PORT_DTYPES)
+        return tuple(item for item in self.contracts or ()
+                     if (mode is None or mode in item.modes)
+                     and all(item.forward.inputs.get(port) == dtype for port, dtype in inputs.items())
+                     and all(item.forward.outputs.get(port) == dtype for port, dtype in outputs.items()))
+
+    def get_contract(self, name: str, *, mode: str | None = None) -> ComponentContract:
+        _text(name, "Contract name")
+        if mode is not None:
+            _mode(mode)
+        for item in self.contracts or ():
+            if item.name == name and (mode is None or mode in item.modes):
+                return item
+        raise ValueError(f"No declared contract {name!r} for {self.kind}/{self.name} in mode {mode!r}")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"kind": self.kind, "name": self.name, "modes": list(self.modes), "backend": self.backend,
+                "dependencies": list(self.dependencies), "devices": list(self.devices),
+                "dtypes": list(self.dtypes), "constraints": list(self.constraints),
+                "parameter_schema": self.parameter_schema,
+                "contracts": None if self.contracts is None else [item.to_dict() for item in self.contracts]}
 
 
 _REGISTRY: dict[str, dict[str, tuple[ComponentFactory, ComponentInfo]]] = {kind: {} for kind in _KINDS}
@@ -100,6 +156,7 @@ def register_component(
     kind: str, name: str, *, modes: tuple[str, ...] = ("training",), backend: str = "custom",
     dependencies: tuple[str, ...] = (), devices: tuple[str, ...] = (), dtypes: tuple[str, ...] = (),
     constraints: tuple[str, ...] = (), parameter_schema: str | None = None,
+    contracts: tuple[ComponentContract, ...] | None = None,
 ) -> Callable[[ComponentFactory], ComponentFactory]:
     """Register a fresh-module factory and its explicit capabilities.
 
@@ -107,7 +164,8 @@ def register_component(
     only. A factory may be selected by name or explicitly bound with partial;
     binding a group does not create it or declare a different protocol.
     """
-    info = ComponentInfo(kind, name, modes, backend, dependencies, devices, dtypes, constraints, parameter_schema)
+    info = ComponentInfo(kind, name, modes, backend, dependencies, devices, dtypes, constraints,
+                         parameter_schema, contracts)
 
     def register(factory: ComponentFactory) -> ComponentFactory:
         if not callable(factory):
@@ -143,15 +201,94 @@ def get_component_info(kind: str, selection: str | ComponentFactory) -> Componen
     return matches[0] if matches else None
 
 
-def list_components(kind: str | None = None, *, mode: str | None = None) -> tuple[ComponentInfo, ...]:
+def list_components(
+    kind: str | None = None, *, mode: str | None = None, input_dtype: str | None = None,
+    output_dtype: str | None = None, weight_dtype: str | None = None,
+) -> tuple[ComponentInfo, ...]:
     """List immutable declarations without probing installed libraries/devices."""
     if kind is not None:
         _kind(kind)
     if mode is not None:
         _mode(mode)
+    inputs = {key: value for key, value in (("activation", input_dtype), ("weight", weight_dtype))
+              if value is not None}
+    outputs = {} if output_dtype is None else {"activation": output_dtype}
+    _dtype_map(inputs, "inputs", _PORT_DTYPES)
+    _dtype_map(outputs, "outputs", _PORT_DTYPES)
     kinds = _KINDS if kind is None else (kind,)
     return tuple(info for current in kinds for _, info in _REGISTRY[current].values()
-                 if mode is None or info.supports(mode))
+                 if (mode is None or info.supports(mode))
+                 and (not inputs and not outputs or info.find_contracts(mode=mode, inputs=inputs, outputs=outputs)))
+
+
+def _check_binding(module: Any, bound: BoundComponentContract) -> None:
+    info = getattr(module, "_tierweave_component_info", None)
+    if not isinstance(info, ComponentInfo) or bound.contract not in (info.contracts or ()):
+        raise ValueError("Binding must select a contract declared by this component")
+    # An outer component selection covers its subtree. Training deliberately
+    # collects only outermost selections, so nested declarations must not be
+    # hidden by a parent's local recipe or different communication binding.
+    named_modules = getattr(module, "named_modules", None)
+    descendants = (tuple(child for _, child in named_modules() if child is not module)
+                   if callable(named_modules) else ())
+    covered = (module,) + descendants
+    if any(getattr(child, "_tierweave_contracts_unknown", False) for child in covered):
+        raise ValueError("This component configuration has unknown contracts; declare its custom implementation")
+    markers = ("parallel_group", "parallel_process_group", "parallel_signature", "parallel_adapter")
+    communicating = tuple(child for child in covered if any(hasattr(child, marker) for marker in markers))
+    requirements = bound.contract.communication
+    if not requirements:
+        if communicating:
+            raise ValueError("A local contract cannot hide module communication declarations")
+        return
+    if len(requirements) != 1:
+        raise ValueError("Binding multiple communication groups requires a dedicated multi-group adapter")
+    requirement = requirements[0]
+    # The selected module still needs its own explicit markers. Nested native
+    # CP/EP modules may share this group and adapter; native handles are checked
+    # by execution adapters, never probed while binding catalogue metadata.
+    for child in (module,) + tuple(child for child in communicating if child is not module):
+        if bound.groups[requirement.group] != getattr(child, "parallel_group", None):
+            raise ValueError("Bound communication group differs from the module's declared group")
+        if not hasattr(child, "parallel_process_group"):
+            raise ValueError("Communicating components require an explicit native process-group binding")
+        if getattr(child, "parallel_adapter", "native") != requirement.adapter:
+            raise ValueError("Bound communication adapter differs from the module's adapter")
+        _text(getattr(child, "parallel_signature", None), "Parallel signature")
+
+
+def bind_component_contract(
+    module: Any, contract: str, *, mode: str = "training", groups: Mapping[str, GroupSpec] | None = None,
+) -> BoundComponentContract:
+    """Select a declared recipe without examining initial parameter precision.
+
+    GPTBuilder attaches ComponentInfo. A directly constructed custom module can
+    attach its registered info explicitly. Bind after constructing group handles
+    and before adapting the model. This operation neither casts tensors nor
+    creates/probes process groups. Training checks the selection against final
+    parameter storage and runtime tensors; it cannot reconfigure a kernel.
+    """
+    info = getattr(module, "_tierweave_component_info", None)
+    if not isinstance(info, ComponentInfo):
+        raise TypeError("Contract binding requires the module's registered ComponentInfo")
+    selected = info.get_contract(contract, mode=mode)
+    if groups is None:
+        groups = ({selected.communication[0].group: getattr(module, "parallel_group", None)}
+                  if len(selected.communication) == 1 else {})
+    bound = BoundComponentContract(selected, mode, groups)
+    _check_binding(module, bound)
+    module._tierweave_component_binding = bound
+    return bound
+
+
+def get_component_binding(module: Any) -> BoundComponentContract | None:
+    """Read and validate an explicit binding without querying tensor libraries."""
+    bound = getattr(module, "_tierweave_component_binding", None)
+    if bound is not None:
+        if not isinstance(bound, BoundComponentContract):
+            raise TypeError("Component binding must be BoundComponentContract")
+        _check_binding(module, bound)
+    return bound
 
 
 def resolve_components(components: GPTComponents) -> dict[str, ComponentFactory]:
@@ -194,4 +331,5 @@ def use_components(**overrides: str | ComponentFactory) -> Callable[[_Factory], 
 
 
 __all__ = ("COMPONENT_MODES", "ComponentInfo", "register_component", "get_component_info",
-           "list_components", "resolve_components", "use_components")
+           "list_components", "resolve_components", "use_components", "bind_component_contract",
+           "get_component_binding")
