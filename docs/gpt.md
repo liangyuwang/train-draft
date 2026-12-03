@@ -1,8 +1,9 @@
 # Reference GPT
 
 `tierweave.modeling.gpt` contains a small decoder-only GPT. Its default computation
-is learned token/position embeddings, repeated pre-norm transformer blocks,
-final norm and an untied vocabulary projection. The block itself is just:
+is learned token/position embeddings, repeated pre-norm transformer blocks with
+SDPA attention and GELU MLP, final RMSNorm and an untied vocabulary projection.
+RMSNorm is the default for all normalization slots. The block itself is just:
 
 ```python
 hidden = hidden + dropout(attention(attention_norm(hidden)))
@@ -40,14 +41,17 @@ MLP factories must preserve causal token independence themselves.
 | `embedding` | `learned`: token and absolute-position embeddings |
 | `attention` | `sdpa`, `eager`: causal multi-head attention with identical parameter names/shapes |
 | `mlp` | `gelu`, `swiglu` |
-| `norm` | `layer_norm`, `rms_norm` |
+| `norm` | `rms_norm` (default), `torch_rms_norm` |
 | `head` | `linear`: untied projection, without bias |
 
 `intermediate_size` defaults to four times the hidden size for both MLPs;
 SwiGLU therefore has more parameters at the same intermediate width. Built-ins
 use ordinary PyTorch parameter initialization. RMSNorm always has a scale and
-no bias; `bias` controls linear layers and LayerNorm. `dropout` controls embedding,
+no bias; `bias` controls the attention and MLP linear layers. `dropout` controls embedding,
 attention probabilities and both residual branches, and is disabled by `eval()`.
+LayerNorm and its Liger implementation have been removed; existing LayerNorm
+checkpoints require an explicitly supplied custom component with the matching
+architecture and parameters.
 
 `@register_component` publishes an implementation; `GPTComponents` or
 `@use_components` selects it for construction:
@@ -241,11 +245,16 @@ suitable invocation factory is supplied. Registering a component name alone
 does not declare its collectives.
 
 The bundled EP MoE and CP Attention factories are exposed by
-`gpt/components/__init__.py`, with their math in `components/moe.py` and
-`components/attention.py`. Embedding, MLP, normalization and head implementations
-also live in that directory; configuration and block/model composition stay at
+`gpt/components/__init__.py`, with their math in
+[`components/ffn/moe.py`](../tierweave/modeling/gpt/components/ffn/moe.py) and
+[`components/attention/softmax.py`](../tierweave/modeling/gpt/components/attention/softmax.py).
+The functional directories `attention`, `ffn`, `norm`, `embedding` and `head`
+contain one file per mathematical family, including all its backend variants.
+Dense MLP and MoE share the `ffn` directory while preserving `GPTComponents.mlp`
+and catalogue `kind="mlp"`. Configuration and block/model composition stay at
 the `gpt/` level. Existing `from tierweave.modeling.gpt.components import ...`
-imports use the same entry point.
+imports use the same entry point for retained implementations. See the
+[component source map](component_backends.md) for navigation and maintenance rules.
 They carry explicit group/signature declarations. The native training factory
 `make_parallel_invocation_factory()` reads these declarations per execution unit
 and builds the existing communication contracts; the runtime continues to own

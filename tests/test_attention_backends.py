@@ -81,7 +81,7 @@ class MockFlashAttentionTests(unittest.TestCase):
 
     def setUp(self):
         import torch
-        from tierweave.modeling.gpt.components import attention
+        from tierweave.modeling.gpt.components.attention import softmax as attention
 
         self.torch, self.attention = torch, attention
         self.config = GPTConfig(vocab_size=17, hidden_size=8, num_heads=2, num_layers=1)

@@ -1,0 +1,34 @@
+"""Untied vocabulary projection.
+
+Math family: logits = hidden @ weight.T, with matching vocabulary/hidden axes
+and no bias. Backend choice does not introduce a loss or sampling operation.
+
+Implementation index (slot: head):
+    linear -> linear_head
+        PyTorch bias-free Linear; CPU/CUDA; training/prefill/decode.
+
+Returns logits with an independent weight; loss and sampling belong to the
+caller. Fused Linear+CrossEntropy needs a different training boundary.
+The factory's register_component record owns detailed capabilities.
+"""
+from __future__ import annotations
+
+from typing import Any
+
+from ...config import GPTConfig
+from ..registry import register_component
+
+
+@register_component(
+    "head", "linear", modes=("training", "prefill", "decode"), backend="torch",
+    dependencies=("torch",), devices=("cpu", "cuda"), parameter_schema="head.linear_weight.v1",
+    constraints=("Returns logits; loss and sampling are caller-owned.",),
+)
+def linear_head(config: GPTConfig) -> Any:
+    from torch import nn
+
+    # Untied weights keep the first model usable across pipeline boundaries.
+    return nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+
+
+__all__ = ("linear_head",)

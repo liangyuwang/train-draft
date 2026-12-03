@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 from tierweave.core import GroupSpec
 from tierweave.modeling.gpt import GPTConfig
-from tierweave.modeling.gpt.components import attention
+from tierweave.modeling.gpt.components.attention import softmax as attention
 
 
 ROOT = Path(__file__).resolve().parents[1]

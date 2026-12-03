@@ -1,5 +1,22 @@
 """Unified component construction, registration and capability queries.
 
+Source map (functional package -> math family -> implementation):
+    embedding/    learned.py: token and position tables; slot: embedding.
+    attention/    softmax.py: local and CP causal attention; slot: attention.
+    ffn/          dense.py and moe.py: dense/routed feed-forward; slot: mlp.
+    norm/         rms.py: reference, PyTorch and Liger RMSNorm; slot: norm.
+    head/         linear.py: vocabulary projection; slot: head.
+    registry.py   Capability records, registration, queries and use_components.
+    utils.py      Shared backend loading and input/group validation helpers.
+
+Locate an indexed symbol with ``rg -n '^def <factory>' <file>``. Each factory's
+register_component declaration is the detailed capability source; query it
+with get_component_info/list_components or ``python -m examples.list_components``.
+Keep each package/family index in sync when adding or changing an implementation.
+Family files group a configurable mathematical definition, not a kernel provider.
+Equivalence requires matching configuration, parameters and logical input/output
+layouts; it is not a claim of bitwise equality. Automated alignment is future work.
+
 Leaf modules register factories without importing optional kernel libraries.
 Only constructing a selected implementation loads its dependencies.
 """
@@ -15,14 +32,13 @@ from .attention import (
 )
 from .embedding import learned_embedding
 from .head import linear_head
-from .mlp import gelu_mlp, liger_swiglu_mlp, swiglu_mlp
-from .moe import build_expert_parallel_moe, build_scattermoe
-from .norm import layer_norm, liger_layer_norm, liger_rms_norm, rms_norm, torch_rms_norm
+from .ffn import build_expert_parallel_moe, build_scattermoe, gelu_mlp, liger_swiglu_mlp, swiglu_mlp
+from .norm import liger_rms_norm, rms_norm, torch_rms_norm
 
 
 __all__ = ("ComponentFactory", "COMPONENT_MODES", "ComponentInfo", "register_component", "use_components",
            "get_component_info", "list_components", "resolve_components", "learned_embedding",
            "sdpa_attention", "eager_attention", "flash_attention", "flash_attention4", "gelu_mlp", "swiglu_mlp",
-           "liger_swiglu_mlp", "layer_norm", "rms_norm", "torch_rms_norm", "liger_layer_norm",
+           "liger_swiglu_mlp", "rms_norm", "torch_rms_norm",
            "liger_rms_norm", "linear_head", "build_context_parallel_attention",
            "build_expert_parallel_moe", "build_scattermoe", "build_transformer_engine_attention")

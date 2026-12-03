@@ -1,12 +1,31 @@
-"""Dense feed-forward components, usable directly or as MoE experts."""
+"""Dense feed-forward components, usable directly or as MoE experts.
+
+Math family: down(activation(up(x))), optionally using a separate gate as
+down(activation(gate(x)) * up(x)). Activation, gating, widths and bias are
+configuration choices; compare backends only with matching choices and weights.
+Existing factories select ungated GELU or gated SiLU (SwiGLU).
+
+Implementation index (slot: mlp; all support training/prefill/decode):
+    gelu -> gelu_mlp
+        PyTorch up -> GELU -> down; CPU/CUDA.
+    swiglu -> swiglu_mlp
+        PyTorch gate/up/down projections with SiLU gating; CPU/CUDA.
+    liger_swiglu -> liger_swiglu_mlp
+        Liger/Triton SiLU-and-multiply kernel; local CUDA tensors;
+        surrounding GEMMs remain separate; first-order, one backward per forward.
+
+These implementations perform no communication. Whole MoE implementations use
+the same mlp slot but live in moe.py. Liger input validation is in ../utils.py;
+exact dependencies and dtype constraints are in each register_component record.
+"""
 from __future__ import annotations
 
 from collections import OrderedDict
 from typing import Any
 
-from ..config import GPTConfig
-from .registry import register_component
-from .utils import _validate_liger_tensors
+from ...config import GPTConfig
+from ..registry import register_component
+from ..utils import _validate_liger_tensors
 
 
 @register_component("mlp", "gelu", backend="torch", dependencies=("torch",),

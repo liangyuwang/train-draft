@@ -23,8 +23,7 @@ def main() -> None:
     parser.add_argument("--residency", choices=("resident", "streamed"), default="resident")
     parser.add_argument("--activation-policy", choices=("recompute", "retain"), default="recompute")
     parser.add_argument("--attention", choices=("sdpa", "eager", "flash_attn", "flash_attn4"), default="sdpa")
-    parser.add_argument("--norm", choices=("layer_norm", "rms_norm", "torch_rms_norm",
-                                          "liger_layer_norm", "liger_rms_norm"), default="layer_norm")
+    parser.add_argument("--norm", choices=("rms_norm", "torch_rms_norm", "liger_rms_norm"), default="rms_norm")
     parser.add_argument("--mlp", choices=("gelu", "swiglu", "liger_swiglu", "scattermoe"), default="gelu")
     parser.add_argument("--dtype", choices=("float32", "bfloat16", "float16"), default="float32",
                         help="Compute-weight dtype; FlashAttention requires float16 or bfloat16")

@@ -17,10 +17,8 @@ from unittest.mock import patch
 from tierweave.modeling.gpt import GPTComponents, GPTConfig
 from tierweave.modeling.gpt.components import resolve_components
 from tierweave.modeling.gpt.components.registry import get_component_info
-from tierweave.modeling.gpt.components.mlp import liger_swiglu_mlp, swiglu_mlp
-from tierweave.modeling.gpt.components.norm import (
-    layer_norm, liger_layer_norm, liger_rms_norm, rms_norm, torch_rms_norm,
-)
+from tierweave.modeling.gpt.components.ffn import liger_swiglu_mlp, swiglu_mlp
+from tierweave.modeling.gpt.components.norm import liger_rms_norm, rms_norm, torch_rms_norm
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,7 +29,7 @@ def liger_substitutes(torch, *, allow_cpu=True):
     """Mirror the invoked APIs with PyTorch arithmetic and record the contract."""
     from tierweave.modeling.gpt.components.utils import _validate_liger_tensors
 
-    calls = {"rms_init": [], "rms": [], "layer": [], "swiglu": []}
+    calls = {"rms_init": [], "rms": [], "swiglu": []}
 
     def validate_cpu_substitute(component, *args, **kwargs):
         try:
@@ -54,12 +52,6 @@ def liger_substitutes(torch, *, allow_cpu=True):
             value = value * torch.rsqrt(value.square().mean(-1, keepdim=True) + self.options["eps"])
             return value.to(hidden.dtype) * self.weight
 
-    class LayerNormFunction:
-        @staticmethod
-        def apply(hidden, weight, bias, eps):
-            calls["layer"].append((bias.requires_grad, eps))
-            return torch.nn.functional.layer_norm(hidden, (weight.numel(),), weight, bias, eps)
-
     class SiLUMulFunction:
         @staticmethod
         def apply(gate, up):
@@ -73,7 +65,6 @@ def liger_substitutes(torch, *, allow_cpu=True):
         modules[name] = module
     for name, symbol, value in (
         ("liger_kernel.transformers.rms_norm", "LigerRMSNorm", RMSNorm),
-        ("liger_kernel.ops.layer_norm", "LigerLayerNormFunction", LayerNormFunction),
         ("liger_kernel.ops.swiglu", "LigerSiLUMulFunction", SiLUMulFunction),
     ):
         module = ModuleType(name)
@@ -82,7 +73,7 @@ def liger_substitutes(torch, *, allow_cpu=True):
     with ExitStack() as stack:
         stack.enter_context(patch.dict(sys.modules, modules))
         if allow_cpu:
-            for component in ("norm", "mlp"):
+            for component in ("norm.rms", "ffn.dense"):
                 stack.enter_context(patch(f"tierweave.modeling.gpt.components.{component}._validate_liger_tensors",
                                           side_effect=validate_cpu_substitute))
         yield calls
@@ -101,8 +92,7 @@ class DenseBackendMetadataTests(unittest.TestCase):
             sys.meta_path.insert(0, ForbiddenImports())
             from tierweave.modeling.gpt import GPTComponents
             from tierweave.modeling.gpt.components import resolve_components
-            for name in ('layer_norm', 'rms_norm', 'torch_rms_norm',
-                         'liger_rms_norm', 'liger_layer_norm'):
+            for name in ('rms_norm', 'torch_rms_norm', 'liger_rms_norm'):
                 assert callable(resolve_components(GPTComponents(norm=name))['norm'])
             assert callable(resolve_components(GPTComponents(mlp='liger_swiglu'))['mlp'])
         """
@@ -111,16 +101,15 @@ class DenseBackendMetadataTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_registered_names_resolve_to_the_explicit_factories(self):
-        for name, factory in (("torch_rms_norm", torch_rms_norm),
-                              ("liger_rms_norm", liger_rms_norm),
-                              ("liger_layer_norm", liger_layer_norm)):
+        for name, factory in (("rms_norm", rms_norm),
+                              ("torch_rms_norm", torch_rms_norm),
+                              ("liger_rms_norm", liger_rms_norm)):
             self.assertIs(resolve_components(GPTComponents(norm=name))["norm"], factory)
         self.assertIs(resolve_components(GPTComponents(mlp="liger_swiglu"))["mlp"], liger_swiglu_mlp)
 
     def test_declared_modes_and_parameter_schemas_preserve_component_boundaries(self):
         for kind, baseline, alternatives in (
             ("norm", "rms_norm", ("torch_rms_norm", "liger_rms_norm")),
-            ("norm", "layer_norm", ("liger_layer_norm",)),
             ("mlp", "swiglu", ("liger_swiglu",)),
         ):
             expected = get_component_info(kind, baseline)
@@ -211,34 +200,16 @@ class DenseBackendNumericsTests(unittest.TestCase):
             for bias in (False, True):
                 for policy in ("retain", "recompute"):
                     for reference, selected in ((rms_norm, liger_rms_norm),
-                                                (layer_norm, liger_layer_norm),
                                                 (swiglu_mlp, liger_swiglu_mlp)):
                         with self.subTest(factory=selected.__name__, bias=bias, policy=policy):
                             self.assert_functional_parity(reference, selected, policy=policy,
                                                          config=replace(self.config, bias=bias))
             self.assertTrue(calls["swiglu"])
             self.assertTrue(calls["rms"])
-            self.assertEqual({entry[0] for entry in calls["layer"]}, {False, True})
-            self.assertEqual({entry[1] for entry in calls["layer"]}, {self.config.norm_eps})
             for options in calls["rms_init"]:
                 self.assertEqual(options, {"eps": self.config.norm_eps, "offset": 0.0,
                                            "casting_mode": "llama", "init_fn": "ones",
                                            "in_place": False})
-
-    def test_liger_layernorm_preserves_bias_configuration_and_rng(self):
-        torch = self.torch
-        with liger_substitutes(torch):
-            for bias in (False, True):
-                config = replace(self.config, bias=bias)
-                torch.manual_seed(67)
-                before = torch.get_rng_state()
-                module = liger_layer_norm(config)
-                self.assertTrue(torch.equal(before, torch.get_rng_state()))
-                self.assertEqual(set(dict(module.named_parameters())), {"weight", "bias"} if bias else {"weight"})
-                if bias:
-                    torch.testing.assert_close(module.bias, torch.zeros_like(module.bias), rtol=0, atol=0)
-                else:
-                    self.assertIsNone(module.bias)
 
     def test_liger_rmsnorm_rejects_mixed_dtype_instead_of_changing_output_promotion(self):
         with liger_substitutes(self.torch):
@@ -255,11 +226,10 @@ class DenseBackendNumericsTests(unittest.TestCase):
 
         hidden = torch.ones(2, 3, self.config.hidden_size).as_subclass(NonLocalTensor)
         with liger_substitutes(torch) as calls:
-            for factory in (liger_rms_norm, liger_layer_norm, liger_swiglu_mlp):
+            for factory in (liger_rms_norm, liger_swiglu_mlp):
                 with self.subTest(factory=factory.__name__), self.assertRaisesRegex(TypeError, "plain local"):
                     factory(self.config)(hidden)
             self.assertEqual(calls["rms"], [])
-            self.assertEqual(calls["layer"], [])
             self.assertEqual(calls["swiglu"], [])
 
     def test_liger_rejects_parameter_subclasses_before_any_kernel_or_linear(self):
@@ -270,20 +240,19 @@ class DenseBackendNumericsTests(unittest.TestCase):
 
         hidden = torch.ones(2, 3, self.config.hidden_size)
         with liger_substitutes(torch) as calls:
-            for factory in (liger_rms_norm, liger_layer_norm, liger_swiglu_mlp):
+            for factory in (liger_rms_norm, liger_swiglu_mlp):
                 module = factory(self.config)
                 owner = module.gate if factory is liger_swiglu_mlp else module
                 owner.weight = torch.nn.Parameter(owner.weight.detach().as_subclass(NonLocalTensor))
                 with self.subTest(factory=factory.__name__), self.assertRaisesRegex(TypeError, "plain local"):
                     module(hidden)
             self.assertEqual(calls["rms"], [])
-            self.assertEqual(calls["layer"], [])
             self.assertEqual(calls["swiglu"], [])
 
     def test_liger_reports_unsupported_device_dtype_and_parameter_device(self):
         torch = self.torch
         with liger_substitutes(torch, allow_cpu=False):
-            for factory in (liger_rms_norm, liger_layer_norm, liger_swiglu_mlp):
+            for factory in (liger_rms_norm, liger_swiglu_mlp):
                 with self.subTest(factory=factory.__name__):
                     module = factory(self.config)
                     hidden = torch.ones(2, 3, self.config.hidden_size)
@@ -299,29 +268,23 @@ class DenseBackendNumericsTests(unittest.TestCase):
         torch = self.torch
         width = self.config.hidden_size
         with liger_substitutes(torch) as calls:
-            for factory in (liger_rms_norm, liger_layer_norm):
-                for hidden in (torch.ones(2, 3, width - 1), torch.ones(())):
-                    with self.subTest(factory=factory.__name__, input_shape=hidden.shape):
-                        with self.assertRaisesRegex(ValueError, "input feature width"):
-                            factory(self.config)(hidden)
-                for shape in ((width - 1,), (width, 1), ()):
-                    module = factory(self.config)
-                    module.weight = torch.nn.Parameter(torch.ones(shape))
-                    with self.subTest(factory=factory.__name__, weight_shape=shape):
-                        with self.assertRaisesRegex(ValueError, "one-dimensional norm parameters"):
-                            module(torch.ones(2, 3, width))
-            module = liger_layer_norm(self.config)
-            module.bias = torch.nn.Parameter(torch.ones(width - 1))
-            with self.assertRaisesRegex(ValueError, "one-dimensional norm parameters"):
-                module(torch.ones(2, 3, width))
+            for hidden in (torch.ones(2, 3, width - 1), torch.ones(())):
+                with self.subTest(input_shape=hidden.shape):
+                    with self.assertRaisesRegex(ValueError, "input feature width"):
+                        liger_rms_norm(self.config)(hidden)
+            for shape in ((width - 1,), (width, 1), ()):
+                module = liger_rms_norm(self.config)
+                module.weight = torch.nn.Parameter(torch.ones(shape))
+                with self.subTest(weight_shape=shape):
+                    with self.assertRaisesRegex(ValueError, "one-dimensional norm parameters"):
+                        module(torch.ones(2, 3, width))
             self.assertEqual(calls["rms"], [])
-            self.assertEqual(calls["layer"], [])
 
     def test_liger_rejects_empty_input_and_non_strided_input_or_parameters(self):
         torch = self.torch
         hidden = torch.ones(2, 3, self.config.hidden_size)
         with liger_substitutes(torch) as calls:
-            for factory in (liger_rms_norm, liger_layer_norm, liger_swiglu_mlp):
+            for factory in (liger_rms_norm, liger_swiglu_mlp):
                 with self.subTest(factory=factory.__name__):
                     module = factory(self.config)
                     with self.assertRaisesRegex(ValueError, "nonempty input"):
@@ -333,13 +296,11 @@ class DenseBackendNumericsTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "strided inputs and parameters"):
                         module(hidden)
             self.assertEqual(calls["rms"], [])
-            self.assertEqual(calls["layer"], [])
             self.assertEqual(calls["swiglu"], [])
 
     def test_optional_dependency_failures_name_the_selected_backend_and_keep_cause(self):
         with patch.dict(sys.modules, {"liger_kernel": None}):
             for factory, selection in ((liger_rms_norm, "norm/liger_rms_norm"),
-                                       (liger_layer_norm, "norm/liger_layer_norm"),
                                        (liger_swiglu_mlp, "mlp/liger_swiglu")):
                 with self.subTest(selection=selection), self.assertRaisesRegex(ImportError, selection) as error:
                     factory(self.config)
@@ -356,7 +317,6 @@ class DenseBackendNumericsTests(unittest.TestCase):
                     continue
                 for bias in (False, True):
                     for reference, selected in ((rms_norm, liger_rms_norm),
-                                                (layer_norm, liger_layer_norm),
                                                 (swiglu_mlp, liger_swiglu_mlp)):
                         with self.subTest(factory=selected.__name__, policy=policy, dtype=dtype, bias=bias):
                             self.assert_functional_parity(reference, selected, policy=policy,

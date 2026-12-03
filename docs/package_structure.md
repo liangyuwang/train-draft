@@ -46,11 +46,18 @@ tierweave/
       components/
         __init__.py        Unified component exports; no optional library imports
         registry.py        Factory registration, scoped selection and inert capability queries
-        attention.py       Dense and context-parallel Attention implementations
         utils.py           Lazy optional-backend loading and validation helpers
-        mlp.py, moe.py      Dense MLP and expert-parallel MoE implementations
-        embedding.py       Token and position embeddings
-        norm.py, head.py   Normalization and output projection
+        attention/
+          softmax.py       Softmax attention: SDPA, eager, FlashAttention and CP
+        ffn/
+          dense.py         GELU and SwiGLU dense feed-forward implementations
+          moe.py           Expert-parallel and ScatterMoE implementations
+        norm/
+          rms.py           Reference, PyTorch and Liger RMSNorm
+        embedding/
+          learned.py       Token and absolute-position embeddings
+        head/
+          linear.py        Untied vocabulary projection
   training/
     block_contracts.py     Forward/backward blocks, saved state and gradient sinks
     parameter_contracts.py Complete optimization units, replicas and owners
@@ -94,6 +101,12 @@ tierweave/
     database.py            Measured cost database and graph estimates
     simulation.py          Lane/resource timing simulation
 ```
+
+Each functional component package has an `__init__.py` containing its source map
+and exports. Backend variants share their family's implementation file; dense
+MLP and MoE share the `ffn` directory and retain the public `mlp` selection slot.
+See [component navigation and capabilities](component_backends.md) for the
+maintenance convention and complete implementation catalogue.
 
 ## Dependency rules
 

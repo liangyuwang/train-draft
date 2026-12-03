@@ -58,7 +58,7 @@ class GPTComponents:
     embedding: str | ComponentFactory = "learned"
     attention: str | ComponentFactory = "sdpa"
     mlp: str | ComponentFactory = "gelu"
-    norm: str | ComponentFactory = "layer_norm"
+    norm: str | ComponentFactory = "rms_norm"
     head: str | ComponentFactory = "linear"
 
     def __post_init__(self) -> None:

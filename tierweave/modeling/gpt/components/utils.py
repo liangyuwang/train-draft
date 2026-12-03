@@ -1,4 +1,16 @@
-"""Optional backend integration helpers; imports do not load kernel libraries."""
+"""Optional backend integration helpers; imports do not load kernel libraries.
+
+Symbol index (private helpers, not registered components):
+    _validate_liger_tensors   Local CUDA shape/layout/dtype checks for norm/ffn.
+    _validate_process_group  Explicit group membership/order for attention/ffn.
+    _load_transformer_engine Lazy TE import and supported-version check.
+    _check_te_precision      Reject FP8/quantized initialization and calibration.
+    _check_te_tensor         Local hidden/parameter and DualChunkSwap shape checks.
+    _check_te_qkv            Projected QKV dtype/device and CP stream checks.
+
+Backend-specific computation stays in its component file. TE asynchronous
+completion belongs to training/adapters/transformer_engine.py.
+"""
 from __future__ import annotations
 
 from typing import Any

@@ -111,7 +111,7 @@ class GPTCompositionNumericsTests(unittest.TestCase):
 
         torch = self.torch
         constructed = []
-        choices = (GPTComponents(), GPTComponents(mlp="swiglu", norm="rms_norm"))
+        choices = (GPTComponents(), GPTComponents(mlp="swiglu", norm="torch_rms_norm"))
 
         def block_factory(builder, index):
             constructed.append((index, builder.layer_components[index]))
@@ -124,7 +124,9 @@ class GPTCompositionNumericsTests(unittest.TestCase):
         self.assertEqual(constructed, list(enumerate(choices)))
         self.assertIsInstance(model.blocks[0].body.mlp.activation, torch.nn.GELU)
         self.assertTrue(hasattr(model.blocks[1].body.mlp, "gate"))
-        self.assertIsInstance(model.head.norm, torch.nn.LayerNorm)
+        self.assertEqual(model.blocks[0].body.attention_norm._tierweave_component_info.name, "rms_norm")
+        self.assertIsInstance(model.blocks[1].body.attention_norm, torch.nn.RMSNorm)
+        self.assertEqual(model.head.norm._tierweave_component_info.name, "rms_norm")
         logits = model(torch.randint(self.config.vocab_size, (2, 4)))
         self.assertEqual(tuple(logits.shape), (2, 4, self.config.vocab_size))
         logits.square().sum().backward()

@@ -1,5 +1,36 @@
 # Validation boundaries
 
+## Component families and RMSNorm default (2026-12-03)
+
+Components now use functional packages with mathematical-family files:
+`attention/softmax.py`, `ffn/dense.py`, `ffn/moe.py`, `norm/rms.py`,
+`embedding/learned.py` and `head/linear.py`. Package maps and opening implementation
+indices describe the shared math, supported configurations and backend limits.
+The `mlp` selection slot still covers dense FFN and MoE. LayerNorm and its Liger
+implementation were removed, and GPT plus the training CLI now default to
+`rms_norm`. This default change intentionally changes the model; no equivalence
+to the previous LayerNorm default is claimed. No new backend or automatic
+precision-alignment mechanism was added.
+
+The full suite ran 1023 tests with 15 skips and no failures using the existing
+Python 3.11.10/PyTorch 2.5.1 CPU environment. The initial sandbox run could not
+open OpenMP shared memory in five multiprocess cases; rerunning outside the
+sandbox passed, including CP, EP, their training integration, the TE numerical
+substitute and the shared CPU hierarchy. GPU and optional-runtime skips remain
+unvalidated on real CUDA hardware.
+
+All 57 pre/post records for explicitly selected RMSNorm configurations were
+exactly equal: initialization, parameter paths, logits, gradients, RNG and two
+streamed AdamW steps under retain/recompute, including nonzero dropout and
+alternate Attention/FFN selections. All retained factory/helper definitions
+also matched by AST after relocation. New regressions verify the RMSNorm default
+at every normalization boundary and rejection of removed LayerNorm selections;
+existing backend, import-isolation and construction-scope tests were updated.
+
+Static validation checked 224 Python files and 99 project modules with zero
+errors. All 16 registered implementations occur in their family-file indices;
+62 local links in the updated guides resolved, and `git diff --check` passed.
+
 ## Neutral shared arenas and auxiliary compute lane (2026-12-02)
 
 Shared arenas now expose locked `read_version()` / `write_version()` operations;

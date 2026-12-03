@@ -1,10 +1,22 @@
-"""Token and learned absolute-position embeddings."""
+"""Token and learned absolute-position embeddings.
+
+Math family: dropout(token_table[token_id] + position_table[position]).
+Equivalence requires matching tables, positions and dropout semantics.
+
+Implementation index (slot: embedding):
+    learned -> learned_embedding
+        PyTorch token + position tables and dropout; CPU/CUDA;
+        training/prefill; integer token IDs shaped [batch, sequence].
+
+Positions start at zero on every call; no explicit decode position or RoPE.
+The factory's register_component record owns detailed capabilities.
+"""
 from __future__ import annotations
 
 from typing import Any
 
-from ..config import GPTConfig
-from .registry import register_component
+from ...config import GPTConfig
+from ..registry import register_component
 
 
 @register_component(

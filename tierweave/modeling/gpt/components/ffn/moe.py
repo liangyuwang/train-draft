@@ -1,18 +1,34 @@
 """MoE components with explicit routing and complete expert parameters.
 
-The EP reference composes Linear/GELU and all-to-all kernels. The optional local
-ScatterMoE implementation uses grouped expert kernels. Callers own process-group
-setup and parameter replicas; no optimizer or training engine is imported here.
+Math family: select top-k router logits, softmax over those selected logits,
+then sum their weighted expert outputs. Compare backends with matching routing,
+top-k, expert definitions and parameters, mapping EP shards by global expert ID.
+Dispatch and grouped computation change execution, not that global function.
+
+Implementation index (slot: mlp; all support training/prefill/decode):
+    expert_parallel -> build_expert_parallel_moe
+        PyTorch reference; all-to-all dispatch/combine and per-expert compute;
+        CPU/CUDA; explicit group/handle and num_experts; equal expert partitions.
+    scattermoe -> build_scattermoe
+        ScatterMoE grouped GELU experts; local CUDA compute, no EP communication;
+        complete expert matrices packed each forward; no CUDA autocast.
+
+Both use selected-top-k softmax, with no auxiliary loss or token dropping;
+top_k=1 gives zero router gradient. Parameters remain complete optimizer units.
+Callers own group setup and parameter replicas. Training communication binding
+is in training/adapters/parallel.py; no training engine is imported here.
+Default expert construction is in dense.py; group validation is in ../utils.py.
+Exact dependencies, dtypes and constraints are in each register_component record.
 """
 from __future__ import annotations
 
 from typing import Any, Callable
 
-from ..config import GPTConfig
-from .mlp import gelu_mlp
-from .registry import register_component
-from .utils import _validate_process_group
-from ....core.communication import GroupSpec
+from ...config import GPTConfig
+from .dense import gelu_mlp
+from ..registry import register_component
+from ..utils import _validate_process_group
+from .....core.communication import GroupSpec
 
 
 @register_component(
