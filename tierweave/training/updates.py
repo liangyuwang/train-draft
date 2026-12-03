@@ -65,6 +65,7 @@ class UpdateGraphPlan:
     # Actual subgroup reductions, before any owner-copy synchronization. CPU
     # hierarchy resource binding applies to these tasks, not owner_sync tasks.
     subgroup_reduction_ids: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
+    collective_inputs: Mapping[str, Callable[[TaskContext], Any]] = field(default_factory=lambda: MappingProxyType({}), repr=False)
 
 
 def _task_ids(values: Sequence[str], label: str) -> tuple[str, ...]:
@@ -288,6 +289,7 @@ class UpdateGraphBuilder:
         subgroup_reductions: dict[str, str] = {}
         publications: dict[str, str] = {}
         cleanup: list[str] = []
+        collective_inputs: dict[str, Callable[[TaskContext], Any]] = {}
         for bucket in self.buckets:
             key = bucket.id
 
@@ -310,6 +312,8 @@ class UpdateGraphBuilder:
                                    *reduction_dependencies), order=order,
                                   communication_queue=group if not cpu and self.communicator is not None else None)
             subgroup_reductions[key] = reductions[key]
+            if not cpu and self.communicator is not None:
+                collective_inputs[reductions[key]] = lambda ctx, key=key: self.store.bucket_gradient(key)
             if self.communicator is not None:
                 manifest.append(CommunicationCall(order, group, "reduce",
                     (bucket.numel,), bucket.grad_storage_dtype, root=owner,
@@ -328,6 +332,8 @@ class UpdateGraphBuilder:
                 reductions[key] = add(f"owner_sync/{key}", Lane.CPU_COMM if cpu else Lane.COMM,
                     synchronize_owners, (reductions[key],), order=order,
                     communication_queue=None if cpu else owner_group)
+                if not cpu:
+                    collective_inputs[reductions[key]] = lambda ctx, key=key: self.store.bucket_gradient(key)
                 manifest.append(CommunicationCall(order, owner_group, "all_reduce_sum",
                     (bucket.numel,), bucket.grad_storage_dtype,
                     domain="cpu" if cpu else "device", communication_queue=None if cpu else owner_group))
@@ -631,6 +637,8 @@ class UpdateGraphBuilder:
                             (loaded_pub, *publication_order), order=order,
                             communication_queue=group if self.communicator is not None else None)
             publications[key] = published
+            if self.communicator is not None:
+                collective_inputs[published] = lambda ctx, source=loaded_pub: ctx.get(source)
             # The global planner's publication order and the optimizer window
             # use the same bucket order. Keep its completion chain explicit
             # when different replica groups now use independent queues. A
@@ -664,4 +672,5 @@ class UpdateGraphBuilder:
             tuple(commits), tuple(cleanup), tuple(sorted(manifest, key=lambda call: call.order)),
             MappingProxyType(reductions), MappingProxyType(publications), norm_id, acceptance_id,
             MappingProxyType(local_statistics_ids), MappingProxyType(subgroup_reductions),
+            MappingProxyType(collective_inputs),
         )

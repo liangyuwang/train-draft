@@ -9,6 +9,20 @@ from tierweave.profiling import simulate
 
 
 class GraphTests(unittest.TestCase):
+    def test_coalesced_tasks_require_certification_even_in_serial_mode(self):
+        graph = TaskGraph(communication_concurrency=False)
+        task = Task("batch", Lane.COMM, lambda ctx: None, communication_order=0,
+                    communication_queue="world", coalesced=(0, 1))
+        graph.add(task)
+        with ThreadBackend() as backend:
+            with self.assertRaisesRegex(ValueError, "Coalesced communication requires certification"):
+                Executor(backend).run(graph)
+            graph.fused_certificate = graph.execution_signature()
+            with self.assertRaisesRegex(ValueError, "ThreadBackend does not support coalesced"):
+                Executor(backend).run(graph)
+            with self.assertRaisesRegex(ValueError, "ThreadBackend does not support coalesced"):
+                backend.submit(task, {})
+
     def test_task_snapshot_and_input_validation(self):
         dependencies = ["parent"]
         resources = {"pinned": 4}

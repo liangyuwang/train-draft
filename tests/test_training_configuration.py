@@ -54,6 +54,7 @@ class TrainingConfigurationTests(unittest.TestCase):
         self.assertEqual(set(resolved.resolved), {
             "engine.prefetch_depth", "engine.optimizer_window", "engine.check_finite",
             "engine.grad_transfer_window",
+            "engine.coalescing_mode", "engine.coalescing_max_ops", "engine.coalescing_max_bytes",
             "engine.max_grad_norm", "engine.max_retained_bytes", "runtime.max_pinned_bytes",
         })
 

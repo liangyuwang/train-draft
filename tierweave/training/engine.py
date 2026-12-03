@@ -30,6 +30,7 @@ from .optimizers import get_optimizer
 from .buffers import buffer_slot_bytes, buffer_slot_layouts
 from .schedules import make_interleaved_1f1b_schedule
 from .step_bindings import StepBindings, bind_step_graph
+from .coalescing import apply_batches, batch_manifests, negotiate_batches
 from ..runtime.weights import Residency
 
 
@@ -67,6 +68,8 @@ class _CachedStep:
     # A common certification generation prevents combining rank-local cache
     # entries certified as parts of different distributed plans.
     certified_version: int | None = None
+    uncoalesced_template: CompiledStep | None = None
+    coalescing_resolved: bool = False
 
 
 class TrainingEngine:
@@ -266,6 +269,12 @@ class TrainingEngine:
         self._communication_concurrency: bool | None = None
         self._communication_offer_snapshot: tuple[bool, str] | None = None
         self._communication_reasons: tuple[str, ...] = ()
+        self._coalescing_capability_snapshot: tuple[Any, ...] | None = None
+        self._coalescing_report: Mapping[str, Any] = MappingProxyType({
+            "requested": config.coalescing_mode,
+            "selected": "off" if config.coalescing_mode == "off" else "unresolved",
+            "candidates": 0, "batches": 0, "reasons": (),
+        })
         self.plan_cache_size = plan_cache_size
         self._plan_cache: OrderedDict[tuple[Any, ...], _CachedStep] = OrderedDict()
         self._phases = {"default": _Phase(
@@ -324,6 +333,11 @@ class TrainingEngine:
             "requested": "auto", "selected": "unresolved" if mode is None else (
                 "concurrent" if mode else "serial"), "reasons": self._communication_reasons,
         })
+
+    @property
+    def coalescing_policy(self) -> Mapping[str, Any]:
+        """Last selected phase's collective batching policy, without probes."""
+        return self._coalescing_report
 
     def _current_storage_signature(self) -> tuple[Any, ...]:
         # Runtime optimizer scalars (notably LR) do not change graph structure.
@@ -624,6 +638,7 @@ class TrainingEngine:
                           dict(description.communication_domains),
                           dict(description.communication_queues), description.communication_concurrency,
                           dict(description.launch_dependencies), dict(description.fused_tasks),
+                          dict(description.coalesced_tasks),
                           description.scheduling, self.slot_layouts(), self._activation_signature,
                           self.retained_keys, self.config.max_retained_bytes, self._block_signature,
                           self._offload_signature))
@@ -667,7 +682,7 @@ class TrainingEngine:
     def _validate_backend(self, graph: TaskGraph) -> None:
         """Surface local admission errors in the control exchange, including hits."""
         backend = self.executor.backend
-        if any(task.fused is not None or (graph.communication_concurrency and task.communication_queue is not None)
+        if any(task.fused is not None or task.coalesced or (graph.communication_concurrency and task.communication_queue is not None)
                for task in graph.tasks.values()) and not all(
             callable(getattr(backend, name, None))
             for name in ("validate_graph", "acquire_execution", "release_execution")
@@ -694,6 +709,79 @@ class TrainingEngine:
         if type(capability.supported) is not bool or not isinstance(capability.reason, str):
             raise ValueError("Backend returned invalid communication capability metadata")
         return capability.supported, capability.reason
+
+    def _coalescing_offer(self, settings: tuple[str, int, int]) -> tuple[bool, str, tuple[Any, ...]]:
+        if settings[0] == "off":
+            return False, "Collective coalescing is disabled", ()
+        probe = getattr(self.communicator, "coalescing_capability", None)
+        configure = getattr(self.communicator, "configure_coalescing", None)
+        if not callable(probe) or not callable(configure):
+            return False, "Communicator has no verified collective coalescing protocol", ()
+        capability = probe(self.store.device)
+        if (type(capability.supported) is not bool or not isinstance(capability.reason, str)
+                or not isinstance(capability.signature, tuple) or not isinstance(capability.compatibility, tuple)):
+            raise ValueError("Invalid collective coalescing capability metadata")
+        snapshot = capability.signature
+        if self._coalescing_capability_snapshot is not None and snapshot != self._coalescing_capability_snapshot:
+            raise ValueError("Coalescing capability changed after initialization; rebuild collectively")
+        self._coalescing_capability_snapshot = snapshot
+        if getattr(self.communicator, "_coalescing_configuration", None) is not None:
+            self.communicator.validate_coalescing(self.store.device)
+        return capability.supported, capability.reason, capability.compatibility
+
+    def _resolve_cached_coalescing(
+        self, cached: _CachedStep, packets: Sequence[Any], control_group: Any,
+        *, error: Exception | None = None,
+    ) -> Exception | None:
+        """Resolve whole-world batch boundaries before final certification."""
+        settings = cached.template.coalescing_settings
+        mode = settings[0]
+        if mode == "off":
+            self._coalescing_report = MappingProxyType({
+                "requested": "off", "selected": "off", "candidates": 0, "batches": 0, "reasons": (),
+            })
+            cached.coalescing_resolved = True
+            return error
+        offers = [item[9] for item in packets]
+        supported = all(offer[0] for offer in offers)
+        reasons = tuple(f"rank {item[0]}: {item[9][1]}" for item in packets if not item[9][0])
+        if supported and len({offer[2] for offer in offers}) != 1:
+            supported = False
+            reasons = ("Ranks have different collective coalescing implementations",)
+        generations = {item[4] for item in packets}
+        resolve = (not all(item[10] for item in packets) or None in generations or len(generations) != 1)
+        if resolve:
+            original = cached.uncoalesced_template or cached.template
+            cached.uncoalesced_template = original
+            cached.certified_version = None
+            try:
+                if supported:
+                    try:
+                        self.communicator.configure_coalescing(self.store.device, enabled=True)
+                    except Exception as failure:
+                        error = failure if error is None else error
+                    original, selected, manifests = negotiate_batches(
+                        original, self._mesh, self.store.rank, control_group, error=error,
+                    )
+                    cached.uncoalesced_template = original
+                    resolved = apply_batches(original, selected[self.store.rank], self.communicator)
+                    if resolved.joint_plan is not None:
+                        resolved = replace(resolved, joint_plan=replace(
+                            resolved.joint_plan, manifests=batch_manifests(manifests, selected)))
+                    cached.template = resolved
+                else:
+                    cached.template = original
+                cached.signature = cached.template.graph.execution_signature()
+                cached.coalescing_resolved = True
+            except Exception as failure:
+                error = failure if error is None else error
+        plan = cached.template
+        self._coalescing_report = MappingProxyType({
+            "requested": mode, "selected": mode if supported else "off",
+            "candidates": len(plan.coalescing_candidates), "batches": len(plan.coalescing_batches),
+            "reasons": reasons,
+        })
+        return error
 
     def _resolve_cached_communication(self, cached: _CachedStep) -> None:
         """Install the agreed mode before certification, never during execution."""
@@ -758,9 +846,12 @@ class TrainingEngine:
         if str(dist.get_backend(control_group)).lower() != "gloo" or dist.get_world_size(control_group) != mesh.world_size:
             raise ValueError("Plan selection requires a world-sized Gloo control group")
         offer = (False, "Capability could not be established")
+        coalescing_offer = (False, "Capability could not be established", ())
+        settings = (("off", 8, 1048576) if cached is None else cached.template.coalescing_settings)
         try:
             if error is None:
                 offer = self._communication_offer()
+                coalescing_offer = self._coalescing_offer(settings)
                 if (self._communication_offer_snapshot is not None
                         and offer != self._communication_offer_snapshot):
                     raise ValueError("Communication capability changed after initialization; rebuild collectively")
@@ -771,7 +862,8 @@ class TrainingEngine:
         packet = (self.store.rank, self.version, phase, microbatches,
                   None if cached is None else cached.certified_version,
                   None if error is None else f"{type(error).__name__}: {error}",
-                  offer, self._communication_concurrency)
+                  offer, self._communication_concurrency, settings, coalescing_offer,
+                  False if cached is None else cached.coalescing_resolved)
         packets: list[Any] = [None] * mesh.world_size
         dist.all_gather_object(packets, packet, group=control_group)
         if {item[0] for item in packets} != set(range(mesh.world_size)):
@@ -781,6 +873,8 @@ class TrainingEngine:
             raise RuntimeError("Distributed plan selection failed: " + "; ".join(errors)) from error
         if any(item[1:4] != packet[1:4] for item in packets):
             raise ValueError("Ranks selected different versions, phases or microbatch counts")
+        if any(item[8] != settings for item in packets):
+            raise ValueError("Ranks disagree on collective coalescing settings")
         if cached is None:
             raise RuntimeError("Missing training template after plan selection")
         modes = {item[7] for item in packets}
@@ -802,8 +896,12 @@ class TrainingEngine:
             except Exception as failure:
                 configuration_error = failure
         self._resolve_cached_communication(cached)
+        configuration_error = self._resolve_cached_coalescing(
+            cached, packets, control_group, error=configuration_error,
+        )
         generations = {item[4] for item in packets}
-        if initializing or cached.certified_version is None or None in generations or len(generations) != 1:
+        if (configuration_error is not None or initializing or cached.certified_version is None
+                or None in generations or len(generations) != 1):
             self._certify_pipeline(cached.template, control_group, error=configuration_error)
             cached.certified_version = self.version
 
@@ -850,6 +948,12 @@ class TrainingEngine:
                     if self.communicator is not None:
                         self._communication_concurrency = False
                         self._resolve_cached_communication(cached)
+                    requested = cached.template.coalescing_settings[0]
+                    self._coalescing_report = MappingProxyType({
+                        "requested": requested, "selected": "off", "candidates": 0, "batches": 0,
+                        "reasons": (() if requested == "off" else
+                                    ("Collective batching requires a collectively certified communicator topology",)),
+                    })
                     self._validate_backend(cached.template.graph)
             except Exception as failure:
                 error = failure
@@ -877,7 +981,7 @@ class TrainingEngine:
                     elif (plan.manifest != self._validated_manifest
                           or self._graph_signature(plan) != self._validated_graph):
                         raise RuntimeError("Certified graph changed; a communicator mesh is required for plan switching")
-                if any(task.fused is not None or (plan.graph.communication_concurrency and task.communication_queue is not None)
+                if any(task.fused is not None or task.coalesced or (plan.graph.communication_concurrency and task.communication_queue is not None)
                        for task in plan.graph.tasks.values()):
                     plan.graph.fused_certificate = plan.graph.execution_signature()
             execution = self.executor.run(plan.graph, outputs=(plan.result_id,))

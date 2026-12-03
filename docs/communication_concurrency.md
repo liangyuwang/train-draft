@@ -7,6 +7,13 @@ jointly certifies the graphs. Unsupported or unproven setups select the existing
 serial completion chain. This decision precedes execution and is part of the
 cached plan; changing it requires rebuilding the engine/backend.
 
+[Planned collective coalescing](collective_coalescing.md) is a separate, opt-in
+policy for batching compatible DP operations within one queue. Independent
+queues still use the routing and ordering rules below. Coalescing never combines
+different queues to form a larger launch group. Its `safe` and `ready` modes
+share readiness checks but differ in whether an individual consumer may wait
+for the whole batch.
+
 ## Initialization and automatic fallback
 
 All repository distributed examples call the following hook before creating the
@@ -65,7 +72,10 @@ certificate. TP/CP/SP adapters remain explicit communication contracts; unknown
 adapter-internal streams and communicators are not inferred to be independent.
 
 `Work.wait()` still joins each NCCL work item into the current task stream before
-the task completion event. Inputs, outputs, explicitly retained tensors, and
+the task completion event. A selected coalescing batch instead joins its
+aggregate work after closing the group and shares one completion boundary;
+individual operations are not waited on inside the open group.
+Inputs, outputs, explicitly retained tensors, and
 resource reservations remain alive until completion, not merely submission.
 Preflight validation cannot change an active graph's routing. An executor owns
 one backend submission lease, and separate framework backends cannot execute

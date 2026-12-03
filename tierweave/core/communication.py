@@ -477,6 +477,11 @@ class CommunicationCall:
     scheduled process-group queue. It asserts that the compiler has represented
     real buffer/version dependencies; a different group alone proves no such
     independence. Unknown/custom work keeps the conservative ``None`` boundary.
+
+    ``coalesced`` declares one atomic completion for multiple same-operation
+    device collectives. Members retain their original global ordinals, roots
+    and tensor signatures; all participants agree the same batch boundaries.
+    The first member supplies the outer ordinal. This does not pack tensors.
     """
 
     order: int
@@ -492,6 +497,9 @@ class CommunicationCall:
     fused: FusedOpContract | None = None
     domain: str = "device"
     communication_queue: str | None = None
+    # An atomic completion for ordered collectives, without packing their data.
+    # Child ordinals remain visible for certification and plan inspection.
+    coalesced: tuple[CommunicationCall, ...] = ()
 
     def __post_init__(self) -> None:
         _rank_value(self.order, "communication order")
@@ -543,6 +551,32 @@ class CommunicationCall:
                 raise ValueError("Fused signatures belong in the operation contract")
         elif self.fused is not None:
             raise ValueError("Only fused calls can contain a fused contract")
+        coalesced = tuple(self.coalesced)
+        if self.operation == "coalesced":
+            if len(coalesced) < 2 or any(not isinstance(call, CommunicationCall) for call in coalesced):
+                raise ValueError("Coalesced collectives require at least two CommunicationCall members")
+            if (self.shape or self.root is not None or self.peer is not None
+                    or self.input_splits is not None or self.output_splits is not None
+                    or self.transfers or self.fused is not None or self.domain != "device"
+                    or self.communication_queue != self.group):
+                raise ValueError("Coalesced collective signatures belong in their device members")
+            first = coalesced[0]
+            orders = tuple(call.order for call in coalesced)
+            if orders != tuple(sorted(set(orders))) or self.order != orders[0]:
+                raise ValueError("Coalesced member ordinals must increase from the batch ordinal")
+            for call in coalesced:
+                if (call.operation not in {"reduce", "broadcast", "all_reduce_sum", "all_reduce_max"}
+                        or call.operation != first.operation or call.group != self.group
+                        or call.dtype != self.dtype or call.domain != "device"
+                        or call.communication_queue != self.group or call.coalesced
+                        or call.fused is not None or call.transfers or call.peer is not None
+                        or call.input_splits is not None or call.output_splits is not None):
+                    raise ValueError("Coalesced members must share group, operation, dtype and device queue")
+                if ((call.operation in {"reduce", "broadcast"}) != (call.root is not None)):
+                    raise ValueError("Coalesced member roots must match their collective operation")
+        elif coalesced:
+            raise ValueError("Only coalesced declarations can contain collective members")
+        object.__setattr__(self, "coalesced", coalesced)
 
 
 @dataclass(frozen=True)
@@ -600,11 +634,19 @@ def validate_manifests(
     # valid even when peer-local order numbers differ or a pair is reused.
     completion_nodes: dict[tuple[int, int], tuple[Any, ...]] = {}
     p2p_operations = {"send", "recv", "batch_p2p"}
-    supported = {"reduce", "broadcast", "all_reduce_sum", "all_reduce_max", "all_to_all", "fused", *p2p_operations}
+    supported = {"reduce", "broadcast", "all_reduce_sum", "all_reduce_max", "all_to_all", "fused", "coalesced", *p2p_operations}
     for rank, calls in manifests.items():
         orders = [call.order for call in calls]
         if orders != sorted(set(orders)):
             raise ValueError(f"Rank {rank} communication order is not strictly increasing")
+        expanded_orders = [member.order for call in calls for member in (call.coalesced or (call,))]
+        if len(expanded_orders) != len(set(expanded_orders)):
+            raise ValueError(f"Rank {rank} coalesced member order overlaps communication")
+        for domain in ("device", "cpu"):
+            domain_orders = [member.order for call in calls if call.domain == domain
+                             for member in (call.coalesced or (call,))]
+            if domain_orders != sorted(domain_orders):
+                raise ValueError(f"Rank {rank} coalesced members reorder communication")
         for call in calls:
             spec = specs.get(call.group)
             if spec is None or rank not in spec.ranks:
@@ -613,6 +655,9 @@ def validate_manifests(
                 raise ValueError("Invalid communication signature")
             if call.operation in {"reduce", "broadcast"} and call.root not in spec.ranks:
                 raise ValueError("Collective root is not in its group")
+            if any(member.operation in {"reduce", "broadcast"} and member.root not in spec.ranks
+                   for member in call.coalesced):
+                raise ValueError("Coalesced collective root is not in its group")
             if call.operation in {"send", "recv"} and (call.peer not in spec.ranks or call.peer == rank):
                 raise ValueError("P2P peer must be another member of its group")
             if call.operation == "batch_p2p" and any(
@@ -640,6 +685,8 @@ def validate_manifests(
                     raise ValueError(f"Collective signature/order mismatch for {spec.name}")
                 if call.fused != reference.fused:
                     raise ValueError(f"Fused protocol/signature mismatch for {spec.name}")
+                if call.coalesced != reference.coalesced:
+                    raise ValueError(f"Coalesced collective members/boundaries mismatch for {spec.name}")
                 if call.operation != "all_to_all" and call.shape != reference.shape:
                     raise ValueError(f"Collective shape mismatch for {spec.name}")
                 if call.operation == "all_to_all":

@@ -5,11 +5,11 @@ These records do not construct executors, stores or process groups.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, field
+from typing import Any, Callable, Mapping
 
 from ..core.communication import CommunicationCall, ParallelLayout, as_parallel_topology
-from ..core.graph import TaskGraph
+from ..core.graph import TaskContext, TaskGraph
 from .parameter_contracts import ParameterPlacement
 from ..core.pipeline_layout import PipelineLayout, normalize_pipeline_chunks
 from .schedule_contracts import normalize_stage_costs
@@ -34,6 +34,9 @@ class EngineConfig:
     max_grad_norm: float | None = engine_option_default("max_grad_norm")
     max_retained_bytes: int | None = engine_option_default("max_retained_bytes")
     grad_transfer_window: int = engine_option_default("grad_transfer_window")
+    coalescing_mode: str = engine_option_default("coalescing_mode")
+    coalescing_max_ops: int = engine_option_default("coalescing_max_ops")
+    coalescing_max_bytes: int = engine_option_default("coalescing_max_bytes")
 
     def __post_init__(self) -> None:
         values = validate_engine_options({
@@ -43,6 +46,9 @@ class EngineConfig:
             "max_grad_norm": self.max_grad_norm,
             "max_retained_bytes": self.max_retained_bytes,
             "grad_transfer_window": self.grad_transfer_window,
+            "coalescing_mode": self.coalescing_mode,
+            "coalescing_max_ops": self.coalescing_max_ops,
+            "coalescing_max_bytes": self.coalescing_max_bytes,
         })
         for name, value in values.items():
             object.__setattr__(self, name, value)
@@ -132,6 +138,12 @@ class CompiledStep:
     pipeline_plan: PipelineGraphPlan | None = None
     joint_plan: JointCommunicationPlan | None = None
     certificate: tuple[Any, ...] = ()
+    # Trusted DP tensor accessors; arbitrary user actions are never captured
+    # inside a collective coalescing context.
+    collective_inputs: Mapping[str, Callable[[TaskContext], Any]] = field(default_factory=dict, repr=False, compare=False)
+    coalescing_settings: tuple[str, int, int] = ("off", 8, 1048576)
+    coalescing_candidates: tuple[tuple[int, ...], ...] = ()
+    coalescing_batches: tuple[tuple[int, ...], ...] = ()
 
 
 @dataclass(frozen=True)

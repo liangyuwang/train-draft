@@ -37,6 +37,29 @@ def _scheduling_effects(memory: str, performance: str) -> tuple[EffectSpec, ...]
 
 _ENGINE_OPTIONS = (
     OptionSpec(
+        "engine.coalescing_mode", str, "off", choices=("off", "safe", "ready"),
+        description="Compile NCCL collective batches: safe preserves consumer boundaries; ready allows whole-batch completion.",
+        scope="global", change_timing="rebuild_engine_collectively",
+        effects=_scheduling_effects(
+            "Retains every batch tensor until aggregate communication completion.",
+            "Reduces small-collective launch overhead; ready mode may delay individual consumers. Unsupported backends keep original tasks.",
+        ),
+    ),
+    OptionSpec(
+        "engine.coalescing_max_ops", int, 8, minimum=2,
+        description="Maximum number of compatible collectives per planned batch.",
+        unit="operations", scope="global", change_timing="rebuild_engine_collectively",
+        effects=_scheduling_effects("Bounds the number of tensors retained by a batch.",
+                                    "Larger batches trade launch overhead against completion granularity."),
+    ),
+    OptionSpec(
+        "engine.coalescing_max_bytes", int, 1048576, minimum=1,
+        description="Maximum total tensor payload bytes per planned collective batch.",
+        unit="bytes", scope="global", change_timing="rebuild_engine_collectively",
+        effects=_scheduling_effects("Bounds payload held by a collective batch.",
+                                    "Limits batching to small compatible communication payloads."),
+    ),
+    OptionSpec(
         "engine.grad_transfer_window", int, 2,
         description="Maximum backward gradient packets admitted before their D2H and CPU accumulation retire.",
         unit="packets", minimum=1, scope="rank", change_timing="rebuild_engine_collectively",

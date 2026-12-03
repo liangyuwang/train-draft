@@ -60,6 +60,7 @@ class RankGraphDescription:
     communication_domains: Mapping[str, str] = field(default_factory=dict)
     communication_queues: Mapping[str, str] = field(default_factory=dict)
     communication_concurrency: bool = True
+    coalesced_tasks: Mapping[str, tuple[int, ...]] = field(default_factory=dict)
 
 
 def describe_rank_graph(graph: TaskGraph) -> RankGraphDescription:
@@ -78,6 +79,7 @@ def describe_rank_graph(graph: TaskGraph) -> RankGraphDescription:
         {key: task.communication_queue for key, task in graph.tasks.items()
          if task.communication_queue is not None},
         graph.communication_concurrency,
+        {key: task.coalesced for key, task in graph.tasks.items() if task.coalesced},
     )
 
 
@@ -103,6 +105,7 @@ def validate_joint_graphs(
     communication_concurrency = modes[0]
     validate_manifests(mesh.groups(), manifests, communication_concurrency=communication_concurrency)
     identities: dict[int, dict[str, tuple[object, ...]]] = {}
+    ordinal_batches: dict[int, tuple[int, ...]] = {}
     participants: dict[tuple[int, str], set[int]] = {}
     expected_participants: dict[tuple[int, str], set[int]] = {}
     groups = {group.name: group for group in mesh.groups()}
@@ -119,6 +122,15 @@ def validate_joint_graphs(
             raise ValueError("Fused contracts must identify declared communication tasks")
         if fused and description.scheduling is None:
             raise ValueError("Fused graphs require certified scheduling limits")
+        coalesced = dict(description.coalesced_tasks)
+        if (set(coalesced) - communication.keys() or any(
+            not isinstance(orders, tuple) or len(orders) < 2
+            or any(type(order) is not int or order < 0 for order in orders)
+            or orders != tuple(sorted(set(orders))) or communication[key] != orders[0]
+            or domains[key] != "device" or key in fused
+            for key, orders in coalesced.items()
+        )):
+            raise ValueError("Invalid rank-graph coalesced communication members")
         queues = dict(description.communication_queues)
         if (set(queues) - communication.keys() or any(
             not isinstance(queue, str) or not queue.strip() or domains[key] != "device" or key in fused
@@ -163,10 +175,22 @@ def validate_joint_graphs(
                 raise ValueError("Graph communication domain differs from its declared manifest")
             if queues.get(key) != calls[ordinal].communication_queue:
                 raise ValueError("Graph communication queue differs from its declared manifest")
+            if coalesced.get(key, ()) != tuple(member.order for member in calls[ordinal].coalesced):
+                raise ValueError("Graph coalesced members differ from its declared manifest")
         for call in calls.values():
+            member_orders = tuple(member.order for member in call.coalesced) or (call.order,)
+            for member_order in member_orders:
+                previous_batch = ordinal_batches.setdefault(member_order, member_orders)
+                if previous_batch != member_orders:
+                    raise ValueError("Joint coalesced member ordinals require matching batch boundaries")
             operation_key = (call.order, call.group)
             if call.operation == "fused":
                 identity = (call.group, "fused", call.fused)
+                expected_participants[operation_key] = set(groups[call.group].ranks)
+            elif call.operation == "coalesced":
+                identity = (call.group, "coalesced", tuple(member.root for member in call.coalesced),
+                            tuple((member.order, member.operation, member.shape, member.dtype, member.domain)
+                                  for member in call.coalesced), call.dtype, call.domain)
                 expected_participants[operation_key] = set(groups[call.group].ranks)
             elif call.operation == "batch_p2p":
                 # The manifest validator verifies complementary message order.
@@ -196,7 +220,10 @@ def validate_joint_graphs(
                     raise ValueError("Joint ordinals must identify one global communication operation")
             else:
                 for other_group, other in simultaneous.items():
-                    if (call.operation not in {"reduce", "broadcast"} or other[1] != call.operation
+                    rooted = call.operation in {"reduce", "broadcast"} or (
+                        call.operation == "coalesced" and all(
+                            member.operation in {"reduce", "broadcast"} for member in call.coalesced))
+                    if (not rooted or other[1] != call.operation
                             or other[3:] != identity[3:]
                             or set(groups[other_group].ranks).intersection(groups[call.group].ranks)):
                         raise ValueError("Joint ordinals must identify one global communication operation "

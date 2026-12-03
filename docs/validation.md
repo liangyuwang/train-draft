@@ -1,5 +1,45 @@
 # Validation boundaries
 
+## Planned DP collective coalescing (2026-12-03)
+
+The opt-in `EngineConfig.coalescing_mode` selects `off`, `safe` or `ready`.
+Both enabled policies require a shared readiness boundary; `safe` additionally
+requires consumers already to depend on all batch members. `ready` permits a
+new joint completion boundary. Limits bound operation count and payload bytes.
+Only typed DP reduction, owner synchronization and publication candidates are
+considered. Group participants agree on proposals before graph certification;
+unsupported CUDA/NCCL/PyTorch environments retain the original communication
+path. See [collective coalescing](collective_coalescing.md).
+
+The final full suite ran **1199 tests with 20 skips and no failures** in 20.310
+seconds. The four-process Gloo optimizer-sharding regression also ran separately:
+`safe` and `ready` requests selected the original path and retained numerical
+agreement for two-step training and checkpoint restoration. Real PP metadata
+graphs were rewritten with agreed reduction batches and passed joint graph
+certification. The existing 57 default-behavior numerical baseline records
+remained exactly equal. Static validation checked 251 Python files and 108
+project modules with zero errors; `git diff --check` passed.
+
+Validation distinguishes metadata and simulated-event checks, CPU/Gloo fallback
+execution, and opt-in GPU execution. The available local environment is Python
+3.11.10 with PyTorch 2.5.1 CPU, Gloo available and no CUDA/NCCL backend. Local
+tests cannot establish native NCCL grouping, GPU overlap or throughput benefits.
+The 20 engine integration checks passed, including exact participant agreement,
+settings and capability failures, unsupported-backend fallback, cached selection,
+replanning from original operations after a peer cache miss, and execution of
+typed batch actions with their original consumer values. Normal selection tests
+use real joint graph certification with substituted control exchanges; they do
+not execute native NCCL. No dependency is installed or vendored by this feature.
+
+Fourteen runtime checks cover aggregate-only completion, malformed/aliased
+inputs, partial submission failures, CUDA event ordering and tensor retention.
+One uses the installed PyTorch Python coalescing manager/all-reduce capture path
+with only the final process-group transport substituted. The optional
+`tests/test_nccl_coalescing.py` two-GPU test covers reduce, broadcast and sum/max
+all-reduce with varied shapes and roots; it was skipped here. Its graph has a
+separately executed metadata test proving that independent compute has no batch
+completion dependency. These tests do not measure physical overlap or speedup.
+
 ## Configurable optimizer sharding scope (2026-12-03)
 
 `plan_bucket_layout(..., optimizer_shard_groups=...)` now separates complete

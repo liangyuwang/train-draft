@@ -130,6 +130,8 @@ def _manifest(call: CommunicationCall) -> dict[str, Any]:
         ]
     if call.fused is not None:
         result["fused"] = asdict(call.fused)
+    if call.coalesced:
+        result["coalesced"] = [_manifest(member) for member in call.coalesced]
     return result
 
 
@@ -164,6 +166,8 @@ def _rank_preview(
             "duration_status": "unspecified_or_zero" if task.estimated_seconds == 0 else "estimated",
             "remaining_critical_path_estimated_seconds": float(critical_paths[key]),
         })
+        if task.coalesced:
+            tasks[-1]["coalesced"] = task.coalesced
     return {
         "rank": rank,
         "tasks": tasks,
