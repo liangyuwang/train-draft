@@ -40,6 +40,7 @@ class TaskContext:
     # Per-invocation state belongs to the bound action, never to graph analysis.
     bindings: Any = None
     communication_queue: str | None = None
+    coalesced: tuple[int, ...] = ()
 
     def get(self, task_id: str) -> Any:
         return self.values[task_id]
@@ -67,6 +68,7 @@ class Task:
     # Named queues assert a compiler/adapter-proven independent buffer and
     # progress contract. None remains a conservative communication boundary.
     communication_queue: str | None = None
+    coalesced: tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.id, str) or not self.id:
@@ -110,6 +112,14 @@ class Task:
             if (not isinstance(self.communication_queue, str) or not self.communication_queue.strip()
                     or self.lane is not Lane.COMM or self.communication_order is None or self.fused is not None):
                 raise ValueError("Communication queues require named, ordered ordinary device communication")
+        coalesced = tuple(self.coalesced)
+        if coalesced:
+            if (len(coalesced) < 2 or any(type(order) is not int or order < 0 for order in coalesced)
+                    or coalesced != tuple(sorted(set(coalesced)))
+                    or self.communication_order != coalesced[0] or self.lane is not Lane.COMM
+                    or self.communication_queue is None or self.fused is not None):
+                raise ValueError("Coalesced tasks require ordered members and one ordinary device queue")
+        object.__setattr__(self, "coalesced", coalesced)
         object.__setattr__(self, "dependencies", dependencies)
         object.__setattr__(self, "resources", MappingProxyType(resources))
 
@@ -232,6 +242,15 @@ class TaskGraph:
         numbers = [number for number, _ in communication]
         if len(numbers) != len(set(numbers)):
             raise ValueError("Communication order must be unique within a rank")
+        expanded = [order for _, key in communication for order in (
+            self.tasks[key].coalesced or (self.tasks[key].communication_order,))]
+        if len(expanded) != len(set(expanded)):
+            raise ValueError("Coalesced communication members must have unique ordinals within a rank")
+        for domain in ("device", "cpu"):
+            orders = [order for _, key in communication if self.tasks[key].communication_domain == domain
+                      for order in (self.tasks[key].coalesced or (self.tasks[key].communication_order,))]
+            if orders != sorted(orders):
+                raise ValueError("Coalesced communication members must preserve domain submission order")
         return tuple(key for _, key in communication)
 
     def communication_sequences(self) -> dict[str, tuple[str, ...]]:
@@ -365,6 +384,7 @@ class TaskGraph:
             tasks.append((
                 key, task.lane.value, task.dependencies, tuple(sorted(task.resources.items())),
                 task.priority, task.estimated_seconds, task.communication_order, fused, task.communication_queue,
+                task.coalesced,
             ))
         return ("tierweave.execution.v2", scheduling, self.communication_concurrency, tuple(tasks))
 

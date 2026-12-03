@@ -20,7 +20,7 @@ tierweave/
     graph.py               TaskGraph, cached dependency metadata and backend contracts
     weights.py             Read-only WeightView protocol
     tensors.py             TensorSpec boundary metadata
-    communication.py       Mesh, group/call contracts and manifest validation
+    communication.py       Mesh, group/call/batch contracts and manifest validation
     topology.py            Physical placement, CPU memory domains and transfer-path metadata
     storage.py             Typed arenas and named tensor regions
     collectives.py         Workload-independent shared CPU communication routes
@@ -31,11 +31,13 @@ tierweave/
     profiling.py           Opt-in host intervals and separate CUDA lane durations
     backends/torch.py      PyTorch stream/event backend
     distributed.py         ProcessGroups and Communicator execution
+    coalescing.py          NCCL batch capability checks, submission and aggregate work
     memory.py              Bounded typed host/device slots and retirement leases
     host_memory.py         Shared-memory backends, POSIX arenas and locked version access
     weights.py             Compute-weight storage, leases and publication
   compiler/
     validation.py          Generic topology and complete rank-graph validation
+    coalescing.py          Pure batch proposals and graph contraction
     preview.py             Immutable, action-free execution-plan descriptions
   configuration/
     models.py              Option, constraint, effect and validation contracts
@@ -85,6 +87,7 @@ tierweave/
     engine.py              Training phases, template cache and orchestration
     contracts.py           Configuration and step input/result records
     step_compilation.py    Explicit compile request to combined training graph
+    coalescing.py          DP tensor bindings and collective batch agreement
     validation.py          Pure registry, chunk, boundary and bucket checks
     step_bindings.py       Per-execution inputs/version for unbound templates
     state.py               Gradients, accumulation epochs, owner state and training checkpoints
@@ -161,6 +164,13 @@ metadata, merges matching communication endpoints and checks the complete graph.
 It does not decide when backward, clipping or publication should occur. Those
 decisions belong to `training.schedules`, `training.pipeline` and
 `training.joint_schedule`.
+
+[Collective coalescing](collective_coalescing.md) follows the same ownership
+boundary: training proposes batches of its typed DP collectives; generic graph
+metadata records batch membership and completion; compiler certification checks
+the agreed rank descriptions; runtime submits and retains the batch through
+actual completion. Batch planning does not inspect Python action closures or
+introduce a dependency from runtime/compiler into training.
 
 Reusable scheduling follows the same split. `core.graph` caches immutable
 action-free graph analysis, and `runtime.executor` maintains ready tasks using

@@ -112,21 +112,24 @@ class Executor:
             graph = graph.copy()
             plan = graph.execution_plan()
             fused = any(task.fused is not None for task in graph.tasks.values())
+            coalesced = any(task.coalesced for task in graph.tasks.values())
             queued = graph.communication_concurrency and any(
                 task.communication_queue is not None for task in graph.tasks.values())
             if fused and graph.fused_certificate != plan.signature:
                 raise ValueError("Fused execution requires certification of the current graph")
             if queued and graph.fused_certificate != plan.signature:
                 raise ValueError("Concurrent communication requires certification of the current graph")
+            if coalesced and graph.fused_certificate != plan.signature:
+                raise ValueError("Coalesced communication requires certification of the current graph")
             if graph.scheduling is not None and (
                 dict(graph.scheduling.capacities) != dict(self.capacities)
                 or graph.scheduling.max_in_flight != self.max_in_flight
             ):
                 raise ValueError("Executor capacities/max_in_flight differ from the certified scheduling policy")
             validate_backend = getattr(self.backend, "validate_graph", None)
-            if (fused or queued) and not callable(validate_backend):
+            if (fused or queued or coalesced) and not callable(validate_backend):
                 raise ValueError("Backend must explicitly validate fused/concurrent communication support")
-            if (fused or queued) and not has_lease:
+            if (fused or queued or coalesced) and not has_lease:
                 raise ValueError("Fused/concurrent communication requires backend execution ownership hooks")
             if callable(validate_backend):
                 validate_backend(graph)
@@ -406,6 +409,8 @@ class ThreadBackend:
         self._execution_lease.release(failed=failed)
 
     def validate_graph(self, graph: TaskGraph) -> None:
+        if any(task.coalesced for task in graph.tasks.values()):
+            raise ValueError("ThreadBackend does not support coalesced NCCL communication")
         if any(task.fused is not None for task in graph.tasks.values()):
             raise ValueError("ThreadBackend does not implement fused distributed protocols")
         if graph.communication_concurrency and any(task.communication_queue is not None
@@ -413,6 +418,8 @@ class ThreadBackend:
             raise ValueError("ThreadBackend requires a serial communication plan")
 
     def can_submit(self, task: Task, dependencies: Sequence[Completion]) -> bool:
+        if task.coalesced:
+            raise ValueError("ThreadBackend does not support coalesced NCCL communication")
         if self._closed:
             raise RuntimeError("Backend is closed")
         if task.fused is not None:

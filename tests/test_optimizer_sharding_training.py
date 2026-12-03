@@ -125,7 +125,8 @@ def _worker(rank, rendezvous):
                     engine = TrainingEngine(
                         store, gpt_invocations(module, activation_policy="retain" if case % 2 else "recompute"),
                         Executor(backend), communicator=communicator,
-                        config=EngineConfig(max_grad_norm=0.15),
+                        config=EngineConfig(max_grad_norm=0.15,
+                                            coalescing_mode=("off", "safe", "ready")[case % 3]),
                     )
                     for step in range(2):
                         reference.zero_grad(set_to_none=True)
@@ -140,6 +141,8 @@ def _worker(rank, rendezvous):
                         print(f"rank={rank} case={case} step={step} training", flush=True)
                         result = engine.train_step([Microbatch(value, target)], loss, loss_scale=0.25,
                                                    control_group=dist.group.WORLD)
+                        assert engine.coalescing_policy["selected"] == "off"
+                        assert engine.coalescing_policy["batches"] == 0
                         print(f"rank={rank} case={case} step={step} trained", flush=True)
                         actual_loss = torch.tensor(result.local_loss)
                         dist.all_reduce(actual_loss)

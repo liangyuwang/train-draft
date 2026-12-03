@@ -334,6 +334,20 @@ class TorchBackend:
         queues = {task.communication_queue for task in graph.tasks.values()
                   if task.communication_queue is not None}
         concurrent = bool(queues and graph.communication_concurrency)
+        coalesced = any(task.coalesced for task in graph.tasks.values())
+        if coalesced:
+            from ..coalescing import probe_coalescing_capability
+
+            groups = getattr(self, "_communication_groups", None)
+            if groups is None:
+                raise ValueError("Coalesced communication requires bound process-group routes")
+            capability = probe_coalescing_capability(groups, self.device)
+            if not capability.supported:
+                raise ValueError(f"Coalesced communication is unsupported: {capability.reason}")
+            if queues - self._communication_handles.keys() or any(
+                groups.handles.get(queue) is not self._communication_handles[queue] for queue in queues
+            ):
+                raise ValueError("Coalesced communication routes changed")
         if concurrent:
             groups = getattr(self, "_communication_groups", None)
             if not getattr(self, "_communication_enabled", False) or groups is None:
@@ -421,6 +435,7 @@ class TorchBackend:
             communication_order=task.communication_order,
             fused=task.fused,
             communication_queue=task.communication_queue,
+            coalesced=task.coalesced,
         )
         if task.lane in {Lane.CPU, Lane.CPU_COMM} or self.device.type == "cpu":
             def run() -> Any:

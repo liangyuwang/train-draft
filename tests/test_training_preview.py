@@ -42,6 +42,42 @@ def description(stages=2, *, replicas=2, microbatches=3, device_type="cuda"):
 
 
 class TrainingPreviewTests(unittest.TestCase):
+    def test_coalescing_preview_exposes_candidates_and_joint_pp_rewrite_certifies(self):
+        from tierweave.compiler import describe_rank_graph, validate_joint_graphs
+        from tierweave.training.coalescing import agreed_batches, apply_batches
+
+        model = description()
+        original = TrainingEngine.compile_step
+        for mode in ("safe", "ready"):
+            plans, communicators = {}, {}
+
+            def capture(engine, *args, **kwargs):
+                plan = original(engine, *args, **kwargs)
+                plans[engine.store.rank] = plan
+                communicators[engine.store.rank] = engine.communicator
+                return plan
+
+            with self.subTest(mode=mode), patch.object(TrainingEngine, "compile_step", capture):
+                payload = compile_training_preview(model, config=EngineConfig(coalescing_mode=mode)).to_dict()
+                policy = payload["metadata"]["coalescing"]
+                self.assertEqual(policy["selected"], "unresolved")
+                self.assertFalse(policy["runtime_verified"])
+                self.assertTrue(any(policy["candidates_by_rank"].values()))
+                selected = agreed_batches(model.mesh,
+                    {rank: plan.manifest for rank, plan in plans.items()},
+                    {rank: plan.coalescing_candidates for rank, plan in plans.items()})
+                self.assertEqual(any(selected.values()), mode == "ready")
+                lowered = {rank: apply_batches(plan, selected[rank], communicators[rank])
+                           for rank, plan in plans.items()}
+                validate_joint_graphs(model.mesh,
+                    {rank: describe_rank_graph(plan.graph) for rank, plan in lowered.items()},
+                    {rank: plan.manifest for rank, plan in lowered.items()})
+                for rank, plan in lowered.items():
+                    self.assertIn(plan.result_id, plan.graph.tasks)
+                    for call in plan.manifest:
+                        if call.coalesced:
+                            self.assertTrue(all(member.operation == "reduce" for member in call.coalesced))
+
     def test_pp_offload_preview_contains_only_inert_serializable_metadata(self):
         for stages, microbatches in ((1, 3), (2, 5), (4, 1), (4, 3)):
             with self.subTest(stages=stages, microbatches=microbatches):

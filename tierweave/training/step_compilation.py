@@ -198,6 +198,17 @@ def compile_training_step(request: StepCompileRequest) -> CompiledStep:
                      for bucket, task in identifiers.items()}, device_type=request.store.device.type,
     )
     graph.validate()
+    from ..compiler.coalescing import propose_collective_batches
+
+    settings = (request.config.coalescing_mode, request.config.coalescing_max_ops,
+                request.config.coalescing_max_bytes)
+    candidates = (() if settings[0] == "off" or not updates.collective_inputs else propose_collective_batches(
+        graph, manifest, eligible_task_ids=frozenset(updates.collective_inputs),
+        max_ops=settings[1], max_bytes=settings[2], preserve_consumers=settings[0] == "safe",
+    ))
+    if settings[0] != "off":
+        certificate = (*certificate, ("coalescing", settings))
     return CompiledStep(graph, result_id, tuple(sorted(manifest, key=lambda call: call.order)),
-                        pipeline_plan, joint_plan, certificate)
+                        pipeline_plan, joint_plan, certificate, updates.collective_inputs,
+                        settings, candidates)
 

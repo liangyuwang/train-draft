@@ -9,6 +9,7 @@ from .executor import (
 from .fused import FusedImplementation
 from .profiling import DeviceTiming, RuntimeSpan, profile_lock, profile_span
 from .communication_policy import CommunicationCapability, prepare_nccl_environment
+from .coalescing import CoalescingCapability, probe_coalescing_capability
 from .backends.torch import (
     TorchBackend,
 )
@@ -39,6 +40,8 @@ __all__ = [
     "profile_lock",
     "profile_span",
     "CommunicationCapability",
+    "CoalescingCapability",
+    "probe_coalescing_capability",
     "prepare_nccl_environment",
     "FusedImplementation",
     "TorchBackend",

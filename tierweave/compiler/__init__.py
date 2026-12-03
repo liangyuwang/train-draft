@@ -12,6 +12,7 @@ from .preview import (
     ExecutionPlanPreview,
     describe_execution_plan,
 )
+from .coalescing import propose_collective_batches, rewrite_collective_batches
 
 __all__ = [
     "RankGraphDescription",
@@ -22,4 +23,6 @@ __all__ = [
     "validate_joint_graphs",
     "ExecutionPlanPreview",
     "describe_execution_plan",
+    "propose_collective_batches",
+    "rewrite_collective_batches",
 ]

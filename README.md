@@ -169,9 +169,9 @@ selection does not cast tensors or enable automatic precision alignment.
 
 ## Configuration and plan inspection
 
-Seven registered controls cover prefetch depth, gradient-transfer and optimizer
-windows, finite checks, gradient clipping, retained-state admission and the
-pinned staging budget. Defaults and validation are
+Registered controls cover prefetch depth, gradient-transfer and optimizer
+windows, collective coalescing, finite checks, gradient clipping, retained-state
+admission and the pinned staging budget. Defaults and validation are
 shared with the existing engine/store; the registry exports schema, CLI and JSON
 interfaces. Declared capability status is separate from validation evidence and
 does not probe installed hardware or runtime dependencies.
@@ -281,6 +281,12 @@ reduce-scatter/all-gather is not implemented. Build a
 derive optimizer ownership together. Incremental registration retains singleton
 buckets. See [bucket layout and ZeRO-1](docs/bucket_layout.md) for allocation,
 copy boundaries and arbitrary named module-internal group interfaces.
+
+Optional [collective coalescing](docs/collective_coalescing.md) groups compatible
+DP calls through the scheduler. `EngineConfig(coalescing_mode="safe")` preserves
+declared producer and consumer boundaries; `"ready"` permits shared completion.
+The default is `"off"`. Batch limits, all-rank agreement and backend capability
+checks precede execution; unsupported environments retain the original calls.
 
 See [integrated training](docs/integrated_training.md),
 [architecture](docs/architecture.md), [package structure](docs/package_structure.md),

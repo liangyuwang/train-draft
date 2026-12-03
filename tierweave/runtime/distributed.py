@@ -15,6 +15,10 @@ from ..core.communication import (
 from ..core.graph import Lane, TaskContext
 from ..core.collectives import CpuCommunicationPlan, CpuCommunicationSource, SharedCollectiveRoute
 from .communication_policy import CommunicationCapability, prepare_nccl_environment
+from .coalescing import (
+    CoalescingCapability, probe_coalescing_capability, submit_collective_batch,
+    validate_collective_batch,
+)
 
 
 class ProcessGroups:
@@ -239,6 +243,65 @@ class Communicator:
 
     def __init__(self, groups: ProcessGroups) -> None:
         self.groups = groups
+        self._coalescing_configuration: CoalescingCapability | None = None
+
+    def coalescing_capability(self, device: Any) -> CoalescingCapability:
+        """Local setup evidence; negotiate support/compatibility across ranks."""
+        return probe_coalescing_capability(self.groups, device)
+
+    def configure_coalescing(self, device: Any, *, enabled: bool) -> CoalescingCapability:
+        """Freeze a collectively negotiated capability before graph execution."""
+        if type(enabled) is not bool:
+            raise TypeError("Collective coalescing enablement must be a bool")
+        capability = self.coalescing_capability(device)
+        old = self._coalescing_configuration
+        if old is not None and (not enabled or capability.signature != old.signature or not capability.supported):
+            raise ValueError("Rebuild the communicator to change its negotiated coalescing configuration")
+        if enabled:
+            if not capability.supported:
+                raise ValueError(f"Collective coalescing is unsupported: {capability.reason}")
+            self._coalescing_configuration = capability
+        return capability
+
+    def validate_coalescing(self, device: Any) -> None:
+        """Recheck frozen evidence at each drained execution/preflight boundary."""
+        old = self._coalescing_configuration
+        if old is None:
+            raise ValueError("Collective coalescing requires negotiated configuration")
+        current = self.coalescing_capability(device)
+        if not current.supported or current.signature != old.signature:
+            raise ValueError("Collective coalescing capability changed; rebuild collectively")
+
+    def collective_batch(
+        self, context: TaskContext, tensors: Sequence[Any], *, calls: Sequence[CommunicationCall],
+    ) -> tuple[Any, ...]:
+        """Submit one certified homogeneous NCCL batch with one completion.
+
+        No dynamic grouping or fallback occurs here. The planner and all-rank
+        setup select the batch before execution. CPU/Gloo retain ordinary tasks.
+        """
+        tensors, calls = validate_collective_batch(context, tensors, calls, self.groups)
+        capability = self._coalescing_configuration
+        if capability is None:
+            raise ValueError("Collective coalescing requires negotiated configuration")
+        if str(tensors[0].device) != capability.signature[1]:
+            raise ValueError("Collective batch device differs from its negotiated configuration")
+        backend_device = getattr(context.backend, "device", None)
+        if backend_device is not None and str(backend_device) != capability.signature[1]:
+            raise ValueError("Collective batch device differs from its execution backend")
+        # The full probe runs at graph boundaries. These inexpensive checks
+        # protect the action's selected route without probing every PG per batch.
+        import torch.distributed as dist
+
+        route = next((entry for entry in capability.signature[5] if entry[0] == calls[0].group), None)
+        spec, handle = self.groups.resolve(calls[0].group)
+        if (route is None or tuple(spec.ranks) != route[1] or id(handle) != route[3]
+                or id(dist.distributed_c10d._coalescing_manager) != capability.signature[3]):
+            raise ValueError("Collective batch process-group route or manager changed")
+        spec, handle, dist = self._prepare(context, calls[0].group, *tensors)
+        if spec.size > 1:
+            submit_collective_batch(context, tensors, calls, handle=handle, dist=dist)
+        return tensors
 
     def _prepare(self, context: TaskContext, group: str, *tensors: Any) -> tuple[GroupSpec, Any, Any]:
         if context.lane not in {Lane.COMM, Lane.CPU_COMM} or context.communication_order is None:

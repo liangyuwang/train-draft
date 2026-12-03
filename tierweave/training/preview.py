@@ -637,7 +637,7 @@ def compile_training_preview(
     if any(call.communication is not None for rank in description.ranks for call in rank.invocations):
         block_plans = {rank: tuple(call.plan for call in calls)
                        for rank, calls in resolved_invocations.items()}
-    graphs, manifests, resources = {}, {}, []
+    graphs, manifests, resources, coalescing_candidates = {}, {}, [], {}
     local_cpu = (mesh.world_size == 1 and description.virtual_chunks == 1
                  and description.layout_plan is None and block_plans is None
                  and any(parameter.gradient_residency == "cpu" for parameter in description.parameters))
@@ -663,6 +663,7 @@ def compile_training_preview(
         compiled = engine.compile_step(batches, _loss_metadata if stage == mesh.pp_degree - 1 else None,
                                        capture_external_stream=False)
         graphs[rank.rank], manifests[rank.rank] = compiled.graph, compiled.manifest
+        coalescing_candidates[str(rank.rank)] = compiled.coalescing_candidates
         resources.append(_resource_metadata(store, engine.required_staging_bytes(), engine.slot_layouts(),
                                             engine.retained_memory(description.microbatches)))
     configuration = {
@@ -674,6 +675,12 @@ def compile_training_preview(
         "engine.max_retained_bytes": config.max_retained_bytes,
         "runtime.max_pinned_bytes": max_pinned_bytes,
     }
+    if config.coalescing_mode != "off":
+        configuration.update({
+            "engine.coalescing_mode": config.coalescing_mode,
+            "engine.coalescing_max_ops": config.coalescing_max_ops,
+            "engine.coalescing_max_bytes": config.coalescing_max_bytes,
+        })
     metadata = {
         "adapter": "sequential-functional-training",
         "communication_scope": "local-no-collectives" if local_cpu else "distributed",
@@ -737,6 +744,14 @@ def compile_training_preview(
             "Duration annotations are supplied estimates; physical communication overlap is unmeasured.",
         ),
     }
+    if config.coalescing_mode != "off":
+        metadata["coalescing"] = {
+            "requested": config.coalescing_mode,
+            "selected": "unresolved",
+            "candidates_by_rank": coalescing_candidates,
+            "runtime_verified": False,
+            "selection": "Requires runtime capability and participant agreement before graph rewrite",
+        }
     if description.virtual_chunks > 1:
         metadata["virtual_pipeline"] = {
             "chunks_per_rank": description.virtual_chunks,
