@@ -54,7 +54,7 @@ class FusedContractTests(unittest.TestCase):
 
     def test_task_lanes_orders_and_legacy_positionals_remain_explicit(self):
         declared = contract()
-        for lane in (Lane.COMPUTE, Lane.OPTIMIZER, Lane.COMM):
+        for lane in (Lane.COMPUTE, Lane.AUX_COMPUTE, Lane.COMM):
             task = Task("fused", lane, action, communication_order=0, fused=declared)
             self.assertIs(task.fused, declared)
         for lane in (Lane.CPU, Lane.H2D, Lane.D2H):
@@ -104,7 +104,7 @@ class FusedGraphTests(unittest.TestCase):
         graph = TaskGraph(scheduling=SchedulingPolicy())
         declared = contract(ordering="launch", domain="domain")
         graph.add(Task("a", Lane.COMPUTE, action, communication_order=0, fused=declared))
-        graph.add(Task("b", Lane.OPTIMIZER, action, communication_order=1, fused=declared))
+        graph.add(Task("b", Lane.AUX_COMPUTE, action, communication_order=1, fused=declared))
         graph.add(Task("consume", Lane.CPU, action, ("a",)))
         graph.validate()
         self.assertEqual(graph.launch_dependencies(), {"a": (), "b": ("a",), "consume": ()})
@@ -116,7 +116,7 @@ class FusedGraphTests(unittest.TestCase):
         graph = TaskGraph(scheduling=SchedulingPolicy())
         declared = contract(ordering="launch", domain="domain")
         graph.add(Task("a", Lane.COMPUTE, action, communication_order=0, fused=declared))
-        graph.add(Task("b", Lane.OPTIMIZER, action, communication_order=1, fused=declared))
+        graph.add(Task("b", Lane.AUX_COMPUTE, action, communication_order=1, fused=declared))
         graph.add(Task("legacy", Lane.COMM, action, communication_order=2))
         graph.validate()
         self.assertEqual(graph.effective_dependencies()["legacy"], ("a", "b"))
@@ -126,7 +126,7 @@ class FusedGraphTests(unittest.TestCase):
         graph = TaskGraph(scheduling=SchedulingPolicy())
         declared = contract(ordering="launch", domain="domain")
         graph.add(Task("early", Lane.COMPUTE, action, ("later",), communication_order=0, fused=declared))
-        graph.add(Task("later", Lane.OPTIMIZER, action, communication_order=1, fused=declared))
+        graph.add(Task("later", Lane.AUX_COMPUTE, action, communication_order=1, fused=declared))
         with self.assertRaisesRegex(ValueError, "Communication order conflicts"):
             graph.validate()
 
@@ -170,7 +170,7 @@ class FusedGraphTests(unittest.TestCase):
 
     def test_resource_admission_wave_waits_for_all_previous_members(self):
         graph = TaskGraph(scheduling=SchedulingPolicy({"scratch": 2}))
-        lanes = (Lane.H2D, Lane.COMPUTE, Lane.OPTIMIZER, Lane.D2H)
+        lanes = (Lane.H2D, Lane.COMPUTE, Lane.AUX_COMPUTE, Lane.D2H)
         for key, lane in zip("abcd", lanes):
             graph.add(Task(key, lane, action, resources={"scratch": 1}))
         graph.add(Task("e", Lane.CPU, action))
@@ -183,7 +183,7 @@ class FusedGraphTests(unittest.TestCase):
 
     def test_in_flight_admission_wave_includes_tasks_without_resource_claims(self):
         graph = TaskGraph(scheduling=SchedulingPolicy(max_in_flight=2))
-        lanes = (Lane.H2D, Lane.COMPUTE, Lane.OPTIMIZER, Lane.D2H, Lane.CPU)
+        lanes = (Lane.H2D, Lane.COMPUTE, Lane.AUX_COMPUTE, Lane.D2H, Lane.CPU)
         for key, lane in zip("abcde", lanes):
             graph.add(Task(key, lane, action))
         dependencies = graph.effective_dependencies()
@@ -222,7 +222,7 @@ class FusedGraphTests(unittest.TestCase):
         same.tasks["fused"] = replace(same.tasks["fused"], action=lambda _: None)
         self.assertEqual(same.execution_signature(), signature)
         for changes in (
-            {"lane": Lane.OPTIMIZER}, {"dependencies": ()}, {"resources": {"scratch": 2}},
+            {"lane": Lane.AUX_COMPUTE}, {"dependencies": ()}, {"resources": {"scratch": 2}},
             {"priority": 1}, {"estimated_seconds": 0.1}, {"communication_order": 2},
             {"fused": replace(declared, signature="fp16:4x4")},
             {"fused": replace(declared, launch_domain="another")},

@@ -29,7 +29,7 @@ def main() -> None:
     for rank in range(mesh.world_size):
         graph = TaskGraph(scheduling=policy)
         graph.add(Task("input", Lane.H2D, unavailable))
-        for order, (contract, lane) in enumerate(zip(contracts, (Lane.COMPUTE, Lane.OPTIMIZER))):
+        for order, (contract, lane) in enumerate(zip(contracts, (Lane.COMPUTE, Lane.AUX_COMPUTE))):
             graph.add(Task(f"fused{order}", lane, unavailable, ("input",),
                            resources={"link/budget": 1}, communication_order=order, fused=contract))
         graph.add(Task("consume", Lane.CPU, unavailable, ("fused0", "fused1")))

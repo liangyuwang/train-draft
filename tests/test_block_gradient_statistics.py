@@ -38,7 +38,7 @@ class BlockGradientStatisticsTests(unittest.TestCase):
                 other = result.local_statistics_ids["late"]
                 self.assertNotEqual(early, other)
                 self.assertEqual(graph.tasks[early].dependencies, (result.reduction_ids["early"],))
-                self.assertEqual(graph.tasks[early].lane, Lane.OPTIMIZER)
+                self.assertEqual(graph.tasks[early].lane, Lane.AUX_COMPUTE)
                 self.assertEqual(graph.tasks[ready["late"]].lane, Lane.COMPUTE)
                 self.assertNotIn(ready["late"], ancestors(graph, early))
                 self.assertNotIn(result.reduction_ids["late"], ancestors(graph, early))
@@ -128,7 +128,7 @@ class BlockGradientStatisticsTests(unittest.TestCase):
                 deps = ancestors(graph, early.id)
                 self.assertIn("step0/mb2/b1", deps)
                 self.assertNotIn("step0/mb2/b0", deps)
-                self.assertEqual(early.lane, Lane.OPTIMIZER)
+                self.assertEqual(early.lane, Lane.AUX_COMPUTE)
                 self.assertEqual(graph.tasks["step0/mb2/b0"].lane, Lane.COMPUTE)
 
     def test_finite_only_uses_partials_and_single_max_collective(self):
@@ -147,7 +147,7 @@ class BlockGradientStatisticsTests(unittest.TestCase):
         payload = compile_training_preview(description, config=EngineConfig(max_grad_norm=1.0)).to_dict()
         report = payload["metadata"]["gradient_statistics"]
         self.assertEqual(report["local_granularity"], "bucket_and_final_contribution")
-        self.assertEqual(report["device_statistics_lane"], "optimizer")
+        self.assertEqual(report["device_statistics_lane"], "aux_compute")
         self.assertEqual(len(report["partials_by_rank"]), 1)
         local = report["partials_by_rank"][0]
         # Both invocations share one canonical parameter, so only its final use

@@ -53,7 +53,7 @@ class ComponentUpdateGraphTests(unittest.TestCase):
                         self.assertIn(f"release/{key}", dependencies)
                         self.assertIn("version_fence", dependencies)
                         self.assertIn(result.reduction_ids[key], dependencies)
-                        self.assertEqual(graph.tasks[prefix + "device_commit"].lane, Lane.OPTIMIZER)
+                        self.assertEqual(graph.tasks[prefix + "device_commit"].lane, Lane.AUX_COMPUTE)
                         self.assertIn(prefix + "copy", ancestors(graph, prefix + "apply"))
                         self.assertIn(prefix + "apply", ancestors(graph, result.publication_ids[key]))
                         self.assertNotIn(f"step0/optimizer/{key}/cpu_prepare", graph.tasks)

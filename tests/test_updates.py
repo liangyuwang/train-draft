@@ -155,7 +155,7 @@ class UpdateGraphTests(unittest.TestCase):
         self.assertEqual(statistics.action(TaskContext(statistics.id, {}, None)), "fp32-summary")
         self.assertEqual(seen, [store.entries["right"].gradient])
         self.assertEqual(statistics.dependencies, (result.reduction_ids["right"],))
-        self.assertEqual(statistics.lane, Lane.OPTIMIZER)
+        self.assertEqual(statistics.lane, Lane.AUX_COMPUTE)
         self.assertTrue(set(result.reduction_ids.values()) <= set(graph.tasks[result.statistics_id].dependencies))
 
     def test_norm_overflow_and_nonfinite_values_reject_in_acceptance(self):

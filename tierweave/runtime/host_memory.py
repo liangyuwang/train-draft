@@ -1,8 +1,8 @@
-"""Explicit shared host arenas for unrelated training rank processes.
+"""Explicit shared host arenas for independent rank processes.
 
-The mapping is shared, not pinned. Each GPU uses its own bounded pinned D2H
-slots; CPU accumulation enters the arena lock after DMA completion. No tensor
-package is imported until storage is constructed.
+The mapping is shared, not pinned. Callers coordinate payload access and
+version publication under the arena lock after any preceding transfers finish.
+No tensor package is imported until storage is constructed.
 """
 from __future__ import annotations
 
@@ -21,7 +21,10 @@ class SharedArena(Protocol):
     """Coherent CPU-addressable storage and a domain-wide lock/version epoch.
 
     Each participating rank maps the same allocation. Unlocking makes writes
-    visible to later locked readers; epoch changes and zeroing are shared.
+    visible to later locked readers. Version reads and writes require the lock;
+    writing a version never changes the payload. Versions start at -1 and may
+    be set to -1 or any nonnegative signed 64-bit integer. Callers decide how
+    versions relate to payload contents and whether a transition may rewind.
     The provider owns mapping lifetime, and callers retire every tensor view
     before closing. Fast transport alone does not satisfy this contract.
     """
@@ -29,8 +32,8 @@ class SharedArena(Protocol):
     tensor: Any
 
     def lock(self) -> ContextManager[None]: ...
-    def ensure_version(self, version: int) -> None: ...
-    def reset_version(self, version: int = -1) -> None: ...
+    def read_version(self) -> int: ...
+    def write_version(self, version: int) -> None: ...
     def close(self) -> None: ...
 
 
@@ -38,8 +41,8 @@ class SharedMemoryBackend(Protocol):
     """Explicit storage capability for a declared shared-memory domain.
 
     validate() performs local setup checks without allocating or entering a
-    subgroup collective. create() is called by all members of the bucket's
-    replica-group/domain intersection; it must coordinate allocation failures
+    subgroup collective. create() is called by all members of the declared
+    group/domain intersection; it must coordinate allocation failures
     before any participant returns or raises. The result is a contiguous 1-D
     CPU tensor of the requested numel/dtype with SharedArena's coherence,
     locking and epoch semantics, locally accessible by every participant.
@@ -138,7 +141,7 @@ class HostArena:
         import torch
 
         if os.name != "posix":
-            raise RuntimeError("Shared host accumulation requires POSIX mmap and file locks")
+            raise RuntimeError("Shared host storage requires POSIX mmap and file locks")
         if type(numel) is not int or numel <= 0:
             raise ValueError("Shared host arena size must be a positive integer")
         if isinstance(dtype, str):
@@ -230,21 +233,23 @@ class HostArena:
                 if self._lock_depth == 0:
                     fcntl.flock(self._descriptor, fcntl.LOCK_UN)
 
-    def ensure_version(self, version: int) -> None:
-        """Under ``lock``, clear once before the first contribution of a step."""
-        if type(version) is not int or version < 0:
-            raise ValueError("Gradient version must be a nonnegative integer")
+    def read_version(self) -> int:
+        """Read the shared version while the caller holds ``lock``."""
         # RLock ownership is kept explicit rather than relying on a private
         # threading API. Each caller enters this method inside its lock scope.
         with self._thread_lock:
             if self._closed or self._lock_depth == 0:
-                raise RuntimeError("Gradient epoch changes require the host arena lock")
-            epoch = struct.unpack_from("q", self._mapping)[0]
-            if epoch > version:
-                raise RuntimeError("A stale gradient contribution cannot overwrite a newer step")
-            if epoch < version:
-                self.tensor.zero_()
-                struct.pack_into("q", self._mapping, 0, version)
+                raise RuntimeError("Version access requires an open, locked host arena")
+            return struct.unpack_from("q", self._mapping)[0]
+
+    def write_version(self, version: int) -> None:
+        """Publish a version under ``lock`` without changing the payload."""
+        if type(version) is not int or not -1 <= version < 2 ** 63:
+            raise ValueError("Arena version must be -1 or a nonnegative signed 64-bit integer")
+        with self._thread_lock:
+            if self._closed or self._lock_depth == 0:
+                raise RuntimeError("Version access requires an open, locked host arena")
+            struct.pack_into("q", self._mapping, 0, version)
 
     def close(self) -> None:
         """Close after DMA, collectives, CPU readers and all tensor views retire."""
@@ -257,21 +262,6 @@ class HostArena:
             self._mapping.close()
             os.close(self._descriptor)
             self._closed = True
-
-    def reset_version(self, version: int = -1) -> None:
-        """Reset a drained accumulator during coordinated checkpoint restore.
-
-        The caller holds ``lock`` and has retired all prior-step producers and
-        communication. Restore must complete on every local rank before any
-        new contribution is admitted; this is not an asynchronous step reset.
-        """
-        if type(version) is not int or version < -1:
-            raise ValueError("Reset gradient epoch must be -1 or a nonnegative integer")
-        with self._thread_lock:
-            if self._closed or self._lock_depth == 0:
-                raise RuntimeError("Gradient epoch changes require the host arena lock")
-            self.tensor.zero_()
-            struct.pack_into("q", self._mapping, 0, version)
 
 
 __all__ = ["HostArena", "SharedArena", "SharedMemoryBackend", "PosixSharedMemoryBackend"]

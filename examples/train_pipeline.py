@@ -135,7 +135,7 @@ def main() -> None:
             # forward/backward has finished. No optimizer runs within a stage
             # callback. Waiting this small step-level handle orders next-step
             # compute after the update; no global CUDA synchronize is needed.
-            update = backend.submit(Task(f"step{step}.optimizer", Lane.OPTIMIZER,
+            update = backend.submit(Task(f"step{step}.optimizer", Lane.AUX_COMPUTE,
                                          lambda ctx: optimizer.step()), {})
             update.wait()
             update.discard_value()

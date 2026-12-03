@@ -17,7 +17,9 @@ the participating ranks. Every participant declares the same contract and global
 communication ordinal. A `CommunicationCall` with `operation="fused"`,
 `shape=()`, `dtype="fused"` and that contract is its preflight declaration.
 
-A `Task` carrying the contract can execute on COMPUTE, OPTIMIZER or COMM. Its
+A `Task` carrying the contract can execute on COMPUTE, AUX_COMPUTE or COMM.
+AUX_COMPUTE is a separate accelerator compute lane with its own stream; training
+uses it for optimizer work and gradient statistics. Its
 stream placement is separate from its global communication ordinal. Existing
 tasks without a fused contract retain the original COMM-lane requirement.
 

@@ -55,7 +55,7 @@ class CpuUpdateGraphTests(unittest.TestCase):
         self.assertEqual(graph.tasks["step0/optimizer/cpu/cpu_prepare"].lane, Lane.CPU)
         self.assertNotIn("step0/device_statistics_host", graph.tasks)
         self.assertFalse(any("/transform_" in task for task in graph.tasks))
-        self.assertFalse(any(task.lane in {Lane.H2D, Lane.D2H, Lane.OPTIMIZER}
+        self.assertFalse(any(task.lane in {Lane.H2D, Lane.D2H, Lane.AUX_COMPUTE}
                              for task in graph.tasks.values()))
 
     def test_cpu_dp_has_no_implicit_pp_completion_or_launch_dependency(self):
@@ -77,7 +77,7 @@ class CpuUpdateGraphTests(unittest.TestCase):
         self.assertEqual(graph.tasks[cpu_partial].dependencies, ("step0/reduce/cpu",))
         self.assertEqual(graph.tasks[gpu_partial].dependencies, ("step0/reduce/gpu",))
         self.assertEqual(graph.tasks[cpu_partial].lane, Lane.CPU)
-        self.assertEqual(graph.tasks[gpu_partial].lane, Lane.OPTIMIZER)
+        self.assertEqual(graph.tasks[gpu_partial].lane, Lane.AUX_COMPUTE)
         self.assertEqual(graph.tasks["step0/cpu_gradient_statistics"].dependencies, (cpu_partial,))
         self.assertEqual(graph.tasks["step0/gradient_statistics"].dependencies, (gpu_partial,))
         self.assertEqual(graph.tasks["step0/device_statistics_host"].dependencies, ("step0/gradient_statistics",))
@@ -123,7 +123,7 @@ class CpuUpdateGraphTests(unittest.TestCase):
     def test_muon_transfer_slots_retire_before_commit_and_old_reader_gates_apply(self):
         graph, _ = update_graph(optimizer="muon")
         self.assertEqual(graph.tasks["step0/optimizer/cpu/transform_load"].lane, Lane.H2D)
-        self.assertEqual(graph.tasks["step0/optimizer/cpu/transform_compute"].lane, Lane.OPTIMIZER)
+        self.assertEqual(graph.tasks["step0/optimizer/cpu/transform_compute"].lane, Lane.AUX_COMPUTE)
         self.assertEqual(graph.tasks["step0/optimizer/cpu/transform_copy"].lane, Lane.D2H)
         apply = graph.tasks["step0/optimizer/cpu/cpu_apply"]
         self.assertIn("step0/optimizer/cpu/transform_retire", apply.dependencies)

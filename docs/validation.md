@@ -1,5 +1,35 @@
 # Validation boundaries
 
+## Neutral shared arenas and auxiliary compute lane (2026-12-02)
+
+Shared arenas now expose locked `read_version()` / `write_version()` operations;
+writing a version never changes tensor contents. Training owns first-contribution
+clearing, stale-gradient rejection and checkpoint reset. The complete epoch
+check, whole-arena clear, publication and accumulation remain inside one lock;
+checkpoint restore retains its cross-rank completion barrier. Allocation-time
+zero initialization and first-touch placement remain unchanged.
+
+`Lane.AUX_COMPUTE` replaces the optimizer-named shared lane while retaining its
+independent stream and scheduling position. Training still assigns optimizer
+and gradient-statistics tasks to that lane. Trace/preview labels and graph
+signatures now use `aux_compute`; task dependencies, resource admission and
+numerical computation are unchanged. No old API aliases were added.
+
+The full suite ran 1022 tests with 15 skips and no failures on the existing
+Python 3.11.10/PyTorch 2.5.1 CPU environment. Eight new tests cover payload-preserving
+version writes/rewinds, lock and closed-state checks, cross-thread exclusion,
+visibility through a second mapping, shared multi-parameter initialization,
+first `None` contributions, stale-epoch rejection, receive-slot cleanup and
+failed clears that do not publish an epoch. The existing four-process Gloo
+hierarchy test passed, including two steps, owner updates, publication and
+checkpoint rewind. Real CUDA/optional-backend cases remain skipped here.
+
+All 57 stored GPT records remained exactly equal, including initialization,
+parameter paths, logits, gradients, RNG and two streamed AdamW steps under
+retain/recompute. Static validation checked 219 Python files and 94 project
+modules with zero errors; `git diff --check` passed. No inference implementation
+was added.
+
 ## Development API cleanup and local simplification (2026-12-02)
 
 Removed old import facades under `core`, `modeling` and the top-level `planning`

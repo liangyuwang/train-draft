@@ -283,7 +283,7 @@ class FusedRuntimeTests(unittest.TestCase):
         supported = FusedImplementation("test.fused.v1", lambda ctx: None)
         tasks = [
             Task("first", Lane.COMPUTE, lambda ctx: seen.append("first"), communication_order=0, fused=contract()),
-            Task("missing", Lane.OPTIMIZER, lambda ctx: seen.append("missing"), communication_order=1,
+            Task("missing", Lane.AUX_COMPUTE, lambda ctx: seen.append("missing"), communication_order=1,
                  fused=contract(protocol="missing.v1")),
         ]
         with backend_fixture((supported,))[0] as backend:
@@ -338,7 +338,7 @@ class FusedRuntimeTests(unittest.TestCase):
                     Executor(backend).run(graph)
 
     def test_registered_lane_is_enforced(self):
-        task = Task("fused", Lane.OPTIMIZER, lambda ctx: self.fail("must not run"),
+        task = Task("fused", Lane.AUX_COMPUTE, lambda ctx: self.fail("must not run"),
                     communication_order=0, fused=contract())
         implementation = FusedImplementation("test.fused.v1", lambda ctx: None, lanes=(Lane.COMPUTE,))
         with backend_fixture((implementation,))[0] as backend:
@@ -357,7 +357,7 @@ class FusedRuntimeTests(unittest.TestCase):
 
         tasks = [
             Task("first", Lane.COMPUTE, lambda ctx: 1, communication_order=0, fused=contract(ordering="launch")),
-            Task("second", Lane.OPTIMIZER, second, communication_order=1, fused=contract(ordering="launch")),
+            Task("second", Lane.AUX_COMPUTE, second, communication_order=1, fused=contract(ordering="launch")),
         ]
         with backend:
             result = Executor(backend, poll_seconds=0).run(certified(tasks), outputs=("second",))
@@ -383,7 +383,7 @@ class FusedRuntimeTests(unittest.TestCase):
         tasks = [
             Task("first", Lane.COMPUTE, lambda ctx: None, resources={"network": 1},
                  communication_order=0, fused=contract(ordering="launch")),
-            Task("second", Lane.OPTIMIZER, second, resources={"network": 1},
+            Task("second", Lane.AUX_COMPUTE, second, resources={"network": 1},
                  communication_order=1, fused=contract(ordering="launch")),
         ]
         with backend:
@@ -453,7 +453,7 @@ class FusedRuntimeTests(unittest.TestCase):
         tasks = [
             Task("first", Lane.COMPUTE, lambda ctx: None, estimated_seconds=5,
                  communication_order=0, fused=contract(ordering="launch")),
-            Task("second", Lane.OPTIMIZER, lambda ctx: None, estimated_seconds=3, priority=100,
+            Task("second", Lane.AUX_COMPUTE, lambda ctx: None, estimated_seconds=3, priority=100,
                  communication_order=1, fused=contract(ordering="launch")),
         ]
         result = simulate(certified(tasks))

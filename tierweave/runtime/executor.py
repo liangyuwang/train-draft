@@ -153,7 +153,7 @@ class Executor:
                     try:
                         release_backend(failed=failed and execution_started)
                     except BaseException:
-                        # Ownership cleanup must not replace the training error.
+                        # Ownership cleanup must not replace the execution error.
                         if not failed:
                             raise
             finally:
@@ -384,8 +384,8 @@ class ThreadBackend:
             raise ValueError("workers must be a positive integer")
         if not isinstance(profile, bool):
             raise ValueError("profile must be a boolean")
-        self._pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="train-cpu")
-        self._communication_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="train-cpu-comm")
+        self._pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="tierweave-cpu")
+        self._communication_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tierweave-cpu-comm")
         self._pending: list[_FutureCompletion] = []
         self._closed = False
         self._execution_lease = _ExecutionLease()

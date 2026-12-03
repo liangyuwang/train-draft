@@ -129,7 +129,7 @@ class TopologyResourceTests(unittest.TestCase):
         mesh = mesh_with_links(links)
         layout = SimpleNamespace(topology=mesh.topology, groups=(), buffers_for_rank=lambda _: (
             SimpleNamespace(location="cpu", cpu_location=lambda _: 0),))
-        graph = task_graph(("compute", Lane.COMPUTE, None, {}), ("optimizer", Lane.OPTIMIZER, None, {}),
+        graph = task_graph(("compute", Lane.COMPUTE, None, {}), ("optimizer", Lane.AUX_COMPUTE, None, {}),
                            ("load", Lane.H2D, None, {}), ("copy", Lane.D2H, None, {}),
                            ("collective", Lane.COMM, 0, {}), capacities={"cpu_memory": 1, "cpu_network": 1})
         bind(graph, mesh, (CommunicationCall(0, "world", "all_reduce_sum", (4,), "float32"),),

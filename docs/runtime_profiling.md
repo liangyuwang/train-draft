@@ -37,7 +37,7 @@ to this execution's start. The trace puts these intervals on host-thread tracks:
 | `lock_wait` | Time spent acquiring the named lock, excluding its critical section. Uncontended acquisitions are also recorded. |
 | `cpu_copy` | Synchronous CPU staging copy, with logical payload `bytes` where available. |
 | `cpu_accumulate` | CPU gradient accumulation, distinct from receiving the gradient by DMA. |
-| `cpu_epoch` | Gradient arena version check and any required first-contribution clearing. A check does not necessarily clear memory. |
+| `cpu_epoch` | Training-owned gradient arena version check and any required first-contribution clearing. A check does not necessarily clear memory. |
 | `admission_wait` | Time from entering the executor ready queue to host submission, including capacity, observed dependency-completion and backend gates. |
 
 An admission interval starts only after all submission prerequisites have been
