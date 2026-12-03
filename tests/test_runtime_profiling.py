@@ -180,7 +180,8 @@ class RuntimeProfilingTests(unittest.TestCase):
                     add = Mock(side_effect=ValueError("add failed") if failed else None)
                     store.entries = {"weight": SimpleNamespace(gradient=SimpleNamespace(add_=add))}
                     arena_lock = threading.Lock()
-                    arena = SimpleNamespace(lock=lambda: arena_lock, ensure_version=Mock())
+                    arena = SimpleNamespace(lock=lambda: arena_lock, read_version=Mock(return_value=-1),
+                                            write_version=Mock(), tensor=SimpleNamespace(zero_=Mock()))
                     store._gradient_arenas = {"weight": arena} if shared else {}
                     host = SimpleNamespace(released=False)
 
@@ -205,7 +206,9 @@ class RuntimeProfilingTests(unittest.TestCase):
                                 ("gradients.accumulate", "cpu_accumulate")}
                     if shared:
                         expected.add(("gradients.ensure_version", "cpu_epoch"))
-                        arena.ensure_version.assert_called_once_with(7)
+                        arena.read_version.assert_called_once_with()
+                        arena.tensor.zero_.assert_called_once_with()
+                        arena.write_version.assert_called_once_with(7)
                     measured = [span for span in spans if span.name.startswith("gradients.")]
                     self.assertEqual({(span.name, span.category) for span in measured}, expected)
                     self.assertTrue(all(span.task_id == "gradient.accumulate" for span in measured))

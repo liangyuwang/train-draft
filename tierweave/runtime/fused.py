@@ -88,7 +88,7 @@ class FusedImplementation:
 
     protocol: str
     finalize: Callable[[TaskContext], None]
-    lanes: tuple[Lane, ...] = (Lane.COMPUTE, Lane.OPTIMIZER, Lane.COMM)
+    lanes: tuple[Lane, ...] = (Lane.COMPUTE, Lane.AUX_COMPUTE, Lane.COMM)
     launch_domain: str | None = None
 
     def __post_init__(self) -> None:
@@ -97,9 +97,9 @@ class FusedImplementation:
         if not callable(self.finalize):
             raise TypeError("Fused implementation finalize must be callable")
         lanes = tuple(self.lanes)
-        allowed = {Lane.COMPUTE, Lane.OPTIMIZER, Lane.COMM}
+        allowed = {Lane.COMPUTE, Lane.AUX_COMPUTE, Lane.COMM}
         if not lanes or any(not isinstance(lane, Lane) or lane not in allowed for lane in lanes):
-            raise ValueError("Fused implementations require compute, optimizer, or communication lanes")
+            raise ValueError("Fused implementations require compute, auxiliary compute, or communication lanes")
         if len(set(lanes)) != len(lanes):
             raise ValueError("Fused implementation lanes must be unique")
         if self.launch_domain is not None and (

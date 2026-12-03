@@ -64,7 +64,7 @@ class GraphPlanCacheTests(unittest.TestCase):
                        communication_order=0, fused=fused))
         plan = graph.execution_plan()
         for changes in (
-            {"lane": Lane.OPTIMIZER}, {"dependencies": ()}, {"resources": {"scratch": 2}},
+            {"lane": Lane.AUX_COMPUTE}, {"dependencies": ()}, {"resources": {"scratch": 2}},
             {"priority": 1}, {"estimated_seconds": 0.1}, {"communication_order": 2},
             {"fused": replace(fused, signature="fp32:8")},
             {"fused": replace(fused, launch_domain="other")},
@@ -102,7 +102,7 @@ class GraphPlanCacheTests(unittest.TestCase):
         fused = FusedOpContract("example.v1", "world", "bf16:8", "launch", "cohort")
         graph.add(Task("a", Lane.COMPUTE, _action, estimated_seconds=2,
                        communication_order=0, fused=fused))
-        graph.add(Task("b", Lane.OPTIMIZER, _action, estimated_seconds=5,
+        graph.add(Task("b", Lane.AUX_COMPUTE, _action, estimated_seconds=5,
                        communication_order=1, fused=fused))
         graph.add(Task("consume", Lane.D2H, _action, ("a",), estimated_seconds=1))
         plan = graph.execution_plan()

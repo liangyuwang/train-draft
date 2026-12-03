@@ -312,7 +312,7 @@ class UpdateGraphBuilder:
                 for keys in by_ready.values():
                     entries = tuple(self.store.entries[key] for key in keys)
                     partial = add(f"gradient_statistics/part{sum(map(len, partials.values()))}",
-                        Lane.CPU if cpu else Lane.OPTIMIZER,
+                        Lane.CPU if cpu else Lane.AUX_COMPUTE,
                         lambda ctx, entries=entries, device=device: calculation(
                             (entry.gradient for entry in entries), device=device),
                         (reductions[bucket.id],), priority=10)
@@ -322,7 +322,7 @@ class UpdateGraphBuilder:
             def aggregate(name: str, sources: Sequence[str], *, cpu: bool) -> str:
                 sources = tuple(sources)
                 device = "cpu" if cpu else self.store.device
-                return add(name, Lane.CPU if cpu else Lane.OPTIMIZER,
+                return add(name, Lane.CPU if cpu else Lane.AUX_COMPUTE,
                     lambda ctx: merge_statistics((ctx.get(source) for source in sources),
                                                  device=device, clipping=clipping),
                     sources or (begin_id,))
@@ -405,9 +405,9 @@ class UpdateGraphBuilder:
                          *((acceptance_id,) if acceptance_id is not None else ())))
                     loaded = add(f"optimizer/{key}/component_load", Lane.H2D,
                         lambda ctx, src=staged: self.store.load_component_update(ctx.get(src), ctx), (staged,))
-                    computed = add(f"optimizer/{key}/component_compute", Lane.OPTIMIZER,
+                    computed = add(f"optimizer/{key}/component_compute", Lane.AUX_COMPUTE,
                         lambda ctx, src=loaded: self.store.compute_component_update(ctx.get(src), ctx), (loaded,))
-                    committed = add(f"optimizer/{key}/component_device_commit", Lane.OPTIMIZER,
+                    committed = add(f"optimizer/{key}/component_device_commit", Lane.AUX_COMPUTE,
                         lambda ctx, src=computed: self.store.commit_component_device(ctx.get(src), ctx),
                         (computed, *bucket_releases, *commit_dependencies))
                     copied = add(f"optimizer/{key}/component_copy", Lane.D2H,
@@ -434,7 +434,7 @@ class UpdateGraphBuilder:
                     if has_transform:
                         loaded = add(f"optimizer/{key}/transform_load", Lane.H2D,
                             lambda ctx, src=prepared: self.store.load_cpu_transform(ctx.get(src), ctx), (prepared,))
-                        computed = add(f"optimizer/{key}/transform_compute", Lane.OPTIMIZER,
+                        computed = add(f"optimizer/{key}/transform_compute", Lane.AUX_COMPUTE,
                             lambda ctx, src=loaded: self.store.compute_cpu_transform(ctx.get(src), ctx), (loaded,))
                         copied = add(f"optimizer/{key}/transform_copy", Lane.D2H,
                             lambda ctx, src=computed: self.store.copy_cpu_transform(ctx.get(src), ctx), (computed,))
@@ -502,7 +502,7 @@ class UpdateGraphBuilder:
                     return self.store.compute_bucket_update(key, ctx.get(source), ctx,
                                                             coefficient=coefficient)
 
-                computed = add(f"optimizer/{key}/compute", Lane.OPTIMIZER, compute, gpu_deps)
+                computed = add(f"optimizer/{key}/compute", Lane.AUX_COMPUTE, compute, gpu_deps)
                 copied = add(f"optimizer/{key}/copy", Lane.D2H,
                              lambda ctx, source=computed: self.store.copy_bucket_update_to_cpu(ctx.get(source), ctx),
                              (computed, input_release))

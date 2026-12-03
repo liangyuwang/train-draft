@@ -17,7 +17,7 @@ class Lane(str, Enum):
     D2H = "d2h"
     COMM = "comm"
     CPU_COMM = "cpu_comm"
-    OPTIMIZER = "optimizer"
+    AUX_COMPUTE = "aux_compute"
 
 
 @dataclass
@@ -98,8 +98,8 @@ class Task:
                 raise TypeError("Task fused contract must be a FusedOpContract")
             if self.communication_order is None:
                 raise ValueError("Fused operations require an explicit communication_order")
-            if self.lane not in {Lane.COMPUTE, Lane.OPTIMIZER, Lane.COMM}:
-                raise ValueError("Fused operations require a compute, optimizer or communication lane")
+            if self.lane not in {Lane.COMPUTE, Lane.AUX_COMPUTE, Lane.COMM}:
+                raise ValueError("Fused operations require a compute, auxiliary compute or communication lane")
         if self.communication_order is not None:
             if (isinstance(self.communication_order, bool) or
                     not isinstance(self.communication_order, int) or self.communication_order < 0):
@@ -290,8 +290,8 @@ class TaskGraph:
 
         # Ordinary tasks retain the existing deterministic admission waves.
         # Host collectives have one independent in-flight slot: otherwise a
-        # collective waiting on remote backward could consume the only slot
-        # needed for local PP/backward progress. Its lane/order edges bound it.
+        # collective waiting on remote progress could consume the only slot
+        # needed by local producers. Its lane/order edges bound it.
         previous_wave: tuple[str, ...] = ()
         current_wave: list[str] = []
         used = {resource: 0 for resource in policy.capacities}

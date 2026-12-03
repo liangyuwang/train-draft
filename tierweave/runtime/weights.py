@@ -277,7 +277,7 @@ class WeightStore:
             self._retained_key_set = frozenset(self.retained_keys)
 
     def stage_retained_weights(self, version: int) -> WeightStaging:
-        """Stage the unique streamed weights needed by retained graphs once per step."""
+        """Stage the configured streamed weights for a caller-selected version."""
         return self.prepare_retained_staging(version).copy()
 
     def prepare_retained_staging(self, version: int) -> _WeightStagingRead:

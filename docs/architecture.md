@@ -243,7 +243,7 @@ order. See [communication concurrency](communication_concurrency.md),
 [process-group semantics](https://docs.pytorch.org/docs/stable/distributed.html).
 
 Custom fused distributed tasks can opt into a separate declared launch-order
-contract on COMPUTE, OPTIMIZER or COMM. Their registered backend finalizer must
+contract on COMPUTE, AUX_COMPUTE or COMM. Their registered backend finalizer must
 join all internal work into whole-task completion. The complete graph also
 certifies CUDA stream FIFO, device queue and CPU_COMM order, and finite resource admission.
 Ordinary CPU tasks use a bounded worker pool and explicit data/lease dependencies
@@ -308,7 +308,7 @@ For clipping, owner gradients contribute once to a single FP32 world SUM of
 `[sum_of_squares, nonfinite_flag]`. Each owner computes its local statistics
 where the gradient lives. Partial scans group unique parameter keys by bucket
 and final block contribution; each waits for only its bucket reduction. Device
-partials use the optimizer stream, allowing them to overlap unrelated backward
+partials use the `AUX_COMPUTE` stream, allowing them to overlap unrelated backward
 work on the compute stream. Shared parameters enter one final-use partial only.
 Per-location scalar merges precede the single global collective. When any global bucket uses CPU gradients, device
 summaries move to CPU and merge with independently computed CPU summaries before

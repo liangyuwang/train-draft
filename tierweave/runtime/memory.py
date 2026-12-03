@@ -1,4 +1,4 @@
-"""Bounded typed transfer slots shared by weight loads and training updates."""
+"""Bounded typed host and device slots with explicit retirement lifetimes."""
 from __future__ import annotations
 
 from contextlib import nullcontext

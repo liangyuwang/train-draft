@@ -207,7 +207,7 @@ at its last use across every block and microbatch. Each task waits only for its
 own bucket reduction. A CPU-offloaded contribution also waits for its final D2H
 and CPU accumulation through that reduction's dependencies.
 
-Device scans use the existing optimizer stream, independently of the backward
+Device scans use the independent `AUX_COMPUTE` stream, independently of the backward
 compute stream; CPU scans use CPU workers. This exposes overlap with unrelated
 remaining backward work. No collective is added per block. Per-location merge
 tasks combine the small partial summaries in a fixed order, and the global

@@ -32,7 +32,7 @@ tierweave/
     backends/torch.py      PyTorch stream/event backend
     distributed.py         ProcessGroups and Communicator execution
     memory.py              Bounded typed host/device slots and retirement leases
-    host_memory.py         Shared-memory backend contract, POSIX arenas, locks and epochs
+    host_memory.py         Shared-memory backends, POSIX arenas and locked version access
     weights.py             Compute-weight storage, leases and publication
   compiler/
     validation.py          Generic topology and complete rank-graph validation
@@ -74,7 +74,7 @@ tierweave/
     step_compilation.py    Explicit compile request to combined training graph
     validation.py          Pure registry, chunk, boundary and bucket checks
     step_bindings.py       Per-execution inputs/version for unbound templates
-    state.py               Gradients, owner state and training checkpoints
+    state.py               Gradients, accumulation epochs, owner state and training checkpoints
     offload.py             Component placement policy; precision is configured separately
     buffers.py             Shared pure transfer-slot sizing for runtime/preview
     topology.py            Declared path/access envelopes for existing task admission
@@ -143,6 +143,13 @@ selection/certification protocol. `training.step_bindings` attaches current
 batches, loss, version and stream event to a fresh graph copy; cached templates
 do not own those execution values. See [reusable schedules](scheduling.md) for
 phase compatibility and lifecycle rules.
+
+Shared arenas expose locked version reads/writes without changing their payload.
+Training decides when a shared gradient arena is cleared, including new-step
+accumulation and checkpoint restore. Runtime retains allocation, locking,
+visibility and completion mechanisms. `Lane.AUX_COMPUTE` is an independent
+accelerator compute stream; training assigns optimizer and gradient-statistics
+work to it without making the runtime aware of update policy.
 
 `training.contracts` defines configuration and step records; existing imports
 from `training` and `training.engine` continue to resolve to the same classes.

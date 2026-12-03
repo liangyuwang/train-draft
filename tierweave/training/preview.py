@@ -16,6 +16,7 @@ from ..compiler.preview import ExecutionPlanPreview, describe_execution_plan
 from .block_contracts import BlockCommunication, BlockPlan, Invocation
 from ..core.communication import ParallelLayout, ParallelMesh, ParallelTopology
 from ..core.pipeline_layout import PipelineLayout
+from ..core.graph import Lane
 from ..core.fused import SchedulingPolicy
 from .parameter_contracts import ParameterPlacement
 from .layout import BucketLayout, BucketLayoutPlan, ParameterRegion
@@ -692,12 +693,12 @@ def compile_training_preview(
             "algorithm": "fp32_sum_of_squares" if config.max_grad_norm is not None else "finite_only",
             "local_statistics": "on_gradient_storage_device_after_reduction",
             "local_granularity": "bucket_and_final_contribution",
-            "device_statistics_lane": "optimizer",
+            "device_statistics_lane": Lane.AUX_COMPUTE.value,
             "partials_by_rank": [{
                 "rank": rank,
                 "cpu": sum(task.lane.value == "cpu" for name, task in graph.tasks.items()
                            if name.startswith("step0/gradient_statistics/part")),
-                "device": sum(task.lane.value == "optimizer" for name, task in graph.tasks.items()
+                "device": sum(task.lane is Lane.AUX_COMPUTE for name, task in graph.tasks.items()
                               if name.startswith("step0/gradient_statistics/part")),
                 "task_ids": tuple(name for name in graph.tasks
                                   if name.startswith("step0/gradient_statistics/part")),

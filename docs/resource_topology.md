@@ -154,8 +154,20 @@ Legacy custom providers without `validate_allocation` remain usable only when
 the target equals their original setup owner and no strict label was requested.
 
 The returned arena exposes a locally CPU-addressable `tensor`, a shared `lock()`,
-`ensure_version()`, `reset_version()` and `close()`. Writes and version epochs
-must be coherent across all members; lifetime and checkpoint rules are unchanged.
+`read_version()`, `write_version(version)` and `close()`. Both version operations
+require the calling thread to hold the shared lock. Versions use signed 64-bit
+storage, with `-1` as the initial unset value and nonnegative values thereafter;
+explicit rewinds are allowed. Writing a version changes only the header, never
+the payload. Payload writes and version publication must be coherent across
+all members. POSIX allocation still zero-initializes and first-touches pages.
+
+Training owns shared-gradient initialization: under one lock it reads the epoch,
+rejects stale contributions, clears the entire arena once for a new step,
+publishes that epoch, then accumulates. A first `None` contribution still clears
+the arena, which may contain several parameters. Checkpoint restore drains
+producers, clears each unique gradient arena and writes `-1` under its lock;
+all participating ranks complete their reset before new contributions begin.
+These policies live in `training.state`, not in the shared-memory backend.
 Collective allocation failures must be coordinated within that group. Provider
 availability errors join the existing world setup exchange before allocation.
 When CPU setup is active, all world ranks also exchange allocation errors in

@@ -770,7 +770,16 @@ class ParameterStore:
                     else:
                         with profile_lock(arena.lock(), "gradients.arena", parameter=key):
                             with profile_span("gradients.ensure_version", "cpu_epoch", parameter=key):
-                                arena.ensure_version(transfer.version)
+                                if type(transfer.version) is not int or not 0 <= transfer.version < 2**63:
+                                    raise ValueError("Gradient version must be a nonnegative signed 64-bit integer")
+                                epoch = arena.read_version()
+                                if epoch > transfer.version:
+                                    raise RuntimeError("A stale gradient contribution cannot overwrite a newer step")
+                                if epoch < transfer.version:
+                                    # One arena can contain several parameters. Clear all
+                                    # of them once, including for a None contribution.
+                                    arena.tensor.zero_()
+                                    arena.write_version(transfer.version)
                             if gradient is not None:
                                 # add_ converts while accumulating, without a
                                 # separate FP32 copy of each received gradient.
@@ -1593,7 +1602,10 @@ class ParameterStore:
                     entry.gradient.zero_()
             for arena in {id(value): value for value in self._gradient_arenas.values()}.values():
                 with arena.lock():
-                    arena.reset_version()
+                    # Restore runs after all producers retire; the barrier below
+                    # keeps every participant's reset ahead of new contributions.
+                    arena.tensor.zero_()
+                    arena.write_version(-1)
             self._gradient_version = -1
             if collective:
                 self._communicator.groups.cpu_world_barrier()

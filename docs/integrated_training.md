@@ -206,7 +206,7 @@ not calculate a norm. Clipping uses one world SUM of FP32
 scan their reduced gradients where stored, in partial tasks grouped by bucket
 and final block contribution. Shared keys are counted only at their final use.
 Each partial waits for its bucket's final accumulation and reduction, allowing
-independent CPU work and device scans on the optimizer stream to overlap other
+independent CPU work and device scans on the `AUX_COMPUTE` stream to overlap other
 blocks' backward work. Per-location scalar merges join these partials; no
 per-block collective is added. Packed buckets and existing PP communication
 order may still delay a partial and are not changed by this split.

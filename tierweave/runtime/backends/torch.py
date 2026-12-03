@@ -196,11 +196,11 @@ class TorchBackend:
                 raise RuntimeError("CUDA is unavailable; use an existing CUDA-enabled environment")
             if self.device.index is None:
                 self.device = torch.device("cuda", torch.cuda.current_device())
-        self._pool = ThreadPoolExecutor(max_workers=cpu_workers, thread_name_prefix="train-cpu")
-        # A collective may wait for remote backward progress. It must never
-        # occupy the workers needed to accumulate locally offloaded gradients.
+        self._pool = ThreadPoolExecutor(max_workers=cpu_workers, thread_name_prefix="tierweave-cpu")
+        # A collective may wait for remote progress. It must never occupy
+        # the workers needed by local producers and transfer consumers.
         self._communication_pools = {
-            domain: ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"train-{domain}-comm")
+            domain: ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"tierweave-{domain}-comm")
             for domain in ("cpu", "device")
         }
         self._streams: dict[Lane, Any] = {}
@@ -402,10 +402,9 @@ class TorchBackend:
 
     def submit(self, task: Task, dependencies: Mapping[str, Completion]) -> Completion:
         with self._execution_lease.submission():
-            # Low-level submissions (for example a synchronous optimizer after
-            # a graph) obey the same process-local device ownership. Retain the
-            # claim until a drained graph boundary or close, since this call may
-            # return while its CUDA work is still using the device.
+            # Low-level submissions outside a graph obey the same process-local
+            # device ownership. Retain the claim until a drained graph boundary
+            # or close, since this call may return while CUDA still uses the device.
             self._claim_device()
             return self._submit(task, dependencies)
 

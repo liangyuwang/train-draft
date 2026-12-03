@@ -18,7 +18,7 @@ def fixture(*, signature="float32[4]", domain="test.v1", capacity=2, ordering="l
     contract = FusedOpContract("test.reduce.v1", "world", signature, ordering=ordering,
                                launch_domain=domain if ordering == "launch" else None)
     graph = TaskGraph(scheduling=SchedulingPolicy({"nic": capacity}, max_in_flight=4))
-    for ordinal, lane in enumerate((Lane.COMPUTE, Lane.OPTIMIZER)):
+    for ordinal, lane in enumerate((Lane.COMPUTE, Lane.AUX_COMPUTE)):
         graph.add(Task(f"task{ordinal}", lane, unavailable, resources={"nic": 1},
                        communication_order=ordinal, fused=contract, estimated_seconds=ordinal + 2))
     calls = tuple(CommunicationCall(ordinal, "world", "fused", (), "fused", fused=contract)

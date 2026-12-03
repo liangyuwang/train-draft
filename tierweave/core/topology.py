@@ -29,7 +29,7 @@ class MemoryDomain:
     Membership is a storage capability, not a physical-machine label or a
     logical DP group. The runtime backend must implement that capability.
     Capacity bounds persistent CPU tensor payload only, excluding arena headers,
-    backend bookkeeping, private transfer windows, inputs and optimizer workspace.
+    backend bookkeeping, private transfer windows, inputs and operator workspace.
     """
 
     id: str

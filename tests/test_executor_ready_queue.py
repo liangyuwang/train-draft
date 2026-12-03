@@ -175,7 +175,7 @@ class ReadyQueueTests(unittest.TestCase):
             self.assertFalse(backend.handles["first"].ready)
             backend.handles["first"].ready = True
 
-        graph.add(Task("second", Lane.OPTIMIZER, second, priority=100,
+        graph.add(Task("second", Lane.AUX_COMPUTE, second, priority=100,
                        communication_order=1, fused=contract))
         manifest = tuple(CommunicationCall(index, "world", "fused", (), "fused", fused=contract)
                          for index in range(2))

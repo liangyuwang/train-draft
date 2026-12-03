@@ -60,7 +60,7 @@ def paired_graphs(*, resources=None, capacities=None, max_in_flight=8):
             capacities=capacities or {}, max_in_flight=max_in_flight,
         ))
         graph.add(fused_task("first", 0, Lane.COMPUTE, resources=resources))
-        graph.add(fused_task("second", 1, Lane.OPTIMIZER, resources=resources))
+        graph.add(fused_task("second", 1, Lane.AUX_COMPUTE, resources=resources))
         graphs[rank] = graph
     return graphs
 
@@ -113,7 +113,7 @@ class FusedCertificationTests(unittest.TestCase):
         graph = TaskGraph(scheduling=SchedulingPolicy(max_in_flight=16))
         graph.add(Task("legacy.before", Lane.COMM, must_not_execute, communication_order=0))
         graph.add(fused_task("a", 1, Lane.COMPUTE))
-        graph.add(fused_task("b", 2, Lane.OPTIMIZER))
+        graph.add(fused_task("b", 2, Lane.AUX_COMPUTE))
         next_domain = contract(domain="test.other.v1")
         graph.add(fused_task("c", 3, Lane.COMM, specification=next_domain))
         graph.add(fused_task("d", 4, Lane.COMPUTE, specification=next_domain))
@@ -135,7 +135,7 @@ class FusedCertificationTests(unittest.TestCase):
         graph = TaskGraph(scheduling=SchedulingPolicy(capacities={"staging": 1}, max_in_flight=8))
         graph.add(Task("00.local_copy", Lane.CPU, must_not_execute, resources={"staging": 1}))
         graph.add(fused_task("first", 0, Lane.COMPUTE, resources={"staging": 1}))
-        graph.add(fused_task("second", 1, Lane.OPTIMIZER, resources={"staging": 1}))
+        graph.add(fused_task("second", 1, Lane.AUX_COMPUTE, resources={"staging": 1}))
         dependencies = describe_rank_graph(graph).dependencies
         self.assertIn("00.local_copy", dependencies["first"])
         self.assertIn("first", dependencies["second"])

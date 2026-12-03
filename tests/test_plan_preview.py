@@ -70,7 +70,7 @@ class PlanPreviewTests(unittest.TestCase):
     def test_task_configuration_and_metadata_changes_change_identifier(self):
         baseline = describe_execution_plan({0: independent_graph()}).plan_id
         for changes in ({"estimated_seconds": 0.3}, {"resources": {"gpu": 2}},
-                        {"priority": 5}, {"lane": Lane.OPTIMIZER}):
+                        {"priority": 5}, {"lane": Lane.AUX_COMPUTE}):
             graph = independent_graph()
             graph.tasks["a"] = replace(graph.tasks["a"], **changes)
             with self.subTest(changes=changes):
