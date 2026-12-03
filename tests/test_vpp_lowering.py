@@ -3,7 +3,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from tierweave.core import BlockCommunication, FusedOpContract, Invocation, Lane, Task, TaskGraph
+from tierweave.training.block_contracts import BlockCommunication, Invocation
+from tierweave.core import FusedOpContract, Lane, Task, TaskGraph
 from tierweave.training import ParameterSpec
 from tierweave.training.lowering import FunctionalStageLowerer
 from tierweave.training.step_bindings import StepBindings

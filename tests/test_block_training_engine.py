@@ -4,10 +4,9 @@ from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from tierweave.core import (
-    BlockCommunication, FusedOpContract, GroupSpec, Invocation, ParallelMesh,
-    ParameterPlacement, SchedulingPolicy, TaskContext,
-)
+from tierweave.training.block_contracts import BlockCommunication, Invocation
+from tierweave.core import FusedOpContract, GroupSpec, ParallelMesh, SchedulingPolicy, TaskContext
+from tierweave.training.parameter_contracts import ParameterPlacement
 from tierweave.compiler import describe_rank_graph
 from tierweave.runtime import Communicator, ExecutionResult, ProcessGroups, Residency
 from tierweave.training import EngineConfig, Microbatch, ParameterSpec, PipelineConfig, TrainingEngine

@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 from tierweave.core import CommunicationCall
 from tierweave.core import TaskGraph
 from tierweave.training import CompiledStep, EngineConfig, TrainingEngine, suggested_parameter_order
-from tierweave.core import Invocation
+from tierweave.training.block_contracts import Invocation
 from tierweave.runtime import ExecutionResult
 from tierweave.training import ParameterSpec
 from tierweave.runtime import Residency
@@ -106,7 +106,7 @@ class EngineConfigurationTests(unittest.TestCase):
 class EngineNumericsTests(unittest.TestCase):
     def setUp(self):
         import torch
-        from tierweave.modeling import FunctionalBlock
+        from tierweave.training.adapters.functional import FunctionalBlock
         from tierweave.training import Microbatch, TrainingEngine
         from tierweave.runtime import Executor
         from tierweave.training import OptimizerConfig

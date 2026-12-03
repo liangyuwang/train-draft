@@ -2,9 +2,10 @@
 from dataclasses import replace
 import unittest
 
-from tierweave.core import GroupSpec, ParameterLayoutSpec
-from tierweave.planning import plan_bucket_layout
-from tierweave.planning.placement import InfeasiblePlacementError
+from tierweave.core import GroupSpec
+from tierweave.training.layout import ParameterLayoutSpec
+from tierweave.training.planning.buckets import plan_bucket_layout
+from tierweave.training.planning.profiles import InfeasiblePlacementError
 
 
 class VirtualBucketPlanningTests(unittest.TestCase):

@@ -3,11 +3,20 @@ from dataclasses import replace
 from types import SimpleNamespace
 import unittest
 
+from tierweave.training.block_contracts import BlockCommunication, BlockPlan
+from tierweave.training.layout import BucketLayout
 from tierweave.core import (
-    BlockCommunication, BlockPlan, BucketLayout, FusedOpContract, GroupRegistry,
-    GroupSpec, ParallelTopology, ParameterPlacement, ParameterRegion, PipelinePath,
-    PipelineLayout, TensorSpec, validate_manifests,
+    FusedOpContract,
+    GroupRegistry,
+    GroupSpec,
+    ParallelTopology,
+    ParameterRegion,
+    PipelinePath,
+    PipelineLayout,
+    TensorSpec,
+    validate_manifests,
 )
+from tierweave.training.parameter_contracts import ParameterPlacement
 from tierweave.training import PipelineGraphBuilder, StageCallbacks, plan_joint_communication
 
 

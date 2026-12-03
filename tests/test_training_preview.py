@@ -6,12 +6,12 @@ import unittest
 from unittest.mock import patch
 
 from tierweave.core.communication import ParallelMesh
-from tierweave.core.parameters import ParameterPlacement
+from tierweave.training.parameter_contracts import ParameterPlacement
 from tierweave.core.tensors import TensorSpec
 from tierweave.runtime.distributed import ProcessGroups
 from tierweave.runtime.weights import Residency
 from tierweave.training.engine import EngineConfig, TrainingEngine
-from tierweave.training.optim import OptimizerConfig
+from tierweave.training.optimizers import OptimizerConfig
 from tierweave.training.preview import (
     InvocationDescription, ParameterDescription, RankDescription, TrainingDescription,
     compile_training_preview,

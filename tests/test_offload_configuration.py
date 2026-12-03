@@ -1,4 +1,4 @@
-"""Offload placement, compatibility alias and gradient precision contracts."""
+"""Offload placement uses four independent component choices."""
 from dataclasses import asdict
 import inspect
 from itertools import product
@@ -13,8 +13,7 @@ from tierweave.training import (
 )
 
 
-COMPONENTS = ("master_weight", "master_grad", "weight", "grad", "optim_state")
-OPTIONS = (*COMPONENTS, "grad_storage_dtype")
+COMPONENTS = ("master_weight", "weight", "grad", "optim_state")
 
 
 class OffloadConfigurationTests(unittest.TestCase):
@@ -22,13 +21,12 @@ class OffloadConfigurationTests(unittest.TestCase):
         registry = get_offload_registry()
         result = registry.validate({})
         self.assertTrue(result.valid)
-        expected = dict(zip(COMPONENTS, (True, False, False, False, True)), grad_storage_dtype="float32")
+        expected = dict(zip(COMPONENTS, (True, False, False, True)))
         self.assertEqual(asdict(OffloadPolicy()), expected)
         self.assertEqual(dict(result.resolved), {f"offload.{name}": value for name, value in expected.items()})
         signature = inspect.signature(OffloadPolicy)
         for name, value in expected.items():
-            self.assertEqual(signature.parameters[name].default,
-                             None if name in {"master_grad", "grad_storage_dtype"} else value)
+            self.assertEqual(signature.parameters[name].default, value)
             self.assertEqual(result.origins[f"offload.{name}"], "default")
         self.assertTrue(registry.frozen)
         self.assertIs(registry, get_offload_registry())
@@ -42,30 +40,26 @@ class OffloadConfigurationTests(unittest.TestCase):
             result = registry.validate({f"offload.{name}": value for name, value in values.items()})
             selected = [name for name, value in values.items() if value]
             with self.subTest(values=values):
-                supported = ((not values["weight"] or values["master_weight"])
-                             and values["master_grad"] == values["grad"])
+                supported = not values["weight"] or values["master_weight"]
                 self.assertEqual(result.valid, supported)
                 if supported:
                     with warnings.catch_warnings(record=True) as emitted:
                         warnings.simplefilter("always")
-                        expected = dict(values, grad_storage_dtype="float32")
-                        self.assertEqual(asdict(OffloadPolicy(**values)), expected)
-                        self.assertEqual(asdict(OffloadPolicy.from_components(selected)), expected)
-                    self.assertEqual(len(emitted), 2 if values["master_grad"] else 0)
+                        self.assertEqual(asdict(OffloadPolicy(**values)), values)
+                        self.assertEqual(asdict(OffloadPolicy.from_components(selected)), values)
+                    self.assertEqual(len(emitted), 2 if values["grad"] else 0)
                     self.assertTrue(all(item.category is RuntimeWarning for item in emitted))
                 else:
                     codes = set()
                     if values["weight"] and not values["master_weight"]:
                         codes.add("offload_dependency")
-                    if values["master_grad"] != values["grad"]:
-                        codes.add("obsolete_master_grad")
                     self.assertEqual({issue.code for issue in result.errors}, codes)
                     self.assertEqual({issue.constraint for issue in result.errors}, {"offload_placement"})
                     self.assertEqual(result.warnings, ())
                     with self.assertRaises(ValueError):
                         OffloadPolicy(**values)
 
-    def test_complete_lists_accept_grad_without_alias_and_empty_gpu_selection(self):
+    def test_complete_lists_and_empty_gpu_selection(self):
         fields = ("master_weight", "weight", "grad", "optim_state")
         for flags in product((False, True), repeat=len(fields)):
             values = dict(zip(fields, flags))
@@ -77,29 +71,26 @@ class OffloadConfigurationTests(unittest.TestCase):
                         OffloadPolicy.from_components(components)
                 else:
                     policy = OffloadPolicy.from_components(components)
-                    self.assertEqual(asdict(policy), dict(values, master_grad=values["grad"],
-                                                          grad_storage_dtype="float32"))
+                    self.assertEqual(asdict(policy), values)
         self.assertEqual(OffloadPolicy.from_components([]),
                          OffloadPolicy(master_weight=False, optim_state=False))
 
-    def test_optional_alias_is_canonicalized_in_registry_cli_and_json(self):
+    def test_registry_cli_and_json_select_the_same_placement(self):
         registry = get_offload_registry()
         for result in (registry.validate({"offload.grad": True}),
                        registry.parse_args(["--offload.grad=true"]),
-                       registry.parse_json('{"offload.grad": true, "offload.master_grad": null}')):
+                       registry.parse_json('{"offload.grad": true}')):
             self.assertTrue(result.valid)
-            self.assertTrue(result.resolved["offload.master_grad"])
-            self.assertTrue(result.resolved["offload.grad"])
-        for candidate in ({"offload.master_grad": True},
-                          {"offload.grad": True, "offload.master_grad": False}):
-            result = registry.validate(candidate)
-            self.assertEqual({issue.code for issue in result.errors}, {"obsolete_master_grad"})
+            self.assertEqual(dict(result.resolved), {
+                "offload.master_weight": True, "offload.weight": False,
+                "offload.grad": True, "offload.optim_state": True,
+            })
 
     def test_cpu_accumulation_reports_rounding_warning_without_rejecting_equivalent_update(self):
         registry = get_offload_registry()
         with warnings.catch_warnings(record=True) as emitted:
             warnings.simplefilter("always")
-            result = registry.validate({"offload.master_grad": True, "offload.grad": True})
+            result = registry.validate({"offload.grad": True})
         # Inspecting a candidate reports structured warnings without logging.
         # Typed/list initialization emits the corresponding RuntimeWarning.
         self.assertEqual(emitted, [])
@@ -123,8 +114,6 @@ class OffloadConfigurationTests(unittest.TestCase):
         registry = get_offload_registry()
         for name in COMPONENTS:
             for invalid in (0, 1, "true", None, []):
-                if name == "master_grad" and invalid is None:
-                    continue  # The omitted compatibility alias is nullable.
                 option = f"offload.{name}"
                 with self.subTest(option=option, invalid=invalid):
                     result = registry.validate({option: invalid})
@@ -138,40 +127,25 @@ class OffloadConfigurationTests(unittest.TestCase):
         self.assertEqual([(issue.option, issue.code) for issue in unknown.errors],
                          [("offload.activation", "unknown_option")])
 
-    def test_bf16_storage_warns_at_configuration_time_and_rejects_cpu_storage(self):
+    def test_removed_aliases_are_unknown_options_and_constructor_arguments(self):
         registry = get_offload_registry()
-        with warnings.catch_warnings(record=True) as emitted:
-            warnings.simplefilter("always")
-            result = registry.validate({"offload.grad_storage_dtype": "bfloat16"})
-        self.assertEqual(emitted, [])
-        self.assertTrue(result.valid)
-        self.assertEqual([issue.code for issue in result.warnings], ["bf16_gradient_accumulation"])
-        with self.assertWarnsRegex(RuntimeWarning, "every FP32 addition"):
-            policy = OffloadPolicy(grad_storage_dtype="bfloat16")
-        self.assertFalse(policy.grad)
-        self.assertFalse(policy.master_grad)
-        self.assertEqual(policy.grad_storage_dtype, "bfloat16")
-        result = registry.validate({"offload.grad": True, "offload.grad_storage_dtype": "bfloat16"})
-        self.assertEqual([issue.code for issue in result.errors], ["cpu_gradient_dtype"])
-        self.assertEqual(result.warnings, ())
-        with self.assertRaisesRegex(ValueError, "CPU gradient offload requires"):
-            OffloadPolicy(grad=True, grad_storage_dtype="bfloat16")
-        self.assertFalse(OffloadPolicy(grad_storage_dtype=None).has_explicit_gradient_dtype)
-        self.assertTrue(OffloadPolicy(grad_storage_dtype="float32").has_explicit_gradient_dtype)
-        for dtype in (True, 32):
-            with self.subTest(dtype=dtype), self.assertRaises(TypeError):
-                OffloadPolicy(grad_storage_dtype=dtype)
-        for dtype in ("float16", "float64", "bf16"):
-            with self.subTest(dtype=dtype), self.assertRaises(ValueError):
-                OffloadPolicy(grad_storage_dtype=dtype)
+        for name, value in (("master_grad", True), ("grad_storage_dtype", "bfloat16")):
+            with self.subTest(name=name):
+                result = registry.validate({f"offload.{name}": value})
+                self.assertEqual([(issue.option, issue.code) for issue in result.errors],
+                                 [(f"offload.{name}", "unknown_option")])
+                with self.assertRaises(TypeError):
+                    OffloadPolicy(**{name: value})
+                with self.assertRaisesRegex(ValueError, "Unknown offload components"):
+                    OffloadPolicy.from_components([name])
 
     def test_effect_export_distinguishes_placement_from_gradient_precision(self):
         registry = get_offload_registry()
         document = json.loads(registry.to_json())
         options = {option["name"]: option for option in document["options"]}
-        self.assertEqual(set(options), {f"offload.{name}" for name in OPTIONS})
+        self.assertEqual(set(options), {f"offload.{name}" for name in COMPONENTS})
         numerics = {
-            "master_weight": "changes", "master_grad": "unchanged", "weight": "conditional",
+            "master_weight": "changes", "weight": "conditional",
             "grad": "changes", "optim_state": "changes",
         }
         for name in COMPONENTS:
@@ -190,12 +164,6 @@ class OffloadConfigurationTests(unittest.TestCase):
                     self.assertTrue(effects["numerics"]["conditions"])
         self.assertTrue(document["constraints"])
         self.assertTrue(document["frozen"])
-        dtype = options["offload.grad_storage_dtype"]
-        self.assertEqual(dtype["type"], "string")
-        self.assertEqual(dtype["choices"], ["float32", "bfloat16"])
-        effects = {effect["domain"]: effect for effect in dtype["effects"]}
-        self.assertEqual(effects["update_semantics"]["impact"], "changes")
-        self.assertEqual(effects["numerics"]["impact"], "changes")
 
     def test_scalar_launch_candidates_reject_placement_fields_instead_of_ignoring_them(self):
         candidate = {"offload.weight": True}

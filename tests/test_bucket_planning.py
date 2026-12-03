@@ -6,11 +6,10 @@ import json
 import unittest
 
 from tierweave.core.communication import GroupSpec
-from tierweave.core.layout import (
-    BucketLayout, ParameterLayoutSpec, ParameterRegion, PersistentBufferSpec,
-)
-from tierweave.planning.buckets import plan_bucket_layout
-from tierweave.planning.placement import InfeasiblePlacementError
+from tierweave.training.layout import BucketLayout, ParameterLayoutSpec, PersistentBufferSpec
+from tierweave.core.storage import ParameterRegion
+from tierweave.training.planning.buckets import plan_bucket_layout
+from tierweave.training.planning.profiles import InfeasiblePlacementError
 
 
 def parameter(key, *, shape=(2, 2), stage=0, group="replicas", dtype="bfloat16",

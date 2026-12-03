@@ -8,7 +8,8 @@ import unittest
 from unittest.mock import patch
 
 from tierweave.core import Lane, Task, TaskContext, TaskGraph
-from tierweave.core.layout import BucketLayout, ParameterRegion
+from tierweave.training.layout import BucketLayout
+from tierweave.core.storage import ParameterRegion
 from tierweave.runtime import Residency
 from tierweave.training import UpdateGraphBuilder
 

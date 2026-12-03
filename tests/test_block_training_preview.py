@@ -5,8 +5,9 @@ import json
 import unittest
 from unittest.mock import patch
 
-from tierweave.core import BlockCommunication, BlockPlan, FusedOpContract, GroupSpec, ParallelMesh, SchedulingPolicy
-from tierweave.core.parameters import ParameterPlacement
+from tierweave.training.block_contracts import BlockCommunication, BlockPlan
+from tierweave.core import FusedOpContract, GroupSpec, ParallelMesh, SchedulingPolicy
+from tierweave.training.parameter_contracts import ParameterPlacement
 from tierweave.core.tensors import TensorSpec
 from tierweave.runtime import ProcessGroups
 from tierweave.training.preview import (

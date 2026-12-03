@@ -6,7 +6,8 @@ import unittest
 from unittest.mock import Mock, patch
 import weakref
 
-from tierweave.core import Invocation, Lane, Task, TaskContext, TaskGraph
+from tierweave.training.block_contracts import Invocation
+from tierweave.core import Lane, Task, TaskContext, TaskGraph
 from tierweave.runtime import Residency
 from tierweave.training import ParameterSpec, UpdateGraphBuilder
 from tierweave.training.lowering import FunctionalStageLowerer

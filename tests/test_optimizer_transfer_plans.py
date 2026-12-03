@@ -2,8 +2,9 @@
 from dataclasses import replace
 import unittest
 
-from tierweave.core import BucketLayout, ParameterRegion
-from tierweave.training.optim import OptimizerConfig, get_optimizer
+from tierweave.training.layout import BucketLayout
+from tierweave.core import ParameterRegion
+from tierweave.training.optimizers import OptimizerConfig, get_optimizer
 from tierweave.training.buffers import buffer_slot_bytes, buffer_slot_layouts
 
 

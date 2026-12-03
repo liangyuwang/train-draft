@@ -3,8 +3,8 @@ from dataclasses import replace
 from types import SimpleNamespace
 import unittest
 
-from tierweave.core import BlockPlan, Invocation
-from tierweave.core.precision import ResolvedBlockPrecision
+from tierweave.training.block_contracts import BlockPlan, Invocation
+from tierweave.training.precision_contracts import ResolvedBlockPrecision
 from tierweave.runtime import Communicator, ProcessGroups
 from tierweave.training import Microbatch, PipelineConfig, TrainingEngine
 from tierweave.training.preview import _BlockMetadata, _NoExecution, _describe_store

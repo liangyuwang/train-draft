@@ -11,9 +11,11 @@ import unittest
 class ActivationEngineTests(unittest.TestCase):
     def test_mixed_activation_policies_match_two_serial_adamw_steps(self):
         import torch
-        from tierweave.core import GroupSpec, Invocation, ParameterLayoutSpec
-        from tierweave.modeling import FunctionalBlock
-        from tierweave.planning import plan_bucket_layout
+        from tierweave.core import GroupSpec
+        from tierweave.training.block_contracts import Invocation
+        from tierweave.training.layout import ParameterLayoutSpec
+        from tierweave.training.adapters.functional import FunctionalBlock
+        from tierweave.training.planning.buckets import plan_bucket_layout
         from tierweave.runtime import Executor, Residency, TorchBackend
         from tierweave.training import EngineConfig, Microbatch, OptimizerConfig, ParameterSpec, ParameterStore, TrainingEngine
 

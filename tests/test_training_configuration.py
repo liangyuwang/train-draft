@@ -6,7 +6,8 @@ import unittest
 from unittest.mock import patch
 
 from tierweave.configuration import EFFECT_DOMAINS
-from tierweave.core import ParallelMesh, ParameterPlacement, TensorSpec
+from tierweave.core import ParallelMesh, TensorSpec
+from tierweave.training.parameter_contracts import ParameterPlacement
 from tierweave.runtime import Residency, WeightStore
 from tierweave.training import (
     CandidateValidation, EngineConfig, InvalidCandidateError, InvocationDescription,

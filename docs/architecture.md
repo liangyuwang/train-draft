@@ -3,11 +3,11 @@
 The packages separate shared contracts (`core`), execution and weight storage
 (`runtime`), generic graph certification (`compiler`), and training contracts,
 state and scheduling (`training`). The functional training adapter lives in
-`training.adapters`; its former `modeling` imports are lazy compatibility
-exports. Training placement lives in `training.planning`, while measurement
-tools remain in `profiling`. The top-level package exports only basic graph
+`training.adapters`; `modeling` contains model construction and computation.
+Training placement lives in `training.planning`, while measurement tools remain
+in `profiling`. The top-level package exports only basic graph
 types. Shared package imports do not load training or PyTorch. See
-[package structure](package_structure.md) for dependency rules and migration.
+[package structure](package_structure.md) for dependency rules and API ownership.
 
 ## Future inference boundary
 

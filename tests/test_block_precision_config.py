@@ -5,9 +5,10 @@ from types import SimpleNamespace
 import unittest
 import warnings
 
-from tierweave.core import Invocation
-from tierweave.core.layout import ParameterLayoutSpec
-from tierweave.core.precision import AdapterComputePrecision, AdapterPhasePrecision, AdapterPrecisionProfile
+from tierweave.training.block_contracts import Invocation
+from tierweave.training.layout import ParameterLayoutSpec
+from tierweave.core.precision import AdapterComputePrecision, AdapterPhasePrecision
+from tierweave.training.precision_contracts import AdapterPrecisionProfile
 from tierweave.runtime import Residency
 from tierweave.training import (
     BlockConfig, OffloadPolicy, OptimizerConfig, ParameterSpec, PrecisionPolicy,
@@ -61,28 +62,27 @@ class BlockPrecisionConfigTests(unittest.TestCase):
                          ("float32", "bfloat16", "bfloat16"))
         self.assertEqual(spec.master_weight_residency, "device")
 
-    def test_omitted_legacy_selector_does_not_override_new_precision(self):
+    def test_placement_does_not_override_explicit_gradient_precision(self):
         for policy in (OffloadPolicy(), OffloadPolicy.from_components([])):
             with self.subTest(policy=policy), warnings.catch_warnings():
                 warnings.simplefilter("ignore", RuntimeWarning)
                 result = self.apply({"block": BlockConfig(offload=policy, precision=PrecisionPolicy(grad_storage_dtype="bfloat16"))})
                 self.assertEqual(result.parameter_specs["weight"].grad_storage_dtype, "bfloat16")
 
-    def test_explicit_legacy_and_new_conflict_in_both_directions(self):
-        for old, new in (("float32", "bfloat16"), ("bfloat16", "float32")):
-            with self.subTest(old=old), warnings.catch_warnings():
-                warnings.simplefilter("ignore", RuntimeWarning)
-                config = BlockConfig(offload=OffloadPolicy(grad_storage_dtype=old), precision=PrecisionPolicy(grad_storage_dtype=new))
-                with self.assertRaisesRegex(ValueError, "conflicting legacy"):
-                    self.apply({"block": config})
+    def test_placement_inherits_existing_gradient_dtype_without_a_precision_override(self):
+        layout, specs = inputs()
+        metadata = ((replace(layout[0], grad_storage_dtype="bfloat16"),),
+                    {"weight": replace(specs["weight"], grad_storage_dtype="bfloat16")})
+        with self.assertWarnsRegex(RuntimeWarning, "every FP32 addition"):
+            result = self.apply({"block": BlockConfig(offload=[])}, metadata=metadata)
+        self.assertEqual(result.parameters[0].grad_storage_dtype, "bfloat16")
+        self.assertEqual(result.parameter_specs["weight"].grad_storage_dtype, "bfloat16")
+        self.assertEqual(result.parameter_specs["weight"].master_weight_residency, "device")
 
-    def test_explicit_legacy_only_and_agreeing_alias_remain_usable(self):
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
-            policy = OffloadPolicy(grad_storage_dtype="bfloat16")
-            for precision in (PrecisionPolicy(), PrecisionPolicy(grad_storage_dtype="bfloat16")):
-                result = self.apply({"block": BlockConfig(offload=policy, precision=precision)})
-                self.assertEqual(result.parameters[0].grad_storage_dtype, "bfloat16")
+    def test_gradient_precision_rejects_invalid_dtype_values(self):
+        for dtype in (True, 32, "float16", "float64", "bf16"):
+            with self.subTest(dtype=dtype), self.assertRaises(ValueError):
+                PrecisionPolicy(grad_storage_dtype=dtype)
 
     def test_cpu_gradient_rejects_bf16_in_new_entry_point(self):
         with warnings.catch_warnings():
@@ -153,7 +153,7 @@ class BlockPrecisionConfigTests(unittest.TestCase):
         self.assertEqual(bound[0].precision.adapter, profile)
 
     def test_functional_adapter_exposes_declared_recipe_without_reconfiguring_module(self):
-        from tierweave.modeling import FunctionalBlock
+        from tierweave.training.adapters.functional import FunctionalBlock
 
         profile = AdapterPrecisionProfile({"forward": AdapterPhasePrecision({
             "local": AdapterComputePrecision("test.recipe.v1", inputs={"weight": "bfloat16"})})})

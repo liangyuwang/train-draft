@@ -2,9 +2,9 @@
 from dataclasses import replace
 import unittest
 
-from tierweave.core.optimizer import OptimizerPhaseSpec, OptimizerStateSpec
+from tierweave.training.optimizer_contracts import OptimizerPhaseSpec, OptimizerStateSpec
 from tierweave.training import EngineConfig, TrainingEngine, compile_training_preview
-from tierweave.training.optim import Optimizer, OptimizerConfig, register_optimizer
+from tierweave.training.optimizers import Optimizer, OptimizerConfig, register_optimizer
 from tierweave.training.precision import resolve_parameter_precision
 from tierweave.training.state import ParameterSpec
 

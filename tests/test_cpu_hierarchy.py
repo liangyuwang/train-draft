@@ -11,8 +11,9 @@ def _hierarchy_worker(rank, world_size, rendezvous):
     import torch
     import torch.distributed as dist
 
-    from tierweave.core import Lane, MemoryDomain, ParallelMesh, ParameterLayoutSpec, ResourceTopology, TaskContext
-    from tierweave.planning import plan_bucket_layout
+    from tierweave.core import Lane, MemoryDomain, ParallelMesh, ResourceTopology, TaskContext
+    from tierweave.training.layout import ParameterLayoutSpec
+    from tierweave.training.planning.buckets import plan_bucket_layout
     from tierweave.runtime import Communicator, ProcessGroups, Residency
     from tierweave.training import OptimizerConfig, ParameterSpec, ParameterStore
 

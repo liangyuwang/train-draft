@@ -8,8 +8,9 @@ import unittest
 
 from tierweave.core import CommunicationCall, ParallelMesh, validate_manifests
 from tierweave.core import Lane, SchedulingPolicy, Task, TaskGraph
-from tierweave.core import ParameterPlacement
-from tierweave.core import BucketLayout, ParameterRegion
+from tierweave.training.parameter_contracts import ParameterPlacement
+from tierweave.training.layout import BucketLayout
+from tierweave.core import ParameterRegion
 from tierweave.compiler import RankGraphDescription, describe_rank_graph, validate_joint_graphs
 from tierweave.training import plan_joint_communication
 from tierweave.training import PipelineGraphBuilder, StageCallbacks

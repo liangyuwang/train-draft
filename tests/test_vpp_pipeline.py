@@ -5,9 +5,18 @@ import unittest
 
 from tierweave.compiler import describe_rank_graph, validate_joint_graphs
 from tierweave.core import (
-    GroupRegistry, GroupSpec, Lane, ParallelMesh, ParallelTopology, ParameterPlacement, PipelinePath,
-    SchedulingPolicy, Task, TensorSpec, validate_manifests,
+    GroupRegistry,
+    GroupSpec,
+    Lane,
+    ParallelMesh,
+    ParallelTopology,
+    PipelinePath,
+    SchedulingPolicy,
+    Task,
+    TensorSpec,
+    validate_manifests,
 )
+from tierweave.training.parameter_contracts import ParameterPlacement
 from tierweave.training.pipeline import PipelineGraphBuilder, StageCallbacks, _topological_order
 from tierweave.training.joint_schedule import plan_joint_communication
 from tierweave.training.schedules import Phase, make_1f1b_schedule, make_interleaved_1f1b_schedule

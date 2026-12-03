@@ -6,11 +6,13 @@ import math
 from dataclasses import replace
 import unittest
 
-from tierweave.planning import (
+from tierweave.training.planning.profiles import (
     BandwidthProfile,
     InvocationProfile,
     InfeasiblePlacementError,
     ParameterProfile,
+)
+from tierweave.training.planning.placement import (
     PlacementConfig,
     assign_optimizer_owners,
     partition_pipeline,

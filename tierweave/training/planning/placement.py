@@ -18,8 +18,6 @@ from typing import Callable, Mapping, Sequence
 
 from ..schedule_contracts import PipelineScheduleView
 
-
-# Re-export the established module-level profile imports for compatibility.
 from .profiles import (
     BandwidthProfile, InfeasiblePlacementError, InvocationProfile, ParameterProfile,
     _nonnegative_integer,
@@ -154,8 +152,8 @@ def partition_pipeline(
     separate explicit replication/communication plan instead.
 
     The caller supplies ``schedule_factory(stages, microbatches)``. Placement
-    consumes its dependency/liveness view and never selects a training policy
-    or imports the training package. This cost model describes forward and
+    consumes its dependency/liveness view without selecting or importing a
+    concrete scheduling policy. This cost model describes forward and
     backward work; supplying a policy does not change its numerical model.
     """
     model = ProfileModel(parameters, invocations, config.residency)

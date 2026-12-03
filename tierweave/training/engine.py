@@ -26,7 +26,7 @@ from .validation import (
     validate_chunk_invocations, validate_pipeline_registry, validate_precision_boundaries,
 )
 from .precision import resolve_invocation_precision
-from .optim import get_optimizer
+from .optimizers import get_optimizer
 from .buffers import buffer_slot_bytes, buffer_slot_layouts
 from .schedules import make_interleaved_1f1b_schedule
 from .step_bindings import StepBindings, bind_step_graph

@@ -35,7 +35,7 @@ from ..runtime.distributed import Communicator, ProcessGroups
 from ..runtime.weights import DEFAULT_MAX_PINNED_BYTES, Residency
 from .contracts import EngineConfig, Microbatch, PipelineConfig
 from .engine import TrainingEngine
-from .optim import OptimizerConfig, get_optimizer
+from .optimizers import OptimizerConfig, get_optimizer
 from .state import ParameterSpec
 from .buffers import TEMPORARY_DEVICE_SLOT_GROUPS, buffer_slot_bytes
 from .precision import resolve_invocation_precision

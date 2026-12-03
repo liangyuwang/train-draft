@@ -1,9 +1,9 @@
-# TierWeave package structure and import migration
+# TierWeave package structure
 
 TierWeave uses one Python namespace and one distribution. Shared execution
 mechanisms are independent of training contracts, state and scheduling. The
-training adapter and profile-driven planners belong to `training`; their old
-paths remain lazy compatibility facades. The structure below contains existing
+training adapters and profile-driven planners belong to `training`. Imports use
+the owning package directly; development-stage API moves do not retain old-path facades. The structure below contains existing
 modules only. Modeling now includes a reference GPT; inference and RL remain
 unimplemented.
 
@@ -26,9 +26,6 @@ tierweave/
     collectives.py         Workload-independent shared CPU communication routes
     pipeline_layout.py     Immutable logical chunks and physical-rank mapping
     precision.py           Compute, communication and single-phase precision metadata
-    _compat.py             Loader for declared historical imports
-    blocks.py, layout.py, parameters.py, optimizer.py, schedules.py
-                           Lazy compatibility exports of training contracts
   runtime/
     executor.py            Incremental ready queues, traces and ThreadBackend
     profiling.py           Opt-in host intervals and separate CUDA lane durations
@@ -54,7 +51,6 @@ tierweave/
         mlp.py, moe.py      Dense MLP and expert-parallel MoE implementations
         embedding.py       Token and position embeddings
         norm.py, head.py   Normalization and output projection
-    functional.py          Lazy compatibility exports of the training adapter
   training/
     block_contracts.py     Forward/backward blocks, saved state and gradient sinks
     parameter_contracts.py Complete optimization units, replicas and owners
@@ -66,6 +62,7 @@ tierweave/
       functional.py        Functional/recomputing PyTorch training adapter
       gpt.py               GPT execution-block partition and parameter mapping
       parallel.py          Context-aware native module protocols and completion registrations
+      transformer_engine.py TE stream completion and failure cleanup
     planning/
       profiles.py          Parameter, invocation and bandwidth training profiles
       cost_model.py        Typed segment summaries and training cost accounting
@@ -78,10 +75,9 @@ tierweave/
     validation.py          Pure registry, chunk, boundary and bucket checks
     step_bindings.py       Per-execution inputs/version for unbound templates
     state.py               Gradients, owner state and training checkpoints
-    offload.py             Init-time block component placement resolution
+    offload.py             Component placement policy; precision is configured separately
     buffers.py             Shared pure transfer-slot sizing for runtime/preview
     topology.py            Declared path/access envelopes for existing task admission
-    optim.py               Compatible functional optimizer entry points
     optimizers/            Common lifecycle, registry and AdamW/Muon phase math
     lowering.py            Rank-owned windows/cache and per-chunk block lowering
     updates.py             Reduction, owner update and publication tasks
@@ -94,8 +90,6 @@ tierweave/
     capabilities.py        Training implementation conditions and limitations
     preview.py             Explicit metadata adapter to the existing compiler
     configuration.py       Candidate validation with training-plan context
-  planning/
-                           Lazy compatibility exports of training.planning
   profiling/
     database.py            Measured cost database and graph estimates
     simulation.py          Lane/resource timing simulation
@@ -112,8 +106,7 @@ one layer are permitted. Standard-library imports are omitted.
 | `runtime` | `core` | Execute graphs, communicate and manage weight storage |
 | `compiler` | `core` | Validate graph composition without executing actions |
 | `configuration` | `core` | Describe/validate options and capabilities without runtime probes |
-| `modeling` | `core` | Model computation and component construction; historical training adapters are lazy aliases |
-| `planning` | `core` | Historical planner facade; implementations live in training |
+| `modeling` | `core` | Model computation and component construction |
 | `profiling` | `core` | Store measured costs and simulate core graphs |
 | `training` | `core`, `runtime`, `compiler`, `modeling`, `configuration` | Own training contracts, adapters, planning, state and execution policy |
 
@@ -124,14 +117,17 @@ keep dependencies visible. PyTorch imports are deferred to methods that use
 tensor execution; importing a public package does not initialize a backend or
 distributed state.
 
-Ordinary imports of `core`, `runtime`, `compiler`, `configuration`, `profiling`,
-`modeling` and the legacy `planning` facade do not load `training`. Explicitly
-requesting a historical training symbol does load its canonical owner, for
-example `from tierweave.core import Invocation`. Each facade declares a literal
-`__compat_exports__` mapping; the structure checker validates its targets and
-rejects implementation imports that route through a compatibility export.
-These aliases support existing callers without allowing reverse dependencies
-from shared implementations into training.
+Ordinary imports of `core`, `runtime`, `compiler`, `configuration`, `profiling`
+and `modeling` do not load `training` or PyTorch. Training contracts, adapters
+and planners are imported from their training-owned modules. The structure
+checker enforces these dependencies without special compatibility exceptions.
+
+`training.planning` stays alongside `training.adapters`: planners choose pipeline
+partitions, bucket ownership and storage layouts, while adapters translate model
+and kernel interfaces into training invocations. Bucket planning exposes one
+`plan_bucket_layout` entry point; private functions in the same file handle
+packing, owner assignment and storage layout. PP and VPP share profile accounting
+but retain their distinct schedule and memory models.
 
 Generic certification belongs in `compiler.validation`: it inspects dependency
 metadata, merges matching communication endpoints and checks the complete graph.
@@ -313,68 +309,18 @@ imports and composition, not numerical validation. Constructing tensor stores
 or a PyTorch backend still requires an existing PyTorch environment; see
 [validation](validation.md) for the recorded checks.
 
-## Moving training APIs to their owners
+## Public API owners
 
-Existing TierWeave paths below remain lazy aliases to the same canonical
-objects. Use the new paths in new code. Generic `WeightView`, `ParameterRegion`,
-`StorageArena`, `PipelineLayout` and graph/communication contracts live in
-`core`; shared precision atoms remain in `core.precision`.
+Use `training` for training contracts, configuration and the engine,
+`training.adapters` for module adaptation, `training.planning` for placement,
+and `training.optimizers` for optimizer algorithms. For example, optimizer
+state initialization is `get_optimizer(config).initial_state(master, config)`.
 
-| Historical TierWeave path | Canonical owner |
-| --- | --- |
-| `core.Block`, `BlockCommunication`, `BlockPlan`, `ForwardState`, `GradientSink`, `Invocation` | `training.block_contracts`; public exports in `training` |
-| `core.ParameterPlacement` | `training.parameter_contracts`; public export in `training` |
-| `core.OptimizerStateSpec`, `OptimizerPhaseSpec`, `OptimizerPlan` | `training.optimizer_contracts`; public exports in `training` |
-| `core.PipelineScheduleView`, `VirtualPipelineScheduleView`, `ScheduledOperation` | `training.schedule_contracts`; public exports in `training` |
-| `core.normalize_stage_costs` | `training.schedule_contracts.normalize_stage_costs` |
-| Training layout types under `core.layout` | `training.layout`; public exports in `training` |
-| Training policy/profile/parameter precision under `core.precision` | `training.precision_contracts`; public types in `training` |
-| `modeling.FunctionalBlock`, `ForwardRecord`, and `modeling.functional` | `training.adapters` and `training.adapters.functional` |
-| Planner APIs under `planning` and its leaf modules | `training.planning` and corresponding leaf modules |
-
-The compatibility facades do not create an inference implementation or make a
-training block a forward-only protocol. Numerical kernels, update acceptance,
-loss normalization and schedule construction retain their existing behavior.
-
-## Migrating former imports
-
-The Python namespace and distribution name are now `tierweave`. Update
-existing `train_runtime` imports to the corresponding TierWeave package;
-there are no compatibility aliases for the former namespace. Repository
-and checkout directory names do not change as part of this rename.
-
-The flat implementation modules are replaced by the packages below. Use the
-owning subpackage API rather than relying on incidental imports in another
-module. Tests that inspect private implementation symbols may use leaf modules.
-
-| Former import | New public import |
-| --- | --- |
-| `train_runtime.TrainingEngine`, `EngineConfig`, `PipelineConfig`, `Microbatch` | `tierweave.training` |
-| `train_runtime.Invocation` or `train_runtime.engine.Invocation` | `tierweave.training.Invocation` |
-| `train_runtime.ParameterPlacement` or `train_runtime.joint_schedule.ParameterPlacement` | `tierweave.training.ParameterPlacement` |
-| `train_runtime.TensorSpec` or `train_runtime.pipeline.TensorSpec` | `tierweave.core.TensorSpec` |
-| Graph types from `train_runtime.core` | `tierweave.core`; implementation is now `core.graph` |
-| `train_runtime.executor.Executor`, `ThreadBackend`, `ExecutionResult` | `tierweave.runtime` |
-| `train_runtime.torch_backend.TorchBackend` | `tierweave.runtime.TorchBackend` |
-| `train_runtime.communication.ParallelMesh`, `GroupSpec`, `CommunicationCall`, `P2PTransfer`, `validate_manifests` | `tierweave.core` |
-| `train_runtime.communication.ProcessGroups`, `Communicator` | `tierweave.runtime` |
-| `train_runtime.state.ParameterSpec`, `ParameterStore` | `tierweave.training` |
-| `train_runtime.state.Residency`, `WeightLease`, `PinnedPool`, `HostBatch` | `tierweave.runtime` |
-| `train_runtime.blocks.FunctionalBlock`, `ForwardRecord` | `tierweave.training.adapters` |
-| `train_runtime.optim.OptimizerConfig` | `tierweave.training.OptimizerConfig` |
-| `train_runtime.engine` training APIs | `tierweave.training` |
-| `train_runtime.pipeline` builders, plans and stage protocols | `tierweave.training` |
-| `train_runtime.updates.UpdateGraphBuilder`, `UpdateGraphPlan` | `tierweave.training` |
-| `train_runtime.joint_schedule` joint plan and planning function | `tierweave.training` |
-| `train_runtime.joint_schedule` rank descriptions and graph validators | `tierweave.compiler` |
-| Placement and owner APIs from `train_runtime.planning` | `tierweave.training.planning`; pass `schedule_factory` to partition/search |
-| `train_runtime.planning.make_1f1b_schedule`, `Phase`, pipeline schedule types | `tierweave.training` |
-| Database APIs from `train_runtime.profiling` | `tierweave.profiling`; implementation is now `profiling.database` |
-| `train_runtime.simulation.simulate`, `Simulation`, `SimulatedSpan` | `tierweave.profiling` |
-
-Specialized implementation helpers remain in leaf modules, for example
-`training.lowering.FunctionalStageLowerer` and `training.optim.update_direction`.
-The migration does not create compatibility shims at the old flat paths.
+Generic `WeightView`, `ParameterRegion`, `StorageArena`, `PipelineLayout` and
+graph/communication contracts live in `core`; shared precision atoms remain in
+`core.precision`. Component placement uses `OffloadPolicy`; gradient precision
+uses `PrecisionPolicy`. Apply both through `apply_block_config` before planning
+or allocating storage.
 
 ## Static architecture validation
 
@@ -386,9 +332,8 @@ python3 scripts/check_structure.py
 
 It parses and compiles source without executing it, resolves internal modules
 and names, checks exports and dependency cycles, enforces the layer table and
-detects eager PyTorch imports and undefined global references. It validates
-declared lazy compatibility targets and prevents implementation code from
-depending on those historical facades. It also checks source/text whitespace.
+detects eager PyTorch imports and undefined global references. It also checks
+source/text whitespace.
 The checker itself imports or runs no framework module, test, example or
 training action. Runtime and numerical validation need the appropriate
 provisioned environment as described in [validation](validation.md).

@@ -3,8 +3,9 @@ import importlib.util
 import unittest
 from unittest.mock import patch
 
-from tierweave.core import GroupSpec, ParameterLayoutSpec, TaskContext
-from tierweave.planning import plan_bucket_layout
+from tierweave.core import GroupSpec, TaskContext
+from tierweave.training.layout import ParameterLayoutSpec
+from tierweave.training.planning.buckets import plan_bucket_layout
 from tierweave.runtime import Residency
 from tierweave.training import OptimizerConfig, ParameterSpec, ParameterStore
 
@@ -53,7 +54,7 @@ class ComponentStateTests(unittest.TestCase):
                 grad_storage_dtype=storage,
             )
             layout = plan_bucket_layout((declaration,), (GroupSpec("replicas", "dense_dp", (0,)),),
-                                        rank_stages={0: 0}, rank_hosts={0: 0})
+                                        rank_stages={0: 0}, rank_hosts={0: 0}, bucket_target_bytes=16)
             store = ParameterStore.from_plan(layout, {"weight": spec}, {"weight": self.initial},
                                              device=device, max_pinned_bytes=65536)
         else:

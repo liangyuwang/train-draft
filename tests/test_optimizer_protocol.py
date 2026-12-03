@@ -8,10 +8,10 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from tierweave.core import OptimizerPhaseSpec, OptimizerPlan, OptimizerStateSpec
-from tierweave.training.optim import (
+from tierweave.training.optimizer_contracts import OptimizerPhaseSpec, OptimizerPlan, OptimizerStateSpec
+from tierweave.training.optimizers import (
     AdamWOptimizer, MuonOptimizer, Optimizer, OptimizerConfig, get_optimizer,
-    initial_state, prepare_muon, finish_muon, register_optimizer, update_direction,
+    register_optimizer,
 )
 
 
@@ -133,20 +133,18 @@ class OptimizerProtocolTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "same-shape FP32"):
             Factored().plan((2, 3), OptimizerConfig(kind=Factored.kind))
 
-    def test_registration_cannot_replace_algorithm_and_old_pickle_name_resolves(self):
+    def test_registration_cannot_replace_algorithm_or_select_unknown_kind(self):
         with self.assertRaisesRegex(ValueError, "already registered"):
             register_optimizer(AdamWOptimizer())
         with self.assertRaises(ValueError):
             OptimizerConfig(kind="unknown.protocol.algorithm")
-        old_global = b"ctierweave.training.optim\nOptimizerConfig\n."
-        self.assertIs(pickle.loads(old_global), OptimizerConfig)
 
     def test_custom_algorithm_full_and_split_dispatch_have_identical_state(self):
         config = OptimizerConfig(kind="test.protocol.composed")
         algorithm = get_optimizer(config)
         grad, old_state = _ScalarTensor(2), {"history": _ScalarTensor(5)}
         with patch.dict("sys.modules", {"torch": SimpleNamespace(no_grad=nullcontext)}):
-            full, full_state = update_direction(grad, old_state, config, 4)
+            full, full_state = get_optimizer(config).update_direction(grad, old_state, config, 4)
             prepared, split_state = algorithm.prepare(grad, old_state, config, 4)
             split = algorithm.finish(prepared, config, 4)
         self.assertEqual(full.value, 21)
@@ -203,7 +201,7 @@ class OptimizerPhaseNumericalTests(unittest.TestCase):
         first = state["first_moment"] * .8 + gradient * .2
         second = state["second_moment"] * .95 + gradient.square() * .05
         expected = (first / (1 - .8 ** 3)) / ((second / (1 - .95 ** 3)).sqrt() + config.eps)
-        actual, changed = update_direction(gradient, state, config, 3)
+        actual, changed = get_optimizer(config).update_direction(gradient, state, config, 3)
         torch.testing.assert_close(actual, expected)
         torch.testing.assert_close(changed["first_moment"], first)
         torch.testing.assert_close(changed["second_moment"], second)
@@ -213,7 +211,7 @@ class OptimizerPhaseNumericalTests(unittest.TestCase):
         get_optimizer(config).apply_master_(master, actual, config)
         torch.testing.assert_close(master, torch.ones_like(gradient) * (1 - .03 * .2) - expected * .03)
 
-    def test_muon_phase_composition_matches_original_math_and_split_wrappers(self):
+    def test_muon_phase_composition_matches_original_math_and_split_execution(self):
         import torch
         for shape in ((5, 3), (3, 5), (2, 5, 3)):
             for dtype in ("float32", "bfloat16"):
@@ -234,12 +232,13 @@ class OptimizerPhaseNumericalTests(unittest.TestCase):
                             expected = 3.4445 * expected + (-4.775 * gram + 2.0315 * (gram @ gram)) @ expected
                         expected = expected.transpose(-2, -1) if transpose else expected
                         expected = expected.float() * math.sqrt(max(1., shape[-2] / shape[-1]))
-                        actual, new_state = update_direction(gradient, {"momentum": state}, config, 1)
-                        prepared, split_state = prepare_muon(gradient, state, config)
+                        actual, new_state = get_optimizer(config).update_direction(gradient, {"momentum": state}, config, 1)
+                        algorithm = get_optimizer(config)
+                        prepared, split_state = algorithm.prepare(gradient, {"momentum": state}, config, 1)
                         torch.testing.assert_close(actual, expected)
-                        torch.testing.assert_close(actual, finish_muon(prepared, config))
+                        torch.testing.assert_close(actual, algorithm.finish(prepared, config, 1))
                         torch.testing.assert_close(new_state["momentum"], expected_state)
-                        torch.testing.assert_close(split_state, expected_state)
+                        torch.testing.assert_close(split_state["momentum"], expected_state)
 
     def test_preallocated_state_initialization_uses_algorithm_hook(self):
         import torch

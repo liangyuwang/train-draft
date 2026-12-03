@@ -11,8 +11,6 @@ from dataclasses import dataclass
 
 from .communication import ParallelLayout, ParallelTopology, as_parallel_topology
 
-from ._compat import resolve as _resolve
-
 
 PipelineChunks = tuple[tuple[tuple[str, ...], ...], ...]
 
@@ -143,17 +141,8 @@ class PipelineLayout:
         return canonical
 
 
-__compat_exports__ = {
-    'normalize_stage_costs': ('tierweave.training.schedule_contracts', 'normalize_stage_costs'),
-}
-
 __all__ = (
     'PipelineChunks',
     'PipelineLayout',
     'normalize_pipeline_chunks',
-    'normalize_stage_costs',
 )
-
-
-def __getattr__(name: str):
-    return _resolve(name, __compat_exports__)

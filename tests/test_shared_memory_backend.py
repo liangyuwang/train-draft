@@ -5,8 +5,9 @@ from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from tierweave.core import GroupSpec, MemoryDomain, ParameterLayoutSpec, ResourceTopology, TopologyLink
-from tierweave.planning import plan_bucket_layout
+from tierweave.core import GroupSpec, MemoryDomain, ResourceTopology, TopologyLink
+from tierweave.training.layout import ParameterLayoutSpec
+from tierweave.training.planning.buckets import plan_bucket_layout
 from tierweave.runtime import PosixSharedMemoryBackend, Residency
 from tierweave.runtime.host_memory import HostArena
 from tierweave.training import ParameterSpec, ParameterStore

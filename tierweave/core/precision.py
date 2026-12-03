@@ -12,7 +12,6 @@ import re
 from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
-from ._compat import resolve as _resolve
 
 DEFAULT_WEIGHT_DTYPE = "bfloat16"
 
@@ -164,38 +163,9 @@ class AdapterPhasePrecision(_PrecisionMetadata):
                 "communication": [item.to_dict() for item in self.communication]}
 
 
-__compat_exports__ = {
-    'DEFAULT_GRAD_STORAGE_DTYPE': ('tierweave.training.precision_contracts', 'DEFAULT_GRAD_STORAGE_DTYPE'),
-    'DEFAULT_MUON_ORTHOGONAL_DTYPE': ('tierweave.training.precision_contracts', 'DEFAULT_MUON_ORTHOGONAL_DTYPE'),
-    'MASTER_WEIGHT_DTYPE': ('tierweave.training.precision_contracts', 'MASTER_WEIGHT_DTYPE'),
-    'OPTIMIZER_STATE_DTYPE': ('tierweave.training.precision_contracts', 'OPTIMIZER_STATE_DTYPE'),
-    'GRADIENT_ADD_DTYPE': ('tierweave.training.precision_contracts', 'GRADIENT_ADD_DTYPE'),
-    'OPTIMIZER_ELEMENTWISE_DTYPE': ('tierweave.training.precision_contracts', 'OPTIMIZER_ELEMENTWISE_DTYPE'),
-    'GLOBAL_NORM_DTYPE': ('tierweave.training.precision_contracts', 'GLOBAL_NORM_DTYPE'),
-    'PrecisionPolicy': ('tierweave.training.precision_contracts', 'PrecisionPolicy'),
-    'ParameterPrecision': ('tierweave.training.precision_contracts', 'ParameterPrecision'),
-    'AdapterPrecisionProfile': ('tierweave.training.precision_contracts', 'AdapterPrecisionProfile'),
-    'ResolvedBlockPrecision': ('tierweave.training.precision_contracts', 'ResolvedBlockPrecision'),
-}
-
 __all__ = (
     'DEFAULT_WEIGHT_DTYPE',
     'AdapterComputePrecision',
     'AdapterCommunicationPrecision',
     'AdapterPhasePrecision',
-    'DEFAULT_GRAD_STORAGE_DTYPE',
-    'DEFAULT_MUON_ORTHOGONAL_DTYPE',
-    'MASTER_WEIGHT_DTYPE',
-    'OPTIMIZER_STATE_DTYPE',
-    'GRADIENT_ADD_DTYPE',
-    'OPTIMIZER_ELEMENTWISE_DTYPE',
-    'GLOBAL_NORM_DTYPE',
-    'PrecisionPolicy',
-    'ParameterPrecision',
-    'AdapterPrecisionProfile',
-    'ResolvedBlockPrecision',
 )
-
-
-def __getattr__(name: str):
-    return _resolve(name, __compat_exports__)

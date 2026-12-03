@@ -57,12 +57,11 @@ tierweave/
   training/           Training contracts, state, engine, offload and 1F1B/PP
     adapters/         Functional/recomputing PyTorch adapter and GPT partitioning
     planning/         Training placement, bucket ownership and storage planning
-  planning/           Lazy compatibility imports for training.planning
   profiling/          Measured-cost database and resource simulation
 examples/             Planning, single-device, DP, PP and integrated offload examples
 tests/                Dependency, storage, planning and optional numerical tests
 scripts/check_structure.py  Standard-library-only static architecture checks
-docs/                 Contracts, migration guidance and validation boundaries
+docs/                 Contracts, package ownership and validation boundaries
 ```
 
 Shared execution mechanisms live in `runtime`; training policy stays in
@@ -75,10 +74,9 @@ the runtime does not require gradients, master weights or optimizer state.
 Generic graph certification lives in `compiler`; 1F1B scheduling and PP/update
 ordering remain training-specific.
 
-Importing the shared packages or `modeling` does not load `training`. Historical
-training exports under `core`, `modeling` and `planning` resolve lazily when
-explicitly requested. New code should use their owning training APIs. This
-package includes a small reference GPT; inference engines and RL are not implemented.
+Importing the shared packages or `modeling` does not load `training`. Training
+contracts, adapters and planners are imported directly from their owning
+training packages; old import paths are not retained. This package includes a small reference GPT; inference engines and RL are not implemented.
 The [future inference and KV cache agreement](docs/inference_design.md) records
 model reuse, explicit cache access, cross-layer sharing and ownership boundaries.
 
@@ -112,8 +110,7 @@ from tierweave.training.adapters import FunctionalBlock
 ```
 
 The top-level `tierweave` package exposes only the small graph API. See
-[package structure and import migration](docs/package_structure.md) for module
-ownership, dependencies and replacements for the former flat imports.
+[package structure](docs/package_structure.md) for module ownership and dependencies.
 
 ## Reference GPT
 

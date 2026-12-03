@@ -39,20 +39,20 @@ overlap and consume more memory; they do not guarantee throughput.
 
 ### Per-block offload controls
 
-New code can use `BlockConfig(offload=..., precision=PrecisionPolicy(...))` and
+Use `BlockConfig(offload=..., precision=PrecisionPolicy(...))` and
 `apply_block_config` to resolve placement and precision together. Each block
 then carries its effective `ResolvedBlockPrecision`; adapter computation and
 communication have explicit versioned declarations. See
 [block precision](precision.md) for this API and the fixed global FP32 norm
-policy. The offload-only APIs below remain compatibility entry points.
+policy.
 
 The same configuration machinery exposes init-time placement through
-`get_offload_registry()`. Booleans select component CPU placement and a typed
-selector chooses device gradient storage precision. `OffloadPolicy` uses these
-registered defaults and constraints directly.
+`get_offload_registry()`. Its four booleans select component CPU placement.
+`OffloadPolicy` uses these registered defaults and constraints directly;
+`get_precision_registry()` separately describes gradient storage precision.
 
 ```python
-from tierweave.training import OffloadPolicy, get_offload_registry
+from tierweave.training import BlockConfig, OffloadPolicy, get_offload_registry
 
 offload = get_offload_registry()  # frozen, scalar view of one block's list
 effects = offload.get("offload.grad").to_dict()["effects"]
@@ -62,26 +62,25 @@ if candidate.valid:
         name.removeprefix("offload."): value
         for name, value in candidate.resolved.items()
     })
-    # Supply {"block0": policy} to apply_block_offload before layout planning.
+    config = BlockConfig(offload=policy)
+    # Supply {"block0": config} to apply_block_config before layout planning.
 ```
 
 | Option | Default | Current placement choices | Numerical effect declaration |
 | --- | --- | --- | --- |
 | `offload.master_weight` | `true` | CPU or device owner-only FP32 authority | CPU/device arithmetic can change rounding |
-| `offload.master_grad` | `null` | Optional compatibility alias, resolved to `grad` | No independent arithmetic or storage choice |
 | `offload.weight` | `false` | Resident or streamed | Conditional: no arithmetic/dtype change when versions and kernels match |
 | `offload.grad` | `false` | Device accumulation, or D2H into CPU FP32 accumulation | Changes accumulation/reduction grouping and backend |
 | `offload.optim_state` | `true` | CPU or device owner-only FP32 state | CPU/device arithmetic can change rounding |
-| `offload.grad_storage_dtype` | `"float32"` | `"float32"` or device-only `"bfloat16"` | BF16 rounds after every FP32 addition |
 
 All controls have block scope and require coordinated store recreation and
 engine rebuilding when changed. Shared-parameter uses must agree on placements
 and gradient precision. `weight` still requires CPU `master_weight`; master
 weights and optimizer state otherwise select their location independently.
-`grad` alone requests CPU FP32 accumulation. The old paired `grad`/`master_grad`
-list is accepted, while a master-grad-only selection or a contradictory alias
-raises `ValueError`. An omitted/null alias resolves to the selected `grad` value.
-An empty list selects device authority and device FP32 gradients; CPU
+`grad` alone requests CPU FP32 accumulation. An empty offload list selects
+device authority and device gradient accumulation; precision is inherited from
+existing metadata or explicitly selected through `PrecisionPolicy`. The default
+parameter specifications use FP32 gradients; CPU
 compute-weight mirrors may still exist for publication/checkpoints in this
 implementation. See the complete forms in [CPU offload](cpu_offload.md).
 
@@ -97,8 +96,8 @@ Valid CPU gradient offload returns an `offload_rounding_difference`
 warning in `ValidationResult.warnings` and its JSON `issues`; it remains valid.
 Constructing the equivalent `OffloadPolicy` or component list also emits a
 standard Python `RuntimeWarning`, subject to the caller's warning filters.
-CPU-gradient BF16 storage, obsolete alias combinations and missing-master
-dependencies remain errors. Device-gradient and weight-only policies do not
+Missing-master dependencies remain errors; joint block configuration rejects
+CPU-gradient BF16 storage. Device-gradient and weight-only policies do not
 emit the CPU-rounding warning.
 
 The numerical declarations do not rank CPU versus GPU accuracy or promise final
@@ -108,9 +107,10 @@ Different association or backend arithmetic can change rounding
 without establishing that either result is more accurate. Reproducibility is
 recorded as unknown.
 
-Selecting `offload.grad_storage_dtype="bfloat16"` with `offload.grad=false`
-reports a nonfatal `bf16_gradient_accumulation` issue. Constructing that typed
-policy emits a `RuntimeWarning` at configuration time, not every step. The
+Selecting `precision.grad_storage_dtype="bfloat16"` in the precision registry
+reports a nonfatal `bf16_gradient_accumulation` issue. Applying a block config
+with that precision and device gradients emits a `RuntimeWarning` at
+configuration time, not every step. The
 persistent-store setup paths also warn once per store when direct specifications
 select BF16, including the affected keys. The
 persistent sum is BF16: each addition computes in FP32 and rounds back to BF16,

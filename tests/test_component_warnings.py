@@ -3,8 +3,9 @@ import importlib.util
 import unittest
 import warnings
 
-from tierweave.core import GroupSpec, ParameterLayoutSpec
-from tierweave.planning import plan_bucket_layout
+from tierweave.core import GroupSpec
+from tierweave.training.layout import ParameterLayoutSpec
+from tierweave.training.planning.buckets import plan_bucket_layout
 from tierweave.training import ParameterSpec, ParameterStore
 
 
@@ -47,7 +48,7 @@ class StoreGradientWarningTests(unittest.TestCase):
         parameters = tuple(ParameterLayoutSpec(key, (2, 2), 0, "replicas", grad_storage_dtype="bfloat16")
                            for key in ("a", "b"))
         plan = plan_bucket_layout(parameters, (GroupSpec("replicas", "dense_dp", (0,)),),
-                                  rank_stages={0: 0})
+                                  rank_stages={0: 0}, bucket_target_bytes=16)
         specs = {key: ParameterSpec(key, grad_storage_dtype="bfloat16") for key in ("a", "b")}
         with warnings.catch_warnings(record=True) as emitted:
             warnings.simplefilter("always")

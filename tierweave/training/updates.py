@@ -19,7 +19,7 @@ from .layout import BucketLayout, ParameterRegion
 from .state import ParameterStore
 from .step_bindings import require_step_bindings
 from .norms import accepted_coefficient, finite_statistics, merge_statistics, squared_norm_statistics
-from .optim import get_optimizer
+from .optimizers import get_optimizer
 
 
 class UpdateConfig(Protocol):

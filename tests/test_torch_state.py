@@ -58,7 +58,7 @@ class ParameterStoreTests(unittest.TestCase):
         store.commit_publication(host)
 
     def test_streaming_recompute_matches_autograd(self):
-        from tierweave.modeling import FunctionalBlock
+        from tierweave.training.adapters.functional import FunctionalBlock
 
         torch = self.torch
         torch.manual_seed(14)
@@ -82,7 +82,7 @@ class ParameterStoreTests(unittest.TestCase):
         self.assertEqual(store.pool.used_bytes, 0)
 
     def test_shared_parameter_accumulates_multiple_invocations(self):
-        from tierweave.modeling import FunctionalBlock
+        from tierweave.training.adapters.functional import FunctionalBlock
 
         torch = self.torch
         module = torch.nn.Linear(2, 2, bias=False)
@@ -102,7 +102,7 @@ class ParameterStoreTests(unittest.TestCase):
         torch.testing.assert_close(store.gradient("weight"), module.weight.grad)
 
     def test_dropout_replay_preserves_rng(self):
-        from tierweave.modeling import FunctionalBlock
+        from tierweave.training.adapters.functional import FunctionalBlock
 
         torch = self.torch
         module = torch.nn.Sequential(torch.nn.Linear(2, 2, bias=False), torch.nn.Dropout(0.5))
@@ -173,30 +173,31 @@ class ParameterStoreTests(unittest.TestCase):
         store.apply_update(host, commit=False)
 
     def test_muon_preserves_inputs_and_independent_matrix_units(self):
-        from tierweave.training.optim import initial_state, update_direction
+        from tierweave.training.optimizers import get_optimizer
 
         torch = self.torch
         config = OptimizerConfig(kind="muon")
+        algorithm = get_optimizer(config)
         gradient = torch.randn(3, 4, 2)
         original = gradient.clone()
-        state = initial_state(gradient, config)
-        batched, _ = update_direction(gradient, state, config, 1)
+        state = algorithm.initial_state(gradient, config)
+        batched, _ = algorithm.update_direction(gradient, state, config, 1)
         singles = torch.stack([
-            update_direction(g, initial_state(g, config), config, 1)[0] for g in gradient
+            algorithm.update_direction(g, algorithm.initial_state(g, config), config, 1)[0] for g in gradient
         ])
         torch.testing.assert_close(batched, singles)
         torch.testing.assert_close(gradient, original)
         self.assertEqual(torch.count_nonzero(state["momentum"]).item(), 0)
 
     def test_buffered_module_requires_explicit_adapter(self):
-        from tierweave.modeling import FunctionalBlock
+        from tierweave.training.adapters.functional import FunctionalBlock
 
         module = self.torch.nn.BatchNorm1d(2)
         with self.assertRaises(ValueError):
             FunctionalBlock(module, {"weight": "weight", "bias": "bias"})
 
     def test_unused_differentiable_input_returns_zero_upstream_gradient(self):
-        from tierweave.modeling import FunctionalBlock
+        from tierweave.training.adapters.functional import FunctionalBlock
 
         torch = self.torch
 
@@ -218,19 +219,20 @@ class ParameterStoreTests(unittest.TestCase):
         store.release_weights(lease)
 
     def test_muon_normalization_handles_large_small_and_zero_finite_gradients(self):
-        from tierweave.training.optim import initial_state, update_direction
+        from tierweave.training.optimizers import get_optimizer
 
         torch = self.torch
         config = OptimizerConfig(kind="muon")
+        algorithm = get_optimizer(config)
         base = torch.tensor([[1., 0.5], [-0.25, 0.75], [0.1, -0.2]])
-        reference, _ = update_direction(base, initial_state(base, config), config, 1)
+        reference, _ = algorithm.update_direction(base, algorithm.initial_state(base, config), config, 1)
         for scale in (1e30, 1e-30):
             gradient = base * scale
-            direction, _ = update_direction(gradient, initial_state(gradient, config), config, 1)
+            direction, _ = algorithm.update_direction(gradient, algorithm.initial_state(gradient, config), config, 1)
             self.assertTrue(torch.isfinite(direction).all().item())
             torch.testing.assert_close(direction, reference, rtol=1e-4, atol=1e-5)
         zero = torch.zeros_like(base)
-        direction, _ = update_direction(zero, initial_state(zero, config), config, 1)
+        direction, _ = algorithm.update_direction(zero, algorithm.initial_state(zero, config), config, 1)
         self.assertTrue(torch.equal(direction, zero))
 
 

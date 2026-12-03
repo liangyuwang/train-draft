@@ -3,7 +3,18 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from tierweave.core import CommunicationCall, GroupSpec, Lane, MemoryDomain, ParallelMesh, ParameterPlacement, ResourceTopology, Task, TaskGraph, TopologyLink
+from tierweave.core import (
+    CommunicationCall,
+    GroupSpec,
+    Lane,
+    MemoryDomain,
+    ParallelMesh,
+    ResourceTopology,
+    Task,
+    TaskGraph,
+    TopologyLink,
+)
+from tierweave.training.parameter_contracts import ParameterPlacement
 from tierweave.core.fused import FusedOpContract, SchedulingPolicy
 from tierweave.training import EngineConfig, InvocationDescription, ParameterDescription, RankDescription, TrainingDescription, compile_training_preview
 from tierweave.training.topology import _ResourceIndex, bind_topology_resources

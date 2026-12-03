@@ -4,7 +4,9 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from tierweave.core import BucketLayout, Invocation, ParameterRegion
+from tierweave.training.layout import BucketLayout
+from tierweave.training.block_contracts import Invocation
+from tierweave.core import ParameterRegion
 from tierweave.runtime import ExecutionResult, Residency
 from tierweave.training import EngineConfig, Microbatch, ParameterSpec, TrainingEngine
 from tierweave.training.buffers import buffer_slot_bytes, buffer_slot_layouts

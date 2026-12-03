@@ -7,11 +7,11 @@ import unittest
 from unittest.mock import patch
 
 from tierweave.compiler import describe_rank_graph, validate_joint_graphs
-from tierweave.core import (
-    BlockCommunication, FusedOpContract, Invocation, ParallelMesh, ParameterLayoutSpec,
-    ParameterPlacement, PipelineLayout, SchedulingPolicy, TensorSpec,
-)
-from tierweave.planning import plan_bucket_layout
+from tierweave.training.block_contracts import BlockCommunication, Invocation
+from tierweave.core import FusedOpContract, ParallelMesh, PipelineLayout, SchedulingPolicy, TensorSpec
+from tierweave.training.layout import ParameterLayoutSpec
+from tierweave.training.parameter_contracts import ParameterPlacement
+from tierweave.training.planning.buckets import plan_bucket_layout
 from tierweave.runtime import Communicator, ProcessGroups, Residency
 from tierweave.training import (
     EngineConfig, InvocationDescription, Microbatch, OptimizerConfig, ParameterDescription,

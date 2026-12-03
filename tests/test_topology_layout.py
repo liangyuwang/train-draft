@@ -2,9 +2,11 @@
 from dataclasses import replace
 import unittest
 
-from tierweave.core import BucketHierarchy, GroupSpec, ParameterLayoutSpec
+from tierweave.training.layout import BucketHierarchy, ParameterLayoutSpec
+from tierweave.core import GroupSpec
 from tierweave.core.topology import MemoryDomain, ResourceTopology, TopologyLink
-from tierweave.planning import InfeasiblePlacementError, plan_bucket_layout
+from tierweave.training.planning.profiles import InfeasiblePlacementError
+from tierweave.training.planning.buckets import plan_bucket_layout
 
 
 def parameter(key="weight", *, group="replicas", owner=None, gradient="cpu"):

@@ -23,7 +23,7 @@ from .state import (
     ParameterSpec,
     ParameterStore,
 )
-from .optim import (
+from .optimizers import (
     Optimizer,
     AdamWOptimizer,
     MuonOptimizer,
@@ -53,7 +53,7 @@ from .joint_schedule import (
     plan_joint_communication,
 )
 from .options import get_offload_registry, get_training_registry
-from .offload import OffloadPolicy, apply_block_offload, resolve_block_offload
+from .offload import OffloadPolicy
 from .precision import BlockConfig, AppliedBlockConfig, PrecisionPolicy, apply_block_config, get_precision_registry
 from .capabilities import get_training_capabilities
 from .preview import (
@@ -127,8 +127,6 @@ __all__ = [
     "get_training_registry",
     "get_offload_registry",
     "OffloadPolicy",
-    "apply_block_offload",
-    "resolve_block_offload",
     "BlockConfig",
     "AppliedBlockConfig",
     "PrecisionPolicy",

@@ -5,8 +5,10 @@ import itertools
 import unittest
 from unittest.mock import patch
 
-from tierweave.core import ParameterLayoutSpec, ParameterPlacement, ParallelMesh, TensorSpec
-from tierweave.planning import plan_bucket_layout
+from tierweave.training.layout import ParameterLayoutSpec
+from tierweave.training.parameter_contracts import ParameterPlacement
+from tierweave.core import ParallelMesh, TensorSpec
+from tierweave.training.planning.buckets import plan_bucket_layout
 from tierweave.training import (
     EngineConfig, InvocationDescription, OptimizerConfig, ParameterDescription, RankDescription,
     TrainingDescription, compile_training_preview,

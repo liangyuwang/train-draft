@@ -6,7 +6,8 @@ import unittest
 from unittest.mock import Mock, patch
 import weakref
 
-from tierweave.core import Invocation, TaskContext
+from tierweave.training.block_contracts import Invocation
+from tierweave.core import TaskContext
 from tierweave.runtime import ExecutionResult, Residency
 from tierweave.training import EngineConfig, Microbatch, ParameterSpec, TrainingEngine
 

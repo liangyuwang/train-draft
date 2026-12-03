@@ -3,10 +3,9 @@ from dataclasses import replace
 from types import SimpleNamespace
 import unittest
 
-from tierweave.core import (
-    BlockCommunication, BlockPlan, FusedOpContract, GroupSpec, Invocation,
-    ParallelMesh, ParameterPlacement, TensorSpec, validate_manifests,
-)
+from tierweave.training.block_contracts import BlockCommunication, BlockPlan, Invocation
+from tierweave.core import FusedOpContract, GroupSpec, ParallelMesh, TensorSpec, validate_manifests
+from tierweave.training.parameter_contracts import ParameterPlacement
 from tierweave.training import PipelineGraphBuilder, StageCallbacks, plan_joint_communication
 from tierweave.training.joint_schedule import normalize_block_plans
 
