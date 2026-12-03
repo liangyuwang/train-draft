@@ -32,12 +32,15 @@ All implementations keep complete QKV/projection parameters. Callers partition
 CP inputs; local FA wrappers do not provide CP. No entry accepts historical KV
 or implements incremental decode. Dependencies load only at construction;
 exact versions, dtypes and shape limits are in each register_component record.
+Every factory declares QKV/projection weights and optional biases as direct
+contiguous parameters; the TE attention core must remain parameter-free.
 """
 from __future__ import annotations
 
 from typing import Any
 
 from ...config import GPTConfig
+from .....core.parameter_layout import declare_parameter_layout
 from .....core.communication import GroupSpec
 from ..contracts import ComponentCommunication
 from ..precision_recipes import _channel, _matching_contracts
@@ -86,9 +89,10 @@ def _attention(config: GPTConfig, *, sdpa: bool) -> Any:
     dependencies=("torch",), devices=("cpu", "cuda"),
     constraints=("Full sequences; no KV cache or incremental decode",),
     parameter_schema="attention.qkv_projection.v1",
+    parameter_layout_kind="direct", parameter_layout_recipe="attention.qkv_projection.direct.v1",
 )
 def sdpa_attention(config: GPTConfig) -> Any:
-    return _attention(config, sdpa=True)
+    return declare_parameter_layout(_attention(config, sdpa=True), "attention.qkv_projection.direct.v1")
 
 
 @register_component(
@@ -103,10 +107,11 @@ def sdpa_attention(config: GPTConfig) -> Any:
     dependencies=("torch",), devices=("cpu", "cuda"),
     constraints=("Full sequences; no KV cache or incremental decode",),
     parameter_schema="attention.qkv_projection.v1",
+    parameter_layout_kind="direct", parameter_layout_recipe="attention.qkv_projection.direct.v1",
 )
 def eager_attention(config: GPTConfig) -> Any:
     """Explicit causal attention with the same parameter schema as SDPA."""
-    return _attention(config, sdpa=False)
+    return declare_parameter_layout(_attention(config, sdpa=False), "attention.qkv_projection.direct.v1")
 
 
 def _check_flash_attention_input(name: str, hidden: Any, module: Any, config: GPTConfig) -> None:
@@ -147,6 +152,7 @@ def _check_flash_attention_tensor(qkv: Any) -> None:
                  "Local Tensor parameters and full sequences; no CP or KV cache",
                  "First-order autograd; one backward per forward"),
     parameter_schema="attention.qkv_projection.v1",
+    parameter_layout_kind="direct", parameter_layout_recipe="attention.qkv_projection.direct.v1",
 )
 def flash_attention(config: GPTConfig) -> Any:
     """FlashAttention-2 training with the dense QKV/projection weight schema.
@@ -189,7 +195,7 @@ def flash_attention(config: GPTConfig) -> Any:
             )
             return self.projection(value.reshape(batch, length, width))
 
-    return FlashAttention()
+    return declare_parameter_layout(FlashAttention(), "attention.qkv_projection.direct.v1")
 
 
 @register_component(
@@ -211,6 +217,7 @@ def flash_attention(config: GPTConfig) -> Any:
     constraints=("Explicit GroupSpec and native process_group required", "Equal contiguous sequence shards; dropout=0",
                  "All-gather KV reference; no KV cache or incremental decode"),
     parameter_schema="attention.qkv_projection.v1",
+    parameter_layout_kind="direct", parameter_layout_recipe="attention.qkv_projection.direct.v1",
 )
 def build_context_parallel_attention(config: GPTConfig, group: GroupSpec, process_group: Any) -> Any:
     """Map local [batch, sequence, hidden] shards to equally sharded outputs.
@@ -300,7 +307,7 @@ def build_context_parallel_attention(config: GPTConfig, group: GroupSpec, proces
             attended = F.scaled_dot_product_attention(q, keys, values, attn_mask=visible, dropout_p=0.0)
             return self.projection(attended.transpose(1, 2).reshape(batch, length, width))
 
-    return ContextParallelAttention()
+    return declare_parameter_layout(ContextParallelAttention(), "attention.qkv_projection.direct.v1")
 
 
 def _check_flash_attention4_tensor(qkv: Any) -> None:
@@ -330,6 +337,7 @@ def _check_flash_attention4_tensor(qkv: Any) -> None:
                  "Local Tensor parameters and full sequences; no CP or KV cache",
                  "First-order autograd; one backward per forward"),
     parameter_schema="attention.qkv_projection.v1",
+    parameter_layout_kind="direct", parameter_layout_recipe="attention.qkv_projection.direct.v1",
 )
 def flash_attention4(config: GPTConfig) -> Any:
     """Use the public CuTe autograd API with unchanged dense weight layout.
@@ -384,7 +392,7 @@ def flash_attention4(config: GPTConfig) -> Any:
                 raise RuntimeError("flash_attn4 returned an incompatible output shape, dtype or device")
             return self.projection(value.reshape(batch, length, width))
 
-    return FlashAttention4()
+    return declare_parameter_layout(FlashAttention4(), "attention.qkv_projection.direct.v1")
 
 
 @register_component(
@@ -412,6 +420,7 @@ def flash_attention4(config: GPTConfig) -> Any:
                  "Requires the Transformer Engine training invocation/completion adapter",
                  "No FP8, calibration, quantized parameters, KV cache or inference"),
     parameter_schema="attention.qkv_projection.v1",
+    parameter_layout_kind="direct", parameter_layout_recipe="attention.qkv_projection.direct.v1",
 )
 def build_transformer_engine_attention(
     config: GPTConfig, group: GroupSpec, process_group: Any, *, cp_comm_type: str = "p2p", cp_stream: Any = None,
@@ -490,7 +499,7 @@ def build_transformer_engine_attention(
                 torch.cuda.current_stream(qkv.device).wait_stream(stream)
             return self.projection(attended.reshape(batch, length, width))
 
-    return TransformerEngineAttention()
+    return declare_parameter_layout(TransformerEngineAttention(), "attention.qkv_projection.direct.v1")
 
 
 __all__ = ("sdpa_attention", "eager_attention", "flash_attention", "flash_attention4",

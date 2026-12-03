@@ -15,6 +15,7 @@ listed below. Internal code imports the owning leaf module.
 | Inspect a configuration without executing tensors | [inspection](inspection/README.md) | `compile_training_preview` |
 | Add optimizer state or numerical update rules | [optimizers](optimizers/README.md) | `Optimizer`, `register_optimizer` |
 | Bind a model or external kernel to training contracts | [adapters](adapters/README.md) | `Invocation`, `FunctionalBlock` |
+| Declare every component's parameter layout and arrange packed weights/gradients | [physical parameter layouts](../../docs/parameter_layouts.md) | `ParameterLayoutContract`, `ParameterPack`, `collect_parameter_layouts` |
 
 Planning chooses layouts; compilation expands them into tasks; the engine owns
 execution lifecycle and distributed agreement. Inspection calls the same

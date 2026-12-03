@@ -9,6 +9,7 @@ Implementation index (slot: embedding):
         training/prefill; integer token IDs shaped [batch, sequence].
 
 Positions start at zero on every call; no explicit decode position or RoPE.
+The factory explicitly declares both tables as direct contiguous parameters.
 The factory's register_component record owns detailed capabilities.
 """
 from __future__ import annotations
@@ -16,6 +17,7 @@ from __future__ import annotations
 from typing import Any
 
 from ...config import GPTConfig
+from .....core.parameter_layout import declare_parameter_layout
 from ..precision_recipes import _embedding_contracts
 from ..registry import register_component
 
@@ -25,6 +27,7 @@ from ..registry import register_component
     dependencies=("torch",), devices=("cpu", "cuda"), dtypes=("int32", "int64"),
     contracts=_embedding_contracts(),
     parameter_schema="embedding.token_position.v1",
+    parameter_layout_kind="direct", parameter_layout_recipe="embedding.token_position.direct.v1",
     constraints=("Full sequences with positions starting at zero; no decode position argument.",),
 )
 def learned_embedding(config: GPTConfig) -> Any:
@@ -46,7 +49,7 @@ def learned_embedding(config: GPTConfig) -> Any:
             positions = torch.arange(tokens.shape[1], device=tokens.device)
             return self.dropout(self.token(tokens) + self.position(positions))
 
-    return Embedding()
+    return declare_parameter_layout(Embedding(), "embedding.token_position.direct.v1")
 
 
 __all__ = ("learned_embedding",)

@@ -12,6 +12,7 @@ from typing import Any, Callable, Mapping, Sequence
 from ...core.graph import Lane, Task, TaskContext, TaskGraph
 from ..adapters.contracts import Invocation
 from ...core.communication import CommunicationCall
+from ...runtime.parameter_layout import split_packed
 from ..state.store import ParameterStore
 from .bindings import require_step_bindings
 
@@ -49,6 +50,31 @@ class _GradientPacket:
             # FunctionalBlock contributes once. Adapters may contribute the
             # same key repeatedly without mutating an autograd-owned tensor.
             self.gradients[key] = value if previous is None else previous.float() + value.float()
+
+    def accumulate_packed(self, layout: Any, gradient: Any) -> None:
+        """Keep one canonical contribution intact through accumulation or D2H."""
+        if not set(layout.keys).issubset(self.keys) or layout not in self.store.parameter_layouts:
+            raise ValueError("A backward may only contribute its declared physical parameter layout")
+        cpu = set(layout.keys).intersection(self.gradients)
+        if not cpu:
+            self.store.accumulate_packed(layout, gradient)
+            return
+        if cpu != set(layout.keys):
+            raise ValueError("A physical gradient layout cannot mix device and CPU accumulation")
+        if gradient is None:
+            return
+        value = gradient.detach()
+        pointer = value.untyped_storage().data_ptr()
+        if any(weight.device == value.device and weight.numel()
+               and weight.untyped_storage().data_ptr() == pointer for weight in self.weights):
+            value = value.clone()
+        logical = split_packed(value, layout)
+        if all(self.gradients[key] is None for key in layout.keys):
+            self.gradients.update(logical)
+        else:
+            # Preserve repeated-submission semantics for custom adapters.
+            for key, contribution in logical.items():
+                self.accumulate(key, contribution)
 
 
 @dataclass

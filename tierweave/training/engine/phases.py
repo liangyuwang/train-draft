@@ -12,6 +12,7 @@ import inspect
 import math
 from typing import Any, Callable, Mapping, Sequence
 from ..adapters.contracts import BlockPlan, Invocation
+from ..adapters.layouts import validate_invocation_layouts
 from ..compilation.joint import normalize_block_plans
 from ..compilation.contracts import Microbatch
 from ..policy.config import EngineConfig
@@ -37,6 +38,18 @@ class _Phase:
 class _PhaseOperations:
     """Private methods sharing TrainingEngine ownership and lifecycle."""
 
+    def _validate_parameter_layouts(self, calls: Sequence[Invocation]) -> None:
+        layouts = getattr(self.store, "parameter_layouts", ())
+        if layouts != getattr(getattr(self.store, "weights", None), "parameter_layouts", ()):
+            raise ValueError("Weight and gradient physical layout declarations differ")
+        plan = getattr(self.store, "layout_plan", None)
+        if plan is not None:
+            local = tuple(layout for layout in plan.parameter_layouts
+                          if set(layout.keys).issubset(self.store.entries))
+            if local != layouts:
+                raise ValueError("Runtime physical layouts differ from the allocated plan")
+        validate_invocation_layouts(calls, layouts)
+
     def _current_storage_signature(self) -> tuple[Any, ...]:
         # Runtime optimizer scalars (notably LR) do not change graph structure.
         # Changing the state schema or placement requires new storage.
@@ -59,7 +72,10 @@ class _PhaseOperations:
                 getattr(self.executor, "max_in_flight", None),
                 id(groups), getattr(groups, "mesh", None), getattr(groups, "parallel", None),
                 self._mesh, getattr(groups, "rank", None),
-                id(self.store), id(self.communicator), id(self.executor))
+                id(self.store), id(self.communicator), id(self.executor),
+                getattr(self.store, "layout_plan", None),
+                getattr(self.store, "parameter_layouts", ()),
+                getattr(getattr(self.store, "weights", None), "parameter_layouts", ()))
 
     def register_phase(
         self, name: str, invocations: Sequence[Invocation] | None = None, *,
@@ -87,6 +103,7 @@ class _PhaseOperations:
         calls = resolve_invocation_precision(
             calls, {key: entry.spec for key, entry in self.store.entries.items()}, rank=self.store.rank,
         )
+        self._validate_parameter_layouts(calls)
         selected_config = self.config if config is None else config
         if not isinstance(selected_config, EngineConfig):
             raise TypeError("config must be an EngineConfig")
@@ -138,6 +155,7 @@ class _PhaseOperations:
     def slot_layouts(self, *, phase: str = "default") -> tuple[dict[str, Any], dict[str, Any]]:
         """The same pure slot-capacity description used by ParameterStore."""
         selected = self._phases[phase]
+        self._validate_parameter_layouts(selected.invocations)
         parameters = {
             key: (entry.backing.numel(), entry.spec.dtype, entry.spec.residency.value,
                   tuple(entry.optimizer_state)) for key, entry in self.store.entries.items()
@@ -150,7 +168,12 @@ class _PhaseOperations:
             grad_transfer_window=selected.config.grad_transfer_window,
             optimizer_plans={key: get_optimizer(entry.spec.optimizer).plan(tuple(entry.backing.shape), entry.spec.optimizer)
                              for key, entry in self.store.entries.items()},
+            parameter_layouts=getattr(self.store, "parameter_layouts", ()),
         )
+
+    def _retained_weight_bytes(self, *, phase: str = "default") -> int:
+        retained_slot = self.slot_layouts(phase=phase)[1].get("retained_weights")
+        return 0 if retained_slot is None else buffer_slot_bytes({"retained_weights": retained_slot})
 
     def retained_memory(self, microbatches: int, *, phase: str = "default") -> dict[str, Any]:
         """Declared saved-forward storage plus exact cached-weight capacity.
@@ -172,8 +195,7 @@ class _PhaseOperations:
                 live = schedule.max_live_microbatches(stage)
             else:
                 live = schedule.max_live_on_rank(stage)
-        weights = sum(self.store.entries[key].backing.numel() * self.store.entries[key].backing.element_size()
-                      for key in self.retained_keys)
+        weights = self._retained_weight_bytes(phase=phase)
         declared = tuple(call.activation_bytes for call in selected.invocations)
         saved = None if any(value is None for value in declared) else live * sum(declared)
         if saved is not None and self.pipeline is not None and self.pipeline.virtual_chunks > 1:
@@ -240,6 +262,7 @@ class _PhaseOperations:
         if phase not in self._phases:
             raise ValueError(f"Unknown training phase: {phase!r}")
         selected = self._phases[phase]
+        self._validate_parameter_layouts(selected.invocations)
         if (not batches or isinstance(loss_scale, bool) or not isinstance(loss_scale, (int, float))
                 or not math.isfinite(loss_scale) or loss_scale <= 0):
             raise ValueError("Nonempty microbatches and a positive finite loss_scale are required")

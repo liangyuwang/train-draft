@@ -14,6 +14,9 @@ from typing import Any, Iterable, Mapping
 from ..core import TaskContext
 from ..core.precision import DEFAULT_WEIGHT_DTYPE
 from .memory import HostBatch, PinnedPool
+from .parameter_layout import (
+    allocate_layout_batch, complete_layouts, copy_layout_tensors, packed_view, split_packed,
+)
 from .profiling import profile_lock
 
 DEFAULT_MAX_PINNED_BYTES = 1 << 30
@@ -87,7 +90,8 @@ class _WeightStagingRead:
                 raise RuntimeError("A staging read may only be consumed once")
             self.started = True
         try:
-            host = self.store.pool.allocate(self.templates, copy=True, group=self.group)
+            host = allocate_layout_batch(self.store.pool, self.templates, self.store.parameter_layouts,
+                                         copy=True, group=self.group)
             return WeightStaging(self.keys, self.version, host)
         finally:
             with profile_lock(self.store.lock, "weights.store"):
@@ -103,6 +107,7 @@ class WeightLease:
     version: int
     released: bool = False
     buffers: HostBatch | None = None
+    parameter_layouts: tuple[Any, ...] = ()
 
 
 @dataclass
@@ -151,6 +156,37 @@ class WeightStore:
         self._retained_buffers: HostBatch | None = None
         self._retained_version: int | None = None
         self.lock = RLock()
+        self.parameter_layouts: tuple[Any, ...] = ()
+
+    def configure_parameter_layouts(self, layouts: Iterable[Any]) -> None:
+        """Certify planned backing/resident spans without repacking live weights."""
+        from ..core.parameter_layout import ParameterPack
+
+        layouts = tuple(layouts)
+        with self.lock:
+            self.require_drained()
+            if self.slots_configured and layouts != self.parameter_layouts:
+                raise ValueError("Configure parameter layouts before buffer slots")
+            seen, names = set(), set()
+            for layout in layouts:
+                if not isinstance(layout, ParameterPack):
+                    raise TypeError("Parameter layouts must be ParameterPack descriptions")
+                if layout.name in names or seen.intersection(layout.keys):
+                    raise ValueError("Parameter layouts must have unique names and disjoint members")
+                if not set(layout.keys).issubset(self.entries):
+                    raise ValueError("Parameter layout members must identify local weights")
+                entries = [self.entries[key] for key in layout.keys]
+                if len({(entry.spec.dtype, entry.spec.residency) for entry in entries}) != 1:
+                    raise ValueError("A parameter layout requires matching weight dtype/residency")
+                retained = self._retained_key_set.intersection(layout.keys)
+                if retained and retained != set(layout.keys):
+                    raise ValueError("Retained weight selection must include every member of a parameter layout")
+                packed_view({key: self.entries[key].backing for key in layout.keys}, layout)
+                if entries[0].spec.residency is Residency.RESIDENT:
+                    packed_view({key: self.entries[key].gpu_weight for key in layout.keys}, layout)
+                seen.update(layout.keys)
+                names.add(layout.name)
+            self.parameter_layouts = layouts
 
     def register(self, spec: WeightSpec, initial: Any) -> WeightEntry:
         import torch
@@ -242,7 +278,21 @@ class WeightStore:
             # Reject every stale member before reserving a device slot or
             # enqueueing any H2D, including a later stale member in the batch.
             if streamed and self.device_pool is not None:
-                buffers = self.device_pool.allocate(streamed, group="weights")
+                buffers = allocate_layout_batch(self.device_pool, streamed, self.parameter_layouts, group="weights")
+            streamed_tensors = {} if buffers is None else buffers.tensors
+            if streamed:
+                if buffers is not None:
+                    copy_layout_tensors(streamed_tensors, streamed, self.parameter_layouts, non_blocking=True)
+                else:
+                    # Legacy unpooled transfers still allocate one device span
+                    # per declared pack; logical views keep that span alive.
+                    for layout in complete_layouts(streamed, self.parameter_layouts):
+                        source = packed_view(streamed, layout)
+                        packed = source.to(self.device, non_blocking=True, copy=True)
+                        streamed_tensors.update(split_packed(packed, layout))
+                    for key, tensor in streamed.items():
+                        if key not in streamed_tensors:
+                            streamed_tensors[key] = tensor.to(self.device, non_blocking=True, copy=True)
             for key in staging.keys:
                 entry = self.entries[key]
                 if entry.spec.residency == Residency.RESIDENT:
@@ -250,14 +300,11 @@ class WeightStore:
                 elif key in self._retained_key_set:
                     tensors[key] = self._retained_buffers.tensors[key]
                 else:
-                    if buffers is None:
-                        tensors[key] = staging.host.tensors[key].to(self.device, non_blocking=True, copy=True)
-                    else:
-                        tensors[key] = buffers.tensors[key]
-                        tensors[key].copy_(staging.host.tensors[key], non_blocking=True)
+                    tensors[key] = streamed_tensors[key]
             for key in staging.keys:
                 self.entries[key].active_leases += 1
-        lease = WeightLease(tensors, staging.keys, staging.version, buffers=buffers)
+        lease = WeightLease(tensors, staging.keys, staging.version, buffers=buffers,
+                            parameter_layouts=complete_layouts(staging.keys, self.parameter_layouts))
         ctx.retain(staging, lease)
         return lease
 
@@ -271,6 +318,11 @@ class WeightStore:
             if any(key not in self.entries for key in keys):
                 raise ValueError("Retained weight keys must identify local parameters")
             retained = tuple(key for key in keys if self.entries[key].spec.residency is Residency.STREAMED)
+            selected = set(retained)
+            for layout in self.parameter_layouts:
+                overlap = selected.intersection(layout.keys)
+                if overlap and overlap != set(layout.keys):
+                    raise ValueError("Retained weight selection must include every member of a parameter layout")
             if self.slots_configured and retained != self.retained_keys:
                 raise ValueError("Rebuild the store to change retained weight keys")
             self.retained_keys = retained
@@ -311,9 +363,9 @@ class WeightStore:
                 if (entry.active_leases or entry.version != staging.version
                         or entry.backing_version != staging.version or entry.pending_version is not None):
                     raise RuntimeError("Retained weights changed while staging")
-            buffers = self.device_pool.allocate(staging.host.tensors, group="retained_weights")
-            for key, tensor in buffers.tensors.items():
-                tensor.copy_(staging.host.tensors[key], non_blocking=True)
+            buffers = allocate_layout_batch(self.device_pool, staging.host.tensors,
+                                            self.parameter_layouts, group="retained_weights")
+            copy_layout_tensors(buffers.tensors, staging.host.tensors, self.parameter_layouts, non_blocking=True)
             self._retained_buffers = buffers
             self._retained_version = staging.version
         ctx.retain(staging, buffers)

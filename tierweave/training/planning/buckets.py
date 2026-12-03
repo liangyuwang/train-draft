@@ -6,7 +6,8 @@ from dataclasses import replace
 import math
 
 from ...core.communication import GroupSpec
-from ..state.layout import BucketHierarchy, BucketLayout, BucketLayoutPlan, OptimizerShardLayout, ParameterLayoutSpec, ParameterRegion, PersistentBufferSpec
+from ...core.parameter_layout import ParameterPack
+from ..state.layout import BucketHierarchy, BucketLayout, BucketLayoutPlan, OptimizerShardLayout, ParameterLayoutSpec, ParameterRegion, PersistentBufferSpec, validate_parameter_layouts
 from ..state.ownership import OptimizerOwnership
 from ...core.topology import MemoryDomain, ResourceTopology
 from .profiles import InfeasiblePlacementError
@@ -79,17 +80,31 @@ def _accumulation_groups(
 
 def _pack_parameters(
     domains: Mapping[_PlacementDomain, Sequence[ParameterLayoutSpec]], bucket_target_bytes: int,
+    parameter_layouts: Sequence[ParameterPack] = (),
 ) -> list[_BucketCandidate]:
     """Pack whole parameters and fix the global collective order."""
     candidates: list[_BucketCandidate] = []
+    layout_by_key = {key: layout for layout in parameter_layouts for key in layout.keys}
+    layout_anchors = {min(layout.keys) for layout in parameter_layouts}
     for domain, items in sorted(domains.items()):
         current: list[ParameterLayoutSpec] = []
         owner: int | None = None
         size = 0
+        by_key = {item.key: item for item in items}
+        ordered = []
         for item in sorted(items, key=lambda value: (value.ready_order, value.key)):
+            layout = layout_by_key.get(item.key)
+            if layout is None:
+                ordered.append(item)
+            elif item.key in layout_anchors:
+                # A pack is an ordered family, not an indivisible bucket. Its
+                # complete matrices may still split across buckets and owners.
+                ordered.extend(by_key[key] for key in layout.keys)
+        for item in ordered:
             conflict = owner is not None and item.owner_rank is not None and owner != item.owner_rank
             gradient_bytes = item.numel * _DTYPE_WIDTH[item.grad_storage_dtype]
-            if current and (size + gradient_bytes > bucket_target_bytes or conflict):
+            ready_boundary = bool(parameter_layouts and current and item.ready_order != current[-1].ready_order)
+            if current and (size + gradient_bytes > bucket_target_bytes or conflict or ready_boundary):
                 candidates.append((domain, tuple(current), owner))
                 current, owner, size = [], None, 0
             current.append(item)
@@ -100,8 +115,16 @@ def _pack_parameters(
             candidates.append((domain, tuple(current), owner))
     # The eventual collective order is independent of the order used to balance
     # owners. It is fixed globally before any rank starts runtime execution.
-    candidates.sort(key=lambda item: (max(value.ready_order for value in item[1]),
-                                      item[0], tuple(value.key for value in item[1])))
+    if parameter_layouts:
+        # Equal-ready chunks of an ordered pack must keep their original
+        # within-domain order, including expert indices >= 10. Sorting their
+        # key tuples again would silently break cross-bucket contiguity.
+        candidates = [item for _, item in sorted(enumerate(candidates), key=lambda indexed: (
+            max(value.ready_order for value in indexed[1][1]), indexed[1][0], indexed[0],
+        ))]
+    else:
+        candidates.sort(key=lambda item: (max(value.ready_order for value in item[1]),
+                                          item[0], tuple(value.key for value in item[1])))
     return candidates
 
 
@@ -319,6 +342,7 @@ def plan_bucket_layout(
     rank_hosts: Mapping[int, int] | None = None,
     topology: ResourceTopology | None = None,
     optimizer_shard_groups: Mapping[str, Sequence[GroupSpec]] | None = None,
+    parameter_layouts: Sequence[ParameterPack] = (),
 ) -> BucketLayoutPlan:
     """Pack compatible whole parameters, assign whole buckets, then lay out arenas.
 
@@ -360,6 +384,13 @@ def plan_bucket_layout(
     disable the cost tie-break for that candidate set. Costs estimate endpoint
     transfers, not backend collective algorithms, memory arithmetic or measured
     contention. Sharing partitions are explicit topology inputs.
+
+    parameter_layouts declares contiguous physical groups of whole parameters.
+    A group fixes member order before bucket formation without changing matrix
+    shapes or optimizer ownership. Its members must share placement and ready
+    order. Bucket boundaries and owners may split the group; the containing
+    backing, gradient and resident arenas preserve its contiguous layout.
+    Alignment must fit the realized offsets; this planner adds no padding.
     """
     _integer(bucket_target_bytes, "bucket_target_bytes", positive=True)
     if balance_by not in {"state_bytes", "compute_seconds"}:
@@ -488,7 +519,8 @@ def plan_bucket_layout(
     for parameter in parameters:
         domain = _placement_domain(parameter)
         domains.setdefault(domain, []).append(parameter)
-    candidates = _pack_parameters(domains, bucket_target_bytes)
+    parameter_layouts = validate_parameter_layouts(by_key, parameter_layouts)
+    candidates = _pack_parameters(domains, bucket_target_bytes, parameter_layouts)
     owner_candidates, owner_groups, candidate_copies = [], dict(used_groups), []
     for domain, items, constraint in candidates:
         copies = []
@@ -519,6 +551,7 @@ def plan_bucket_layout(
         state_bytes, seconds, hosts, hierarchies, topology,
         rank_stages=({rank: stages_by_rank[rank] for rank in ranks}
                      if any(len(stages_by_rank[rank]) > 1 for rank in ranks) else {}),
+        parameter_layouts=parameter_layouts,
     )
 
 

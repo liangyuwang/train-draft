@@ -1,5 +1,54 @@
 # Validation boundaries
 
+## Physical parameter layouts (2026-12-03)
+
+The temporary per-expert packing optimization was replaced by generic physical
+layout contracts and a storage/autograd path. All 21 builtins now declare complete
+`ParameterLayoutContract`s: 17 direct implementations and four packed MoE
+implementations, whose routers are direct. The framework does not dispatch on
+backend names. Unknown custom modules and explicitly parameter-free modules are
+distinct. See [physical parameter layouts](parameter_layouts.md) for declarations
+and planning. Existing plans without packed layouts retain their original storage
+behavior. No external dependency was installed or vendored.
+
+The full suite ran **1268 tests with 20 skips and no failures** in 24.300 seconds
+using Python 3.11.10/PyTorch 2.5.1 CPU. Static validation checked 282 Python files
+and 128 project modules with zero errors; `git diff --check` passed. The tiny
+GPT example previously completed two streamed/retain training steps on CPU.
+
+Universal-contract tests construct all 21 factories with optional-library CPU
+substitutes and verify complete parameter coverage, shapes, supported bias flags,
+router weights, EP expert IDs and Gated DeltaNet's independent parameters. They
+check dependency-free catalogue queries, registry/instance agreement, unknown
+custom factories, explicit empty contracts and malformed declarations. Adapter
+tests reject hidden nested packs and changed declarations, including before
+planning; direct injection checks shape/contiguity without copies or allocations.
+Nested direct views and tied aliases of packed members preserve outputs and
+gradients under retain and recompute.
+
+A non-MoE projection fixture covers resident/streamed weights, retain/recompute,
+CPU/device-designated gradients, AdamW/Muon, two steps with two microbatches,
+logical parameter/state shapes, checkpoint restoration, aliases and phase
+rejection. Two-rank Gloo execution covers one physical family split across
+two optimizer owners and buckets, shared CPU gradient accumulation, publication
+and checkpoint restoration. Device-designated state ran on CPU here.
+
+SonicMoE/ScatterMoE CPU substitutes check outputs and every gradient against
+references, with bias and both activation policies. Their planned path has no
+weight `stack`/`cat`; packing guards include backward recomputation. Runtime
+tests check one copy/add per compatible physical span, original version/lease
+rules, shared-arena epochs, registration-order-independent transfer alignment,
+and exact padded slot admission. These are PyTorch operation and storage checks,
+not measurements of CUDA kernels, overlap or throughput. Persistent parameter
+payload is not duplicated; transfer alignment padding is explicitly budgeted.
+
+The [SonicMoE profiler](../examples/profile_sonic_moe.py) compares direct-module,
+native prepacked, planned retain and planned recompute paths, checking outputs
+and canonical gradients before timing. It includes the planned gradient sink
+but excludes whole-engine scheduling, optimizer and communication. Real NVIDIA GPU
+execution was unavailable. DeepEP's reference weight-gradient computation and
+FlashComm's reference backward remain unchanged; no end-to-end speedup is claimed.
+
 ## Functional training packages (2026-12-03)
 
 Training now has nine functional packages: engine, state, planning, compilation,

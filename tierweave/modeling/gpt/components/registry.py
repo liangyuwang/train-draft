@@ -68,6 +68,9 @@ class ComponentInfo:
     ``contracts=None`` is unknown, while each known contract's empty communication
     tuple explicitly means local computation. ``dtypes`` is only a catalogue
     summary; complete combinations and compute guarantees live in contracts.
+    ``parameter_layout_kind`` and its recipe describe the default factory.
+    Concrete modules declare complete layouts, including ordinary direct
+    parameters; explicitly customized variants may declare an unknown layout.
     Use to_dict(), not dataclasses.asdict(), for the immutable nested maps.
     """
 
@@ -81,6 +84,8 @@ class ComponentInfo:
     constraints: tuple[str, ...] = ()
     parameter_schema: str | None = None
     contracts: tuple[ComponentContract, ...] | None = None
+    parameter_layout_recipe: str | None = None
+    parameter_layout_kind: str = "unknown"
 
     def __post_init__(self) -> None:
         _kind(self.kind)
@@ -95,6 +100,12 @@ class ComponentInfo:
         object.__setattr__(self, "modes", tuple(mode for mode in COMPONENT_MODES if mode in self.modes))
         if self.parameter_schema is not None:
             _text(self.parameter_schema, "Parameter schema")
+        if self.parameter_layout_recipe is not None:
+            _text(self.parameter_layout_recipe, "Parameter layout recipe")
+        if self.parameter_layout_kind not in ("direct", "packed", "unknown"):
+            raise ValueError("Parameter layout kind must be direct, packed or unknown")
+        if (self.parameter_layout_kind == "unknown") != (self.parameter_layout_recipe is None):
+            raise ValueError("Known parameter layouts require a recipe; unknown layouts must omit it")
         if self.contracts is not None:
             if isinstance(self.contracts, (str, bytes)):
                 raise TypeError("contracts must be a sequence of ComponentContract")
@@ -146,6 +157,8 @@ class ComponentInfo:
                 "dependencies": list(self.dependencies), "devices": list(self.devices),
                 "dtypes": list(self.dtypes), "constraints": list(self.constraints),
                 "parameter_schema": self.parameter_schema,
+                "parameter_layout_kind": self.parameter_layout_kind,
+                "parameter_layout_recipe": self.parameter_layout_recipe,
                 "contracts": None if self.contracts is None else [item.to_dict() for item in self.contracts]}
 
 
@@ -157,15 +170,18 @@ def register_component(
     dependencies: tuple[str, ...] = (), devices: tuple[str, ...] = (), dtypes: tuple[str, ...] = (),
     constraints: tuple[str, ...] = (), parameter_schema: str | None = None,
     contracts: tuple[ComponentContract, ...] | None = None,
+    parameter_layout_recipe: str | None = None,
+    parameter_layout_kind: str = "unknown",
 ) -> Callable[[ComponentFactory], ComponentFactory]:
     """Register a fresh-module factory and its explicit capabilities.
 
     The existing two-argument decorator remains valid and declares training
-    only. A factory may be selected by name or explicitly bound with partial;
+    with unknown parameter layout. Builtin factories explicitly declare direct
+    or packed layout recipes. A factory may be selected by name or bound with partial;
     binding a group does not create it or declare a different protocol.
     """
     info = ComponentInfo(kind, name, modes, backend, dependencies, devices, dtypes, constraints,
-                         parameter_schema, contracts)
+                         parameter_schema, contracts, parameter_layout_recipe, parameter_layout_kind)
 
     def register(factory: ComponentFactory) -> ComponentFactory:
         if not callable(factory):

@@ -19,6 +19,7 @@ from ..optimizers.contracts import OptimizerPlan
 from .layout import BucketLayout, BucketLayoutPlan, ParameterRegion, PersistentBufferSpec
 from ...runtime.memory import HostBatch, PinnedPool
 from ...runtime.profiling import profile_lock
+from ...runtime.parameter_layout import complete_layouts, packed_view
 from ...runtime.host_memory import PosixSharedMemoryBackend, SharedArena, SharedMemoryBackend
 from ...runtime.weights import (
     DEFAULT_MAX_PINNED_BYTES, Residency, WeightEntry, WeightLease, WeightStaging, WeightStore,
@@ -67,6 +68,7 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _PublicationLifecycl
         self._communicator: Any = None
         self._cpu_publication_mirrors: dict[str, tuple[int, HostBatch]] = {}
         self._bf16_gradient_warning_emitted = False
+        self.parameter_layouts: tuple[Any, ...] = ()
 
     def _warn_bf16_gradients(self, keys: Iterable[str]) -> None:
         """Warn once during allocation setup, including callers without a policy."""
@@ -321,6 +323,17 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _PublicationLifecycl
                         if other_buffer.id != buffer.id or absolute.offset_elements != first.offset_elements + relative.offset_elements:
                             raise ValueError("Bucket parameters must occupy one contiguous arena range")
                     target[bucket.id] = store.arenas[buffer.id].narrow(0, first.offset_elements, bucket.numel)
+            layouts = complete_layouts(local_keys, getattr(plan, "parameter_layouts", ()))
+            for layout in layouts:
+                entries = [store.entries[key] for key in layout.keys]
+                if len({(entry.spec.gradient_residency, entry.spec.grad_storage_dtype) for entry in entries}) != 1:
+                    raise ValueError("A parameter layout requires matching gradient placement/dtype")
+                packed_view({key: store.entries[key].gradient for key in layout.keys}, layout)
+                arenas = [store._gradient_arenas.get(key) for key in layout.keys]
+                if any(arena is not arenas[0] for arena in arenas):
+                    raise ValueError("A parameter layout cannot span shared gradient arenas")
+            store.weights.configure_parameter_layouts(layouts)
+            store.parameter_layouts = layouts
 
         def refresh_residents() -> None:
             for bucket in store.buckets.values():
@@ -499,7 +512,8 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _PublicationLifecycl
                                                         for key, entry in self.entries.items()},
                                    optimizer_plans={key: get_optimizer(entry.spec.optimizer).plan(
                                        tuple(entry.backing.shape), entry.spec.optimizer)
-                                       for key, entry in self.entries.items()})
+                                       for key, entry in self.entries.items()},
+                                   parameter_layouts=self.parameter_layouts)
 
     @staticmethod
     def _slot_bytes(layouts: Mapping[str, tuple[Mapping[str, int], int]]) -> int:

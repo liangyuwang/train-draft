@@ -11,7 +11,7 @@ Implementation index (slot: mlp; all support training/prefill/decode):
         CPU/CUDA; explicit group/handle and num_experts; equal expert partitions.
     scattermoe -> build_scattermoe
         ScatterMoE grouped GELU experts; local CUDA compute, no EP communication;
-        complete expert matrices packed each forward; no CUDA autocast.
+        planned expert views or standalone packing; no CUDA autocast.
     sonicmoe -> build_sonicmoe
         SonicMoE softmax-top-k router and grouped SwiGLU experts;
         local FP16/BF16 CUDA-capable NVIDIA GPU compute; no EP communication.
@@ -28,6 +28,10 @@ Callers own group setup and parameter replicas. Training communication binding
 uses training/adapters/parallel.py (native), deep_ep.py or flash_comm.py;
 no training engine is imported here. External buffers remain caller-owned.
 Default expert construction is in dense.py; group validation is in ../utils.py.
+Physical parameter layouts declare complete logical matrices in expert order;
+planned functional calls bind views directly, while standalone calls pack them.
+All factories declare full layout contracts including the direct router. Native
+EP declares direct expert parameters; a custom expert factory leaves layout unknown.
 Exact dependencies, dtypes and constraints are in each register_component record.
 """
 from __future__ import annotations
@@ -41,6 +45,49 @@ from ..precision_recipes import _channel, _matching_contracts
 from ..registry import register_component
 from ..utils import _validate_process_group
 from .....core.communication import GroupSpec
+from .....core.parameter_layout import ParameterPack, declare_parameter_layout, get_parameter_view
+
+
+def _swiglu_parameter_layouts(
+    config: GPTConfig, expert_ids: Any, *, permutation: tuple[int, ...] = (),
+) -> tuple[ParameterPack, ...]:
+    """Describe expert storage without allocating tensors or merging matrices."""
+    expert_ids = tuple(expert_ids)
+    count, hidden, intermediate = len(expert_ids), config.hidden_size, config.intermediate_size
+    gate_up = tuple((f"experts.{index}.{name}.weight", (intermediate, hidden))
+                    for index in expert_ids for name in ("gate", "up"))
+    down = tuple((f"experts.{index}.down.weight", (hidden, intermediate)) for index in expert_ids)
+    layouts = (
+        ParameterPack.from_shapes("gate_up.weight", gate_up, (count, 2 * intermediate, hidden),
+                                  permutation=permutation),
+        ParameterPack.from_shapes("down.weight", down, (count, hidden, intermediate),
+                                  permutation=permutation),
+    )
+    if config.bias:
+        layouts += (
+            ParameterPack.from_shapes("gate_up.bias", tuple(
+                (f"experts.{index}.{name}.bias", (intermediate,))
+                for index in expert_ids for name in ("gate", "up")), (count, 2 * intermediate)),
+            ParameterPack.from_shapes("down.bias", tuple(
+                (f"experts.{index}.down.bias", (hidden,)) for index in expert_ids), (count, hidden)),
+        )
+    return layouts
+
+
+def _gelu_parameter_layouts(config: GPTConfig, expert_ids: Any) -> tuple[ParameterPack, ...]:
+    """Describe ScatterMoE's transpose views over complete expert matrices."""
+    expert_ids = tuple(expert_ids)
+    layouts = []
+    for name, output_width, input_width in (("up", config.intermediate_size, config.hidden_size),
+                                            ("down", config.hidden_size, config.intermediate_size)):
+        layouts.append(ParameterPack.from_shapes(f"{name}.weight", tuple(
+            (f"experts.{index}.{name}.weight", (output_width, input_width)) for index in expert_ids),
+            (len(expert_ids), output_width, input_width), permutation=(0, 2, 1)))
+        if config.bias:
+            layouts.append(ParameterPack.from_shapes(f"{name}.bias", tuple(
+                (f"experts.{index}.{name}.bias", (output_width,)) for index in expert_ids),
+                (len(expert_ids), output_width)))
+    return tuple(layouts)
 
 
 @register_component(
@@ -69,6 +116,7 @@ from .....core.communication import GroupSpec
                  "Selected-top-k softmax gates; no auxiliary loss or token dropping",
                  "Parameter schema describes default GELU experts; custom factories may change it"),
     parameter_schema="moe.router_global_experts.v1",
+    parameter_layout_kind="direct", parameter_layout_recipe="moe.gelu_experts.direct.v1",
 )
 def build_expert_parallel_moe(
     config: GPTConfig, group: GroupSpec, process_group: Any, *, num_experts: int, top_k: int = 2,
@@ -215,7 +263,7 @@ def build_expert_parallel_moe(
     if expert_factory is not None:
         # Arbitrary custom experts need their own arithmetic/port declarations.
         module._tierweave_contracts_unknown = True
-    return module
+    return declare_parameter_layout(module, "moe.gelu_experts.direct.v1" if expert_factory is None else None)
 
 
 @register_component(
@@ -231,11 +279,12 @@ def build_expert_parallel_moe(
                              "router_matmul_arithmetic": "backend_defined"}),
     constraints=("ScatterMoE 0.3 functional API; local experts without EP communication",
                  "Selected-top-k softmax gates; no auxiliary loss or token dropping",
-                 "Complete 2D expert parameters packed differentiably on each forward",
+                 "Complete 2D expert parameters; planned physical views or differentiable standalone packing",
                  "Plain local strided tensors; DTensor and other tensor subclasses unsupported",
                  "Input and all parameter dtypes/devices must match; CUDA autocast unsupported",
                  "First-order autograd; one backward per forward"),
     parameter_schema="moe.router_global_experts.v1",
+    parameter_layout_kind="packed", parameter_layout_recipe="moe.gelu_expert_major.v1",
 )
 def build_scattermoe(config: GPTConfig, *, num_experts: int = 4, top_k: int = 2) -> Any:
     """Build a local GELU MoE using ScatterMoE's fused expert linear kernels.
@@ -246,10 +295,10 @@ def build_scattermoe(config: GPTConfig, *, num_experts: int = 4, top_k: int = 2)
     therefore has zero router gradient. There is no implicit auxiliary loss.
 
     Parameter names and initialization match a single-rank reference EP MoE.
-    Every expert matrix remains a complete optimizer unit. We stack these
-    matrices for each forward, including recompute, so no weight cache can
-    outlive a functional parameter binding. This costs packing bandwidth and
-    memory; using fused kernels alone is not an end-to-end speed guarantee.
+    Every expert matrix remains a complete optimizer unit. Planned functional
+    execution supplies current physical parameter views without tensor packing.
+    Standalone calls stack their current matrices for each forward; no weight
+    cache outlives a functional binding.
 
     The optional API is ``scattermoe.parallel_experts`` from upstream 0.3.0
     (commit 2d15f319232892ce9389c437fc7c045dd9bc68d4). It supplies both input,
@@ -286,6 +335,9 @@ def build_scattermoe(config: GPTConfig, *, num_experts: int = 4, top_k: int = 2)
             self.experts = nn.ModuleDict({str(index): gelu_mlp(config)
                                           for index in range(num_experts)})
 
+        def parameter_layouts(self):
+            return _gelu_parameter_layouts(config, self.experts)
+
         def forward(self, hidden):
             if type(hidden) not in (torch.Tensor, nn.Parameter):
                 raise TypeError("ScatterMoE input must be a plain local Tensor or Parameter")
@@ -317,9 +369,13 @@ def build_scattermoe(config: GPTConfig, *, num_experts: int = 4, top_k: int = 2)
             sorted_ids, scattered_ids, offsets = flatten_sort_count(expert_ids, num_experts)
 
             def project(inputs, name, fan_out, **options):
-                layers = [getattr(expert, name) for expert in self.experts.values()]
-                weights = torch.stack([layer.weight for layer in layers]).transpose(1, 2)
-                biases = torch.stack([layer.bias for layer in layers]) if config.bias else None
+                weights = get_parameter_view(self, f"{name}.weight")
+                if weights is None:
+                    weights = torch.stack([getattr(expert, name).weight
+                                           for expert in self.experts.values()]).transpose(1, 2)
+                biases = get_parameter_view(self, f"{name}.bias") if config.bias else None
+                if config.bias and biases is None:
+                    biases = torch.stack([getattr(expert, name).bias for expert in self.experts.values()])
                 return parallel_linear(inputs, weights, fan_out, sorted_ids, scattered_ids,
                                        offsets, expert_biases=biases, **options)
 
@@ -327,7 +383,8 @@ def build_scattermoe(config: GPTConfig, *, num_experts: int = 4, top_k: int = 2)
             result = project(activated, "down", 1, grouped_in=True, gates=gates)
             return result.reshape(hidden.shape)
 
-    return ScatterMoE()
+    module = ScatterMoE()
+    return declare_parameter_layout(module, "moe.gelu_expert_major.v1", packs=module.parameter_layouts())
 
 
 @register_component(
@@ -342,11 +399,12 @@ def build_scattermoe(config: GPTConfig, *, num_experts: int = 4, top_k: int = 2)
                  "NVIDIA GPU; hidden and intermediate widths divisible by 16",
                  "Local experts without EP communication, auxiliary loss or token dropping",
                  "Selected-top-k softmax; FP32 gate arithmetic follows the upstream kernel",
-                 "Complete gate/up/down matrices packed differentiably on each forward",
+                 "Complete gate/up/down matrices; planned physical views or differentiable standalone packing",
                  "Plain local strided input/parameters on the current CUDA device with matching dtypes",
                  "CUDA autocast and torch.compile unsupported; first-order autograd only",
                  "No cache required: prefill/decode describe token-local computation, not an inference engine"),
     parameter_schema="moe.router_global_swiglu_experts.v1",
+    parameter_layout_kind="packed", parameter_layout_recipe="moe.swiglu_expert_major.v1",
 )
 def build_sonicmoe(config: GPTConfig, *, num_experts: int = 4, top_k: int = 2) -> Any:
     """Build complete local SwiGLU experts around SonicMoE's public autograd API.
@@ -359,8 +417,9 @@ def build_sonicmoe(config: GPTConfig, *, num_experts: int = 4, top_k: int = 2) -
     differently; this is mathematical equivalence, not bitwise equality.
 
     Gate/up/down weights remain separate complete matrices for optimizers.
-    Each call packs the current functional bindings into the upstream expert
-    layout; there is no persistent packed weight, buffer or captured stream.
+    Planned functional calls receive autograd-connected physical expert views.
+    Standalone calls pack current bindings; no tensor cache or captured stream
+    can outlive a weight lease or parameter version.
     Optional imports occur only when this factory is explicitly constructed.
     Installing its compatible Python/PyTorch/CUDA dependencies is the caller's
     responsibility; this function never installs dependencies or selects a
@@ -394,6 +453,9 @@ def build_sonicmoe(config: GPTConfig, *, num_experts: int = 4, top_k: int = 2) -
             self.router = nn.Linear(config.hidden_size, num_experts, bias=False)
             self.experts = nn.ModuleDict({str(index): swiglu_mlp(config)
                                           for index in range(num_experts)})
+
+        def parameter_layouts(self):
+            return _swiglu_parameter_layouts(config, self.experts, permutation=(1, 2, 0))
 
         def forward(self, hidden):
             if type(hidden) not in (torch.Tensor, nn.Parameter):
@@ -433,12 +495,19 @@ def build_sonicmoe(config: GPTConfig, *, num_experts: int = 4, top_k: int = 2) -
             experts = tuple(self.experts.values())
             # Upstream concatenated layout: [gate rows, up rows] per expert.
             # The trailing expert axis is a view over contiguous [E, rows, H].
-            w1 = torch.stack([torch.cat((expert.gate.weight, expert.up.weight), dim=0)
-                              for expert in experts]).permute(1, 2, 0)
-            w2 = torch.stack([expert.down.weight for expert in experts]).permute(1, 2, 0)
-            b1 = (torch.stack([torch.cat((expert.gate.bias, expert.up.bias))
-                               for expert in experts]) if config.bias else None)
-            b2 = torch.stack([expert.down.bias for expert in experts]) if config.bias else None
+            w1 = get_parameter_view(self, "gate_up.weight")
+            if w1 is None:
+                w1 = torch.stack([torch.cat((expert.gate.weight, expert.up.weight), dim=0)
+                                  for expert in experts]).permute(1, 2, 0)
+            w2 = get_parameter_view(self, "down.weight")
+            if w2 is None:
+                w2 = torch.stack([expert.down.weight for expert in experts]).permute(1, 2, 0)
+            b1 = get_parameter_view(self, "gate_up.bias") if config.bias else None
+            if config.bias and b1 is None:
+                b1 = torch.stack([torch.cat((expert.gate.bias, expert.up.bias)) for expert in experts])
+            b2 = get_parameter_view(self, "down.bias") if config.bias else None
+            if config.bias and b2 is None:
+                b2 = torch.stack([expert.down.bias for expert in experts])
             output, _, _ = moe_TC_softmax_topk_layer(
                 flat, self.router.weight.contiguous(), w1, b1, w2, b2, top_k,
                 torch.cuda.current_stream(hidden.device).cuda_stream,
@@ -447,7 +516,8 @@ def build_sonicmoe(config: GPTConfig, *, num_experts: int = 4, top_k: int = 2) -
             )
             return output.reshape(hidden.shape)
 
-    return SonicMoE()
+    module = SonicMoE()
+    return declare_parameter_layout(module, "moe.swiglu_expert_major.v1", packs=module.parameter_layouts())
 
 
 __all__ = ("build_expert_parallel_moe", "build_scattermoe", "build_sonicmoe",
@@ -480,6 +550,7 @@ __all__ = ("build_expert_parallel_moe", "build_scattermoe", "build_sonicmoe",
         ),),
         constraints=("Grouped BF16 kernel accumulation is backend-defined; FP32 weight-gradient operands retain PyTorch matmul policy.",)),
     parameter_schema="moe.router_global_swiglu_experts.v1",
+    parameter_layout_kind="packed", parameter_layout_recipe="moe.swiglu_expert_major.v1",
     constraints=("DeepEP V2.6 EPBuffer and DeepGEMM 2.9.4 grouped BF16 API; see dependency pins in docs",
                  "Explicit NCCL group, caller-owned EPBuffer and positive token capacity",
                  "NVIDIA GPU; hidden/intermediate widths divisible by 128; bias=False",
@@ -637,6 +708,9 @@ def build_deep_ep_deepgemm_moe(
                 "swiglu;bias=False;selected-softmax;sync-expand;wgrad=torch-fp32"
             )
 
+        def parameter_layouts(self):
+            return _swiglu_parameter_layouts(config, self.experts)
+
         def forward(self, hidden):
             if (self.parallel_buffer is not buffer or buffer.runtime is not runtime
                     or buffer.group is not process_group):
@@ -668,16 +742,21 @@ def build_deep_ep_deepgemm_moe(
             owner = torch.bucketize(rows, padded_ends, right=True).clamp_max(local_count - 1)
             layout = torch.where(rows < ends[owner], owner, -1).to(torch.int32).contiguous()
             weights = weights.masked_fill(layout < 0, 0).to(received.dtype)
-            gate_up = torch.stack([torch.cat((e.gate.weight, e.up.weight), dim=0)
-                                   for e in self.experts.values()])
-            down = torch.stack([e.down.weight for e in self.experts.values()])
+            gate_up = get_parameter_view(self, "gate_up.weight")
+            if gate_up is None:
+                gate_up = torch.stack([torch.cat((e.gate.weight, e.up.weight), dim=0)
+                                       for e in self.experts.values()])
+            down = get_parameter_view(self, "down.weight")
+            if down is None:
+                down = torch.stack([e.down.weight for e in self.experts.values()])
             projected = GroupedLinear.apply(received, gate_up, layout)
             gate, up = projected.chunk(2, dim=-1)
             activated = F.silu(gate) * up
             computed = GroupedLinear.apply(activated, down, layout)
             return Combine.apply((computed * weights[:, None]).contiguous(), handle).reshape(hidden.shape)
 
-    return DeepEPDeepGEMMMoE()
+    module = DeepEPDeepGEMMMoE()
+    return declare_parameter_layout(module, "moe.swiglu_expert_major.v1", packs=module.parameter_layouts())
 
 
 def _validate_deep_ep_tensors(hidden: Any, parameters: Any, device: Any, width: int) -> None:
@@ -771,6 +850,7 @@ def _flash_comm_reference_replay(
                          "Parameter replica reductions are caller-declared, outside this component."),
         ),)),
     parameter_schema="moe.router_global_swiglu_experts.v1",
+    parameter_layout_kind="packed", parameter_layout_recipe="moe.swiglu_expert_major.v1",
     constraints=("Reviewed FlashComm EPOverlapKernels API; see source pin and build requirements in docs",
                  "Explicit single-node NCCL group and caller-owned live EPOverlapKernels",
                  "NVIDIA GPU, BF16 complete SwiGLU experts, bias=False; widths divisible by 128",
@@ -909,6 +989,9 @@ def build_flash_comm_moe(
                 "gates=selected-softmax-fp32;forward=flashcomm;backward=native-all2all-replay;bias=False"
             )
 
+        def parameter_layouts(self):
+            return _swiglu_parameter_layouts(config, self.experts)
+
         def forward(self, hidden):
             if context_signature() != bound_context or self.parallel_buffer is not kernels:
                 raise ValueError("FlashComm context changed after module construction")
@@ -944,10 +1027,15 @@ def build_flash_comm_moe(
             if (aligned.reshape(group.size, local_count).sum(1) == 0).any().item():
                 raise ValueError("flash_comm requires every destination rank to receive at least one routed token")
             gates = selected.softmax(-1).contiguous()
-            w1 = torch.stack([torch.cat((expert.gate.weight, expert.up.weight), 0)
-                              for expert in self.experts.values()])
-            w2 = torch.stack([expert.down.weight for expert in self.experts.values()])
+            w1 = get_parameter_view(self, "gate_up.weight")
+            if w1 is None:
+                w1 = torch.stack([torch.cat((expert.gate.weight, expert.up.weight), 0)
+                                  for expert in self.experts.values()])
+            w2 = get_parameter_view(self, "down.weight")
+            if w2 is None:
+                w2 = torch.stack([expert.down.weight for expert in self.experts.values()])
             output = FlashForward.apply(flat, indices.contiguous(), gates, w1, w2)
             return output.reshape(hidden.shape)
 
-    return FlashCommMoE()
+    module = FlashCommMoE()
+    return declare_parameter_layout(module, "moe.swiglu_expert_major.v1", packs=module.parameter_layouts())

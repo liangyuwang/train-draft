@@ -12,6 +12,7 @@ from weakref import WeakValueDictionary
 
 from .config import ComponentFactory, GPTComponents, GPTConfig
 from .components import get_component_info, resolve_components
+from ...core.parameter_layout import validate_parameter_layout_contract
 
 
 BlockFactory = Callable[["GPTBuilder", int], Any]
@@ -86,6 +87,16 @@ class GPTBuilder:
         info = get_component_info(kind, getattr(choices, kind))
         module = factories[kind](self.config)
         children = self._modules(module, kind)
+        layout = validate_parameter_layout_contract(module)
+        if info is not None and info.parameter_layout_kind != "unknown":
+            if layout is None:
+                explicit_unknown = (hasattr(module, "_tierweave_parameter_layout_contract")
+                                    or callable(getattr(module, "parameter_layout_contract", None)))
+                if not explicit_unknown:
+                    raise ValueError("A registered parameter layout requires an explicit instance contract")
+            elif (layout.kind != info.parameter_layout_kind
+                  or layout.recipe != info.parameter_layout_recipe):
+                raise ValueError("Module parameter layout differs from its registered kind or recipe")
         if any(id(child) in self._component_modules for child in children):
             raise ValueError("GPT factories must return fresh modules for every component")
         self._component_modules.update((id(child), child) for child in children)

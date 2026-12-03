@@ -12,9 +12,12 @@ from dataclasses import dataclass
 from typing import Any, Mapping
 
 from ...core.weights import WeightView
+from ...core.parameter_layout import ParameterPack, bind_parameter_views
+from ...runtime.parameter_layout import packed_view, split_packed
 from .contracts import GradientSink
 from ..policy.contracts import AdapterPrecisionProfile
 from .component import ComponentBindings
+from .layouts import layout_snapshot, module_layout_state, same_layout_snapshot
 
 
 @dataclass
@@ -31,6 +34,7 @@ class ForwardRecord:
     parameters: dict[str, Any] | None = None
     weight_lease: WeightView | None = None
     input_version: int | None = None
+    parameter_layouts: tuple[ParameterPack, ...] = ()
 
     def release(self) -> None:
         """CPU cleanup task after backward completion and output consumption."""
@@ -43,6 +47,7 @@ class ForwardRecord:
         self.graph_output = None
         self.parameters = None
         self.weight_lease = None
+        self.parameter_layouts = ()
 
 
 class FunctionalBlock:
@@ -87,6 +92,10 @@ class FunctionalBlock:
         self.module = module
         self.parameter_names = dict(parameter_names)
         self.parameter_keys = tuple(dict.fromkeys(parameter_names.values()))
+        state = module_layout_state(module, self.parameter_names)
+        self._layout_bindings = state.packs
+        self._layout_declarations = state.declarations
+        self._direct_parameter_views = state.direct
         self._activation_policy = activation_policy
         self._component_bindings = ComponentBindings.from_module(
             module, self.parameter_names, supported_adapters=getattr(self, "supported_adapters", ()),
@@ -107,21 +116,71 @@ class FunctionalBlock:
     def precision_profile(self) -> AdapterPrecisionProfile | None:
         return self._precision_profile
 
+    @property
+    def parameter_layouts(self) -> tuple[ParameterPack, ...]:
+        return tuple(binding.bound for binding in self._layout_bindings)
+
+    @property
+    def parameter_layout_contracts(self) -> tuple[tuple[str, Any], ...]:
+        """Namespaced snapshots; None is unknown, including legacy pack-only modules."""
+        return tuple((item.path, item.contract) for item in self._layout_declarations)
+
+    def validate_parameter_layouts(self) -> None:
+        state = module_layout_state(self.module, self.parameter_names)
+        current = state.packs
+        if (not same_layout_snapshot(state.declarations, self._layout_declarations)
+                or state.direct != self._direct_parameter_views
+                or len(current) != len(self._layout_bindings) or any(
+            new.path != old.path or new.module is not old.module or new.local != old.local or new.bound != old.bound
+            for new, old in zip(current, self._layout_bindings)
+        )):
+            raise RuntimeError("Parameter layout declarations changed; rebuild the adapter and storage plan")
+
+    def _check_layout_declarations(self) -> None:
+        if not same_layout_snapshot(layout_snapshot(self.module), self._layout_declarations):
+            raise RuntimeError("Parameter layout declarations changed; rebuild the adapter and storage plan")
+
     def validate_parameter_precision(self, parameters: Any) -> None:
         """Validate selected recipes against resolved store metadata, not initial tensors."""
         if self._component_bindings is not None:
             self._component_bindings.validate_parameters(self.module, parameters)
 
-    def _parameters(self, lease: WeightView, *, grad: bool) -> tuple[dict[str, Any], dict[str, Any]]:
+    def _parameters(self, lease: WeightView, *, grad: bool) -> tuple[Any, ...]:
+        import torch
+
+        self._check_layout_declarations()
         if lease.released:
             raise RuntimeError("Block cannot use a released weight lease")
         missing = set(self.parameter_keys) - set(lease.tensors)
         if missing:
             raise ValueError(f"Block is missing parameter weights: {sorted(missing)}")
-        unique = {
-            key: lease.tensors[key].detach().requires_grad_(grad) for key in self.parameter_keys
-        }
-        return {name: unique[key] for name, key in self.parameter_names.items()}, unique
+        for key, shape in self._direct_parameter_views:
+            tensor = lease.tensors[key]
+            if (not isinstance(tensor, torch.Tensor) or tensor.layout != torch.strided
+                    or tuple(tensor.shape) != shape or not tensor.is_contiguous()):
+                raise ValueError(f"Direct parameter {key!r} requires a contiguous strided tensor with shape {shape}")
+        supplied = {layout.name: layout for layout in getattr(lease, "parameter_layouts", ())}
+        selected = tuple(binding for binding in self._layout_bindings if binding.bound.name in supplied)
+        if any(supplied[binding.bound.name] != binding.bound for binding in selected):
+            raise ValueError("Weight lease parameter layout differs from the component declaration")
+        grouped = {key for binding in selected for key in binding.bound.keys}
+        unique = {key: lease.tensors[key].detach().requires_grad_(grad)
+                  for key in self.parameter_keys if key not in grouped}
+        logical, views = dict(unique), {}
+        # Logical views must retain their connection even when the caller's
+        # surrounding training task disables autograd before invoking us.
+        with torch.enable_grad() if grad else torch.no_grad():
+            for binding in selected:
+                layout = binding.bound
+                if layout.name in self.parameter_keys:
+                    raise ValueError("Parameter identity collides with a physical layout identity")
+                leaf = packed_view(lease.tensors, layout).requires_grad_(grad)
+                unique[layout.name] = leaf
+                logical.update(split_packed(leaf, layout))
+                views[id(binding.module), binding.local.name] = (
+                    leaf.permute(layout.permutation) if layout.permutation else leaf)
+        return ({name: logical[key] for name, key in self.parameter_names.items()}, unique, views,
+                tuple(binding.bound for binding in selected))
 
     @staticmethod
     def _preserve_weight_alias(value: Any, lease: WeightView) -> Any:
@@ -166,7 +225,7 @@ class FunctionalBlock:
             self._component_bindings.validate_runtime(self.module, lease, input, phase="forward")
         input_version = self._input_version(input)
         retain = self.activation_policy == "retain"
-        parameters, unique = self._parameters(lease, grad=retain)
+        parameters, unique, parameter_views, layouts = self._parameters(lease, grad=retain)
         cpu_rng = torch.get_rng_state() if not retain else None
         cuda_rng = (torch.cuda.get_rng_state(input.device)
                     if not retain and input.device.type == "cuda" else None)
@@ -174,7 +233,7 @@ class FunctionalBlock:
         graph_input = input.detach()
         if retain:
             graph_input.requires_grad_(graph_input.is_floating_point() or graph_input.is_complex())
-        with torch.enable_grad() if retain else torch.no_grad():
+        with bind_parameter_views(parameter_views), torch.enable_grad() if retain else torch.no_grad():
             output = torch.func.functional_call(
                 self.module, parameters, (graph_input if retain else input,), tie_weights=True, strict=True
             )
@@ -189,6 +248,7 @@ class FunctionalBlock:
             activation_policy=self.activation_policy, graph_output=output if retain else None,
             parameters=unique if retain else None, weight_lease=lease if retain else None,
             input_version=input_version,
+            parameter_layouts=layouts,
         )
 
     def backward(
@@ -207,6 +267,7 @@ class FunctionalBlock:
         """
         import torch
 
+        self._check_layout_declarations()
         if torch.is_inference_mode_enabled():
             raise RuntimeError("FunctionalBlock training cannot run under inference_mode")
         if record.consumed:
@@ -232,9 +293,12 @@ class FunctionalBlock:
             if record.weight_lease is not lease or record.parameters is None or record.graph_output is None:
                 raise RuntimeError("Retained backward requires its original forward weight lease and graph")
             input, unique = record.input, record.parameters
+            layouts = record.parameter_layouts
         else:
-            parameters, unique = self._parameters(lease, grad=True)
+            parameters, unique, parameter_views, layouts = self._parameters(lease, grad=True)
             input = record.input.detach()
+            if layouts != record.parameter_layouts:
+                raise RuntimeError("Recomputation must preserve the forward physical parameter layouts")
         differentiable_input = input.is_floating_point() or input.is_complex()
         if not retain:
             input.requires_grad_(differentiable_input)
@@ -256,7 +320,7 @@ class FunctionalBlock:
             devices = [input.device.index] if input.device.type == "cuda" else []
             # Only replay is invisible to the caller's RNG. A custom backward
             # may sample randomness and must consume the current state normally.
-            with torch.random.fork_rng(devices=devices), torch.enable_grad():
+            with torch.random.fork_rng(devices=devices), bind_parameter_views(parameter_views), torch.enable_grad():
                 torch.set_rng_state(record.cpu_rng)
                 if record.cuda_rng is not None:
                     torch.cuda.set_rng_state(record.cuda_rng, input.device)
@@ -268,15 +332,35 @@ class FunctionalBlock:
                     self._component_bindings.validate_output(output, phase="forward")
             gradients = differentiate(output)
         self._check_input(input, record.input_version, "during backward")
+        produced = dict(zip(unique, gradients))
+        logical_gradients = {key: value for key, value in produced.items()
+                             if key not in {layout.name for layout in layouts}}
+        # A backend may return a strided canonical gradient. Materialize once
+        # per physical family before deriving logical views, never per expert.
+        for layout in layouts:
+            gradient = produced[layout.name]
+            if gradient is not None:
+                gradient = gradient.contiguous()
+                produced[layout.name] = gradient
+                logical_gradients.update(split_packed(gradient, layout))
+            else:
+                logical_gradients.update(dict.fromkeys(layout.keys))
         if self._component_bindings is not None:
-            for key, gradient in zip(unique, gradients):
+            for key, gradient in logical_gradients.items():
                 self._component_bindings.validate_gradient(key, gradient)
             if differentiable_input:
                 self._component_bindings.validate_output(
                     gradients[-1] if gradients[-1] is not None else input, phase="backward",
                 )
-        for key, gradient in zip(unique, gradients):
-            store.accumulate(key, gradient)
+        grouped = set()
+        accumulate_packed = getattr(store, "accumulate_packed", None)
+        if callable(accumulate_packed):
+            for layout in layouts:
+                accumulate_packed(layout, produced[layout.name])
+                grouped.update(layout.keys)
+        for key, gradient in logical_gradients.items():
+            if key not in grouped:
+                store.accumulate(key, gradient)
         record.consumed = True
         if not differentiable_input:
             return None

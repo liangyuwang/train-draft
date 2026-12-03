@@ -21,6 +21,8 @@ Each call starts from zero state. No short convolution, grouped value heads,
 padding mask, variable-length packing, CP, persistent state or incremental decode.
 Configure head_dim/value_head_dim, qk_norm_eps and scale with factory kwargs or
 partial. Dropout must be zero; external kernels load only when selected.
+Both factories declare all projections, decay parameters and output-norm scale
+as direct contiguous parameters; no physical parameter pack is required.
 The FLA contract was reviewed at flash-linear-attention commit
 4be5978b2636e0d59d364931fb790b88c71ff3ec, fla/ops/gated_delta_rule/chunk.py:
 B,T,H,D tensors, log-space g, post-sigmoid beta, no head_first argument.
@@ -31,6 +33,7 @@ import math
 from typing import Any
 
 from ...config import GPTConfig
+from .....core.parameter_layout import declare_parameter_layout
 from ..precision_recipes import _matching_contracts
 from ..registry import register_component
 
@@ -196,6 +199,7 @@ def _build(config: GPTConfig, *, head_dim: int, value_head_dim: int,
             "reduction_accumulation": "backend_defined", "projection_arithmetic": "backend_defined"},
         constraints=("Zero initial state is internal; neither persistent state nor decode-cache ports are exposed.",)),
     dtypes=("float16", "bfloat16", "float32", "float64"), parameter_schema=_SCHEMA,
+    parameter_layout_kind="direct", parameter_layout_recipe="attention.gated_delta.direct.v1",
     constraints=("Local full sequences; zero initial state; no short convolution, CP or cache",
                  "Dropout=0; explicit matching input/parameter dtypes; no autocast",
                  "L2-normalized SiLU Q/K, SiLU V, learned log decay and sigmoid beta, gated per-head RMSNorm"),
@@ -205,12 +209,14 @@ def gated_delta_attention(config: GPTConfig, *, head_dim: int | None = None,
                           scale: float | None = None) -> Any:
     """Construct the PyTorch recurrence; head widths default to hidden_size/num_heads."""
     head_dim, value_head_dim, scale = _configuration(config, head_dim, value_head_dim, qk_norm_eps, scale)
-    return _build(config, head_dim=head_dim, value_head_dim=value_head_dim, qk_norm_eps=qk_norm_eps, scale=scale)
+    module = _build(config, head_dim=head_dim, value_head_dim=value_head_dim, qk_norm_eps=qk_norm_eps, scale=scale)
+    return declare_parameter_layout(module, "attention.gated_delta.direct.v1")
 
 
 @register_component(
     "attention", "fla_gated_delta", backend="fla", dependencies=("torch", "flash-linear-attention", "triton"),
     modes=("training", "prefill"), devices=("cuda",), dtypes=("float16", "bfloat16"), parameter_schema=_SCHEMA,
+    parameter_layout_kind="direct", parameter_layout_recipe="attention.gated_delta.direct.v1",
     contracts=_matching_contracts(
         "tierweave.attention.fla_gated_delta", modes=("training", "prefill"), dtypes=("float16", "bfloat16"),
         forward_guarantees={"qk_normalization": "float32", "decay_gate": "float32", "beta": "float32",
@@ -234,8 +240,9 @@ def fla_gated_delta_attention(config: GPTConfig, *, head_dim: int | None = None,
         from fla.ops.gated_delta_rule import chunk_gated_delta_rule
     except (ImportError, OSError) as error:
         raise ImportError("fla_gated_delta requires an external compatible flash-linear-attention CUDA installation") from error
-    return _build(config, head_dim=head_dim, value_head_dim=value_head_dim,
-                  qk_norm_eps=qk_norm_eps, scale=scale, kernel=chunk_gated_delta_rule)
+    module = _build(config, head_dim=head_dim, value_head_dim=value_head_dim,
+                    qk_norm_eps=qk_norm_eps, scale=scale, kernel=chunk_gated_delta_rule)
+    return declare_parameter_layout(module, "attention.gated_delta.direct.v1")
 
 
 __all__ = ("gated_delta_attention", "fla_gated_delta_attention")

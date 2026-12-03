@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import Mapping, Sequence
 
+from ...core.parameter_layout import ParameterPack, parameter_transfer_blocks
 from .layout import BucketLayout
 from ..optimizers.contracts import OptimizerPlan
 
@@ -15,12 +16,22 @@ TEMPORARY_DEVICE_SLOT_GROUPS = frozenset({
 })
 
 
+def _transfer_sizes(
+    parameters: Mapping[str, tuple[int, str]], layouts: Sequence[ParameterPack],
+) -> dict[str, int]:
+    sizes: dict[str, int] = {}
+    for _, numel, dtype in parameter_transfer_blocks(parameters, layouts):
+        sizes[dtype] = sizes.get(dtype, 0) + numel
+    return sizes
+
+
 def buffer_slot_layouts(
     parameters: Mapping[str, tuple[int, str, str, tuple[str, ...]]],
     buckets: Sequence[BucketLayout], rank: int, prefetch_depth: int, optimizer_window: int,
     invocation_keys: Sequence[Sequence[str]] = (), *, retained_keys: Sequence[str] = (),
     gradient_residencies: Mapping[str, str] | None = None, grad_transfer_window: int = 2,
     optimizer_plans: Mapping[str, OptimizerPlan] | None = None,
+    parameter_layouts: Sequence[ParameterPack] = (),
 ) -> tuple[dict[str, tuple[dict[str, int], int]], dict[str, tuple[dict[str, int], int]]]:
     """Parameter values are (numel, compute dtype, residency, owner state names).
 
@@ -35,6 +46,8 @@ def buffer_slot_layouts(
     Gradient receives reserve each produced compute dtype plus FP32, without a
     GPU casting/packing buffer. An adapter may produce FP32 weight gradients
     even when its compute weights are low precision.
+    Transfer capacities include physical-pack alignment padding in the exact
+    invocation/retained-key order used by the runtime's typed slot allocator.
     CPU-gradient owners with CPU master/state require explicit optimizer plans.
     A declared state-free transform tail reserves only its actual input/output
     payloads; state field names never select a computation or device transfer.
@@ -47,11 +60,9 @@ def buffer_slot_layouts(
     retained_keys = tuple(retained_keys)
     if any(key not in parameters for key in retained_keys):
         raise ValueError("Retained weight keys must identify local parameters")
-    retained = {key for key in retained_keys if parameters[key][2] == "streamed"}
-    retained_sizes: dict[str, int] = {}
-    for key in retained:
-        numel, dtype, _, _ = parameters[key]
-        retained_sizes[dtype] = retained_sizes.get(dtype, 0) + numel
+    retained = tuple(key for key in dict.fromkeys(retained_keys) if parameters[key][2] == "streamed")
+    retained_sizes = _transfer_sizes({key: parameters[key][:2] for key in retained}, parameter_layouts)
+    retained_set = set(retained)
     calls = tuple(tuple(dict.fromkeys(keys)) for keys in invocation_keys) or (tuple(parameters),)
     planned_gradients = {key: bucket.gradient_residency for bucket in buckets for key in bucket.keys}
     gradient_residencies = dict(planned_gradients if gradient_residencies is None else gradient_residencies)
@@ -71,15 +82,25 @@ def buffer_slot_layouts(
     gradient_receives: dict[str, int] = {}
     weights: dict[str, int] = {}
     for keys in calls:
-        sizes: dict[str, int] = {}
-        gradient_sizes: dict[str, int] = {}
+        weight_templates: dict[str, tuple[int, str]] = {}
+        gradient_templates: dict[str, tuple[int, str]] = {}
+        cpu_keys = set()
         for key in keys:
             numel, dtype, residency, _ = parameters[key]
-            if residency == "streamed" and key not in retained:
-                sizes[dtype] = sizes.get(dtype, 0) + numel
+            if residency == "streamed" and key not in retained_set:
+                weight_templates[key] = numel, dtype
             if gradient_residencies.get(key, "device") == "cpu":
+                cpu_keys.add(key)
                 for produced_dtype in {dtype, "float32"}:
-                    gradient_sizes[produced_dtype] = gradient_sizes.get(produced_dtype, 0) + numel
+                    gradient_templates[f"{key}:{produced_dtype}"] = numel, produced_dtype
+        gradient_layouts = []
+        for layout in parameter_layouts:
+            if set(layout.keys).issubset(cpu_keys):
+                for dtype in {parameters[layout.keys[0]][1], "float32"}:
+                    gradient_layouts.append(layout.bind(
+                        {key: f"{key}:{dtype}" for key in layout.keys}, name=f"{layout.name}:{dtype}"))
+        sizes = _transfer_sizes(weight_templates, parameter_layouts)
+        gradient_sizes = _transfer_sizes(gradient_templates, gradient_layouts)
         for dtype, numel in sizes.items():
             weights[dtype] = max(weights.get(dtype, 0), numel)
         for dtype, numel in gradient_sizes.items():

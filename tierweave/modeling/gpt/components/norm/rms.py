@@ -14,6 +14,7 @@ Implementation index (slot: norm; all support training/prefill/decode):
 
 No communication or persistent buffers. Liger requires plain local tensors and
 first-order, one-backward-per-forward use; shared validation is in ../utils.py.
+Each factory declares its complete scale vector as a direct contiguous parameter.
 Exact dependencies and dtype constraints are in each register_component record.
 """
 from __future__ import annotations
@@ -21,6 +22,7 @@ from __future__ import annotations
 from typing import Any
 
 from ...config import GPTConfig
+from .....core.parameter_layout import declare_parameter_layout
 from ..precision_recipes import _matching_contracts
 from ..registry import register_component
 from ..utils import _validate_liger_tensors
@@ -35,7 +37,8 @@ from ..utils import _validate_liger_tensors
                         backward_guarantees={"normalization_operands": "float32",
                                              "reduction_accumulation": "backend_defined"},
                         constraints=("Normalization explicitly converts even float64 input to float32 before casting back and applying scale.",)),
-                    devices=("cpu", "cuda"), parameter_schema="rms_norm.weight.v1")
+                    devices=("cpu", "cuda"), parameter_schema="rms_norm.weight.v1",
+                    parameter_layout_kind="direct", parameter_layout_recipe="norm.rms.direct.v1")
 def rms_norm(config: GPTConfig) -> Any:
     import torch
     from torch import nn
@@ -50,7 +53,7 @@ def rms_norm(config: GPTConfig) -> Any:
             value = value * torch.rsqrt(value.square().mean(dim=-1, keepdim=True) + config.norm_eps)
             return value.to(hidden.dtype) * self.weight
 
-    return RMSNorm()
+    return declare_parameter_layout(RMSNorm(), "norm.rms.direct.v1")
 
 
 @register_component(
@@ -60,6 +63,7 @@ def rms_norm(config: GPTConfig) -> Any:
         "tierweave.norm.torch_rms", forward_guarantees={"normalization_arithmetic": "backend_defined"},
         backward_guarantees={"normalization_arithmetic": "backend_defined"}),
     devices=("cpu", "cuda"), parameter_schema="rms_norm.weight.v1",
+    parameter_layout_kind="direct", parameter_layout_recipe="norm.rms.direct.v1",
     constraints=("Requires torch.nn.RMSNorm; native reduction and casting may differ from rms_norm.",),
 )
 def torch_rms_norm(config: GPTConfig) -> Any:
@@ -68,7 +72,7 @@ def torch_rms_norm(config: GPTConfig) -> Any:
 
     if not hasattr(nn, "RMSNorm"):
         raise ImportError("norm/torch_rms_norm requires a PyTorch version providing torch.nn.RMSNorm")
-    return nn.RMSNorm(config.hidden_size, eps=config.norm_eps)
+    return declare_parameter_layout(nn.RMSNorm(config.hidden_size, eps=config.norm_eps), "norm.rms.direct.v1")
 
 
 @register_component(
@@ -81,6 +85,7 @@ def torch_rms_norm(config: GPTConfig) -> Any:
         constraints=("Liger llama casting with zero offset; first-order autograd, one backward per forward.",)),
     devices=("cuda",), dtypes=("float16", "bfloat16", "float32"),
     parameter_schema="rms_norm.weight.v1",
+    parameter_layout_kind="direct", parameter_layout_recipe="norm.rms.direct.v1",
     constraints=("Plain local strided tensors on one CUDA device; input and weight must have the same dtype.",
                  "Nonempty input with configured feature width and one-dimensional norm parameters.",
                  "Llama casting, zero weight offset; backward does not overwrite its incoming gradient.",
@@ -104,8 +109,9 @@ def liger_rms_norm(config: GPTConfig) -> Any:
                 raise ValueError("norm/liger_rms_norm requires matching input and weight dtypes")
             return super().forward(hidden)
 
-    return LocalRMSNorm(config.hidden_size, eps=config.norm_eps, offset=0.0,
-                        casting_mode="llama", init_fn="ones", in_place=False)
+    return declare_parameter_layout(LocalRMSNorm(config.hidden_size, eps=config.norm_eps, offset=0.0,
+                                                 casting_mode="llama", init_fn="ones", in_place=False),
+                                    "norm.rms.direct.v1")
 
 
 __all__ = ("rms_norm", "torch_rms_norm", "liger_rms_norm")

@@ -51,6 +51,15 @@ from .storage import (
     ParameterRegion,
     StorageArena,
 )
+from .parameter_layout import (
+    DirectParameterLayout,
+    ParameterPack,
+    ParameterLayoutContract,
+    declare_parameter_layout,
+    get_parameter_layout_contract,
+    validate_parameter_layout_contract,
+    get_parameter_view,
+)
 from .collectives import (
     CpuCommunicationPlan,
     SharedCollectiveRoute,
@@ -91,6 +100,13 @@ __all__ = [
     "AdapterPhasePrecision",
     "ParameterRegion",
     "StorageArena",
+    "ParameterPack",
+    "DirectParameterLayout",
+    "ParameterLayoutContract",
+    "declare_parameter_layout",
+    "get_parameter_layout_contract",
+    "validate_parameter_layout_contract",
+    "get_parameter_view",
     "CpuCommunicationPlan",
     "SharedCollectiveRoute",
 ]

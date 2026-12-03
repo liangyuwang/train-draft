@@ -94,6 +94,7 @@ class TrainingEngine(_PhaseOperations, _PlanOperations, _CommunicationOperations
         self.invocations = resolve_invocation_precision(
             invocations, {key: entry.spec for key, entry in store.entries.items()}, rank=store.rank,
         )
+        self._validate_parameter_layouts(self.invocations)
         self._local_block_plans = tuple(call.plan for call in self.invocations)
         self._activation_signature = tuple(
             (call.id, call.activation_policy, call.activation_bytes) for call in self.invocations
@@ -282,8 +283,7 @@ class TrainingEngine(_PhaseOperations, _PlanOperations, _CommunicationOperations
                 actual_groups=actual_groups, rank=store.rank,
             )
         self._validate_staging_budget()
-        retained_bytes = sum(store.entries[key].backing.numel() * store.entries[key].backing.element_size()
-                             for key in self.retained_keys)
+        retained_bytes = self._retained_weight_bytes()
         if (self.config.max_retained_bytes is not None
                 and retained_bytes > self.config.max_retained_bytes):
             raise ValueError("Retained streamed weights exceed max_retained_bytes before activation storage")
