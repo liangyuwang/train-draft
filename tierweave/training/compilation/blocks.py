@@ -14,6 +14,7 @@ from ..adapters.contracts import Invocation
 from ...core.communication import CommunicationCall
 from ...runtime.parameter_layout import split_packed
 from ...runtime.weights import Residency, lease_owns_storage
+from ...runtime.backends.device import device_operations_for
 from ..state.store import ParameterStore
 from .bindings import require_step_bindings
 
@@ -117,6 +118,7 @@ class RankLoweringContext:
     phase_tasks: dict[tuple[int, str, str], str] = field(default_factory=dict, init=False)
     retained_load: str | None = field(default=None, init=False)
     retained_input_release: str | None = field(default=None, init=False)
+    device_operations: Any = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.reader_releases = {key: [] for key in self.store.entries}
@@ -145,17 +147,18 @@ class RankLoweringContext:
             if self.graph is not graph:
                 raise ValueError("All virtual pipeline chunks must share one task graph")
             return
+        self.device_operations = device_operations_for(self.store)
         self.graph = graph
         external_event = None
-        if not self.dynamic_step and self.capture_external_stream and self.store.device.type == "cuda":
-            import torch
-
-            external_event = torch.cuda.current_stream(self.store.device).record_event()
+        record_event = self.device_operations.record_external_event
+        wait_event = self.device_operations.wait_external_event
+        if not self.dynamic_step and self.capture_external_stream and record_event is not None:
+            external_event = record_event()
 
         def begin(ctx: TaskContext) -> None:
             event = require_step_bindings(ctx).external_event if self.dynamic_step else external_event
             if event is not None:
-                ctx.backend.torch.cuda.current_stream(self.store.device).wait_event(event)
+                wait_event(event, ctx)
             self.store.begin_step(self.version_for(ctx))
 
         self.add(self.begin_id, Lane.COMPUTE, begin, public=True)
@@ -263,25 +266,22 @@ class _ChunkLowerer:
         self, name: str, microbatch: int, field: str, dependencies: Sequence[str],
         *, output_id: str | None = None,
     ) -> str:
-        def stage(ctx: TaskContext) -> Any:
-            import torch
+        stage_input = self.rank_context.device_operations.stage_input
+        copy_input = self.rank_context.device_operations.copy_input
 
+        def stage(ctx: TaskContext) -> Any:
             batches = require_step_bindings(ctx).batches if self.rank_context.dynamic_step else self.rank_context.batches
             payload = getattr(batches[microbatch], field)
             if field == "input" and payload is None:
                 raise ValueError("The first pipeline stage needs each microbatch input")
-            if isinstance(payload, torch.Tensor) and payload.device.type == "cpu" and self.store.device.type == "cuda":
-                return payload if payload.is_pinned() else payload.pin_memory()
-            return payload
+            return stage_input(payload)
 
         staged = self._add(f"{name}_stage", Lane.CPU, stage, (self.begin_id, *dependencies))
 
         def copy(ctx: TaskContext) -> Any:
-            import torch
-
             value = ctx.get(staged)
             ctx.retain(value)
-            return value.to(self.store.device, non_blocking=True) if isinstance(value, torch.Tensor) else value
+            return copy_input(value)
 
         return self._add(output_id or name, Lane.H2D, copy, (staged, self.begin_id), public=output_id is not None)
 
@@ -422,17 +422,10 @@ class _ChunkLowerer:
             return gradient, scaled.detach()
 
         loss_id = self._add(f"mb{microbatch}/loss", Lane.COMPUTE, loss, (output_id, target_id))
+        copy_scalar_to_host = self.rank_context.device_operations.copy_scalar_to_host
 
         def copy_loss(ctx: TaskContext) -> Any:
-            import torch
-
-            value = ctx.get(loss_id)[1]
-            if value.device.type == "cpu":
-                return value.reshape(())
-            host = torch.empty((), dtype=value.dtype, device="cpu", pin_memory=self.store.device.type == "cuda")
-            host.copy_(value.reshape(()), non_blocking=True)
-            ctx.retain(value, host)
-            return host
+            return copy_scalar_to_host(ctx.get(loss_id)[1], ctx)
 
         self.loss_copies.append(self._add(f"mb{microbatch}/loss_host", Lane.D2H, copy_loss, (loss_id,)))
         self._add(task_id, Lane.COMPUTE, lambda ctx: ctx.get(loss_id)[0], (loss_id,), public=True)

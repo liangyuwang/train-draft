@@ -35,6 +35,12 @@ compiler with inert metadata. Generic graph certification stays in
 `tierweave.compiler`, and storage/stream/communication mechanisms stay in
 `tierweave.runtime`.
 
+Device-specific pin/copy/event and random-stream mechanics are prepared by the
+[runtime device boundary](../runtime/README.md#prepared-device-operations).
+Training binds these operations while retaining recompute decisions, checkpoint
+schemas, gradient/version ownership and optimizer mathematics. Metadata-only
+compilation continues to work without importing PyTorch.
+
 Contracts live with their owning feature. [contracts.py](contracts.py) only
 preserves the aggregate configuration/step-record imports; new internal code
 uses their canonical modules. Subpackage initializers are API facades, not

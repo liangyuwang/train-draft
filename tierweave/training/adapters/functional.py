@@ -21,6 +21,7 @@ from ...core.communication import GroupSpec
 from ...core.step_context import StepContext, bind_step_context, current_step_context
 from ...runtime.parameter_layout import packed_view, split_packed
 from ...runtime.weights import lease_owns_storage
+from ...runtime.backends.rng import TorchRNGOperations, prepare_rng
 from .contracts import GradientSink
 from ..policy.contracts import AdapterPrecisionProfile
 from .component import ComponentBindings
@@ -117,6 +118,9 @@ class FunctionalBlock:
         self._bound_layouts = tuple(binding.bound for binding in self._layout_bindings)
         self._parameter_key_set = frozenset(self.parameter_keys)
         self._selected_layouts_cache = None
+        # Legacy/custom weight views lack prepared runtime operations. Retain
+        # only their most recent device binding, never inputs or RNG snapshots.
+        self._rng_operations_cache: TorchRNGOperations | None = None
         checks = {}
         for declaration in state.declarations:
             contract = declaration.contract
@@ -322,6 +326,17 @@ class FunctionalBlock:
         if self._input_version(input) != version:
             raise RuntimeError(f"Block input was modified in place {phase}")
 
+    def _rng_operations(self, lease: WeightView, device: Any) -> TorchRNGOperations:
+        operations = getattr(lease, "device_operations", None)
+        if operations is not None and operations.device == device:
+            rng = getattr(operations, "rng", None)
+            if rng is not None:
+                return rng
+        cached = self._rng_operations_cache
+        if cached is None or cached.device != device:
+            cached = self._rng_operations_cache = prepare_rng(device)
+        return cached
+
     def forward(self, input: Any, lease: WeightView, version: int) -> ForwardRecord:
         import torch
 
@@ -338,9 +353,10 @@ class FunctionalBlock:
         retain = self.activation_policy == "retain"
         parameters, unique, parameter_views, layouts = self._parameters(lease, grad=retain)
         replay_rng = not retain and self._schema.replay_rng
-        cpu_rng = torch.get_rng_state() if replay_rng else None
-        cuda_rng = (torch.cuda.get_rng_state(input.device)
-                    if replay_rng and input.device.type == "cuda" else None)
+        rng = self._rng_operations(lease, input.device) if replay_rng else None
+        cpu_rng = rng.get_cpu_state() if rng is not None else None
+        cuda_rng = (rng.get_device_state()
+                    if rng is not None and rng.get_device_state is not None else None)
         training = self._schema.training()
         graph_input = input.detach()
         if retain:
@@ -441,16 +457,16 @@ class FunctionalBlock:
         if retain:
             gradients = differentiate(record.graph_output)
         else:
-            devices = [input.device.index] if input.device.type == "cuda" else []
+            rng = self._rng_operations(lease, input.device) if record.cpu_rng is not None else None
             # Only replay is invisible to the caller's RNG. A custom backward
             # may sample randomness and must consume the current state normally.
-            with (torch.random.fork_rng(devices=devices) if record.cpu_rng is not None else nullcontext(),
+            with (rng.fork() if rng is not None else nullcontext(),
                   bind_parameter_views(parameter_views),
                   bind_parameter_checks(self._parameter_checks, parameters, parameter_views), torch.enable_grad()):
-                if record.cpu_rng is not None:
-                    torch.set_rng_state(record.cpu_rng)
+                if rng is not None:
+                    rng.set_cpu_state(record.cpu_rng)
                 if record.cuda_rng is not None:
-                    torch.cuda.set_rng_state(record.cuda_rng, input.device)
+                    rng.set_device_state(record.cuda_rng)
                 output = self._injection(parameters, input)
                 self._check_input(input, record.input_version, "during recomputation")
                 if self._component_bindings is not None:

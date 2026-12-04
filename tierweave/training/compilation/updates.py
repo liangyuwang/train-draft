@@ -14,6 +14,7 @@ from typing import Any, Callable, Mapping, Protocol, Sequence
 from ...core.communication import CommunicationCall
 from ...runtime.distributed import Communicator
 from ...runtime.weights import Residency
+from ...runtime.backends.device import device_operations_for
 from ...core.graph import Lane, Task, TaskContext, TaskGraph
 from ..state.layout import BucketLayout, ParameterRegion
 from ..state.store import ParameterStore
@@ -357,14 +358,12 @@ class UpdateGraphBuilder:
         acceptance_id: str | None = None
         local_statistics_ids: dict[str, str] = {}
         if self.settings.check_finite or self.settings.max_grad_norm is not None:
+            copy_to_host = device_operations_for(self.store).copy_to_host
+
             def copy_statistics(ctx: TaskContext, source: str) -> Any:
                 import torch
 
-                value = ctx.get(source)
-                host = torch.empty(value.shape, dtype=torch.float32, pin_memory=self.store.device.type == "cuda")
-                host.copy_(value, non_blocking=True)
-                ctx.retain(host)
-                return host
+                return copy_to_host(ctx.get(source), ctx, dtype=torch.float32)
 
             clipping = self.settings.max_grad_norm is not None
             calculation = squared_norm_statistics if clipping else finite_statistics

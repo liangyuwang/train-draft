@@ -1,7 +1,8 @@
 """RNG fast paths require explicit effect evidence and observable invalidation."""
 import importlib.util
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 @unittest.skipUnless(importlib.util.find_spec('torch'), 'Requires existing PyTorch')
@@ -30,16 +31,49 @@ class ForwardEffectTests(unittest.TestCase):
 
     def test_declared_rng_free_recompute_has_no_rng_snapshot_or_fork(self):
         torch = self.torch
+        from tierweave.runtime.backends.rng import TorchRNGOperations
+
         module = self.declare(torch.nn.Linear(3, 2), False)
         block, lease = self.prepare(module)
         value = torch.randn(4, 3)
+        fail_rng = Mock(side_effect=AssertionError('Prepared RNG callback used'))
+        lease.device_operations = SimpleNamespace(
+            device=value.device,
+            rng=TorchRNGOperations(value.device, fail_rng, fail_rng, fail_rng, fail_rng, fail_rng),
+        )
         with patch('torch.get_rng_state', side_effect=AssertionError('RNG snapshot')), \
              patch('torch.set_rng_state', side_effect=AssertionError('RNG restore')), \
-             patch('torch.random.fork_rng', side_effect=AssertionError('RNG fork')):
+             patch('torch.random.fork_rng', side_effect=AssertionError('RNG fork')), \
+             patch.object(block, '_rng_operations', side_effect=AssertionError('RNG binding')):
             record = block.forward(value, lease, 0)
             actual = block.backward(record, torch.ones_like(record.output), lease, self.sink())
+        fail_rng.assert_not_called()
         torch.testing.assert_close(actual, module.weight.sum(0).expand_as(value))
         self.assertIsNone(record.cpu_rng)
+
+    def test_partial_device_capability_keeps_random_replay(self):
+        torch = self.torch
+        from tierweave.runtime.backends.rng import prepare_rng
+
+        class Random(torch.nn.Module):
+            def forward(self, value):
+                return value * torch.rand_like(value)
+
+        for capability in (SimpleNamespace(device=torch.device('cpu')),
+                           SimpleNamespace(device=torch.device('cpu'), rng=None)):
+            with self.subTest(capability=capability):
+                block, lease = self.prepare(Random())
+                lease.device_operations = capability
+                value = torch.ones(2, 3)
+                with patch('tierweave.training.adapters.functional.prepare_rng', wraps=prepare_rng) as prepare:
+                    record = block.forward(value, lease, 0)
+                    torch.rand(7)
+                    rng = torch.get_rng_state().clone()
+                    actual = block.backward(record, torch.ones_like(value), lease, self.sink())
+                    prepare.assert_called_once_with(value.device)
+                self.assertIsNotNone(record.cpu_rng)
+                torch.testing.assert_close(actual, record.output)
+                self.assertTrue(torch.equal(torch.get_rng_state(), rng))
 
     def test_unknown_and_existing_hooks_replay_random_forward(self):
         torch = self.torch

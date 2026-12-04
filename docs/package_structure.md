@@ -47,6 +47,8 @@ tierweave/
     executor.py            Incremental ready queues, traces and ThreadBackend
     profiling.py           Opt-in host intervals and separate CUDA lane durations
     backends/torch.py      PyTorch stream/event backend
+    backends/device.py     Prepared CPU/CUDA transfers and external-event mechanics
+    backends/rng.py        Random-stream capture/replay and device-state validation
     distributed.py         ProcessGroups and Communicator execution
     coalescing.py          NCCL batch capability checks, submission and aggregate work
     memory.py              Bounded typed host/device slots and retirement leases

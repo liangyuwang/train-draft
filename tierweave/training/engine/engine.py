@@ -19,6 +19,7 @@ from ...core.pipeline_layout import PipelineLayout
 from ...core.step_context import Scalar
 from ...runtime.distributed import Communicator
 from ...runtime.executor import Executor
+from ...runtime.backends.device import device_operations_for
 from ..state.store import ParameterStore
 from ..compilation.updates import describe_local_buckets
 from ..compilation.joint import normalize_block_plans
@@ -100,6 +101,7 @@ class TrainingEngine(_PhaseOperations, _PlanOperations, _CommunicationOperations
         if referenced != set(store.entries):
             raise ValueError("Store keys must exactly match the invocations' unique parameter keys")
         self.store = store
+        self._record_external_event = device_operations_for(store).record_external_event
         self.optimizer_plan = getattr(getattr(store, "layout_plan", None), "optimizer_plan", None)
         self._optimizer_runtime = OptimizerRuntimeAdmission()
         self._optimizer_shards = ({} if self.optimizer_plan is None else
@@ -388,10 +390,7 @@ class TrainingEngine(_PhaseOperations, _PlanOperations, _CommunicationOperations
                 optimizer_configs = self._optimizer_runtime.resolve(
                     self.store.entries, self.optimizer_plan, step_context)
                 cached = self._cached_step(batches, loss_fn, loss_scale, phase)
-                event = None
-                if self.store.device.type == "cuda":
-                    import torch
-                    event = torch.cuda.current_stream(self.store.device).record_event()
+                event = self._record_external_event() if self._record_external_event is not None else None
                 bindings = StepBindings(self.version, batches, loss_fn, loss_scale, event, step_context,
                                         optimizer_configs)
                 if self.communicator is None or mesh is None:

@@ -171,6 +171,74 @@ class FunctionalActivationTests(unittest.TestCase):
                 record.release()
                 store.release_weights(lease)
 
+    def test_recompute_exception_restores_callers_rng(self):
+        torch = self.torch
+
+        class FailingReplay(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.ones(2, 2))
+
+            def forward(self, value):
+                output = value * self.weight * torch.rand_like(value)
+                if torch.is_grad_enabled():
+                    raise RuntimeError("replay failed")
+                return output
+
+        store, block = self.setup_block(FailingReplay(), "recompute", self.Residency.STREAMED)
+        lease = self.lease(store, block)
+        record = block.forward(torch.ones(2, 2), lease, 0)
+        torch.rand(7)
+        before_backward = torch.get_rng_state().clone()
+        with self.assertRaisesRegex(RuntimeError, "replay failed"):
+            block.backward(record, torch.ones_like(record.output), lease, store)
+        self.assertTrue(torch.equal(torch.get_rng_state(), before_backward))
+        self.assertFalse(record.consumed)
+        store.release_weights(lease)
+
+    def test_prepared_replay_preserves_snapshot_count_and_native_lease_binding(self):
+        torch = self.torch
+        from tierweave.runtime.backends.rng import prepare_rng
+
+        module = torch.nn.Sequential(torch.nn.Linear(2, 2), torch.nn.Dropout(0.4))
+        store, block = self.setup_block(module, "recompute", self.Residency.STREAMED)
+        lease = self.lease(store, block)
+        with patch.object(torch, "get_rng_state", wraps=torch.get_rng_state) as capture, \
+             patch.object(torch, "set_rng_state", wraps=torch.set_rng_state) as restore, \
+             patch.object(torch.random, "fork_rng", wraps=torch.random.fork_rng) as fork:
+            lease.device_operations = SimpleNamespace(
+                device=torch.device("cpu"), rng=prepare_rng("cpu"),
+            )
+            with patch("tierweave.training.adapters.functional.prepare_rng",
+                       side_effect=AssertionError("native lease must reuse prepared RNG")):
+                record = block.forward(torch.ones(2, 2), lease, 0)
+                self.assertEqual(capture.call_count, 1)
+                block.backward(record, torch.ones_like(record.output), lease, store)
+            # One forward snapshot and fork_rng's snapshot of the caller state;
+            # one replay restore and fork_rng's restore of that caller state.
+            self.assertEqual(capture.call_count, 2)
+            self.assertEqual(restore.call_count, 2)
+            fork.assert_called_once_with(devices=())
+        record.release()
+        store.release_weights(lease)
+
+    def test_legacy_weight_view_binds_rng_from_actual_input_once(self):
+        torch = self.torch
+        from tierweave.runtime.backends.rng import prepare_rng
+
+        # An adapter may own only a meta template; execution placement belongs
+        # to the injected weights and input, not the template parameter device.
+        template = torch.nn.Linear(2, 2, device="meta")
+        block = self.FunctionalBlock(template, {"weight": "weight", "bias": "bias"})
+        tensors = {"weight": torch.ones(2, 2), "bias": torch.zeros(2)}
+        legacy = SimpleNamespace(tensors=tensors, version=0, released=False)
+        with patch("tierweave.training.adapters.functional.prepare_rng", wraps=prepare_rng) as prepare:
+            first = block.forward(torch.ones(2, 2), legacy, 0)
+            second = block.forward(torch.ones(2, 2), legacy, 0)
+            prepare.assert_called_once_with(torch.device("cpu"))
+        torch.testing.assert_close(first.output, torch.full((2, 2), 2.0))
+        torch.testing.assert_close(second.output, first.output)
+
     def test_saved_input_mutation_is_rejected_without_copying_input(self):
         torch = self.torch
         for policy in ("recompute", "retain"):

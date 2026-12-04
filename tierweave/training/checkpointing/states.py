@@ -11,6 +11,10 @@ from collections.abc import Callable, Mapping, MutableMapping, Sequence
 import random
 from typing import Any
 
+from ...runtime.backends.rng import (
+    normalize_cuda_rng_devices, prepare_rng, selected_default_generators,
+    validate_generator_state,
+)
 from .contracts import StateDescriptor, clone_state, state_tensor_bytes, validate_state_tree
 
 
@@ -139,16 +143,6 @@ class StatefulState:
         self.value.load_state_dict(clone_state(state))
 
 
-def _generator_state(state: Any, device: Any, name: str) -> None:
-    import torch
-
-    if (not isinstance(state, torch.Tensor) or state.device.type != "cpu"
-            or state.dtype != torch.uint8 or state.ndim != 1 or not state.numel()):
-        raise ValueError(f"Checkpoint {name} must be a nonempty CPU byte tensor")
-    # Use a separate stream to validate the backend-specific byte format.
-    torch.Generator(device=device).set_state(state)
-
-
 class RNGState:
     """Default CPU/Python RNG and explicitly named or device-selected streams.
 
@@ -178,22 +172,11 @@ class RNGState:
         identities = [id(torch.default_generator), *(id(generator) for generator in streams.values())]
         if len(set(identities)) != len(identities):
             raise ValueError("Named RNG streams must be distinct from each other and the default CPU stream")
-        if isinstance(cuda_devices, (str, bytes)):
-            raise TypeError("cuda_devices must be a sequence of CUDA devices")
-        devices = []
-        for item in (() if cuda_devices is None else cuda_devices):
-            if type(item) is bool:
-                raise TypeError("A CUDA device index cannot be bool")
-            device = torch.device("cuda", item) if type(item) is int else torch.device(item)
-            if device.type != "cuda":
-                raise ValueError("cuda_devices must contain only CUDA devices")
-            if device.index is None:
-                device = torch.device("cuda", torch.cuda.current_device())
-            if device in devices:
-                raise ValueError("cuda_devices must not repeat a CUDA device")
-            devices.append(device)
+        devices = normalize_cuda_rng_devices(cuda_devices, torch_module=torch)
         self._generators = dict(sorted(streams.items()))
-        self._devices = tuple(devices)
+        self._devices = devices
+        self._cpu_rng = prepare_rng("cpu", torch_module=torch)
+        self._device_rng = tuple(prepare_rng(device, torch_module=torch) for device in devices)
         self._include_python = include_python
         self._descriptor = StateDescriptor("rng", 1, {
             "torch_cpu": True, "python": include_python,
@@ -205,10 +188,7 @@ class RNGState:
         })
 
     def _validate_default_aliases(self) -> None:
-        import torch
-
-        defaults = torch.cuda.default_generators
-        selected = {id(defaults[device.index]) for device in self._devices if device.index < len(defaults)}
+        selected = {id(generator) for generator in selected_default_generators(self._devices)}
         if any(id(generator) in selected for generator in self._generators.values()):
             raise ValueError("Named RNG streams must be distinct from selected default CUDA streams")
 
@@ -216,12 +196,10 @@ class RNGState:
         return self._descriptor
 
     def state_dict(self) -> dict[str, Any]:
-        import torch
-
         snapshot = clone_state({
-            "torch_cpu": torch.get_rng_state(),
-            "torch_cuda": {str(index): torch.cuda.get_rng_state(device)
-                           for index, device in enumerate(self._devices)},
+            "torch_cpu": self._cpu_rng.get_cpu_state(),
+            "torch_cuda": {str(index): rng.get_device_state()
+                           for index, rng in enumerate(self._device_rng)},
             "generators": {name: generator.get_state() for name, generator in self._generators.items()},
             "python": random.getstate() if self._include_python else None,
         })
@@ -242,11 +220,11 @@ class RNGState:
             raise ValueError("Checkpoint CUDA RNG streams differ")
         if type(named) is not dict or named.keys() != self._generators.keys():
             raise ValueError("Checkpoint named RNG streams differ")
-        _generator_state(state["torch_cpu"], "cpu", "torch_cpu")
+        validate_generator_state(state["torch_cpu"], "cpu", "torch_cpu")
         for index, device in enumerate(self._devices):
-            _generator_state(cuda[str(index)], device, f"torch_cuda.{index}")
+            validate_generator_state(cuda[str(index)], device, f"torch_cuda.{index}")
         for name, generator in self._generators.items():
-            _generator_state(named[name], generator.device, f"generators.{name}")
+            validate_generator_state(named[name], generator.device, f"generators.{name}")
         self._validate_default_aliases()
         if self._include_python:
             random.Random().setstate(state["python"])
@@ -254,15 +232,13 @@ class RNGState:
             raise ValueError("Checkpoint unexpectedly contains Python RNG state")
 
     def load_state_dict(self, state: Any) -> None:
-        import torch
-
         self.validate_state_dict(state)
         # All stream formats have been checked before the first live write.
         for name, generator in self._generators.items():
             generator.set_state(state["generators"][name])
-        torch.set_rng_state(state["torch_cpu"])
-        for index, device in enumerate(self._devices):
-            torch.cuda.set_rng_state(state["torch_cuda"][str(index)], device)
+        self._cpu_rng.set_cpu_state(state["torch_cpu"])
+        for index, rng in enumerate(self._device_rng):
+            rng.set_device_state(state["torch_cuda"][str(index)])
         if self._include_python:
             random.setstate(state["python"])
 

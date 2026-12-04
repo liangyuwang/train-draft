@@ -467,6 +467,10 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerTasks, _Pu
         return self.weights.device
 
     @property
+    def device_operations(self) -> Any:
+        return self.weights.device_operations
+
+    @property
     def rank(self) -> int:
         return self.weights.rank
 

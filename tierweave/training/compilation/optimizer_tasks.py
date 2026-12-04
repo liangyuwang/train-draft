@@ -12,6 +12,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 from ...core.communication import CommunicationCall
 from ...core.graph import Lane, TaskContext
+from ...runtime.backends.device import device_operations_for
 from ..optimizers.distributed import DistributedOptimizerPlan, OptimizerMicroGroup
 
 
@@ -92,6 +93,7 @@ def lower_optimizer_tasks(
     Authoritative state/master writes wait for finite acceptance and old readers.
     """
     rank = store.rank
+    host_staging = device_operations_for(store).pin_host_memory
     completed, applied, calls = {}, {}, []
     readers = tuple(dict.fromkeys(task for tasks in reader_releases.values() for task in tasks))
     base = tuple(dict.fromkeys((begin_id, *reductions.values(), *optimizer_dependencies,
@@ -140,7 +142,7 @@ def lower_optimizer_tasks(
                     store.copy_task_candidate(candidate, ctx)
                 directions = {task.shards[0].key: candidates[task.id].direction for task in hosted}
                 host_templates = {key: direction for key, direction in directions.items()
-                                  if store.device.type == "cuda"
+                                  if host_staging
                                   and store.entries[key].spec.master_weight_residency == "cpu"}
                 host = (store.pool.allocate(host_templates,
                         group="optimizer_task_directions" if store.weights.slots_configured else None)
@@ -229,7 +231,7 @@ def lower_optimizer_tasks(
                 payload, directions = ctx.get(source), {}
                 host_templates = {
                     route.key: payload.narrow(0, route.send_offset, route.numel).view(shard_index[route.task_id, route.key].local_shape)
-                    for route in routes if store.device.type == "cuda"
+                    for route in routes if host_staging
                     and store.entries[route.key].spec.master_weight_residency == "cpu"
                 }
                 host = (store.pool.allocate(host_templates,
@@ -238,7 +240,7 @@ def lower_optimizer_tasks(
                 for route in routes:
                     entry = store.entries[route.key]
                     value = payload.narrow(0, route.send_offset, route.numel).view(shard_index[route.task_id, route.key].local_shape)
-                    if entry.spec.master_weight_residency == "cpu" and store.device.type == "cuda":
+                    if entry.spec.master_weight_residency == "cpu" and host_staging:
                         target = host.tensors[route.key]
                         target.copy_(value, non_blocking=True)
                         directions[route.key] = target

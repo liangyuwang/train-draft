@@ -12,6 +12,8 @@ Importing the package does not import PyTorch or initialize distributed state.
 | --- | --- |
 | [executor.py](executor.py) | `Executor`, dependency/resource admission, `ExecutionResult` and `ThreadBackend` |
 | [backends/torch.py](backends/torch.py) | `TorchBackend`, CUDA streams/events, CPU workers and completion cleanup |
+| [backends/device.py](backends/device.py) | Prepared CPU/CUDA input staging, transfers, native external-event operations and lazy metadata fallback |
+| [backends/rng.py](backends/rng.py) | Prepared random-stream capture/replay, selected-device normalization and checkpoint format validation |
 | [fused.py](fused.py) | `FusedImplementation` finalizers and backend submission ownership |
 | [distributed.py](distributed.py) | `ProcessGroups`, prepared communication bindings, task completion and shared-CPU routes |
 | [communication_policy.py](communication_policy.py) | NCCL initialization evidence and process-local device ownership |
@@ -72,6 +74,37 @@ Runtime carries this snapshot without interpreting training policy; phase
 declarations and control validation remain in training. See
 [step-dependent behavior](../../docs/step_behavior.md) for replay and custom
 autograd requirements.
+
+## Prepared device operations
+
+`TorchBackend` and `WeightStore` prepare fixed `device_operations` at
+construction. `ParameterStore` exposes its weight owner's operations, and
+native weight leases carry that optional capability. Training binds the
+needed callbacks into its engine or compiled context. Warm execution does not
+look up a backend registry or create a completion proxy. Changing the owner's
+device requires rebuilding the store/backend and its compiled plans.
+
+Runtime owns CPU/CUDA pinning, nonblocking input copies, host downloads and
+external stream record/wait mechanics. Input-copy actions retain their staged
+source; host-download callbacks retain both ends. Callbacks use the current
+native stream and return native events unchanged. The existing task backend
+continues to own admission, completion and cleanup, including early CUDA
+submission with device-side dependency waits. No new synchronization or task
+granularity is introduced by this boundary.
+
+RNG operations bind native functions without saving state during preparation.
+Training still decides whether recomputation needs replay and owns the saved
+record. Replay uses the original PyTorch fork context; stochastic backward runs
+outside it. Checkpointing keeps its existing RNG schema and restore ordering.
+Native leases reuse their device binding; custom views use a one-device fallback
+cache keyed by the actual input device, never a CPU/meta model template.
+
+Metadata-only stores omit this capability and bind deferred operations without
+importing PyTorch during compilation or preview. The fallback loads tensor
+support when an action actually needs it. This first stage supports CPU/CUDA;
+it does not add another device backend. Optimizer math, generic tensor arithmetic,
+specialized external-kernel adapters and resource/topology policy remain with
+their existing owners.
 
 ## Setup and inspection guides
 
