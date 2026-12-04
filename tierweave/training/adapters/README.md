@@ -21,6 +21,10 @@ and completion contracts. Start with [contracts.py](contracts.py).
 Functional backward uses `GradientSink` and the shared weight-view protocol;
 it does not reach into a concrete store.
 
+Functional records save the original `StepContext` and restore it through
+recompute and backward. Custom autograd functions explicitly save their backward
+controls; see [step-dependent behavior](../../../docs/step_behavior.md).
+
 Model math and component factories remain in `modeling`. Backend dependencies
 are loaded only when their execution path is selected. Declare all distributed
 work and its true completion so the training graph can retain inputs and state

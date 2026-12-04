@@ -16,6 +16,7 @@ from ..adapters.contracts import BlockPlan, Invocation
 from ...core.fused import SchedulingPolicy
 from ...core.communication import CommunicationCall, ParallelLayout, as_parallel_topology
 from ...core.pipeline_layout import PipelineLayout
+from ...core.step_context import Scalar
 from ...runtime.distributed import Communicator
 from ...runtime.executor import Executor
 from ..state.store import ParameterStore
@@ -23,6 +24,7 @@ from ..compilation.updates import describe_local_buckets
 from ..compilation.joint import normalize_block_plans
 from ..compilation.contracts import Microbatch, StepResult
 from ..policy.config import EngineConfig
+from ..policy.step_behavior import StepBehavior
 from ..pipeline.config import PipelineConfig
 from ..compilation.validation import matches_block_plans, validate_bucket_layout
 from ..policy.precision import resolve_invocation_precision
@@ -69,6 +71,8 @@ class TrainingEngine(_PhaseOperations, _PlanOperations, _CommunicationOperations
     The adapter accepts pure single-Tensor blocks, without tracing Python models.
     Communicating adapters supply a complete rank-indexed BlockPlan registry
     and SchedulingPolicy; their whole F/B protocols join the same joint plan.
+    ``behavior`` declares default runtime controls and fixed phase choices;
+    each execution binds a fresh immutable StepContext to the selected graph.
     """
 
     def __init__(
@@ -80,9 +84,13 @@ class TrainingEngine(_PhaseOperations, _PlanOperations, _CommunicationOperations
         block_plans: Mapping[int, Sequence[BlockPlan]] | None = None,
         scheduling: SchedulingPolicy | None = None,
         plan_cache_size: int = 8,
+        behavior: StepBehavior | None = None,
     ) -> None:
         if type(plan_cache_size) is not int or plan_cache_size < 1:
             raise ValueError("plan_cache_size must be a positive integer")
+        if behavior is not None and not isinstance(behavior, StepBehavior):
+            raise TypeError("behavior must be a StepBehavior or None")
+        self.behavior = StepBehavior() if behavior is None else behavior
         if not invocations or len({call.id for call in invocations}) != len(invocations):
             raise ValueError("Invocations must have unique ids and cannot be empty")
         referenced = {key for call in invocations for key in call.block.parameter_keys}
@@ -262,6 +270,7 @@ class TrainingEngine(_PhaseOperations, _PlanOperations, _CommunicationOperations
             self.invocations, self.config, self.block_plans, self._local_block_plans,
             self._activation_signature, self._block_signature,
             tuple(tuple(call.block.parameter_keys) for call in self.invocations),
+            self.behavior,
         )}
         self._storage_signature = self._current_storage_signature()
         if pipeline is not None:
@@ -322,6 +331,7 @@ class TrainingEngine(_PhaseOperations, _PlanOperations, _CommunicationOperations
     def train_step(
         self, batches: Sequence[Microbatch], loss_fn: Callable[[Any, Any], Any] | None,
         *, loss_scale: float = 1.0, control_group: Any = None, phase: str = "default",
+        controls: Mapping[str, Scalar] | None = None,
     ) -> StepResult:
         """Bind fresh inputs/version to a cached plan and execute a drained step.
 
@@ -329,6 +339,8 @@ class TrainingEngine(_PhaseOperations, _PlanOperations, _CommunicationOperations
         graph exchange happens on cache misses or differing certification
         generations; matching cached plans use only the small control exchange.
         The first distributed call supplies a caller-owned Gloo control group.
+        ``controls`` supplies only declared scalar values. All ranks agree on
+        their resolved values and schema, including on a template cache hit.
         """
         if self._running:
             raise RuntimeError("TrainingEngine is not reentrant")
@@ -345,17 +357,20 @@ class TrainingEngine(_PhaseOperations, _PlanOperations, _CommunicationOperations
             cached = None
             error = None
             microbatches = 0
+            behavior_signature = ()
             try:
                 if group_error is not None:
                     raise group_error
                 batches = tuple(batches)
                 microbatches = len(batches)
+                step_context = self._resolve_step_context(phase, controls)
+                behavior_signature = (self._phases[phase].behavior.signature, step_context.signature)
                 cached = self._cached_step(batches, loss_fn, loss_scale, phase)
                 event = None
                 if self.store.device.type == "cuda":
                     import torch
                     event = torch.cuda.current_stream(self.store.device).record_event()
-                bindings = StepBindings(self.version, batches, loss_fn, loss_scale, event)
+                bindings = StepBindings(self.version, batches, loss_fn, loss_scale, event, step_context)
                 if self.communicator is None or mesh is None:
                     # A legacy adapter without a world registry cannot certify
                     # cross-rank queue concurrency, so retain serial behavior.
@@ -374,7 +389,8 @@ class TrainingEngine(_PhaseOperations, _PlanOperations, _CommunicationOperations
             if self.communicator is not None and mesh is not None:
                 if control_group is None:
                     raise ValueError("First distributed train_step requires a Gloo control_group for plan selection")
-                self._select_distributed_plan(cached, phase, microbatches, control_group, error)
+                self._select_distributed_plan(cached, phase, microbatches, control_group, error,
+                                              behavior_signature=behavior_signature)
             if error is not None:
                 raise error
             # Capability agreement may have replaced the optimistic template

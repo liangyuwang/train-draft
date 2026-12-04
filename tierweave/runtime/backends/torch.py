@@ -12,12 +12,22 @@ from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
 from ...core.graph import Completion, Lane, Task, TaskContext, TaskGraph
+from ...core.execution_bindings import prepare_execution_context
+from ...core.step_context import run_with_step_context
 from ..fused import FusedImplementation, _ExecutionLease
 from ..profiling import RuntimeProfiler, profile_task
 from ..communication_policy import CommunicationCapability, claim_device, release_device
 
 
 def _run_action(
+    task: Task, context: TaskContext, implementation: FusedImplementation | None,
+) -> tuple[Any, BaseException | None]:
+    """Bind execution controls on this thread through all launch cleanup."""
+    prepare_execution_context(task.action, context)
+    return run_with_step_context(lambda bound: _run_bound_action(task, bound, implementation), context)
+
+
+def _run_bound_action(
     task: Task, context: TaskContext, implementation: FusedImplementation | None,
 ) -> tuple[Any, BaseException | None]:
     """Launch, join tracked work, and finalize even if an earlier phase fails.

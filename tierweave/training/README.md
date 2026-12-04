@@ -20,6 +20,7 @@ parallelism and other feature contracts.
 | Turn a selected training plan into one task graph | [compilation](compilation/README.md) | `compile_training_step` |
 | Change ordinary/VPP scheduling or boundary transfers | [pipeline](pipeline/README.md) | `PipelineGraphBuilder` |
 | Declare or resolve precision, offload and engine options | [policy](policy/README.md) | `EngineConfig`, `OffloadPolicy`, `apply_block_config` |
+| Change algorithm behavior on selected steps | [step behavior](../../docs/step_behavior.md) | `StepBehavior`, `StepField`, `register_phase`, `controls` |
 | Inspect a configuration without executing tensors | [inspection](inspection/README.md) | `compile_training_preview` |
 | Add optimizer state or numerical update rules | [optimizers](optimizers/README.md) | `Optimizer`, `register_optimizer` |
 | Bind a model or external kernel to training contracts | [adapters](adapters/README.md) | `Invocation`, `FunctionalBlock` |

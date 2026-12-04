@@ -17,12 +17,14 @@ from .admission import LayoutAdmission, StorageSignatures
 from ..compilation.joint import normalize_block_plans
 from ..compilation.contracts import Microbatch
 from ..policy.config import EngineConfig
+from ..policy.step_behavior import StepBehavior
 from ..compilation.validation import chunk_invocations, matches_block_plans, validate_chunk_invocations, validate_pipeline_registry, validate_precision_boundaries
 from ..policy.precision import resolve_invocation_precision
 from ..optimizers import get_optimizer
 from ..state.buffers import buffer_slot_bytes, buffer_slot_layouts
 from ..pipeline.schedules import make_interleaved_1f1b_schedule
 from ...runtime.weights import Residency
+from ...core.step_context import Scalar, StepContext
 
 
 @dataclass(frozen=True)
@@ -34,6 +36,7 @@ class _Phase:
     activation_signature: tuple[Any, ...]
     block_signature: tuple[Any, ...]
     parameter_keys: tuple[tuple[str, ...], ...]
+    behavior: StepBehavior
 
 
 class _PhaseOperations:
@@ -62,13 +65,15 @@ class _PhaseOperations:
         return signatures.read(self.store.entries)
 
     def _current_setup_signature(self) -> tuple[Any, ...]:
+        if not isinstance(self.behavior, StepBehavior):
+            raise TypeError("behavior must be a StepBehavior")
         groups = None if self.communicator is None else self.communicator.groups
         # This proxy wraps a dict owned solely by the constructor. Replacements
         # can be arbitrary mappings, so retain their explicit snapshot fallback.
         parameter_groups = (self._parameter_groups_signature
                             if self.parameter_groups is self._owned_parameter_groups
                             else tuple(self.parameter_groups.items()))
-        return (self.invocations, self.config, self.block_plans, self.scheduling,
+        return (self.invocations, self.config, self.block_plans, self.scheduling, self.behavior.signature,
                 self.pipeline, self._pipeline_layout, self.layout_plan, self.parameter_order,
                 parameter_groups, self.keys, self.retained_keys,
                 tuple(sorted(getattr(self.executor, "capacities", {}).items())),
@@ -84,12 +89,15 @@ class _PhaseOperations:
         self, name: str, invocations: Sequence[Invocation] | None = None, *,
         config: EngineConfig | None = None,
         block_plans: Mapping[int, Sequence[BlockPlan]] | None = None,
+        behavior: StepBehavior | None = None,
     ) -> None:
         """Register a local plan variant at a drained step boundary.
 
         Every rank registers/selects the same phase name. The first selection
         certifies their combined graphs. Parameter storage and retained weight
         membership stay fixed; transfer requirements must fit reserved slots.
+        Omitted behavior inherits the default phase's declaration; a supplied
+        behavior fixes this phase's structure and optimizer-update policy.
         """
         if self._running or self._failed:
             raise RuntimeError("Register phases only on a healthy, drained engine")
@@ -98,6 +106,9 @@ class _PhaseOperations:
             raise ValueError("Engine setup changed; rebuild before registering phases")
         if not isinstance(name, str) or not name or name in self._phases:
             raise ValueError("Phase names must be nonempty and unique")
+        selected_behavior = self._phases["default"].behavior if behavior is None else behavior
+        if not isinstance(selected_behavior, StepBehavior):
+            raise TypeError("behavior must be a StepBehavior or None")
         calls = self.invocations if invocations is None else tuple(invocations)
         if not calls or len({call.id for call in calls}) != len(calls):
             raise ValueError("Phase invocations must have unique ids and cannot be empty")
@@ -143,6 +154,7 @@ class _PhaseOperations:
             () if plans is None else tuple((rank, tuple(plan.signature for plan in group))
                                           for rank, group in plans.items()),
             tuple(tuple(call.block.parameter_keys) for call in calls),
+            selected_behavior,
         )
         try:
             for required, reserved in zip(self.slot_layouts(phase=name), self._reserved_slots):
@@ -155,6 +167,18 @@ class _PhaseOperations:
             del self._phases[name]
             getattr(self, "_slot_layout_cache", {}).pop(name, None)
             raise
+
+    def _resolve_step_context(
+        self, phase: str, controls: Mapping[str, Scalar] | None,
+    ) -> StepContext:
+        try:
+            behavior = self._phases[phase].behavior
+        except KeyError as error:
+            raise ValueError(f"Unknown training phase {phase!r}") from error
+        if (self.communicator is not None and self._mesh is None
+                and (behavior.runtime or behavior.structural or not behavior.update_parameters)):
+            raise ValueError("Declared step behavior requires an explicit communicator mesh for rank agreement")
+        return behavior.resolve(controls, step_index=self.version, phase=phase)
 
     def slot_layouts(self, *, phase: str = "default") -> tuple[dict[str, Any], dict[str, Any]]:
         """Prepared slot capacity, returned as caller-owned mutable descriptions."""

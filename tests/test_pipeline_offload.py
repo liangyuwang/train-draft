@@ -125,8 +125,19 @@ class PipelineOffloadGraphTests(unittest.TestCase):
                         reference = plans[0].joint_plan
                         for rank, plan in plans.items():
                             self.assertTrue(plan.pipeline_plan.graph.tasks.keys() <= plan.graph.tasks.keys())
+                            bindings = plan.graph.execution_bindings
+                            self.assertEqual((bindings.step_context.step_index, bindings.step_context.phase),
+                                             (0, "default"))
+                            self.assertEqual(dict(bindings.step_context.values), {})
+                            self.assertIsNone(plan.pipeline_plan.graph.execution_bindings)
                             for task_id, task in plan.pipeline_plan.graph.tasks.items():
-                                self.assertIs(plan.graph.tasks[task_id].action, task.action)
+                                # Integration preserves the pipeline action;
+                                # independent compile binds run state only on
+                                # the final graph's compatibility action view.
+                                self.assertIs(plan.graph.execution_tasks[task_id].action, task.action)
+                                bound_action = plan.graph.tasks[task_id].action
+                                self.assertIs(bound_action.action, task.action)
+                                self.assertIs(bound_action.bindings, bindings)
                             self.assertEqual(plan.joint_plan.manifests, reference.manifests)
                             self.assertEqual(plan.manifest, reference.manifests[rank])
                             self.assertTrue(plan.certificate)

@@ -189,7 +189,7 @@ class CoalescingEngineSelectionTests(unittest.TestCase):
             self.exchanges.append(packet)
             peer = list(packet)
             peer[0] = 1
-            if len(packet) == 11:
+            if len(packet) == 12:
                 peer[9] = (supported, "available" if supported else "NCCL unavailable",
                            self.compatibility if compatibility is None else compatibility)
                 if settings is not None:
@@ -232,7 +232,7 @@ class CoalescingEngineSelectionTests(unittest.TestCase):
         self.assertEqual(self.cached.template.coalescing_batches, ())
         self.assertEqual(self.engine.coalescing_policy["selected"], "off")
         self.assertIn("rank 1", self.engine.coalescing_policy["reasons"][0])
-        self.assertEqual([len(packet) for packet in self.exchanges], [11])
+        self.assertEqual([len(packet) for packet in self.exchanges], [12])
         self.communicator.configure_coalescing.assert_not_called()
 
     def test_off_never_probes_or_configures_collective_batching(self):
@@ -277,7 +277,7 @@ class CoalescingEngineSelectionTests(unittest.TestCase):
         self.select()
         self.assertIs(self.cached.template, plan)
         self.assertEqual(self.cached.signature, signature)
-        self.assertEqual([len(packet) for packet in self.exchanges], [11, 4, 11])
+        self.assertEqual([len(packet) for packet in self.exchanges], [12, 4, 12])
         self.assertEqual(len(self.certified), 1)
         self.assertEqual(self.communicator.configure_coalescing.call_count, 1)
 
@@ -293,7 +293,7 @@ class CoalescingEngineSelectionTests(unittest.TestCase):
         self.communicator.configure_coalescing.side_effect = ValueError("native hook rejected setup")
         with self.assertRaisesRegex(RuntimeError, "Collective setup failure"):
             self.select()
-        self.assertEqual([len(packet) for packet in self.exchanges], [11, 4])
+        self.assertEqual([len(packet) for packet in self.exchanges], [12, 4])
         self.assertIn("native hook rejected setup", self.exchanges[-1][3])
         self.assertFalse(self.certified)
         self.assertIsNone(self.cached.certified_version)
@@ -302,7 +302,7 @@ class CoalescingEngineSelectionTests(unittest.TestCase):
         self.select()
         self.engine.version += 1
         self.select(peer_generation=None, peer_resolved=False, peer_candidates=())
-        self.assertEqual([len(packet) for packet in self.exchanges], [11, 4, 11, 4])
+        self.assertEqual([len(packet) for packet in self.exchanges], [12, 4, 12, 4])
         self.assertEqual(self.exchanges[-1][1], ((0, 1),))
         self.assertEqual(self.exchanges[-1][2], self.manifest)
         self.assertEqual(self.cached.template.coalescing_batches, ())

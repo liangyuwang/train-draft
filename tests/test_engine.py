@@ -10,6 +10,7 @@ from tierweave.training import CompiledStep, EngineConfig, TrainingEngine, sugge
 from tierweave.training.adapters.contracts import Invocation
 from tierweave.runtime import ExecutionResult
 from tierweave.training import ParameterSpec
+from tierweave.training.policy.step_behavior import StepBehavior
 from tierweave.runtime import Residency
 
 
@@ -83,6 +84,7 @@ class EngineConfigurationTests(unittest.TestCase):
         engine._control_group = None
         engine._mesh = None
         engine.version = 0
+        engine._phases = {"default": SimpleNamespace(behavior=StepBehavior())}
         engine.store = SimpleNamespace(device=SimpleNamespace(type="cpu"))
         engine.communicator = SimpleNamespace(groups=SimpleNamespace(preflight=Mock()))
         engine.executor = SimpleNamespace(backend=SimpleNamespace(), capacities={}, max_in_flight=64,

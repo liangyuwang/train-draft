@@ -64,6 +64,7 @@ from .collectives import (
     CpuCommunicationPlan,
     SharedCollectiveRoute,
 )
+from .step_context import StepContext, bind_step_context, current_step_context
 
 
 __all__ = [
@@ -109,4 +110,7 @@ __all__ = [
     "get_parameter_view",
     "CpuCommunicationPlan",
     "SharedCollectiveRoute",
+    "StepContext",
+    "bind_step_context",
+    "current_step_context",
 ]

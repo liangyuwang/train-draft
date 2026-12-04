@@ -228,7 +228,11 @@ class BlockTrainingEngineTests(unittest.TestCase):
         control = object()
         with self.assertRaisesRegex(RuntimeError, "collective setup failure"):
             engine.train_step((), None, control_group=control)
-        engine._select_distributed_plan.assert_called_once_with(None, "default", 0, control, failure)
+        engine._select_distributed_plan.assert_called_once_with(
+            None, "default", 0, control, failure,
+            behavior_signature=(engine.behavior.signature,
+                                engine.behavior.resolve(step_index=0, phase="default").signature),
+        )
         executor.run.assert_not_called()
 
 

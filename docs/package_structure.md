@@ -23,6 +23,7 @@ tierweave/
   core/
     cache.py               Observable metadata mappings and copy-on-write snapshots
     execution_bindings.py  Fresh execution bindings over shared task descriptors
+    step_context.py        Immutable per-execution scalar controls and scoped access
     module_effects.py      Explicit forward RNG contracts
     parameter_execution.py Invocation-scoped bridge for parameter validation evidence
     graph.py               TaskGraph, cached dependency metadata and backend contracts

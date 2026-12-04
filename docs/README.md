@@ -33,6 +33,7 @@ READMEs locate code; feature documents explain its contracts; the
 | --- | --- |
 | Complete training step and integration boundaries | [Integrated training](integrated_training.md) |
 | Phase admission and reusable execution templates | [Scheduling](scheduling.md) |
+| Periodic algorithm controls and explicit no-update steps | [Step-dependent behavior](step_behavior.md) |
 | Recompute, retain and saved-state budgets | [Activation policy](activation_policy.md) |
 | Gradient, master and optimizer-state placement | [CPU offload](cpu_offload.md) |
 | Whole-parameter buckets and arena allocation | [Bucket layout](bucket_layout.md) |

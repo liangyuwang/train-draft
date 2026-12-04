@@ -27,6 +27,12 @@ after the preceding execution has completed its updates and cleanup. Select
 another registered phase explicitly rather than replacing `engine.config` or
 mutating invocation policies in place.
 
+The constructor and `register_phase` also accept `behavior=StepBehavior(...)`.
+This declares typed runtime controls, fixed structural values and the global
+optimizer-update policy. `train_step` and `compile_step` accept `controls=...`;
+omitted fields use phase defaults. See [step-dependent behavior](step_behavior.md)
+for the full contract, no-update steps and forward/backward consistency.
+
 The cache is used by `train_step`. Public `compile_step` builds an independent
 graph without exposing or populating the template cache. Metadata inspection
 passes `capture_external_stream=False`; it does not capture a device event.
@@ -45,10 +51,12 @@ inside a Python module.
 A cached template uses stable task IDs under `step/`. Its actions do not retain
 the batches, loss function or external CUDA event from the compilation step.
 Each execution instead receives a new `StepBindings` containing the current
-parameter version, batches, loss callable, loss scale and external event.
-`bind_step_graph` creates fresh action wrappers around the template's tasks.
-These wrappers set `TaskContext.bindings` while preserving the context's
-asynchronous work and retention lists. The bound graph is never cached.
+parameter version, batches, loss callable, loss scale, external event and
+immutable `StepContext`. Native backends bind these directly on the execution
+worker; direct action callers retain lazy compatibility wrappers. Task metadata
+is shared, while asynchronous work and retention lists remain per execution.
+The bound graph is never cached. Runtime control values are excluded from the
+template key; phase identity selects fixed structural behavior.
 
 The first task waits on the current step's external stream event. Input and
 target staging resolve the current batches, and weight/gradient leases and
@@ -89,7 +97,9 @@ hidden communication.
 Each distributed `train_step` with an explicit mesh performs a small selection exchange on a
 world-sized Gloo control group before training work starts. Ranks agree on the
 phase, parameter version and microbatch count, and exchange their selected
-template's certification generation. If any rank has no certificate, or the
+template's certification generation and exact behavior/schema signatures.
+Control disagreement is rejected before training tasks, including cache hits.
+If any rank has no certificate, or the
 generations differ, all ranks participate in the full graph/manifest preflight.
 This also recertifies locally cached templates previously certified in different
 rank combinations. Only a common certified selection skips the full preflight; a
@@ -109,10 +119,8 @@ isolation.
 
 ## Validation boundary
 
-This change is checked through source inspection, in-memory AST compilation,
-import/layer checks and whitespace checks. Regression definitions cover fresh
-bindings, template lifetimes, graph metadata invalidation, executor readiness
-and phase selection; see [validation boundaries and test references](validation.md).
-No project code, tests, training workloads or performance
-benchmarks were executed in the current environment; no dependencies were
-installed.
+Regression tests cover fresh bindings and controls, template lifetimes, graph
+metadata invalidation, executor readiness, phase selection and rank agreement.
+Numerical tests cover apply/no-update/apply, including shared CPU gradient
+epochs. See [validation boundaries and test references](validation.md) for
+executed environments and optional-device limits.

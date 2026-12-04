@@ -10,6 +10,8 @@ from collections.abc import Iterator, MutableMapping
 from dataclasses import dataclass
 from typing import Any
 
+from .step_context import run_with_step_context
+
 
 @dataclass(frozen=True)
 class ExecutionAction:
@@ -18,7 +20,13 @@ class ExecutionAction:
 
     def __call__(self, context: Any) -> Any:
         context.bindings = self.bindings
-        return self.action(context)
+        return run_with_step_context(self.action, context)
+
+
+def prepare_execution_context(action: Any, context: Any) -> None:
+    """Expose legacy action bindings before an outer launch/cleanup scope."""
+    if isinstance(action, ExecutionAction):
+        context.bindings = action.bindings
 
 
 class BoundTasks(MutableMapping[str, Any]):
@@ -60,4 +68,4 @@ class BoundTasks(MutableMapping[str, Any]):
         del self._tasks[key]
 
 
-__all__ = ("ExecutionAction", "BoundTasks")
+__all__ = ("ExecutionAction", "BoundTasks", "prepare_execution_context")

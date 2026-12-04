@@ -7,6 +7,7 @@ from typing import Any, Callable
 
 from ...core.graph import TaskContext, TaskGraph
 from ...core.execution_bindings import ExecutionAction as _BoundAction
+from ...core.step_context import StepContext
 
 
 @dataclass(frozen=True)
@@ -16,6 +17,7 @@ class StepBindings:
     loss_fn: Callable[[Any, Any], Any] | None
     loss_scale: float
     external_event: Any = None
+    step_context: StepContext | None = None
 
     def __post_init__(self) -> None:
         if isinstance(self.version, bool) or not isinstance(self.version, int) or self.version < 0:
@@ -26,6 +28,11 @@ class StepBindings:
                 or not math.isfinite(self.loss_scale) or self.loss_scale <= 0):
             raise ValueError("loss_scale must be positive and finite")
         object.__setattr__(self, "batches", tuple(self.batches))
+        if self.step_context is not None:
+            if not isinstance(self.step_context, StepContext):
+                raise TypeError("step_context must be a StepContext or None")
+            if self.step_context.step_index != self.version:
+                raise ValueError("Step context index must match the bound parameter version")
 
 
 def require_step_bindings(ctx: TaskContext) -> StepBindings:
