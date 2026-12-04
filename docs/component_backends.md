@@ -214,25 +214,9 @@ Use `to_dict()` for JSON/export instead of `dataclasses.asdict`: the contracts
 contain immutable mapping proxies. All query conditions must match the **same
 record**. The query does not take a cross product of independently supported
 input, weight or output dtypes. A precision-filtered query excludes unknown
-contracts; an unfiltered catalogue can still show them. `list_components` and
-the CLI select implementations while retaining each implementation's full
+contracts; an unfiltered catalogue can still show them. `list_components`
+selects implementations while retaining each implementation's full
 metadata; use `info.find_contracts(...)` to retrieve only its matching records.
-
-The command-line catalogue also works without PyTorch or any optional backend:
-
-```sh
-python -m examples.list_components
-python -m examples.list_components --mode decode --json
-python -m examples.list_components --kind mlp --mode training
-python -m examples.list_components --kind embedding --input-dtype int64 \
-  --weight-dtype bfloat16 --output-dtype bfloat16 --json
-python -m examples.list_components --kind mlp --mode decode \
-  --input-dtype bfloat16 --weight-dtype bfloat16 --output-dtype bfloat16
-```
-
-The text view shows contract counts and logical group slots. JSON includes all
-records and phase payloads; filters choose implementations with at least one
-matching record rather than removing their other records from the exported info.
 
 The catalogue contains:
 
@@ -585,18 +569,6 @@ use the same architecture with `attention="sdpa"`, `norm="rms_norm"`,
 `mlp="swiglu"`, and load the same matching weights. Changing GELU to SwiGLU
 changes the model; selecting a different kernel for the same operation does not
 establish bitwise identity across precision/reduction recipes.
-
-The existing training example accepts explicit implementation and weight-dtype
-choices, with RMSNorm as its default normalization:
-
-```sh
-python -m examples.train_gpt --device cuda --dtype bfloat16 \
-  --attention flash_attn --norm liger_rms_norm --mlp liger_swiglu \
-  --residency streamed --activation-policy recompute
-python -m examples.train_gpt --device cuda --dtype bfloat16 --mlp scattermoe
-python -m examples.train_gpt --device cpu --norm torch_rms_norm
-python -m examples.train_gpt --device cuda --dtype bfloat16 --attention flash_attn4
-```
 
 ## Bind a precision recipe before training
 

@@ -19,9 +19,9 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class ComponentRegistryTests(unittest.TestCase):
-    def test_catalogue_queries_and_cli_do_not_import_or_probe_optional_dependencies(self):
+    def test_catalogue_queries_do_not_import_or_probe_optional_dependencies(self):
         source = """
-            import runpy
+            import json
             import sys
             class ForbiddenImports:
                 def find_spec(self, fullname, path=None, target=None):
@@ -36,8 +36,7 @@ class ComponentRegistryTests(unittest.TestCase):
             assert list_components('norm', mode='prefill')
             assert 'tierweave.runtime' not in sys.modules
             assert 'tierweave.training' not in sys.modules
-            sys.argv = ['examples.list_components', '--mode', 'decode', '--json']
-            runpy.run_module('examples.list_components', run_name='__main__')
+            print(json.dumps([info.to_dict() for info in list_components(mode='decode')]))
         """
         result = subprocess.run([sys.executable, "-B", "-c", textwrap.dedent(source)],
                                 cwd=ROOT, capture_output=True, text=True, timeout=30)

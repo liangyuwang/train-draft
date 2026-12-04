@@ -208,13 +208,6 @@ Its block input/output convention is chosen by that model; only the default
 sequential model requires the ordinary hidden-state Tensor chain. The builder
 does not impose a generic state dictionary or interpret architecture names.
 
-See [the executable composition example](../examples/compose_gpt.py), which
-uses a custom block and a shared differentiable input across layers:
-
-```sh
-python -m examples.compose_gpt
-```
-
 ## Existing training engine
 
 `tierweave.training.adapters.gpt_invocations(model)` reads the model's explicit
@@ -311,17 +304,13 @@ Executable EP/CP modules and their training adapter are now available through
 expects caller-supplied sequence shards, including a consistent global position
 policy in the surrounding model.
 
-Run the complete synthetic next-token example in a PyTorch environment:
+Run the model regression tests in a PyTorch environment:
 
 ```sh
-python -m examples.train_gpt --device cpu
-python -m examples.train_gpt --device cpu --residency streamed \
-  --activation-policy retain --norm rms_norm --mlp swiglu
 python -m unittest tests.test_gpt -v
 ```
 
-The example shifts targets once and normalizes summed cross-entropy over all
-microbatch tokens. `modeling` imports neither training nor runtime; importing
+`modeling` imports neither training nor runtime; importing
 the model configuration and registering factories also does not load PyTorch.
 
 ## Future inference reuse

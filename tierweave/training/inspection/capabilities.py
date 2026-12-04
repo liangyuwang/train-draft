@@ -56,7 +56,7 @@ _CAPABILITIES = CapabilityCatalog((
                      "Boundary tensors have fixed declared shapes and dtypes.",
                      "The next step waits for updates and publication; no cross-step optimizer overlap.",
                      "Numerical correctness and throughput require validation in an existing target environment.",),
-        evidence=(_tests("tests/test_vpp_engine.py") + _tests("tests/test_vpp_runtime.py")),
+        evidence=_tests("tests/test_vpp_engine.py"),
     ),
     CapabilitySpec(
         "training.schedule_cache", "implemented",
@@ -199,12 +199,12 @@ _CAPABILITIES = CapabilityCatalog((
                    conditions=("Explicit groups, dropout=0 and globally normalized local token losses.",),
                    limitations=("Parameter replica gradients require explicit SUM placement; no generic SP rewrite.",
                                 "GPU/NCCL execution and performance have not been validated."),
-                   evidence=_tests("tests/test_tensor_parallel_gpt.py") + _tests("tests/test_tensor_parallel_training.py")),
+                   evidence=_tests("tests/test_tensor_parallel_gpt.py")),
     CapabilitySpec("parallel.tp", "implemented", "Native SDPA MHA shards QKV heads and O input columns.",
                    conditions=("Head count divisible by TP size; explicit native groups; dropout=0.",),
                    limitations=("Attention only; no MoE TP, GQA or CP+TP composition. Matrix optimization requires an explicit complete-unit task plan.",
                                 "Dynamic inputs synchronize metadata each forward; fixed input_spec prepares it once. GPU performance is unvalidated."),
-                   evidence=_tests("tests/test_tensor_parallel_attention.py") + _tests("tests/test_tensor_parallel_training.py")),
+                   evidence=_tests("tests/test_tensor_parallel_attention.py")),
     CapabilitySpec("tuning.automatic", "unsupported", "Automatic calibration, experiment selection and tuning loops are not implemented."),
 ), name="tierweave.training").freeze()
 

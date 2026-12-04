@@ -144,12 +144,7 @@ once per step, with their estimated time amortized across microbatches. Supplied
 forward/backward durations must describe the selected policy, including replay
 cost when applicable. This cost model is not a measured overlap claim.
 
-## Examples and validation
-
-The toy and DP examples accept `--activation-policy retain` or a comma-separated
-policy per block. The pipeline-offload example accepts one policy for all blocks
-or a stage-major list of `pp * blocks-per-stage` entries. Defaults remain
-`recompute`; no environment is installed by these examples.
+## Validation
 
 Source checks and review are the only validation performed for this change.
 Added definitions cover graph liveness at prefetch depth one, PP live windows,

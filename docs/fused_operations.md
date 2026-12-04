@@ -160,11 +160,9 @@ with TorchBackend("cuda", fused_implementations=(implementation,)) as backend:
     result = executor.run(certified[rank], outputs=("result",))
 ```
 
-The example is an integration sketch, not a kernel implementation. See
-[`examples/inspect_fused.py`](../examples/inspect_fused.py) for a complete
-metadata-only example with two fused tasks on different lanes. It deliberately
-raises if any task action is executed. Plan previews include contracts, launch
-dependencies and resource policy in their stable identifier, while leaving
+The example is an integration sketch, not a kernel implementation.
+Plan previews include contracts, launch dependencies and resource policy in
+their stable identifier, while leaving
 kernel correctness and backend support unverified.
 
 ## Block communication in training plans

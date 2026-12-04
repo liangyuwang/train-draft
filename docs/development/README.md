@@ -214,8 +214,8 @@ shared development rules here, detailed behavior in its owning feature document,
 and measured results in the validation record.
 
 Framework source and package READMEs must not link to or direct readers to
-`examples/` or `tutorials/`. Examples, tutorials and documentation should link
-to the framework APIs and source maps they explain.
+`examples/`. Model examples and documentation should link to the framework APIs
+and source maps they explain.
 
 When adding or moving a component, update its nearest source map and affected
 links. Prefer links to the authoritative explanation over copying the same

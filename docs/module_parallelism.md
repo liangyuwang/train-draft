@@ -127,23 +127,9 @@ Muon and other reduction/matrix-phase optimizers require a matching
 gathers gradients to static hosts, runs complete optimizer math with host-resident
 state, and returns update shards. An explicit [per-head unit policy](optimizers.md#independent-matrix-units-and-per-head-muon)
 keeps complete head batches on their DP owners without optimizer gather/scatter.
-Run TP+SP attention followed by existing EP MoE:
-
-```sh
-torchrun --standalone --nproc-per-node=2 -m examples.train_tensor_parallel --device cpu --steps 2
-torchrun --standalone --nproc-per-node=2 -m examples.train_tensor_parallel --device cpu --optimizer muon --steps 2
-torchrun --standalone --nproc-per-node=2 -m examples.train_tensor_parallel --device cpu --tp-backend torch --optimizer muon --steps 2
-torchrun --standalone --nproc-per-node=2 -m examples.train_tensor_parallel --device cpu --optimizer muon --muon-unit whole --steps 2
-python -m unittest tests.test_tensor_parallel_attention tests.test_tensor_parallel_gpt tests.test_tensor_parallel_training -v
-```
-
-The example defaults to `--tp-backend native`; `--tp-backend torch` selects the
-official implementation without changing storage or optimizer configuration.
-Selecting `--optimizer muon` defaults to `--muon-unit head` for independent Q/K/V
-and O head matrices. Use `--muon-unit whole` for whole-matrix Muon; these are
-different mathematical update policies. The same head dimensions apply at every
-TP size. Complete local heads need no optimizer unit-assembly communication;
-TP/SP and DP collectives remain. AdamW remains the default optimizer.
+Per-head and whole-matrix Muon are different mathematical update policies.
+The same head dimensions apply at every TP size. Complete local heads need no
+optimizer unit-assembly communication; TP/SP and DP collectives remain.
 The Gloo checks compare forward/backward with unsharded references and exercise
 two AdamW steps under retain/recompute and resident/streamed storage, plus full-matrix
 Muon updates and host states through the model's joint communication plan. GPU/NCCL
@@ -164,8 +150,6 @@ The reference GPT's learned embedding starts positions at zero by default.
 When composing a full GPT over CP shards, supply its `position_offset` or an
 explicit `position_ids` input path; changing only the Attention factory does
 not fix global positional embeddings.
-The runnable example below therefore starts from explicitly sharded hidden
-states and demonstrates the parallel module/training boundary directly.
 
 ## Bind existing groups and construct modules
 
@@ -308,16 +292,6 @@ On a phase exception it drains the device to cover internal NCCL Work that TE
 may not yet have waited on. This is cleanup, not recovery from a failed
 distributed operation; no launch-overlap guarantee is registered.
 
-The executable example constructs components with `use_components`, partitions
-both hidden states and targets explicitly, declares parameter replicas and uses
-the dedicated adapter:
-
-```sh
-torchrun --standalone --nproc-per-node=2 -m examples.train_parallel_modules \
-  --device cuda --strategy cp --attention te_context_parallel --dtype bfloat16 \
-  --activation-policy recompute --residency streamed
-```
-
 The layout and completion contract follows the
 [TE 2.21 CP implementation](https://github.com/NVIDIA/TransformerEngine/blob/v2.21.0/transformer_engine/pytorch/attention/dot_product_attention/context_parallel.py)
 and [public DPA interface](https://github.com/NVIDIA/TransformerEngine/blob/v2.21.0/transformer_engine/pytorch/attention/dot_product_attention/dot_product_attention.py).
@@ -405,15 +379,13 @@ group. An unused expert contributes zero; the framework retains its existing
 optimizer step/weight-decay behavior rather than treating `None` as a skipped
 parameter update. Complete matrices preserve the existing optimizer contract.
 
-## Run and limits
+## Validation and limits
 
 In an environment with PyTorch and NumPy (used by PyTorch's object collectives):
 
 ```sh
-torchrun --standalone --nproc-per-node=2 -m examples.train_parallel_modules \
-  --device cpu --strategy both --activation-policy recompute --residency streamed
 python -m unittest tests.test_parallel_attention tests.test_parallel_experts \
-  tests.test_parallel_adapter tests.test_parallel_training -v
+  tests.test_parallel_adapter -v
 ```
 
 The native implementations above are correctness-oriented: CP materializes full K/V; EP uses

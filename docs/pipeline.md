@@ -229,24 +229,6 @@ The existing executor admission limit (`max_in_flight`) can introduce additional
 waiting when more chunk tasks share a rank. Its effect must be measured together
 with offload windows and memory budgets; VPP does not silently increase it.
 The static graph tests establish scheduling contracts, not target-device speedup.
-The runnable offload example accepts `--virtual-chunks`; its `--verify` mode
-compares against serial AdamW using FP32 norm and the same clipping epsilon.
-
-For an existing four-GPU single-host environment, this small synthetic example
-exercises PP=4, V=2 (it does not download a model or data):
-
-```bash
-torchrun --standalone --nproc-per-node=4 -m examples.train_pipeline_offload \
-  --device cuda --gpus-per-node 4 --pp 4 --virtual-chunks 2 \
-  --microbatches 8 --global-batch-size 64 --residency mixed --verify
-```
-
-Opt-in two-rank numerical tests cover Gloo and, when available, NCCL, two cached
-steps, mixed retain/recompute and window sizes 1/2:
-
-```bash
-TIERWEAVE_RUN_VPP_TESTS=1 python -m unittest discover -s tests -p test_vpp_runtime.py
-```
 
 ## Stage adapter contract
 
@@ -436,27 +418,13 @@ cycle validation must include those lowered dependencies.
 Adding distributed operations requires recompiling the **global** communication
 order and manifests; inserting rank-local collectives opportunistically is unsafe.
 
-## Executable example and validation status
-
-In an existing environment with PyTorch, from the repository root:
-
-```sh
-torchrun --standalone --nproc-per-node=2 -m examples.train_pipeline --device cpu --verify
-torchrun --standalone --nproc-per-node=2 -m examples.train_pipeline --device cuda --verify
-```
-
-The example uses different linear-layer widths at adjacent boundaries, saves
-autograd contexts per microbatch, accumulates gradients, executes a version-fenced
-SGD update, and optionally compares the first update with a serial CPU reference.
-One rank owns one stage; the mesh's one-GPU nodes are logical for this demo and
-can be on the same physical host. This demonstrates PP independently of the
-offload store. It downloads and installs nothing.
+## Validation status
 
 The development machine has no PyTorch/CUDA training environment. The executed
 standard-library regressions cover graph cycles, matching peer order,
 buffer-window retirement, compile-time lowering contracts, boundary metadata,
-automatic chunk planning and complete rank-graph certification. The metadata-only
-example and `python3 scripts/check_structure.py` also run without installing
+automatic chunk planning and complete rank-graph certification.
+`python3 scripts/check_structure.py` runs without installing
 dependencies. Optional tensor and distributed tests are skipped locally;
 numerical equivalence and CUDA overlap remain to be validated in the target
 environment.

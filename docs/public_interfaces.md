@@ -317,15 +317,5 @@ exports deterministic JSON containing:
   workspace, allocator overhead and total peak memory remain explicitly unknown.
 
 There is no candidate generation, experiment execution, calibration or automatic
-tuning. See [the inspection example](../examples/inspect_configuration.py) for
-schema, capability, validation and preview modes, and
-[validation boundaries](validation.md) for this change's source-only checks.
-
-Example commands for later use with an existing Python interpreter:
-
-```sh
-python -m examples.inspect_configuration schema
-python -m examples.inspect_configuration capabilities
-python -m examples.inspect_configuration validate --engine.prefetch_depth=1
-python -m examples.inspect_configuration preview --engine.optimizer_window=1
-```
+tuning. See [validation boundaries](validation.md) for this change's source-only
+checks.

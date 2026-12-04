@@ -211,17 +211,6 @@ class VirtualPipelinePlanningTests(unittest.TestCase):
             partition_virtual_pipeline(parameters, calls, mesh(), VirtualPipelineConfig({0: 10000, 1: 10000}, 4),
                 schedule_factory=lambda p, m, v: make_interleaved_1f1b_schedule(p, m, 1))
 
-    def test_planned_layout_compiles_through_the_real_preview_adapter(self):
-        from examples.inspect_virtual_pipeline import planned_description
-        from tierweave.training import compile_training_preview
-
-        plan, description = planned_description()
-        payload = compile_training_preview(description).to_dict()
-        self.assertEqual(len(payload["ranks"]), 4)
-        self.assertEqual(description.pipeline_layout, plan.layout)
-        self.assertEqual(description.stage_costs, plan.stage_costs)
-        self.assertFalse(payload["metadata"]["runtime_verified"])
-
 
 if __name__ == "__main__":
     unittest.main()

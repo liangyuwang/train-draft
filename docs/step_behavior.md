@@ -159,8 +159,7 @@ not automatic inspection of arbitrary Python branches or hidden communication.
 - [compilation/updates.py](../tierweave/training/compilation/updates.py): no-update lowering and publication dependencies.
 - [state/publication.py](../tierweave/training/state/publication.py): unchanged publication preparation and epoch guards.
 
-Run the [step-behavior example](../examples/train_step_behavior.py) in an existing
-PyTorch environment. The [validation record](validation.md) distinguishes CPU,
+The [validation record](validation.md) distinguishes CPU,
 Gloo and optional CUDA coverage. Development requirements, including phase-owned
 cache lifetimes, live guards and numerical checks, are in the
 [development guide](development/README.md).
