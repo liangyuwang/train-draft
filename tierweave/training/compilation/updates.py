@@ -142,6 +142,7 @@ class UpdateGraphBuilder:
         config: UpdateConfig, communicator: Communicator | None,
         parameter_groups: Mapping[str, str], version: int, *, prefix: str = "step0",
         communication_orders: Mapping[str, int] | None = None, dynamic_step: bool = False,
+        update_parameters: bool = True,
     ) -> None:
         self.store = store
         if isinstance(keys, (str, bytes)) or isinstance(parameter_order, (str, bytes)):
@@ -160,6 +161,9 @@ class UpdateGraphBuilder:
             raise ValueError("Task prefix must be nonempty and must not end with '/'")
         if not isinstance(dynamic_step, bool):
             raise TypeError("dynamic_step must be a bool")
+        if not isinstance(update_parameters, bool):
+            raise TypeError("update_parameters must be a bool")
+        self.update_parameters = update_parameters
         self.settings = _Settings.snapshot(config)
         self.communicator = communicator
         self.parameter_groups = MappingProxyType(dict(parameter_groups))
@@ -443,8 +447,9 @@ class UpdateGraphBuilder:
             acceptance_id = add("accept_gradients", Lane.CPU, accept, (host_stats,))
 
         optimizer_phase: str | None = None
-        if any(self.local_owners[bucket.id] == self.store.rank and bucket.optimizer_state_residency == "cpu"
-               for bucket in self.buckets):
+        if self.update_parameters and any(
+                self.local_owners[bucket.id] == self.store.rank and bucket.optimizer_state_residency == "cpu"
+                for bucket in self.buckets):
             optimizer_phase = add("optimizer_phase_ready", Lane.CPU, lambda ctx: None,
                 (begin_id, *optimizer_dependencies, *(last_backward[key] for key in self.keys),
                  *(task for readers in releases.values() for task in readers), *commit_dependencies))
@@ -468,7 +473,19 @@ class UpdateGraphBuilder:
             update_deps: tuple[str, ...] = slot_deps
             component_update = (bucket.master_weight_residency == "device"
                                 or bucket.optimizer_state_residency == "device")
-            if component_update:
+            if not self.update_parameters:
+                # A globally selected no-update phase keeps collective ordering
+                # and ordinary publication, but never enters optimizer math.
+                if owner == self.store.rank:
+                    prepared = add(f"publish/{key}/prepare_unchanged", Lane.CPU,
+                        lambda ctx, key=key: self.store.prepare_unchanged_bucket_publication(
+                            key, self._version(ctx) + 1),
+                        (*slot_deps, reductions[key], *bucket_releases, *commit_dependencies,
+                         *optimizer_dependencies, *((acceptance_id,) if acceptance_id is not None else ())))
+                    update_deps = (prepared,)
+                elif acceptance_id is not None:
+                    update_deps = (*slot_deps, acceptance_id)
+            elif component_update:
                 if owner == self.store.rank:
                     def stage_component(ctx: TaskContext, key: str = key) -> Any:
                         coefficient = ctx.get(acceptance_id) if acceptance_id is not None else 1.0
@@ -492,7 +509,7 @@ class UpdateGraphBuilder:
                 elif acceptance_id is not None:
                     update_deps = (*slot_deps, acceptance_id)
             if bucket.gradient_residency == "cpu":
-                if not component_update and owner == self.store.rank:
+                if self.update_parameters and not component_update and owner == self.store.rank:
                     prepare_deps = (*slot_deps, reductions[key],
                                     *((acceptance_id,) if acceptance_id is not None else ()))
 
@@ -523,7 +540,7 @@ class UpdateGraphBuilder:
                         lambda ctx, src=source: self.store.apply_cpu_update(ctx.get(src)),
                         (source, *retire_deps, *bucket_releases, *commit_dependencies))
                     update_deps = (applied,)
-                elif not component_update and acceptance_id is not None:
+                elif self.update_parameters and not component_update and acceptance_id is not None:
                     update_deps = (*slot_deps, acceptance_id)
 
                 def publish_cpu(ctx: TaskContext, key: str = key,
@@ -557,7 +574,7 @@ class UpdateGraphBuilder:
                 commits.append(add(f"publish/{key}/commit", Lane.CPU,
                     lambda ctx, key=key: self.store.commit_cpu_publication(key, self._version(ctx) + 1), publication_deps))
                 continue
-            if not component_update and owner == self.store.rank:
+            if self.update_parameters and not component_update and owner == self.store.rank:
                 staged = add(f"optimizer/{key}/stage", Lane.CPU,
                              lambda ctx, key=key: self.store.stage_optimizer_bucket(key), slot_deps)
                 loaded = add(f"optimizer/{key}/load", Lane.H2D,
@@ -591,7 +608,7 @@ class UpdateGraphBuilder:
                 applied = add(f"optimizer/{key}/apply", Lane.CPU,
                               lambda ctx, source=copied: self.store.apply_bucket_update(ctx.get(source)), apply_deps)
                 update_deps = (applied,)
-            elif not component_update and acceptance_id is not None:
+            elif self.update_parameters and not component_update and acceptance_id is not None:
                 update_deps = (*slot_deps, acceptance_id)
 
             publication_deps = (*update_deps, *bucket_releases, *commit_dependencies)

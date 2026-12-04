@@ -61,6 +61,7 @@ class StepCompileRequest:
     loss_scale: float = 1.0
     capture_external_stream: bool = True
     dynamic_step: bool = False
+    update_parameters: bool = True
 
 
 def compile_training_step(request: StepCompileRequest) -> CompiledStep:
@@ -150,6 +151,7 @@ def compile_training_step(request: StepCompileRequest) -> CompiledStep:
     updates = UpdateGraphBuilder(
         request.store, request.keys, request.parameter_order, request.config, request.communicator,
         request.parameter_groups, version, prefix=prefix, communication_orders=communication_orders, dynamic_step=dynamic_step,
+        update_parameters=request.update_parameters,
     ).build(graph, begin_id=lowerer.begin_id, last_backward=lowerer.last_backward,
             reader_releases=lowerer.reader_releases,
             # Retire all local backward records, including parameterless

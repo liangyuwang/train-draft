@@ -29,7 +29,7 @@ class TensorMetadata:
 
 
 def metadata_engine(*, keys=("weight",), residency=Residency.STREAMED, policy="recompute",
-                    config=None, plan_cache_size=8):
+                    config=None, plan_cache_size=8, behavior=None):
     calls = tuple(Invocation(key, SimpleNamespace(parameter_keys=(key,), activation_policy=policy),
                              activation_bytes=32) for key in keys)
     store = SimpleNamespace(
@@ -42,7 +42,7 @@ def metadata_engine(*, keys=("weight",), residency=Residency.STREAMED, policy="r
     executor = SimpleNamespace(run=Mock(), backend=SimpleNamespace(), capacities={}, max_in_flight=64)
     executor.run.side_effect = lambda graph, outputs: ExecutionResult({outputs[0]: 1.0}, (), 0.0)
     engine = TrainingEngine(store, calls, executor, config=config or EngineConfig(
-        prefetch_depth=2, optimizer_window=2), plan_cache_size=plan_cache_size)
+        prefetch_depth=2, optimizer_window=2), plan_cache_size=plan_cache_size, behavior=behavior)
     return engine, store, calls
 
 

@@ -11,6 +11,7 @@ actually checked.
 
 - [Ownership](#ownership)
 - [Repeated execution](#repeated-execution)
+- [Step-dependent behavior](#step-dependent-behavior)
 - [Cache contracts](#cache-contracts)
 - [Boundaries and guards](#boundaries-and-guards)
 - [Mathematics and external dependencies](#mathematics-and-external-dependencies)
@@ -61,6 +62,29 @@ routes, precision recipes, optimizer plans and transfer geometry before repeated
 execution. Cache hits must not repeat discovery, serialization, sorting or plan
 construction for unchanged metadata. A local invocation must not scan all model
 parameters, packs, process groups or graph nodes.
+
+## Step-dependent behavior
+
+Freeze the structure of each declared execution variant. Keep values that may
+change each step in its typed runtime controls, resolved into a fresh immutable
+`StepContext`. Register another phase for different structural choices and
+resource/communication requirements. Rebuild storage for changed parameter or
+optimizer-state layouts. See the [step behavior contract](../step_behavior.md).
+
+Do not infer algorithm behavior from step numbers in generic runtime code.
+Algorithms consume declared controls in their math; the caller selects phases.
+Static plan/schema/cache-key construction must not depend on ambient step
+context. Neither current controls nor context objects belong in reusable graph
+templates. Forward/recompute/backward must use the same saved control snapshot.
+Custom autograd functions save backward controls explicitly instead of relying
+on Python context propagation across arbitrary threads.
+
+RNG declarations cover all allowed control values. Global no-update behavior
+uses the explicit phase policy; zero gradients or learning rates do not imply
+that optimizer state and counters remain unchanged. Preserve separate training
+epochs and optimizer update counts. Validate both changed math on a warm cache
+hit and unchanged state on a no-update step, including distributed agreement
+and the next shared-memory gradient epoch.
 
 ## Cache contracts
 

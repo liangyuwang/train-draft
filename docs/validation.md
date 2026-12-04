@@ -1,5 +1,36 @@
 # Validation boundaries
 
+## Step-dependent behavior (2026-12-03)
+
+The [step behavior contract](step_behavior.md) separates phase-owned structure
+from fresh typed controls. The full suite ran **1,354 tests with 21 skips and
+no failures** in 26.642 seconds using the existing Python 3.11/PyTorch 2.5.1 CPU
+environment. Static AST/compile and dependency validation checked 301 Python
+files with zero errors; `git diff --check` passed. No dependency was installed
+or vendored.
+
+Regression coverage checks strict scalar types, signed zero, immutable snapshots,
+warm template reuse, distributed schema/value agreement, worker/finalizer context
+restoration, retained backward, recompute and custom autograd saved controls.
+No-update tests compare apply / no-update / apply with two AdamW updates across
+resident/streamed weights, CPU/device-designated gradients and supported
+master/state placements. Parameters, moments and update counters stay unchanged
+on the skipped update; publication advances the epoch and retires readers.
+Device-designated tensors execute on CPU in these local checks.
+
+A real two-rank Gloo test covers two optimizer owners, shared CPU gradients,
+resident/retain and streamed/recompute, changed controls on cached steps, an
+unchanged-state step and the following gradient epoch. It compares loss and
+updates with a serial reference and rejects divergent controls before execution.
+The runnable CPU example completed six training steps with two no-update steps,
+four optimizer updates and two cached phase templates.
+
+CUDA context/autograd checks remain skipped locally; these results do not
+establish NVIDIA GPU/NCCL correctness, overlap or throughput. Arbitrary autograd
+threads do not inherit Python context variables: custom functions explicitly
+save backward controls during forward. The update policy is global to a phase;
+per-parameter freezing and dynamic optimizer-state schemas are not implemented.
+
 ## Physical parameter layouts (2026-12-03)
 
 The temporary per-expert packing optimization was replaced by generic physical

@@ -25,6 +25,12 @@ State does not depend on the engine or a checkpoint persistence subsystem.
 ownership topology. Public `ParameterStore` and `ParameterSpec` imports remain
 available from both `tierweave.training` and `tierweave.training.state`.
 
+An explicit no-update phase preserves parameter/master values, optimizer state
+and optimizer update counts, but still publishes the next storage epoch. This
+keeps readers and shared CPU gradient initialization aligned with successful
+training steps. The compiler owns the update policy; publication owns the
+unchanged-value transition. See [step-dependent behavior](../../../docs/step_behavior.md).
+
 Repeated execution reuses store-owned bindings for fixed gradient destinations
 and optimizer packet schemas. `ParameterEntry.structure_generation` and owned
 state-mapping revisions invalidate reference-dependent bindings; in-place tensor

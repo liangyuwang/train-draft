@@ -17,6 +17,14 @@ Public entries include `Optimizer`, `OptimizerConfig`, `get_optimizer` and
 `register_optimizer`. Optimizers consume complete registered optimization units;
 placement and bucket packing do not change those units.
 
+Numerical execution may consume the current `core.StepContext` for periodic
+behavior within its declared state and payload contract. The explicit `step`
+argument remains the per-parameter optimizer update count; the context's
+`step_index` counts successful training steps. A phase with
+`StepBehavior(update_parameters=False)` preserves optimizer state and counters.
+Plan/schema construction must not read the ambient step context. See
+[step-dependent behavior](../../../docs/step_behavior.md) for these boundaries.
+
 The store owns optimizer tensors and commit versions. Update task scheduling
 lives in [compilation/updates.py](../compilation/updates.py). Keep mathematical
 state transformations here without importing the engine, inspection or store.

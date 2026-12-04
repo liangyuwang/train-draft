@@ -13,6 +13,8 @@ from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
 from ..core.graph import Backend, Completion, GraphExecutionPlan, Lane, Task, TaskContext, TaskGraph
+from ..core.execution_bindings import prepare_execution_context
+from ..core.step_context import run_with_step_context
 from .fused import _ExecutionLease
 from .profiling import DeviceTiming, RuntimeProfiler, RuntimeSpan, profile_task
 
@@ -477,8 +479,9 @@ class ThreadBackend:
             communication_queue=task.communication_queue,
             bindings=self._execution_bindings,
         )
+        prepare_execution_context(task.action, context)
 
-        def run() -> Any:
+        def run(context: TaskContext) -> Any:
             result = None
             error: BaseException | None = None
             try:
@@ -503,7 +506,7 @@ class ThreadBackend:
             return result
 
         pool = self._communication_pool if task.lane is Lane.CPU_COMM else self._pool
-        completion = _FutureCompletion(pool.submit(run))
+        completion = _FutureCompletion(pool.submit(run_with_step_context, run, context))
         self._pending.append(completion)
         return completion
 

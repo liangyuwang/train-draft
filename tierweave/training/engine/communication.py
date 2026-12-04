@@ -205,6 +205,7 @@ class _CommunicationOperations:
     def _select_distributed_plan(
         self, cached: _CachedStep | None, phase: str, microbatches: int,
         control_group: Any, error: Exception | None,
+        *, behavior_signature: tuple[Any, ...] = (),
     ) -> None:
         """Small per-step consensus, followed by joint certification if needed.
 
@@ -235,7 +236,8 @@ class _CommunicationOperations:
                   None if cached is None else cached.certified_version,
                   None if error is None else f"{type(error).__name__}: {error}",
                   offer, self._communication_concurrency, settings, coalescing_offer,
-                  False if cached is None else cached.coalescing_resolved)
+                  False if cached is None else cached.coalescing_resolved,
+                  behavior_signature)
         packets: list[Any] = [None] * mesh.world_size
         dist.all_gather_object(packets, packet, group=control_group)
         if {item[0] for item in packets} != set(range(mesh.world_size)):
@@ -245,6 +247,8 @@ class _CommunicationOperations:
             raise RuntimeError("Distributed plan selection failed: " + "; ".join(errors)) from error
         if any(item[1:4] != packet[1:4] for item in packets):
             raise ValueError("Ranks selected different versions, phases or microbatch counts")
+        if any(item[11] != behavior_signature for item in packets):
+            raise ValueError("Ranks disagree on declared step behavior or control values")
         if any(item[8] != settings for item in packets):
             raise ValueError("Ranks disagree on collective coalescing settings")
         if cached is None:

@@ -15,6 +15,36 @@ from ...runtime.weights import HostPublication, PublicationStaging, Residency
 class _PublicationLifecycle:
     """Private implementation fragment sharing the authoritative store state."""
 
+    def prepare_unchanged_bucket_publication(self, bucket_id: str, version: int) -> None:
+        """Prepare a successful training epoch without an optimizer update.
+
+        Only the publication owner calls this, after finite acceptance and old
+        readers retire. The existing backing already contains the exact value
+        to publish, including for device masters. No tensor, optimizer state,
+        or optimizer-step counter is changed; weight epochs commit normally at
+        the existing publication boundary on every replica.
+        """
+        if type(version) is not int or version < 1:
+            raise ValueError("Publication must advance to a positive integer version")
+        with self.lock:
+            bucket = self.buckets[bucket_id]
+            entries = tuple(self.entries[key] for key in bucket.keys)
+            if bucket_id in self._cpu_publication_mirrors or bucket_id in self._publication_buffers:
+                raise RuntimeError("Unchanged publication conflicts with an outstanding publication")
+            for entry in entries:
+                self._require_owner(entry)
+                if (entry.active_leases or version != entry.version + 1
+                        or entry.master_version != entry.version
+                        or entry.weight.backing_version != entry.version
+                        or entry.weight.pending_version is not None
+                        or (entry.spec.residency is Residency.RESIDENT
+                            and entry.gpu_version != entry.version)):
+                    raise RuntimeError("Unchanged publication conflicts with readers or version ordering")
+            for entry in entries:
+                entry.master_version = version
+                entry.weight.backing_version = version
+                entry.weight.pending_version = version
+
     def prepare_cpu_publication(self, bucket_id: str, version: int) -> None:
         """Owner-only callback after the hierarchy's local old-reader barrier."""
         with self.lock:
@@ -26,6 +56,11 @@ class _PublicationLifecycle:
                 self._require_owner(entry)
                 if entry.master_version != version or entry.active_leases:
                     raise RuntimeError("CPU publication precedes master update or reader retirement")
+                if (entry.weight.backing_version == version
+                        and entry.weight.pending_version == version):
+                    # A no-update epoch certifies the unchanged CPU source
+                    # directly, so even a device master needs no new D2H copy.
+                    continue
                 if entry.spec.master_weight_residency == "device":
                     if mirror is None:
                         raise RuntimeError("Device master publication requires its completed CPU mirror")

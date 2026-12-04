@@ -27,6 +27,12 @@ and microbatch count. Public capacity descriptions are defensive copies. These
 caches contain metadata only; every step still participates in distributed
 selection and validates live versions, leases and execution ownership.
 
+Each phase owns a `StepBehavior`. Runtime `controls` resolve into fresh
+`StepBindings.step_context`; they do not change template identity. All ranks
+agree on effective values and the schema before execution. The phase's fixed
+`update_parameters` policy selects the optimizer or no-update lowering.
+See [step-dependent behavior](../../../docs/step_behavior.md).
+
 The engine consumes state, policy, pipeline and compilation interfaces. It does
 not import inspection tools. Generic execution belongs to `runtime.Executor`.
 Public entry points remain `tierweave.training.TrainingEngine` and

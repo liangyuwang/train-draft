@@ -16,6 +16,7 @@ from typing import Any, Mapping
 from ...core.weights import WeightView
 from ...core.parameter_layout import ParameterPack, bind_parameter_views
 from ...core.parameter_execution import ParameterCheckPlan, bind_parameter_checks
+from ...core.step_context import StepContext, bind_step_context, current_step_context
 from ...runtime.parameter_layout import packed_view, split_packed
 from ...runtime.weights import lease_owns_storage
 from .contracts import GradientSink
@@ -40,6 +41,7 @@ class ForwardRecord:
     weight_lease: WeightView | None = None
     input_version: int | None = None
     parameter_layouts: tuple[ParameterPack, ...] = ()
+    step_context: StepContext | None = None
 
     def release(self) -> None:
         """CPU cleanup task after backward completion and output consumption."""
@@ -53,6 +55,7 @@ class ForwardRecord:
         self.parameters = None
         self.weight_lease = None
         self.parameter_layouts = ()
+        self.step_context = None
 
 
 class FunctionalBlock:
@@ -251,6 +254,7 @@ class FunctionalBlock:
     def forward(self, input: Any, lease: WeightView, version: int) -> ForwardRecord:
         import torch
 
+        step_context = current_step_context()
         if not isinstance(input, torch.Tensor):
             raise TypeError("FunctionalBlock expects one Tensor input")
         if torch.is_inference_mode_enabled():
@@ -286,6 +290,7 @@ class FunctionalBlock:
             parameters=unique if retain else None, weight_lease=lease if retain else None,
             input_version=input_version,
             parameter_layouts=layouts,
+            step_context=step_context,
         )
 
     def backward(
@@ -301,7 +306,18 @@ class FunctionalBlock:
         kernel-specific adapter. BF16 accumulation storage rounds each submitted
         contribution back to BF16 after the local FP32 addition. Input-gradient
         and collective precision are separate from accumulation storage.
+
+        The original forward's step context is restored on this action thread
+        for replay and differentiation. Custom autograd implementations that
+        execute on other threads must save required controls/context in their
+        own forward state; Python ContextVars do not promise thread propagation.
         """
+        with bind_step_context(record.step_context):
+            return self._backward(record, grad_output, lease, store)
+
+    def _backward(
+        self, record: ForwardRecord, grad_output: Any, lease: WeightView, store: GradientSink
+    ) -> Any:
         import torch
 
         self.check_execution_contracts()

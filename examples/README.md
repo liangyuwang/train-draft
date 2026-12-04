@@ -17,6 +17,7 @@ training. Synthetic planning costs are inputs, not measured performance.
 | Plan and certify virtual pipeline chunks | [inspect_virtual_pipeline.py](inspect_virtual_pipeline.py) | Metadata; [pipeline guide](../docs/pipeline.md) |
 | Describe fused task contracts | [inspect_fused.py](inspect_fused.py) | Metadata; [fused operations](../docs/fused_operations.md) |
 | Train a small repeated-weight model | [train_toy.py](train_toy.py) | CPU or CUDA; [integrated training](../docs/integrated_training.md) |
+| Vary step controls and periodically skip optimizer updates | [train_step_behavior.py](train_step_behavior.py) | CPU or CUDA; [step-dependent behavior](../docs/step_behavior.md) |
 | Train the reference GPT | [train_gpt.py](train_gpt.py) | CPU or CUDA; [GPT guide](../docs/gpt.md) |
 | Compose custom blocks and cross-layer data flow | [compose_gpt.py](compose_gpt.py) | PyTorch forward/backward; [GPT guide](../docs/gpt.md) |
 | Train dense DP with bucket optimizer owners | [train_distributed.py](train_distributed.py) | CPU/Gloo or CUDA/NCCL; [optimizer sharding](../docs/optimizer_sharding.md) |
@@ -45,6 +46,7 @@ For CPU model execution in an existing PyTorch environment:
 
 ```sh
 python -m examples.train_toy --device cpu --residency mixed
+python -m examples.train_step_behavior --device cpu --steps 6 --skip-every 3
 python -m examples.train_gpt --device cpu --residency streamed
 python -m examples.compose_gpt
 ```

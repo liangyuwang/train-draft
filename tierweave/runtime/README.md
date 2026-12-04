@@ -66,6 +66,13 @@ inputs and completions belong to one execution. Follow the
 [development rules](../../docs/development/README.md) for bounded caches,
 invalidation, custom-backend fallbacks and regression evidence.
 
+Native workers bind the execution's `core.StepContext` around the action,
+tracked work and finalization, and restore the previous context on exit.
+Runtime carries this snapshot without interpreting training policy; phase
+declarations and control validation remain in training. See
+[step-dependent behavior](../../docs/step_behavior.md) for replay and custom
+autograd requirements.
+
 ## Setup and inspection guides
 
 | Task | Canonical guide |

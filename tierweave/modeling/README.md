@@ -47,6 +47,7 @@ future work; sharing a file does not establish bitwise equality.
 | Select a backend or inspect its dependencies and supported combinations | [Component backends](../../docs/component_backends.md) |
 | Declare direct/packed parameters and connect backend weight views | [Parameter layouts](../../docs/parameter_layouts.md) |
 | Bind compute/communication recipes to training precision policies | [Precision contracts](../../docs/precision.md) |
+| Consume per-step controls and preserve them for backward | [Step-dependent behavior](../../docs/step_behavior.md) |
 | Integrate EP/CP modules with explicit input shards and groups | [Module parallelism](../../docs/module_parallelism.md) |
 | Integrate kernel communication and full completion semantics | [Fused operations](../../docs/fused_operations.md) |
 | Understand planned inference/cache ownership | [Inference design](../../docs/inference_design.md) |
@@ -78,6 +79,12 @@ Modeling may depend on shared `core` contracts. Runtime storage, allocation and
 execution mechanisms stay in `runtime`; training schedules, state and completion
 adapters stay in [training](../training/README.md). Modeling imports neither
 layer. Importing this package also leaves PyTorch and optional kernels unloaded.
+
+Modules may read `core.current_step_context()` for declared per-step scalar
+controls. Keep their allowed values within the component's resource, precision,
+communication and RNG contracts. Custom autograd functions save backward
+controls during forward; arbitrary autograd workers do not inherit Python
+context variables automatically.
 
 Backend details stay with that backend; shared declarations and guards belong in their
 common owning layer, following the development standards above.

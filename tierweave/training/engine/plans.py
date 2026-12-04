@@ -6,8 +6,10 @@ bindings. The private method group operates on the one TrainingEngine state;
 communication policy resolution is delegated through its existing hooks."""
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Any, Callable, Sequence
+from dataclasses import dataclass, replace
+from typing import Any, Callable, Mapping, Sequence
+from ...core.step_context import Scalar
+from ..compilation.bindings import StepBindings, bind_step_graph
 from ..compilation.contracts import CompiledStep, Microbatch
 from ..compilation.step import StepCompileRequest, compile_training_step
 
@@ -37,14 +39,20 @@ class _PlanOperations:
         self, batches: Sequence[Microbatch], loss_fn: Callable[[Any, Any], Any] | None,
         *, loss_scale: float = 1.0, capture_external_stream: bool = True,
         phase: str = "default",
+        controls: Mapping[str, Scalar] | None = None,
     ) -> CompiledStep:
         """Compile an independent graph, without exposing the template cache.
 
         Metadata preview passes capture_external_stream=False to avoid touching
         a device. train_step separately caches unbound structural templates.
+        The returned graph owns its resolved controls, without caching them.
         """
-        return self._compile_step(batches, loss_fn, loss_scale=loss_scale,
+        step_context = self._resolve_step_context(phase, controls)
+        batches = tuple(batches)
+        plan = self._compile_step(batches, loss_fn, loss_scale=loss_scale,
                                   capture_external_stream=capture_external_stream, phase=phase)
+        bindings = StepBindings(self.version, batches, loss_fn, loss_scale, step_context=step_context)
+        return replace(plan, graph=bind_step_graph(plan.graph, bindings))
 
     def _compile_step(
         self, batches: Sequence[Microbatch], loss_fn: Callable[[Any, Any], Any] | None,
@@ -65,6 +73,7 @@ class _PlanOperations:
             communication_concurrency=self._communication_concurrency is not False,
             loss_scale=loss_scale, capture_external_stream=capture_external_stream,
             dynamic_step=dynamic_step,
+            update_parameters=selected.behavior.update_parameters,
         ))
 
     def _cached_step(
@@ -73,6 +82,8 @@ class _PlanOperations:
     ) -> _CachedStep:
         selected = self._validate_step(batches, loss_fn, loss_scale, phase)
 
+        # A registered phase owns its immutable behavior schema and structure.
+        # Runtime control values belong solely to fresh StepBindings.
         key = (phase, len(batches), loss_fn is not None,
                tuple((_payload_descriptor(batch.input), _payload_descriptor(batch.target)) for batch in batches))
         cached = self._plan_cache.get(key)
