@@ -11,7 +11,7 @@ from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
 from ..core.communication import GroupSpec, P2PTransfer, validate_splits
-from .backends.torch_distributed import distributed
+from .backends.torch_distributed import describe_group_backend, distributed
 from .registry import CommunicationRegistration, default_operations, resolve_communication_implementation
 
 
@@ -194,8 +194,7 @@ always take precedence and must agree with requested backend/group metadata.
         if backend is not None and backend != actual_backend:
             raise ValueError("Requested communication backend differs from the actual process group")
         backend = actual_backend
-    if backend not in ("nccl", "gloo"):
-        raise ValueError("A bound PyTorch group requires an explicit supported backend")
+    backend = describe_group_backend(backend).name
     if type(topology) is not str or not topology:
         raise ValueError("topology must be an explicit nonempty label")
     observe_members = getattr(dist, "get_process_group_ranks", None)

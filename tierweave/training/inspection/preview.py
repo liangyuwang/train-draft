@@ -24,6 +24,8 @@ from ..policy.contracts import AdapterPrecisionProfile, DEFAULT_GRAD_STORAGE_DTY
 from ...core.tensors import TensorSpec
 from ...runtime.distributed import Communicator, ProcessGroups
 from ...runtime.weights import DEFAULT_MAX_PINNED_BYTES, Residency
+from ...runtime.backends.device import get_device_capabilities
+from ...communication.backends.torch_distributed import default_group_backend
 from ..policy.config import EngineConfig
 from ..compilation.contracts import Microbatch
 from ..pipeline.config import PipelineConfig
@@ -167,8 +169,7 @@ class TrainingDescription:
         if self.scheduling is not None and not isinstance(self.scheduling, SchedulingPolicy):
             raise TypeError("scheduling must be a SchedulingPolicy or None")
         _integer(self.microbatches, "microbatches", positive=True)
-        if self.device_type not in {"cpu", "cuda"}:
-            raise ValueError("device_type must be 'cpu' or 'cuda'")
+        get_device_capabilities(self.device_type)
         parameters = _tuple(self.parameters, "parameters")
         ranks = _tuple(self.ranks, "ranks")
         boundaries = _tuple(self.boundaries, "boundaries")
@@ -607,6 +608,7 @@ def compile_training_preview(
     if not isinstance(config, EngineConfig):
         raise TypeError("config must be an EngineConfig")
     _integer(max_pinned_bytes, "max_pinned_bytes", positive=True)
+    backend = default_group_backend(description.device_type)
     mesh = description.mesh
     pipeline = PipelineConfig(description.boundaries,
         tuple(parameter.placement for parameter in description.parameters), description.gradient_boundaries,
@@ -637,8 +639,7 @@ def compile_training_preview(
         store = stores[rank.rank]
         # ProcessGroups.__init__ stores metadata only. No create/preflight call,
         # process-group handle, communicator warmup or distributed I/O occurs.
-        groups = ProcessGroups(mesh, rank.rank, {group.name: None for group in mesh.groups()},
-                               "nccl" if description.device_type == "cuda" else "gloo")
+        groups = ProcessGroups(mesh, rank.rank, {group.name: None for group in mesh.groups()}, backend)
         if description.layout_plan is not None and description.layout_plan.hierarchies:
             groups.configure_cpu(description.layout_plan.cpu_communication_plan(), create=False)
         invocations = resolved_invocations[rank.rank]

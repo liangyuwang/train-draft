@@ -13,6 +13,7 @@ from ...core.communication import CommunicationCall, ParallelLayout
 from ...core.graph import Lane, TaskGraph
 from ..state.layout import BucketLayoutPlan
 from ...core.topology import ResourceTopology
+from ...runtime.backends.device import get_device_capabilities
 
 
 class _ResourceIndex:
@@ -121,6 +122,7 @@ def bind_topology_resources(
     traversal. Inactive kinds and groups skip endpoint analysis; repeated
     participant sets reuse both resource-free and validated resource results.
     """
+    transfer_kinds = get_device_capabilities(device_type).host_transfer_kinds
     device_topology = None if mesh is None else mesh.topology
     cpu_topology = layout.topology if layout is not None and layout.topology is not None else device_topology
     indexes: dict[int, _ResourceIndex] = {}
@@ -136,7 +138,7 @@ def bind_topology_resources(
     device_paths, cpu_paths = index(device_topology), index(cpu_topology)
     transfer_paths = index(device_topology or cpu_topology)
     if not (cpu_paths.has("cpu") or (device_type != "cpu" and device_paths.has("device"))
-            or (device_type == "cuda" and any(transfer_paths.has(kind) for kind in ("h2d", "d2h")))):
+            or any(transfer_paths.has(kind) for kind in transfer_kinds)):
         return
 
     groups: dict[str, tuple[int, ...]] | None = None
@@ -159,9 +161,9 @@ def bind_topology_resources(
         if rank in targets:
             accesses.update(cpu_paths.path_resources("cpu", ((rank, rank),), complete=False,
                                                     label="local CPU memory access"))
-    transfers = ({lane: transfer_paths.path_resources(lane.value, ((rank, rank),), complete=False,
+    transfers = {Lane(kind): transfer_paths.path_resources(kind, ((rank, rank),), complete=False,
                                                       label="local pinned transfer")
-                  for lane in (Lane.H2D, Lane.D2H)} if device_type == "cuda" else {})
+                 for kind in transfer_kinds}
     replacements = {}
     cpu_plan = None
     buckets = None

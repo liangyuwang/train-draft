@@ -52,6 +52,10 @@ The source maps for [runtime](../../tierweave/runtime/README.md),
 The architecture checks in `scripts/check_structure.py` enforce source
 dependencies; they do not prove correct ownership of arbitrary behavior.
 
+Use the [CUDA dependency map](../cuda_dependencies.md) when reviewing device
+migration work. Update it when moving a native operation or device assumption;
+checkpoint interfaces and saved-state compatibility are part of that map.
+
 ## Repeated execution
 
 Execution code has three phases: prepare a validated description, execute it

@@ -18,6 +18,7 @@ from typing import Any
 
 from ....core.communication import GroupSpec
 from ....core.parameter_execution import get_parameter_checks
+from ....communication.backends.torch_distributed import describe_group_backend
 from ..config import GPTConfig
 
 
@@ -71,8 +72,7 @@ def _validate_process_group(group: GroupSpec, process_group: Any) -> Any:
     members = tuple(dist.get_process_group_ranks(handle))
     if members != group.ranks or dist.get_rank() not in members:
         raise ValueError("Native process-group membership/order must match the declared GroupSpec")
-    if dist.get_backend(handle) not in ("gloo", "nccl"):
-        raise ValueError("Reference parallel modules support Gloo or NCCL groups")
+    describe_group_backend(dist.get_backend(handle))
     return handle
 
 

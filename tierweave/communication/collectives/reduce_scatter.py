@@ -1,4 +1,12 @@
-"""Equal rank-ordered reduce-scatter; explicit all-reduce/slice reference variant."""
+"""Equal rank-ordered reduce-scatter; explicit all-reduce/slice reference variant.
+
+Implementation index (backend/device):
+    torch_reduce_scatter     NCCL/CUDA; sum/max; sync or async.
+    torch_all_reduce_slice   NCCL/CUDA or Gloo/CPU; sum/max; sync only;
+                             explicit all-reduce followed by a local slice.
+
+Detailed conditions are registered below using the shared common.py defaults.
+"""
 from .common import reduction, register
 
 

@@ -16,6 +16,7 @@ from tierweave.core import (
 )
 from tierweave.training.state.ownership import ParameterPlacement
 from tierweave.core.fused import FusedOpContract, SchedulingPolicy
+from tierweave.runtime.backends.device import DeviceCapabilities
 from tierweave.training import EngineConfig, InvocationDescription, ParameterDescription, RankDescription, TrainingDescription, compile_training_preview
 from tierweave.training.compilation.resources import _ResourceIndex, bind_topology_resources
 
@@ -95,6 +96,31 @@ class TopologyResourceTests(unittest.TestCase):
             bind(graph, mesh, device_type=device_type)
             for task in graph.tasks.values():
                 self.assertEqual(dict(task.resources), {"pcie": 1} if device_type == "cuda" else {})
+
+    def test_transfer_claims_follow_resolved_capabilities_including_inactive_paths(self):
+        # Deliberately declare a subset: the compiler must consume the resolved
+        # transfer kinds instead of reintroducing its own CUDA special case.
+        capabilities = DeviceCapabilities("cuda", True, ("h2d",))
+        for kinds in (("h2d", "d2h"), ("d2h",)):
+            with self.subTest(kinds=kinds):
+                mesh = mesh_with_links(tuple(TopologyLink(kind, 0, 0, resources=(kind + "_bus",))
+                                             for kind in kinds))
+                graph = task_graph(("load", Lane.H2D, None, {}), ("copy", Lane.D2H, None, {}),
+                                   capacities={"h2d_bus": 1})
+                with patch("tierweave.training.compilation.resources.get_device_capabilities",
+                           return_value=capabilities) as resolve:
+                    bind(graph, mesh)
+                resolve.assert_called_once_with("cuda")
+                self.assertEqual(dict(graph.tasks["load"].resources),
+                                 {"h2d_bus": 1} if "h2d" in kinds else {})
+                self.assertEqual(dict(graph.tasks["copy"].resources), {})
+
+    def test_unknown_execution_device_fails_without_mutating_resource_claims(self):
+        graph = task_graph(("load", Lane.H2D, None, {}))
+        original = graph.tasks["load"]
+        with self.assertRaises(ValueError):
+            bind(graph, mesh_with_links(), device_type="unknown")
+        self.assertIs(graph.tasks["load"], original)
 
     def test_cpu_accesses_use_buffer_locations_and_conservatively_cover_cpu_tasks(self):
         mesh = mesh_with_links((TopologyLink("cpu", 0, 1, resources=("memory_fabric",)),

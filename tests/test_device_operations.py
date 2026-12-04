@@ -4,13 +4,13 @@ The fake CUDA provider checks calls and lifetimes; it does not establish GPU
 numerical behavior, DMA completion, or throughput.
 """
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import FrozenInstanceError, dataclass
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, call, patch
 
 from tierweave.core import TaskContext, TaskGraph
-from tierweave.runtime.backends.device import device_operations_for, prepare_device_operations
+from tierweave.runtime.backends.device import device_operations_for, get_device_capabilities, prepare_device_operations
 from tierweave.training.compilation.bindings import StepBindings, bind_step_graph
 from tierweave.training.compilation.blocks import FunctionalStageLowerer
 
@@ -58,6 +58,20 @@ def _torch():
 
 
 class DeviceOperationsTests(unittest.TestCase):
+    def test_device_capabilities_are_inert_immutable_and_reject_unknown_types(self):
+        with patch.dict("sys.modules", {"torch": None}):
+            cpu, cuda = get_device_capabilities("cpu"), get_device_capabilities("cuda")
+            self.assertEqual((cpu.device_type, cpu.pin_host_memory, cpu.host_transfer_kinds),
+                             ("cpu", False, ()))
+            self.assertEqual((cuda.device_type, cuda.pin_host_memory, cuda.host_transfer_kinds),
+                             ("cuda", True, ("h2d", "d2h")))
+            self.assertIs(get_device_capabilities("cuda"), cuda)
+            with self.assertRaises(FrozenInstanceError):
+                cuda.pin_host_memory = False
+            for invalid in (None, True, 0, [], "", "cuda:0", "unknown"):
+                with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                    get_device_capabilities(invalid)
+
     def test_cpu_preparation_and_staging_do_not_touch_cuda_or_pin_inputs(self):
         torch, _, _ = _torch()
         operations = prepare_device_operations("cpu", torch_module=torch)

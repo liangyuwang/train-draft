@@ -12,7 +12,7 @@ Importing the package does not import PyTorch or initialize distributed state.
 | --- | --- |
 | [executor.py](executor.py) | `Executor`, dependency/resource admission, `ExecutionResult` and `ThreadBackend` |
 | [backends/torch.py](backends/torch.py) | `TorchBackend`, CUDA streams/events, CPU workers and completion cleanup |
-| [backends/device.py](backends/device.py) | Prepared CPU/CUDA input staging, transfers, native external-event operations and lazy metadata fallback |
+| [backends/device.py](backends/device.py) | Inert CPU/CUDA capabilities, prepared input staging/transfers/events and lazy metadata fallback |
 | [backends/rng.py](backends/rng.py) | Prepared random-stream capture/replay, selected-device normalization and checkpoint format validation |
 | [fused.py](fused.py) | `FusedImplementation` finalizers and backend submission ownership |
 | [distributed.py](distributed.py) | `ProcessGroups`, prepared communication bindings, task completion and shared-CPU routes |
@@ -77,6 +77,14 @@ autograd requirements.
 
 ## Prepared device operations
 
+`get_device_capabilities` owns the fixed, immutable CPU/CUDA execution metadata:
+host pinning and topology transfer kinds. Training previews validate device types
+through this description; resource compilation consumes its declared H2D/D2H
+kinds instead of inferring them from a device name. Resolution imports no Torch
+and runs during setup/compilation. Unknown devices fail before graph mutation.
+Transport defaults and group placement remain owned by
+[communication](../communication/README.md#metadata-and-selection).
+
 `TorchBackend` and `WeightStore` prepare fixed `device_operations` at
 construction. `ParameterStore` exposes its weight owner's operations, and
 native weight leases carry that optional capability. Training binds the
@@ -105,6 +113,10 @@ support when an action actually needs it. This first stage supports CPU/CUDA;
 it does not add another device backend. Optimizer math, generic tensor arithmetic,
 specialized external-kernel adapters and resource/topology policy remain with
 their existing owners.
+
+The [CUDA dependency map](../../docs/cuda_dependencies.md) locates native
+stream/completion code, communication assumptions, optional kernels and the
+CUDA-dependent checkpoint interface/schema that remain migration boundaries.
 
 ## Setup and inspection guides
 

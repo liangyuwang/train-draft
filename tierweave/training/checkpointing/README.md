@@ -22,6 +22,15 @@ dependency without vendoring another library.
 Start with [the checkpointing guide](../../../docs/checkpointing.md) for usage,
 format guarantees and limitations.
 
+**CUDA migration dependency:** checkpointing retains CUDA-specific RNG selection
+and schema fields in [states.py](states.py), native RNG format handling in the
+[runtime helpers](../../runtime/backends/rng.py), and exact device-placement
+matching through [store.py](store.py) and [manager.py](manager.py). CPU-only
+checkpoints and CPU/Gloo persistence remain supported; this label identifies a
+saved-state/API boundary to migrate, not a CUDA-only DCP implementation. See the
+[checkpoint migration notes](../../../docs/checkpointing.md#cuda-migration-boundary)
+and [CUDA dependency map](../../../docs/cuda_dependencies.md).
+
 `ParameterStore` retains ownership of tensors, versions and layout validation.
 Checkpointing calls its public snapshot/validation/restore APIs; state does not
 import this package. Applications own data cursors, scheduler policies, model

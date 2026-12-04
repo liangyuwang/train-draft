@@ -12,6 +12,7 @@ from typing import Any, Callable, Mapping
 from ...core.communication import GroupSpec
 from ...core.fused import FusedOpContract
 from ...core.graph import Lane, TaskContext
+from ...communication.backends.torch_distributed import describe_group_backend
 from ...runtime.fused import FusedImplementation
 from ...modeling.gpt.components.registry import get_component_binding
 from .contracts import BlockCommunication, GradientSink, Invocation
@@ -35,8 +36,7 @@ def _validate_process_group(group: GroupSpec, process_group: Any) -> Any:
     members = tuple(dist.get_process_group_ranks(handle))
     if members != group.ranks or dist.get_rank() not in members:
         raise ValueError("Native process-group membership/order must match the declared GroupSpec")
-    if dist.get_backend(handle) not in ("gloo", "nccl"):
-        raise ValueError("Parallel adapters support Gloo or NCCL groups")
+    describe_group_backend(dist.get_backend(handle))
     return handle
 
 

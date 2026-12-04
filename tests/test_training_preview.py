@@ -39,6 +39,28 @@ def description(stages=2, *, replicas=2, microbatches=3, device_type="cuda"):
 
 
 class TrainingPreviewTests(unittest.TestCase):
+    def test_cpu_and_cuda_previews_resolve_transport_without_torch_or_process_groups(self):
+        original_compile, original_import = TrainingEngine.compile_step, builtins.__import__
+
+        def no_torch(name, *args, **kwargs):
+            if name == "torch" or name.startswith("torch."):
+                raise AssertionError("Transport selection in a preview must remain metadata-only")
+            return original_import(name, *args, **kwargs)
+
+        for device_type, backend in (("cpu", "gloo"), ("cuda", "nccl")):
+            observed = []
+
+            def capture(engine, *args, **kwargs):
+                observed.append(engine.communicator.groups.backend)
+                return original_compile(engine, *args, **kwargs)
+
+            with self.subTest(device_type=device_type), patch("builtins.__import__", no_torch), \
+                    patch.object(ProcessGroups, "create", side_effect=AssertionError("No process groups")), \
+                    patch.object(TrainingEngine, "compile_step", capture):
+                model = description(1, replicas=2, microbatches=1, device_type=device_type)
+                compile_training_preview(model)
+            self.assertEqual(observed, [backend] * model.mesh.world_size)
+
     def test_coalescing_preview_exposes_candidates_and_joint_pp_rewrite_certifies(self):
         from tierweave.compiler import describe_rank_graph, validate_joint_graphs
         from tierweave.training.engine.coalescing import agreed_batches, apply_batches
