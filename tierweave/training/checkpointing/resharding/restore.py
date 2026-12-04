@@ -9,10 +9,10 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from . import dcp_backend
-from .contracts import metadata_digest
-from .store import ParameterStoreState
-from .tensor_references import TensorRead, TensorReference
+from .. import dcp_backend
+from ..contracts import metadata_digest
+from ..store import ParameterStoreState
+from ..tensor_references import TensorRead, TensorReference
 
 
 def _references(tree: Any) -> tuple[TensorReference, ...]:
@@ -88,7 +88,7 @@ def _batches(references: tuple[TensorReference, ...], budget: int | None) -> lis
 
 def _audit_replicas(manager: Any, catalogue: Any, checks: tuple[Any, ...],
                     budgets: tuple[int | None, ...], agreement: Any) -> None:
-    from ..state.snapshots import _tensor_fingerprint
+    from ...state.snapshots import _tensor_fingerprint
 
     failure = None
     try:
@@ -131,7 +131,7 @@ def read_resharded(manager: Any, directory: Any, manifest: dict, providers: dict
                    descriptors: dict, agreement: Any,
                    state_sources: Mapping[str, int | None] | None) -> tuple[dict, dict]:
     """Plan and validate all state; the manager retains responsibility for apply."""
-    from .resharding import plan_store_reshard
+    from .planner import plan_store_reshard
 
     failure, sources, active = None, {}, None
     try:

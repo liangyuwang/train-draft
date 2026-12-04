@@ -1,0 +1,242 @@
+"""Index checkpoint identities and validate declared source layouts.
+
+Symbol index:
+    parameter_region          Decode global parameter shard coordinates.
+    optimizer_unit_region     Decode whole-matrix or independent-unit coordinates.
+    catalogue_stores          Index parameter semantics and per-rank storage maps.
+    catalogue_tasks           Index optimizer tasks and their unit partitions.
+    validate_partitions       Require complete, nonoverlapping shard coverage.
+    saved_optimizer_plan      Rebuild source optimizer plans from saved metadata.
+    validate_source_snapshot  Check saved signatures against their source layout.
+
+These helpers inspect descriptors and snapshot metadata only. Tensor reads,
+replica selection and live-store restoration belong to other modules.
+"""
+from __future__ import annotations
+
+from typing import Any, Mapping, Sequence
+
+from ....core.parameter_sharding import ParameterShard
+from ....core.communication import GroupSpec
+from ...optimizers import OptimizerConfig, get_optimizer
+from ...optimizers.distributed import (
+    DistributedOptimizerPlan, DistributedOptimizerTask, OptimizerMicroGroup,
+    OptimizerParameterShard, OptimizerTaskShard,
+)
+from ...optimizers.units import OptimizerUnitLayout
+from ..contracts import metadata_digest
+from .contracts import TensorRegion
+
+
+def parameter_region(value: Mapping[str, Any]) -> TensorRegion:
+    if value.get("identity_scope") != "global":
+        raise ValueError("Resharding requires explicitly declared global parameter identities")
+    return TensorRegion(tuple(value["global_shape"]), value["axis"],
+                        tuple(tuple(pair) for pair in value["ranges"]))
+
+
+def _unique(records: Sequence[Mapping[str, Any]], key: str, label: str) -> dict[str, Mapping[str, Any]]:
+    result = {}
+    for value in records:
+        name = value[key]
+        if type(name) is not str or not name or name.strip() != name:
+            raise ValueError(f"Checkpoint {label} identity must be nonempty text")
+        if name in result and metadata_digest(result[name]) != metadata_digest(value):
+            raise ValueError(f"Checkpoint {label} identity has conflicting declarations: {name!r}")
+        result[name] = value
+    return result
+
+
+def catalogue_stores(descriptors: Sequence[Mapping[str, Any]]) -> tuple[dict, dict, dict]:
+    parameters, units, ranks = {}, {}, {}
+    for descriptor in descriptors:
+        if descriptor.get("kind") != "tierweave.parameter_store" or descriptor.get("version") != 1:
+            raise ValueError("Unsupported parameter-store resharding descriptor")
+        logical, layout = descriptor["logical"], descriptor["layout"]
+        rank = layout["rank"]
+        if type(rank) is not int or rank < 0 or rank in ranks:
+            raise ValueError("Checkpoint store descriptors require unique nonnegative ranks")
+        by_id = _unique(logical["parameters"], "id", "parameter")
+        by_key = _unique(layout["parameters"], "store_key", "store key")
+        if len(by_key) != len(layout["parameters"]):
+            raise ValueError("Checkpoint descriptor repeats a local store key")
+        if set(by_id) != {value["logical"]["id"] for value in by_key.values()}:
+            raise ValueError("Checkpoint logical parameters and storage mappings differ")
+        entries = {}
+        for key, mapping in by_key.items():
+            identity = mapping["logical"]["id"]
+            region = parameter_region(mapping["logical"])
+            definition = by_id[identity]
+            if (definition.get("identity_scope") != "global"
+                    or tuple(definition.get("global_shape", ())) != region.global_shape):
+                raise ValueError("Checkpoint parameter identity differs from its region")
+            marker = (identity, region)
+            # Replica count/owner/residency/packing are physical choices. These
+            # fields affect the represented numerical state and remain fixed.
+            signature = (metadata_digest(definition), mapping["gradient_dtype"],
+                         mapping["gradient_reduction"], layout["device_type"])
+            previous = parameters.setdefault(marker, signature)
+            if previous != signature:
+                raise ValueError(f"Checkpoint replicas disagree on parameter semantics for {identity!r}")
+            entries[key] = (marker, definition, mapping)
+        unit_definitions = _unique(logical["optimizer_units"], "id", "optimizer unit")
+        task_mappings = _unique(layout["optimizer_tasks"], "task_id", "optimizer task")
+        if len(task_mappings) != len(layout["optimizer_tasks"]):
+            raise ValueError("Checkpoint descriptor repeats an optimizer task")
+        for identity, definition in unit_definitions.items():
+            previous = units.setdefault(identity, definition)
+            if metadata_digest(previous) != metadata_digest(definition):
+                raise ValueError(f"Checkpoint replicas disagree on optimizer mathematics for {identity!r}")
+        for mapping in task_mappings.values():
+            if mapping["logical_unit"] not in unit_definitions:
+                raise ValueError("Checkpoint task has no logical optimizer unit")
+        ranks[rank] = (entries, task_mappings, descriptor)
+    return parameters, units, ranks
+
+
+def validate_partitions(parameters: Mapping[tuple[str, TensorRegion], Any]) -> None:
+    partitions = {}
+    for identity, region in parameters:
+        partitions.setdefault(identity, []).append(region)
+    for identity, regions in partitions.items():
+        shape, axis = regions[0].global_shape, regions[0].axis
+        if any(item.global_shape != shape or item.axis != axis for item in regions):
+            raise ValueError(f"Checkpoint parameter {identity!r} has incompatible shard axes or shapes")
+        if axis is None:
+            continue
+        position = 0
+        for start, stop in sorted(pair for region in regions for pair in region.ranges):
+            if start != position:
+                raise ValueError(f"Checkpoint parameter {identity!r} has overlapping or missing shards")
+            position = stop
+        if position != shape[axis]:
+            raise ValueError(f"Checkpoint parameter {identity!r} has missing shards")
+
+
+def optimizer_unit_region(unit: Mapping[str, Any], mapping: Mapping[str, Any]) -> TensorRegion:
+    shape = tuple(unit["math_shape"])
+    ranges = mapping["unit_ranges"]
+    if unit["unit_layout"] is None:
+        if ranges is not None:
+            raise ValueError("Whole-matrix optimizer state cannot declare head ranges")
+        return TensorRegion(shape)
+    if ranges is None:
+        raise ValueError("Independent optimizer units need explicit global unit ranges")
+    return TensorRegion(shape, 0, tuple(tuple(pair) for pair in ranges))
+
+
+def catalogue_tasks(ranks: Mapping[int, Any], units: Mapping[str, Any]) -> tuple[dict, dict]:
+    tasks, partitions = {}, {}
+    for _, mappings, _ in ranks.values():
+        for task_id, mapping in mappings.items():
+            previous = tasks.setdefault(task_id, mapping)
+            if metadata_digest(previous) != metadata_digest(mapping):
+                raise ValueError("Checkpoint ranks disagree on optimizer task placement")
+            identity = mapping["logical_unit"]
+            region = optimizer_unit_region(units[identity], mapping)
+            marker = (identity, region)
+            signature = metadata_digest(mapping["state_shapes"])
+            previous_signature = partitions.setdefault(marker, signature)
+            if previous_signature != signature:
+                raise ValueError("Checkpoint optimizer copies disagree on state shapes")
+    if set(units) != {identity for identity, _ in partitions}:
+        raise ValueError("Checkpoint optimizer units have missing tasks")
+    validate_partitions(partitions)
+    return tasks, partitions
+
+
+def saved_optimizer_plan(raw: Mapping[str, Any] | None) -> Any:
+    """Rebuild saved physical signatures from their own declared source layout."""
+    if raw is None:
+        return None
+
+    def group(value: Sequence[Any]) -> GroupSpec:
+        return GroupSpec(value[0], value[1], tuple(value[2]))
+
+    tasks = []
+    for item in raw["tasks"]:
+        config = OptimizerConfig(**item["optimizer"])
+        layout = None if item.get("unit_layout") is None else OptimizerUnitLayout(**item["unit_layout"])
+        shape = tuple(item["shape"])
+        math_shape = shape if layout is None else layout.batch_shape(shape)
+        math_plan = get_optimizer(config).plan(math_shape, config)
+        if metadata_digest(math_plan.signature) != metadata_digest(item["math_plan"]):
+            raise ValueError("Checkpoint source optimizer task recipe signature differs from its layout")
+        tasks.append(DistributedOptimizerTask(
+            item["id"], item["unit_key"], shape, config, math_plan,
+            item["host_rank"], item["state_residency"],
+            tuple(OptimizerTaskShard(value["key"], value["owner_rank"], ParameterShard(**value["shard"]))
+                  for value in item["shards"]), group(item["group"]),
+            copy_index=item["copy_index"], unit_layout=layout, local=item.get("local", False),
+        ))
+    indexed = {task.id: task for task in tasks}
+    microgroups = tuple(OptimizerMicroGroup(value["id"], tuple(indexed[key] for key in value["tasks"]),
+                                          group(value["group"]), value["dtype"])
+                       for value in raw["microgroups"])
+    bindings = tuple(OptimizerParameterShard(value[0], value[1], value[2], group(value[3]),
+                        ParameterShard(value[0], value[4][0], value[4][1], value[4][2], value[4][3]))
+                     for value in raw["parameter_shards"])
+    return DistributedOptimizerPlan(tuple(tasks), microgroups, bindings)
+
+
+def validate_source_snapshot(state: Mapping[str, Any], descriptor: Mapping[str, Any], entries: Mapping[str, Any],
+                            optimizer_plan: Any) -> None:
+    """Do not erase corrupted saved signatures while installing target metadata."""
+    layout = descriptor["layout"].get("plan")
+    ownership = {}
+    for bucket in (() if layout is None else layout["buckets"]):
+        owners = bucket.get("optimizer_owners", ())
+        if owners:
+            declaration = (bucket["owner_rank"], tuple(
+                (item["group"]["name"], item["group"]["kind"],
+                 tuple(item["group"]["ranks"]), item["owner_rank"]) for item in owners))
+            ownership.update({key: declaration for key in bucket["keys"] if key in entries})
+    expected_version = 3 if optimizer_plan is not None else (2 if ownership else 1)
+    if state.get("format_version") != expected_version:
+        raise ValueError("Checkpoint source snapshot format differs from its layout")
+    if metadata_digest(state.get("optimizer_ownership", {})) != metadata_digest(ownership):
+        raise ValueError("Checkpoint source optimizer ownership signature differs from its layout")
+    expected_plan = None if optimizer_plan is None else optimizer_plan.signature
+    if metadata_digest(state.get("optimizer_task_plan")) != metadata_digest(expected_plan):
+        raise ValueError("Checkpoint source optimizer task plan signature differs from its layout")
+    mappings = {value["task_id"]: value for value in descriptor["layout"]["optimizer_tasks"]}
+    expected_tasks = {} if optimizer_plan is None else optimizer_plan.task_by_id
+    if set(mappings) != set(expected_tasks):
+        raise ValueError("Checkpoint optimizer task mappings differ from the saved source plan")
+    for task_id, task in expected_tasks.items():
+        unit_ranges = None
+        if task.unit_layout is not None:
+            unit_ranges = ([[0, task.unit_layout.batch_shape(task.shards[0].shard.global_shape)[0]]]
+                           if not task.local or not task.shards[0].shard.is_sharded else
+                           [[start // task.unit_layout.block_size, stop // task.unit_layout.block_size]
+                            for start, stop in task.shards[0].shard.ranges])
+        expected_mapping = {
+            "task_id": task.id, "logical_unit": task.unit_key, "unit_ranges": unit_ranges,
+            "host_rank": task.host_rank, "copy_index": task.copy_index,
+            "state_residency": task.state_residency,
+            "state_shapes": {item.name: list(item.shape) for item in task.math_plan.states},
+            "sources": [{"store_key": item.key, "owner_rank": item.owner_rank,
+                         "gradient_reduction": item.shard.gradient_reduction,
+                         "global_shape": list(item.shard.global_shape), "axis": item.shard.axis,
+                         "ranges": [list(pair) for pair in item.shard.ranges]} for item in task.shards],
+        }
+        if metadata_digest(mappings[task_id]) != metadata_digest(expected_mapping):
+            raise ValueError("Checkpoint optimizer task mapping differs from the saved source plan")
+    for key, (marker, _, _) in entries.items():
+        saved = state["parameters"][key]
+        if optimizer_plan is not None and key in optimizer_plan.tasks_by_key:
+            expected = ("tasks", tuple((task.id, task.math_plan.signature)
+                                       for task in optimizer_plan.tasks_by_key[key]))
+        else:
+            config = OptimizerConfig(**saved["optimizer"])
+            expected = get_optimizer(config).plan(marker[1].local_shape, config).signature
+        # The original v1 snapshot reader accepts checkpoints predating the
+        # optional per-parameter plan signature. Later schemas require it.
+        if "optimizer_plan_signature" not in saved and expected_version == 1:
+            continue
+        if metadata_digest(saved.get("optimizer_plan_signature")) != metadata_digest(expected):
+            raise ValueError("Checkpoint source parameter optimizer plan signature differs from its layout")
+
+
+__all__ = ("parameter_region", "optimizer_unit_region", "catalogue_stores", "catalogue_tasks",
+           "validate_partitions", "saved_optimizer_plan", "validate_source_snapshot")
