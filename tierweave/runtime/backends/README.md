@@ -1,0 +1,44 @@
+# Runtime backends
+
+This directory implements tensor execution and prepared device/RNG mechanics.
+Start with the [runtime source map](../README.md) for graph execution, storage
+ownership and completion, then follow the relevant entry below.
+
+| File | Responsibility and entry points |
+| --- | --- |
+| [torch.py](torch.py) | `TorchBackend`, CPU workers, CUDA lane streams/events, tracked Work, fused finalization and completion cleanup |
+| [device.py](device.py) | `get_device_capabilities`, `prepare_device_operations` and `device_operations_for`: CPU/CUDA metadata, staging, copies and external-event callbacks |
+| [rng.py](rng.py) | `prepare_rng`, selected CUDA RNG device normalization and scratch-generator state validation |
+
+Use `TorchBackend` with an explicit CPU or CUDA device in an existing PyTorch
+environment. The standard-library `ThreadBackend` lives in
+[executor.py](../executor.py). Package imports leave Torch unloaded; native
+operations load it when needed. The backend does not initialize distributed
+state or select process ranks.
+
+`Executor` owns graph dependency/resource admission. `TorchBackend` owns native
+submission and completion: CUDA dependencies use stream/event waits, while CPU
+consumers wait for actual completion. Tracked work and fused finalizers finish
+before resources are released, including failure cleanup. External implementations
+integrate through the [fused operation contract](../../../docs/fused_operations.md).
+
+Device capabilities are inert setup/compilation metadata. Native stores and
+backends bind device callbacks once; repeated execution reuses them without
+registry lookup. Callers retain staged inputs; host-download callbacks retain
+both ends of a copy. Callbacks use the current native stream, and the task backend
+owns completion. Metadata-only/custom owners can
+use deferred operations without importing Torch during preview. Changing device
+requires rebuilding the owning backend/store and its plans.
+
+RNG preparation binds callbacks without taking state snapshots. Training decides
+when recomputation needs capture/replay; checkpointing owns its RNG schema and
+restore ordering. The helpers operate on CPU and explicitly selected CUDA
+streams and validate native state formats without changing live generators.
+
+Transport selection belongs to [communication backends](../../communication/backends/README.md),
+and training policy belongs to [training](../../training/README.md). Keep model
+kernels, optimizer mathematics and scheduling decisions with those owners.
+See [prepared device operations](../README.md#prepared-device-operations),
+[development rules](../../../docs/development/README.md) and the
+[CUDA dependency map](../../../docs/cuda_dependencies.md) before extending this
+boundary.

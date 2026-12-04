@@ -213,12 +213,32 @@ Use package READMEs for file responsibilities and feature entry points. Put
 shared development rules here, detailed behavior in its owning feature document,
 and measured results in the validation record.
 
+Every maintained source directory under `tierweave/` must contain a `README.md`,
+including the package root and nested directories. Create it in the same commit
+as a new directory. Generated output and cache directories such as `__pycache__`
+are outside this requirement.
+
+A directory README must provide:
+
+- Its responsibility and the boundaries with neighboring modules.
+- A short, linked index of implementation files and child directory guides.
+- The main entry points and where to start for common changes.
+- Links to the parent guide and authoritative feature documentation.
+
+Keep the guide proportional to the directory: a small directory may need only
+a few lines. Read the relevant directory guide before opening implementation
+files, then follow its links for the current task. Modes, precision combinations,
+communication groups and backend applicability remain authoritative in code
+registrations; READMEs should point to those declarations or query interfaces.
+
 Framework source and package READMEs must not link to or direct readers to
 `examples/`. Model examples and documentation should link to the framework APIs
 and source maps they explain.
 
-When adding or moving a component, update its nearest source map and affected
-links. Prefer links to the authoritative explanation over copying the same
-contract into several READMEs. Label implemented behavior, optional backend
-requirements and future designs explicitly. A reader should be able to reach
-the relevant code and contract without reading every package document.
+When adding, moving, renaming or removing source files or directories, update
+their READMEs, parent indexes and affected links in the same commit. Review
+directory coverage and validate relative links alongside the change. Prefer
+links to the authoritative explanation over copying the same contract into
+several READMEs. Label implemented behavior, optional backend requirements and
+future designs explicitly. A reader should be able to reach the relevant code
+and contract without reading every package document.

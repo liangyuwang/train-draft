@@ -6,6 +6,9 @@ execution or [weights.py](weights.py) for storage. Public entries are exported
 by [__init__.py](__init__.py); internal code imports the owning leaf module.
 Importing the package does not import PyTorch or initialize distributed state.
 
+The [backend source map](backends/README.md) separates task execution, prepared
+device operations and RNG mechanics.
+
 ## Source map
 
 | File | Responsibility |

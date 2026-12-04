@@ -8,6 +8,9 @@ Start with the source map below, then read the relevant family's opening index
 and locate its factory symbol. Detailed configuration, backend requirements and
 examples live in the linked guides; this page is the navigation entry point.
 
+The [GPT directory guide](gpt/README.md) covers model construction; the
+[component directory guide](gpt/components/README.md) links each functional family.
+
 ## Source map
 
 | Source | Responsibility |

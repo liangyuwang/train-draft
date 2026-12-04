@@ -6,6 +6,9 @@ without importing one another. Only `core` is a project dependency. Metadata
 imports do not load PyTorch, initialize distributed state, install dependencies
 or run probes.
 
+For the subdirectory guides, see [transport backends](backends/README.md) and
+[collective implementations](collectives/README.md).
+
 | File or directory | Responsibility |
 | --- | --- |
 | [contracts.py](contracts.py) | Correlated backend/device/dtype/layout/topology/completion conditions and semantic identities |

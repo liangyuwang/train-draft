@@ -1,0 +1,28 @@
+# TierWeave source map
+
+Start with the package that owns the behavior you want to change. Each directory
+has a README linking its implementation files and relevant feature guides.
+For project scope, see the [repository overview](../README.md).
+
+| Work | Package | Responsibility |
+| --- | --- | --- |
+| Define shared graph, tensor, layout or communication contracts | [core](core/README.md) | Runtime-independent descriptors, protocols and pure validation |
+| Register or bind a collective or transport implementation | [communication](communication/README.md) | Communication semantics, applicability, backend adapters and prepared operations |
+| Execute tasks or manage streams, storage and completion | [runtime](runtime/README.md) | Execution mechanisms, process groups and resource lifetimes |
+| Validate, preview or rewrite a generic task graph | [compiler](compiler/README.md) | Action-free graph certification, descriptions and coalescing proposals |
+| Describe options, configuration schemas or capability evidence | [configuration](configuration/README.md) | Inert registration, parsing and validation contracts |
+| Build a model or implement a mathematical component | [modeling](modeling/README.md) | GPT composition, component families and optional kernel integration |
+| Run training or change its state, planning and policies | [training](training/README.md) | Engine lifecycle, parameter/optimizer state, schedules and checkpointing |
+| Store measured costs or simulate graph timing | [profiling](profiling/README.md) | Cost lookup, graph estimates and lane/resource simulation |
+
+[__init__.py](__init__.py) exports only `Lane`, `Task`, `TaskContext` and
+`TaskGraph`. Internal code imports the module that owns its implementation;
+package initializers do not own execution or initialize distributed state.
+Ordinary package imports leave PyTorch and optional kernels unloaded.
+
+Read the [package dependency rules](../docs/package_structure.md) before moving
+code across layers. The [development guide](../docs/development/README.md)
+describes preparation, cache and lifecycle requirements. Detailed behavior and
+measured coverage belong in the [documentation index](../docs/README.md) and
+[validation record](../docs/validation.md), rather than being duplicated in
+every source map.

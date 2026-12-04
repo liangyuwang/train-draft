@@ -101,9 +101,11 @@ tierweave/
     simulation.py          Lane/resource timing simulation
 ```
 
-Each functional component package has an `__init__.py` containing its source map
-and exports. Backend variants share their family's implementation file; dense
-MLP and MoE share the `ffn` directory and retain the public `mlp` selection slot.
+Every maintained source directory has a `README.md` with its source map and
+entry points; see the [documentation rules](development/README.md#documentation-maintenance).
+Package initializers expose their declared APIs. Backend variants share their
+family's implementation file; dense MLP and MoE share the `ffn` directory and
+retain the public `mlp` selection slot.
 See [component navigation and capabilities](component_backends.md) for the
 maintenance convention and complete implementation catalogue.
 
