@@ -11,7 +11,7 @@ while preserving parameters, tensor partitions and optimizer mathematics.
 It uses the existing PyTorch 2.5+
 dependency without vendoring another library.
 
-| File | Responsibility |
+| File or directory | Responsibility |
 | --- | --- |
 | [contracts.py](contracts.py) | Logical/layout descriptors, provider protocol, metadata and state-tree validation |
 | [manager.py](manager.py) | Provider admission, tensor staging budget, distributed validation, async lifecycle and publication ordering |
@@ -19,13 +19,14 @@ dependency without vendoring another library.
 | [dcp_backend.py](dcp_backend.py) | Public sync/async DCP API adapter, rank-local namespaces, owned-snapshot staging and isolated restore staging |
 | [filesystem.py](filesystem.py) | Small manifest/latest publication and DCP file integrity records |
 | [store.py](store.py) | ParameterStore adapter and logical parameter/optimizer identity mapped to current placement |
-| [resharding.py](resharding.py) | Global parameter/unit regions, source consistency and target snapshot planning |
-| [reshard_restore.py](reshard_restore.py) | Coordinated admission, streaming replica audit, selective staging and application-state source policies |
+| [resharding/](resharding/README.md) | Region/plan contracts, source metadata validation, target planning and coordinated resharded restoration |
 | [tensor_references.py](tensor_references.py) | Immutable saved tensor references and rectangular read requests |
 | [states.py](states.py) | MappingState, explicit StatefulState adapters and selected RNG streams |
 
 Start with [the checkpointing guide](../../../docs/checkpointing.md) for usage,
-format guarantees and limitations.
+format guarantees and limitations. For layout-change work, use the
+[resharding source map](resharding/README.md) to locate planning and execution
+separately. Shared tensor references and DCP I/O remain at this package level.
 
 **CUDA migration dependency:** checkpointing retains CUDA-specific RNG selection
 and schema fields in [states.py](states.py), native RNG format handling in the

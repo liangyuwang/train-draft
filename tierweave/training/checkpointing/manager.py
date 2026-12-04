@@ -402,7 +402,7 @@ class CheckpointManager:
                 failure = error
             self._coordinate("read admission", failure, agreement=agreement)
             if reshard:
-                from .reshard_restore import read_resharded
+                from .resharding.restore import read_resharded
 
                 providers, records = read_resharded(
                     self, directory, manifest, providers, descriptors, agreement, state_sources,

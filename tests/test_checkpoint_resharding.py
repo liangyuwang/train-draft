@@ -8,7 +8,8 @@ import unittest
 from tierweave.core import GroupSpec, ParameterPack, ParameterShard
 from tierweave.training import OptimizerConfig, ParameterSpec, ParameterStore
 from tierweave.training.checkpointing import ParameterStoreState
-from tierweave.training.checkpointing.resharding import TensorRegion, plan_store_reshard
+from tierweave.training.checkpointing.resharding.contracts import TensorRegion
+from tierweave.training.checkpointing.resharding.planner import plan_store_reshard
 from tierweave.training.checkpointing.tensor_references import TensorReference
 from tierweave.training.planning import plan_bucket_layout
 from tierweave.training.state.layout import ParameterLayoutSpec
