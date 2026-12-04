@@ -63,8 +63,8 @@ There is no automatic installation or silent backend substitution.
 Factory registration is the capability source: modes, valid input/output and
 compute precision combinations, communication groups, parameter schemas,
 default layout recipes and backend constraints. Concrete modules declare their
-actual parameter layouts. Use `list_components` or
-`python -m examples.list_components` to inspect it without loading kernels.
+actual parameter layouts. Use `get_component_info` or `list_components` to
+inspect registered capabilities without loading kernels.
 Keep the component package maps and each family file's index current when
 adding implementations; the full backend catalogue belongs in its guide.
 

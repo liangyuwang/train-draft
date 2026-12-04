@@ -15,7 +15,7 @@ Source map (functional package -> math family -> implementation):
 
 Locate an indexed symbol with ``rg -n '^def <factory>' <file>``. Each factory's
 register_component declaration is the detailed capability source; query it
-with get_component_info/list_components or ``python -m examples.list_components``.
+with ``get_component_info`` or ``list_components``.
 Keep each package/family index in sync when adding or changing an implementation.
 Family files group a configurable mathematical definition, not a kernel provider.
 Equivalence requires matching configuration, parameters and logical input/output

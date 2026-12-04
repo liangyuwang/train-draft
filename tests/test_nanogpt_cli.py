@@ -1,0 +1,124 @@
+"""Model recipe CLI: resumable training, prepared data and explicit policies."""
+import importlib.util
+from contextlib import redirect_stderr
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from tests.checkpoint_fixtures import read_payload
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@unittest.skipUnless(importlib.util.find_spec("torch"), "Requires an existing PyTorch runtime")
+class NanoGPTCLITests(unittest.TestCase):
+    def run_train(self, output, *arguments):
+        result = subprocess.run([sys.executable, "-B", "-m", "examples.nanogpt.train",
+            "--out-dir", str(output), "--n-layer", "1", "--n-head", "2", "--n-embd", "16",
+            "--block-size", "8", "--batch-size", "2", "--microbatches", "2",
+            "--dropout", ".2", "--eval-interval", "1", "--eval-batches", "1", *arguments],
+            cwd=ROOT, env=dict(os.environ, OMP_NUM_THREADS="1", MKL_NUM_THREADS="1"),
+            text=True, capture_output=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return [json.loads(line) for line in result.stdout.splitlines()]
+
+    def assert_nested_equal(self, left, right):
+        import torch
+        if isinstance(left, torch.Tensor):
+            torch.testing.assert_close(left, right, rtol=0, atol=0)
+        elif isinstance(left, dict):
+            self.assertEqual(left.keys(), right.keys())
+            for key in left:
+                self.assert_nested_equal(left[key], right[key])
+        elif isinstance(left, (tuple, list)):
+            self.assertEqual(type(left), type(right))
+            self.assertEqual(len(left), len(right))
+            for first, second in zip(left, right):
+                self.assert_nested_equal(first, second)
+        else:
+            self.assertEqual(left, right)
+
+    def test_resume_matches_uninterrupted_dropout_and_scheduled_optimizers(self):
+        for optimizer in ("adamw", "muon"):
+            with self.subTest(optimizer=optimizer), tempfile.TemporaryDirectory(prefix="tierweave-nanogpt-cli-") as directory:
+                complete, resumed = Path(directory) / "complete", Path(directory) / "resumed"
+                schedule = ("--optimizer", optimizer, "--warmup-steps", "1", "--decay-steps", "4",
+                            "--save-interval", "1", "--checkpoint-staging-mib", "1")
+                full_log = self.run_train(complete, "--steps", "4", *schedule)
+                first_log = self.run_train(resumed, "--steps", "2", *schedule, "--checkpoint-mode", "sync")
+                resumed_log = self.run_train(resumed, "--steps", "4", "--resume", str(resumed), *schedule)
+                self.assertEqual(resumed_log[0]["start_step"], 2)
+                self.assertEqual(full_log[0]["checkpoint_mode"], "async")
+                queued = [record for record in full_log if record["event"] == "checkpoint_queued"]
+                self.assertEqual([record["step"] for record in queued], [1, 2, 3, 4])
+                self.assertTrue(all(0 < record["staging_bytes"] <= 1 << 20 for record in queued))
+                self.assertTrue(all(record["staging_seconds"] >= 0 and record["backpressure_seconds"] >= 0
+                                    for record in queued))
+                self.assertEqual([record["step"] for record in full_log if record["event"] == "checkpoint"], [1, 2, 3, 4])
+                self.assertEqual((full_log[-1]["event"], full_log[-1]["step"]), ("checkpoint", 4))
+                self.assertFalse(any(record["event"] == "checkpoint_queued" for record in first_log))
+                rates = [record["lr"] for record in full_log if record["event"] == "train"]
+                self.assertGreater(rates[1], rates[2])
+                self.assertGreater(rates[2], rates[3])
+                for event in ("train", "eval"):
+                    full = [{key: value for key, value in record.items() if key != "seconds"}
+                            for record in full_log if record["event"] == event and record["step"] > 2]
+                    resumed_values = [{key: value for key, value in record.items() if key != "seconds"}
+                                      for record in resumed_log if record["event"] == event]
+                    self.assertEqual(full, resumed_values)
+                first = read_payload(complete / "step_00000004")
+                second = read_payload(resumed / "step_00000004")
+                self.assert_nested_equal(first, second)
+
+    def test_prepared_text_infers_vocabulary_and_muon_defaults_to_heads(self):
+        from examples.nanogpt.prepare import prepare_text
+        with tempfile.TemporaryDirectory(prefix="tierweave-nanogpt-text-") as directory:
+            root = Path(directory)
+            source, data, output = root / "text.txt", root / "data", root / "run"
+            source.write_text("abcdef\n" * 200, encoding="utf-8")
+            prepare_text(source, data)
+            records = self.run_train(output, "--steps", "2", "--data-dir", str(data), "--optimizer", "muon")
+            self.assertEqual(records[0]["muon_unit"], "head")
+            config = json.loads((output / "config.json").read_text())
+            self.assertEqual(config["model"]["vocab_size"], 7)
+            self.assertEqual(config["training"]["lr_schedule"], "cosine")
+            payload = read_payload(output / "step_00000002")
+            state = payload["states"]["store"]["state"]
+            self.assertEqual(payload["states"]["progress"]["state"], {"step": 2, "consumed_tokens": 64})
+            self.assertEqual(len(state["optimizer_tasks"]), 2)
+            self.assertIn("embedding.token.weight", state["parameters"])
+            self.assertNotIn("head.projection.weight", state["parameters"])
+
+    def test_muon_cosine_and_invalid_options(self):
+        from examples.nanogpt.train import parse_args
+        from examples.nanogpt.config import TrainConfig, load_recipe, learning_rate
+        _, _, muon = parse_args(["--optimizer", "muon", "--lr-schedule", "cosine"])
+        self.assertEqual(muon.lr_schedule, "cosine")
+        self.assertEqual(muon.checkpoint_mode, "async")
+        _, _, sync = parse_args(["--checkpoint-mode", "sync", "--checkpoint-staging-mib", "7"])
+        self.assertEqual((sync.checkpoint_mode, sync.checkpoint_staging_mib), ("sync", 7))
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            parse_args(["--optimizer", "muon", "--lr-schedule", "invalid"])
+        for arguments in (["--checkpoint-mode", "invalid"], ["--checkpoint-staging-mib", "-1"]):
+            with self.subTest(arguments=arguments), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                parse_args(arguments)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            path.write_text('{"training": {"typo": 1}}')
+            with self.assertRaisesRegex(ValueError, "Unknown training"):
+                load_recipe(path)
+        config = TrainConfig(warmup_steps=2, decay_steps=4)
+        self.assertAlmostEqual(learning_rate(config, 0), config.learning_rate / 2)
+        self.assertAlmostEqual(learning_rate(config, 1), config.learning_rate)
+        self.assertAlmostEqual(learning_rate(config, 3), (config.learning_rate + config.min_lr) / 2)
+        self.assertEqual(learning_rate(config, 4), config.min_lr)
+
+
+if __name__ == "__main__":
+    unittest.main()
