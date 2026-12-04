@@ -9,6 +9,7 @@ from .config import OptimizerConfig
 
 
 class AdamWOptimizer(Optimizer):
+    runtime_fields = frozenset({"lr", "weight_decay", "beta1", "beta2", "eps"})
     kind = "adamw"
     recipe = "tierweave.adamw.v1"
     supports_independent_matrix_batches = True

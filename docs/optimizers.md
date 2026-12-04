@@ -6,6 +6,7 @@ placement, complete-unit owners, communication, temporary leases, acceptance of 
 gradient statistics, and versioned publication.
 
 Navigation: [contracts](#contracts-and-common-logic), [TP task execution](#tp-task-execution),
+[runtime hyperparameters](#runtime-hyperparameters),
 [independent matrix units](#independent-matrix-units-and-per-head-muon),
 [placement](#placement-and-offload), [extensions](#adding-an-algorithm),
 [checkpoint and verification](#algorithm-api-and-verification).
@@ -58,6 +59,62 @@ gradient and execute the same algorithm, recipe and optimizer step. The
 canonical owner alone contributes that logical parameter's norm term. State
 copies consume additional memory and optimizer work; they do not change Muon's
 matrix dimensions or introduce optimizer-internal collectives.
+
+## Runtime hyperparameters
+
+Task plans freeze mathematical units, state/phase schemas, placement and
+communication. Numerical hyperparameters can vary on every step. Use
+`RuntimeOptimizerConfig` to bind fields to named `StepBehavior` controls:
+
+```python
+from tierweave.training import RuntimeOptimizerConfig, StepBehavior, StepField
+
+muon = RuntimeOptimizerConfig(
+    kind="muon", lr=0.02, momentum=0.95,
+    bindings={"lr": "muon.lr", "momentum": "muon.momentum", "ns_steps": "muon.ns_steps"},
+)
+behavior = StepBehavior(runtime={
+    "muon.lr": StepField("float", 0.02),
+    "muon.momentum": StepField("float", 0.95),
+    "muon.ns_steps": StepField("int", 5),
+})
+# Use the same muon config in ParameterSpec and optimizer task planning.
+# Construct TrainingEngine(..., behavior=behavior), then supply the schedule:
+engine.train_step(batches, loss_fn, controls={
+    "muon.lr": lr_for_step, "muon.momentum": 0.9, "muon.ns_steps": 4,
+})
+```
+
+Muon supports `lr`, `weight_decay`, `momentum`, `nesterov`, `ns_steps` and `eps`.
+AdamW supports `lr`, `weight_decay`, `beta1`, `beta2` and `eps`. Different
+parameter groups can bind separate control names; shared names apply one schedule
+to multiple groups. Unbound fields retain their configured values. A field's
+control must be declared in each selected phase, including no-update phases.
+Omitting a control uses its `StepField` default, not the previous step's value.
+For changing AdamW betas, the existing formula uses the current beta raised to
+the update count; it does not accumulate products of past betas.
+
+Admission validates types, ranges and unchanged mathematics before training
+actions. The per-step immutable snapshot supplies both the task compute host and
+the parameter owner's master update, including hosts with no local parameter
+entry and CPU/device split execution. All ranks agree on controls via the existing
+control protocol. Changing their values reuses the graph and task plan; control
+bindings themselves remain structural. `lr=0` still updates moments and optimizer
+counters. Use `StepBehavior(update_parameters=False)` to skip updates entirely.
+
+The algorithm kind, orthogonalization dtype, matrix boundaries, state shapes and
+phase contracts remain structural. Custom algorithms opt in through
+`Optimizer.runtime_fields` and must preserve these contracts and workspace bounds
+for every supported value. Plain `OptimizerConfig` remains valid for constant
+settings; directly replacing the baseline of an existing distributed task still
+requires rebuilding its plan.
+When invoking numerical algorithm methods directly outside an engine, pass
+`resolve_optimizer_config(config, step_context)` explicitly; plan construction
+and state allocation use the baseline declaration.
+
+Checkpoints preserve the baseline configuration, bindings and optimizer state.
+The caller saves scheduler state (or its deterministic recipe and step index)
+and supplies the next step's controls after restoring.
 
 ## TP task execution
 

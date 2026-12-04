@@ -10,14 +10,21 @@ Start at [base.py](base.py) when implementing an optimizer.
 | [distributed.py](distributed.py) | Complete optimizer tasks, TP regions, hosts and prepared transport offsets |
 | [base.py](base.py) | Common optimizer lifecycle and execution interface |
 | [config.py](config.py) | Validated algorithm configuration |
+| [runtime.py](runtime.py) | Static hyperparameter bindings, per-step resolution and admission against prepared math contracts |
 | [registry.py](registry.py) | Algorithm registration and lookup |
 | [catalog.py](catalog.py) | Built-in algorithm declarations |
 | [adamw.py](adamw.py), [muon.py](muon.py) | Algorithm-specific phase math |
 | [norms.py](norms.py) | Gradient norm/finite statistics shared by update lowering |
 
-Public entries include `Optimizer`, `OptimizerConfig`, `get_optimizer` and
+Public entries include `Optimizer`, `OptimizerConfig`, `RuntimeOptimizerConfig`, `get_optimizer` and
 `register_optimizer`. Optimizers consume complete registered optimization units;
 placement and bucket packing do not change those units.
+
+`RuntimeOptimizerConfig.bindings` maps eligible numerical fields to declared
+`StepBehavior` controls. The engine freezes and validates one effective config
+per step for local, offloaded and TP task execution. Algorithms explicitly
+declare `runtime_fields`; structural values require replanning. See
+[runtime hyperparameters](../../../docs/optimizers.md#runtime-hyperparameters).
 
 TP execution uses the same local algorithm interface. `OptimizerUnitLayout` selects
 fixed mathematical units independently of TP degree; complete local batches need

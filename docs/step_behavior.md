@@ -100,6 +100,13 @@ module attributes or hooks remains subject to the existing structural guards.
 
 ## Optimizer updates and successful steps
 
+Built-in optimizer hyperparameters bind to these controls through
+`RuntimeOptimizerConfig`, including Muon LR, momentum and Newton–Schulz iteration
+count. The engine resolves and validates one immutable config snapshot before
+any training actions, shared by task hosts, parameter owners and CPU/device
+continuations. See [runtime hyperparameters](optimizers.md#runtime-hyperparameters)
+for supported fields, group-specific schedules and checkpoint semantics.
+
 `Optimizer.execute_phase(..., step)` retains its existing per-parameter
 one-based optimizer update count. Optimizer math may also read `StepContext` to
 implement periodic calculations within its predeclared state and payload

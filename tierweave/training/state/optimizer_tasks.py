@@ -12,6 +12,7 @@ from types import MappingProxyType
 from typing import Any
 
 from ..optimizers import get_optimizer
+from ..optimizers.runtime import resolve_optimizer_config
 
 
 def _task_math_gradient(gradient: Any, task: Any) -> Any:
@@ -172,17 +173,18 @@ class _OptimizerTasks:
                     or tuple(full_gradient.shape) != task.shape or full_gradient.device != self.device
                     or not full_gradient.is_floating_point()):
                 raise ValueError("Optimizer task requires its complete gradient on the compute device")
-            algorithm = get_optimizer(task.optimizer)
+            config = resolve_optimizer_config(task.optimizer, ctx)
+            algorithm = get_optimizer(config)
             if task.unit_layout is not None and not algorithm.supports_independent_matrix_batches:
                 raise ValueError("Optimizer no longer declares independent matrix-batch semantics")
-            if algorithm.plan(task.math_shape, task.optimizer).signature != task.math_plan.signature:
+            if algorithm.plan(task.math_shape, config).signature != task.math_plan.signature:
                 raise ValueError("Optimizer task math plan changed")
             inputs = {name: value.to(device=self.device, non_blocking=True)
                       for name, value in state.states.items()}
             gradient = _task_math_gradient(full_gradient, task)
             direction, new_states = algorithm.update_direction(
                 algorithm.scale_gradient(gradient, coefficient), inputs,
-                task.optimizer, state.optimizer_step + 1)
+                config, state.optimizer_step + 1)
             direction = _task_raw_direction(direction, task)
             # Phase implementations are pure; cloning also separates an
             # unchanged state returned by identity from persistent storage.
@@ -274,7 +276,8 @@ class _OptimizerTasks:
                 raise ValueError("Optimizer task direction must match the local master shape in FP32")
             if direction.device != entry.master.device:
                 raise ValueError("Copy optimizer task direction to its master device before applying")
-            get_optimizer(entry.spec.optimizer).apply_master_(entry.master, direction, entry.spec.optimizer)
+            config = resolve_optimizer_config(entry.spec.optimizer, ctx)
+            get_optimizer(config).apply_master_(entry.master, direction, config)
             entry.master_version = version + 1
             entry.optimizer_step += 1
             ctx.retain(direction)

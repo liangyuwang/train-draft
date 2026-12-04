@@ -43,6 +43,7 @@ class StorageSignatures:
             guard = algorithm_guards.get(id(algorithm))
             if guard is None:
                 guard = (algorithm.recipe, algorithm.plan_generation, algorithm.supports_independent_matrix_batches,
+                         algorithm.runtime_fields,
                          *(getattr(method, "__func__", method) for method in (
                              algorithm.plan_cache_key, algorithm.state_specs, algorithm.phases,
                              algorithm.cpu_offload_boundary, algorithm.workspace_bytes)))
@@ -66,6 +67,7 @@ class StorageSignatures:
             descriptor = (
                 key, shape, spec.dtype, spec.owner_rank, spec.residency.value,
                 spec.gradient_residency, spec.optimizer.kind,
+                getattr(spec.optimizer, "bindings", ()),
                 getattr(spec, "master_weight_residency", "cpu"),
                 getattr(spec, "optimizer_state_residency", "cpu"),
                 getattr(spec, "grad_storage_dtype", "float32"),

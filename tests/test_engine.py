@@ -75,6 +75,8 @@ class EngineConfigurationTests(unittest.TestCase):
                 Invocation("block", None, forward_seconds=duration)
 
     def test_manifest_is_preflighted_once_and_changes_fail_before_execution(self):
+        from tierweave.training.optimizers.runtime import OptimizerRuntimeAdmission
+
         # Isolate distributed certification from tensor execution; no GPU or
         # torch import is needed to check this orchestration contract.
         engine = object.__new__(TrainingEngine)
@@ -83,9 +85,11 @@ class EngineConfigurationTests(unittest.TestCase):
         engine._validated_manifest = None
         engine._control_group = None
         engine._mesh = None
+        engine.optimizer_plan = None
+        engine._optimizer_runtime = OptimizerRuntimeAdmission()
         engine.version = 0
         engine._phases = {"default": SimpleNamespace(behavior=StepBehavior())}
-        engine.store = SimpleNamespace(device=SimpleNamespace(type="cpu"))
+        engine.store = SimpleNamespace(device=SimpleNamespace(type="cpu"), entries={})
         engine.communicator = SimpleNamespace(groups=SimpleNamespace(preflight=Mock()))
         engine.executor = SimpleNamespace(backend=SimpleNamespace(), capacities={}, max_in_flight=64,
             run=Mock(return_value=ExecutionResult({"result": 1.0}, (), 0.0)))

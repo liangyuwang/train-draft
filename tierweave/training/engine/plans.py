@@ -48,10 +48,12 @@ class _PlanOperations:
         The returned graph owns its resolved controls, without caching them.
         """
         step_context = self._resolve_step_context(phase, controls)
+        optimizer_configs = self._optimizer_runtime.resolve(self.store.entries, self.optimizer_plan, step_context)
         batches = tuple(batches)
         plan = self._compile_step(batches, loss_fn, loss_scale=loss_scale,
                                   capture_external_stream=capture_external_stream, phase=phase)
-        bindings = StepBindings(self.version, batches, loss_fn, loss_scale, step_context=step_context)
+        bindings = StepBindings(self.version, batches, loss_fn, loss_scale, step_context=step_context,
+                                optimizer_configs=optimizer_configs)
         return replace(plan, graph=bind_step_graph(plan.graph, bindings))
 
     def _compile_step(
