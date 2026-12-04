@@ -32,15 +32,11 @@ def _run_action(
         result = task.action(context)
     except BaseException as exc:
         error = exc
-    joined = 0
-
     def join_work() -> None:
-        nonlocal joined, error
-        while joined < len(context.works):
-            work = context.works[joined]
-            joined += 1
+        nonlocal error
+        while context._joined_works < len(context.works):
             try:
-                work.wait()
+                context.join_works()
             except BaseException as exc:
                 if error is None:
                     error = exc
@@ -115,6 +111,7 @@ class _CudaCompletion:
         self._error_observed = False
         self._discarded = False
         self._timing = timing
+        self._completed = False
 
     def _record_timing(self) -> None:
         if self._timing is not None:
@@ -126,10 +123,13 @@ class _CudaCompletion:
         if self._error is not None:
             self._error_observed = True
             raise self._error
+        if self._completed:
+            return True
         if not self.event.query():
             return False
         self._record_timing()
         self._retained.clear()
+        self._completed = True
         return True
 
     def value(self) -> Any:
@@ -141,9 +141,11 @@ class _CudaCompletion:
         return self._result
 
     def wait(self) -> Any:
-        self.event.synchronize()
-        self._record_timing()
-        self._retained.clear()
+        if not self._completed:
+            self.event.synchronize()
+            self._record_timing()
+            self._retained.clear()
+            self._completed = True
         if self._error is not None:
             self._error_observed = True
             raise self._error
@@ -167,6 +169,11 @@ class TorchBackend:
     ``device='cpu'`` provides an execution fallback for correctness tests. It
     does not simulate CUDA overlap. PyTorch is imported only on construction.
     """
+
+    @property
+    def supports_execution_bindings(self) -> bool:
+        return (type(self).submit is TorchBackend.submit and "submit" not in self.__dict__
+                and type(self)._submit is TorchBackend._submit and "_submit" not in self.__dict__)
 
     def __init__(
         self, device: str | Any = "cuda", *, cpu_workers: int = 2,
@@ -222,6 +229,10 @@ class TorchBackend:
         self._graph_communication_concurrency = False
         self._claimed_device: int | None = None
         self._execution_owner: int | None = None
+        self._execution_bindings: Any = None
+        self._validated_implementation_signature: Any = None
+        self._validated_implementation_registry: Any = None
+        self._validated_implementation_device: Any = None
 
     def acquire_execution(self) -> None:
         self._execution_lease.acquire()
@@ -241,7 +252,8 @@ class TorchBackend:
 
     def _claim_device(self) -> None:
         index = getattr(self.device, "index", None)
-        if self.device.type == "cuda" and type(index) is int:
+        if (self.device.type == "cuda" and type(index) is int
+                and getattr(self, "_claimed_device", None) != index):
             claim_device(index, self)
             self._claimed_device = index
 
@@ -251,8 +263,10 @@ class TorchBackend:
         # Failed asynchronous work may still be using the device. Keep its
         # submission ownership until close() drains all recorded completions.
         self._graph_communication_concurrency = False
+        self._execution_bindings = None
         self._execution_owner = None
         if not failed:
+            self._prune()
             self._release_device()
         self._execution_lease.release(failed=failed)
 
@@ -329,12 +343,18 @@ class TorchBackend:
         """Reject unsupported protocols for the entire graph before any action."""
         if self._closed:
             raise RuntimeError("Backend is closed")
-        for task in graph.tasks.values():
-            self._implementation(task)
-        queues = {task.communication_queue for task in graph.tasks.values()
-                  if task.communication_queue is not None}
+        signature = graph.execution_signature()
+        registry = self.fused_implementations
+        if (signature is not getattr(self, "_validated_implementation_signature", None)
+                or registry is not getattr(self, "_validated_implementation_registry", None)
+                or self.device != getattr(self, "_validated_implementation_device", None)):
+            for task in graph.execution_tasks.values():
+                self._implementation(task)
+            self._validated_implementation_signature = signature
+            self._validated_implementation_registry = registry
+            self._validated_implementation_device = self.device
+        _, coalesced, queues, _ = graph.execution_features()
         concurrent = bool(queues and graph.communication_concurrency)
-        coalesced = any(task.coalesced for task in graph.tasks.values())
         if coalesced:
             from ..coalescing import probe_coalescing_capability
 
@@ -369,12 +389,15 @@ class TorchBackend:
         """
         if getattr(self, "_execution_owner", None) != get_ident():
             raise RuntimeError("Only the execution owner may activate graph routing")
-        queues = {task.communication_queue for task in graph.tasks.values()
-                  if task.communication_queue is not None}
+        self._execution_bindings = graph.execution_bindings
+        _, _, queues, _ = graph.execution_features()
         concurrent = bool(queues and graph.communication_concurrency)
         if concurrent:
+            if queues is not getattr(self, "_prepared_queue_set", None):
+                self._prepared_queue_order = tuple(sorted(queues))
+                self._prepared_queue_set = queues
             with self.torch.cuda.device(self.device):
-                for queue in sorted(queues):
+                for queue in self._prepared_queue_order:
                     if queue not in self._communication_streams:
                         self._communication_streams[queue] = self.torch.cuda.Stream(device=self.device)
                     # Integrations may seed a new input/initialization fence
@@ -392,7 +415,8 @@ class TorchBackend:
     def can_submit(self, task: Task, dependencies: Sequence[Completion]) -> bool:
         if self._closed:
             raise RuntimeError("Backend is closed")
-        self._implementation(task)
+        if getattr(self, "_execution_owner", None) != get_ident():
+            self._implementation(task)
         host_consumer = task.lane in {Lane.CPU, Lane.CPU_COMM} or self.device.type == "cpu"
         previous = self._last_cpu_communication.get(task.communication_domain)
         if (host_consumer and task.communication_order is not None
@@ -422,13 +446,24 @@ class TorchBackend:
             self._claim_device()
             return self._submit(task, dependencies)
 
-    def _submit(self, task: Task, dependencies: Mapping[str, Completion]) -> Completion:
+    def _submit_ready(self, task: Task, dependencies: Mapping[str, Completion]) -> Completion:
+        """Executor-only path after admission, under its existing ownership lease."""
+        if (getattr(self, "_execution_owner", None) != get_ident()
+                or type(self).submit is not TorchBackend.submit or "submit" in self.__dict__
+                or type(self)._submit is not TorchBackend._submit or "_submit" in self.__dict__):
+            return self.submit(task, dependencies)
+        if self._closed:
+            raise RuntimeError("Backend is closed")
+        return self._submit(task, dependencies, ready=True)
+
+    def _submit(self, task: Task, dependencies: Mapping[str, Completion], *, ready: bool = False) -> Completion:
         if task.lane in {Lane.COMM, Lane.CPU_COMM} and task.communication_order is None:
             raise ValueError("Communication tasks require an explicit communication_order")
-        if not self.can_submit(task, tuple(dependencies.values())):
+        if not ready and not self.can_submit(task, tuple(dependencies.values())):
             raise RuntimeError(f"Task {task.id!r} has unavailable CPU dependencies")
         implementation = self._implementation(task)
-        self._prune()
+        if getattr(self, "_execution_owner", None) is None:
+            self._prune()
         values = {name: completion.value() for name, completion in dependencies.items()}
         context = TaskContext(
             task.id, values, self, lane=task.lane,
@@ -436,11 +471,16 @@ class TorchBackend:
             fused=task.fused,
             communication_queue=task.communication_queue,
             coalesced=task.coalesced,
+            bindings=getattr(self, "_execution_bindings", None),
         )
         if task.lane in {Lane.CPU, Lane.CPU_COMM} or self.device.type == "cpu":
             def run() -> Any:
-                with profile_task(getattr(self, "profiler", None), task.id, task.lane.value):
+                profiler = getattr(self, "profiler", None)
+                if profiler is None:
                     result, error = _run_action(task, context, implementation)
+                else:
+                    with profile_task(profiler, task.id, task.lane.value):
+                        result, error = _run_action(task, context, implementation)
                 if error is not None:
                     raise error
                 return result
@@ -475,8 +515,11 @@ class TorchBackend:
                 timing = (profiler, task.id, task.lane.value, start)
             # Finalization joins internal streams and remote completion before
             # the event that controls consumers, leases, and resource release.
-            with profile_task(profiler, task.id, task.lane.value):
+            if profiler is None:
                 result, error = _run_action(task, context, implementation)
+            else:
+                with profile_task(profiler, task.id, task.lane.value):
+                    result, error = _run_action(task, context, implementation)
             event = torch.cuda.Event(enable_timing=True) if timing is not None else torch.cuda.Event()
             event.record(stream)
         # Pinned CPU output storage also needs protection until a D2H copy ends.

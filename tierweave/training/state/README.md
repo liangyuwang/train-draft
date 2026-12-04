@@ -24,3 +24,31 @@ State does not depend on the engine or a checkpoint persistence subsystem.
 `state_dict()` and `load_state_dict()` require drained execution and matching
 ownership topology. Public `ParameterStore` and `ParameterSpec` imports remain
 available from both `tierweave.training` and `tierweave.training.state`.
+
+Repeated execution reuses store-owned bindings for fixed gradient destinations
+and optimizer packet schemas. `ParameterEntry.structure_generation` and owned
+state-mapping revisions invalidate reference-dependent bindings; in-place tensor
+values, versions, pending publication and active readers remain live checks.
+Replace storage through the entry at a drained boundary instead of resizing or
+rebinding tensor storage in place. Unknown external mappings use conservative
+validation.
+
+Pure pack indexes live in `core.parameter_layout`; typed allocation recipes,
+lease alias indexes and persistent-slot view reuse live in `runtime`. A
+`VersionedDict` revision alone never certifies tensor storage: packed-view
+certificates require the live runtime owner of that exact mapping. State
+selects those mechanisms and owns placement, shared-arena epochs and optimizer
+packet coverage. Cache no autograd leaves or temporary-slot tensor views.
+An optimizer schema may omit packet zeroing only when every element is proven
+to be overwritten; heterogeneous holes remain initialized.
+
+Bindings are bounded by the owning store and cleared on close. Recipe caches
+hold at most 256 schemas; runtime persistent-slot view caches hold at most 32
+view sets per slot, and temporary slots retain none after retirement. A recipe
+key covers the bucket identity, entry structure generation and optimizer state
+mapping identity/revision; gradient recipes additionally cover invocation keys
+and slot configuration. Versions and shared-arena epochs are never cache keys
+that authorize a write: they must still be checked at the lifecycle boundary.
+Follow the [hot-path development rules](../../../docs/development/README.md)
+when adding a binding, including invalidation, retirement and operation-count
+regression tests.

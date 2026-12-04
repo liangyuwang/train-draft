@@ -187,7 +187,8 @@ def compile_training_step(request: StepCompileRequest) -> CompiledStep:
                 or (device_pool is not None and (device_pool.used_bytes or device_pool.active_leases))
                 or any(entry.active_leases for entry in store.entries.values())):
             raise RuntimeError("Step ended with outstanding parameter or staging leases")
-        if any(entry.version != (require_step_bindings(ctx).version if dynamic_step else version) + 1 for entry in store.entries.values()):
+        expected_version = (require_step_bindings(ctx).version if dynamic_step else version) + 1
+        if any(entry.version != expected_version for entry in store.entries.values()):
             raise RuntimeError("Step ended before every local parameter publication committed")
         return sum(float(ctx.get(source).item()) for source in lowerer.loss_copies)
 

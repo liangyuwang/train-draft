@@ -23,6 +23,7 @@ from typing import Any
 
 from ...config import GPTConfig
 from .....core.parameter_layout import declare_parameter_layout
+from .....core.module_effects import declare_forward_rng
 from ..precision_recipes import _matching_contracts
 from ..registry import register_component
 from ..utils import _validate_liger_tensors
@@ -53,7 +54,7 @@ def rms_norm(config: GPTConfig) -> Any:
             value = value * torch.rsqrt(value.square().mean(dim=-1, keepdim=True) + config.norm_eps)
             return value.to(hidden.dtype) * self.weight
 
-    return declare_parameter_layout(RMSNorm(), "norm.rms.direct.v1")
+    return declare_forward_rng(declare_parameter_layout(RMSNorm(), "norm.rms.direct.v1"), False)
 
 
 @register_component(
@@ -72,7 +73,8 @@ def torch_rms_norm(config: GPTConfig) -> Any:
 
     if not hasattr(nn, "RMSNorm"):
         raise ImportError("norm/torch_rms_norm requires a PyTorch version providing torch.nn.RMSNorm")
-    return declare_parameter_layout(nn.RMSNorm(config.hidden_size, eps=config.norm_eps), "norm.rms.direct.v1")
+    module = declare_parameter_layout(nn.RMSNorm(config.hidden_size, eps=config.norm_eps), "norm.rms.direct.v1")
+    return declare_forward_rng(module, False)
 
 
 @register_component(

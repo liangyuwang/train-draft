@@ -7,8 +7,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Any
+from weakref import WeakMethod
 
 from ...core.precision import DEFAULT_WEIGHT_DTYPE
+from ...core.cache import VersionedDict
 from ..policy.contracts import DEFAULT_GRAD_STORAGE_DTYPE
 from ...runtime.memory import HostBatch
 from ...runtime.weights import Residency, WeightEntry, WeightSpec
@@ -69,13 +71,39 @@ class ParameterEntry:
     optimizer_step: int = 0
     master_version: int = 0
 
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name == "optimizer_state" and not isinstance(value, VersionedDict):
+            value = VersionedDict(value)
+        structural = name in {"spec", "weight", "gradient", "master", "optimizer_state"}
+        changed = structural and name in self.__dict__ and self.__dict__[name] is not value
+        object.__setattr__(self, name, value)
+        if changed:
+            object.__setattr__(self, "structure_generation", getattr(self, "structure_generation", 0) + 1)
+            reference = getattr(self, "_structure_changed", None)
+            notify = None if reference is None else reference()
+            if notify is not None:
+                notify()
+
+    def bind_structure_guard(self, notify: Any) -> None:
+        """Attach store cache invalidation; data writes and version updates are dynamic."""
+        object.__setattr__(self, "_structure_changed", WeakMethod(notify))
+        if "structure_generation" not in self.__dict__:
+            object.__setattr__(self, "structure_generation", 0)
+
     @property
     def backing(self) -> Any:
         return self.weight.backing
 
     @backing.setter
     def backing(self, value: Any) -> None:
+        changed = self.weight.backing is not value
         self.weight.backing = value
+        if changed:
+            object.__setattr__(self, "structure_generation", getattr(self, "structure_generation", 0) + 1)
+            reference = getattr(self, "_structure_changed", None)
+            notify = None if reference is None else reference()
+            if notify is not None:
+                notify()
 
     @property
     def version(self) -> int:

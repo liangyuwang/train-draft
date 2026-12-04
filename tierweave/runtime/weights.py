@@ -9,10 +9,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 from threading import RLock
+from weakref import ref
 from typing import Any, Iterable, Mapping
 
 from ..core import TaskContext
 from ..core.precision import DEFAULT_WEIGHT_DTYPE
+from ..core.cache import VersionedDict
+from ..core.parameter_layout import ParameterLayoutIndex
 from .memory import HostBatch, PinnedPool
 from .parameter_layout import (
     allocate_layout_batch, complete_layouts, copy_layout_tensors, packed_view, split_packed,
@@ -90,7 +93,7 @@ class _WeightStagingRead:
                 raise RuntimeError("A staging read may only be consumed once")
             self.started = True
         try:
-            host = allocate_layout_batch(self.store.pool, self.templates, self.store.parameter_layouts,
+            host = allocate_layout_batch(self.store.pool, self.templates, self.store.parameter_layout_index,
                                          copy=True, group=self.group)
             return WeightStaging(self.keys, self.version, host)
         finally:
@@ -108,6 +111,55 @@ class WeightLease:
     released: bool = False
     buffers: HostBatch | None = None
     parameter_layouts: tuple[Any, ...] = ()
+
+    def __post_init__(self) -> None:
+        # A lease owns its mapping. Tensor data remains owned by its store/slot.
+        # Replacements invalidate derived pointer metadata; in-place storage
+        # rebinding while a lease is active is outside the weight-view contract.
+        self.tensors = VersionedDict(self.tensors)
+        self.tensors._stable_storage_owner = ref(self)
+        self._storage_token = None
+        self._storage_ids = frozenset()
+        self._layout_token = None
+        self._layout_names = {}
+
+    @property
+    def layout_by_name(self) -> Mapping[str, Any]:
+        if self._layout_token is not self.parameter_layouts:
+            self._layout_names = {layout.name: layout for layout in self.parameter_layouts}
+            self._layout_token = self.parameter_layouts
+        return self._layout_names
+
+    def storage_aliases(self, value: Any) -> bool:
+        import torch
+
+        if self.released:
+            raise RuntimeError("Cannot inspect a released weight lease")
+        if not isinstance(value, torch.Tensor) or value.layout != torch.strided or value.device.type == "meta":
+            return False
+        tensors = self.tensors
+        token = (id(tensors), tensors.revision) if isinstance(tensors, VersionedDict) else None
+        if token is None or token != self._storage_token:
+            self._storage_ids = frozenset(
+                (weight.device, weight.untyped_storage().data_ptr()) for weight in tensors.values()
+                if isinstance(weight, torch.Tensor) and weight.layout == torch.strided
+                and weight.device.type != "meta")
+            self._storage_token = token
+        return (value.device, value.untyped_storage().data_ptr()) in self._storage_ids
+
+
+def lease_owns_storage(lease: Any, value: Any) -> bool:
+    """Lease-scoped alias query with a conservative legacy WeightView fallback."""
+    method = getattr(lease, "storage_aliases", None)
+    if callable(method):
+        return method(value)
+    import torch
+
+    if not isinstance(value, torch.Tensor) or value.layout != torch.strided or value.device.type == "meta":
+        return False
+    pointer = value.untyped_storage().data_ptr()
+    return any(weight.device == value.device and weight.layout == torch.strided
+               and weight.untyped_storage().data_ptr() == pointer for weight in lease.tensors.values())
 
 
 @dataclass
@@ -157,6 +209,18 @@ class WeightStore:
         self._retained_version: int | None = None
         self.lock = RLock()
         self.parameter_layouts: tuple[Any, ...] = ()
+        self._parameter_layout_index = ParameterLayoutIndex(())
+
+    @property
+    def parameter_layout_index(self) -> ParameterLayoutIndex:
+        layouts = getattr(self, "parameter_layouts", ())
+        current = getattr(self, "_parameter_layout_index", None)
+        if current is None or current.layouts is not layouts:
+            self._parameter_layout_index = ParameterLayoutIndex(layouts)
+        return self._parameter_layout_index
+
+    def layouts_for(self, keys: Iterable[str]) -> tuple[Any, ...]:
+        return self.parameter_layout_index.complete(tuple(keys))
 
     def configure_parameter_layouts(self, layouts: Iterable[Any]) -> None:
         """Certify planned backing/resident spans without repacking live weights."""
@@ -253,6 +317,34 @@ class WeightStore:
                 self.entries[key].active_leases += 1
             return read
 
+    def acquire_weights(self, keys: Iterable[str], version: int) -> WeightLease:
+        """Acquire already resident/retained weights without an empty transfer.
+
+        Reader, publication and version checks match load_weights. The caller
+        must depend on retained-cache loading before acquiring retained readers.
+        """
+        keys = tuple(dict.fromkeys(keys))
+        tensors = {}
+        with profile_lock(self.lock, "weights.store"):
+            for key in keys:
+                entry = self.entries[key]
+                if (entry.version != version or entry.backing_version != version
+                        or entry.pending_version is not None):
+                    raise RuntimeError(f"Weight version changed while acquiring {key}")
+                if entry.spec.residency is Residency.RESIDENT:
+                    if entry.gpu_version != version:
+                        raise RuntimeError(f"GPU publication not committed for {key}")
+                    tensors[key] = entry.gpu_weight
+                elif key in self._retained_key_set:
+                    if self._retained_buffers is None or self._retained_version != version:
+                        raise RuntimeError("Load retained weights for this version before acquiring a reader")
+                    tensors[key] = self._retained_buffers.tensors[key]
+                else:
+                    raise ValueError("Direct weight acquisition requires resident or retained weights")
+            for key in keys:
+                self.entries[key].active_leases += 1
+        return WeightLease(tensors, keys, version, parameter_layouts=self.layouts_for(keys))
+
     def load_weights(self, staging: WeightStaging, ctx: TaskContext) -> WeightLease:
         """H2D task: create a lease usable after this task's completion event."""
         if staging.host.released:
@@ -278,15 +370,15 @@ class WeightStore:
             # Reject every stale member before reserving a device slot or
             # enqueueing any H2D, including a later stale member in the batch.
             if streamed and self.device_pool is not None:
-                buffers = allocate_layout_batch(self.device_pool, streamed, self.parameter_layouts, group="weights")
+                buffers = allocate_layout_batch(self.device_pool, streamed, self.parameter_layout_index, group="weights")
             streamed_tensors = {} if buffers is None else buffers.tensors
             if streamed:
                 if buffers is not None:
-                    copy_layout_tensors(streamed_tensors, streamed, self.parameter_layouts, non_blocking=True)
+                    copy_layout_tensors(streamed_tensors, streamed, self.parameter_layout_index, non_blocking=True)
                 else:
                     # Legacy unpooled transfers still allocate one device span
                     # per declared pack; logical views keep that span alive.
-                    for layout in complete_layouts(streamed, self.parameter_layouts):
+                    for layout in self.layouts_for(streamed):
                         source = packed_view(streamed, layout)
                         packed = source.to(self.device, non_blocking=True, copy=True)
                         streamed_tensors.update(split_packed(packed, layout))
@@ -304,7 +396,7 @@ class WeightStore:
             for key in staging.keys:
                 self.entries[key].active_leases += 1
         lease = WeightLease(tensors, staging.keys, staging.version, buffers=buffers,
-                            parameter_layouts=complete_layouts(staging.keys, self.parameter_layouts))
+                            parameter_layouts=self.layouts_for(staging.keys))
         ctx.retain(staging, lease)
         return lease
 
@@ -364,8 +456,8 @@ class WeightStore:
                         or entry.backing_version != staging.version or entry.pending_version is not None):
                     raise RuntimeError("Retained weights changed while staging")
             buffers = allocate_layout_batch(self.device_pool, staging.host.tensors,
-                                            self.parameter_layouts, group="retained_weights")
-            copy_layout_tensors(buffers.tensors, staging.host.tensors, self.parameter_layouts, non_blocking=True)
+                                            self.parameter_layout_index, group="retained_weights")
+            copy_layout_tensors(buffers.tensors, staging.host.tensors, self.parameter_layout_index, non_blocking=True)
             self._retained_buffers = buffers
             self._retained_version = staging.version
         ctx.retain(staging, buffers)
@@ -390,6 +482,10 @@ class WeightStore:
             for key in lease.keys:
                 self.entries[key].active_leases -= 1
             lease.tensors.clear()
+            if hasattr(lease.tensors, "_packed_views"):
+                lease.tensors._packed_views = None
+            if hasattr(lease.tensors, "_stable_storage_owner"):
+                lease.tensors._stable_storage_owner = None
             if lease.buffers is not None:
                 lease.buffers.release()
             lease.released = True

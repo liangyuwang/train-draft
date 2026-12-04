@@ -7,6 +7,8 @@ and completion contracts. Start with [contracts.py](contracts.py).
 | --- | --- |
 | [contracts.py](contracts.py) | Blocks, invocations, saved-state and gradient-sink protocols |
 | [functional.py](functional.py) | Functional PyTorch blocks with retain/recompute behavior |
+| [schema.py](schema.py) | Prepared module topology, alias paths, injection and effect guards |
+| [layouts.py](layouts.py) | Layout admission, namespaced storage bindings and cheap declaration guards |
 | [gpt.py](gpt.py) | GPT block partitioning and parameter mapping |
 | [component.py](component.py) | Explicit model-component capability/precision bindings |
 | [parallel.py](parallel.py) | Native parallel invocation and completion registration |
@@ -23,3 +25,23 @@ Model math and component factories remain in `modeling`. Backend dependencies
 are loaded only when their execution path is selected. Declare all distributed
 work and its true completion so the training graph can retain inputs and state
 until every consumer has finished.
+
+Follow [hot-path development](../../../docs/development/README.md): prepare
+module discovery, aliases, precision and resource bindings at construction;
+warm execution checks cached owners, live handles and current tensor metadata.
+`check_execution_contracts()` is the warm admission guard, while
+`validate_parameter_layouts()` performs full structural admission. Prepared
+parameter injection keeps ordinary module hooks and restores parameters after
+exceptions. Unknown/custom schemas retain the full functional-call fallback.
+Current injected tensors and autograd leaves belong to one invocation; cached
+physical storage views must be detached into fresh leaves on every use.
+
+Forward RNG replay may be skipped only with an explicit
+`core.module_effects.ForwardRNGContract`. Unknown implementations and existing
+hooks retain replay. Changing declarations, guarded scalar configuration,
+forward implementations or hooks invalidates a prepared RNG-free adapter.
+Use `declare_forward_rng` / `declare_composed_forward_rng` to bind evidence to
+the owned implementation and explicit children. Evidence uses weak references;
+replaced children, changed forwards or copied declarations before adapter
+construction become unknown and keep RNG replay. A bare contract without
+implementation evidence cannot authorize skipping replay.

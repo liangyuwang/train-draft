@@ -112,6 +112,12 @@ class _ParallelFunctionalBlock(FunctionalBlock):
         self._process_group = process_group
         self._descriptions = descriptions
         self._signature = repr(descriptions)
+        self._context_signatures: dict[str, str] = {}
+        import torch.distributed as dist
+
+        self._world_handle = dist.group.WORLD
+        native_type = getattr(dist, "ProcessGroup", None)
+        self._native_group = isinstance(native_type, type) and isinstance(process_group, native_type)
 
     def _validate_context(self, context: TaskContext, phase: str) -> None:
         protocol = self.protocols[0 if phase == "forward" else 1]
@@ -122,19 +128,31 @@ class _ParallelFunctionalBlock(FunctionalBlock):
             raise ValueError("Parallel adapter requires its declared compute-phase communication context")
         expected = (self._invocation_id, phase,
                     self.activation_policy if phase == "backward" else None, self._signature)
-        try:
-            bound = literal_eval(contract.signature)
-        except (ValueError, SyntaxError) as error:
-            raise ValueError("Parallel adapter received an invalid bound protocol signature") from error
-        # BlockPlan may append its resolved precision declaration to these
-        # four fields; it must not change the invocation or module protocol.
-        if not isinstance(bound, tuple) or len(bound) not in (4, 5) or bound[:4] != expected:
-            raise ValueError("Parallel adapter protocol signature differs from its bound invocation")
-        _, _, descriptions = _describe(
-            self.module, self._group, self._process_group, supported_adapters=self.supported_adapters,
-        )
-        if descriptions != self._descriptions:
-            raise RuntimeError("Parallel module declarations changed after invocation construction")
+        if self._context_signatures.get(phase) != contract.signature:
+            try:
+                bound = literal_eval(contract.signature)
+            except (ValueError, SyntaxError) as error:
+                raise ValueError("Parallel adapter received an invalid bound protocol signature") from error
+            # BlockPlan may append its resolved precision declaration to these
+            # fields. A newly bound phase is parsed once, never every microbatch.
+            if not isinstance(bound, tuple) or len(bound) not in (4, 5) or bound[:4] != expected:
+                raise ValueError("Parallel adapter protocol signature differs from its bound invocation")
+            self._context_signatures[phase] = contract.signature
+        self._schema.check_topology()
+        self._schema.check_metadata()
+        if self._native_group:
+            import torch.distributed as dist
+
+            # A native ProcessGroup's membership is immutable. Check its live
+            # registration and WORLD generation without rebuilding rank lists.
+            if not dist.is_initialized() or dist.group.WORLD is not self._world_handle:
+                raise RuntimeError("Parallel process-group lifecycle changed; rebuild the adapter")
+            if dist.get_rank(self._process_group) < 0:
+                raise ValueError("This rank is no longer a member of the bound process group")
+        else:
+            # Custom group adapters may expose mutable membership and must
+            # retain their full protocol validation until they supply a guard.
+            _validate_process_group(self._group, self._process_group)
         context.retain(self.module, self._group, self._process_group)
 
     def forward(self, input: Any, lease: Any, version: int, *, context: TaskContext) -> ForwardRecord:

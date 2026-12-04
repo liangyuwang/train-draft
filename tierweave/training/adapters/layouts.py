@@ -46,6 +46,28 @@ class ModuleLayoutState:
     direct: tuple[tuple[str, tuple[int, ...]], ...]
 
 
+class LayoutGuard:
+    """Compare prepared declarations without rebuilding their module inventory."""
+
+    def __init__(self, declarations: Sequence[LayoutDeclaration]) -> None:
+        self.declarations = tuple(declarations)
+
+    def check(self) -> None:
+        for item in self.declarations:
+            child = item.module
+            explicit = (getattr(child, "parameter_layout_contract", None) is not None
+                        or hasattr(child, "_tierweave_parameter_layout_contract"))
+            contract = get_parameter_layout_contract(child)
+            if explicit != item.explicit or (contract is not item.contract and contract != item.contract):
+                raise RuntimeError("Parameter layout declarations changed; rebuild the adapter and storage plan")
+            declaration = None if explicit and contract is None else getattr(child, "parameter_layouts", None)
+            if declaration is not None and not callable(declaration):
+                raise TypeError("Module parameter_layouts must be callable")
+            layouts = () if declaration is None else tuple(declaration())
+            if layouts is not item.legacy_packs and layouts != item.legacy_packs:
+                raise RuntimeError("Parameter layout declarations changed; rebuild the adapter and storage plan")
+
+
 def layout_snapshot(module: Any, *, validate: bool = False) -> tuple[LayoutDeclaration, ...]:
     """Read immutable declarations; the hot path never walks parameters or hashes."""
     result: list[LayoutDeclaration] = []

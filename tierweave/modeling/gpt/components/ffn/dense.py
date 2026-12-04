@@ -27,9 +27,10 @@ from typing import Any
 
 from ...config import GPTConfig
 from .....core.parameter_layout import declare_parameter_layout
+from .....core.module_effects import declare_forward_rng
 from ..precision_recipes import _matching_contracts
 from ..registry import register_component
-from ..utils import _validate_liger_tensors
+from ..utils import _parameter_check_values, _validate_liger_tensors
 
 
 @register_component("mlp", "gelu", backend="torch", dependencies=("torch",),
@@ -47,7 +48,7 @@ def gelu_mlp(config: GPTConfig) -> Any:
         ("activation", nn.GELU()),
         ("down", nn.Linear(config.intermediate_size, config.hidden_size, bias=config.bias)),
     )))
-    return declare_parameter_layout(module, "ffn.gelu.direct.v1")
+    return declare_forward_rng(declare_parameter_layout(module, "ffn.gelu.direct.v1"), False)
 
 
 @register_component("mlp", "swiglu", backend="torch", dependencies=("torch",),
@@ -71,7 +72,7 @@ def swiglu_mlp(config: GPTConfig) -> Any:
         def forward(self, hidden):
             return self.down(F.silu(self.gate(hidden)) * self.up(hidden))
 
-    return declare_parameter_layout(SwiGLU(), "ffn.swiglu.direct.v1")
+    return declare_forward_rng(declare_parameter_layout(SwiGLU(), "ffn.swiglu.direct.v1"), False)
 
 
 @register_component(
@@ -109,7 +110,7 @@ def liger_swiglu_mlp(config: GPTConfig) -> Any:
             self.down = nn.Linear(config.intermediate_size, config.hidden_size, bias=config.bias)
 
         def forward(self, hidden):
-            _validate_liger_tensors("mlp/liger_swiglu", hidden, *self.parameters())
+            _validate_liger_tensors("mlp/liger_swiglu", hidden, *_parameter_check_values(self))
             return self.down(LigerSiLUMulFunction.apply(self.gate(hidden), self.up(hidden)))
 
     return declare_parameter_layout(LigerSwiGLU(), "ffn.swiglu.direct.v1")

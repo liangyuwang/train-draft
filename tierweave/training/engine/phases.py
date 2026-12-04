@@ -8,11 +8,12 @@ separate runtime state. They never import the concrete engine."""
 from __future__ import annotations
 
 from dataclasses import dataclass
+from collections import OrderedDict
 import inspect
 import math
 from typing import Any, Callable, Mapping, Sequence
 from ..adapters.contracts import BlockPlan, Invocation
-from ..adapters.layouts import validate_invocation_layouts
+from .admission import LayoutAdmission, StorageSignatures
 from ..compilation.joint import normalize_block_plans
 from ..compilation.contracts import Microbatch
 from ..policy.config import EngineConfig
@@ -39,35 +40,37 @@ class _PhaseOperations:
     """Private methods sharing TrainingEngine ownership and lifecycle."""
 
     def _validate_parameter_layouts(self, calls: Sequence[Invocation]) -> None:
-        layouts = getattr(self.store, "parameter_layouts", ())
-        if layouts != getattr(getattr(self.store, "weights", None), "parameter_layouts", ()):
-            raise ValueError("Weight and gradient physical layout declarations differ")
-        plan = getattr(self.store, "layout_plan", None)
-        if plan is not None:
-            local = tuple(layout for layout in plan.parameter_layouts
-                          if set(layout.keys).issubset(self.store.entries))
-            if local != layouts:
-                raise ValueError("Runtime physical layouts differ from the allocated plan")
-        validate_invocation_layouts(calls, layouts)
+        cache = getattr(self, "_layout_admissions", None)
+        if cache is None:
+            cache = self._layout_admissions = OrderedDict()
+        admitted = cache.get(id(calls))
+        if admitted is None or not admitted.matches(self.store, calls):
+            admitted = LayoutAdmission(self.store, calls)
+            cache[id(calls)] = admitted
+            while len(cache) > max(8, len(getattr(self, "_phases", {})) + 1):
+                cache.popitem(last=False)
+        else:
+            admitted.check()
+            cache.move_to_end(id(calls))
 
     def _current_storage_signature(self) -> tuple[Any, ...]:
         # Runtime optimizer scalars (notably LR) do not change graph structure.
         # Changing the state schema or placement requires new storage.
-        return tuple((key, tuple(entry.backing.shape), entry.spec.dtype,
-                      entry.spec.owner_rank, entry.spec.residency.value,
-                      entry.spec.gradient_residency, entry.spec.optimizer.kind,
-                      getattr(entry.spec, "master_weight_residency", "cpu"),
-                      getattr(entry.spec, "optimizer_state_residency", "cpu"),
-                      getattr(entry.spec, "grad_storage_dtype", "float32"),
-                      get_optimizer(entry.spec.optimizer).plan(tuple(entry.backing.shape), entry.spec.optimizer).signature,
-                      tuple(entry.optimizer_state))
-                     for key, entry in sorted(self.store.entries.items()))
+        signatures = getattr(self, "_storage_admission", None)
+        if signatures is None:
+            signatures = self._storage_admission = StorageSignatures()
+        return signatures.read(self.store.entries)
 
     def _current_setup_signature(self) -> tuple[Any, ...]:
         groups = None if self.communicator is None else self.communicator.groups
+        # This proxy wraps a dict owned solely by the constructor. Replacements
+        # can be arbitrary mappings, so retain their explicit snapshot fallback.
+        parameter_groups = (self._parameter_groups_signature
+                            if self.parameter_groups is self._owned_parameter_groups
+                            else tuple(self.parameter_groups.items()))
         return (self.invocations, self.config, self.block_plans, self.scheduling,
                 self.pipeline, self._pipeline_layout, self.layout_plan, self.parameter_order,
-                tuple(self.parameter_groups.items()), self.keys, self.retained_keys,
+                parameter_groups, self.keys, self.retained_keys,
                 tuple(sorted(getattr(self.executor, "capacities", {}).items())),
                 getattr(self.executor, "max_in_flight", None),
                 id(groups), getattr(groups, "mesh", None), getattr(groups, "parallel", None),
@@ -150,17 +153,35 @@ class _PhaseOperations:
                         raise ValueError(f"Phase exceeds reserved {family} slots; rebuild the store and engine")
         except BaseException:
             del self._phases[name]
+            getattr(self, "_slot_layout_cache", {}).pop(name, None)
             raise
 
     def slot_layouts(self, *, phase: str = "default") -> tuple[dict[str, Any], dict[str, Any]]:
-        """The same pure slot-capacity description used by ParameterStore."""
+        """Prepared slot capacity, returned as caller-owned mutable descriptions."""
+        if hasattr(self, "_setup_signature") and self._current_setup_signature() != self._setup_signature:
+            raise ValueError("Engine setup changed; rebuild before querying prepared capacity")
         selected = self._phases[phase]
         self._validate_parameter_layouts(selected.invocations)
+        self._validate_phase_contracts(selected)
+        if self._current_storage_signature() != self._storage_signature:
+            raise ValueError("Parameter placement or optimizer state schema changed; rebuild storage and engine")
+        return tuple({name: (dict(capacities), count) for name, (capacities, count) in slots.items()}
+                     for slots in self._prepared_slot_layouts(phase=phase))
+
+    def _prepared_slot_layouts(self, *, phase: str = "default") -> tuple[dict[str, Any], dict[str, Any]]:
+        """Engine-owned immutable-by-contract capacity; callers must not mutate it."""
+        selected = self._phases[phase]
+        cache = getattr(self, "_slot_layout_cache", None)
+        if cache is None:
+            cache = self._slot_layout_cache = {}
+        cached = cache.get(phase)
+        if cached is not None and cached[0] is selected:
+            return cached[1]
         parameters = {
             key: (entry.backing.numel(), entry.spec.dtype, entry.spec.residency.value,
                   tuple(entry.optimizer_state)) for key, entry in self.store.entries.items()
         }
-        return buffer_slot_layouts(
+        result = buffer_slot_layouts(
             parameters, self.buckets, self.store.rank, selected.config.prefetch_depth,
             selected.config.optimizer_window, tuple(call.block.parameter_keys for call in selected.invocations),
             retained_keys=self.retained_keys,
@@ -170,9 +191,11 @@ class _PhaseOperations:
                              for key, entry in self.store.entries.items()},
             parameter_layouts=getattr(self.store, "parameter_layouts", ()),
         )
+        cache[phase] = (selected, result)
+        return result
 
     def _retained_weight_bytes(self, *, phase: str = "default") -> int:
-        retained_slot = self.slot_layouts(phase=phase)[1].get("retained_weights")
+        retained_slot = self._prepared_slot_layouts(phase=phase)[1].get("retained_weights")
         return 0 if retained_slot is None else buffer_slot_bytes({"retained_weights": retained_slot})
 
     def retained_memory(self, microbatches: int, *, phase: str = "default") -> dict[str, Any]:
@@ -181,9 +204,27 @@ class _PhaseOperations:
         Saved-state bytes are caller-supplied per-invocation bounds. Unknown
         declarations remain unknown; this is not a total device-memory budget.
         """
+        if hasattr(self, "_setup_signature") and self._current_setup_signature() != self._setup_signature:
+            raise ValueError("Engine setup changed; rebuild before querying prepared capacity")
+        selected = self._phases[phase]
+        self._validate_parameter_layouts(selected.invocations)
+        self._validate_phase_contracts(selected)
+        if self._current_storage_signature() != self._storage_signature:
+            raise ValueError("Parameter placement or optimizer state schema changed; rebuild storage and engine")
+        return self._retained_memory(microbatches, phase=phase)
+
+    def _retained_memory(self, microbatches: int, *, phase: str = "default") -> dict[str, Any]:
         if isinstance(microbatches, bool) or not isinstance(microbatches, int) or microbatches < 1:
             raise ValueError("microbatches must be a positive integer")
         selected = self._phases[phase]
+        cache = getattr(self, "_retained_memory_cache", None)
+        if cache is None:
+            cache = self._retained_memory_cache = OrderedDict()
+        key = (phase, microbatches)
+        cached = cache.get(key)
+        if cached is not None and cached[0] is selected:
+            cache.move_to_end(key)
+            return dict(cached[1])
         live = 1
         schedule = None
         if self.pipeline is not None:
@@ -208,13 +249,17 @@ class _PhaseOperations:
             for (logical, _), slot in schedule.activation_slots(stage).items():
                 slot_bytes[slot] = max(slot_bytes.get(slot, 0), chunk_bytes[logical])
             saved = sum(slot_bytes.values())
-        return {
+        result = {
             "max_live_microbatches": live,
             "retained_weight_bytes": weights,
             "saved_activation_bytes": saved,
             "required_retained_bytes": None if saved is None else weights + saved,
             "max_retained_bytes": selected.config.max_retained_bytes,
         }
+        cache[key] = (selected, result)
+        while len(cache) > self.plan_cache_size:
+            cache.popitem(last=False)
+        return dict(result)
 
     def required_staging_bytes(self) -> int:
         """Reserved host slot bytes; excludes inputs, activations and workspace."""
@@ -255,6 +300,34 @@ class _PhaseOperations:
                 boundaries=self.pipeline.boundaries, gradient_boundaries=self.pipeline.gradient_boundaries,
             )
 
+    @staticmethod
+    def _validate_phase_contracts(selected: _Phase) -> None:
+        """Check mutable adapter acknowledgments against the admitted metadata."""
+        for call, plan, activation, keys in zip(
+            selected.invocations, selected.local_plans, selected.activation_signature, selected.parameter_keys,
+        ):
+            if (call.id != activation[0] or getattr(call.block, "activation_policy", "recompute") != activation[1]
+                    or call.activation_bytes != activation[2]):
+                raise ValueError("Activation policies changed; rebuild the engine and its storage collectively")
+            if (call.id != plan.id or call.activation_policy != plan.activation_policy
+                    or (call.communication is not plan.communication and call.communication != plan.communication)
+                    or (call.precision is not plan.precision and call.precision != plan.precision)):
+                raise ValueError("Block communication or precision changed; rebuild and certify the engine collectively")
+            current_keys = call.block.parameter_keys
+            if current_keys is not keys and tuple(current_keys) != keys:
+                raise ValueError("Block parameter keys changed; register a phase or rebuild storage and engine")
+        # Precision was resolved when the phase was admitted. Immutable records
+        # do not need rebuilding just to check mutable adapter acknowledgment.
+        for call in selected.invocations:
+            acknowledged = getattr(call.block, "precision_profile", None)
+            declared = call.precision.adapter
+            if acknowledged is not declared and acknowledged != declared:
+                raise ValueError("Block adapter precision must match block.precision_profile")
+            if not callable(getattr(call.block, "check_execution_contracts", None)):
+                validate = getattr(call.block, "validate_parameter_precision", None)
+                if callable(validate):
+                    validate(call.precision.parameters)
+
     def _validate_step(
         self, batches: Sequence[Microbatch], loss_fn: Callable[[Any, Any], Any] | None,
         loss_scale: float, phase: str,
@@ -270,22 +343,10 @@ class _PhaseOperations:
             raise RuntimeError("Engine failed; recreate it and restore a drained checkpoint")
         if self._current_setup_signature() != self._setup_signature:
             raise ValueError("Engine setup changed; register a phase or rebuild and certify collectively")
-        if tuple((call.id, getattr(call.block, "activation_policy", "recompute"), call.activation_bytes)
-                 for call in selected.invocations) != selected.activation_signature:
-            raise ValueError("Activation policies changed; rebuild the engine and its storage collectively")
-        if tuple(call.plan for call in selected.invocations) != selected.local_plans:
-            raise ValueError("Block communication or precision changed; rebuild and certify the engine collectively")
-        if tuple(tuple(call.block.parameter_keys) for call in selected.invocations) != selected.parameter_keys:
-            raise ValueError("Block parameter keys changed; register a phase or rebuild storage and engine")
+        self._validate_phase_contracts(selected)
         if self._current_storage_signature() != self._storage_signature:
             raise ValueError("Parameter placement or optimizer state schema changed; rebuild storage and engine")
-        # Adapter acknowledgments are mutable model attributes. Recheck them
-        # even when graph structure comes from an already certified cache entry.
-        resolve_invocation_precision(
-            selected.invocations, {key: entry.spec for key, entry in self.store.entries.items()},
-            rank=self.store.rank,
-        )
-        memory = self.retained_memory(len(batches), phase=phase)
+        memory = self._retained_memory(len(batches), phase=phase)
         if selected.config.max_retained_bytes is not None:
             required = memory["required_retained_bytes"]
             if required is None:

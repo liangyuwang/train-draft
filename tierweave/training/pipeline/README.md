@@ -20,3 +20,7 @@ Pipeline builders use declared lowerer protocols; concrete training block
 lowering lives in [compilation/blocks.py](../compilation/blocks.py). Global
 PP/DP ordering lives in [compilation/joint.py](../compilation/joint.py).
 Physical group/stream execution remains in runtime.
+
+Schedule factories validate dimensions before consulting a bounded cache of 32
+immutable schedules per factory. Reusing a schedule never bypasses interleaved
+microbatch divisibility or other admission checks, and retains no runtime tensors.

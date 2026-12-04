@@ -8,6 +8,8 @@ the `engine`/`state`/`pipeline` package entries and the small `training.contract
 record facade remain available; other former flat module paths have moved to
 their functional packages. The structure below contains existing modules only.
 Modeling includes a reference GPT; inference and RL remain unimplemented.
+See [hot-path development](development/README.md) for cache ownership,
+invalidation, lifetimes and the required regression evidence.
 
 [Future inference and KV cache ownership](inference_design.md) records the planned
 boundary: modeling owns cache computation and cross-layer state semantics,
@@ -19,6 +21,10 @@ below, and does not introduce a reverse dependency from modeling into an engine.
 tierweave/
   __init__.py              Minimal graph API
   core/
+    cache.py               Observable metadata mappings and copy-on-write snapshots
+    execution_bindings.py  Fresh execution bindings over shared task descriptors
+    module_effects.py      Explicit forward RNG contracts
+    parameter_execution.py Invocation-scoped bridge for parameter validation evidence
     graph.py               TaskGraph, cached dependency metadata and backend contracts
     weights.py             Read-only WeightView protocol
     tensors.py             TensorSpec boundary metadata

@@ -199,6 +199,8 @@ class TrainingEngine(_PhaseOperations, _PlanOperations, _CommunicationOperations
         self._pipeline_layout = (None if mesh is None else
                                  PipelineLayout(mesh) if pipeline is None else pipeline.resolve_layout(mesh))
         self.parameter_groups = MappingProxyType(dict(parameter_groups or {}))
+        self._owned_parameter_groups = self.parameter_groups
+        self._parameter_groups_signature = tuple(self.parameter_groups.items())
         if communicator is not None and parameter_order is None:
             raise ValueError("Distributed execution requires a globally agreed parameter_order")
         self.parameter_order = (
@@ -393,8 +395,8 @@ class TrainingEngine(_PhaseOperations, _PlanOperations, _CommunicationOperations
                     elif (plan.manifest != self._validated_manifest
                           or self._graph_signature(plan) != self._validated_graph):
                         raise RuntimeError("Certified graph changed; a communicator mesh is required for plan switching")
-                if any(task.fused is not None or task.coalesced or (plan.graph.communication_concurrency and task.communication_queue is not None)
-                       for task in plan.graph.tasks.values()):
+                fused, coalesced, queues, _ = plan.graph.execution_features()
+                if fused or coalesced or (plan.graph.communication_concurrency and queues):
                     plan.graph.fused_certificate = plan.graph.execution_signature()
             execution = self.executor.run(plan.graph, outputs=(plan.result_id,))
             self.version += 1

@@ -23,6 +23,13 @@ class _CachedStep:
     coalescing_resolved: bool = False
 
 
+def _payload_descriptor(value: Any) -> tuple[Any, ...]:
+    # No data reads, tensor hashes or reference to a payload in the key.
+    return (type(value).__module__, type(value).__qualname__,
+            tuple(getattr(value, "shape", ())), str(getattr(value, "dtype", None)),
+            str(getattr(value, "device", None)))
+
+
 class _PlanOperations:
     """Private methods sharing TrainingEngine ownership and lifecycle."""
 
@@ -42,11 +49,11 @@ class _PlanOperations:
     def _compile_step(
         self, batches: Sequence[Microbatch], loss_fn: Callable[[Any, Any], Any] | None,
         *, loss_scale: float, capture_external_stream: bool, phase: str,
-        dynamic_step: bool = False,
+        dynamic_step: bool = False, admitted: Any = None,
     ) -> CompiledStep:
         if not isinstance(capture_external_stream, bool):
             raise TypeError("capture_external_stream must be a bool")
-        selected = self._validate_step(batches, loss_fn, loss_scale, phase)
+        selected = self._validate_step(batches, loss_fn, loss_scale, phase) if admitted is None else admitted
         return compile_training_step(StepCompileRequest(
             store=self.store, invocations=selected.invocations, config=selected.config,
             batches=tuple(batches), loss_fn=loss_fn, version=self.version,
@@ -64,20 +71,15 @@ class _PlanOperations:
         self, batches: tuple[Microbatch, ...], loss_fn: Callable[[Any, Any], Any] | None,
         loss_scale: float, phase: str,
     ) -> _CachedStep:
-        self._validate_step(batches, loss_fn, loss_scale, phase)
-
-        def descriptor(value: Any) -> tuple[Any, ...]:
-            # No data reads, tensor hashes or reference to a payload in the key.
-            return (type(value).__module__, type(value).__qualname__,
-                    tuple(getattr(value, "shape", ())), str(getattr(value, "dtype", None)),
-                    str(getattr(value, "device", None)))
+        selected = self._validate_step(batches, loss_fn, loss_scale, phase)
 
         key = (phase, len(batches), loss_fn is not None,
-               tuple((descriptor(batch.input), descriptor(batch.target)) for batch in batches))
+               tuple((_payload_descriptor(batch.input), _payload_descriptor(batch.target)) for batch in batches))
         cached = self._plan_cache.get(key)
         if cached is None:
             template = self._compile_step(batches, loss_fn, loss_scale=loss_scale,
-                                          capture_external_stream=False, phase=phase, dynamic_step=True)
+                                          capture_external_stream=False, phase=phase, dynamic_step=True,
+                                          admitted=selected)
             cached = _CachedStep(template, template.graph.execution_signature())
             self._plan_cache[key] = cached
             while len(self._plan_cache) > self.plan_cache_size:

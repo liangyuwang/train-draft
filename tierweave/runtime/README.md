@@ -1,0 +1,91 @@
+# Shared runtime
+
+This package executes task graphs and owns streams, completion, process groups,
+weight storage and transfer leases. Start with [executor.py](executor.py) for
+execution or [weights.py](weights.py) for storage. Public entries are exported
+by [__init__.py](__init__.py); internal code imports the owning leaf module.
+Importing the package does not import PyTorch or initialize distributed state.
+
+## Source map
+
+| File | Responsibility |
+| --- | --- |
+| [executor.py](executor.py) | `Executor`, dependency/resource admission, `ExecutionResult` and `ThreadBackend` |
+| [backends/torch.py](backends/torch.py) | `TorchBackend`, CUDA streams/events, CPU workers and completion cleanup |
+| [fused.py](fused.py) | `FusedImplementation` finalizers and backend submission ownership |
+| [distributed.py](distributed.py) | `ProcessGroups`, explicit collective/P2P execution and shared-CPU routes |
+| [communication_policy.py](communication_policy.py) | NCCL initialization evidence and process-local device ownership |
+| [coalescing.py](coalescing.py) | NCCL batch capability checks, submission validation and aggregate completion |
+| [weights.py](weights.py) | `WeightStore`, resident/streamed weights, readers and versioned publication |
+| [memory.py](memory.py) | `PinnedPool`, typed allocation recipes, bounded slots and `HostBatch` retirement |
+| [parameter_layout.py](parameter_layout.py) | Physical parameter views and prepared transfer geometry |
+| [host_memory.py](host_memory.py) | Shared-memory backend contracts, POSIX arenas and locked visibility |
+| [profiling.py](profiling.py) | Optional host spans, lock/copy timing and CUDA transfer-lane durations |
+
+## Basic execution
+
+`ThreadBackend` runs Python actions using the standard library:
+
+```python
+from tierweave.core import Lane, Task, TaskGraph
+from tierweave.runtime import Executor, ThreadBackend
+
+graph = TaskGraph()
+graph.add(Task("value", Lane.CPU, lambda context: 42))
+with ThreadBackend() as backend:
+    result = Executor(backend).run(graph, outputs=("value",))
+assert result.outputs["value"] == 42
+```
+
+Use `TorchBackend("cpu")` for tensor correctness checks or
+`TorchBackend("cuda")` for an explicitly selected CUDA device, in an existing
+PyTorch environment. The CPU backend does not measure CUDA overlap. See
+[validation](../../docs/validation.md) for recorded execution evidence and
+[runtime architecture](../../docs/architecture.md) for integration contracts.
+
+## Ownership and lifetime
+
+`core` owns graph, tensor, storage and communication descriptors; `compiler`
+owns generic graph certification. Runtime consumes those contracts and owns
+actual execution and storage. [Training](../training/README.md) owns optimizer
+mathematics, gradient accumulation, phase selection and training schedules.
+`ParameterStore` composes the runtime `WeightStore` with training state.
+See [package boundaries](../../docs/package_structure.md) before adding a
+dependency or moving an implementation.
+
+Task actions execute on their declared lane. CUDA actions register asynchronous
+work with `TaskContext.track_work` and retain transfer inputs through completion;
+CPU consumers wait for actual completion. Leases and resource reservations retire
+after their consumers finish. Backend ownership also covers failure cleanup:
+`close()` drains recorded work before releasing its resources. External kernels
+integrate through the [fused operation contract](../../docs/fused_operations.md).
+
+Prepared geometry belongs to its storage owner; tensor views also need a live
+allocation/lease identity. Graph metadata is shared across runs while bindings,
+inputs and completions belong to one execution. Follow the
+[development rules](../../docs/development/README.md) for bounded caches,
+invalidation, custom-backend fallbacks and regression evidence.
+
+## Setup and inspection guides
+
+| Task | Canonical guide |
+| --- | --- |
+| Initialize distributed execution and independent communication queues | [Communication concurrency](../../docs/communication_concurrency.md) |
+| Submit planned collective batches | [Collective coalescing](../../docs/collective_coalescing.md) |
+| Declare rank groups, replicas and pipeline participants | [Parallel contracts](../../docs/parallel_contracts.md) |
+| Bind shared-memory domains and physical resource limits | [Resource topology](../../docs/resource_topology.md) |
+| Bind physical parameter views and packed transfer layouts | [Parameter layouts](../../docs/parameter_layouts.md) |
+| Understand training placement and bounded CPU/device transfers | [Component offload](../../docs/cpu_offload.md) and [bucket layout](../../docs/bucket_layout.md) |
+| Inspect host work, transfers and observed scheduling waits | [Runtime profiling](../../docs/runtime_profiling.md) |
+
+The distributed setup guide specifies device selection, NCCL preparation before
+initialization, consistent group creation and low-level graph certification.
+Capabilities are checked before execution; separate streams alone do not prove
+overlap. Coalescing executes agreed batches from the planner, with completion
+and consumer boundaries preserved by the selected policy.
+
+Profiling is optional: `TorchBackend(..., profile=True)` or
+`ThreadBackend(profile=True)` records additional spans; `Executor(..., trace=False)`
+disables ordinary host-observed task spans. CPU timings, CUDA lane intervals and
+model throughput are distinct measurements. Start at the
+[documentation index](../../docs/README.md) for training and modeling guides.

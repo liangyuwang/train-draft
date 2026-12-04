@@ -817,6 +817,56 @@ Begin with two ranks, then validate the intended mesh:
 - Deployment timeout/process-failure behavior is tested. One rank cannot safely
   recover by retrying a distributed operation independently.
 
+## Prepared execution and cache guards (2026-12-03)
+
+The hot-path changes separate reusable metadata from invocation data and add
+the [development guide](development/README.md), linked from the documentation
+and package READMEs. Regression coverage lives in `test_adapter_prepared_execution`,
+`test_module_forward_effects`, `test_engine_prepared_admission`,
+`test_state_prepared_execution`, and `test_runtime_prepared_metadata`.
+Final CPU/Gloo validation ran 1,320 tests successfully with 20 CUDA/optional
+skips. The in-memory AST/compile and dependency checks passed for 293 Python
+files; `git diff --check` also passed. No external kernel library was installed
+or vendored for these checks.
+
+The tests prohibit repeated discovery/construction on warm calls, then exercise
+invalidation: task/map replacement, module and hook order, tied parameters,
+parametrization, RNG declarations, optimizer recipe changes, storage generations,
+process-group routes and changed tensor overlap. They also verify numerical
+updates, fresh autograd leaves, exception restoration, slot retirement and
+custom-backend fallbacks. Generic metadata mappings alone do not certify tensor
+storage; cached packed views require a current runtime owner and its live lease.
+
+A CPU main-thread profile used the same four-layer GPT (hidden size 32, vocabulary
+64, two microbatches, recompute, resident weights and AdamW), one warmup step and
+three measured steps, against the preceding `1003ddc` implementation:
+
+| Repeated operation | Before | After |
+| --- | ---: | ---: |
+| `Optimizer.plan` | 312 | 0 |
+| Task descriptor validation/construction | 654 | 0 |
+| Parameter precision resolution | 156 | 0 |
+| Full adapter layout validation | 36 | 0 |
+| Backend pending-list pruning | 654 | 3 |
+
+The corresponding cheap guards still run. These are call counts, not GPU speedup
+claims; the profile does not include worker-thread functions. CPU wall time is
+not used as a regression threshold. The warmed-call tests are the durable
+acceptance checks. Run with an existing PyTorch environment:
+
+```sh
+python -B -m unittest discover -s tests
+python3 scripts/check_structure.py
+git diff --check
+```
+
+CUDA event pooling and pinned CUDA loss-scalar pooling remain separate work:
+they require explicit ownership, retirement and memory-budget treatment. This
+change caches terminal completion state and avoids CPU loss-scalar copies.
+Reference-kernel fusion, dynamic EP/CP routing synchronization and new backend
+backward kernels still require target-device traces and numerical validation;
+their current-input results cannot be cached as static metadata.
+
 ## Performance acceptance
 
 Compare end-to-end tokens/s at the same global work and numerical policy.

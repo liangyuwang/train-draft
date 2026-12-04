@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from types import MappingProxyType
 from typing import Any, Callable, Mapping, Protocol, Sequence
 
 from .fused import FusedOpContract, SchedulingPolicy, ordered_completion_predecessors
+from .cache import VersionedDict
+from .execution_bindings import BoundTasks
 
 
 class Lane(str, Enum):
@@ -41,12 +43,24 @@ class TaskContext:
     bindings: Any = None
     communication_queue: str | None = None
     coalesced: tuple[int, ...] = ()
+    _joined_works: int = field(default=0, init=False, repr=False)
 
     def get(self, task_id: str) -> Any:
         return self.values[task_id]
 
     def track_work(self, work: Any) -> None:
         self.works.append(work)
+
+    def join_works(self) -> None:
+        """Join newly registered work on the task lane, once per work record.
+
+        A failing join advances the cursor so the backend's error cleanup can
+        still drain the remaining work and preserve the first exception.
+        """
+        while self._joined_works < len(self.works):
+            work = self.works[self._joined_works]
+            self._joined_works += 1
+            work.wait()
 
     def retain(self, *objects: Any) -> None:
         self.retained.extend(objects)
@@ -127,6 +141,17 @@ class Task:
     def communication_domain(self) -> str:
         """Host collectives and CUDA communication have independent issue queues."""
         return "cpu" if self.lane is Lane.CPU_COMM else "device"
+
+    def with_action(self, action: Callable[[TaskContext], Any]) -> Task:
+        """Share validated immutable metadata when only execution binding changes."""
+        if not callable(action):
+            raise TypeError("Task action must be callable")
+        if type(self) is not Task:
+            return replace(self, action=action)
+        result = object.__new__(Task)
+        result.__dict__.update(self.__dict__)
+        object.__setattr__(result, "action", action)
+        return result
 
 
 class Completion(Protocol):
@@ -220,11 +245,94 @@ class TaskGraph:
             raise TypeError("Graph scheduling must be a SchedulingPolicy")
         if type(communication_concurrency) is not bool:
             raise TypeError("Communication concurrency must be a bool")
-        self.tasks: dict[str, Task] = {}
+        self._structure_revision = 0
+        self._tasks: VersionedDict[str, Task] = VersionedDict()
+        self._bindings: Any = None
+        self._bound_tasks: BoundTasks | None = None
         self.scheduling = scheduling
         self.communication_concurrency = communication_concurrency
         self.fused_certificate: tuple[Any, ...] | None = None
         self._execution_plan: GraphExecutionPlan | None = None
+        self._signature_token: Any = None
+        self._signature: tuple[Any, ...] | None = None
+        self._features_token: Any = None
+        self._features: Any = None
+
+    @property
+    def tasks(self) -> Any:
+        if self._bindings is None:
+            return self._tasks
+        if self._bound_tasks is None:
+            self._bound_tasks = BoundTasks(self._tasks, self._bindings)
+        return self._bound_tasks
+
+    @tasks.setter
+    def tasks(self, values: Mapping[str, Task]) -> None:
+        self._tasks = values.copy() if isinstance(values, VersionedDict) else VersionedDict(values)
+        self._bound_tasks = None
+        self._structure_revision += 1
+
+    @property
+    def scheduling(self) -> SchedulingPolicy | None:
+        return self._scheduling
+
+    @scheduling.setter
+    def scheduling(self, policy: SchedulingPolicy | None) -> None:
+        if getattr(self, "_scheduling", None) is not policy:
+            self._structure_revision += 1
+        self._scheduling = policy
+
+    @property
+    def communication_concurrency(self) -> bool:
+        return self._communication_concurrency
+
+    @communication_concurrency.setter
+    def communication_concurrency(self, enabled: bool) -> None:
+        if getattr(self, "_communication_concurrency", None) is not enabled:
+            self._structure_revision += 1
+        self._communication_concurrency = enabled
+
+    @property
+    def execution_tasks(self) -> Mapping[str, Task]:
+        """Unbound immutable descriptors for runtimes accepting execution bindings."""
+        return self._tasks
+
+    @property
+    def execution_bindings(self) -> Any:
+        return self._bindings
+
+    @property
+    def revision(self) -> tuple[Any, ...]:
+        return (self._structure_revision, self._tasks.revision)
+
+    def bind(self, bindings: Any) -> TaskGraph:
+        """Bind fresh run state without recreating or validating any Task."""
+        if self._bindings is not None:
+            raise ValueError("Bind a template, not an already bound execution graph")
+        if bindings is None:
+            raise ValueError("Execution bindings must not be None")
+        # Prepare the reusable template, not only the short-lived bound copy.
+        self.execution_plan()
+        self.execution_features()
+        result = self.copy()
+        result._bindings = bindings
+        return result
+
+    def execution_features(self) -> tuple[bool, bool, frozenset[str], Mapping[str, int]]:
+        """Cached backend requirements; dynamic completion state is never stored."""
+        token = self.revision
+        if self._features_token != token:
+            fused, coalesced, queues, resources = False, False, set(), {}
+            for task in self._tasks.values():
+                fused |= task.fused is not None
+                coalesced |= bool(task.coalesced)
+                if task.communication_queue is not None:
+                    queues.add(task.communication_queue)
+                for name, amount in task.resources.items():
+                    resources[name] = max(resources.get(name, 0), amount)
+            self._features = (fused, coalesced, frozenset(queues), MappingProxyType(resources))
+            self._features_token = token
+        return self._features
 
     def add(self, task: Task) -> str:
         if not task.id or task.id in self.tasks:
@@ -236,19 +344,19 @@ class TaskGraph:
 
     def communication_sequence(self) -> tuple[str, ...]:
         communication = sorted(
-            (task.communication_order, key) for key, task in self.tasks.items()
+            (task.communication_order, key) for key, task in self._tasks.items()
             if task.communication_order is not None
         )
         numbers = [number for number, _ in communication]
         if len(numbers) != len(set(numbers)):
             raise ValueError("Communication order must be unique within a rank")
         expanded = [order for _, key in communication for order in (
-            self.tasks[key].coalesced or (self.tasks[key].communication_order,))]
+            self._tasks[key].coalesced or (self._tasks[key].communication_order,))]
         if len(expanded) != len(set(expanded)):
             raise ValueError("Coalesced communication members must have unique ordinals within a rank")
         for domain in ("device", "cpu"):
-            orders = [order for _, key in communication if self.tasks[key].communication_domain == domain
-                      for order in (self.tasks[key].coalesced or (self.tasks[key].communication_order,))]
+            orders = [order for _, key in communication if self._tasks[key].communication_domain == domain
+                      for order in (self._tasks[key].coalesced or (self._tasks[key].communication_order,))]
             if orders != sorted(orders):
                 raise ValueError("Coalesced communication members must preserve domain submission order")
         return tuple(key for _, key in communication)
@@ -270,11 +378,11 @@ class TaskGraph:
     def _effective_dependencies(
         self, sequences: Mapping[str, tuple[str, ...]], launches: Mapping[str, tuple[str, ...]],
     ) -> dict[str, tuple[str, ...]]:
-        result = {key: task.dependencies for key, task in self.tasks.items()}
+        result = {key: task.dependencies for key, task in self._tasks.items()}
         for sequence in sequences.values():
             predecessors = ordered_completion_predecessors(
-                tuple(self.tasks[key].fused for key in sequence),
-                tuple(self.tasks[key].communication_queue for key in sequence),
+                tuple(self._tasks[key].fused for key in sequence),
+                tuple(self._tasks[key].communication_queue for key in sequence),
                 concurrent=self.communication_concurrency,
             )
             for index, current in enumerate(sequence):
@@ -289,7 +397,7 @@ class TaskGraph:
         order = _topological_order(combined)
         previous_lane: dict[tuple[Lane, str | None], str] = {}
         for key in order:
-            task = self.tasks[key]
+            task = self._tasks[key]
             # CPU workers can run independent tasks concurrently. Data/lease
             # dependencies remain explicit; admission waves below still bound
             # outstanding work. Each physical CUDA queue and CPU collective
@@ -315,9 +423,9 @@ class TaskGraph:
         current_wave: list[str] = []
         used = {resource: 0 for resource in policy.capacities}
         for key in order:
-            if self.tasks[key].lane is Lane.CPU_COMM:
+            if self._tasks[key].lane is Lane.CPU_COMM:
                 continue
-            resources = self.tasks[key].resources
+            resources = self._tasks[key].resources
             if (len(current_wave) >= policy.max_in_flight or any(
                 used[resource] + amount > policy.capacities[resource]
                 for resource, amount in resources.items()
@@ -333,14 +441,14 @@ class TaskGraph:
         # domains. Include host collectives in a resource's capacity waves
         # whenever they claim it; no implicit device/host serialization is
         # introduced for resources that CPU communication does not use.
-        host_resources = {resource for task in self.tasks.values() if task.lane is Lane.CPU_COMM
+        host_resources = {resource for task in self._tasks.values() if task.lane is Lane.CPU_COMM
                           for resource in task.resources}
         for resource in sorted(host_resources):
             previous_resource_wave: tuple[str, ...] = ()
             resource_wave: list[str] = []
             resource_used = 0
             for key in order:
-                amount = self.tasks[key].resources.get(resource, 0)
+                amount = self._tasks[key].resources.get(resource, 0)
                 if not amount:
                     continue
                 if resource_used + amount > policy.capacities[resource]:
@@ -364,6 +472,9 @@ class TaskGraph:
         registration obligations. Direct task/policy replacement is detected
         by comparing this signature again before execution.
         """
+        token = self.revision
+        if self._signature_token == token and self._signature is not None:
+            return self._signature
         policy = self.scheduling
         if type(self.communication_concurrency) is not bool:
             raise TypeError("Communication concurrency must be a bool")
@@ -373,7 +484,7 @@ class TaskGraph:
             tuple(sorted(policy.capacities.items())), policy.max_in_flight,
         )
         tasks = []
-        for key, task in sorted(self.tasks.items()):
+        for key, task in sorted(self._tasks.items()):
             if key != task.id:
                 raise ValueError(f"Task graph key {key!r} does not match task id {task.id!r}")
             contract = task.fused
@@ -386,19 +497,27 @@ class TaskGraph:
                 task.priority, task.estimated_seconds, task.communication_order, fused, task.communication_queue,
                 task.coalesced,
             ))
-        return ("tierweave.execution.v2", scheduling, self.communication_concurrency, tuple(tasks))
+        signature = ("tierweave.execution.v2", scheduling, self.communication_concurrency, tuple(tasks))
+        if self._signature != signature:
+            self._signature = signature
+        self._signature_token = token
+        return self._signature
 
     def copy(self) -> TaskGraph:
         """Snapshot graph membership; immutable task descriptors can be shared."""
         result = TaskGraph(scheduling=self.scheduling, communication_concurrency=self.communication_concurrency)
-        for key, task in self.tasks.items():
-            if key != task.id:
-                raise ValueError(f"Task graph key {key!r} does not match task id {task.id!r}")
-            result.add(task)
+        signature = self.execution_signature()
+        result._tasks = self._tasks.copy()
+        result._bindings = self._bindings
         result.fused_certificate = self.fused_certificate
         # Metadata is immutable and action-free. execution_plan() checks its
         # signature even after direct replacement of tasks or scheduling.
         result._execution_plan = self._execution_plan
+        result._signature = signature
+        result._signature_token = result.revision
+        if self._features_token == self.revision:
+            result._features = self._features
+            result._features_token = result.revision
         return result
 
     def topological_order(self, *, include_communication: bool = False) -> tuple[str, ...]:
@@ -406,7 +525,7 @@ class TaskGraph:
             return self.execution_plan().order
         if self._execution_plan is not None and self._execution_plan.signature == self.execution_signature():
             return self._execution_plan.declared_order
-        return _topological_order({key: task.dependencies for key, task in self.tasks.items()})
+        return _topological_order({key: task.dependencies for key, task in self._tasks.items()})
 
     def validate(self) -> None:
         self.execution_plan()
@@ -424,14 +543,14 @@ class TaskGraph:
         signature = self.execution_signature()
         if self._execution_plan is not None and self._execution_plan.signature == signature:
             return self._execution_plan
-        declared_order = _topological_order({key: task.dependencies for key, task in self.tasks.items()})
-        if any(task.fused is not None for task in self.tasks.values()) and self.scheduling is None:
+        declared_order = _topological_order({key: task.dependencies for key, task in self._tasks.items()})
+        if any(task.fused is not None for task in self._tasks.values()) and self.scheduling is None:
             raise ValueError("Fused operations require an explicit SchedulingPolicy")
         sequence = self.communication_sequence()
         sequences = {domain: tuple(key for key in sequence
-                                   if self.tasks[key].communication_domain == domain)
+                                   if self._tasks[key].communication_domain == domain)
                      for domain in ("device", "cpu")}
-        launches: dict[str, tuple[str, ...]] = {key: () for key in self.tasks}
+        launches: dict[str, tuple[str, ...]] = {key: () for key in self._tasks}
         for domain_sequence in sequences.values():
             for previous, current in zip(domain_sequence, domain_sequence[1:]):
                 launches[current] = (previous,)
@@ -454,7 +573,7 @@ class TaskGraph:
         # predecessor's full duration in critical-path estimates.
         scores: dict[str, float] = {}
         for key in reversed(order):
-            scores[key] = self.tasks[key].estimated_seconds + max(
+            scores[key] = self._tasks[key].estimated_seconds + max(
                 (scores[child] for child in successors[key]), default=0.0
             )
         plan = GraphExecutionPlan(

@@ -7,6 +7,7 @@ distributed selection protocol. Start at `train_step()` in [engine.py](engine.py
 | --- | --- |
 | [engine.py](engine.py) | Construction, public properties and the step lifecycle |
 | [phases.py](phases.py) | Phase registration, setup/storage mutation guards and admission checks |
+| [admission.py](admission.py) | Metadata-only storage signatures and prepared layout guards |
 | [plans.py](plans.py) | Compile requests, unbound template cache and cache records |
 | [communication.py](communication.py) | Capability negotiation, collective setup errors and graph certification |
 | [coalescing.py](coalescing.py) | Typed DP batch bindings and participant agreement |
@@ -15,6 +16,16 @@ The private phase/plan/communication method groups share the engine's existing
 state; they are not independent engines and do not import `TrainingEngine`.
 Cached templates must not retain per-step inputs. Those inputs are attached by
 [compilation/bindings.py](../compilation/bindings.py) after plan selection.
+
+Phase admission resolves layouts, precision and transfer slots once. Warm steps
+check adapter contracts and immutable storage descriptions without rebuilding
+them; optimizer scalar replacements such as learning rate revalidate structure
+and can reuse the same plan. Custom optimizers without an explicit structural
+cache declaration and custom adapter validation hooks remain dynamically checked.
+Retained-memory descriptions are bounded by `plan_cache_size` and keyed by phase
+and microbatch count. Public capacity descriptions are defensive copies. These
+caches contain metadata only; every step still participates in distributed
+selection and validates live versions, leases and execution ownership.
 
 The engine consumes state, policy, pipeline and compilation interfaces. It does
 not import inspection tools. Generic execution belongs to `runtime.Executor`.

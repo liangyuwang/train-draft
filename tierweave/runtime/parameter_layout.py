@@ -2,13 +2,20 @@
 
 Navigation: packed_view verifies existing storage; split_packed exposes logical
 views; allocate_layout_batch and copy_layout_tensors preserve packs in transit.
-No helper caches tensors or changes a parameter's optimizer identity.
+Recipes cache metadata; certified detached views are scoped to a lease or a
+persistent pool slot. Temporary slot views never outlive their lease, and no
+autograd leaves or parameter values are cached.
 """
 from __future__ import annotations
 
 from contextlib import nullcontext
+from collections import OrderedDict
 from typing import Any, Iterable, Mapping
+from weakref import ref
 
+from ..core.cache import VersionedDict
+from ..core.parameter_layout import ParameterLayoutIndex
+from .memory import AllocationRecipe
 from .profiling import profile_span
 
 
@@ -20,6 +27,19 @@ def packed_view(tensors: Mapping[str, Any], layout: Any, *, strict: bool = True)
     adapters must create one physical leaf and derive its logical views.
     """
     import torch
+
+    # Mapping revisions do not certify tensor storage. Only a live runtime
+    # owner promises that its current mapping cannot rebind/resize storage.
+    owner_ref = getattr(tensors, "_stable_storage_owner", None)
+    owner = None if owner_ref is None else owner_ref()
+    cacheable = (isinstance(tensors, VersionedDict) and owner is not None
+                 and not owner.released and owner.tensors is tensors)
+    if cacheable:
+        cache = getattr(tensors, "_packed_views", None)
+        if cache is not None and cache[0] == tensors.revision:
+            item = cache[1].get(layout.name)
+            if item is not None and item[0] is layout:
+                return item[1].detach()
 
     def fail(message: str):
         if strict:
@@ -45,11 +65,14 @@ def packed_view(tensors: Mapping[str, Any], layout: Any, *, strict: bool = True)
         return fail("physical extent exceeds storage")
     if (storage.data_ptr() + base * first.element_size()) % layout.alignment_bytes:
         return fail("physical base does not satisfy alignment")
-    stride, strides = 1, []
-    for dimension in reversed(layout.shape):
-        strides.append(stride)
-        stride *= dimension
-    return first.detach().as_strided(layout.shape, tuple(reversed(strides)), base)
+    result = first.detach().as_strided(layout.shape, layout.strides, base)
+    if cacheable:
+        cache = getattr(tensors, "_packed_views", None)
+        if cache is None or cache[0] != tensors.revision:
+            cache = (tensors.revision, {})
+            tensors._packed_views = cache
+        cache[1][layout.name] = (layout, result.detach())
+    return result
 
 
 def split_packed(tensor: Any, layout: Any) -> dict[str, Any]:
@@ -65,54 +88,97 @@ def split_packed(tensor: Any, layout: Any) -> dict[str, Any]:
 
 
 def complete_layouts(keys: Iterable[str], layouts: Iterable[Any]) -> tuple[Any, ...]:
+    if isinstance(layouts, ParameterLayoutIndex):
+        return layouts.complete(tuple(keys))
     available = set(keys)
-    return tuple(layout for layout in layouts if set(layout.keys).issubset(available))
+    if not available:
+        return ()
+    return tuple(layout for layout in layouts if layout.key_set.issubset(available))
+
+
+class LayoutTransferRecipe:
+    """Compiled physical fields and lossless logical views; owns no payload data."""
+
+    def __init__(self, templates: Mapping[str, Any], layouts: tuple[Any, ...], *, grouped: bool) -> None:
+        import torch
+        from ..core.parameter_layout import parameter_transfer_blocks
+
+        self.keys = tuple(templates)
+        self.layouts = layouts
+        members = {key: layout for layout in layouts for key in layout.keys}
+        physical = {}
+        if grouped:
+            descriptions = {key: (tensor.numel(), str(tensor.dtype).removeprefix("torch."))
+                            for key, tensor in templates.items()}
+            for key, count, dtype in parameter_transfer_blocks(descriptions, layouts):
+                if key is None:
+                    physical[object()] = torch.empty(count, device="meta", dtype=getattr(torch, dtype))
+                elif key in members:
+                    physical[key] = torch.empty(members[key].shape, device="meta", dtype=getattr(torch, dtype))
+                else:
+                    physical[key] = templates[key]
+        else:
+            for key, tensor in templates.items():
+                layout = members.get(key)
+                if layout is None:
+                    physical[key] = tensor
+                elif key == layout.first_key:
+                    physical[key] = torch.empty(layout.shape, device="meta", dtype=tensor.dtype)
+        self.allocation = AllocationRecipe.from_templates(physical)
+
+
+def prepare_layout_transfer(pool: Any, templates: Mapping[str, Any], layouts: Iterable[Any], *,
+                            group: str | None = None) -> LayoutTransferRecipe:
+    """Bounded pool-scoped metadata cache, independent of source tensor values."""
+    selected = complete_layouts(templates, layouts)
+    signature = (group is not None, tuple((key, tuple(tensor.shape), tensor.dtype)
+                                        for key, tensor in templates.items()), tuple(id(item) for item in selected))
+    with pool.lock:
+        cache = getattr(pool, "_layout_recipes", None)
+        if cache is None:
+            cache = pool._layout_recipes = OrderedDict()
+        recipe = cache.get(signature)
+        if recipe is None:
+            recipe = LayoutTransferRecipe(templates, selected, grouped=group is not None)
+            cache[signature] = recipe
+            if len(cache) > 256:
+                cache.popitem(last=False)
+        else:
+            cache.move_to_end(signature)
+        return recipe
 
 
 def allocate_layout_batch(pool: Any, templates: Mapping[str, Any], layouts: Iterable[Any], *,
-                          copy: bool = False, group: str | None = None) -> Any:
-    """Reserve one template per complete pack, then expose logical batch views."""
+                          copy: bool = False, group: str | None = None,
+                          recipe: LayoutTransferRecipe | None = None) -> Any:
+    """Reserve a fresh lease, reusing static geometry and persistent-slot views."""
     import torch
 
-    templates = dict(templates)
-    selected = complete_layouts(templates, layouts)
+    if recipe is None:
+        recipe = prepare_layout_transfer(pool, templates, layouts, group=group)
+    selected = recipe.layouts
     if not selected:
+        # Preserve the unmodified low-level allocator API for ordinary callers.
         return pool.allocate(templates, copy=copy, group=group)
     if copy and str(pool.device) == "cpu" and any(template.device.type != "cpu" for template in templates.values()):
         raise ValueError("CPU staging may only copy from a completed CPU tensor")
-    members = {key: layout for layout in selected for key in layout.keys}
-    physical = {}
-    if group is not None:
-        from ..core.parameter_layout import parameter_transfer_blocks
-
-        descriptions = {key: (template.numel(), str(template.dtype).removeprefix("torch."))
-                        for key, template in templates.items()}
-        for key, count, dtype in parameter_transfer_blocks(descriptions, selected):
-            if key is None:
-                # Padding occupies the same typed slot and admission budget as
-                # payloads, but is never exposed, copied, or treated as a parameter.
-                physical[object()] = torch.empty(count, device="meta", dtype=getattr(torch, dtype))
-            elif key in members:
-                physical[key] = torch.empty(members[key].shape, device="meta", dtype=getattr(torch, dtype))
-            else:
-                physical[key] = templates[key]
-    else:
-        # Unpooled templates own separate allocations and have no preceding
-        # typed-slot offset to align against.
-        for key, template in templates.items():
-            layout = members.get(key)
-            if layout is None:
-                physical[key] = template
-            elif key == layout.keys[0]:
-                physical[key] = torch.empty(layout.shape, device="meta", dtype=template.dtype)
-    batch = pool.allocate(physical, group=group)
+    batch = pool.allocate_recipe(recipe.allocation, group=group)
     try:
-        logical = dict(batch.tensors)
-        for layout in selected:
-            logical.update(split_packed(batch.tensors[layout.keys[0]], layout))
-        batch.tensors = {key: logical[key] for key in templates}
-        for layout in selected:
-            packed_view(batch.tensors, layout)  # Fail before any transfer if alignment is unsupported.
+        def make_views():
+            logical, canonical = dict(batch.tensors), {}
+            for layout in selected:
+                value = batch.tensors[layout.first_key]
+                if value.data_ptr() % layout.alignment_bytes:
+                    raise ValueError(f"Parameter layout {layout.name}: physical base does not satisfy alignment")
+                logical.update(split_packed(value, layout))
+                canonical[layout.name] = (layout, value.detach())
+            return {key: logical[key] for key in recipe.keys}, canonical
+
+        logical, canonical = pool.cached_views(batch, recipe, make_views)
+        batch.tensors = VersionedDict(logical)
+        batch.tensors._stable_storage_owner = ref(batch)
+        batch.tensors._packed_views = (batch.tensors.revision, canonical)
+        batch.canonical_views = {name: value for name, (_, value) in canonical.items()}
         if copy:
             span = (profile_span("staging.copy", "cpu_copy", bytes=batch.nbytes, group=group or "dynamic")
                     if str(pool.device) == "cpu" else nullcontext())
@@ -141,4 +207,5 @@ def copy_layout_tensors(targets: Mapping[str, Any], sources: Mapping[str, Any], 
             targets[key].copy_(source, non_blocking=non_blocking)
 
 
-__all__ = ("packed_view", "split_packed", "complete_layouts", "allocate_layout_batch", "copy_layout_tensors")
+__all__ = ("packed_view", "split_packed", "complete_layouts", "LayoutTransferRecipe",
+           "prepare_layout_transfer", "allocate_layout_batch", "copy_layout_tensors")

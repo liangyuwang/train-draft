@@ -41,12 +41,14 @@ from typing import Any
 
 from ...config import GPTConfig
 from .....core.parameter_layout import declare_parameter_layout
+from .....core.module_effects import declare_forward_rng
 from .....core.communication import GroupSpec
 from ..contracts import ComponentCommunication
 from ..precision_recipes import _channel, _matching_contracts
 from ..registry import register_component
 from ..utils import (
     _check_te_precision, _check_te_qkv, _check_te_tensor, _load_transformer_engine, _validate_process_group,
+    _parameter_check_values,
 )
 
 
@@ -92,7 +94,8 @@ def _attention(config: GPTConfig, *, sdpa: bool) -> Any:
     parameter_layout_kind="direct", parameter_layout_recipe="attention.qkv_projection.direct.v1",
 )
 def sdpa_attention(config: GPTConfig) -> Any:
-    return declare_parameter_layout(_attention(config, sdpa=True), "attention.qkv_projection.direct.v1")
+    module = declare_parameter_layout(_attention(config, sdpa=True), "attention.qkv_projection.direct.v1")
+    return declare_forward_rng(module, config.dropout != 0)
 
 
 @register_component(
@@ -111,7 +114,8 @@ def sdpa_attention(config: GPTConfig) -> Any:
 )
 def eager_attention(config: GPTConfig) -> Any:
     """Explicit causal attention with the same parameter schema as SDPA."""
-    return declare_parameter_layout(_attention(config, sdpa=False), "attention.qkv_projection.direct.v1")
+    module = declare_parameter_layout(_attention(config, sdpa=False), "attention.qkv_projection.direct.v1")
+    return declare_forward_rng(module, config.dropout != 0)
 
 
 def _check_flash_attention_input(name: str, hidden: Any, module: Any, config: GPTConfig) -> None:
@@ -120,7 +124,7 @@ def _check_flash_attention_input(name: str, hidden: Any, module: Any, config: GP
 
     if not isinstance(hidden, torch.Tensor):
         raise TypeError(f"{name} attention expects a Tensor")
-    if any(isinstance(value, DTensor) for value in (hidden, *module.parameters())):
+    if any(isinstance(value, DTensor) for value in (hidden, *_parameter_check_values(module))):
         raise TypeError(f"{name} attention requires local tensors; DTensor communication needs an explicit adapter")
     if (hidden.ndim != 3 or hidden.shape[-1] != config.hidden_size
             or min(hidden.shape[:2]) < 1 or not hidden.is_floating_point()

@@ -64,7 +64,11 @@ class _PrecisionMetadata:
     @property
     def signature(self) -> tuple[Any, ...]:
         """Deterministic immutable values suitable for a plan/cache identity."""
-        return _freeze(self.to_dict())
+        cached = getattr(self, "_signature_cache", None)
+        if cached is None:
+            cached = _freeze(self.to_dict())
+            object.__setattr__(self, "_signature_cache", cached)
+        return cached
 
 
 @dataclass(frozen=True)

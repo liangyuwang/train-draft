@@ -119,10 +119,17 @@ class OptimizerPlan:
         object.__setattr__(self, "states", states)
         object.__setattr__(self, "phases", phases)
         object.__setattr__(self, "parameter_shape", shape)
+        object.__setattr__(self, "_state_names", tuple(state.name for state in states))
+        object.__setattr__(self, "state_name_set", frozenset(state.name for state in states))
+        object.__setattr__(self, "_signature", (self.algorithm, self.recipe,
+            tuple((state.name, state.shape, state.dtype) for state in states),
+            tuple((phase.name, phase.kind, phase.input_dtype, phase.output_dtype,
+                   phase.supported_devices, phase.reads_state, phase.writes_state) for phase in phases),
+            boundary, self.workspace_bytes, shape))
 
     @property
     def state_names(self) -> tuple[str, ...]:
-        return tuple(state.name for state in self.states)
+        return self._state_names
 
     @property
     def has_cpu_transform(self) -> bool:
@@ -139,11 +146,7 @@ class OptimizerPlan:
 
     @property
     def signature(self) -> tuple[Any, ...]:
-        return (self.algorithm, self.recipe,
-                tuple((state.name, state.shape, state.dtype) for state in self.states),
-                tuple((phase.name, phase.kind, phase.input_dtype, phase.output_dtype,
-                       phase.supported_devices, phase.reads_state, phase.writes_state) for phase in self.phases),
-                self.cpu_offload_boundary, self.workspace_bytes, self.parameter_shape)
+        return self._signature
 
     def validate_execution(self, device_type: str, *, cpu_offload: bool = False) -> None:
         if not isinstance(cpu_offload, bool):

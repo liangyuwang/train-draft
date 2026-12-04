@@ -61,6 +61,11 @@ class _DeepEPFunctionalBlock(_ParallelFunctionalBlock):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._buffers = _buffers(self.module)
+        children = dict(self._schema.nodes)
+        self._buffer_owners = tuple((children[path], buffer, runtime) for path, buffer, runtime in self._buffers)
+        unique = {id(buffer): (buffer, runtime) for _, buffer, runtime in self._buffers}
+        self._unique_buffers = tuple(pair[0] for pair in unique.values())
+        self._unique_runtimes = tuple(pair[1] for pair in unique.values())
         self._device = None
         if self._buffers:
             import torch
@@ -72,18 +77,16 @@ class _DeepEPFunctionalBlock(_ParallelFunctionalBlock):
 
     def _prepare_completion(self, context: TaskContext, phase: str) -> _DeepEPCompletion:
         self._validate_context(context, phase)
-        bindings = _buffers(self.module)
-        if (len(bindings) != len(self._buffers) or any(
-            path != bound_path or buffer is not bound_buffer or runtime is not bound_runtime
-            for (path, buffer, runtime), (bound_path, bound_buffer, bound_runtime)
-            in zip(bindings, self._buffers)
-        )):
+        if any(getattr(child, "parallel_buffer", None) is not buffer
+               or getattr(buffer, "runtime", None) is not runtime
+               or getattr(buffer, "group", None) is not self._process_group
+               or not callable(getattr(buffer, "dispatch", None))
+               or not callable(getattr(buffer, "combine", None))
+               for child, buffer, runtime in self._buffer_owners):
             raise RuntimeError("DeepEP buffers changed after invocation construction")
-        if bindings and getattr(context.backend, "device", None) != self._device:
+        if self._buffers and getattr(context.backend, "device", None) != self._device:
             raise ValueError("DeepEP buffer must use the bound CUDA task backend device")
-        unique = {id(buffer): (buffer, runtime) for _, buffer, runtime in bindings}
-        completion = _DeepEPCompletion(tuple(pair[0] for pair in unique.values()),
-                                       tuple(pair[1] for pair in unique.values()))
+        completion = _DeepEPCompletion(self._unique_buffers, self._unique_runtimes)
         context.retain(completion)
         return completion
 

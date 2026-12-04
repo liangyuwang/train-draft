@@ -1,0 +1,64 @@
+# Documentation
+
+Choose the task below, then follow the relevant package source map. Package
+READMEs locate code; feature documents explain its contracts; the
+[development guide](development/README.md) defines development standards.
+
+## Starting points
+
+| Need | Read |
+| --- | --- |
+| Understand execution, ownership and data flow | [Architecture](architecture.md) |
+| Locate a layer or check allowed dependencies | [Package structure](package_structure.md) |
+| Change code, add a cache or validate a fast path | [Development guide](development/README.md) |
+| Find model/component implementation files | [Modeling source map](../tierweave/modeling/README.md) |
+| Find executor, memory and communication files | [Runtime source map](../tierweave/runtime/README.md) |
+| Find training lifecycle, state, planner and adapter files | [Training source map](../tierweave/training/README.md) |
+| Run an example in an existing environment | [Examples guide](../examples/README.md) |
+
+## Models and backend integration
+
+| Topic | Contract or guide |
+| --- | --- |
+| GPT composition and component replacement | [Reference GPT](gpt.md) |
+| Kernel catalogue, dependencies, modes and capability declarations | [Component backends](component_backends.md) |
+| Logical parameters, physical packing and gradient interpretation | [Parameter layouts](parameter_layouts.md) |
+| Storage, computation and communication precision | [Precision](precision.md) |
+| Expert/context parallel computation and backend adapters | [Module parallelism](module_parallelism.md) |
+| Fused operation launch, completion and resource obligations | [Fused operations](fused_operations.md) |
+
+## Training, placement and memory
+
+| Topic | Contract or guide |
+| --- | --- |
+| Complete training step and integration boundaries | [Integrated training](integrated_training.md) |
+| Phase admission and reusable execution templates | [Scheduling](scheduling.md) |
+| Recompute, retain and saved-state budgets | [Activation policy](activation_policy.md) |
+| Gradient, master and optimizer-state placement | [CPU offload](cpu_offload.md) |
+| Whole-parameter buckets and arena allocation | [Bucket layout](bucket_layout.md) |
+| Configurable ZeRO-1 ownership groups | [Optimizer sharding](optimizer_sharding.md) |
+| Optimizer algorithms and extension contracts | [Optimizers](optimizers.md) |
+| Profile-based partitioning and placement | [Planning](planning.md) |
+| Ordinary/virtual pipeline composition and transfers | [Pipeline](pipeline.md) |
+| Module participants, replicas and pipeline paths | [Parallel contracts](parallel_contracts.md) |
+| CPU sharing domains, physical resources and transfer paths | [Resource topology](resource_topology.md) |
+
+## Communication, inspection and validation
+
+| Topic | Contract or guide |
+| --- | --- |
+| Independent queues and negotiated fallback | [Communication concurrency](communication_concurrency.md) |
+| Planned collective batching and completion boundaries | [Collective coalescing](collective_coalescing.md) |
+| Configuration registry, declared capabilities and plan previews | [Public interfaces](public_interfaces.md) |
+| CPU intervals, transfer-lane timing and traces | [Runtime profiling](runtime_profiling.md) |
+| Executed checks, numerical coverage and performance limits | [Validation record](validation.md) |
+
+Capability declarations describe supported contracts; validation records describe
+observed evidence for a specific environment. Keep the distinction when selecting
+an optional backend or interpreting a performance result.
+
+## Future designs
+
+[Inference and KV-cache ownership](inference_design.md) records the planned reuse
+of modeling, request lifecycle and cache storage boundaries. It is a design
+agreement; no inference engine is implemented by that document.

@@ -12,6 +12,10 @@ class AdamWOptimizer(Optimizer):
     kind = "adamw"
     recipe = "tierweave.adamw.v1"
 
+    def plan_cache_key(self, config: OptimizerConfig) -> Any:
+        # Subclasses must explicitly declare their own mutable/config inputs.
+        return () if type(self) is AdamWOptimizer else None
+
     def state_specs(self, shape: tuple[int, ...], config: OptimizerConfig) -> tuple[OptimizerStateSpec, ...]:
         return tuple(OptimizerStateSpec(name, shape) for name in ("first_moment", "second_moment"))
 

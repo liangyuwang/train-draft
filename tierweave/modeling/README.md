@@ -1,0 +1,93 @@
+# Modeling
+
+This package owns model computation, component factories and their mathematical
+contracts. The reference GPT is composed from replaceable Component, Block and
+Model factories. Training adapts those modules from outside this package.
+
+Start with the source map below, then read the relevant family's opening index
+and locate its factory symbol. Detailed configuration, backend requirements and
+examples live in the linked guides; this page is the navigation entry point.
+
+## Source map
+
+| Source | Responsibility |
+| --- | --- |
+| [gpt/config.py](gpt/config.py) | Architecture settings and component selections |
+| [gpt/composition.py](gpt/composition.py) | `GPTBuilder`, fresh factory construction and scoped overrides |
+| [gpt/model.py](gpt/model.py) | Default residual blocks, model composition and explicit execution boundaries |
+| [components/__init__.py](gpt/components/__init__.py) | Component exports and functional package index |
+| [components/registry.py](gpt/components/registry.py) | Registration, selection, capability queries and explicit contract binding |
+| [components/contracts.py](gpt/components/contracts.py) | Correlated mode, precision and communication requirements |
+| [components/precision_recipes.py](gpt/components/precision_recipes.py) | Shared declarations selected explicitly by factories |
+| [components/utils.py](gpt/components/utils.py) | Shared backend loading and input/group validation helpers |
+| [attention/softmax.py](gpt/components/attention/softmax.py) | Causal softmax attention, including local and CP implementations |
+| [attention/gated_delta.py](gpt/components/attention/gated_delta.py) | Gated DeltaNet reference recurrence and optional FLA implementation |
+| [ffn/dense.py](gpt/components/ffn/dense.py) | Dense feed-forward computation with configurable activation/gating |
+| [ffn/moe.py](gpt/components/ffn/moe.py) | Routed expert computation and its local/distributed implementations |
+| [norm/rms.py](gpt/components/norm/rms.py) | RMS normalization implementations |
+| [embedding/learned.py](gpt/components/embedding/learned.py) | Token and learned absolute-position embeddings |
+| [head/linear.py](gpt/components/head/linear.py) | Untied vocabulary projection |
+
+Directories divide components by function. Each implementation file groups one
+configurable mathematical family, with its reference and backend variants.
+Head configuration, activation choices and backend names do not require extra
+directory levels. Dense MLP and MoE share `ffn/` and retain the public `mlp`
+selection slot. Softmax attention and Gated DeltaNet are separate families.
+
+Equivalence requires matching configuration, parameters, routing semantics and
+logical input/output layout mappings. Floating-point arithmetic and reduction
+order can differ between implementations. Automatic precision alignment is
+future work; sharing a file does not establish bitwise equality.
+
+## Find the relevant guide
+
+| Task | Start here |
+| --- | --- |
+| Construct GPT or replace Component, Block and Model factories | [GPT composition](../../docs/gpt.md) |
+| Select a backend or inspect its dependencies and supported combinations | [Component backends](../../docs/component_backends.md) |
+| Declare direct/packed parameters and connect backend weight views | [Parameter layouts](../../docs/parameter_layouts.md) |
+| Bind compute/communication recipes to training precision policies | [Precision contracts](../../docs/precision.md) |
+| Integrate EP/CP modules with explicit input shards and groups | [Module parallelism](../../docs/module_parallelism.md) |
+| Integrate kernel communication and full completion semantics | [Fused operations](../../docs/fused_operations.md) |
+| Understand planned inference/cache ownership | [Inference design](../../docs/inference_design.md) |
+| Change package boundaries or implement a new component | [Development standards](../../docs/development/README.md) |
+
+## Optional backends and evidence
+
+Optional libraries remain external dependencies; the repository contains their
+integration code and requirements. Selecting a factory loads its dependencies.
+There is no automatic installation or silent backend substitution.
+
+Factory registration is the capability source: modes, valid input/output and
+compute precision combinations, communication groups, parameter schemas,
+default layout recipes and backend constraints. Concrete modules declare their
+actual parameter layouts. Use `list_components` or
+`python -m examples.list_components` to inspect it without loading kernels.
+Keep the component package maps and each family file's index current when
+adding implementations; the full backend catalogue belongs in its guide.
+
+Capabilities describe support under declared conditions. They do not prove that
+a dependency is installed, a target GPU works or a performance claim was
+measured. Runtime checks and the [validation record](../../docs/validation.md)
+provide separate evidence. Contract selection does not cast weights or enable
+automatic precision alignment.
+
+## Ownership and integration
+
+Modeling may depend on shared `core` contracts. Runtime storage, allocation and
+execution mechanisms stay in `runtime`; training schedules, state and completion
+adapters stay in [training](../training/README.md). Modeling imports neither
+layer. Importing this package also leaves PyTorch and optional kernels unloaded.
+
+Backend details stay with that backend; shared declarations and guards belong in their
+common owning layer, following the development standards above.
+
+Communicating components receive explicit existing groups and input layouts.
+Their [training adapters](../training/adapters/README.md) translate declarations
+into invocation protocols and completion requirements. Group creation and model
+input sharding remain explicit caller responsibilities.
+
+Component `prefill`/`decode` tags describe supported calculations. The repository
+does not yet implement an inference engine or KV cache execution. Future cache
+computation belongs in modeling, with request scheduling and physical storage
+assigned to their respective owning layers in the inference design guide.
