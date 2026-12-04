@@ -14,7 +14,7 @@ This package owns training state over the runtime weight store. Start with
 | [optimizer_updates.py](optimizer_updates.py) | Optimizer staging, candidate computation and accepted commits |
 | [optimizer_tasks.py](optimizer_tasks.py) | Complete matrix-batch state, tentative results and canonical TP master updates |
 | [publication.py](publication.py) | Weight publication, version transitions and retirement |
-| [snapshots.py](snapshots.py) | Existing drained snapshots, restore validation and fingerprints |
+| [snapshots.py](snapshots.py) | Drained snapshots, public nonmutating validation, same-layout restore and fingerprints |
 
 The private gradient/update/publication/snapshot method groups operate on one
 store, entry mapping and lock. Preserve the version and lease checks when
@@ -25,6 +25,10 @@ State does not depend on the engine or a checkpoint persistence subsystem.
 `state_dict()` and `load_state_dict()` require drained execution and matching
 ownership topology. Public `ParameterStore` and `ParameterSpec` imports remain
 available from both `tierweave.training` and `tierweave.training.state`.
+`validate_state_dict(..., collective=False)` checks locally without writes or
+communication; an external coordinator can call with `collective=True` after
+all ranks pass local validation. Durable publication and application/RNG state
+coordination live in [checkpointing](../checkpointing/README.md).
 
 Distributed optimizer plans keep complete state in `optimizer_unit_states`,
 separate from local master shards. Their v3 snapshots include task topology,

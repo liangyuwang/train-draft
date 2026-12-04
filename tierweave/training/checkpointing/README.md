@@ -1,0 +1,61 @@
+# Training checkpoints
+
+This package adapts named training states to PyTorch Distributed Checkpoint
+(DCP). DCP owns distributed tensor I/O and its storage format; TierWeave owns
+state semantics, coordinated validation and complete-checkpoint publication.
+The implementation captures independent CPU snapshots at drained step boundaries,
+then persists them synchronously or through DCP's asynchronous save API. It uses a
+shared filesystem and restores the same physical layout on the same world size.
+It uses the existing PyTorch 2.5+
+dependency without vendoring another library.
+
+| File | Responsibility |
+| --- | --- |
+| [contracts.py](contracts.py) | Logical/layout descriptors, provider protocol, metadata and state-tree validation |
+| [manager.py](manager.py) | Provider admission, tensor staging budget, distributed validation, async lifecycle and publication ordering |
+| [lifecycle.py](lifecycle.py) | CheckpointSave completion handle and staging/backpressure measurements |
+| [dcp_backend.py](dcp_backend.py) | Public sync/async DCP API adapter, rank-local namespaces, owned-snapshot staging and isolated restore staging |
+| [filesystem.py](filesystem.py) | Small manifest/latest publication and DCP file integrity records |
+| [store.py](store.py) | ParameterStore adapter and logical parameter/optimizer identity mapped to current placement |
+| [states.py](states.py) | MappingState, explicit StatefulState adapters and selected RNG streams |
+
+Start with [the checkpointing guide](../../../docs/checkpointing.md) for usage,
+format guarantees and limitations.
+
+`ParameterStore` retains ownership of tensors, versions and layout validation.
+Checkpointing calls its public snapshot/validation/restore APIs; state does not
+import this package. Applications own data cursors, scheduler policies, model
+compatibility and save cadence. Rebuild the engine after restoring its store.
+
+Logical descriptions name parameters and optimizer units. Physical descriptions
+map those identities to shard regions, store keys, owners, task hosts, device
+types, packs and buffers. Undeclared parameter identity is explicitly local.
+The DCP adapter keeps each rank's state in a separate namespace, with tensor
+values stored as native DCP tensors. Container structure is separate, preserving
+tuples, lists and empty mappings without hiding tensor values in a single blob.
+This stage does not translate TierWeave's TP/task metadata into a global DCP
+sharding plan; resharding, replica deduplication and rank-independent loading
+remain future work.
+
+Loading uses independent CPU staging allocated from saved DCP metadata. Only
+after local and distributed semantic checks pass does the store apply state.
+DCP never receives live training tensors as restore destinations.
+
+All ranks must invoke the same provider registry and operation in the same order
+through a world-sized Gloo control group. `async_save` keeps snapshot capture and
+validation on the training thread, then uses a private Gloo group for background
+persistence, checksums and publication. One save may be in flight; the next
+save/load waits before allocating another snapshot. `wait()` observes completion
+and errors. `close()` or context exit joins the save and releases async resources
+before the application destroys its process groups.
+
+An optional `max_staging_bytes` budget checks provider estimates before copying
+and checks the actual tensor payload afterward. It limits per-rank exported
+tensor bytes, not total RSS, Python metadata or DCP/provider temporary buffers.
+`StatefulState` needs a `snapshot_bytes` callback to participate in budgeted saves.
+CPU snapshot copies and device-to-host staging still pause training; asynchronous
+persistence can overlap later steps but shares bandwidth with training.
+
+Node-failure restart, object-storage publication and mid-step snapshots are not
+provided. See the
+[validation record](../../../docs/validation.md) for measured coverage.

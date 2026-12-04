@@ -2,9 +2,13 @@
 
 Engine owns execution; state owns tensors; planning selects layouts; compilation
 builds tasks; pipeline defines schedules; policy resolves options; inspection
-previews plans; optimizers define updates; adapters bind model implementations.
+previews plans; optimizers define updates; adapters bind model implementations;
+checkpointing publishes and restores named states across the training world.
 Internal imports use the owning leaf module, not this aggregate API.
 """
+
+from .checkpointing import (CheckpointManager, CheckpointSave, CheckpointError, CheckpointInfo, CheckpointState,
+                            StateDescriptor, MappingState, RNGState, StatefulState, ParameterStoreState)
 
 from .adapters.contracts import Block, BlockCommunication, BlockPlan, ForwardState, GradientSink, Invocation
 from .state.ownership import OptimizerOwnership, ParameterPlacement
@@ -44,6 +48,8 @@ from .inspection.preview import InvocationDescription, ParameterDescription, Ran
 from .inspection.configuration import CandidateValidation, InvalidCandidateError, preview_training_candidate, validate_training_candidate
 
 __all__ = [
+    "CheckpointManager", "CheckpointSave", "CheckpointError", "CheckpointInfo", "CheckpointState", "StateDescriptor",
+    "MappingState", "RNGState", "StatefulState", "ParameterStoreState",
     "Block",
     "BlockCommunication",
     "BlockPlan",

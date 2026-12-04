@@ -1,5 +1,32 @@
 # Validation boundaries
 
+## Framework checkpointing (2026-12-04)
+
+The framework-only commit snapshot ran **1,549 tests with 23 skips and no
+failures** in 69.425 seconds using Python 3.11/PyTorch 2.5.1 CPU. It includes
+71 new checkpoint tests. Static validation checked 348 Python files and
+153 project modules with zero errors; the staged diff check passed. Skips
+cover unavailable CUDA/NCCL and optional kernels. This snapshot excludes the
+pending model recipes and examples/tutorials reorganization.
+
+Checkpoint tests exercise public PyTorch DCP synchronous and asynchronous saves,
+native tensor payloads, independent restore staging, logical/layout contracts,
+provider and store validation before mutation, RNG restoration and same-layout
+DP/TP/HSDP optimizer state. Real two- and four-process Gloo tests verify that
+background saves use an isolated group while training collectives and parameter
+updates continue, and that recovery returns the frozen checkpoint state.
+
+Async tests cover one in-flight snapshot, backpressure before the next capture,
+preallocation staging budgets, underreported estimates, immutable CPU copies,
+snapshot release, interrupted waits, publication submission fallback, coordinated
+write/checksum/publication failures and retention of the previous complete latest
+checkpoint. The manager joins persistence before releasing its resources.
+
+Snapshot capture and device-to-host staging remain synchronous. These CPU tests
+do not establish CUDA transfer overlap, NVIDIA GPU throughput, multi-node or
+thousand-rank scalability. Cross-layout resharding, node-failure recovery and
+object-store publication are outside this first implementation.
+
 ## Runtime optimizer hyperparameters (2026-12-04)
 
 `RuntimeOptimizerConfig` separates static task declarations from per-step scalar

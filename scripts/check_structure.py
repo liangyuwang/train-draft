@@ -34,6 +34,7 @@ LAYERS = {
 # DAG (e.g. state uses policy contracts; policy resolves state metadata).
 # Concrete module cycles are still rejected independently below.
 TRAINING_DEPENDENCIES = {
+    "checkpointing": frozenset({"state", "optimizers"}),
     "optimizers": frozenset(),
     "adapters": frozenset({"optimizers", "policy"}),
     "state": frozenset({"optimizers", "policy"}),

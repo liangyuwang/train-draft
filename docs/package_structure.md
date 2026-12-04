@@ -78,6 +78,7 @@ tierweave/
     contracts.py           Compatibility exports for configuration and step records
     engine/                Lifecycle, phase guards, template cache and distributed agreement
     state/                 Parameter storage, ownership/layout, gradients and publication
+    checkpointing/         Logical/layout state contracts, PyTorch DCP adapter and coordinated resume
     planning/              Placement, bucket/arena planning and profile-based costs
     compilation/           Block/update lowering, joint communication and step graph assembly
     pipeline/              Ordinary/VPP builders, schedule contracts and 1F1B policies
@@ -139,6 +140,7 @@ allowed; the table lists the other training features each may import.
 | `optimizers` | None |
 | `adapters` | `optimizers`, `policy` |
 | `state` | `optimizers`, `policy` |
+| `checkpointing` | `state`, `optimizers` |
 | `pipeline` | `state` |
 | `planning` | `optimizers`, `pipeline`, `state` |
 | `policy` | `adapters`, `optimizers`, `state` |
