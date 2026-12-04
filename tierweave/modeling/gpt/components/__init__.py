@@ -11,6 +11,7 @@ Source map (functional package -> math family -> implementation):
     contracts.py  Valid mode/precision combinations and logical group requirements.
     precision_recipes.py  Shared declarations used explicitly by family factories.
     utils.py      Shared backend loading and input/group validation helpers.
+    parallel_linear.py  Official PyTorch TP projections over local parameter storage.
 
 Locate an indexed symbol with ``rg -n '^def <factory>' <file>``. Each factory's
 register_component declaration is the detailed capability source; query it
@@ -32,6 +33,7 @@ from .registry import (
 from .contracts import ComponentContract, ComponentCommunication, BoundComponentContract
 from .attention import (
     build_context_parallel_attention, build_transformer_engine_attention, build_tensor_parallel_attention, eager_attention,
+    build_torch_tensor_parallel_attention,
     flash_attention, flash_attention4, sdpa_attention,
     gated_delta_attention, fla_gated_delta_attention,
 )
@@ -51,6 +53,7 @@ __all__ = ("ComponentFactory", "COMPONENT_MODES", "ComponentInfo", "register_com
            "sdpa_attention", "eager_attention", "flash_attention", "flash_attention4", "gelu_mlp", "swiglu_mlp",
            "liger_swiglu_mlp", "rms_norm", "torch_rms_norm",
            "liger_rms_norm", "linear_head", "build_context_parallel_attention", "build_tensor_parallel_attention",
+           "build_torch_tensor_parallel_attention",
            "build_expert_parallel_moe", "build_scattermoe", "build_transformer_engine_attention",
            "build_sonicmoe", "build_deep_ep_deepgemm_moe", "build_flash_comm_moe",
            "gated_delta_attention", "fla_gated_delta_attention")

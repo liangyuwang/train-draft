@@ -179,7 +179,7 @@ class UpdateGraphBuilder:
         planned_tasks = getattr(layout, "optimizer_plan", None)
         self.optimizer_plan = planned_tasks if update_parameters else None
         self.managed_keys = frozenset(() if planned_tasks is None else planned_tasks.tasks_by_key)
-        if self.optimizer_plan is not None and communicator is None:
+        if self.optimizer_plan is not None and self.optimizer_plan.groups and communicator is None:
             raise ValueError("Distributed optimizer tasks require a communicator")
         task_schedule = collective_schedule(self.optimizer_plan, self.settings.optimizer_window)
         self.host_statistics = any(bucket.gradient_residency == "cpu" for bucket in (

@@ -12,10 +12,10 @@ from .components import (
 )
 from .composition import BlockFactory, ExecutionPart, GPTBuilder, ModelFactory
 from .model import build_gpt, build_sequential_gpt, build_transformer_block
-from .components.attention import build_tensor_parallel_attention
+from .components.attention import build_tensor_parallel_attention, build_torch_tensor_parallel_attention
 
 __all__ = ("GPTConfig", "GPTComponents", "ComponentFactory", "register_component", "use_components", "build_gpt",
-           "build_tensor_parallel_attention",
+           "build_tensor_parallel_attention", "build_torch_tensor_parallel_attention",
            "ComponentContract", "ComponentCommunication", "BoundComponentContract",
            "bind_component_contract", "get_component_binding",
            "GPTBuilder", "BlockFactory", "ModelFactory", "ExecutionPart", "build_transformer_block", "build_sequential_gpt",

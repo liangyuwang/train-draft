@@ -108,6 +108,10 @@ alone does not reconstruct TP matrices or introduce reduce-scatter/all-gather.
 Combine it with an explicit [complete-unit optimizer plan](optimizers.md#tp-task-execution)
 for TP: local masters keep their DP owners, while each full optimizer-state copy
 resides on its planned compute host. A complete task's state must fit on that host.
+With an explicit independent-unit layout, complete local matrix batches remain
+on each subgroup's actual owner and need no optimizer TP exchange. Replicated-state
+checks compare matching canonical head regions across HSDP copies; different TP
+head regions are independent state. See [per-head Muon](optimizers.md#independent-matrix-units-and-per-head-muon).
 Buckets can exceed the soft byte target to preserve their registered unit.
 
 ## Memory, CPU sharing and setup

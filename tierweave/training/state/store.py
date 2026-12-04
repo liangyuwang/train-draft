@@ -452,7 +452,7 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerTasks, _Pu
                             copies = {}
                             for task in optimizer_plan.tasks:
                                 states = packets[task.host_rank][1][task.id]
-                                previous = copies.setdefault(task.unit_key, states)
+                                previous = copies.setdefault(task.replica_key, states)
                                 if previous != states:
                                     raise ValueError(f"Initialized optimizer task replicas disagree for {task.unit_key}")
                     except BaseException:

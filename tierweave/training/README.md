@@ -23,7 +23,7 @@ parallelism and other feature contracts.
 | Change algorithm behavior on selected steps | [step behavior](../../docs/step_behavior.md) | `StepBehavior`, `StepField`, `register_phase`, `controls` |
 | Inspect a configuration without executing tensors | [inspection](inspection/README.md) | `compile_training_preview` |
 | Add optimizer state or numerical update rules | [optimizers](optimizers/README.md) | `Optimizer`, `register_optimizer` |
-| Reconstruct TP matrices for optimizer updates | [complete-unit tasks](../../docs/optimizers.md#tp-task-execution) | `collect_optimizer_parameter_shards`, `plan_bucket_layout` |
+| Plan whole or independent matrix updates across TP | [optimizer units](../../docs/optimizers.md#independent-matrix-units-and-per-head-muon) | `OptimizerUnitLayout`, `collect_optimizer_parameter_shards`, `plan_bucket_layout` |
 | Bind a model or external kernel to training contracts | [adapters](adapters/README.md) | `Invocation`, `FunctionalBlock` |
 | Declare every component's parameter layout and arrange packed weights/gradients | [physical parameter layouts](../../docs/parameter_layouts.md) | `ParameterLayoutContract`, `ParameterPack`, `collect_parameter_layouts` |
 

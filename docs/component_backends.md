@@ -21,7 +21,7 @@ reference and optional backend implementations in one file:
 
 | Functional directory | Mathematical family and source | Implementations |
 | --- | --- | --- |
-| `attention/` | [softmax attention](../tierweave/modeling/gpt/components/attention/softmax.py) | SDPA, eager, FlashAttention-2/4, native CP, TP with default SP and TE CP |
+| `attention/` | [softmax attention](../tierweave/modeling/gpt/components/attention/softmax.py) | SDPA, eager, FlashAttention-2/4, native CP, native or PyTorch DTensor TP/SP and TE CP |
 | `attention/` | [Gated DeltaNet](../tierweave/modeling/gpt/components/attention/gated_delta.py) | PyTorch reference and FLA chunk recurrence |
 | `ffn/` | [dense feed-forward](../tierweave/modeling/gpt/components/ffn/dense.py) | GELU, SwiGLU and Liger SwiGLU |
 | `ffn/` | [mixture of experts](../tierweave/modeling/gpt/components/ffn/moe.py) | Native EP, ScatterMoE, SonicMoE, DeepEP + DeepGEMM and FlashComm |
@@ -105,7 +105,7 @@ environment. See [validation](validation.md) for separate execution evidence.
 
 ## Precision and communication contracts
 
-The 21 builtins declare 69 canonical combinations. Each `ComponentContract`
+Each builtin declares canonical combinations through `ComponentContract`. A record
 describes one correlated choice, with the fields below. Records can cover more
 than one mode when their calculation and precision are identical.
 [`components/contracts.py`](../tierweave/modeling/gpt/components/contracts.py)
@@ -163,6 +163,7 @@ No tensor value, native handle or dynamic quantization scale is serialized.
 | Implementation | Logical slot | Adapter | Process-group backends |
 | --- | --- | --- | --- |
 | `context_parallel` | `cp` | `native` | Gloo, NCCL |
+| `tensor_parallel`, `torch_tensor_parallel` | `tp` | `native` | Gloo, NCCL |
 | `expert_parallel` | `ep` | `native` | Gloo, NCCL |
 | `te_context_parallel` | `cp` | `transformer_engine` | NCCL |
 | `deep_ep_deepgemm` | `ep` | `deep_ep` | NCCL |
@@ -174,7 +175,7 @@ it to the caller's actual `GroupSpec`; the module separately retains its native
 `process_group` handle. Existing adapters validate that live binding and own
 communication completion. These declarations never create groups or buffers.
 Parameter-replica reductions remain caller-declared and are separate from the
-component's internal CP/EP traffic.
+component's internal TP/CP/EP traffic.
 
 `contracts=None` for a custom registration means its precision and communication
 are unknown, including whether it is local. It is different from a known
@@ -238,7 +239,7 @@ The catalogue contains:
 | Slot | Names | Modes |
 | --- | --- | --- |
 | Embedding | `learned` | training, prefill |
-| Attention | `sdpa`, `eager`, `flash_attn`, `flash_attn4`, `context_parallel` | training, prefill |
+| Attention | `sdpa`, `eager`, `flash_attn`, `flash_attn4`, `context_parallel`, `tensor_parallel`, `torch_tensor_parallel` | training, prefill |
 | TE CP Attention | `te_context_parallel` | training |
 | Gated DeltaNet | `gated_delta`, `fla_gated_delta` | training, prefill |
 | Dense FFN (`mlp` slot) | `gelu`, `swiglu`, `liger_swiglu` | training, prefill, decode |
@@ -252,6 +253,44 @@ Bind them with `partial` as in [module parallelism](module_parallelism.md).
 `te_context_parallel` uses the same pair and requires the TE training adapter.
 Catalogue membership does not imply every factory can be invoked with config
 alone or with arbitrary combinations of arguments.
+
+## Official PyTorch TP/SP Attention
+
+Select the registered `torch_tensor_parallel` implementation with a bound
+`build_torch_tensor_parallel_attention(config, group, process_group, ...)`
+factory. Its interface and canonical parameter schema match the native
+`tensor_parallel` implementation. Both default to SP and support causal MHA
+training/prefill with `dropout=0`, complete heads per rank, and a head count
+divisible by TP size. GQA, CP composition and incremental decode are outside
+this wrapper's contract.
+
+The backend requires `torch>=2.5` and uses its public DTensor, DeviceMesh,
+`parallelize_module`, `ColwiseParallel` and `RowwiseParallel` interfaces.
+`PrepareModuleInput/Output` perform synchronous layout redistribution, retaining
+official autograd and joining communication to the current stream. It wraps
+current local parameter storage for execution and leaves the canonical QKV/O
+shard coordinates available to TierWeave's storage and optimizer planners.
+The temporary QKV DTensor uses rank-major output rows; canonical parameters
+retain `[Q_all; K_all; V_all]` ordering. This avoids changing Muon's global
+matrix boundary or repacking weights for each forward. Projection bias is added
+after output reduction, with the same replica-gradient rules as the native path.
+Inputs and injected parameters must be ordinary local tensors on the execution
+device. Mismatched devices and meta placeholder weights are rejected before
+weight wrapping, preventing DTensor's implicit device transfer behavior.
+When called under `inference_mode`, this backend executes inside an ordinary
+`no_grad` scope so older PyTorch process-group workers can write collective
+outputs. This preserves prefill's no-gradient semantics without tensor copies.
+
+The existing native communication adapter binds either implementation as a
+whole forward/backward protocol. No additional package is installed or vendored.
+The standard interfaces are available in the existing PyTorch 2.5.1 validation
+environment; supported hardware and measured execution remain separate from
+the catalogue declaration. Using official TP APIs does not by itself establish
+communication/computation overlap or throughput on GB200.
+
+See [TP/SP construction and training](module_parallelism.md#attention-tp-with-default-sp),
+the [PyTorch TP API](https://docs.pytorch.org/docs/stable/distributed.tensor.parallel.html),
+and its [Transformer tutorial](https://docs.pytorch.org/tutorials/intermediate/TP_tutorial.html).
 
 ## Gated DeltaNet reference and FLA
 

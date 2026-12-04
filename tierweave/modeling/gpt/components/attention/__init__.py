@@ -1,7 +1,8 @@
 """Attention families and their public factories (slot: attention).
 
 Family index:
-    softmax.py  Causal softmax attention: eager/SDPA, FA2/FA4, native CP/TP+SP and TE CP.
+    softmax.py  Causal softmax attention: eager/SDPA, FA2/FA4, native CP/TP+SP,
+                official PyTorch TP/SP and TE CP.
     gated_delta.py  Gated DeltaNet: PyTorch recurrence reference and FLA chunk kernel.
 
 Read the family's opening contract/index, then locate the selected factory.
@@ -10,10 +11,12 @@ Head configuration and parallel layout are choices within a mathematical family.
 
 from .softmax import (
     build_context_parallel_attention, build_transformer_engine_attention, build_tensor_parallel_attention,
+    build_torch_tensor_parallel_attention,
     eager_attention, flash_attention, flash_attention4, sdpa_attention,
 )
 from .gated_delta import gated_delta_attention, fla_gated_delta_attention
 
 __all__ = ("sdpa_attention", "eager_attention", "flash_attention", "flash_attention4",
            "build_context_parallel_attention", "build_transformer_engine_attention", "build_tensor_parallel_attention",
+           "build_torch_tensor_parallel_attention",
            "gated_delta_attention", "fla_gated_delta_attention")

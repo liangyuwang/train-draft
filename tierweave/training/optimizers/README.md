@@ -6,6 +6,7 @@ Start at [base.py](base.py) when implementing an optimizer.
 | File | Responsibility |
 | --- | --- |
 | [contracts.py](contracts.py) | State tensors, numerical phases and versioned optimizer plans |
+| [units.py](units.py) | Explicit independent row/column matrix units, batch shapes and shard locality |
 | [distributed.py](distributed.py) | Complete optimizer tasks, TP regions, hosts and prepared transport offsets |
 | [base.py](base.py) | Common optimizer lifecycle and execution interface |
 | [config.py](config.py) | Validated algorithm configuration |
@@ -18,7 +19,10 @@ Public entries include `Optimizer`, `OptimizerConfig`, `get_optimizer` and
 `register_optimizer`. Optimizers consume complete registered optimization units;
 placement and bucket packing do not change those units.
 
-TP execution uses the same local algorithm interface. The task planner and
+TP execution uses the same local algorithm interface. `OptimizerUnitLayout` selects
+fixed mathematical units independently of TP degree; complete local batches need
+no optimizer collective. Algorithms explicitly opt into independent matrix batches
+with `supports_independent_matrix_batches`. The task planner and
 state owner reconstruct inputs and keep full states at a static host; see
 [TP task execution](../../../docs/optimizers.md#tp-task-execution). State shapes
 are independently declared. Legacy local packed arenas retain same-shape state;

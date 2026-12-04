@@ -1,4 +1,4 @@
-"""Plan complete logical optimizer units after local DP owners are assigned."""
+"""Plan local independent units or complete-parameter assembly after DP ownership."""
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
@@ -8,6 +8,7 @@ import math
 from ...core.communication import GroupSpec
 from ...core.topology import ResourceTopology
 from ..optimizers import OptimizerConfig, get_optimizer
+from ..optimizers.units import OptimizerUnitLayout
 from ..optimizers.distributed import (
     DistributedOptimizerPlan, DistributedOptimizerTask, OptimizerMicroGroup,
     OptimizerParameterShard, OptimizerTaskShard,
@@ -19,6 +20,7 @@ from .profiles import InfeasiblePlacementError
 def prepare_optimizer_parameters(
     parameters: Sequence[ParameterLayoutSpec], groups: Sequence[GroupSpec],
     bindings: Sequence[OptimizerParameterShard], configs: Mapping[str, OptimizerConfig] | None,
+    unit_layouts: Mapping[str, OptimizerUnitLayout] | None = None,
 ) -> tuple[tuple[ParameterLayoutSpec, ...], tuple[OptimizerParameterShard, ...]]:
     """Replace only explicitly selected local state with complete-unit state."""
     if isinstance(bindings, (str, bytes)) or not isinstance(bindings, Sequence):
@@ -30,6 +32,16 @@ def prepare_optimizer_parameters(
     if not isinstance(configs, Mapping) or any(not isinstance(key, str) or not key
             or not isinstance(config, OptimizerConfig) for key, config in configs.items()):
         raise TypeError("optimizer_configs must map logical keys to OptimizerConfig values")
+    if unit_layouts is None:
+        unit_layouts = {}
+    if not isinstance(unit_layouts, Mapping) or any(not isinstance(key, str) or not key
+            or not isinstance(layout, OptimizerUnitLayout) for key, layout in unit_layouts.items()):
+        raise TypeError("optimizer_unit_layouts must map logical keys to OptimizerUnitLayout values")
+    if set(unit_layouts) - set(configs):
+        raise ValueError("optimizer_unit_layouts must be a subset of optimizer_configs")
+    for key in unit_layouts:
+        if not get_optimizer(configs[key]).supports_independent_matrix_batches:
+            raise ValueError("Optimizer unit layouts require an optimizer supporting independent matrix batches")
     selected = {}
     for binding in bindings:
         if binding.logical_key not in configs:
@@ -55,6 +67,8 @@ def prepare_optimizer_parameters(
                 binding.shard.axis != previous[0].shard.axis or binding.shard.ranges != previous[0].shard.ranges):
             raise ValueError("Replicas of one store key must describe the same logical TP shard")
         previous.append(binding)
+        if binding.logical_key in unit_layouts:
+            unit_layouts[binding.logical_key].batch_shape(binding.shard.global_shape)
     for key, declarations in by_storage.items():
         if {item.rank for item in declarations} != set(by_group[by_key[key].group].ranks):
             raise ValueError("Optimizer shard declarations must cover every actual parameter replica")
@@ -73,14 +87,16 @@ def prepare_optimizer_parameters(
 def plan_optimizer_tasks(
     parameters: Sequence[ParameterLayoutSpec], buckets: Sequence[BucketLayout], groups: Sequence[GroupSpec],
     bindings: Sequence[OptimizerParameterShard], configs: Mapping[str, OptimizerConfig] | None, *,
+    unit_layouts: Mapping[str, OptimizerUnitLayout] | None = None,
     state_bytes_by_rank: Mapping[int, int], state_memory_limits: Mapping[int, int] | None,
     buffers: Sequence[PersistentBufferSpec], topology: ResourceTopology | None,
     rank_stages: Mapping[int, tuple[int, ...]], group_bytes: int,
 ) -> DistributedOptimizerPlan | None:
-    """Deterministic largest-first whole-unit host assignment and microgroups.
+    """Deterministic whole-unit host assignment and bounded microgroups.
 
-    Local masters retain existing DP ownership. Only complete optimizer states
-    are assigned here. Largest-first assignment balances each microgroup before
+    Local masters retain existing DP ownership. Complete local unit batches
+    stay with that owner; assembled units may be assigned to another legal host.
+    Largest-first assignment balances each communicating microgroup before
     using cumulative host work to break ties. The soft group byte target counts
     fused FP32 input; one oversized complete unit is admitted without splitting.
     Capacity bounds persistent state; known transient payload and unknown kernel
@@ -90,6 +106,7 @@ def plan_optimizer_tasks(
         raise ValueError("optimizer_group_bytes must be positive")
     if not configs:
         return None
+    unit_layouts = unit_layouts or {}
     by_key = {item.key: item for item in parameters}
     bucket_by_key = {key: bucket for bucket in buckets for key in bucket.keys}
     units = {}
@@ -120,7 +137,10 @@ def plan_optimizer_tasks(
         if len({item.stage for item in entries}) != 1 or len({item.optimizer_state_residency for item in entries}) != 1:
             raise ValueError("A complete optimizer unit must share one stage and state residency")
         shape = next(iter(storage.values())).shard.global_shape
-        math_plan = get_optimizer(configs[unit]).plan(shape, configs[unit])
+        unit_layout = unit_layouts.get(unit)
+        optimizer = get_optimizer(configs[unit])
+        local = all(unit_layout.is_local(binding.shard) if unit_layout is not None
+                    else not binding.shard.is_sharded for binding in storage.values())
         owner_sets = []
         for item in entries:
             bucket = bucket_by_key[item.key]
@@ -131,26 +151,35 @@ def plan_optimizer_tasks(
         for copy in range(len(owner_sets[0])):
             shards = tuple(OptimizerTaskShard(item.key, owners[copy], storage[item.key].shard)
                            for item, owners in zip(entries, owner_sets))
-            sources = {item.owner_rank for item in shards}
-            choices = [group for group in groups if sources.issubset(group.ranks)
-                       and set(group.ranks).issubset(registry_ranks)]
-            if not choices:
-                raise ValueError("Distributed optimizer owners require a registered group with participating engines")
-            group = min(choices, key=lambda value: (len(value.ranks), value.name, value.kind, value.ranks))
-            candidates = tuple(rank for rank in group.ranks if entries[0].stage in rank_stages.get(rank, ()))
-            if not candidates:
-                raise ValueError("Distributed optimizer tasks require a host in their pipeline stage")
-            prototype = DistributedOptimizerTask(f"optimizer/{unit}/copy/{copy}", unit, shape, configs[unit],
-                math_plan, candidates[0], entries[0].optimizer_state_residency, shards, group, copy)
-            # Declared phase kinds give only a deterministic work proxy, not a
-            # measured duration. No algorithm-name dispatch is used.
-            width = min(shape[-2:]) if len(shape) >= 2 and any(p.kind == "matrix" for p in math_plan.phases) else 1
-            cost = math.prod(shape) * width * len(math_plan.phases)
-            pending.append((prototype, candidates, cost))
+            batches = tuple((shard,) for shard in shards) if local else (shards,)
+            for batch in batches:
+                sources = {item.owner_rank for item in batch}
+                choices = [group for group in groups if sources.issubset(group.ranks)
+                           and (local or set(group.ranks).issubset(registry_ranks))]
+                if not choices:
+                    raise ValueError("Distributed optimizer owners require a registered group with participating engines")
+                group = min(choices, key=lambda value: (len(value.ranks), value.name, value.kind, value.ranks))
+                candidates = (batch[0].owner_rank,) if local else tuple(rank for rank in group.ranks
+                    if entries[0].stage in rank_stages.get(rank, ()))
+                if not candidates or any(entries[0].stage not in rank_stages.get(rank, ()) for rank in candidates):
+                    raise ValueError("Distributed optimizer tasks require a host in their pipeline stage")
+                task_shape = batch[0].shard.local_shape if local else shape
+                math_shape = task_shape if unit_layout is None else unit_layout.batch_shape(task_shape)
+                math_plan = optimizer.plan(math_shape, configs[unit])
+                suffix = f"/storage/{batch[0].key}" if local else ""
+                prototype = DistributedOptimizerTask(f"optimizer/{unit}/copy/{copy}{suffix}", unit, task_shape,
+                    configs[unit], math_plan, candidates[0], entries[0].optimizer_state_residency, batch, group,
+                    copy, unit_layout, local)
+                # Declared phase kinds give only a deterministic work proxy, not
+                # a measured duration. Matrix width uses each independent unit.
+                width = min(math_shape[-2:]) if len(math_shape) >= 2 and any(
+                    phase.kind == "matrix" for phase in math_plan.phases) else 1
+                cost = math.prod(math_shape) * width * len(math_plan.phases)
+                pending.append((prototype, candidates, cost))
     domains = {}
     for item in pending:
         task = item[0]
-        domains.setdefault((task.group.name, task.state_residency), []).append(item)
+        domains.setdefault((task.group.name, task.state_residency, task.host_rank if task.local else -1), []).append(item)
     tasks, microgroups = [], []
     for domain in sorted(domains):
         current, size = [], 0

@@ -1,5 +1,6 @@
 """Certify complete optimizer transport with bounded lookahead and publication."""
 from types import SimpleNamespace
+from dataclasses import replace
 import unittest
 
 from tierweave.compiler import describe_rank_graph, validate_joint_graphs
@@ -10,11 +11,12 @@ from tierweave.training.compilation.joint import plan_joint_communication
 from tierweave.training.compilation.optimizer_tasks import collective_schedule, collective_token
 from tierweave.training.compilation.updates import UpdateGraphBuilder
 from tierweave.training.optimizers.distributed import OptimizerParameterShard
+from tierweave.training.optimizers import OptimizerUnitLayout
 from tierweave.training.planning import plan_bucket_layout
 from tierweave.training.state.layout import ParameterLayoutSpec
 
 
-def fixture(*, multiple_groups=False, group_bytes=1):
+def fixture(*, multiple_groups=False, group_bytes=1, local_units=()):
     world = GroupSpec("world", "world", (0, 1, 2, 3))
     tps = (GroupSpec("tp/0", "tp", (0, 1)), GroupSpec("tp/1", "tp", (2, 3)))
     dps = (GroupSpec("dp/0", "replica", (0, 2)), GroupSpec("dp/1", "replica", (1, 3)))
@@ -31,7 +33,8 @@ def fixture(*, multiple_groups=False, group_bytes=1):
                 declarations.append(OptimizerParameterShard(unit, key, rank, tps[rank // 2], shard))
     layout = plan_bucket_layout(parameters, (*tps, *dps, world), rank_stages=dict.fromkeys(range(4), 0),
         bucket_target_bytes=1 << 20, optimizer_parameter_shards=declarations,
-        optimizer_configs={item.logical_key: config for item in declarations}, optimizer_group_bytes=group_bytes)
+        optimizer_configs={item.logical_key: config for item in declarations}, optimizer_group_bytes=group_bytes,
+        optimizer_unit_layouts={f"matrix/{index}": OptimizerUnitLayout(0, 2) for index in local_units})
     registered = {group.name: group for group in (*tps, *dps, *layout.optimizer_groups)}
     topology = ParallelTopology(GroupRegistry(4, tuple(registered.values())))
     return layout, topology
@@ -77,6 +80,47 @@ def rank_graph(layout, topology, rank, *, window, concurrent, orders=None, sched
 
 
 class OptimizerTaskGraphTests(unittest.TestCase):
+    def test_local_units_keep_commits_and_publication_without_optimizer_collectives(self):
+        layout, topology = fixture(local_units=range(4), group_bytes=1 << 20)
+        self.assertEqual(collective_schedule(layout.optimizer_plan, 2), ())
+        descriptions, manifests = {}, {}
+        for rank in range(4):
+            graph, updates = rank_graph(layout, topology, rank, window=2, concurrent=True)
+            self.assertFalse(any(call.operation == "all_to_all" for call in updates.manifest))
+            self.assertTrue(any(call.operation == "broadcast" for call in updates.manifest))
+            for group in layout.optimizer_plan.microgroups:
+                prefix = f"step0/optimizer_task/{group.id}"
+                if group.tasks[0].host_rank != rank:
+                    self.assertFalse(any(name.startswith(prefix + "/") for name in graph.tasks))
+                    continue
+                self.assertIn(prefix + "/stage", graph.tasks)
+                self.assertNotIn(prefix + "/pack", graph.tasks)
+                self.assertIn(prefix + "/compute", graph.tasks[prefix + "/copy"].dependencies)
+                self.assertIn("old_version_drained", ancestors(graph, prefix + "/retire"))
+                self.assertIn(prefix + "/copy", graph.tasks[prefix + "/retire"].dependencies)
+            descriptions[rank], manifests[rank] = describe_rank_graph(graph), updates.manifest
+        validate_joint_graphs(topology, descriptions, manifests)
+
+    def test_mixed_local_remote_windows_keep_global_positions(self):
+        layout, topology = fixture(local_units=(1, 3))
+        plan = layout.optimizer_plan
+        remote = tuple(group for group in plan.microgroups if not group.is_local)
+        local = tuple(group for group in plan.microgroups if group.is_local)
+        groups = (remote[0], local[0], remote[1], *local[1:])
+        layout = replace(layout, optimizer_plan=replace(plan, microgroups=groups))
+        self.assertEqual(collective_schedule(layout.optimizer_plan, 2), (
+            (remote[0], "gather"), (remote[0], "scatter"),
+            (remote[1], "gather"), (remote[1], "scatter")))
+        for window in (1, 2, 3):
+            for concurrent in (False, True):
+                with self.subTest(window=window, concurrent=concurrent):
+                    descriptions, manifests = {}, {}
+                    for rank in range(4):
+                        graph, updates = rank_graph(layout, topology, rank, window=window, concurrent=concurrent)
+                        descriptions[rank], manifests[rank] = describe_rank_graph(graph), updates.manifest
+                        self.assertEqual(sum(call.operation == "all_to_all" for call in updates.manifest), 4)
+                    validate_joint_graphs(topology, descriptions, manifests)
+
     def test_many_units_share_exactly_two_all_to_all_calls_per_microgroup(self):
         layout, topology = fixture(group_bytes=1 << 20)
         self.assertEqual(len(layout.optimizer_plan.tasks), 4)

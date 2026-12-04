@@ -211,7 +211,7 @@ class _StateSnapshots:
                             if (packets[shard.owner_rank][1][shard.key] != record[0]
                                     or packets[shard.owner_rank][4][shard.key] != record[1]):
                                 raise ValueError("Checkpoint optimizer task and shard epochs disagree")
-                        previous = copies.setdefault(task.unit_key, record)
+                        previous = copies.setdefault(task.replica_key, record)
                         if previous != record:
                             raise ValueError("Checkpoint optimizer task replicas disagree")
             elif failure is not None:

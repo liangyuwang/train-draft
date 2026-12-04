@@ -11,6 +11,7 @@ from .config import OptimizerConfig
 class AdamWOptimizer(Optimizer):
     kind = "adamw"
     recipe = "tierweave.adamw.v1"
+    supports_independent_matrix_batches = True
 
     def plan_cache_key(self, config: OptimizerConfig) -> Any:
         # Subclasses must explicitly declare their own mutable/config inputs.

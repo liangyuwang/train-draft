@@ -11,7 +11,7 @@ decision you need to change.
 | [placement.py](placement.py) | Ordinary pipeline partitioning and owner assignment |
 | [virtual_pipeline.py](virtual_pipeline.py) | Virtual chunks with shared physical-rank budgets |
 | [buckets.py](buckets.py) | Whole-parameter buckets, optimizer scope and arena planning |
-| [optimizer_tasks.py](optimizer_tasks.py) | Complete TP optimizer units, state-host load balancing and fused microgroups |
+| [optimizer_tasks.py](optimizer_tasks.py) | Local independent units, TP assembly, state-host load balancing and bounded microgroups |
 
 Public entry points include `partition_pipeline`, `search_pipeline_plans`,
 `partition_virtual_pipeline` and `plan_bucket_layout` from this package.
