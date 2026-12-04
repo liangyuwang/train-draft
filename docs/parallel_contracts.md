@@ -97,12 +97,13 @@ By default, optimizer ownership chooses one update owner across the complete
 parameter replica group. An explicit optimizer sharding partition chooses one
 owner in each subgroup and replicates complete master/state copies across them.
 
-Muon still consumes complete matrices at each declared owner. An adapter must
-register each complete logical optimizer
-unit and submit its complete gradient. The framework cannot inspect an opaque
-tensor to prove it was not externally sliced. True tensor-sharded optimization
-would require a separate explicit optimizer contract; it is not introduced by
-a group label or by these topology declarations.
+Muon consumes complete matrices at each compute host. For TP parameters, explicit
+`OptimizerParameterShard` bindings and a distributed task plan reconstruct the
+global unit from the declared regions. Masters stay with their DP shard owners;
+full optimizer states reside at the task host. Without those bindings an opaque
+tensor cannot prove its global identity, and matrix optimizers are rejected on
+declared incomplete shards. A group label alone supplies no optimizer semantics.
+See [TP optimizer tasks](optimizers.md#tp-task-execution).
 
 Configure scope with `plan_bucket_layout(optimizer_shard_groups=...)`, then add
 `plan.optimizer_groups` to the explicit `GroupRegistry` before native setup.
@@ -159,4 +160,4 @@ The migration preserves parameter keys, replica membership, optimizer owners,
 offload placement, precision, gradient clipping and the communication completion
 contract. These declarations themselves do not implement a parallel algorithm
 or guarantee physical communication overlap. The separately implemented
-[EP/CP modules](module_parallelism.md) consume them; TP/SP remains deferred.
+[EP/CP and attention TP/SP modules](module_parallelism.md) consume them.

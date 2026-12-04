@@ -60,6 +60,14 @@ from .parameter_layout import (
     validate_parameter_layout_contract,
     get_parameter_view,
 )
+from .parameter_sharding import (
+    ParameterShard,
+    ParameterShardingContract,
+    declare_parameter_sharding,
+    get_parameter_sharding,
+    validate_parameter_sharding,
+    collect_parameter_sharding,
+)
 from .collectives import (
     CpuCommunicationPlan,
     SharedCollectiveRoute,
@@ -108,6 +116,12 @@ __all__ = [
     "get_parameter_layout_contract",
     "validate_parameter_layout_contract",
     "get_parameter_view",
+    "ParameterShard",
+    "ParameterShardingContract",
+    "declare_parameter_sharding",
+    "get_parameter_sharding",
+    "validate_parameter_sharding",
+    "collect_parameter_sharding",
     "CpuCommunicationPlan",
     "SharedCollectiveRoute",
     "StepContext",

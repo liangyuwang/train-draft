@@ -137,10 +137,10 @@ allowed; the table lists the other training features each may import.
 | Feature | Other training features it may import |
 | --- | --- |
 | `optimizers` | None |
-| `adapters` | `policy` |
+| `adapters` | `optimizers`, `policy` |
 | `state` | `optimizers`, `policy` |
 | `pipeline` | `state` |
-| `planning` | `pipeline`, `state` |
+| `planning` | `optimizers`, `pipeline`, `state` |
 | `policy` | `adapters`, `optimizers`, `state` |
 | `compilation` | `adapters`, `optimizers`, `pipeline`, `policy`, `state` |
 | `engine` | `adapters`, `compilation`, `optimizers`, `pipeline`, `policy`, `state` |
@@ -148,6 +148,9 @@ allowed; the table lists the other training features each may import.
 
 For example, state cannot import engine, compilation cannot import inspection,
 and adapters use the gradient/weight protocols rather than a concrete store.
+Adapters bind declared TP regions to optimizer metadata; planning consumes
+optimizer state schemas and complete-unit task descriptions. Neither imports
+an optimizer executor or takes ownership of numerical state.
 Adding a feature or dependency requires updating the rule table and reviewing
 its ownership. Policy contracts are used by state and adapters; policy
 resolution also consumes their metadata. These package-level relationships are

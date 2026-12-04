@@ -6,7 +6,8 @@ imports those libraries nor decides their forward signatures or data flow.
 from __future__ import annotations
 
 from copy import copy
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from types import MappingProxyType
 from typing import Any, Callable, Mapping, Sequence
 from weakref import WeakValueDictionary
 
@@ -17,6 +18,39 @@ from ...core.parameter_layout import validate_parameter_layout_contract
 
 BlockFactory = Callable[["GPTBuilder", int], Any]
 ModelFactory = Callable[["GPTBuilder"], Any]
+
+
+@dataclass(frozen=True)
+class ExecutionPart:
+    """An explicitly composed execution view with original parameter paths.
+
+    ``module`` is an ordinary module whose registered children include all
+    dependencies used by its forward. ``parameter_paths`` maps every local
+    parameter name (including aliases) to its path in the declaring model or
+    block. Views may register the original children without being registered
+    back into that model, keeping checkpoint names and parameter identity.
+
+    A sequence of parts must reproduce the declaring forward. The declaration
+    does not infer residual connections, communication groups or state flow.
+    Stateful views require their own adapter; the functional adapter supports
+    pure views and permits shared parameter-free, buffer-free children only
+    between explicitly declared parts.
+    """
+
+    id: str
+    module: Any
+    parameter_paths: Mapping[str, str]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.id, str) or not self.id or self.id.strip() != self.id:
+            raise ValueError("Execution part ids must be nonempty trimmed strings")
+        if not isinstance(self.parameter_paths, Mapping):
+            raise TypeError("Execution part parameter_paths must be a mapping")
+        paths = dict(self.parameter_paths)
+        if any(not isinstance(path, str) or not path or path.strip() != path
+               for pair in paths.items() for path in pair):
+            raise ValueError("Execution part parameter paths must be nonempty trimmed strings")
+        object.__setattr__(self, "parameter_paths", MappingProxyType(paths))
 
 
 class GPTBuilder:
@@ -114,4 +148,4 @@ class GPTBuilder:
         return module
 
 
-__all__ = ("GPTBuilder", "BlockFactory", "ModelFactory")
+__all__ = ("GPTBuilder", "BlockFactory", "ModelFactory", "ExecutionPart")

@@ -96,12 +96,14 @@ _CAPABILITIES = CapabilityCatalog((
         conditions=("Every participant registers the same versioned implementation before setup.",
                     "Whole-parameter state, shape, precision and supported execution devices match the plan.",
                     "A CPU-offload continuation must be explicitly declared and state-free."),
-        limitations=("State fields and phase payloads retain the complete parameter shape; state is FP32.",
+        limitations=("Phase payloads retain the complete parameter shape; FP32 states may have independent shapes in the task store.",
+                     "Legacy local arena updates require same-shape states; TP tasks require explicit global-region bindings.",
                      "Phases cannot hide collectives, mutate authoritative inputs or couple different parameters.",
                      "Kernel workspace can be unknown and still requires profiles or a reserve.",
                      "Declarations do not prove device arithmetic or fused-kernel performance."),
         evidence=(_tests("tests/test_optimizer_protocol.py") + _tests("tests/test_optimizer_precision.py")
-                  + _tests("tests/test_optimizer_transfer_plans.py") + _tests("tests/test_optimizer_store_extension.py")),
+                  + _tests("tests/test_optimizer_transfer_plans.py") + _tests("tests/test_optimizer_store_extension.py")
+                  + _tests("tests/test_optimizer_task_protocol.py") + _tests("tests/test_tensor_parallel_optimizer.py")),
     ),
     CapabilitySpec(
         "planning.resource_topology", "implemented",
@@ -159,7 +161,7 @@ _CAPABILITIES = CapabilityCatalog((
                     "Registered adapters accept TaskContext and honor the declared participant, progress and completion protocol."),
         limitations=("Each atomic phase has one participant group; recompute backward declarations include the replay protocol.",
                      "Arbitrary hidden collectives and kernel semantics cannot be inferred from Python modules.",
-                     "TP/CP/SP and other module-parallel algorithms are not implemented."),
+                     "Module-parallel mathematics must be supplied by components and matching adapters."),
         evidence=_tests("tests/test_block_training_engine.py"),
     ),
     CapabilitySpec(
@@ -193,8 +195,16 @@ _CAPABILITIES = CapabilityCatalog((
     CapabilitySpec("inference", "unsupported", "Inference request scheduling and prefill/decode orchestration are not implemented."),
     CapabilitySpec("distillation", "unsupported", "Teacher/student distillation workflows are not implemented."),
     CapabilitySpec("parallel.cp", "unsupported", "Context-parallel attention algorithms are not implemented."),
-    CapabilitySpec("parallel.sp", "unsupported", "Sequence-parallel operator/layout adapters are not implemented."),
-    CapabilitySpec("parallel.tp", "unsupported", "Tensor-parallel operator adapters are not implemented."),
+    CapabilitySpec("parallel.sp", "implemented", "Native attention TP defaults to equal contiguous sequence shards.",
+                   conditions=("Explicit groups, dropout=0 and globally normalized local token losses.",),
+                   limitations=("Parameter replica gradients require explicit SUM placement; no generic SP rewrite.",
+                                "GPU/NCCL execution and performance have not been validated."),
+                   evidence=_tests("tests/test_tensor_parallel_gpt.py") + _tests("tests/test_tensor_parallel_training.py")),
+    CapabilitySpec("parallel.tp", "implemented", "Native SDPA MHA shards QKV heads and O input columns.",
+                   conditions=("Head count divisible by TP size; explicit native groups; dropout=0.",),
+                   limitations=("Attention only; no MoE TP, GQA or CP+TP composition. Matrix optimization requires an explicit complete-unit task plan.",
+                                "Dynamic inputs synchronize metadata each forward; fixed input_spec prepares it once. GPU performance is unvalidated."),
+                   evidence=_tests("tests/test_tensor_parallel_attention.py") + _tests("tests/test_tensor_parallel_training.py")),
     CapabilitySpec("tuning.automatic", "unsupported", "Automatic calibration, experiment selection and tuning loops are not implemented."),
 ), name="tierweave.training").freeze()
 

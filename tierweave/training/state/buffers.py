@@ -1,7 +1,8 @@
 """Pure byte/element admission model for reusable training transfer slots."""
 from __future__ import annotations
 
-from typing import Mapping, Sequence
+import math
+from typing import Any, Mapping, Sequence
 
 from ...core.parameter_layout import ParameterPack, parameter_transfer_blocks
 from .layout import BucketLayout
@@ -13,6 +14,7 @@ from ..optimizers.contracts import OptimizerPlan
 TEMPORARY_DEVICE_SLOT_GROUPS = frozenset({
     "optimizer_in", "optimizer_out", "component_in", "component_out",
     "optimizer_transform_in", "optimizer_transform_out",
+    "optimizer_task_compute",
 })
 
 
@@ -32,6 +34,8 @@ def buffer_slot_layouts(
     gradient_residencies: Mapping[str, str] | None = None, grad_transfer_window: int = 2,
     optimizer_plans: Mapping[str, OptimizerPlan] | None = None,
     parameter_layouts: Sequence[ParameterPack] = (),
+    optimizer_task_keys: Sequence[str] = (),
+    optimizer_task_plan: Any = None,
 ) -> tuple[dict[str, tuple[dict[str, int], int]], dict[str, tuple[dict[str, int], int]]]:
     """Parameter values are (numel, compute dtype, residency, owner state names).
 
@@ -51,6 +55,9 @@ def buffer_slot_layouts(
     CPU-gradient owners with CPU master/state require explicit optimizer plans.
     A declared state-free transform tail reserves only its actual input/output
     payloads; state field names never select a computation or device transfer.
+    Distributed optimizer task CPU leases are budgeted separately. Their known
+    device payload uses a conservative window reserve, excluding math workspace;
+    CPU-gradient device-master mirrors remain live through publication.
     """
     for count in (prefetch_depth, optimizer_window, grad_transfer_window):
         if isinstance(count, bool) or not isinstance(count, int) or count < 1:
@@ -75,6 +82,9 @@ def buffer_slot_layouts(
     if optimizer_plans is not None and not isinstance(optimizer_plans, Mapping):
         raise TypeError("optimizer_plans must map parameter keys to OptimizerPlan values")
     optimizer_plans = {} if optimizer_plans is None else optimizer_plans
+    managed = frozenset(optimizer_task_keys)
+    if any(parameters[key][3] for key in managed if key in parameters):
+        raise ValueError("Optimizer task parameters cannot retain local optimizer state")
     if set(optimizer_plans) - parameters.keys():
         raise ValueError("Optimizer plans reference unknown local parameters")
     if any(not isinstance(plan, OptimizerPlan) for plan in optimizer_plans.values()):
@@ -120,6 +130,15 @@ def buffer_slot_layouts(
         if not cpu_gradient:
             publications_out[bucket.dtype] = max(publications_out.get(bucket.dtype, 0), bucket.numel)
         if bucket.owner_for(rank) == rank:
+            if any(key in managed for key in bucket.keys):
+                if not all(key in managed for key in bucket.keys):
+                    raise ValueError("Optimizer task parameters require independent buckets")
+                continue
+            for key in bucket.keys:
+                plan = optimizer_plans.get(key)
+                if plan is not None and any(
+                        state.shape != plan.parameter_shape or state.dtype != "float32" for state in plan.states):
+                    raise ValueError("Local optimizer transfer storage requires same-shape FP32 state")
             names = set().union(*(parameters[key][3] for key in bucket.keys))
             if bucket.master_weight_residency == "device" or bucket.optimizer_state_residency == "device":
                 states = sum(parameters[key][0] * len(parameters[key][3]) for key in bucket.keys)
@@ -183,6 +202,56 @@ def buffer_slot_layouts(
         device["optimizer_transform_out"] = host["optimizer_transform_out"]
     if gradient_receives:
         host["gradients"] = (gradient_receives, grad_transfer_window)
+    if optimizer_task_plan is not None:
+        by_key = {key: bucket for bucket in buckets for key in bucket.keys}
+        state_elements = state_slots = direction_elements = compute_elements = 0
+        mirror_sizes: dict[str, int] = {}
+        persistent_mirrors: set[str] = set()
+        transient_mirror_slots = 0
+        for group in optimizer_task_plan.microgroups:
+            if rank not in group.group.ranks:
+                continue
+            hosted = tuple(task for task in group.tasks if task.host_rank == rank)
+            cpu_states = tuple(task for task in hosted if task.state_residency == "cpu" and task.math_plan.states)
+            state_slots = max(state_slots, len(cpu_states))
+            for task in cpu_states:
+                state_elements = max(state_elements, sum(math.prod(state.shape) for state in task.math_plan.states))
+            owned = {shard.key for task in group.tasks for shard in task.shards if shard.owner_rank == rank}
+            direction_elements = max(direction_elements, sum(parameters[key][0] for key in owned
+                if by_key[key].master_weight_residency == "cpu"))
+            short_mirrors = 0
+            for key in owned:
+                bucket = by_key[key]
+                if bucket.master_weight_residency != "device":
+                    continue
+                mirror_sizes[bucket.dtype] = max(mirror_sizes.get(bucket.dtype, 0), parameters[key][0])
+                if bucket.gradient_residency == "cpu":
+                    persistent_mirrors.add(key)
+                else:
+                    short_mirrors += 1
+            transient_mirror_slots = max(transient_mirror_slots, short_mirrors)
+            transfer = group.rank_transfers[rank]
+            # Conservative known device payload: both exchanges, complete
+            # gradient/direction, candidate state and CPU-state H2D inputs.
+            # The graph scopes these ordinary allocations to its window;
+            # this temporary slot reserves budget, not persistent storage.
+            state_count = sum(math.prod(state.shape) for task in hosted for state in task.math_plan.states)
+            cpu_state_count = sum(math.prod(state.shape) for task in cpu_states for state in task.math_plan.states)
+            compute_elements = max(compute_elements,
+                2 * (transfer.send_numel + transfer.receive_numel)
+                + 2 * sum(task.numel for task in hosted) + state_count + cpu_state_count)
+        if state_elements:
+            host["optimizer_task_states"] = ({"float32": state_elements}, optimizer_window * state_slots)
+        if direction_elements:
+            host["optimizer_task_directions"] = ({"float32": direction_elements}, optimizer_window)
+        if mirror_sizes:
+            # Shared CPU-gradient backing is published only after all task
+            # groups retire; those mirrors live until publication, not merely
+            # until their microgroup's window slot can be reused.
+            host["optimizer_task_masters"] = (mirror_sizes,
+                len(persistent_mirrors) + optimizer_window * transient_mirror_slots)
+        if compute_elements:
+            device["optimizer_task_compute"] = ({"float32": compute_elements}, optimizer_window)
     return host, device
 
 

@@ -1,4 +1,4 @@
-"""Causal softmax attention with local and context-parallel implementations.
+"""Causal softmax attention with local, context- and tensor-parallel implementations.
 
 Math family: project Q/K/V, apply softmax(QK^T / sqrt(head_dim) + causal_mask)
 to V, then project the result. Compare implementations with matching parameters,
@@ -15,6 +15,9 @@ Implementation index (slot: attention; names are registry selections):
     context_parallel -> build_context_parallel_attention
         PyTorch K/V exchange reference; equal contiguous shards;
         training/prefill; explicit group/handle; dropout=0.
+    tensor_parallel -> build_tensor_parallel_attention
+        PyTorch SDPA; QKV heads/O columns sharded; SP on by default;
+        training/prefill; explicit group/handle; dropout=0.
     flash_attn4 -> flash_attention4
         FlashAttention-4 CuTe; local CUDA kernel; training/prefill;
         Hopper/Blackwell; dropout=0; no CP.
@@ -28,8 +31,9 @@ and _check_flash_attention_tensor guard FA inputs; _check_flash_attention4_tenso
 adds FA4 checks. Shared TE/group helpers live in ../utils.py. Training communication
 binding lives in training/adapters/parallel.py and transformer_engine.py.
 
-All implementations keep complete QKV/projection parameters. Callers partition
-CP inputs; local FA wrappers do not provide CP. No entry accepts historical KV
+TP shards QKV/projection weights and declares their global coordinates; other
+implementations keep complete parameters. Callers partition CP/SP inputs;
+local FA wrappers do not provide CP. No entry accepts historical KV
 or implements incremental decode. Dependencies load only at construction;
 exact versions, dtypes and shape limits are in each register_component record.
 Every factory declares QKV/projection weights and optional biases as direct
@@ -43,6 +47,7 @@ from ...config import GPTConfig
 from .....core.parameter_layout import declare_parameter_layout
 from .....core.module_effects import declare_forward_rng
 from .....core.communication import GroupSpec
+from .....core.tensors import TensorSpec
 from ..contracts import ComponentCommunication
 from ..precision_recipes import _channel, _matching_contracts
 from ..registry import register_component
@@ -314,6 +319,258 @@ def build_context_parallel_attention(config: GPTConfig, group: GroupSpec, proces
     return declare_parameter_layout(ContextParallelAttention(), "attention.qkv_projection.direct.v1")
 
 
+@register_component(
+    "attention", "tensor_parallel", modes=("training", "prefill"), backend="torch",
+    contracts=_matching_contracts(
+        "tierweave.attention.tensor_parallel", modes=("training", "prefill"),
+        forward_guarantees={"attention_arithmetic": "backend_defined", "projection_arithmetic": "backend_defined"},
+        backward_guarantees={"arithmetic": "backend_defined"},
+        communication=lambda dtype: (ComponentCommunication(
+            group="tp", adapter="native", forward_protocol="tierweave.parallel.forward.v1",
+            backward_protocol="tierweave.parallel.backward.v1", backends=("gloo", "nccl"),
+            forward=(_channel("shape_metadata", "int64"), _channel("sequence_inputs", dtype),
+                     _channel("projection_partials", dtype, reduction="sum")),
+            backward=(_channel("output_gradients", dtype), _channel("input_gradients", dtype, reduction="sum")),
+            constraints=("SP defaults on: sequence all-gather then SUM reduce-scatter; backward reverses these operations.",
+                         "An explicit input_spec certifies fixed metadata collectively at construction; otherwise each forward checks it.",
+                         "Without SP: replicated full-sequence input/output, output SUM and input-gradient SUM.",
+                         "QKV rows and projection columns are disjoint TP shards, never parameter replicas.",
+                         "Projection bias is added after reduction; SP bias gradients require external replica SUM.",
+                         "Gloo uses all-reduce plus local slicing for reduce-scatter."),
+        ),)),
+    dependencies=("torch",), devices=("cpu", "cuda"),
+    constraints=("Explicit GroupSpec and native process_group; num_heads divisible by TP size; dropout=0",
+                 "Causal MHA with complete heads per rank; SDPA; no CP, KV cache or incremental decode",
+                 "SP inputs/outputs are equal contiguous [batch, local_sequence, hidden] shards",
+                 "First-order autograd; parameter synchronization and loss normalization are caller-declared"),
+    parameter_schema="attention.qkv_projection.v1",
+    parameter_layout_kind="direct", parameter_layout_recipe="attention.qkv_projection.direct.v1",
+)
+def build_tensor_parallel_attention(
+    config: GPTConfig, group: GroupSpec, process_group: Any, *, sequence_parallel: bool = True,
+    input_spec: TensorSpec | None = None,
+) -> Any:
+    """Shard QKV heads/O columns, enabling sequence parallelism by default.
+
+    With SP, each rank supplies and receives its contiguous sequence interval.
+    QKV is evaluated after gathering the sequence, and projection partials are
+    SUM reduce-scattered before adding the replicated output bias. Without SP,
+    inputs/outputs cover the full sequence and are replicas: each rank supplies
+    the same output cotangent, not a TP-summed loss. Complete local QKV/O shard
+    gradients must not be reduced across TP. SP projection-bias gradients are
+    partial token contributions and need one external replica SUM; without SP
+    they are already complete. This component never reduces parameter gradients.
+
+    Distributed storage metadata describes the three noncontiguous global QKV
+    row intervals and the contiguous O-column interval. Loading checkpoints or
+    initializing corresponding global weight slices is caller-owned. The local
+    physical layout remains contiguous and works with functional injection.
+
+    An explicit ``input_spec`` prepares a fixed local [batch, sequence, hidden]
+    shape/dtype specialization. All members must construct it collectively in
+    the same order, supplying matching specs and attention configurations.
+    Preparation checks those declarations once. Forward (including recompute)
+    only checks local tensor metadata and the native process-group lifecycle;
+    callers must uphold the agreed input contract on every rank. A different
+    shape/dtype or process-group lifecycle requires a new specialization.
+    Prepared Gloo inputs reside on CPU; NCCL inputs use the current CUDA device
+    captured at construction. With ``input_spec=None``, standalone dynamic
+    execution retains collective metadata validation on every forward.
+    """
+    if not isinstance(config, GPTConfig):
+        raise TypeError("config must be a GPTConfig")
+    if not isinstance(group, GroupSpec):
+        raise TypeError("group must be a GroupSpec")
+    if type(sequence_parallel) is not bool:
+        raise TypeError("sequence_parallel must be a bool")
+    if input_spec is not None and not isinstance(input_spec, TensorSpec):
+        raise TypeError("input_spec must be a TensorSpec or None")
+    if input_spec is None and config.dropout != 0:
+        raise ValueError("Tensor-parallel attention currently requires dropout=0")
+    if input_spec is None and config.num_heads % group.size:
+        raise ValueError("Tensor-parallel attention requires num_heads divisible by TP group size")
+    process_group = _validate_process_group(group, process_group)
+
+    import torch
+    import torch.distributed as dist
+    from torch import nn
+    from torch.autograd.function import once_differentiable
+    from torch.nn import functional as F
+    from .....core.parameter_sharding import (
+        ParameterShard, ParameterShardingContract, declare_parameter_sharding,
+    )
+
+    rank = dist.get_rank(process_group)
+    local_width = config.hidden_size // group.size
+    local_heads = config.num_heads // group.size
+    head_size = config.hidden_size // config.num_heads
+    backend = dist.get_backend(process_group)
+    dtypes = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+    prepared_device = None
+    prepared_world = None
+
+    def check_metadata(shape, dtype, strided, device):
+        packet = torch.tensor((*shape, dtype, int(strided), int(sequence_parallel),
+                               config.hidden_size, config.num_heads, int(config.bias), int(config.dropout == 0)),
+                              device=device, dtype=torch.int64)
+        packets = [torch.empty_like(packet) for _ in range(group.size)]
+        dist.all_gather(packets, packet, group=process_group)
+        metadata = [tuple(value.tolist()) for value in packets]
+        if any(item != metadata[0] for item in metadata[1:]):
+            raise ValueError("TP attention requires equal input shapes, dtypes and attention/SP configuration across ranks")
+        batch, length, width, dtype, strided = metadata[0][:5]
+        if batch < 1 or length < 1 or width != config.hidden_size or dtype < 0 or not strided:
+            raise ValueError("TP attention requires nonempty floating-point [batch, sequence, hidden_size] inputs")
+        if config.dropout != 0:
+            raise ValueError("Tensor-parallel attention currently requires dropout=0")
+        if config.num_heads % group.size:
+            raise ValueError("Tensor-parallel attention requires num_heads divisible by TP group size")
+        return batch, length
+
+    if input_spec is not None:
+        if not isinstance(process_group, dist.ProcessGroup):
+            raise TypeError("Prepared TP attention requires a native process group")
+        prepared_device = torch.device("cuda", torch.cuda.current_device()) if backend == "nccl" else torch.device("cpu")
+        prepared_world = dist.group.WORLD
+        shape = input_spec.shape if len(input_spec.shape) == 3 else (-1, -1, -1)
+        check_metadata(shape, dtypes.index(getattr(torch, input_spec.dtype)), True, prepared_device)
+
+    def gather_sequence(value):
+        if group.size == 1:
+            return value
+        packed = value.transpose(0, 1).contiguous()
+        if backend == "nccl":
+            output = packed.new_empty((packed.shape[0] * group.size, *packed.shape[1:]))
+            dist.all_gather_into_tensor(output, packed, group=process_group)
+        else:
+            pieces = [torch.empty_like(packed) for _ in range(group.size)]
+            dist.all_gather(pieces, packed, group=process_group)
+            output = torch.cat(pieces, dim=0)
+        return output.transpose(0, 1).contiguous()
+
+    def reduce_scatter_sequence(value):
+        if group.size == 1:
+            return value
+        packed = value.transpose(0, 1).contiguous()
+        if backend == "nccl":
+            output = packed.new_empty((packed.shape[0] // group.size, *packed.shape[1:]))
+            dist.reduce_scatter_tensor(output, packed, group=process_group)
+        else:
+            # Do not mutate an autograd input, even when transpose/contiguous
+            # happens to return an alias (e.g. batch size one).
+            packed = packed.clone()
+            dist.all_reduce(packed, group=process_group)
+            output = packed.chunk(group.size, dim=0)[rank]
+        return output.transpose(0, 1).contiguous()
+
+    class GatherSequence(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, value):
+            return gather_sequence(value)
+
+        @staticmethod
+        @once_differentiable
+        def backward(ctx, gradient):
+            return reduce_scatter_sequence(gradient)
+
+    class ReduceScatterSequence(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, value):
+            return reduce_scatter_sequence(value)
+
+        @staticmethod
+        @once_differentiable
+        def backward(ctx, gradient):
+            return gather_sequence(gradient)
+
+    class CopyToTensorParallel(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, value):
+            return value.view_as(value)
+
+        @staticmethod
+        @once_differentiable
+        def backward(ctx, gradient):
+            output = gradient.clone()
+            if group.size > 1:
+                dist.all_reduce(output, group=process_group)
+            return output
+
+    class ReduceTensorParallel(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, value):
+            output = value.clone()
+            if group.size > 1:
+                dist.all_reduce(output, group=process_group)
+            return output
+
+        @staticmethod
+        @once_differentiable
+        def backward(ctx, gradient):
+            return gradient
+
+    class TensorParallelAttention(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.qkv = nn.Linear(config.hidden_size, 3 * local_width, bias=config.bias)
+            self.projection = nn.Linear(local_width, config.hidden_size, bias=config.bias)
+            self.parallel_group = group
+            self.parallel_process_group = process_group
+            self.parallel_signature = (
+                f"tp_attention.v1;hidden={config.hidden_size};heads={config.num_heads};"
+                f"bias={config.bias};dropout=0;sp={sequence_parallel};backend={backend};"
+                "qkv=head-sharded;projection=column-sharded;projection-bias=replicated;"
+                f"input_spec={input_spec!r}"
+            )
+
+        def _check_input(self, hidden):
+            if not isinstance(hidden, torch.Tensor):
+                raise TypeError("TP attention expects a Tensor")
+            if input_spec is not None:
+                # Native membership is immutable. Guard its registration and
+                # WORLD generation instead of rediscovering members each call.
+                if not dist.is_initialized() or dist.group.WORLD is not prepared_world:
+                    raise RuntimeError("Prepared TP process-group lifecycle changed; rebuild the component")
+                if dist.get_rank(process_group) < 0:
+                    raise ValueError("This rank is no longer a member of the prepared TP process group")
+                input_spec.check(hidden)
+                if hidden.layout != torch.strided or hidden.device != prepared_device:
+                    raise ValueError("Prepared TP attention requires strided inputs on its prepared device")
+                return input_spec.shape[:2]
+            _validate_process_group(group, process_group)
+            shape = tuple(hidden.shape) if hidden.ndim == 3 else (-1, -1, -1)
+            dtype = dtypes.index(hidden.dtype) if hidden.dtype in dtypes else -1
+            return check_metadata(shape, dtype, hidden.layout == torch.strided, hidden.device)
+
+        def forward(self, hidden):
+            batch, length = self._check_input(hidden)
+            projected_input = (GatherSequence.apply(hidden) if sequence_parallel
+                               else CopyToTensorParallel.apply(hidden))
+            full_length = length * group.size if sequence_parallel else length
+            q, k, v = self.qkv(projected_input).reshape(
+                batch, full_length, 3, local_heads, head_size,
+            ).permute(2, 0, 3, 1, 4).unbind(0)
+            attended = F.scaled_dot_product_attention(q, k, v, is_causal=True, dropout_p=0.0)
+            partial = F.linear(attended.transpose(1, 2).reshape(batch, full_length, local_width),
+                               self.projection.weight)
+            output = (ReduceScatterSequence.apply(partial) if sequence_parallel
+                      else ReduceTensorParallel.apply(partial))
+            return output if self.projection.bias is None else output + self.projection.bias
+
+    module = declare_parameter_layout(TensorParallelAttention(), "attention.qkv_projection.direct.v1")
+    start, stop = rank * local_width, (rank + 1) * local_width
+    qkv_ranges = tuple((index * config.hidden_size + start, index * config.hidden_size + stop)
+                       for index in range(3))
+    shards = [ParameterShard("qkv.weight", (3 * config.hidden_size, config.hidden_size), 0, qkv_ranges),
+              ParameterShard("projection.weight", (config.hidden_size, config.hidden_size), 1, ((start, stop),))]
+    if config.bias:
+        shards.extend((ParameterShard("qkv.bias", (3 * config.hidden_size,), 0, qkv_ranges),
+                       ParameterShard("projection.bias", (config.hidden_size,),
+                                      gradient_reduction="sum" if sequence_parallel else "none")))
+    module = declare_parameter_sharding(module, ParameterShardingContract(group, rank, tuple(shards)))
+    return declare_forward_rng(module, False)
+
+
 def _check_flash_attention4_tensor(qkv: Any) -> None:
     """Check the native kernel boundary after projection/autocast."""
     import torch
@@ -507,4 +764,4 @@ def build_transformer_engine_attention(
 
 
 __all__ = ("sdpa_attention", "eager_attention", "flash_attention", "flash_attention4",
-           "build_context_parallel_attention", "build_transformer_engine_attention")
+           "build_context_parallel_attention", "build_transformer_engine_attention", "build_tensor_parallel_attention")

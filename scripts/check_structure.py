@@ -35,10 +35,10 @@ LAYERS = {
 # Concrete module cycles are still rejected independently below.
 TRAINING_DEPENDENCIES = {
     "optimizers": frozenset(),
-    "adapters": frozenset({"policy"}),
+    "adapters": frozenset({"optimizers", "policy"}),
     "state": frozenset({"optimizers", "policy"}),
     "pipeline": frozenset({"state"}),
-    "planning": frozenset({"pipeline", "state"}),
+    "planning": frozenset({"optimizers", "pipeline", "state"}),
     "policy": frozenset({"adapters", "optimizers", "state"}),
     "compilation": frozenset({"adapters", "optimizers", "pipeline", "policy", "state"}),
     "engine": frozenset({"adapters", "compilation", "optimizers", "pipeline", "policy", "state"}),

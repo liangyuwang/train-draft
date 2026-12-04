@@ -16,6 +16,8 @@ from typing import Any, Mapping
 from ...core.weights import WeightView
 from ...core.parameter_layout import ParameterPack, bind_parameter_views
 from ...core.parameter_execution import ParameterCheckPlan, bind_parameter_checks
+from ...core.parameter_sharding import collect_parameter_sharding
+from ...core.communication import GroupSpec
 from ...core.step_context import StepContext, bind_step_context, current_step_context
 from ...runtime.parameter_layout import packed_view, split_packed
 from ...runtime.weights import lease_owns_storage
@@ -100,6 +102,11 @@ class FunctionalBlock:
         self.module = module
         self.parameter_names = dict(parameter_names)
         self.parameter_keys = tuple(dict.fromkeys(parameter_names.values()))
+        self._parameter_sharding = MappingProxyType(collect_parameter_sharding(module))
+        self._sharded_parameter_keys = frozenset(
+            self.parameter_names[name] for name, (_, shard) in self._parameter_sharding.items()
+            if shard.is_sharded
+        )
         state = module_layout_state(module, self.parameter_names)
         self._layout_bindings = state.packs
         self._layout_declarations = state.declarations
@@ -152,7 +159,14 @@ class FunctionalBlock:
         """Namespaced snapshots; None is unknown, including legacy pack-only modules."""
         return tuple((item.path, item.contract) for item in self._layout_declarations)
 
+    @property
+    def parameter_sharding(self) -> Mapping[str, Any]:
+        """Immutable local-path metadata; storage shards are not optimizer units."""
+        return self._parameter_sharding
+
     def validate_parameter_layouts(self) -> None:
+        if collect_parameter_sharding(self.module) != self._parameter_sharding:
+            raise RuntimeError("Parameter sharding declarations changed; rebuild the adapter and storage plan")
         state = module_layout_state(self.module, self.parameter_names)
         current = state.packs
         if (not same_layout_snapshot(state.declarations, self._layout_declarations)
@@ -175,8 +189,65 @@ class FunctionalBlock:
 
     def validate_parameter_precision(self, parameters: Any) -> None:
         """Validate selected recipes against resolved store metadata, not initial tensors."""
+        self.validate_optimizer_parameter_precision(parameters)
+
+    def validate_optimizer_parameter_precision(self, parameters: Any, *, optimizer_shards: Any = None) -> None:
+        """Require a matching assembled-task binding before admitting matrix math."""
+        self._schema.check_metadata()
+        parameters = tuple(parameters)
+        bindings = {} if optimizer_shards is None else optimizer_shards
+        declared = {self.parameter_names[name]: (contract, shard)
+                    for name, (contract, shard) in self._parameter_sharding.items()}
+        for parameter in parameters:
+            if parameter.key in self._sharded_parameter_keys and (
+                parameter.optimizer_kind == "muon" or any(
+                    phase.kind in {"matrix", "reduction"} for phase in parameter.optimizer_phases
+                )
+            ):
+                binding = bindings.get(parameter.key)
+                contract, shard = declared[parameter.key]
+                if binding is None:
+                    raise ValueError(
+                        f"Optimizer {parameter.optimizer_kind!r} requires a complete logical matrix for "
+                        f"TP-sharded parameter {parameter.key!r}; provide a distributed optimizer task plan. "
+                        "A TP shard is not an independent optimizer unit."
+                    )
+                def region(value):
+                    return value.global_shape, value.axis, value.ranges, value.gradient_reduction
+                if (binding.store_key != parameter.key or binding.group != contract.group
+                        or binding.rank != contract.group.ranks[contract.rank]
+                        or region(binding.shard) != region(shard)):
+                    raise ValueError(f"Distributed optimizer binding differs from TP parameter {parameter.key!r}")
         if self._component_bindings is not None:
             self._component_bindings.validate_parameters(self.module, parameters)
+
+    def validate_parameter_replication(self, parameter_groups: Mapping[str, GroupSpec], rank: int) -> None:
+        """Match declared TP/SP facts to actual training reduction groups.
+
+        Complementary TP shards cannot be summed as replicas. SP replicas with
+        distinct token contributions require the whole SP group to participate
+        in their one store-owned sum. This does not infer loss normalization or
+        a replica topology for parameters without explicit declarations.
+        """
+        self._schema.check_metadata()
+        for name, (contract, shard) in self._parameter_sharding.items():
+            if contract.group.ranks[contract.rank] != rank:
+                raise ValueError("Parameter sharding declaration rank differs from the training rank")
+            key = self.parameter_names[name]
+            actual = parameter_groups.get(key)
+            if not isinstance(actual, GroupSpec) or rank not in actual.ranks:
+                raise ValueError(f"Missing actual parameter replica group for {key!r}")
+            overlap = set(actual.ranks).intersection(contract.group.ranks)
+            if shard.is_sharded and overlap != {rank}:
+                raise ValueError(
+                    f"TP-sharded parameter {key!r} cannot reduce complementary shards as replicas; "
+                    "its replica group must contain only this rank from the declared TP group"
+                )
+            if shard.axis is None and shard.gradient_reduction == "sum" and overlap != set(contract.group.ranks):
+                raise ValueError(
+                    f"Sequence-parallel parameter {key!r} requires a replica group covering its "
+                    "complete declared group so token-gradient contributions are summed once"
+                )
 
     def _parameters(self, lease: WeightView, *, grad: bool, checked: bool = False) -> tuple[Any, ...]:
         import torch

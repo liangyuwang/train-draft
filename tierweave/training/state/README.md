@@ -12,6 +12,7 @@ This package owns training state over the runtime weight store. Start with
 | [store.py](store.py) | `ParameterStore` construction, allocation, registration and weight leases |
 | [gradients.py](gradients.py) | Accumulation epochs and device/CPU gradient transfers |
 | [optimizer_updates.py](optimizer_updates.py) | Optimizer staging, candidate computation and accepted commits |
+| [optimizer_tasks.py](optimizer_tasks.py) | Host-resident full-unit state, tentative results and local TP master updates |
 | [publication.py](publication.py) | Weight publication, version transitions and retirement |
 | [snapshots.py](snapshots.py) | Existing drained snapshots, restore validation and fingerprints |
 
@@ -24,6 +25,10 @@ State does not depend on the engine or a checkpoint persistence subsystem.
 `state_dict()` and `load_state_dict()` require drained execution and matching
 ownership topology. Public `ParameterStore` and `ParameterSpec` imports remain
 available from both `tierweave.training` and `tierweave.training.state`.
+
+Distributed optimizer plans keep complete state in `optimizer_unit_states`,
+separate from local master shards. Their v3 snapshots include task topology,
+full states and update counters; restore does not infer a different TP layout.
 
 An explicit no-update phase preserves parameter/master values, optimizer state
 and optimizer update counts, but still publishes the next storage epoch. This

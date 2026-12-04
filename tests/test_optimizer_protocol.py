@@ -108,8 +108,8 @@ class OptimizerProtocolTests(unittest.TestCase):
             replace(plan, phases=(*plan.phases[:-1], replace(plan.phases[-1], output_dtype="bfloat16")))
         with self.assertRaisesRegex(ValueError, "unique"):
             replace(plan, states=(*plan.states, plan.states[0]))
-        with self.assertRaisesRegex(ValueError, "same parameter shape"):
-            replace(plan, states=(OptimizerStateSpec("momentum", (2, 4)),))
+        with self.assertRaisesRegex(ValueError, "nonnegative dimensions"):
+            replace(plan, parameter_shape=(2, -4))
 
     def test_execution_placement_is_independent_of_phase_kind(self):
         config = OptimizerConfig()
@@ -126,12 +126,13 @@ class OptimizerProtocolTests(unittest.TestCase):
         plain = OptimizerConfig(kind="test.protocol.momentum_elementwise")
         self.assertFalse(get_optimizer(plain).plan((2, 3), plain).has_cpu_transform)
 
-    def test_same_shape_state_limit_is_explicit(self):
+    def test_state_shapes_are_independent_of_parameter_shape(self):
         class Factored(_MomentumElementwise):
             def state_specs(self, shape, config):
                 return (OptimizerStateSpec("momentum", shape[-1:]),)
-        with self.assertRaisesRegex(ValueError, "same-shape FP32"):
-            Factored().plan((2, 3), OptimizerConfig(kind=Factored.kind))
+        plan = Factored().plan((2, 3), OptimizerConfig(kind=Factored.kind))
+        self.assertEqual(plan.parameter_shape, (2, 3))
+        self.assertEqual(plan.state_spec("momentum").shape, (3,))
 
     def test_registration_cannot_replace_algorithm_or_select_unknown_kind(self):
         with self.assertRaisesRegex(ValueError, "already registered"):

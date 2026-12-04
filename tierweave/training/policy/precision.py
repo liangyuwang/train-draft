@@ -115,6 +115,7 @@ def _validate_ports(profile: AdapterPrecisionProfile, parameters: tuple[Paramete
 
 def resolve_invocation_precision(
     invocations: Sequence[Invocation], parameter_specs: Mapping[str, ParameterSpec], *, rank: int = 0,
+    optimizer_shards: Mapping[str, object] | None = None,
 ) -> tuple[Invocation, ...]:
     """Fill legacy records and reject metadata that contradicts actual storage.
 
@@ -129,7 +130,10 @@ def resolve_invocation_precision(
             raise ValueError(f"Invalid parameter keys for invocation {call.id!r}")
         parameters = tuple(resolve_parameter_precision(parameter_specs[key]) for key in keys)
         validate_parameters = getattr(call.block, "validate_parameter_precision", None)
-        if callable(validate_parameters):
+        validate_sharded = getattr(call.block, "validate_optimizer_parameter_precision", None)
+        if callable(validate_sharded):
+            validate_sharded(parameters, optimizer_shards=optimizer_shards)
+        elif callable(validate_parameters):
             validate_parameters(parameters)
         expected = ResolvedBlockPrecision(parameters)
         declared = call.precision

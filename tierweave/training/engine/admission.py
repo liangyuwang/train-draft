@@ -26,7 +26,7 @@ class StorageSignatures:
         self._entries: Any = None
         self._entries_revision: int | None = None
 
-    def read(self, entries: Mapping[str, Any]) -> tuple[Any, ...]:
+    def read(self, entries: Mapping[str, Any], *, optimizer_plan: Any = None) -> tuple[Any, ...]:
         revision = entries.revision if isinstance(entries, VersionedDict) else None
         changed = ((entries is not self._entries or revision != self._entries_revision)
                    if revision is not None else entries.keys() != self._records.keys())
@@ -53,6 +53,13 @@ class StorageSignatures:
                     and previous[6] and guard == previous[5]):
                 continue
             spec = entry.spec
+            tasks = () if optimizer_plan is None else optimizer_plan.tasks_by_key.get(key, ())
+            if tasks and any(task.optimizer != spec.optimizer for task in tasks):
+                raise ValueError("Distributed optimizer configuration changed; rebuild its task plan and engine")
+            math_shape = tasks[0].shape if tasks else shape
+            plan = algorithm.plan(math_shape, spec.optimizer)
+            if tasks and plan.signature != tasks[0].math_plan.signature:
+                raise ValueError("Distributed optimizer mathematics changed; rebuild its task plan and storage")
             names = frozenset(entry.optimizer_state)
             descriptor = (
                 key, shape, spec.dtype, spec.owner_rank, spec.residency.value,
@@ -60,7 +67,7 @@ class StorageSignatures:
                 getattr(spec, "master_weight_residency", "cpu"),
                 getattr(spec, "optimizer_state_residency", "cpu"),
                 getattr(spec, "grad_storage_dtype", "float32"),
-                algorithm.plan(shape, spec.optimizer).signature,
+                plan.signature,
                 tuple(entry.optimizer_state),
             )
             changed = changed or previous is None or descriptor != previous[3]

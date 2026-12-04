@@ -13,14 +13,14 @@ examples live in the linked guides; this page is the navigation entry point.
 | Source | Responsibility |
 | --- | --- |
 | [gpt/config.py](gpt/config.py) | Architecture settings and component selections |
-| [gpt/composition.py](gpt/composition.py) | `GPTBuilder`, fresh factory construction and scoped overrides |
+| [gpt/composition.py](gpt/composition.py) | `GPTBuilder`, fresh factory construction, scoped overrides and explicit execution parts |
 | [gpt/model.py](gpt/model.py) | Default residual blocks, model composition and explicit execution boundaries |
 | [components/__init__.py](gpt/components/__init__.py) | Component exports and functional package index |
 | [components/registry.py](gpt/components/registry.py) | Registration, selection, capability queries and explicit contract binding |
 | [components/contracts.py](gpt/components/contracts.py) | Correlated mode, precision and communication requirements |
 | [components/precision_recipes.py](gpt/components/precision_recipes.py) | Shared declarations selected explicitly by factories |
 | [components/utils.py](gpt/components/utils.py) | Shared backend loading and input/group validation helpers |
-| [attention/softmax.py](gpt/components/attention/softmax.py) | Causal softmax attention, including local and CP implementations |
+| [attention/softmax.py](gpt/components/attention/softmax.py) | Causal softmax attention, including local, CP and TP/SP implementations |
 | [attention/gated_delta.py](gpt/components/attention/gated_delta.py) | Gated DeltaNet reference recurrence and optional FLA implementation |
 | [ffn/dense.py](gpt/components/ffn/dense.py) | Dense feed-forward computation with configurable activation/gating |
 | [ffn/moe.py](gpt/components/ffn/moe.py) | Routed expert computation and its local/distributed implementations |
@@ -48,7 +48,7 @@ future work; sharing a file does not establish bitwise equality.
 | Declare direct/packed parameters and connect backend weight views | [Parameter layouts](../../docs/parameter_layouts.md) |
 | Bind compute/communication recipes to training precision policies | [Precision contracts](../../docs/precision.md) |
 | Consume per-step controls and preserve them for backward | [Step-dependent behavior](../../docs/step_behavior.md) |
-| Integrate EP/CP modules with explicit input shards and groups | [Module parallelism](../../docs/module_parallelism.md) |
+| Integrate TP/SP, EP or CP modules with explicit input shards and groups | [Module parallelism](../../docs/module_parallelism.md) |
 | Integrate kernel communication and full completion semantics | [Fused operations](../../docs/fused_operations.md) |
 | Understand planned inference/cache ownership | [Inference design](../../docs/inference_design.md) |
 | Change package boundaries or implement a new component | [Development standards](../../docs/development/README.md) |

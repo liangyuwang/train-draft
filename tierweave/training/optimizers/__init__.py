@@ -4,5 +4,9 @@ from .adamw import AdamWOptimizer
 from .muon import MuonOptimizer
 from .config import OptimizerConfig
 from .registry import get_optimizer, register_optimizer
+from .distributed import (DistributedOptimizerPlan, DistributedOptimizerTask, OptimizerMicroGroup,
+                          OptimizerParameterShard, OptimizerRankTransfer, OptimizerShardRoute, OptimizerTaskShard)
 
-__all__ = ["Optimizer", "AdamWOptimizer", "MuonOptimizer", "OptimizerConfig", "get_optimizer", "register_optimizer"]
+__all__ = ["Optimizer", "AdamWOptimizer", "MuonOptimizer", "OptimizerConfig", "get_optimizer", "register_optimizer",
+           "DistributedOptimizerPlan", "DistributedOptimizerTask", "OptimizerMicroGroup",
+           "OptimizerParameterShard", "OptimizerRankTransfer", "OptimizerShardRoute", "OptimizerTaskShard"]

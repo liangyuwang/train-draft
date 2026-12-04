@@ -9,6 +9,7 @@ and completion contracts. Start with [contracts.py](contracts.py).
 | [functional.py](functional.py) | Functional PyTorch blocks with retain/recompute behavior |
 | [schema.py](schema.py) | Prepared module topology, alias paths, injection and effect guards |
 | [layouts.py](layouts.py) | Layout admission, namespaced storage bindings and cheap declaration guards |
+| [optimizer_sharding.py](optimizer_sharding.py) | Bind model TP regions to complete optimizer units and distinct storage keys |
 | [gpt.py](gpt.py) | GPT block partitioning and parameter mapping |
 | [component.py](component.py) | Explicit model-component capability/precision bindings |
 | [parallel.py](parallel.py) | Native parallel invocation and completion registration |

@@ -94,7 +94,7 @@ def _embedding_contracts() -> tuple[ComponentContract, ...]:
                 constraints=(
                     "Activation input is integer token IDs; it has no input gradient.",
                     "Canonical declared subset: autocast disabled; both embedding tables share the weight dtype.",
-                    "Positions start at zero for each full sequence.",
+                    "Positions use the caller-provided offset (default zero) or explicit int32/int64 IDs converted to int64.",
                 ),
                 autocast="disabled",
             ))

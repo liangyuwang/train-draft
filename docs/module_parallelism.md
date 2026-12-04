@@ -1,13 +1,13 @@
-# Expert and context parallel modules
+# Tensor, sequence, expert and context parallel modules
 
-EP belongs to the MoE component; CP belongs to the Attention component. Both are
+EP belongs to the MoE component; TP/SP and CP belong to Attention. All are
 available through `tierweave.modeling.gpt.components`, using the same factory
 interface as the dense components. There is no separate `modeling.parallel`
 strategy layer. The repository supplies reference implementations composed from
 PyTorch Linear, activation, SDPA and autograd collectives; applications may supply
 their own factories or wrappers for existing libraries. There are no custom CUDA
-kernels or mandatory third-party kernel dependencies. TP/SP and tensor-sharded
-optimization are deferred.
+kernels or mandatory third-party kernel dependencies. Attention-only TP with
+default SP and explicit complete-matrix optimizer tasks across TP shards are available.
 
 The [component backend catalogue](component_backends.md) lists registered
 training/prefill/decode capabilities and optional local kernels. Its ScatterMoE
@@ -22,6 +22,96 @@ unchanged.
 | EP MoE | Independent local tokens, `[N,H]` or `[B,S,H]`; output has the same shape. Token counts may differ or be zero. | Router copies share one replica group. Each expert is a complete parameter set present only on its owner lane and any actual expert-DP replicas. |
 | CP Attention | Already-sharded `[B,S_local,H]`; equal-length, contiguous sequence intervals in group-rank order. Output contains the same local query positions. | Complete QKV and output-projection parameters are replicated over the sequence partitions and any actual DP replicas. |
 | TE CP Attention | Already-sharded `[B,S_local,H]` using DualChunkSwap: rank `r` owns global chunks `r` and `2P-1-r` out of `2P` chunks. Local length must be even. | Same complete replicated QKV/projection parameters; local gradient contributions are SUM-reduced once. |
+| TP Attention with SP | Equal contiguous `[B,S_local,H]` sequence shards; gather before QKV, reduce-scatter after O. | QKV rows and O columns are complementary shards. O bias is replicated and its local token gradients need SUM. |
+
+## Attention TP with default SP
+
+```python
+from functools import partial
+from tierweave.core import TensorSpec
+from tierweave.modeling.gpt import (
+    GPTComponents, build_gpt, build_sequential_gpt, build_tensor_parallel_attention,
+)
+from tierweave.modeling.gpt.components import learned_embedding
+
+# The input pipeline supplies equal, contiguous local sequence intervals.
+components = GPTComponents(
+    attention=partial(
+        build_tensor_parallel_attention, group=tp_group, process_group=tp_handle,
+        input_spec=TensorSpec((batch_size, local_length, config.hidden_size), "float32"),
+    ),
+    embedding=partial(learned_embedding, position_offset=global_sequence_start),
+)
+model = build_gpt(config, components,
+                  model_factory=partial(build_sequential_gpt, split_blocks=True))
+local_logits = model(local_token_ids)  # [B, T_local, vocab_size]
+```
+
+The attention factory defaults `sequence_parallel=True`. The first implementation
+uses causal SDPA MHA with `dropout=0` and complete heads per rank; `num_heads`
+must be divisible by the TP size. It does not add GQA, Gated DeltaNet TP,
+CP+TP composition, packed masks or incremental decode. NCCL uses native
+all-gather/reduce-scatter; the CPU Gloo reference emulates reduce-scatter using
+all-reduce and slicing. An explicit `input_spec` prepares fixed local shape,
+dtype and the communication device once, with collective agreement during
+construction. All participants must choose the same preparation protocol.
+Warm forward/recompute then use local guards and the real activation collectives,
+without metadata all-gather, host metadata extraction or group rediscovery.
+Omitting `input_spec` retains cross-rank input validation on each call for the
+dynamic reference path. Neither mode is evidence of measured high-performance
+communication/compute overlap.
+
+QKV keeps the local layout `[Q_local; K_local; V_local]`. Its three global row
+intervals, O's column interval and replicated O bias are explicitly declared
+by `core.ParameterShardingContract`. `collect_parameter_sharding(model)` exposes
+these facts independently of the existing contiguous/packed physical layout.
+Weights must be initialized/loaded from the corresponding global regions;
+constructing independently seeded shards is not a full-model checkpoint loader.
+
+The ordinary learned embedding accepts `position_offset`; a custom input path
+may instead pass explicit `position_ids` to its forward. It has no SP-specific
+class or communicator. Norm, full vocabulary head and non-TP FFN retain their
+ordinary per-token computation and complete hidden dimension. An explicitly
+selected MoE retains its existing local/EP backend and complete expert matrices;
+no expert TP is introduced. `split_blocks=True` is a generic execution-boundary
+option: residual attention and FFN become separate invocations, so their native
+adapters may bind different groups. The original parameter paths, component
+factories and per-layer choices are preserved; no separate TP model constructor
+replaces them.
+
+Training must give complementary TP shards distinct keys and replica groups
+containing only copies of the same shard. `gpt_invocations(...,
+parameter_names=model_path_to_store_key)` supports explicit remapping. SP
+norm/embedding/head/non-EP FFN/router and O-bias gradients are token contributions
+and need exactly one SUM over their actual replica group. Modules install no
+parameter-gradient hooks. Targets and loss normalization cover global tokens;
+the engine example uses local loss sums and a global item count.
+
+`sequence_parallel=False` accepts replicated full-sequence inputs and returns
+replicated outputs. Standalone backward requires identical full-output
+cotangents; non-TP parameter gradients are then complete duplicates. Do not
+reuse SP loss normalization/replica reductions unchanged for that mode. With
+EP, the caller must account for token ownership and dispatch multiplicity;
+the reference recipe uses SP. A communication marker alone cannot establish
+those semantics, so model composition does not infer a generic FFN restriction.
+
+Muon and other reduction/matrix-phase optimizers require a matching
+[complete-unit task plan](optimizers.md#tp-task-execution). The common executor
+gathers gradients to static hosts, runs complete optimizer math with host-resident
+state, and returns update shards. Run TP+SP attention followed by existing EP MoE:
+
+```sh
+torchrun --standalone --nproc-per-node=2 -m examples.train_tensor_parallel --device cpu --steps 2
+torchrun --standalone --nproc-per-node=2 -m examples.train_tensor_parallel --device cpu --optimizer muon --steps 2
+python -m unittest tests.test_tensor_parallel_attention tests.test_tensor_parallel_gpt tests.test_tensor_parallel_training -v
+```
+
+The Gloo checks compare forward/backward with unsharded references and exercise
+two AdamW steps under retain/recompute and resident/streamed storage, plus full-matrix
+Muon updates and host states through the model's joint communication plan. GPU/NCCL
+execution and performance still require hardware validation.
+
+## Context-parallel sequence layout
 
 **The caller supplies the sequence shards. Attention does not scatter its input.**
 The input pipeline or an explicit layout transition performs slicing. CP
@@ -32,9 +122,10 @@ Inputs must have equal batch/sequence lengths across CP ranks and correspond to
 the same batch in the same order. Unequal or packed sequence layouts, padding
 masks and arbitrary position offsets are not part of this initial interface.
 
-The reference GPT's learned embedding starts positions at zero. When composing
-a full GPT over CP shards, supply a position-aware embedding/model input path;
-changing only the Attention factory does not fix global positional embeddings.
+The reference GPT's learned embedding starts positions at zero by default.
+When composing a full GPT over CP shards, supply its `position_offset` or an
+explicit `position_ids` input path; changing only the Attention factory does
+not fix global positional embeddings.
 The runnable example below therefore starts from explicitly sharded hidden
 states and demonstrates the parallel module/training boundary directly.
 

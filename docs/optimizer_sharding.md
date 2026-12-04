@@ -103,10 +103,12 @@ remain global. The caller must normalize losses for the full set of gradient
 contributions, including microbatch accumulation and any module-internal
 reductions. Do not change normalization to the optimizer subgroup size.
 
-Sharding continues to move complete parameters. It does not split a Muon matrix
-or a batch of matrices, and it does not introduce tensor-sharded optimization,
-reduce-scatter, or all-gather. A single large parameter must fit on each chosen
-state owner. Buckets can exceed the soft byte target to preserve that unit.
+DP scope continues to move complete registered local parameters. This setting
+alone does not reconstruct TP matrices or introduce reduce-scatter/all-gather.
+Combine it with an explicit [complete-unit optimizer plan](optimizers.md#tp-task-execution)
+for TP: local masters keep their DP owners, while each full optimizer-state copy
+resides on its planned compute host. A complete task's state must fit on that host.
+Buckets can exceed the soft byte target to preserve their registered unit.
 
 ## Memory, CPU sharing and setup
 
