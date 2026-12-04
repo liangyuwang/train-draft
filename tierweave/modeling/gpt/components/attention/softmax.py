@@ -7,20 +7,22 @@ same global sequence. Backend arithmetic may differ in floating-point rounding.
 
 Implementation index (slot: attention; names are registry selections):
     sdpa -> sdpa_attention
-        PyTorch SDPA; local full sequences; training/prefill.
+        PyTorch SDPA; local CPU/CUDA full sequences; training/prefill; no communication.
     eager -> eager_attention
-        PyTorch explicit causal reference; local full sequences; training/prefill.
+        PyTorch explicit causal reference; local CPU/CUDA full sequences;
+        training/prefill; no communication.
     flash_attn -> flash_attention
         FlashAttention-2; local CUDA kernel; training/prefill; no CP.
     context_parallel -> build_context_parallel_attention
         PyTorch K/V exchange reference; equal contiguous shards;
-        training/prefill; explicit group/handle; dropout=0.
+        CPU/Gloo or CUDA/NCCL; explicit CP group/handle; training/prefill; dropout=0.
     tensor_parallel -> build_tensor_parallel_attention
         PyTorch SDPA; QKV heads/O columns sharded; SP on by default;
-        training/prefill; explicit group/handle; dropout=0.
+        CPU/Gloo or CUDA/NCCL; explicit TP group/handle; training/prefill; dropout=0.
     torch_tensor_parallel -> build_torch_tensor_parallel_attention
         Official PyTorch DTensor Colwise/RowwiseParallel and SDPA; same local
-        parameters and canonical shards; SP on by default; training/prefill.
+        parameters and canonical shards; CPU/Gloo or CUDA/NCCL; explicit TP
+        group/handle; SP on by default; training/prefill.
     flash_attn4 -> flash_attention4
         FlashAttention-4 CuTe; local CUDA kernel; training/prefill;
         NVIDIA GPU; dropout=0; no CP.
@@ -52,6 +54,7 @@ from .....core.module_effects import declare_forward_rng
 from .....core.communication import GroupSpec
 from .....core.tensors import TensorSpec
 from .....communication.binding import bind_communication
+from .....communication.backends.torch_distributed import group_device
 from ..contracts import ComponentCommunication
 from ..precision_recipes import _channel, _matching_contracts
 from ..registry import register_component
@@ -504,11 +507,11 @@ def _build_tensor_parallel_attention(
             operations += ("all_reduce",)
     communication = bind_communication(process_group, group_spec=group,
         operations=operations, implementations=selections, topology=communication_topology)
+    execution_device = None
     if torch_parallel:
         from torch.distributed.tensor import DTensor
 
-        execution_device = (torch.device("cuda", torch.cuda.current_device())
-                            if backend == "nccl" else torch.device("cpu"))
+        execution_device = group_device(backend, torch_module=torch)
     dtypes = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
     prepared_device = None
     prepared_world = None
@@ -534,7 +537,7 @@ def _build_tensor_parallel_attention(
     if input_spec is not None:
         if not isinstance(process_group, dist.ProcessGroup):
             raise TypeError("Prepared TP attention requires a native process group")
-        prepared_device = torch.device("cuda", torch.cuda.current_device()) if backend == "nccl" else torch.device("cpu")
+        prepared_device = execution_device if execution_device is not None else group_device(backend, torch_module=torch)
         prepared_world = dist.group.WORLD
         shape = input_spec.shape if len(input_spec.shape) == 3 else (-1, -1, -1)
         check_metadata(shape, dtypes.index(getattr(torch, input_spec.dtype)), True, prepared_device)

@@ -1,8 +1,12 @@
 """One ordered NCCL batch and its aggregate completion, including failures.
 
+Implementation index (backend/device):
+    torch_nccl_coalesced   NCCL/CUDA; async; aggregate Work and failure result.
+
 The caller prepares homogeneous, nonoverlapping calls and owns tensor lifetime,
 group lifetime and completion. This executable neither plans batches nor waits
 for their aggregate Work. It is explicitly selected, not a default binding op.
+The registration below owns the detailed applicability conditions.
 """
 from __future__ import annotations
 

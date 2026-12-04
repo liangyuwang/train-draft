@@ -18,6 +18,7 @@ def _worker(global_rank, rendezvous):
     from torch.distributed.tensor import DTensor, Replicate, Shard
     from torch.utils.checkpoint import checkpoint, set_checkpoint_early_stop
     from tierweave.core import GroupSpec, TensorSpec
+    from tierweave.communication.backends.torch_distributed import group_device
     from tierweave.core.parameter_sharding import collect_parameter_sharding
     from tierweave.modeling.gpt import GPTConfig
     from tierweave.modeling.gpt.components import (
@@ -51,10 +52,13 @@ def _worker(global_rank, rendezvous):
                     sequence_parallel=sp, input_spec=spec).double()
                 with patch.object(tp, "parallelize_module", wraps=tp.parallelize_module) as parallelize, \
                         patch.object(DeviceMesh, "from_group", wraps=DeviceMesh.from_group) as meshes, \
+                        patch("tierweave.modeling.gpt.components.attention.softmax.group_device",
+                              wraps=group_device) as placement, \
                         patch.object(dist, "new_group", side_effect=AssertionError("Unexpected process group")):
                     local = build_torch_tensor_parallel_attention(config, group, handle,
                         sequence_parallel=sp, input_spec=spec).double()
                 assert parallelize.called and meshes.called, "Backend did not use official TP construction"
+                assert placement.call_count == 1, "TP construction resolved placement more than once"
                 assert collect_parameter_sharding(local) == collect_parameter_sharding(native)
                 weights = {name: _slice_parameter(name, value, rank)
                            for name, value in full.state_dict().items()}
@@ -78,6 +82,8 @@ def _worker(global_rank, rendezvous):
                                                            cotangent[:, interval])
                     with patch.object(tp, "parallelize_module", side_effect=AssertionError("Warm repartition")), \
                             patch.object(DeviceMesh, "from_group", side_effect=AssertionError("Warm mesh construction")), \
+                            patch("tierweave.modeling.gpt.components.attention.softmax.group_device",
+                                  side_effect=AssertionError("Warm device selection")), \
                             patch.object(dist, "get_process_group_ranks", side_effect=AssertionError("Warm member discovery")), \
                             patch.object(dist, "all_gather", side_effect=AssertionError("Native gather or metadata in warm path")), \
                             patch.object(dist, "all_reduce", side_effect=AssertionError("Native reduction in official path")):

@@ -8,7 +8,8 @@ Dispatch and grouped computation change execution, not that global function.
 Implementation index (slot: mlp; all support training/prefill/decode):
     expert_parallel -> build_expert_parallel_moe
         PyTorch reference; all-to-all dispatch/combine and per-expert compute;
-        CPU/CUDA; explicit group/handle and num_experts; equal expert partitions.
+        CPU/Gloo or CUDA/NCCL; explicit EP group/handle and num_experts;
+        equal expert partitions.
     scattermoe -> build_scattermoe
         ScatterMoE grouped GELU experts; local CUDA compute, no EP communication;
         planned expert views or standalone packing; no CUDA autocast.
@@ -17,10 +18,11 @@ Implementation index (slot: mlp; all support training/prefill/decode):
         local FP16/BF16 CUDA-capable NVIDIA GPU compute; no EP communication.
     deep_ep_deepgemm -> build_deep_ep_deepgemm_moe
         DeepEP V2.6 expanded dispatch/combine; DeepGEMM BF16 grouped SwiGLU;
-        explicit EPBuffer, NCCL group and capacity; PyTorch FP32 weight gradients.
+        CUDA/NCCL; explicit EP group, EPBuffer and capacity; PyTorch FP32 weight gradients.
     flash_comm -> build_flash_comm_moe
         FlashComm fused dispatch/FC1 and FC2/combine forward; native all-to-all
-        and PyTorch replay backward; explicit caller-owned EPOverlapKernels.
+        and PyTorch replay backward; CUDA/NCCL; explicit EP group and
+        caller-owned EPOverlapKernels.
 
 All use selected-top-k softmax, with no auxiliary loss or token dropping;
 top_k=1 gives zero router gradient. Parameters remain complete optimizer units.
@@ -104,7 +106,7 @@ def _gelu_parameter_layouts(config: GPTConfig, expert_ids: Any) -> tuple[Paramet
         communication=lambda dtype: (ComponentCommunication(
             implementation="tierweave.communication",
             operations=("all_gather", "all_to_all", "differentiable_all_to_all"),
-            group="ep", adapter="native",
+            group="ep", adapter="native", backends=("gloo", "nccl"),
             forward_protocol="tierweave.parallel.forward.v1", backward_protocol="tierweave.parallel.backward.v1",
             forward=(_channel("shape_metadata", "int64"), _channel("token_counts", "int64"),
                      _channel("expert_indices", "int64"), _channel("dispatched_tokens", dtype),

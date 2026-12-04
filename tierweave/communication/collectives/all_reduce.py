@@ -1,4 +1,10 @@
-"""All-reduce implementations: every rank receives the reduction result."""
+"""All-reduce implementations: every rank receives the reduction result.
+
+Implementation index (backend/device):
+    torch_all_reduce   NCCL/CUDA or Gloo/CPU; sum/max; sync or async.
+
+Detailed conditions are registered below using the shared common.py defaults.
+"""
 from .common import reduction, register
 
 

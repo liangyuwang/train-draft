@@ -28,13 +28,17 @@ def _check_prepared_attention(full, config, group, handle, rank, sp):
     import torch.distributed as dist
     from torch.utils.checkpoint import checkpoint, set_checkpoint_early_stop
     from tierweave.core import TensorSpec
+    from tierweave.communication.backends.torch_distributed import group_device
     from tierweave.modeling.gpt.components import build_tensor_parallel_attention
 
     spec = TensorSpec((2, 3 if sp else 6, 16), "float64")
-    with patch.object(dist, "all_gather", wraps=dist.all_gather) as prepare:
+    with patch.object(dist, "all_gather", wraps=dist.all_gather) as prepare, \
+            patch("tierweave.modeling.gpt.components.attention.softmax.group_device",
+                  wraps=group_device) as placement:
         local = build_tensor_parallel_attention(config, group, handle, sequence_parallel=sp,
                                                 input_spec=spec).double()
         assert prepare.call_count == 1
+        assert placement.call_count == 1
         assert prepare.call_args.args[1].dtype == torch.int64
     local.load_state_dict({name: _slice_parameter(name, value, rank)
                            for name, value in full.state_dict().items()})
@@ -56,6 +60,8 @@ def _check_prepared_attention(full, config, group, handle, rank, sp):
         expected = full(expected_input)
         (expected * cotangent).sum().backward()
         with patch.object(dist, "get_process_group_ranks", side_effect=AssertionError("Warm member discovery")), \
+                patch("tierweave.modeling.gpt.components.attention.softmax.group_device",
+                      side_effect=AssertionError("Warm device selection")), \
                 patch.object(torch.Tensor, "tolist", side_effect=AssertionError("Warm metadata readback")), \
                 patch.object(dist, "all_gather", side_effect=gather_data) as gathered, \
                 patch.object(dist, "all_reduce", wraps=dist.all_reduce) as reduced:
@@ -258,6 +264,24 @@ class TensorParallelConfigurationTests(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch is not installed")
 class TensorParallelAttentionTests(unittest.TestCase):
+    def test_prepared_group_type_is_checked_before_resolving_placement(self):
+        from unittest.mock import patch
+        import torch.distributed as dist
+        from tierweave.core import GroupSpec, TensorSpec
+        from tierweave.modeling.gpt import GPTConfig
+        from tierweave.modeling.gpt.components import build_tensor_parallel_attention
+
+        module = "tierweave.modeling.gpt.components.attention.softmax"
+        group, handle = GroupSpec("tp", "module", (0, 1)), object()
+        with patch(f"{module}._validate_process_group", return_value=handle), \
+                patch.object(dist, "get_rank", return_value=0), \
+                patch.object(dist, "get_backend", return_value="nccl"), \
+                patch(f"{module}.bind_communication"), \
+                patch(f"{module}.group_device", side_effect=AssertionError("Premature device query")), \
+                self.assertRaisesRegex(TypeError, "native process group"):
+            build_tensor_parallel_attention(GPTConfig(17, hidden_size=16, num_heads=4), group, handle,
+                                            input_spec=TensorSpec((1, 3, 16)))
+
     def test_subgroup_outputs_gradients_sp_modes_bias_and_functional_injection(self):
         root = Path(__file__).resolve().parents[1]
         environment = dict(os.environ, OMP_NUM_THREADS="1", MKL_NUM_THREADS="1")

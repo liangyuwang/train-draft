@@ -1,5 +1,30 @@
 # Validation boundaries
 
+## Shared device and transport metadata (2026-12-04)
+
+Runtime's [device capabilities](../tierweave/runtime/backends/device.py) now
+own the CPU/CUDA support check, host-pinning requirement and topology transfer
+kinds consumed by preview/resource compilation. The
+[PyTorch transport adapter](../tierweave/communication/backends/torch_distributed.py)
+owns group-backend validation, device defaults and concrete TP placement, using
+the same immutable backend descriptions registered in the communication catalogue.
+Native parallel adapters and communication bindings share that support check.
+
+An isolated source snapshot excluding local benchmark tools and measurements
+ran **1,632 tests with 24 skips and no failures** in 86.712 seconds using
+Python 3.11.10/PyTorch 2.5.1 CPU. Static validation checked 393 Python files and
+175 project modules with zero errors; `git diff --check` passed.
+
+Tests cover Torch-free CPU/CUDA previews and transport metadata, explicit
+rejection of unsupported selections, resource claims derived from declared
+transfer kinds, and real Gloo native/official Torch TP/SP outputs, gradients
+and recomputation. Concrete TP device selection occurs once during construction
+and is forbidden during warmed forward/backward tests. Existing full validation
+for custom/mutable groups still checks backend metadata without a native
+availability probe or registry scan. Gloo-specific communication formulas,
+component support declarations and checkpoint schemas retain their behavior.
+These checks do not establish CUDA/NCCL numerical results, overlap or throughput.
+
 ## Prepared device operations (2026-12-04)
 
 The first [device-boundary stage](../tierweave/runtime/README.md#prepared-device-operations)

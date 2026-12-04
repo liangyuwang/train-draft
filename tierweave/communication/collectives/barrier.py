@@ -1,4 +1,11 @@
-"""Barrier implementations: synchronize the participating group."""
+"""Barrier implementations: synchronize the participating group.
+
+Implementation index (backend/device):
+    torch_barrier   NCCL/CUDA or Gloo/CPU; sync or async group barrier.
+
+No tensor payload is supplied. Detailed conditions are registered below using
+the shared common.py defaults.
+"""
 from .common import register
 
 

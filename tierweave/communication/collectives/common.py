@@ -1,4 +1,11 @@
-"""Shared inert declarations used by the PyTorch collective families."""
+"""Shared inert declarations used by the PyTorch collective families.
+
+register supplies correlated NCCL/CUDA and Gloo/CPU conditions by default;
+individual registrations may restrict the backend list and completion modes.
+The complete registered records own dtype, reduction, split and layout support.
+All ordinary collectives borrow an explicitly bound process group; TP/EP/CP/DP
+roles are caller choices, not restrictions on these generic operations.
+"""
 from __future__ import annotations
 
 from ..contracts import CommunicationConditions, CommunicationImplementation

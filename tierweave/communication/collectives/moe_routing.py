@@ -1,12 +1,17 @@
 """MoE routing communication; DeepEP implements the expanded routing protocol.
 
+Implementation index (backend/device):
+    deep_ep.dispatch   NCCL/CUDA; BF16 payload; calling-stream joined.
+    deep_ep.combine    NCCL/CUDA; BF16 payload; calling-stream joined.
+
 Navigation: dispatch sends tokens to experts; combine returns expert results to
 token owners. They have distinct operation/semantic IDs within this paired
 protocol, and alternative implementations must preserve each operation's math.
 bind_deep_ep prepares immutable selections and first-order autograd adjoints;
 BoundDeepEPRouting checks the borrowed buffer before each use. Router scoring,
 expert GEMMs and fused compute/communication kernels belong to modeling.
-No dependency is installed or vendored.
+Registrations below own detailed conditions. No dependency is installed or
+vendored.
 """
 from __future__ import annotations
 

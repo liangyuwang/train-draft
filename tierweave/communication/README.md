@@ -12,7 +12,7 @@ or run probes.
 | [catalog.py](catalog.py) | Inert registration storage used by implementation modules |
 | [registry.py](registry.py) | Builtin loading, metadata listing/filtering and explicit selection |
 | [binding.py](binding.py) | Immutable per-group selections and dynamic payload validation |
-| [backends/torch_distributed.py](backends/torch_distributed.py) | PyTorch provider, NCCL/Gloo declarations, explicit availability probes and native group creation/destruction methods |
+| [backends/torch_distributed.py](backends/torch_distributed.py) | Shared NCCL/Gloo declarations, device defaults/placement, explicit availability probes and native group lifecycle |
 | [backends/nccl.py](backends/nccl.py) | NCCL version/initialization evidence and native coalescing API/hook checks |
 | [collectives/all_reduce.py](collectives/all_reduce.py) | Reduction result delivered to every group rank |
 | [collectives/reduce.py](collectives/reduce.py) | Reduction result defined only at the destination rank |
@@ -38,6 +38,16 @@ are backend choices through that provider. A named implementation identifies
 one executable operation. Each implementation has correlated conditions, a
 semantic identity, dependency declarations and a completion contract.
 Declarations are not runtime availability probes or benchmark evidence.
+`backends.torch_distributed.describe_group_backend` validates the fixed builtin
+support table without importing Torch. The same descriptors are registered in
+the catalogue and consumed by group bindings and native parallel adapters.
+`default_group_backend` supplies metadata-only device defaults to training
+previews. `group_device` resolves a concrete current device once during TP
+construction; CPU placement never queries CUDA. Explicit availability probes
+remain separate, and unsupported choices never silently fall back to CPU/Gloo.
+Component device declarations and Gloo-specific SP implementation choices stay
+with their implementations; registering metadata alone adds no native support.
+
 Completion values distinguish `calling_stream_joined` (the output is ordered
 for the calling stream), `calling_stream_or_work` (the caller can request a
 native asynchronous Work), and `work_sequence` (P2P returns one Work per

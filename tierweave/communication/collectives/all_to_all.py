@@ -1,4 +1,13 @@
-"""Rank-ordered equal and variable-split exchanges and their autograd variant."""
+"""Rank-ordered equal and variable-split exchanges and their autograd variant.
+
+Implementation index (backend/device):
+    torch_all_to_all                  NCCL/CUDA or Gloo/CPU; sync or async.
+    torch_differentiable_all_to_all   NCCL/CUDA or Gloo/CPU; sync only;
+                                     autograd pair with inverse splits.
+
+Both accept equal or variable splits. Detailed conditions are registered below
+using the shared common.py defaults.
+"""
 from .common import register
 
 

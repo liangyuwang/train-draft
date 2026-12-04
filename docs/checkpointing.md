@@ -14,6 +14,27 @@ backend uses public DCP APIs from the existing PyTorch 2.5+ dependency; it does
 not require FSDP or DTensor in the training execution path. See the
 [official DCP tutorial](https://docs.pytorch.org/tutorials/recipes/distributed_checkpoint_recipe.html).
 
+## CUDA migration boundary
+
+**Migration status: checkpointing is CUDA-coupled.** Its public RNG selection,
+saved state schema and restore compatibility rules need review when adding a
+different accelerator backend. CPU-only checkpoints remain supported: omitting
+`cuda_devices` does not enumerate or initialize CUDA, and DCP persistence uses
+CPU snapshots and Gloo coordination. This dependency belongs to TierWeave's
+checkpoint contract, not a requirement that DCP always run on CUDA.
+
+| Location | CUDA coupling to handle during migration |
+| --- | --- |
+| [`RNGState`](../tierweave/training/checkpointing/states.py) | The public `cuda_devices` argument, descriptor fields `cuda_streams`/`cuda_devices`, and payload field `torch_cuda` explicitly name CUDA. Named generators accept only CPU/CUDA and record their device types and placements. |
+| [Runtime RNG helpers](../tierweave/runtime/backends/rng.py) | Selected default CUDA generators and CUDA get/set-state callbacks implement capture/restore. Validation creates a scratch generator on the declared device; CPU byte tensors do not make its RNG format portable across backends. |
+| [`ParameterStoreState`](../tierweave/training/checkpointing/store.py) and [restore validation](../tierweave/training/checkpointing/manager.py) | Store descriptors include `device_type`; RNG descriptors include selected device identities. Loading requires matching logical and physical descriptions, so changing device placement is not automatically a supported resume. |
+
+A migration therefore needs an explicit compatibility policy for old checkpoint
+schemas, device identities and RNG formats, alongside any transfer changes.
+Moving native calls behind runtime helpers alone does not decouple the saved
+format. See the repository [CUDA dependency map](cuda_dependencies.md) for the
+other migration boundaries; the current schemas and behavior are unchanged.
+
 ## State owners and usage
 
 ```python

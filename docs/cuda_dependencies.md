@@ -1,0 +1,129 @@
+# CUDA dependencies and migration map
+
+This map locates TierWeave's current CUDA/NCCL assumptions for a future
+Torch-compatible device port. It describes the repository's implementation and
+admitted configurations, not every platform supported by upstream libraries.
+The prepared device boundary currently supports CPU/CUDA only; changing its
+metadata table alone does not enable another accelerator.
+
+**Checkpointing is a CUDA-dependent migration boundary.** Its public RNG
+selection, saved descriptors and restore checks still encode CUDA devices.
+CPU-only checkpointing remains supported; see the
+[checkpoint boundary](#checkpointing) below.
+
+## Contents
+
+- [Runtime execution and memory](#runtime-execution-and-memory)
+- [Communication and TP placement](#communication-and-tp-placement)
+- [Modeling and fused adapters](#modeling-and-fused-adapters)
+- [Checkpointing](#checkpointing)
+- [Support declarations and remaining assumptions](#support-declarations-and-remaining-assumptions)
+- [Maintaining this map](#maintaining-this-map)
+
+## Runtime execution and memory
+
+| Source / entry | CUDA dependency or migration obligation |
+| --- | --- |
+| [backends/torch.py](../tierweave/runtime/backends/torch.py): `TorchBackend`, `_CudaCompletion` | Direct `torch.cuda` device contexts, streams and events; stream dependency waits, completion polling, cleanup and device timing. This is the native execution boundary, including communication queues. Preserve device-side waits and retained tensor lifetimes when replacing it. |
+| [backends/device.py](../tierweave/runtime/backends/device.py): `get_device_capabilities`, `prepare_device_operations`, deferred operations | Fixed CPU/CUDA capabilities; CUDA current-device selection, pinned input staging, nonblocking host/device copies and external event record/wait. Callbacks are prepared before repeated execution; this file does not replace `TorchBackend`'s native stream/completion machinery. |
+| [backends/rng.py](../tierweave/runtime/backends/rng.py): `prepare_rng` and checkpoint helpers | CPU/CUDA-only RNG binding; `torch.cuda.get_rng_state`/`set_rng_state`, CUDA-index-based `fork_rng`, default CUDA generators and device-specific RNG byte-format validation. Recompute replay and checkpoint restore share these mechanics. |
+| [memory.py](../tierweave/runtime/memory.py), [weights.py](../tierweave/runtime/weights.py), [parameter_layout.py](../tierweave/runtime/parameter_layout.py) | Torch allocation, pinning, storage identity/layout and asynchronous copies remain in these owners. `WeightStore` consumes the prepared device binding; pool/layout helpers use their device and pinning arguments. These are not all direct CUDA calls, but transfer completion must remain compatible with leases, buffer reuse and the selected backend. |
+| [profiling.py](../tierweave/runtime/profiling.py), [profiling/database.py](../tierweave/profiling/database.py), [executor.py](../tierweave/runtime/executor.py) | CUDA event timing originates in `TorchBackend`; collectors/exporters retain device timings separately from host spans. `MeasurementSource.CUDA_EVENT` explicitly identifies that measurement source. The profile database itself does not import CUDA or time kernels. |
+
+The shared [device boundary](../tierweave/runtime/README.md#prepared-device-operations)
+owns reusable pin/copy/event/RNG mechanics. The executor and training compiler
+consume completion and lane contracts; mentions of CUDA in their documentation
+do not make their graph algorithms CUDA kernels.
+
+## Communication and TP placement
+
+| Source / entry | CUDA/NCCL dependency or remaining assumption |
+| --- | --- |
+| [backends/torch_distributed.py](../tierweave/communication/backends/torch_distributed.py): `describe_group_backend`, `default_group_backend`, `group_device` | Built-in NCCL-to-CUDA and Gloo-to-CPU mappings, concrete current-device placement and explicit native availability/version probes. Metadata lookup is inert; it does not initialize a device or group. |
+| [collectives/common.py](../tierweave/communication/collectives/common.py): `register` | Collective implementation declarations separately associate NCCL with CUDA and the current other built-in backend, Gloo, with CPU. A backend-table edit does not update these applicability conditions. |
+| [collectives/all_gather.py](../tierweave/communication/collectives/all_gather.py), [collectives/reduce_scatter.py](../tierweave/communication/collectives/reduce_scatter.py) | Native into-tensor all-gather, differentiable all-gather and native reduce-scatter are registered for NCCL only. Explicit list-gather and all-reduce/slice alternatives have separate contracts; preserve their formulas and completion conditions. |
+| [backends/nccl.py](../tierweave/communication/backends/nccl.py), [runtime/communication_policy.py](../tierweave/runtime/communication_policy.py), [runtime/distributed.py](../tierweave/runtime/distributed.py) | NCCL version and initialization evidence, `NCCL_LAUNCH_ORDER_IMPLICIT`, process-local device ownership and independent communication-queue admission. The distributed runtime also supports CPU/Gloo; its NCCL concurrency evidence is backend-specific. |
+| [collectives/coalesced.py](../tierweave/communication/collectives/coalesced.py), [runtime/coalescing.py](../tierweave/runtime/coalescing.py) | CUDA/NCCL tensor/group validation and PyTorch's private `_coalescing_manager` hooks. Aggregate Work, partial-launch failure and completion lifetimes are part of the adapter contract. Training [coalescing admission](../tierweave/training/engine/coalescing.py) consumes this capability. |
+| [attention/softmax.py](../tierweave/modeling/gpt/components/attention/softmax.py): TP builders; [parallel_linear.py](../tierweave/modeling/gpt/components/parallel_linear.py): `make_torch_parallel_linears` | Attention preparation uses shared `group_device`. Official TP linears still choose `DeviceMesh`'s device type with a local NCCL-to-`cuda`/otherwise-`cpu` expression. This remaining placement assumption must be reviewed when adding a backend. Gloo-specific SP formulas also remain with their implementation. |
+
+These are TierWeave's current selected routes, not a claim that all upstream
+Gloo/NCCL capabilities are represented. See the
+[communication catalogue](communication_operations.md) for operation conditions.
+
+## Modeling and fused adapters
+
+CUDA-specific implementations stay beside their mathematical reference family.
+Their device, precision, architecture and layout requirements belong to each
+registration, rather than to a global promise that every component works on
+every Torch device. External kernel libraries are dependencies, not vendored
+implementations.
+
+| Implementation | Source | Current integration dependency |
+| --- | --- | --- |
+| FlashAttention / FlashAttention 4 | [attention/softmax.py](../tierweave/modeling/gpt/components/attention/softmax.py) | External kernels, NVIDIA CUDA tensor and architecture guards; FA4 also binds the current CUDA device. |
+| Transformer Engine context-parallel attention | [attention/softmax.py](../tierweave/modeling/gpt/components/attention/softmax.py), [utils.py](../tierweave/modeling/gpt/components/utils.py), [TE adapter](../tierweave/training/adapters/transformer_engine.py) | NCCL groups, explicit CUDA streams, capability/device checks, stream joins and failure synchronization. |
+| FLA Gated DeltaNet | [attention/gated_delta.py](../tierweave/modeling/gpt/components/attention/gated_delta.py) | FLA/Triton integration with NVIDIA CUDA, architecture and current-device guards. The reference implementation has its own CPU/CUDA support checks. |
+| Liger SwiGLU / RMSNorm | [ffn/dense.py](../tierweave/modeling/gpt/components/ffn/dense.py), [norm/rms.py](../tierweave/modeling/gpt/components/norm/rms.py), [utils.py](../tierweave/modeling/gpt/components/utils.py) | External Liger/Triton kernels and local CUDA tensor validation. |
+| ScatterMoE / SonicMoE | [ffn/moe.py](../tierweave/modeling/gpt/components/ffn/moe.py) | CUDA tensor/precision/autocast constraints. SonicMoE additionally checks NVIDIA architecture/current device and passes the raw CUDA stream handle upstream. |
+| DeepEP + DeepGEMM | [ffn/moe.py](../tierweave/modeling/gpt/components/ffn/moe.py), [DeepEP adapter](../tierweave/training/adapters/deep_ep.py), [moe_routing.py](../tierweave/communication/collectives/moe_routing.py) | NVIDIA CUDA/architecture checks, BF16 tensors, NCCL groups and caller-owned EP buffers; CUDA completion and failure cleanup. Expanded dispatch/combine primitives live in communication. |
+| Triton-distributed FlashComm | [ffn/moe.py](../tierweave/modeling/gpt/components/ffn/moe.py), [FlashComm adapter](../tierweave/training/adapters/flash_comm.py) | Current CUDA device, architecture checks, CUDA control tensors, single-node NCCL groups and caller-owned overlap kernels; CUDA failure cleanup. |
+
+Keep fused compute/communication implementations and their completion adapters
+consistent during migration. Replacing an isolated collective does not replace
+the external kernel's stream, buffer or lifetime protocol. Exact admitted
+versions/shapes/dtypes remain in the source registrations and
+[component backend guide](component_backends.md).
+
+## Checkpointing
+
+**Status: CUDA-dependent interface and saved-state contract; not yet decoupled
+for cross-device-backend restore.** This label includes checkpointing in the
+migration scope even though checkpoint payload tensors are staged on CPU and
+CPU-only save/restore works.
+
+| Source | Dependency to address during migration |
+| --- | --- |
+| [checkpointing/states.py](../tierweave/training/checkpointing/states.py): `RNGState` | Public `cuda_devices` selection, CUDA stream/device descriptors and `torch_cuda` state payload; named generators are restricted to CPU/CUDA. These fields and their validation are part of the saved-state contract. |
+| [runtime/backends/rng.py](../tierweave/runtime/backends/rng.py) | Normalization of CUDA indices, access to selected default CUDA generators, and validation/restoration of backend-specific RNG byte states. Moving calls here did not generalize checkpoint schema or make RNG formats interchangeable. |
+| [checkpointing/store.py](../tierweave/training/checkpointing/store.py), [state/snapshots.py](../tierweave/training/state/snapshots.py), [checkpointing/manager.py](../tierweave/training/checkpointing/manager.py) | Physical layout/device descriptions and exact participant compatibility checks enforce same-layout restore. Another device backend is not automatically an admitted restore target. |
+| [checkpointing/dcp_backend.py](../tierweave/training/checkpointing/dcp_backend.py), [lifecycle.py](../tierweave/training/checkpointing/lifecycle.py) | DCP persistence operates on staged CPU state and an isolated Gloo group for distributed I/O. Persistence alone is not the CUDA coupling; staging, device/RNG descriptions and restore compatibility must be considered together. |
+
+A future port needs an explicit compatibility/migration decision for saved
+descriptors and RNG formats, while preserving validation before live-state
+writes and restoration ordering. This map changes no checkpoint format or API.
+See [checkpointing](checkpointing.md#cuda-migration-boundary) for the owning
+feature's contract.
+
+## Support declarations and remaining assumptions
+
+`devices=("cpu", "cuda")`, optimizer `supported_devices`, accepted transport
+names and default `device="cuda"` arguments describe admitted configurations.
+They are separate from direct CUDA API use. Keep component declarations in
+[modeling](../tierweave/modeling/README.md) and optimizer declarations in
+[optimizers/contracts.py](../tierweave/training/optimizers/contracts.py).
+Preview and resource compilation consume the shared device/transport metadata;
+they must continue to work without importing Torch or probing hardware.
+
+One remaining CUDA-era assumption is in
+[compilation/optimizer_tasks.py](../tierweave/training/compilation/optimizer_tasks.py):
+`lower_optimizer_tasks` uses `device_operations_for(store).pin_host_memory` as
+`host_staging` to decide whether directions for CPU masters need a host copy.
+This matches the current CPU/CUDA cases. Before adding a device that needs a
+host transfer without pinned memory, separate the transfer/residency decision
+from the host allocation's pinning requirement. Generic tensor copies and
+optimizer math remain with their current owners.
+
+## Maintaining this map
+
+When a CUDA-specific call, capability check or saved-state field moves, update
+its source link and owning boundary here. Review direct native operations,
+declarations and persistent-state compatibility separately. A text search for
+`cuda`/`nccl` is useful for locating candidates, but also finds documentation,
+inert metadata and implementations that have independent CPU paths.
+
+For a future Torch-compatible port, validate target-device numerical behavior,
+RNG/recompute/checkpoint restore, asynchronous transfer lifetimes, collective
+ordering and steady-state performance. Existing CPU/Gloo checks and CUDA
+metadata previews do not establish those target-device results; see the
+[validation record](validation.md). Resolve new bindings during preparation
+and preserve the [repeated-execution contract](development/README.md#repeated-execution).

@@ -1,6 +1,7 @@
 """Prepared CPU/CUDA mechanics used by storage and training execution.
 
-Navigation: prepare_device_operations binds tensor operations at construction;
+Navigation: get_device_capabilities supplies inert execution/transfer metadata;
+prepare_device_operations binds tensor operations at construction;
 device_operations_for keeps metadata-only/custom stores on a lazy fallback.
 Callbacks enqueue on the current native stream; the task backend still owns
 completion, scheduling and failure cleanup. No callback synchronizes a device.
@@ -8,9 +9,37 @@ completion, scheduling and failure cleanup. No callback synchronizes a device.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any, Callable
 
 from .rng import prepare_rng
+
+
+@dataclass(frozen=True)
+class DeviceCapabilities:
+    """Supported execution-device metadata, without probing hardware or Torch.
+
+    Transfer kinds name topology paths used by the compiler. Host pinning is
+    declared separately: a transfer path alone does not require pinned memory.
+    These fixed descriptions do not register additional execution backends.
+    """
+
+    device_type: str
+    pin_host_memory: bool
+    host_transfer_kinds: tuple[str, ...]
+
+
+_DEVICE_CAPABILITIES = MappingProxyType({
+    "cpu": DeviceCapabilities("cpu", False, ()),
+    "cuda": DeviceCapabilities("cuda", True, ("h2d", "d2h")),
+})
+
+
+def get_device_capabilities(device_type: str) -> DeviceCapabilities:
+    """Resolve a device type at setup/compile time; never import or probe Torch."""
+    if not isinstance(device_type, str) or device_type not in _DEVICE_CAPABILITIES:
+        raise ValueError(f"Unsupported execution device type {device_type!r}; expected 'cpu' or 'cuda'")
+    return _DEVICE_CAPABILITIES[device_type]
 
 
 @dataclass(frozen=True)
@@ -45,11 +74,11 @@ def prepare_device_operations(device: Any, *, torch_module: Any = None) -> Torch
 
     torch = torch_module
     device = torch.device(device)
-    if device.type not in {"cpu", "cuda"}:
-        raise ValueError("Device operations support CPU or CUDA")
-    if device.type == "cuda" and device.index is None:
+    capabilities = get_device_capabilities(device.type)
+    is_cuda = device.type == "cuda"
+    if is_cuda and device.index is None:
         device = torch.device("cuda", torch.cuda.current_device())
-    pin_host_memory = device.type == "cuda"
+    pin_host_memory = capabilities.pin_host_memory
     tensor_type = torch.Tensor
 
     def stage_cuda(value: Any) -> Any:
@@ -82,8 +111,8 @@ def prepare_device_operations(device: Any, *, torch_module: Any = None) -> Torch
         torch.cuda.current_stream(device).wait_event(event)
 
     return TorchDeviceOperations(device, pin_host_memory, stage_cuda if pin_host_memory else _identity,
-        copy_input, copy_to_host, copy_scalar_to_host, record_external_event if pin_host_memory else None,
-        wait_external_event if pin_host_memory else None, prepare_rng(device, torch_module=torch))
+        copy_input, copy_to_host, copy_scalar_to_host, record_external_event if is_cuda else None,
+        wait_external_event if is_cuda else None, prepare_rng(device, torch_module=torch))
 
 
 class _DeferredDeviceOperations:
@@ -96,9 +125,10 @@ class _DeferredDeviceOperations:
 
     def __init__(self, device: Any) -> None:
         self.device = device
-        self.pin_host_memory = device.type == "cuda"
+        self.pin_host_memory = get_device_capabilities(device.type).pin_host_memory
         if not self.pin_host_memory:
             self.stage_input = _identity
+        if device.type != "cuda":
             self.record_external_event = None
             self.wait_external_event = None
 

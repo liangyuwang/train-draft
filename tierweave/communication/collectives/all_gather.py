@@ -1,4 +1,14 @@
-"""Rank-ordered all-gather; explicit list-to-tensor variant is separately named."""
+"""Rank-ordered all-gather; explicit list-to-tensor variant is separately named.
+
+Implementation index (backend/device):
+    torch_all_gather                  NCCL/CUDA or Gloo/CPU; sync or async.
+    torch_all_gather_into_tensor      NCCL/CUDA; sync or async.
+    torch_all_gather_concat           NCCL/CUDA or Gloo/CPU; sync only;
+                                     explicit list-gather into output chunks.
+    torch_differentiable_all_gather   NCCL/CUDA; sync only; autograd pair.
+
+Detailed conditions are registered below using the shared common.py defaults.
+"""
 from .common import register
 
 
