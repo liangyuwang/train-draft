@@ -40,6 +40,7 @@ with implementations of the same mathematical family together; see the
 | Generic graph certification and inert execution descriptions | `compiler` |
 | Configuration schemas and declared capability metadata | `configuration` |
 | Model computation and kernel input/layout requirements | `modeling` |
+| Registered communication implementations and external transport adapters | `communication` |
 | Precision resolution and training admission | `training/policy`, `training/engine` |
 | Parameter/gradient/optimizer storage and publication epochs | `training/state` |
 | Optimizer mathematics and its structural plan | `training/optimizers` |

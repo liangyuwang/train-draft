@@ -56,6 +56,11 @@ class ComponentCommunication(_PrecisionMetadata):
     rank set. Forward/backward protocols are the adapter's whole-phase protocol
     IDs. Payloads describe semantic data; constraints document opaque internal
     library control encodings. No group is created from this declaration.
+    ``implementation`` names the operation owner, and ``operations`` lists its
+    possible communication operations. An ``opaque`` owner executes the whole
+    fused/distributed component; its internals are not selectable collectives.
+    Native selected implementations live in the constructed module's immutable
+    parallel_communication binding and enter its execution signature.
     """
 
     group: str
@@ -66,6 +71,9 @@ class ComponentCommunication(_PrecisionMetadata):
     forward: tuple[AdapterCommunicationPrecision, ...] = ()
     backward: tuple[AdapterCommunicationPrecision, ...] = ()
     constraints: tuple[str, ...] = ()
+    implementation: str | None = None
+    operations: tuple[str, ...] = ()
+    opaque: bool = False
 
     def __post_init__(self) -> None:
         _text(self.group, "communication group slot")
@@ -77,6 +85,13 @@ class ComponentCommunication(_PrecisionMetadata):
         if not self.backends:
             raise ValueError("Communication backends must be explicit and nonempty")
         object.__setattr__(self, "constraints", _texts(self.constraints, "communication constraints"))
+        if self.implementation is not None:
+            _text(self.implementation, "communication implementation")
+        object.__setattr__(self, "operations", _texts(self.operations, "communication operations"))
+        if type(self.opaque) is not bool:
+            raise TypeError("Communication opaque must be a bool")
+        if self.opaque and self.implementation is None:
+            raise ValueError("Opaque communication must name its whole-operation implementation")
         for phase in ("forward", "backward"):
             object.__setattr__(self, phase, _payloads(getattr(self, phase), phase))
         if self.backward and self.backward_protocol is None:
@@ -86,7 +101,8 @@ class ComponentCommunication(_PrecisionMetadata):
         return {"group": self.group, "adapter": self.adapter,
                 "forward_protocol": self.forward_protocol, "backward_protocol": self.backward_protocol,
                 "backends": list(self.backends), "forward": [item.to_dict() for item in self.forward],
-                "backward": [item.to_dict() for item in self.backward], "constraints": list(self.constraints)}
+                "backward": [item.to_dict() for item in self.backward], "constraints": list(self.constraints),
+                "implementation": self.implementation, "operations": list(self.operations), "opaque": self.opaque}
 
 
 @dataclass(frozen=True)

@@ -49,6 +49,7 @@ READMEs locate code; feature documents explain its contracts; the
 
 | Topic | Contract or guide |
 | --- | --- |
+| Registered communication operations, backends and applicability | [Communication operations](communication_operations.md) |
 | Independent queues and negotiated fallback | [Communication concurrency](communication_concurrency.md) |
 | Planned collective batching and completion boundaries | [Collective coalescing](collective_coalescing.md) |
 | Configuration registry, declared capabilities and plan previews | [Public interfaces](public_interfaces.md) |

@@ -1,0 +1,92 @@
+"""NCCL version and initialization evidence for independent communication queues.
+
+This adapter is lazy and does not initialize distributed state. The caller owns
+its previous setup evidence and decides when the bound execution may use it.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import inspect
+import os
+import re
+from typing import Any
+
+
+@dataclass(frozen=True)
+class CommunicationCapability:
+    """Pickle-friendly local evidence, negotiated before graph certification.
+
+    ``supported`` means independent queues may be submitted safely. It does
+    not promise concurrent hardware execution or a throughput improvement.
+    """
+
+    supported: bool
+    reason: str
+    nccl_version: tuple[int, int, int] | None = None
+    initialization: str = "unknown"
+
+
+def _nccl_version(torch: Any) -> tuple[int, int, int] | None:
+    try:
+        value = torch.cuda.nccl.version()
+    except (AttributeError, RuntimeError, TypeError):
+        return None
+    if isinstance(value, tuple) and len(value) == 3 and all(type(part) is int for part in value):
+        return value
+    # NCCL_VERSION_CODE uses MAJOR*10000 + MINOR*100 + PATCH since NCCL 2.9.
+    if type(value) is int and value >= 10000:
+        return value // 10000, value % 10000 // 100, value % 100
+    return None
+
+
+def coalescing_library_error(version: str, nccl: tuple[int, int, int] | None, manager: Any) -> str | None:
+    """Explain an unsupported loaded-library protocol without submitting work."""
+    if nccl is None or nccl < (2, 2, 0):
+        return "Loaded NCCL does not provide collective grouping"
+    version_match = re.match(r"^(\d+)\.(\d+)", version)
+    if version_match is None or int(version_match[1]) != 2 or int(version_match[2]) < 5:
+        return "Collective coalescing requires the supported PyTorch 2.x API (2.5+)"
+    if not callable(manager) or not {"group", "device", "async_ops"}.issubset(inspect.signature(manager).parameters):
+        return "PyTorch collective manager has an unsupported interface"
+    return None
+
+
+def coalescing_group_error(backend: str, handle: Any) -> str | None:
+    """Inspect one borrowed native group; the caller owns its setup cache."""
+    if backend != "nccl":
+        return "Device process groups are not uniformly NCCL"
+    if any(not callable(getattr(handle, method, None)) for method in (
+        "_start_coalescing", "_end_coalescing", "allreduce_coalesced",
+    )):
+        return "NCCL process group lacks collective coalescing hooks"
+    return None
+
+
+def prepare_nccl_environment(previous: CommunicationCapability | None = None) -> CommunicationCapability:
+    """Prepare automatic ordering BEFORE initializing any NCCL communicator.
+
+    Repository entry points call this before ``dist.init_process_group``.
+    Calling it after distributed initialization never changes the environment:
+    NCCL may already have cached its parameters, so unknown setups fall back.
+    External libraries must likewise not initialize NCCL before this hook.
+    """
+    import torch
+    import torch.distributed as dist
+
+    version = _nccl_version(torch)
+    setting = os.environ.get("NCCL_LAUNCH_ORDER_IMPLICIT")
+    if previous is not None and previous.supported:
+        if setting == "1" and version == previous.nccl_version:
+            return previous
+        return CommunicationCapability(False, "NCCL configuration changed after preparation", version)
+    if dist.is_initialized():
+        return CommunicationCapability(False, "NCCL initialization settings were not established by the runtime", version)
+    if version is None or version < (2, 26, 0):
+        return CommunicationCapability(False, "Loaded NCCL does not support implicit launch ordering", version)
+    if setting not in (None, "1"):
+        return CommunicationCapability(False, "NCCL implicit ordering was explicitly disabled or unrecognized", version)
+    os.environ.setdefault("NCCL_LAUNCH_ORDER_IMPLICIT", "1")
+    return CommunicationCapability(True, "Implicit ordering configured before distributed initialization",
+                                   version, "before_distributed_init")
+__all__ = ("CommunicationCapability", "prepare_nccl_environment",
+           "coalescing_library_error", "coalescing_group_error")

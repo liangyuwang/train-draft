@@ -51,6 +51,7 @@ future work; sharing a file does not establish bitwise equality.
 | Consume per-step controls and preserve them for backward | [Step-dependent behavior](../../docs/step_behavior.md) |
 | Integrate TP/SP, EP or CP modules with explicit input shards and groups | [Module parallelism](../../docs/module_parallelism.md) |
 | Integrate kernel communication and full completion semantics | [Fused operations](../../docs/fused_operations.md) |
+| Select shared communication implementations without splitting fused kernels | [Communication operations](../../docs/communication_operations.md) |
 | Understand planned inference/cache ownership | [Inference design](../../docs/inference_design.md) |
 | Change package boundaries or implement a new component | [Development standards](../../docs/development/README.md) |
 
@@ -76,7 +77,10 @@ automatic precision alignment.
 
 ## Ownership and integration
 
-Modeling may depend on shared `core` contracts. Runtime storage, allocation and
+Modeling may depend on shared `core` contracts and `communication` operations.
+Native collectives use prepared registered bindings; model-specific compute and
+communication fusion retains its complete component semantics.
+Runtime storage, allocation and
 execution mechanisms stay in `runtime`; training schedules, state and completion
 adapters stay in [training](../training/README.md). Modeling imports neither
 layer. Importing this package also leaves PyTorch and optional kernels unloaded.

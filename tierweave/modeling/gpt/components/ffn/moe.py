@@ -36,13 +36,14 @@ Exact dependencies, dtypes and constraints are in each register_component record
 """
 from __future__ import annotations
 
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from ...config import GPTConfig
 from .dense import gelu_mlp, swiglu_mlp
 from ..contracts import ComponentCommunication
 from ..precision_recipes import _channel, _matching_contracts
 from ..registry import register_component
+from .....communication.binding import bind_communication
 from ..utils import _named_parameter_checks, _parameter_check_values, _validate_process_group
 from .....core.communication import GroupSpec
 from .....core.parameter_layout import ParameterPack, declare_parameter_layout, get_parameter_view
@@ -101,6 +102,8 @@ def _gelu_parameter_layouts(config: GPTConfig, expert_ids: Any) -> tuple[Paramet
                                           "router_matmul_arithmetic": "backend_defined"},
         backward_guarantees={"selected_softmax_operands": "float32", "arithmetic": "backend_defined"},
         communication=lambda dtype: (ComponentCommunication(
+            implementation="tierweave.communication",
+            operations=("all_gather", "all_to_all", "differentiable_all_to_all"),
             group="ep", adapter="native",
             forward_protocol="tierweave.parallel.forward.v1", backward_protocol="tierweave.parallel.backward.v1",
             forward=(_channel("shape_metadata", "int64"), _channel("token_counts", "int64"),
@@ -122,6 +125,8 @@ def build_expert_parallel_moe(
     config: GPTConfig, group: GroupSpec, process_group: Any, *, num_experts: int, top_k: int = 2,
     expert_factory: Callable[[GPTConfig], Any] | None = None,
     expert_signature: str | None = None,
+    communication_implementations: Mapping[str, str] | None = None,
+    communication_topology: str = "unknown",
 ) -> Any:
     """Build a dropless MoE over independent local token batches.
 
@@ -163,7 +168,10 @@ def build_expert_parallel_moe(
     import torch
     from torch import nn
     import torch.distributed as dist
-    from torch.distributed.nn.functional import all_to_all_single
+
+    communication = bind_communication(process_group, group_spec=group,
+        operations=("all_gather", "all_to_all", "differentiable_all_to_all"),
+        implementations=communication_implementations, topology=communication_topology)
 
     factory = gelu_mlp if expert_factory is None else expert_factory
     local_count = num_experts // group.size
@@ -187,15 +195,19 @@ def build_expert_parallel_moe(
             self.experts = nn.ModuleDict(experts)
             self.parallel_group = group
             self.parallel_process_group = process_group
+            self.parallel_communication = communication
             self.parallel_signature = (
                 f"ep-moe.v1;hidden={config.hidden_size};intermediate={config.intermediate_size};"
                 f"experts={num_experts};top_k={top_k};bias={config.bias};ranks={group.size};"
                 f"expert={expert_signature!r};"
                 "input=local-independent-tokens;gates=selected-softmax;"
-                "control=shape-dtype-all_gather;dispatch=all_to_all_single"
+                "control=shape-dtype-all_gather;dispatch=all_to_all_single;"
+                f"communication={communication.signature!r}"
             )
 
         def forward(self, hidden):
+            if self.parallel_communication is not communication:
+                raise RuntimeError("EP communication binding changed; rebuild the component")
             if not isinstance(hidden, torch.Tensor):
                 raise TypeError("EP MoE input must be a Tensor")
             dtype_ids = {torch.float16: 1, torch.bfloat16: 2, torch.float32: 3, torch.float64: 4}
@@ -204,7 +216,7 @@ def build_expert_parallel_moe(
                 config.hidden_size, dtype_ids.get(hidden.dtype, 0), int(hidden.layout == torch.strided),
             ), device=hidden.device, dtype=torch.long)
             gathered = [torch.empty_like(metadata) for _ in range(group.size)]
-            dist.all_gather(gathered, metadata, group=process_group)
+            communication.all_gather(gathered, metadata)
             layouts = [value.tolist() for value in gathered]
             if (any(not valid or width != configured or not dtype or not strided
                     for valid, width, configured, dtype, strided in layouts)
@@ -219,16 +231,15 @@ def build_expert_parallel_moe(
             order = destinations.argsort(stable=True)
             send_counts = torch.bincount(destinations, minlength=group.size)
             receive_counts = torch.empty_like(send_counts)
-            dist.all_to_all_single(receive_counts, send_counts, group=process_group)
+            communication.all_to_all_single(receive_counts, send_counts)
             # Native all_to_all_single uses host split vectors. Counts may vary
             # per rank and per call; reading them is an explicit control sync.
             send_splits = send_counts.tolist()
             receive_splits = receive_counts.tolist()
             received_ids = torch.empty(sum(receive_splits), device=flat.device, dtype=torch.long)
-            dist.all_to_all_single(
+            communication.all_to_all_single(
                 received_ids, expert_ids[order].contiguous(),
                 output_split_sizes=receive_splits, input_split_sizes=send_splits,
-                group=process_group,
             )
             # Even an empty local token batch must participate in backward.
             # Autograd collectives need a backward node even if this rank has
@@ -237,10 +248,9 @@ def build_expert_parallel_moe(
             dispatched = flat[token_ids[order]]
             if torch.is_grad_enabled() and not dispatched.requires_grad:
                 dispatched.requires_grad_()
-            received = all_to_all_single(
+            received = communication.functional_all_to_all_single(
                 flat.new_empty((sum(receive_splits), config.hidden_size)), dispatched,
                 output_split_sizes=receive_splits, input_split_sizes=send_splits,
-                group=process_group,
             )
             computed = received * 0.0
             for index, expert in self.experts.items():
@@ -250,10 +260,9 @@ def build_expert_parallel_moe(
                     if result.shape != (rows.numel(), config.hidden_size):
                         raise ValueError("An EP expert must preserve [tokens, hidden] shape")
                     computed = computed.index_copy(0, rows, result)
-            returned = all_to_all_single(
+            returned = communication.functional_all_to_all_single(
                 flat.new_empty((sum(send_splits), config.hidden_size)), computed,
                 output_split_sizes=send_splits, input_split_sizes=receive_splits,
-                group=process_group,
             )
             weighted = returned * gates.reshape(-1)[order, None]
             result = flat.new_zeros(flat.shape).index_add(0, token_ids[order], weighted)
@@ -542,6 +551,7 @@ __all__ = ("build_expert_parallel_moe", "build_scattermoe", "build_sonicmoe",
                              "weight_gradient_operands": "float32", "weight_gradient_temporary": "float32",
                              "matmul_arithmetic": "backend_defined", "gate_gradient": "float32"},
         communication=lambda dtype: (ComponentCommunication(
+            implementation="deep_ep", operations=("all_gather", "dispatch", "combine"),
             group="ep", adapter="deep_ep", backends=("nccl",),
             forward_protocol="tierweave.deep_ep.forward.v1", backward_protocol="tierweave.deep_ep.backward.v1",
             forward=(_channel("validity", "int32"), _channel("dispatched_tokens", dtype),
@@ -567,6 +577,7 @@ __all__ = ("build_expert_parallel_moe", "build_scattermoe", "build_sonicmoe",
 def build_deep_ep_deepgemm_moe(
     config: GPTConfig, group: GroupSpec, process_group: Any, *, buffer: Any,
     num_experts: int, max_tokens_per_rank: int, top_k: int = 2,
+    routing_implementations: Mapping[str, str] | None = None,
 ) -> Any:
     """DeepEP expanded dispatch/combine around DeepGEMM BF16 SwiGLU experts.
 
@@ -629,44 +640,12 @@ def build_deep_ep_deepgemm_moe(
     local_count = num_experts // group.size
     first_expert = dist.get_rank(process_group) * local_count
     runtime = buffer.runtime
-    synchronous = dict(async_with_compute_stream=False, allocate_on_comm_stream=False,
-                       defer_epilogue=False)
+    from .....communication.collectives.moe_routing import bind_deep_ep
 
-    class Dispatch(torch.autograd.Function):
-        @staticmethod
-        def forward(ctx, x, ids, gates):
-            received, _, weights, handle, _ = buffer.dispatch(
-                x, ids, gates, num_experts=num_experts,
-                num_max_tokens_per_rank=max_tokens_per_rank, expert_alignment=alignment,
-                do_cpu_sync=True, do_expand=True, do_zero_padding=True, **synchronous,
-            )
-            ctx.handle = handle
-            return received, weights, handle
-
-        @staticmethod
-        @once_differentiable
-        def backward(ctx, dx, dgates, unused_handle):
-            dx, dgates, _ = buffer.combine(
-                dx.contiguous(), ctx.handle, topk_weights=dgates.contiguous(), **synchronous,
-            )
-            return dx, None, dgates
-
-    class Combine(torch.autograd.Function):
-        @staticmethod
-        def forward(ctx, x, handle):
-            ctx.handle = handle
-            output, _, _ = buffer.combine(x, handle, **synchronous)
-            return output
-
-        @staticmethod
-        @once_differentiable
-        def backward(ctx, dy):
-            dx, _, _, _, _ = buffer.dispatch(
-                dy.contiguous(), handle=ctx.handle, num_experts=num_experts,
-                num_sms=ctx.handle.num_sms, do_expand=True, do_zero_padding=True,
-                **synchronous,
-            )
-            return dx, None
+    routing = bind_deep_ep(buffer, group_spec=group, num_experts=num_experts,
+        max_tokens_per_rank=max_tokens_per_rank, expert_alignment=alignment,
+        implementations=routing_implementations)
+    communication = bind_communication(process_group, group_spec=group, operations=("all_gather",))
 
     class GroupedLinear(torch.autograd.Function):
         @staticmethod
@@ -705,11 +684,14 @@ def build_deep_ep_deepgemm_moe(
             self.parallel_process_group = process_group
             self.parallel_adapter = "deep_ep"
             self.parallel_buffer = buffer
+            self.parallel_communication = communication
+            self.parallel_routing = routing
             self.parallel_signature = (
                 f"deep-ep-v2.6-deepgemm-bf16.v1;hidden={config.hidden_size};"
                 f"intermediate={config.intermediate_size};experts={num_experts};top_k={top_k};"
                 f"capacity={max_tokens_per_rank};alignment={alignment};ranks={group.size};"
-                "swiglu;bias=False;selected-softmax;sync-expand;wgrad=torch-fp32"
+                "swiglu;bias=False;selected-softmax;sync-expand;wgrad=torch-fp32;"
+                f"communication={communication.signature!r};routing={routing.signature!r}"
             )
 
         def parameter_layouts(self):
@@ -718,6 +700,8 @@ def build_deep_ep_deepgemm_moe(
             return self._parameter_layouts_cache
 
         def forward(self, hidden):
+            if self.parallel_communication is not communication or self.parallel_routing is not routing:
+                raise RuntimeError("DeepEP communication binding changed; rebuild the component")
             if (self.parallel_buffer is not buffer or buffer.runtime is not runtime
                     or buffer.group is not process_group):
                 raise RuntimeError("DeepEP buffer binding changed or was destroyed")
@@ -732,14 +716,14 @@ def build_deep_ep_deepgemm_moe(
             # No peer may enter dispatch while another rejects its local input.
             metadata = torch.tensor([int(valid)], device=device, dtype=torch.int32)
             checks = [torch.empty_like(metadata) for _ in range(group.size)]
-            dist.all_gather(checks, metadata, group=process_group)
+            communication.all_gather(checks, metadata)
             if any(not item.item() for item in checks):
                 raise ValueError("DeepEP ranks need matching BF16 CUDA inputs/parameters without autocast or "
                                  "torch.compile; Token count must not exceed max_tokens_per_rank")
             flat = hidden.reshape(-1, config.hidden_size).contiguous()
             selected, ids = self.router(flat).float().topk(top_k, dim=-1)
             gates = selected.softmax(dim=-1)
-            received, weights, handle = Dispatch.apply(flat, ids.to(deep_ep.topk_idx_t), gates)
+            received, weights, handle = routing.dispatch(flat, ids.to(deep_ep.topk_idx_t), gates)
             # Expanded psum stores aligned-start + actual-count for each expert.
             # Its differences are NOT the unpadded expert counts.
             ends = handle.psum_num_recv_tokens_per_expert
@@ -759,7 +743,7 @@ def build_deep_ep_deepgemm_moe(
             gate, up = projected.chunk(2, dim=-1)
             activated = F.silu(gate) * up
             computed = GroupedLinear.apply(activated, down, layout)
-            return Combine.apply((computed * weights[:, None]).contiguous(), handle).reshape(hidden.shape)
+            return routing.combine((computed * weights[:, None]).contiguous(), handle).reshape(hidden.shape)
 
     module = DeepEPDeepGEMMMoE()
     return declare_parameter_layout(module, "moe.swiglu_expert_major.v1", packs=module.parameter_layouts())
@@ -784,14 +768,15 @@ def _validate_deep_ep_tensors(hidden: Any, parameters: Any, device: Any, width: 
 
 def _flash_comm_reference_replay(
     hidden: Any, indices: Any, gates: Any, w1: Any, w2: Any,
-    process_group: Any, group_size: int, first_expert: int,
+    process_group: Any, group_size: int, first_expert: int, *, communication: Any = None,
 ) -> Any:
     """Differentiable native EP replay for the FlashComm backward only."""
     import torch
-    import torch.distributed as dist
-    from torch.distributed.nn.functional import all_to_all_single
     from torch.nn import functional as F
 
+    if communication is None:
+        communication = bind_communication(process_group,
+            operations=("all_to_all", "differentiable_all_to_all"))
     local_count = w1.shape[0]
     token_ids = torch.arange(hidden.shape[0], device=hidden.device).repeat_interleave(indices.shape[1])
     expert_ids = indices.reshape(-1)
@@ -799,19 +784,18 @@ def _flash_comm_reference_replay(
     order = destinations.argsort(stable=True)
     send_counts = torch.bincount(destinations, minlength=group_size)
     receive_counts = torch.empty_like(send_counts)
-    dist.all_to_all_single(receive_counts, send_counts, group=process_group)
+    communication.all_to_all_single(receive_counts, send_counts)
     send_splits, receive_splits = send_counts.tolist(), receive_counts.tolist()
     received_ids = torch.empty(sum(receive_splits), dtype=torch.long, device=hidden.device)
-    dist.all_to_all_single(received_ids, expert_ids[order].contiguous(),
-                          output_split_sizes=receive_splits, input_split_sizes=send_splits,
-                          group=process_group)
-    received = all_to_all_single(
+    communication.all_to_all_single(received_ids, expert_ids[order].contiguous(),
+                                   output_split_sizes=receive_splits, input_split_sizes=send_splits)
+    received = communication.functional_all_to_all_single(
         hidden.new_empty((sum(receive_splits), hidden.shape[1])), hidden[token_ids[order]].contiguous(),
-        output_split_sizes=receive_splits, input_split_sizes=send_splits, group=process_group,
+        output_split_sizes=receive_splits, input_split_sizes=send_splits,
     )
-    received_gates = all_to_all_single(
+    received_gates = communication.functional_all_to_all_single(
         gates.new_empty((sum(receive_splits), 1)), gates.reshape(-1)[order, None].contiguous(),
-        output_split_sizes=receive_splits, input_split_sizes=send_splits, group=process_group,
+        output_split_sizes=receive_splits, input_split_sizes=send_splits,
     )
     # Keep both transport adjoints and all complete matrices in the graph even
     # when this rank receives no tokens or has unused experts.
@@ -824,9 +808,9 @@ def _flash_comm_reference_replay(
             weighted = (F.silu(gate).float() * up.float()
                         * received_gates.index_select(0, rows)).to(received.dtype)
             computed = computed.index_copy(0, rows, F.linear(weighted, w2[index]))
-    returned = all_to_all_single(
+    returned = communication.functional_all_to_all_single(
         hidden.new_empty((sum(send_splits), hidden.shape[1])), computed,
-        output_split_sizes=send_splits, input_split_sizes=receive_splits, group=process_group,
+        output_split_sizes=send_splits, input_split_sizes=receive_splits,
     )
     return hidden.new_zeros(hidden.shape).index_add(0, token_ids[order], returned)
 
@@ -842,6 +826,8 @@ def _flash_comm_reference_replay(
         backward_guarantees={"replay_gates": "float32", "replay_weighted_activation_temporary": "float32",
                              "matmul_arithmetic": "backend_defined"},
         communication=lambda dtype: (ComponentCommunication(
+            implementation="flash_comm.ep_overlap", opaque=True,
+            operations=("dispatch_group_gemm", "group_gemm_combine", "native_ep_replay"),
             group="ep", adapter="flash_comm", backends=("nccl",),
             forward_protocol="tierweave.flash_comm.forward.v1", backward_protocol="tierweave.flash_comm.backward.v1",
             forward=(_channel("validity", "int32"), _channel("global_expert_counts", "int64", reduction="sum"),
@@ -942,6 +928,8 @@ def build_flash_comm_moe(
                 kernels.check_num_worst_tokens, kernels.capacity_coeff)
 
     bound_context = context_signature()
+    communication = bind_communication(process_group, group_spec=group,
+        operations=("all_gather", "all_reduce", "all_to_all", "differentiable_all_to_all"))
 
     class FlashForward(torch.autograd.Function):
         @staticmethod
@@ -971,7 +959,7 @@ def build_flash_comm_moe(
                 variables = tuple(value.detach().requires_grad_() for value in (hidden, gates, w1, w2))
                 output = _flash_comm_reference_replay(
                     variables[0], indices, variables[1], variables[2], variables[3],
-                    process_group, group.size, first_expert,
+                    process_group, group.size, first_expert, communication=communication,
                 )
                 dx, dgates, dw1, dw2 = torch.autograd.grad(output, variables, grad_output,
                                                          create_graph=False, retain_graph=False)
@@ -987,12 +975,14 @@ def build_flash_comm_moe(
             self.parallel_process_group = process_group
             self.parallel_adapter = "flash_comm"
             self.parallel_buffer = kernels
+            self.parallel_communication = communication
             self.parallel_signature = (
                 f"flash-comm-swiglu.v1;hidden={config.hidden_size};intermediate={config.intermediate_size};"
                 f"experts={num_experts};top_k={top_k};ranks={group.size};max_tokens={bound_context[1]};"
                 f"alignment={bound_context[2]};num_worst_tokens={bound_context[3]};"
                 f"check_num_worst_tokens={bound_context[4]};capacity={bound_context[5]};"
-                "gates=selected-softmax-fp32;forward=flashcomm;backward=native-all2all-replay;bias=False"
+                "gates=selected-softmax-fp32;forward=flashcomm;backward=native-all2all-replay;bias=False;"
+                f"communication={communication.signature!r}"
             )
 
         def parameter_layouts(self):
@@ -1001,6 +991,8 @@ def build_flash_comm_moe(
             return self._parameter_layouts_cache
 
         def forward(self, hidden):
+            if self.parallel_communication is not communication:
+                raise RuntimeError("FlashComm communication binding changed; rebuild the component")
             if context_signature() != bound_context or self.parallel_buffer is not kernels:
                 raise ValueError("FlashComm context changed after module construction")
             if _validate_process_group(group, process_group) is not process_group:
@@ -1020,7 +1012,7 @@ def build_flash_comm_moe(
             # validated: a malformed injected router can live on CPU or meta.
             validity = torch.tensor([int(local)], device=control_device, dtype=torch.int32)
             checks = [torch.empty_like(validity) for _ in range(group.size)]
-            dist.all_gather(checks, validity, group=process_group)
+            communication.all_gather(checks, validity)
             if any(not check.item() for check in checks):
                 raise ValueError("flash_comm ranks require nonempty plain matching BF16 CUDA tensors within token capacity, "
                                  "on the bound current device without autocast or torch.compile")
@@ -1029,7 +1021,7 @@ def build_flash_comm_moe(
             # All ranks inspect the same global counts and therefore take the
             # same rejection branch before a zero-extent fused dispatch/GEMM.
             global_counts = torch.bincount(indices.reshape(-1), minlength=num_experts)
-            dist.all_reduce(global_counts, op=dist.ReduceOp.SUM, group=process_group)
+            communication.all_reduce(global_counts)
             alignment = bound_context[2]
             aligned = ((global_counts + alignment - 1) // alignment) * alignment
             if (aligned.reshape(group.size, local_count).sum(1) == 0).any().item():

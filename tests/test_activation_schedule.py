@@ -173,7 +173,8 @@ class ActivationScheduleTests(unittest.TestCase):
 
     def test_legacy_dp_uses_full_certification_independently_of_local_policy(self):
         # Compile real DP rank graphs without PipelineConfig. Only transport
-        # and execution are mocked; setup validation and certification run.
+        # and execution are mocked; graph setup validation and certification
+        # run without constructing live process-group bindings.
         mesh = ParallelMesh(2, 1)
         batches = (Microbatch(TensorMetadata(), TensorMetadata()),)
         loss_fn = lambda *_: None
@@ -193,12 +194,14 @@ class ActivationScheduleTests(unittest.TestCase):
                     block = SimpleNamespace(parameter_keys=("weight",), activation_policy=policy)
                     groups = ProcessGroups(mesh, rank, {group.name: None for group in mesh.groups()}, "gloo")
                     groups.preflight = Mock()
+                    communicator = Communicator(groups)
+                    communicator.prepare_communication = Mock(return_value=())
                     executor = SimpleNamespace(run=Mock(), backend=SimpleNamespace(),
                                                capacities={}, max_in_flight=64)
                     executor.run.side_effect = lambda graph, outputs: ExecutionResult({outputs[0]: 1.0}, (), 0.0)
                     engines.append(TrainingEngine(
                         store, (Invocation("block", block, activation_bytes=32),), executor,
-                        communicator=Communicator(groups), parameter_order=("weight",),
+                        communicator=communicator, parameter_order=("weight",),
                         parameter_groups={"weight": "dense_dp/0"},
                     ))
                 engine, peer = engines
@@ -241,6 +244,7 @@ class ActivationScheduleTests(unittest.TestCase):
                     self.assertEqual(certify.call_count, 1)
                     self.assertEqual(compile_step.call_count, 1)
                 engine.communicator.groups.preflight.assert_not_called()
+                engine.communicator.prepare_communication.assert_called()
                 self.assertEqual(engine.executor.run.call_count, 2)
                 self.assertEqual(len(selections), 3)
 

@@ -22,10 +22,11 @@ from typing import Iterable
 PACKAGE = "tierweave"
 LAYERS = {
     "core": frozenset({"core"}),
-    "runtime": frozenset({"core", "runtime"}),
+    "communication": frozenset({"core", "communication"}),
+    "runtime": frozenset({"core", "communication", "runtime"}),
     "compiler": frozenset({"core", "compiler"}),
-    "modeling": frozenset({"core", "modeling"}),
-    "training": frozenset({"core", "runtime", "compiler", "modeling", "training", "configuration"}),
+    "modeling": frozenset({"core", "communication", "modeling"}),
+    "training": frozenset({"core", "communication", "runtime", "compiler", "modeling", "training", "configuration"}),
     "profiling": frozenset({"core", "profiling"}),
     "configuration": frozenset({"core", "configuration"}),
 }

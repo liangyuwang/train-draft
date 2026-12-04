@@ -35,6 +35,14 @@ tierweave/
     collectives.py         Workload-independent shared CPU communication routes
     pipeline_layout.py     Immutable logical chunks and physical-rank mapping
     precision.py           Compute, communication and single-phase precision metadata
+  communication/
+    contracts.py           Correlated operation/backend applicability and completion declarations
+    registry.py            Metadata listing and explicit implementation selection
+    catalog.py             Inert registration storage without native library imports
+    binding.py             Prepared operations over borrowed process groups
+    backends/              PyTorch transport adaptation and NCCL setup evidence
+    collectives/           Functional operations and differentiable variants
+      moe_routing.py       Expert routing protocol; DeepEP dispatch/combine
   runtime/
     executor.py            Incremental ready queues, traces and ThreadBackend
     profiling.py           Opt-in host intervals and separate CUDA lane durations
@@ -110,12 +118,13 @@ the feature-level rules below. Standard-library imports are omitted.
 | Layer | Other package layers it may import | Responsibility |
 | --- | --- | --- |
 | `core` | None | Shared protocols, descriptors and pure contract validation |
-| `runtime` | `core` | Execute graphs, communicate and manage weight storage |
+| `communication` | `core` | Register communication operations, bind implementations and adapt external transports |
+| `runtime` | `core`, `communication` | Execute graphs, own communication lifetimes and manage weight storage |
 | `compiler` | `core` | Validate graph composition without executing actions |
 | `configuration` | `core` | Describe/validate options and capabilities without runtime probes |
-| `modeling` | `core` | Model computation and component construction |
+| `modeling` | `core`, `communication` | Model computation and component construction |
 | `profiling` | `core` | Store measured costs and simulate core graphs |
-| `training` | `core`, `runtime`, `compiler`, `modeling`, `configuration` | Own training contracts, adapters, planning, state and execution policy |
+| `training` | `core`, `communication`, `runtime`, `compiler`, `modeling`, `configuration` | Own training contracts, adapters, planning, state and execution policy |
 
 The root `tierweave` initializer exports only `Lane`, `Task`, `TaskContext`
 and `TaskGraph`. Public APIs for the other components are explicit exports of
@@ -124,7 +133,7 @@ keep dependencies visible. PyTorch imports are deferred to methods that use
 tensor execution; importing a public package does not initialize a backend or
 distributed state.
 
-Ordinary imports of `core`, `runtime`, `compiler`, `configuration`, `profiling`
+Ordinary imports of `core`, `communication`, `runtime`, `compiler`, `configuration`, `profiling`
 and `modeling` do not load `training` or PyTorch. Training contracts, adapters
 and planners are imported from their training-owned modules. The structure
 checker enforces these dependencies without special compatibility exceptions.

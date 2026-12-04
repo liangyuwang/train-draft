@@ -47,6 +47,30 @@ class StructureCheckerTests(unittest.TestCase):
         forbidden = {diagnostic.path for diagnostic in report.diagnostics if diagnostic.code == "layer"}
         self.assertEqual(forbidden, {"tierweave/core/__init__.py", "tierweave/__init__.py"})
 
+    def test_communication_is_shared_below_runtime_and_modeling(self):
+        files = {
+            "tierweave/communication/__init__.py": "",
+            "tierweave/communication/contracts.py": "class Operation: pass\n",
+            "tierweave/runtime/__init__.py": "",
+            "tierweave/runtime/consumer.py": "from ..communication.contracts import Operation\n",
+            "tierweave/modeling/__init__.py": "",
+            "tierweave/modeling/consumer.py": "from ..communication.contracts import Operation\n",
+        }
+        report = self.check(files)
+        self.assertTrue(report.ok, report.diagnostics)
+        files["tierweave/communication/consumer.py"] = (
+            "from ..runtime.consumer import Operation\n"
+            "from ..modeling.consumer import Operation\n"
+        )
+        files["tierweave/core/consumer.py"] = "from ..communication.contracts import Operation\n"
+        report = self.check(files)
+        forbidden = {(item.path, item.line) for item in report.diagnostics if item.code == "layer"}
+        self.assertEqual(forbidden, {
+            ("tierweave/communication/consumer.py", 1),
+            ("tierweave/communication/consumer.py", 2),
+            ("tierweave/core/consumer.py", 1),
+        })
+
     def test_implicit_package_initializers_participate_in_cycle_detection(self):
         report = self.check({
             "tierweave/core/left/__init__.py": "from ..right.b import B\n",

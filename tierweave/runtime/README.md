@@ -13,7 +13,7 @@ Importing the package does not import PyTorch or initialize distributed state.
 | [executor.py](executor.py) | `Executor`, dependency/resource admission, `ExecutionResult` and `ThreadBackend` |
 | [backends/torch.py](backends/torch.py) | `TorchBackend`, CUDA streams/events, CPU workers and completion cleanup |
 | [fused.py](fused.py) | `FusedImplementation` finalizers and backend submission ownership |
-| [distributed.py](distributed.py) | `ProcessGroups`, explicit collective/P2P execution and shared-CPU routes |
+| [distributed.py](distributed.py) | `ProcessGroups`, prepared communication bindings, task completion and shared-CPU routes |
 | [communication_policy.py](communication_policy.py) | NCCL initialization evidence and process-local device ownership |
 | [coalescing.py](coalescing.py) | NCCL batch capability checks, submission validation and aggregate completion |
 | [weights.py](weights.py) | `WeightStore`, resident/streamed weights, readers and versioned publication |
@@ -77,6 +77,7 @@ autograd requirements.
 
 | Task | Canonical guide |
 | --- | --- |
+| Select registered collective implementations and transport conditions | [Communication operations](../../docs/communication_operations.md) |
 | Initialize distributed execution and independent communication queues | [Communication concurrency](../../docs/communication_concurrency.md) |
 | Submit planned collective batches | [Collective coalescing](../../docs/collective_coalescing.md) |
 | Declare rank groups, replicas and pipeline participants | [Parallel contracts](../../docs/parallel_contracts.md) |

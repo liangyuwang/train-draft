@@ -1,11 +1,12 @@
 """PyTorch process groups and execution of explicit communication contracts.
 
-PyTorch is imported only by runtime methods. Scheduling and training policy
-remain with callers; this module depends only on core contracts.
+PyTorch is imported only by runtime methods. Shared communication implementations
+own backend calls; this module owns routes, leases and task completion.
 """
 from __future__ import annotations
 
 from datetime import timedelta
+from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
 from ..core.communication import (
@@ -15,17 +16,25 @@ from ..core.communication import (
 from ..core.graph import Lane, TaskContext
 from ..core.collectives import CpuCommunicationPlan, CpuCommunicationSource, SharedCollectiveRoute
 from ..core.cache import VersionedDict
+from ..communication.binding import bind_communication
+from ..communication.registry import get_communication_implementation
+from ..communication.backends.torch_distributed import create_group, destroy_group, validate_group_backend
 from .communication_policy import CommunicationCapability, prepare_nccl_environment
 from .coalescing import (
     CoalescingCapability, probe_coalescing_capability, submit_collective_batch,
     validate_collective_batch,
 )
 
+_RUNTIME_OPERATIONS = ("reduce", "broadcast", "all_reduce", "all_to_all", "p2p", "barrier")
+
 
 class ProcessGroups:
     """Own subgroup handles created in the SAME order on every world rank."""
 
-    def __init__(self, mesh: ParallelLayout, rank: int, handles: Mapping[str, Any], backend: str) -> None:
+    def __init__(
+        self, mesh: ParallelLayout, rank: int, handles: Mapping[str, Any], backend: str,
+        *, group_backends: Mapping[str, str] | None = None,
+    ) -> None:
         # Keep the caller's legacy view available, while runtime routing uses
         # one neutral, immutable registry and explicit pipeline paths.
         self.mesh = mesh
@@ -36,15 +45,32 @@ class ProcessGroups:
         self.specs = {spec.name: spec for spec in self.parallel.groups()}
         self.handles = dict(handles)
         self.backend = backend
+        if group_backends is not None and set(group_backends) - self.specs.keys():
+            raise ValueError("Backend selections reference unknown communication groups")
+        if any(not isinstance(value, str) or not value.strip() for value in (group_backends or {}).values()):
+            raise ValueError("Communication backend selections must be nonempty names")
+        self._requested_backends = MappingProxyType(dict(group_backends or {}))
+        # External/metadata handles have no verified backend until binding.
+        self._group_backends: Mapping[str, str] = MappingProxyType({})
         self.cpu_layout: CpuCommunicationPlan | None = None
-        self.cpu_specs: dict[str, GroupSpec] = {}
-        self.cpu_handles: dict[str, Any] = {}
+        self._cpu_routing_revision = 0
+        self.cpu_specs = {}
+        self.cpu_handles = {}
         self._cpu_configured = False
         self._closed = False
         self._communication_capability = CommunicationCapability(False, "Externally supplied process groups have unknown initialization settings")
         self._communication_handles: dict[str, Any] = {}
         self._communication_specs: dict[str, GroupSpec] = {}
         self._verified_routes: Any = None
+
+    @property
+    def requested_backends(self) -> Mapping[str, str]:
+        return self._requested_backends
+
+    @property
+    def group_backends(self) -> Mapping[str, str]:
+        """Verified WORLD and created subgroup choices, empty for borrowed metadata."""
+        return self._group_backends
 
     @property
     def handles(self) -> VersionedDict[str, Any]:
@@ -68,10 +94,33 @@ class ProcessGroups:
         """Owned routing metadata revision; handles themselves remain owner-managed."""
         return (self._routing_revision, self.handles.revision, self.specs.revision, self.rank, self._closed)
 
+    @property
+    def cpu_handles(self) -> VersionedDict[str, Any]:
+        return self._cpu_handles
+
+    @cpu_handles.setter
+    def cpu_handles(self, handles: Mapping[str, Any]) -> None:
+        self._cpu_handles = VersionedDict(handles)
+        self._cpu_routing_revision += 1
+
+    @property
+    def cpu_specs(self) -> VersionedDict[str, GroupSpec]:
+        return self._cpu_specs
+
+    @cpu_specs.setter
+    def cpu_specs(self, specs: Mapping[str, GroupSpec]) -> None:
+        self._cpu_specs = VersionedDict(specs)
+        self._cpu_routing_revision += 1
+
+    def cpu_route_token(self) -> tuple[Any, ...]:
+        """CPU route revision is independent of native device queue evidence."""
+        return (self._cpu_routing_revision, self.cpu_handles.revision, self.cpu_specs.revision, self.rank, self._closed)
+
     @classmethod
     def create(
         cls, mesh: ParallelLayout, *, backend: str = "nccl", warmup: bool = True,
         timeout: timedelta | None = None,
+        group_backends: Mapping[str, str] | None = None,
     ) -> ProcessGroups:
         """Caller initializes torch.distributed and binds the CUDA device first.
 
@@ -81,41 +130,69 @@ class ProcessGroups:
         import torch.distributed as dist
 
         parallel = as_parallel_topology(mesh)
+        requested = dict(group_backends or {})
+        if set(requested) - {spec.name for spec in parallel.groups()}:
+            raise ValueError("Backend selections reference unknown communication groups")
+        if any(not isinstance(value, str) or not value.strip() for value in requested.values()):
+            raise ValueError("Communication backend selections must be nonempty names")
         if not dist.is_initialized():
             raise RuntimeError("Initialize torch.distributed explicitly before creating groups")
         if dist.get_world_size() != parallel.world_size:
             raise ValueError("Distributed world size does not match the mesh")
         rank = dist.get_rank()
-        capability = (prepare_nccl_environment() if str(backend).lower() == "nccl" else
+        actual_world = str(dist.get_backend(dist.group.WORLD)).lower() if hasattr(dist, "get_backend") else None
+        if "world" in requested and actual_world != requested["world"].lower():
+            raise ValueError("Existing WORLD backend differs from its explicit selection")
+        selected = {spec.name: requested.get(spec.name, backend)
+                    for spec in parallel.groups() if spec.name != "world"}
+        # Validate every transport before the first creation: a later invalid
+        # override must not leave earlier subgroup resources behind.
+        for name, value in selected.items():
+            selected[name] = validate_group_backend(value, dist_module=dist)
+        if actual_world is not None:
+            validate_group_backend(actual_world, dist_module=dist)
+        capability = (prepare_nccl_environment() if any(value == "nccl" for value in selected.values()) or actual_world == "nccl" else
                       CommunicationCapability(False, "Concurrent CUDA queues require NCCL process groups"))
         handles: dict[str, Any] = {"world": dist.group.WORLD}
-        for spec in parallel.groups():
-            if spec.name == "world":
-                continue
-            kwargs: dict[str, Any] = {"ranks": list(spec.ranks), "backend": backend}
-            if timeout is not None:
-                kwargs["timeout"] = timeout
-            # Every global rank participates, including nonmembers. Never set
-            # use_local_synchronization=True for overlapping groups here.
-            handles[spec.name] = dist.new_group(**kwargs)
-        instance = cls(mesh, rank, handles, backend)
-        if capability.supported:
-            try:
-                nccl = all(str(dist.get_backend(handles[spec.name])).lower() == "nccl"
-                           for spec in parallel.groups() if rank in spec.ranks)
-            except (AttributeError, RuntimeError, ValueError):
-                nccl = False
-            if not nccl:
-                capability = CommunicationCapability(False, "Device group backends are not uniformly verified NCCL",
-                                                     capability.nccl_version)
-        instance._communication_capability = capability
-        instance._communication_handles = dict(handles)
-        instance._communication_specs = dict(instance.specs)
-        if warmup:
+        try:
             for spec in parallel.groups():
-                if rank in spec.ranks and spec.size > 1:
-                    dist.barrier(group=handles[spec.name])
-        return instance
+                if spec.name == "world":
+                    continue
+                # Every global rank participates, including nonmembers. Never set
+                # use_local_synchronization=True for overlapping groups here.
+                handles[spec.name] = create_group(ranks=spec.ranks, backend=selected[spec.name],
+                                                timeout=timeout, dist_module=dist)
+            instance = cls(mesh, rank, handles, backend, group_backends=requested)
+            actual = dict(selected)
+            if actual_world is not None:
+                actual["world"] = actual_world
+            instance._group_backends = MappingProxyType(actual)
+            if capability.supported:
+                try:
+                    nccl = all(str(dist.get_backend(handles[spec.name])).lower() == "nccl"
+                               for spec in parallel.groups() if rank in spec.ranks)
+                except (AttributeError, RuntimeError, ValueError):
+                    nccl = False
+                if not nccl:
+                    capability = CommunicationCapability(False, "Device group backends are not uniformly verified NCCL",
+                                                         capability.nccl_version)
+            instance._communication_capability = capability
+            instance._communication_handles = dict(handles)
+            instance._communication_specs = dict(instance.specs)
+            if warmup:
+                for spec in parallel.groups():
+                    if rank in spec.ranks and spec.size > 1:
+                        dist.barrier(group=handles[spec.name])
+            return instance
+        except BaseException:
+            for spec in reversed(tuple(parallel.groups())):
+                if spec.name != "world" and spec.name in handles and rank in spec.ranks:
+                    try:
+                        destroy_group(handles[spec.name], dist_module=dist)
+                    except BaseException:
+                        # Preserve the setup failure even if backend teardown fails.
+                        pass
+            raise
 
     def communication_capability(self) -> CommunicationCapability:
         """Return immutable setup evidence, rejecting later route/config changes."""
@@ -184,7 +261,7 @@ class ProcessGroups:
 
         # Creating only this fixed group before comparing signatures avoids
         # entering different subgroup creation sequences on different ranks.
-        world = dist.new_group(ranks=list(self.specs["world"].ranks), backend="gloo")
+        world = create_group(ranks=self.specs["world"].ranks, backend="gloo", dist_module=dist)
         self.cpu_handles = {"world": world}
         signatures: list[Any] = [None] * self.parallel.world_size
         dist.all_gather_object(signatures, layout.signature, group=world)
@@ -192,7 +269,7 @@ class ProcessGroups:
             raise ValueError("CPU hierarchy layouts differ across ranks")
         for name, spec in self.cpu_specs.items():
             if name != "world":
-                self.cpu_handles[name] = dist.new_group(ranks=list(spec.ranks), backend="gloo")
+                self.cpu_handles[name] = create_group(ranks=spec.ranks, backend="gloo", dist_module=dist)
         self._cpu_configured = True
 
     def cpu_local(self, bucket_id: str) -> tuple[GroupSpec, Any]:
@@ -252,12 +329,30 @@ class ProcessGroups:
 
         for name in reversed(tuple(self.cpu_handles)):
             if self.cpu_handles[name] is not None and self.rank in self.cpu_specs[name].ranks:
-                dist.destroy_process_group(self.cpu_handles[name])
+                destroy_group(self.cpu_handles[name], dist_module=dist)
         self.cpu_handles.clear()
         for spec in reversed(tuple(self.specs.values())):
-            if spec.name != "world" and self.rank in spec.ranks:
-                dist.destroy_process_group(self.handles[spec.name])
+            if spec.name != "world" and self.rank in spec.ranks and self.handles.get(spec.name) is not None:
+                destroy_group(self.handles[spec.name], dist_module=dist)
         self._closed = True
+
+
+def _implementation_choices(value: Mapping[str, Mapping[str, str]] | None) -> Mapping[str, Mapping[str, str]]:
+    """Freeze explicit per-route choices without probing a backend."""
+    choices = {}
+    for group, operations in (value or {}).items():
+        if not isinstance(group, str) or not group or not isinstance(operations, Mapping):
+            raise TypeError("Communication selections map group names to operation selections")
+        prepared = {}
+        for operation, name in operations.items():
+            if operation not in _RUNTIME_OPERATIONS:
+                raise ValueError(f"Runtime communication does not expose operation {operation!r}")
+            info = get_communication_implementation(name)
+            if info.operation != operation:
+                raise ValueError("Selected implementation does not implement its declared operation")
+            prepared[operation] = name
+        choices[group] = MappingProxyType(dict(sorted(prepared.items())))
+    return MappingProxyType(dict(sorted(choices.items())))
 
 
 class Communicator:
@@ -269,13 +364,136 @@ class Communicator:
     the enclosing task completion. All tensors must be contiguous.
     """
 
-    def __init__(self, groups: ProcessGroups) -> None:
+    def __init__(
+        self, groups: ProcessGroups, *,
+        implementations: Mapping[str, Mapping[str, str]] | None = None,
+        cpu_implementations: Mapping[str, Mapping[str, str]] | None = None,
+        topologies: Mapping[str, str] | None = None,
+    ) -> None:
         self.groups = groups
+        self._implementations = _implementation_choices(implementations)
+        self._cpu_implementations = _implementation_choices(cpu_implementations)
+        if set(self.implementations) - groups.specs.keys():
+            raise ValueError("Implementation selections reference unknown device communication groups")
+        cpu_names = {"world", *getattr(groups, "cpu_specs", {})}
+        if set(self.cpu_implementations) - cpu_names:
+            raise ValueError("Implementation selections reference unknown CPU communication groups; configure CPU route metadata first")
+        self._topologies = MappingProxyType(dict(sorted((topologies or {}).items())))
+        if any(not isinstance(name, str) or not name or not isinstance(value, str) or not value
+               for name, value in self.topologies.items()):
+            raise ValueError("Communication topology declarations require nonempty names")
+        if set(self.topologies) - (groups.specs.keys() | cpu_names):
+            raise ValueError("Topology declarations reference unknown communication groups; configure CPU route metadata first")
+        operation_names = {"torch_" + name for name in _RUNTIME_OPERATIONS}
+        operation_names.add("torch_nccl_coalesced")
+        operation_names.update(name for values in (self.implementations, self.cpu_implementations)
+                               for selections in values.values() for name in selections.values())
+        self._selection_signature = (
+            tuple((name, tuple(operations.items())) for name, operations in self.implementations.items()),
+            tuple((name, tuple(operations.items())) for name, operations in self.cpu_implementations.items()),
+            tuple(self.topologies.items()),
+            (getattr(groups, "backend", None), tuple(sorted(getattr(groups, "requested_backends", {}).items())),
+             tuple(sorted(getattr(groups, "group_backends", {}).items()))),
+            tuple(get_communication_implementation(name).signature for name in sorted(operation_names)),
+        )
+        self._bindings: dict[tuple[bool, str], tuple[Any, Any, Any]] = {}
+        self._prepared_routes_token: Any = None
+        self._prepared_routes: tuple[Any, ...] = ()
+        self._native_coalescing = all(
+            name == "torch_" + operation
+            for operations in self.implementations.values() for operation, name in operations.items()
+            if operation in {"reduce", "broadcast", "all_reduce"})
         self._coalescing_configuration: CoalescingCapability | None = None
         self._batch_plans: dict[int, Any] = {}
 
+    @property
+    def implementations(self) -> Mapping[str, Mapping[str, str]]:
+        return self._implementations
+
+    @property
+    def cpu_implementations(self) -> Mapping[str, Mapping[str, str]]:
+        return self._cpu_implementations
+
+    @property
+    def topologies(self) -> Mapping[str, str]:
+        return self._topologies
+
+    @property
+    def selection_signature(self) -> tuple[Any, ...]:
+        """Global immutable choices and implementation contracts for agreement."""
+        return self._selection_signature
+
+    def _route_binding(self, cpu: bool, group: str, spec: GroupSpec, handle: Any, dist: Any) -> Any:
+        """Bind one live route once; replaced handles/specs invalidate that entry."""
+        key = (cpu, group)
+        previous = self._bindings.get(key)
+        if previous is None or previous[0] is not spec or previous[1] is not handle:
+            selections = self.cpu_implementations if cpu else self.implementations
+            binding = bind_communication(
+                handle, group_spec=spec, implementations=selections.get(group),
+                operations=_RUNTIME_OPERATIONS,
+                topology=self.topologies.get(group, "unknown"), dist_module=dist, global_rank=self.groups.rank,
+            )
+            expected = getattr(self.groups, "requested_backends", {}).get(group) if not cpu else "gloo"
+            if expected is not None and binding.backend != expected.lower():
+                raise ValueError("Bound communication backend differs from its explicit selection")
+            for name in binding.implementations.values():
+                info = get_communication_implementation(name)
+                if not any(condition.matches_group(binding.backend, binding.topology, spec.size)
+                           and True in condition.async_modes for condition in info.conditions):
+                    raise ValueError(f"Runtime communication requires async submission support from {name!r}")
+            self._bindings[key] = (spec, handle, binding)
+            return binding
+        return previous[2]
+
+    def _binding(self, context: TaskContext, group: str, spec: GroupSpec, handle: Any, dist: Any) -> Any:
+        return self._route_binding(context.lane is Lane.CPU_COMM, group, spec, handle, dist)
+
+    def prepare_communication(self) -> tuple[Any, ...]:
+        """Validate live routes before collective admission, without submitting work.
+
+        The communicator owns one binding per local route. Group-map revisions
+        invalidate setup; unchanged calls are constant-time. Replaced/removed
+        routes release the old handle references on the next setup. Tensor
+        dtype/device/layout checks still apply to each numerical invocation.
+        """
+        if self.groups._closed:
+            raise RuntimeError("Process groups are closed")
+        token = (self.groups.route_token(), self.groups.cpu_route_token())
+        if token == self._prepared_routes_token:
+            return self._prepared_routes
+        import torch.distributed as dist
+
+        prepared, live = [], set()
+        for cpu, specs, handles in ((False, self.groups.specs, self.groups.handles),
+                                   (True, self.groups.cpu_specs, self.groups.cpu_handles)):
+            for name, spec in sorted(specs.items()):
+                if self.groups.rank not in spec.ranks:
+                    continue
+                if handles.get(name) is None:
+                    raise RuntimeError("Create process groups before preparing live communication")
+                binding = self._route_binding(cpu, name, spec, handles[name], dist)
+                live.add((cpu, name))
+                prepared.append((cpu, name, binding.signature))
+        self._bindings = {key: value for key, value in self._bindings.items() if key in live}
+        self._prepared_routes = tuple(prepared)
+        self._prepared_routes_token = token
+        return self._prepared_routes
+
+    def describe_communication(self) -> dict[str, Any]:
+        """Requested choices and routes actually bound so far; no implicit probes."""
+        return {
+            "implementations": {name: dict(value) for name, value in self.implementations.items()},
+            "cpu_implementations": {name: dict(value) for name, value in self.cpu_implementations.items()},
+            "topologies": dict(self.topologies),
+            "bound_routes": [{"cpu": cpu, "name": name, **entry[2].to_dict()}
+                             for (cpu, name), entry in sorted(self._bindings.items())],
+        }
+
     def coalescing_capability(self, device: Any) -> CoalescingCapability:
         """Local setup evidence; negotiate support/compatibility across ranks."""
+        if not self._native_coalescing:
+            return CoalescingCapability(False, "Selected collective implementations do not support the native NCCL batch adapter")
         return probe_coalescing_capability(self.groups, device)
 
     def configure_coalescing(self, device: Any, *, enabled: bool) -> CoalescingCapability:
@@ -309,6 +527,8 @@ class Communicator:
         No dynamic grouping or fallback occurs here. The planner and all-rank
         setup select the batch before execution. CPU/Gloo retain ordinary tasks.
         """
+        if not self._native_coalescing:
+            raise ValueError("Native collective batching would bypass explicitly selected implementations")
         tensors, calls = validate_collective_batch(context, tensors, calls, self.groups, cache=self._batch_plans)
         capability = self._coalescing_configuration
         if capability is None:
@@ -362,7 +582,7 @@ class Communicator:
     def _host_barrier(self, context: TaskContext, group: str) -> None:
         spec, handle, dist = self._prepare(context, group)
         if spec.size > 1:
-            work = dist.barrier(group=handle, async_op=True)
+            work = self._binding(context, group, spec, handle, dist).barrier(async_op=True)
             context.track_work(work)
             context.join_works()
 
@@ -434,7 +654,8 @@ class Communicator:
         if owner not in spec.ranks:
             raise ValueError("Owner is not a member of the reduction group")
         if spec.size > 1:
-            context.track_work(dist.reduce(tensor, dst=owner, op=dist.ReduceOp.SUM, group=handle, async_op=True))
+            context.track_work(self._binding(context, group, spec, handle, dist).reduce(
+                tensor, dst=owner, op="sum", async_op=True))
         return tensor
 
     def broadcast(self, context: TaskContext, tensor: Any, *, group: str, owner: int) -> Any:
@@ -442,7 +663,8 @@ class Communicator:
         if owner not in spec.ranks:
             raise ValueError("Owner is not a member of the broadcast group")
         if spec.size > 1:
-            context.track_work(dist.broadcast(tensor, src=owner, group=handle, async_op=True))
+            context.track_work(self._binding(context, group, spec, handle, dist).broadcast(
+                tensor, src=owner, async_op=True))
         return tensor
 
     def all_reduce(self, context: TaskContext, tensor: Any, *, group: str = "world", operation: str = "sum") -> Any:
@@ -450,8 +672,8 @@ class Communicator:
         if operation not in {"sum", "max"}:
             raise ValueError("Supported reductions are sum and max")
         if spec.size > 1:
-            op = dist.ReduceOp.SUM if operation == "sum" else dist.ReduceOp.MAX
-            context.track_work(dist.all_reduce(tensor, op=op, group=handle, async_op=True))
+            context.track_work(self._binding(context, group, spec, handle, dist).all_reduce(
+                tensor, op=operation, async_op=True))
         return tensor
 
     def all_to_all(
@@ -470,11 +692,11 @@ class Communicator:
                 raise ValueError("Single-rank all-to-all shapes must match")
             output.copy_(input)
         else:
-            context.track_work(dist.all_to_all_single(
+            context.track_work(self._binding(context, group, spec, handle, dist).all_to_all_single(
                 output, input,
                 output_split_sizes=list(output_splits) if output_splits is not None else None,
                 input_split_sizes=list(input_splits) if input_splits is not None else None,
-                group=handle, async_op=True,
+                async_op=True,
             ))
         return output
 
@@ -489,14 +711,11 @@ class Communicator:
             raise ValueError("P2P batch cannot be empty")
         tensors = tuple(transfer.tensor for transfer in transfers)
         spec, handle, dist = self._prepare(context, group, *tensors)
-        operations = []
         for transfer in transfers:
             if transfer.direction not in {"send", "recv"}:
                 raise ValueError("P2P direction must be send or recv")
             if transfer.peer not in spec.ranks or transfer.peer == self.groups.rank:
                 raise ValueError("P2P peer must be another member of its group")
-            operation = dist.isend if transfer.direction == "send" else dist.irecv
-            operations.append(dist.P2POp(operation, transfer.tensor, transfer.peer, group=handle))
-        for work in dist.batch_isend_irecv(operations):
+        for work in self._binding(context, group, spec, handle, dist).batch_p2p(transfers):
             context.track_work(work)
         return tensors

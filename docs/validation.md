@@ -1,5 +1,38 @@
 # Validation boundaries
 
+## Shared communication catalogue (2026-12-04)
+
+The [communication layer](communication_operations.md) registers executable
+tensor collectives, expanded expert routing and native homogeneous batching,
+with correlated backend/device/dtype/layout/topology/completion conditions.
+Metadata listing does not import PyTorch or create distributed state. Native
+modeling and runtime paths use prepared immutable bindings; opaque fused
+compute/communication implementations retain their complete protocols.
+
+The initial integration snapshot ran **1,605 tests with 23 skips and no failures** in
+82.235 seconds using Python 3.11/PyTorch 2.5.1 CPU. Static validation checked
+388 Python files and 172 project modules with zero errors; `git diff --check`
+passed. Skips cover unavailable hardware/optional kernels and opt-in tests.
+
+After separating all-reduce/reduce and P2P/barrier into distinct files and moving
+the DeepEP implementation to `collectives/moe_routing.py`, all 71 focused
+registry, collective, routing, runtime, model-layout and structure tests passed
+in 4.005 seconds. Static validation checked 389 Python files and 173 project
+modules with zero errors; diff and 31 local documentation link checks passed.
+
+Tests cover real two-rank Gloo collectives and autograd, variable/zero splits,
+P2P, explicit reference implementations, alternative CP/EP/TP/SP selections,
+output/input/weight gradients, warm binding reuse and rank-selection disagreement.
+Runtime regressions cover Work ownership, coalescing, failed group creation
+cleanup, CPU hierarchy, Muon and distributed checkpoint restoration. DeepEP
+adjoints and third-party integration use explicit CPU test providers where
+native libraries or hardware are unavailable.
+
+These CPU/Gloo results do not establish CUDA/NCCL or GB200 throughput, overlap,
+or native DeepEP/FlashComm numerical behavior. No external dependency was
+installed or vendored. Benchmarking and automatic tuning are not implemented by
+this catalogue.
+
 ## nanoGPT model example (2026-12-04)
 
 [nanoGPT](../examples/nanogpt/README.md) provides a model recipe with architecture,

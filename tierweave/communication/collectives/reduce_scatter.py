@@ -1,0 +1,21 @@
+"""Equal rank-ordered reduce-scatter; explicit all-reduce/slice reference variant."""
+from .common import reduction, register
+
+
+def reduce_scatter(bound, output, input, *, op="sum", async_op=False):
+    return bound.dist.reduce_scatter_tensor(output, input, op=reduction(bound, op),
+                                           group=bound.group, async_op=async_op)
+
+
+def all_reduce_slice(bound, output, input, *, op="sum", async_op=False):
+    if async_op:
+        raise ValueError("torch_all_reduce_slice requires async_op=False and joins the calling stream")
+    reduced = input.clone()
+    bound.dist.all_reduce(reduced, op=reduction(bound, op), group=bound.group)
+    output.copy_(reduced.narrow(0, bound.local_rank * output.shape[0], output.shape[0]))
+
+
+register("torch_reduce_scatter", "reduce_scatter", reduce_scatter, backends=("nccl",), reductions=("sum", "max"))
+register("torch_all_reduce_slice", "reduce_scatter", all_reduce_slice, reductions=("sum", "max"),
+         async_modes=(False,), default=False,
+         constraints=("Explicit all-reduce followed by group-local rank slice; allocates an input-sized clone.",))
