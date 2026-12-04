@@ -534,7 +534,7 @@ class UpdateGraphBuilder:
                     copied = add(f"optimizer/{key}/component_copy", Lane.D2H,
                         lambda ctx, src=committed: self.store.copy_component_update(ctx.get(src), ctx), (committed,))
                     applied = add(f"optimizer/{key}/component_apply", Lane.CPU,
-                        lambda ctx, src=copied: self.store.apply_component_update(ctx.get(src)), (copied,))
+                        lambda ctx, src=copied: self.store.apply_component_update(ctx.get(src), ctx=ctx), (copied,))
                     update_deps = (applied,)
                 elif acceptance_id is not None:
                     update_deps = (*slot_deps, acceptance_id)
@@ -545,7 +545,7 @@ class UpdateGraphBuilder:
 
                     def prepare_cpu(ctx: TaskContext, key: str = key) -> Any:
                         coefficient = ctx.get(acceptance_id) if acceptance_id is not None else 1.0
-                        return self.store.prepare_cpu_update(key, coefficient)
+                        return self.store.prepare_cpu_update(key, coefficient, ctx=ctx)
 
                     prepared = add(f"optimizer/{key}/cpu_prepare", Lane.CPU, prepare_cpu, prepare_deps)
                     source = prepared
@@ -567,7 +567,7 @@ class UpdateGraphBuilder:
                     else:
                         retire_deps = ()
                     applied = add(f"optimizer/{key}/cpu_apply", Lane.CPU,
-                        lambda ctx, src=source: self.store.apply_cpu_update(ctx.get(src)),
+                        lambda ctx, src=source: self.store.apply_cpu_update(ctx.get(src), ctx=ctx),
                         (source, *retire_deps, *bucket_releases, *commit_dependencies))
                     update_deps = (applied,)
                 elif self.update_parameters and not managed and not component_update and acceptance_id is not None:
@@ -636,7 +636,7 @@ class UpdateGraphBuilder:
                 if acceptance_id is not None:
                     apply_deps.append(acceptance_id)
                 applied = add(f"optimizer/{key}/apply", Lane.CPU,
-                              lambda ctx, source=copied: self.store.apply_bucket_update(ctx.get(source)), apply_deps)
+                              lambda ctx, source=copied: self.store.apply_bucket_update(ctx.get(source), ctx=ctx), apply_deps)
                 update_deps = (applied,)
             elif self.update_parameters and not managed and not component_update and acceptance_id is not None:
                 update_deps = (*slot_deps, acceptance_id)

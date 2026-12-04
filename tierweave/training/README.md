@@ -21,6 +21,7 @@ parallelism and other feature contracts.
 | Change ordinary/VPP scheduling or boundary transfers | [pipeline](pipeline/README.md) | `PipelineGraphBuilder` |
 | Declare or resolve precision, offload and engine options | [policy](policy/README.md) | `EngineConfig`, `OffloadPolicy`, `apply_block_config` |
 | Change algorithm behavior on selected steps | [step behavior](../../docs/step_behavior.md) | `StepBehavior`, `StepField`, `register_phase`, `controls` |
+| Schedule optimizer hyperparameters without replanning tasks | [runtime hyperparameters](../../docs/optimizers.md#runtime-hyperparameters) | `RuntimeOptimizerConfig`, `controls` |
 | Inspect a configuration without executing tensors | [inspection](inspection/README.md) | `compile_training_preview` |
 | Add optimizer state or numerical update rules | [optimizers](optimizers/README.md) | `Optimizer`, `register_optimizer` |
 | Plan whole or independent matrix updates across TP | [optimizer units](../../docs/optimizers.md#independent-matrix-units-and-per-head-muon) | `OptimizerUnitLayout`, `collect_optimizer_parameter_shards`, `plan_bucket_layout` |

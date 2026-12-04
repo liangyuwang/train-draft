@@ -1,5 +1,31 @@
 # Validation boundaries
 
+## Runtime optimizer hyperparameters (2026-12-04)
+
+`RuntimeOptimizerConfig` separates static task declarations from per-step scalar
+values. Muon supports LR, decay, momentum, Nesterov, Newton–Schulz iterations and
+normalization epsilon; AdamW also binds its numerical fields. Both `train_step`
+and public `compile_step` validate and bind immutable snapshots before execution.
+Old plain configurations retain their checkpoint schema. Bindings remain part
+of the checkpoint contract; schedule state remains caller-owned.
+
+The framework-only snapshot ran **1,478 tests with 21 skips and no failures**
+in 55.059 seconds using Python 3.11/PyTorch 2.5.1 CPU. Static validation
+checked 331 Python files and 145 project modules with zero errors;
+`git diff --cached --check` passed. Skips cover CUDA/NCCL and optional kernels.
+
+New tests cover local heads, complete TP matrices, crossed DP optimizer owners,
+HSDP copies and a compute host without a local parameter entry. Multiple dynamic
+updates match independent constant-config references for weights and momentum.
+Warm graph reuse, stable state buffers, separate parameter-group schedules,
+no-update, zero LR, discarded candidates, immutable compiled snapshots, invalid
+input rejection and distributed controls agreement are covered. Checkpoint
+replay compares all persistent tensors exactly. Legacy single, bucket, CPU split
+and component placement paths use the same resolver. Custom fields retain their
+config validation, and controls that change a state/phase contract are rejected.
+
+CUDA/NCCL behavior and GB200 performance remain unmeasured in this CPU environment.
+
 ## Independent optimizer units and per-head Muon (2026-12-04)
 
 The [explicit unit policy](optimizers.md#independent-matrix-units-and-per-head-muon)
@@ -102,8 +128,9 @@ A real TP/SP attention and EP MoE model matches its complete-model reference
 through two Muon steps. The two-rank `train_tensor_parallel` CLI also completed
 two steps with `--optimizer muon`. Device-designated tensors ran on CPU locally;
 CUDA/NCCL execution, overlap, and GB200 throughput remain unverified. Checkpoints
-require the same task layout, and task optimizer configurations are fixed by
-the plan; changing them requires rebuilding it.
+require the same task layout. Baseline task configurations remain fixed by the
+plan; numerical fields can now use explicit runtime bindings without rebuilding
+it (see [runtime hyperparameters](optimizers.md#runtime-hyperparameters)).
 
 ## Step-dependent behavior (2026-12-03)
 

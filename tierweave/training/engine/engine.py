@@ -29,6 +29,7 @@ from ..pipeline.config import PipelineConfig
 from ..compilation.validation import matches_block_plans, validate_bucket_layout
 from ..policy.precision import resolve_invocation_precision
 from ..optimizers import get_optimizer
+from ..optimizers.runtime import OptimizerRuntimeAdmission
 from ..compilation.bindings import StepBindings, bind_step_graph
 from ...runtime.weights import Residency
 from .phases import _Phase, _PhaseOperations
@@ -100,6 +101,7 @@ class TrainingEngine(_PhaseOperations, _PlanOperations, _CommunicationOperations
             raise ValueError("Store keys must exactly match the invocations' unique parameter keys")
         self.store = store
         self.optimizer_plan = getattr(getattr(store, "layout_plan", None), "optimizer_plan", None)
+        self._optimizer_runtime = OptimizerRuntimeAdmission()
         self._optimizer_shards = ({} if self.optimizer_plan is None else
                                  self.optimizer_plan.parameter_shards_by_rank.get(store.rank, {}))
         self.invocations = resolve_invocation_precision(
@@ -383,12 +385,15 @@ class TrainingEngine(_PhaseOperations, _PlanOperations, _CommunicationOperations
                 microbatches = len(batches)
                 step_context = self._resolve_step_context(phase, controls)
                 behavior_signature = (self._phases[phase].behavior.signature, step_context.signature)
+                optimizer_configs = self._optimizer_runtime.resolve(
+                    self.store.entries, self.optimizer_plan, step_context)
                 cached = self._cached_step(batches, loss_fn, loss_scale, phase)
                 event = None
                 if self.store.device.type == "cuda":
                     import torch
                     event = torch.cuda.current_stream(self.store.device).record_event()
-                bindings = StepBindings(self.version, batches, loss_fn, loss_scale, event, step_context)
+                bindings = StepBindings(self.version, batches, loss_fn, loss_scale, event, step_context,
+                                        optimizer_configs)
                 if self.communicator is None or mesh is None:
                     # A legacy adapter without a world registry cannot certify
                     # cross-rank queue concurrency, so retain serial behavior.

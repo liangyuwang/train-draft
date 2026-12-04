@@ -11,6 +11,7 @@ from .config import OptimizerConfig
 
 
 class MuonOptimizer(Optimizer):
+    runtime_fields = frozenset({"lr", "weight_decay", "momentum", "nesterov", "ns_steps", "eps"})
     kind = "muon"
     recipe = "tierweave.muon.v1"
     supports_independent_matrix_batches = True

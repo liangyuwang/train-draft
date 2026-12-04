@@ -5,9 +5,11 @@ from .muon import MuonOptimizer
 from .config import OptimizerConfig
 from .units import OptimizerUnitLayout
 from .registry import get_optimizer, register_optimizer
+from .runtime import RuntimeOptimizerConfig, OptimizerRuntimeAdmission, resolve_optimizer_config
 from .distributed import (DistributedOptimizerPlan, DistributedOptimizerTask, OptimizerMicroGroup,
                           OptimizerParameterShard, OptimizerRankTransfer, OptimizerShardRoute, OptimizerTaskShard)
 
-__all__ = ["Optimizer", "AdamWOptimizer", "MuonOptimizer", "OptimizerConfig", "OptimizerUnitLayout", "get_optimizer", "register_optimizer",
+__all__ = ["Optimizer", "AdamWOptimizer", "MuonOptimizer", "OptimizerConfig", "RuntimeOptimizerConfig",
+           "OptimizerRuntimeAdmission", "resolve_optimizer_config", "OptimizerUnitLayout", "get_optimizer", "register_optimizer",
            "DistributedOptimizerPlan", "DistributedOptimizerTask", "OptimizerMicroGroup",
            "OptimizerParameterShard", "OptimizerRankTransfer", "OptimizerShardRoute", "OptimizerTaskShard"]

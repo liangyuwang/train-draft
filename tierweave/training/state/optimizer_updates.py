@@ -15,6 +15,7 @@ from ...core import TaskContext
 from ...runtime.memory import HostBatch
 from ..optimizers import get_optimizer
 from ..optimizers.base import Optimizer
+from ..optimizers.runtime import resolve_optimizer_config
 
 from .records import (
     OptimizerStaging, DeviceOptimizerState, DeviceUpdate, HostUpdate,
@@ -101,7 +102,9 @@ class _OptimizerUpdates:
         return (pool.cached_views(batch, (recipe.view_key, output), build)
                 if pool is not None else build())
 
-    def prepare_cpu_update(self, bucket_id: str, coefficient: float = 1.0) -> CpuOptimizerUpdate:
+    def prepare_cpu_update(
+        self, bucket_id: str, coefficient: float = 1.0, *, ctx: TaskContext | None = None,
+    ) -> CpuOptimizerUpdate:
         """Prepare a bounded owner update without mutating authoritative state."""
         import torch
 
@@ -119,11 +122,12 @@ class _OptimizerUpdates:
                     raise RuntimeError("CPU optimizer input has an unpublished version")
                 versions.add(entry.version)
                 steps.add(entry.optimizer_step + 1)
-                algorithm = get_optimizer(entry.spec.optimizer)
-                plan = algorithm.plan(tuple(entry.backing.shape), entry.spec.optimizer)
+                config = resolve_optimizer_config(entry.spec.optimizer, ctx)
+                algorithm = get_optimizer(config)
+                plan = algorithm.plan(tuple(entry.backing.shape), config)
                 gradient = algorithm.scale_gradient(entry.gradient, coefficient)
                 prepared, states[key] = algorithm.prepare(
-                    gradient, entry.optimizer_state, entry.spec.optimizer, entry.optimizer_step + 1)
+                    gradient, entry.optimizer_state, config, entry.optimizer_step + 1)
                 if plan.has_cpu_transform:
                     inputs[key] = prepared
                 else:
@@ -157,7 +161,7 @@ class _OptimizerUpdates:
                 recipe.transform_templates[keys] = templates
             update.device_output = self.weights.device_pool.allocate(templates, group="optimizer_transform_out")
             for key, value in update.device_input.tensors.items():
-                config = self.entries[key].spec.optimizer
+                config = resolve_optimizer_config(self.entries[key].spec.optimizer, ctx)
                 update.device_output.tensors[key].copy_(
                     get_optimizer(config).finish(value, config, update.step))
         ctx.retain(update)
@@ -179,7 +183,7 @@ class _OptimizerUpdates:
                 batch.release()
                 setattr(update, name, None)
 
-    def apply_cpu_update(self, update: CpuOptimizerUpdate) -> int:
+    def apply_cpu_update(self, update: CpuOptimizerUpdate, *, ctx: TaskContext | None = None) -> int:
         import torch
 
         with self.lock, torch.no_grad():
@@ -196,7 +200,7 @@ class _OptimizerUpdates:
                 entry = self.entries[key]
                 direction = (update.directions[key] if key in update.directions
                              else update.host_output.tensors[key])
-                config = entry.spec.optimizer
+                config = resolve_optimizer_config(entry.spec.optimizer, ctx)
                 get_optimizer(config).apply_master_(entry.master, direction, config)
                 for name, state in entry.optimizer_state.items():
                     state.copy_(update.states[key][name])
@@ -273,11 +277,12 @@ class _OptimizerUpdates:
                 gradient = (update.inputs[f"gradient:{key}"] if entry.spec.gradient_residency == "cpu"
                             else entry.gradient)
                 # Apply clipping in FP32; never write it back to BF16 storage.
-                gradient = get_optimizer(entry.spec.optimizer).scale_gradient(gradient, update.coefficient)
+                config = resolve_optimizer_config(entry.spec.optimizer, ctx)
+                algorithm = get_optimizer(config)
+                gradient = algorithm.scale_gradient(gradient, update.coefficient)
                 states = (entry.optimizer_state if entry.spec.optimizer_state_residency == "device"
                           else {name: update.inputs[f"state:{key}:{name}"] for name in entry.optimizer_state})
-                direction, new_states = get_optimizer(entry.spec.optimizer).update_direction(
-                    gradient, states, entry.spec.optimizer, update.step)
+                direction, new_states = algorithm.update_direction(gradient, states, config, update.step)
                 update.outputs[f"direction:{key}"].copy_(direction)
                 for name, value in new_states.items():
                     update.outputs[f"state:{key}:{name}"].copy_(value)
@@ -311,7 +316,7 @@ class _OptimizerUpdates:
             for key in self.buckets[update.key].keys:
                 entry = self.entries[key]
                 if entry.spec.master_weight_residency == "device":
-                    config = entry.spec.optimizer
+                    config = resolve_optimizer_config(entry.spec.optimizer, ctx)
                     get_optimizer(config).apply_master_(entry.master, update.outputs[f"direction:{key}"], config)
                     update.outputs[f"backing:{key}"].copy_(entry.master)
                 if entry.spec.optimizer_state_residency == "device":
@@ -335,7 +340,7 @@ class _OptimizerUpdates:
         ctx.retain(update)
         return update
 
-    def apply_component_update(self, update: ComponentOptimizerUpdate) -> int:
+    def apply_component_update(self, update: ComponentOptimizerUpdate, *, ctx: TaskContext | None = None) -> int:
         """CPU task after device/DMA completion: finish the accepted update."""
         import torch
 
@@ -347,7 +352,7 @@ class _OptimizerUpdates:
             for key in bucket.keys:
                 entry = self.entries[key]
                 if entry.spec.master_weight_residency == "cpu":
-                    config = entry.spec.optimizer
+                    config = resolve_optimizer_config(entry.spec.optimizer, ctx)
                     get_optimizer(config).apply_master_(entry.master, update.host_output.tensors[f"direction:{key}"], config)
                 if entry.spec.optimizer_state_residency == "cpu":
                     for name, target in entry.optimizer_state.items():
@@ -403,8 +408,9 @@ class _OptimizerUpdates:
         self._require_owner(entry)
         if loaded.key != key or loaded.version != entry.version:
             raise RuntimeError("Optimizer state does not match parameter/version")
-        direction, states = get_optimizer(entry.spec.optimizer).update_direction(
-            entry.gradient, loaded.states, entry.spec.optimizer, loaded.step)
+        config = resolve_optimizer_config(entry.spec.optimizer, ctx)
+        direction, states = get_optimizer(config).update_direction(
+            entry.gradient, loaded.states, config, loaded.step)
         result = DeviceUpdate(key, loaded.version, loaded.step, direction, states)
         ctx.retain(loaded, result, entry.gradient)
         return result
@@ -419,7 +425,9 @@ class _OptimizerUpdates:
         ctx.retain(update, result)
         return result
 
-    def apply_update(self, update: HostUpdate, *, commit: bool = True) -> int:
+    def apply_update(
+        self, update: HostUpdate, *, commit: bool = True, ctx: TaskContext | None = None,
+    ) -> int:
         """CPU task after D2H and global finite/clip decision. Commits once.
 
         Clip reduced gradients before compute_update. ``commit=False`` discards
@@ -439,7 +447,7 @@ class _OptimizerUpdates:
                     or entry.weight.pending_version is not None):
                 raise RuntimeError("Stale or out-of-order optimizer update")
             if commit:
-                config = entry.spec.optimizer
+                config = resolve_optimizer_config(entry.spec.optimizer, ctx)
                 get_optimizer(config).apply_master_(entry.master, update.host.tensors["direction"], config)
                 for name, state in entry.optimizer_state.items():
                     state.copy_(update.host.tensors[f"state:{name}"])
@@ -529,9 +537,10 @@ class _OptimizerUpdates:
             inputs = {name: loaded.states[name].narrow(0, region.offset_elements, region.numel).view(region.shape)
                       for name in entry.optimizer_state}
             # Every optimizer sees the original complete optimization unit.
-            gradient = get_optimizer(entry.spec.optimizer).scale_gradient(entry.gradient, coefficient)
-            direction, new_states = get_optimizer(entry.spec.optimizer).update_direction(
-                gradient, inputs, entry.spec.optimizer, loaded.step)
+            config = resolve_optimizer_config(entry.spec.optimizer, ctx)
+            algorithm = get_optimizer(config)
+            gradient = algorithm.scale_gradient(entry.gradient, coefficient)
+            direction, new_states = algorithm.update_direction(gradient, inputs, config, loaded.step)
             tensors["direction"].narrow(0, region.offset_elements, region.numel).view(region.shape).copy_(direction)
             for name, value in new_states.items():
                 states[name].narrow(0, region.offset_elements, region.numel).view(region.shape).copy_(value)
@@ -553,7 +562,9 @@ class _OptimizerUpdates:
         update.release()
         loaded.release()
 
-    def apply_bucket_update(self, update: HostUpdate, *, commit: bool = True) -> int:
+    def apply_bucket_update(
+        self, update: HostUpdate, *, commit: bool = True, ctx: TaskContext | None = None,
+    ) -> int:
         import torch
 
         with self.lock, torch.no_grad():
@@ -570,7 +581,7 @@ class _OptimizerUpdates:
             if commit:
                 for region in bucket.regions:
                     entry = self.entries[region.key]
-                    config = entry.spec.optimizer
+                    config = resolve_optimizer_config(entry.spec.optimizer, ctx)
                     direction = update.host.tensors["direction"].narrow(0, region.offset_elements, region.numel).view(region.shape)
                     get_optimizer(config).apply_master_(entry.master, direction, config)
                     for name, state in entry.optimizer_state.items():

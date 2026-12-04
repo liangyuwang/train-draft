@@ -1,9 +1,10 @@
 """Per-execution inputs for a reusable training graph template."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
-from typing import Any, Callable
+from types import MappingProxyType
+from typing import Any, Callable, Mapping
 
 from ...core.graph import TaskContext, TaskGraph
 from ...core.execution_bindings import ExecutionAction as _BoundAction
@@ -18,6 +19,7 @@ class StepBindings:
     loss_scale: float
     external_event: Any = None
     step_context: StepContext | None = None
+    optimizer_configs: Mapping[int, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if isinstance(self.version, bool) or not isinstance(self.version, int) or self.version < 0:
@@ -28,6 +30,7 @@ class StepBindings:
                 or not math.isfinite(self.loss_scale) or self.loss_scale <= 0):
             raise ValueError("loss_scale must be positive and finite")
         object.__setattr__(self, "batches", tuple(self.batches))
+        object.__setattr__(self, "optimizer_configs", MappingProxyType(dict(self.optimizer_configs)))
         if self.step_context is not None:
             if not isinstance(self.step_context, StepContext):
                 raise TypeError("step_context must be a StepContext or None")
