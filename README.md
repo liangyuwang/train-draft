@@ -18,7 +18,7 @@ by mathematical family. Inference engines and RL are not implemented.
 | Build a model, choose a kernel or add a component | [Modeling README](tierweave/modeling/README.md) |
 | Work on graph execution, memory, streams or communication | [Runtime README](tierweave/runtime/README.md) |
 | Run or change training, placement, optimizer state or scheduling | [Training README](tierweave/training/README.md) |
-| Run CPU/GPU examples or inspect metadata | [Examples README](examples/README.md) |
+| Run a complete model recipe | [Model examples](examples/README.md) |
 | Make a change and understand development requirements | [Development guide](docs/development/README.md) |
 
 Each package README points to its source files and detailed contracts. Shared
@@ -27,16 +27,16 @@ layer ownership and imports are documented in [package structure](docs/package_s
 ## Quick start
 
 Python 3.10+ is the package target. Use an existing environment with PyTorch 2.5+
-for the reference training examples. Optional kernel dependencies are documented
+for the model training examples. Optional kernel dependencies are documented
 in the [modeling guide](tierweave/modeling/README.md#optional-backends-and-evidence).
 Run commands from the repository root:
 
 ```sh
-python -m examples.train_gpt --device cpu --residency streamed
+python -m examples.nanogpt.train --device cpu --steps 2 --out-dir runs/nanogpt-smoke
 ```
 
-The [examples guide](examples/README.md) covers residency choices, GPU and
-distributed runs, tracing and metadata-only inspection. Backend compatibility
+The [nanoGPT recipe](examples/nanogpt/README.md) includes its RMSNorm architecture,
+data preparation, CPU/GPU launch scripts and checkpoint resume. Backend compatibility
 and measured validation are recorded in the [validation guide](docs/validation.md).
 
 ## Development

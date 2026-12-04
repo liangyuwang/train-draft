@@ -257,7 +257,11 @@ required to match; logging cadence and output path need not be. A deterministic
 schedule can store its recipe and derive the next controls from the restored
 step; stateful schedulers register their own provider.
 
-Framework tests exercise synchronous and asynchronous persistence, immutable
-snapshots, publication failures, validation before mutation, logical/layout
-separation, ordinary DP and distributed optimizer state.
+nanoGPT registers `store`, `progress` and `rng`, validates step/token accounting,
+and constructs its engine after restoration. Its training/evaluation generators
+are names in the common RNG provider. End-to-end tests compare uninterrupted
+and resumed dropout training with AdamW and headwise Muon schedules, saving every
+step and switching between synchronous and asynchronous persistence. Framework
+tests independently exercise publication failures, validation before mutation,
+logical/layout separation, ordinary DP and distributed optimizer state.
 See [validation boundaries](validation.md) for actual environments and results.

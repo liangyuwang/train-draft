@@ -1,0 +1,102 @@
+"""JSON recipe loading, validated training options and the learning-rate schedule.
+
+Model geometry is owned by model.NanoGPTConfig. Runtime choices here belong to
+this example; configuration files contain data, never executable Python.
+"""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, fields
+import json
+import math
+from pathlib import Path
+
+
+@dataclass(frozen=True)
+class TrainConfig:
+    steps: int = 10
+    batch_size: int = 4
+    microbatches: int = 2
+    optimizer: str = "adamw"
+    muon_unit: str = "head"
+    learning_rate: float = 6e-4
+    weight_decay: float = .1
+    beta1: float = .9
+    beta2: float = .95
+    lr_schedule: str = "cosine"
+    warmup_steps: int = 10
+    decay_steps: int = 1000
+    min_lr: float = 6e-5
+    grad_clip: float = 1.
+    dtype: str = "float32"
+    residency: str = "resident"
+    activation_policy: str = "recompute"
+    attention: str = "sdpa"
+    seed: int = 1337
+    eval_interval: int = 5
+    eval_batches: int = 2
+    save_interval: int = 0
+    checkpoint_mode: str = "async"
+    checkpoint_staging_mib: int = 0
+    max_pinned_mib: int = 1024
+
+    def __post_init__(self):
+        positive = ("steps", "batch_size", "microbatches", "decay_steps", "eval_batches", "max_pinned_mib")
+        nonnegative = ("warmup_steps", "seed", "eval_interval", "save_interval", "checkpoint_staging_mib")
+        for name in (*positive, *nonnegative):
+            value = getattr(self, name)
+            if type(value) is not int or value < (1 if name in positive else 0):
+                raise ValueError(f"{name} must be {'positive' if name in positive else 'nonnegative'}")
+        choices = {"optimizer": ("adamw", "muon"), "muon_unit": ("head", "whole"),
+                   "lr_schedule": ("constant", "cosine"), "dtype": ("float32", "bfloat16"),
+                   "residency": ("resident", "streamed"), "activation_policy": ("retain", "recompute"),
+                   "attention": ("sdpa", "eager", "flash_attn", "flash_attn4"),
+                   "checkpoint_mode": ("async", "sync")}
+        for name, allowed in choices.items():
+            if getattr(self, name) not in allowed:
+                raise ValueError(f"{name} must be one of {allowed}")
+        for name in ("learning_rate", "min_lr", "weight_decay", "grad_clip", "beta1", "beta2"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+                raise ValueError(f"{name} must be finite and nonnegative")
+        if max(self.beta1, self.beta2) >= 1 or self.min_lr > self.learning_rate:
+            raise ValueError("Betas must be below one and min_lr cannot exceed learning_rate")
+        if self.lr_schedule == "cosine" and self.decay_steps <= self.warmup_steps:
+            raise ValueError("decay_steps must exceed warmup_steps")
+
+
+def load_recipe(path: str | Path) -> tuple[dict, dict]:
+    value = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(value, dict) or set(value) - {"model", "training"}:
+        raise ValueError("A recipe contains only model and training objects")
+    model, training = value.get("model", {}), value.get("training", {})
+    if not isinstance(model, dict) or not isinstance(training, dict):
+        raise ValueError("Recipe model/training must be objects")
+    unknown = set(training) - {field.name for field in fields(TrainConfig)}
+    if unknown:
+        raise ValueError(f"Unknown training options: {sorted(unknown)}")
+    return dict(model), dict(training)
+
+
+def learning_rate(config: TrainConfig, step: int) -> float:
+    """Zero-based update index; first warmup update already has a positive LR."""
+    if config.lr_schedule == "constant":
+        return config.learning_rate
+    if step < config.warmup_steps:
+        return config.learning_rate * (step + 1) / config.warmup_steps
+    if step >= config.decay_steps:
+        return config.min_lr
+    progress = (step - config.warmup_steps) / (config.decay_steps - config.warmup_steps)
+    return config.min_lr + .5 * (1 + math.cos(math.pi * progress)) * (config.learning_rate - config.min_lr)
+
+
+def resume_contract(model, training: TrainConfig, dataset, world_size: int, device: str) -> dict:
+    # Persistence controls, logging cadence and the stopping step may change on resume.
+    settings = asdict(training)
+    for name in ("steps", "eval_interval", "eval_batches", "save_interval", "max_pinned_mib",
+                 "checkpoint_mode", "checkpoint_staging_mib"):
+        settings.pop(name)
+    return json.loads(json.dumps({"model": asdict(model), "training": settings,
+        "dataset": dataset.signature, "world_size": world_size, "device_type": device.split(":")[0]}))
+
+
+__all__ = ["TrainConfig", "load_recipe", "learning_rate", "resume_contract"]

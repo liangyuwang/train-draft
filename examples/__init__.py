@@ -1,1 +1,1 @@
-"""Small executable integrations, not architecture presets."""
+"""Complete model recipes, each with architecture, training and launch entry points."""

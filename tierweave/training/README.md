@@ -6,8 +6,8 @@ listed below. Internal code imports the owning leaf module.
 For repeated execution, follow the [hot-path development contract](../../docs/development/README.md):
 cache preparation at the owning layer and keep live checks with their lifecycle owner.
 
-For usage, start with [integrated training](../../docs/integrated_training.md)
-and the [examples guide](../../examples/README.md). Configuration and inert plan
+For usage, start with [integrated training](../../docs/integrated_training.md).
+Configuration and inert plan
 inspection are described in [public interfaces](../../docs/public_interfaces.md).
 The [documentation index](../../docs/README.md) locates precision, offload,
 parallelism and other feature contracts.

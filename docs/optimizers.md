@@ -114,7 +114,8 @@ and state allocation use the baseline declaration.
 
 Checkpoints preserve the baseline configuration, bindings and optimizer state.
 The caller saves scheduler state (or its deterministic recipe and step index)
-and supplies the next step's controls after restoring.
+and supplies the next step's controls after restoring. The nanoGPT recipe does
+this for warmup/cosine schedules with both AdamW and Muon.
 
 ## TP task execution
 

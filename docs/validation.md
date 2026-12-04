@@ -1,5 +1,33 @@
 # Validation boundaries
 
+## nanoGPT model example (2026-12-04)
+
+[nanoGPT](../examples/nanogpt/README.md) provides a model recipe with architecture,
+configuration, local data preparation, training and launch entry points. It uses
+RMSNorm, learned positions, causal attention, GELU blocks, scaled residual
+initialization and tied token/output weights. Its README documents the differences
+from the original LayerNorm-based model. No library or dataset was vendored.
+
+The isolated example commit snapshot passed **all 24 nanoGPT tests** in
+15.761 seconds using Python 3.11/PyTorch 2.5.1 CPU. Existing feature examples
+and their tests retain their parent-commit contents. Static validation checked
+361 Python files and 153 project modules with zero errors. Staged diff, launcher
+shell syntax and 111 local Markdown link checks passed.
+
+Tests compare forward/gradients and AdamW/per-head Muon updates against independent
+references, including accumulation, tied gradients, dropout, retain/recompute and
+two-process Gloo DP. Evaluation preserves persistent state and module modes.
+CLI and checkpoint tests cover local character data, warmup/cosine schedules,
+progress validation, RNG restoration and switching between sync and async DCP
+saves. Resumed dropout training matches uninterrupted training in losses and
+parameter/optimizer/RNG state. Distributed checks reject divergent controls and
+coordinate evaluation/I/O failures.
+
+The recipe supports single-worker and dense-DP training. TP/PP/EP integration
+remains future work. CUDA/NCCL, BF16 kernels, multi-host execution, GB200 throughput
+and convergence of the larger recipes remain unmeasured here. See the
+[checkpointing guide](checkpointing.md) for persistence and staging guarantees.
+
 ## Framework checkpointing (2026-12-04)
 
 The framework-only commit snapshot ran **1,549 tests with 23 skips and no
