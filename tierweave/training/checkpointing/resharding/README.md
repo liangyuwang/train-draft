@@ -9,7 +9,7 @@ manager. Public usage and supported layout changes are documented in the
 | File | Responsibility |
 | --- | --- |
 | [contracts.py](contracts.py) | Logical tensor coordinates, replica-check records and target snapshot plans; materializes an independent state tree from validated staging tensors |
-| [metadata.py](metadata.py) | Indexes descriptor identities and regions, validates partition coverage, reconstructs saved optimizer plans and checks source snapshot signatures |
+| [metadata.py](metadata.py) | Indexes descriptor identities and regions, validates partition coverage, reconstructs saved optimizer configurations/plans (including runtime bindings) and checks source snapshot signatures |
 | [planner.py](planner.py) | Matches source and target semantics, selects authoritative tensor references, emits replica checks and builds the target snapshot template |
 | [restore.py](restore.py) | Coordinates admission, application-state source policies, replica audits, tensor staging and provider validation across target ranks |
 

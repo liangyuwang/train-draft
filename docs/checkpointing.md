@@ -238,6 +238,12 @@ IDs in it deliberately prevents a changed-topology load.
 | Parameter or optimizer-unit partition changes | Rejected. Existing TP partitions can stay fixed while DP or ownership changes. |
 | Dtype, optimizer configuration/recipe, whole-matrix versus headwise mathematics | Rejected; these require explicit semantic conversion. |
 
+Resharding preserves `RuntimeOptimizerConfig` baseline settings and field-to-control
+bindings for both ordinary parameters and distributed optimizer tasks, including
+empty bindings. Changing a binding is a semantic change; subsequent step admission
+resolves the saved declaration using the caller's current controls. See
+[runtime hyperparameters](optimizers.md#runtime-hyperparameters) for schedule ownership.
+
 Whole expert parameters can move by their global IDs; this does not infer EP
 configuration or provide arbitrary TP/EP-degree conversion. Direct per-parameter
 optimizer state and distributed optimizer-task state must retain their respective

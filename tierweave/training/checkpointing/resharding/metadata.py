@@ -18,12 +18,14 @@ from typing import Any, Mapping, Sequence
 
 from ....core.parameter_sharding import ParameterShard
 from ....core.communication import GroupSpec
-from ...optimizers import OptimizerConfig, get_optimizer
+from ...optimizers.config import OptimizerConfig
 from ...optimizers.distributed import (
     DistributedOptimizerPlan, DistributedOptimizerTask, OptimizerMicroGroup,
     OptimizerParameterShard, OptimizerTaskShard,
 )
 from ...optimizers.units import OptimizerUnitLayout
+from ...optimizers.registry import get_optimizer
+from ...optimizers.runtime import RuntimeOptimizerConfig
 from ..contracts import metadata_digest
 from .contracts import TensorRegion
 
@@ -145,6 +147,12 @@ def catalogue_tasks(ranks: Mapping[int, Any], units: Mapping[str, Any]) -> tuple
     return tasks, partitions
 
 
+def _optimizer_config(saved: Mapping[str, Any]) -> OptimizerConfig:
+    """Rebuild the saved declaration without resolving its per-step controls."""
+    config_type = RuntimeOptimizerConfig if "bindings" in saved else OptimizerConfig
+    return config_type(**saved)
+
+
 def saved_optimizer_plan(raw: Mapping[str, Any] | None) -> Any:
     """Rebuild saved physical signatures from their own declared source layout."""
     if raw is None:
@@ -155,7 +163,7 @@ def saved_optimizer_plan(raw: Mapping[str, Any] | None) -> Any:
 
     tasks = []
     for item in raw["tasks"]:
-        config = OptimizerConfig(**item["optimizer"])
+        config = _optimizer_config(item["optimizer"])
         layout = None if item.get("unit_layout") is None else OptimizerUnitLayout(**item["unit_layout"])
         shape = tuple(item["shape"])
         math_shape = shape if layout is None else layout.batch_shape(shape)
@@ -228,7 +236,7 @@ def validate_source_snapshot(state: Mapping[str, Any], descriptor: Mapping[str, 
             expected = ("tasks", tuple((task.id, task.math_plan.signature)
                                        for task in optimizer_plan.tasks_by_key[key]))
         else:
-            config = OptimizerConfig(**saved["optimizer"])
+            config = _optimizer_config(saved["optimizer"])
             expected = get_optimizer(config).plan(marker[1].local_shape, config).signature
         # The original v1 snapshot reader accepts checkpoints predating the
         # optional per-parameter plan signature. Later schemas require it.
