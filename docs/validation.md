@@ -1,5 +1,26 @@
 # Validation boundaries
 
+## Prepared device operations (2026-12-04)
+
+The first [device-boundary stage](../tierweave/runtime/README.md#prepared-device-operations)
+binds CPU/CUDA transfer, native external-event and RNG operations before repeated
+execution. Runtime owns these mechanics; training retains policy, checkpoint
+schemas, optimizer math and version/lease rules. Scheduler, submission fast paths,
+native CUDA completion types and communication implementations are unchanged.
+
+The isolated commit snapshot ran **1,621 tests with 24 skips and no failures** in
+86.472 seconds using Python 3.11.10/PyTorch 2.5.1 CPU. Static validation checked
+392 Python files and 175 project modules with zero errors; `git diff --check`
+passed. Tests cover real local Gloo execution, metadata-only compilation,
+pin/copy conditions and retention, native event identity and current-stream waits,
+deterministic zero-RNG execution, stochastic recompute and exception restoration,
+custom weight-view fallback, checkpoint schema and validation-before-write.
+CUDA device-operation call ordering uses explicit fake providers; the new real
+CUDA RNG replay test is skipped on this host.
+
+These CPU and fake-provider checks do not establish CUDA/NCCL overlap or
+GB200 throughput. Performance validation on the target hardware remains separate.
+
 ## Shared communication catalogue (2026-12-04)
 
 The [communication layer](communication_operations.md) registers executable

@@ -17,6 +17,7 @@ from ..core.precision import DEFAULT_WEIGHT_DTYPE
 from ..core.cache import VersionedDict
 from ..core.parameter_layout import ParameterLayoutIndex
 from .memory import HostBatch, PinnedPool
+from .backends.device import prepare_device_operations
 from .parameter_layout import (
     allocate_layout_batch, complete_layouts, copy_layout_tensors, packed_view, split_packed,
 )
@@ -111,6 +112,7 @@ class WeightLease:
     released: bool = False
     buffers: HostBatch | None = None
     parameter_layouts: tuple[Any, ...] = ()
+    device_operations: Any = None
 
     def __post_init__(self) -> None:
         # A lease owns its mapping. Tensor data remains owned by its store/slot.
@@ -195,12 +197,11 @@ class WeightStore:
 
         if isinstance(rank, bool) or not isinstance(rank, int) or rank < 0:
             raise ValueError("rank must be a nonnegative integer")
-        self.device = torch.device(device)
-        if self.device.type == "cuda" and self.device.index is None:
-            self.device = torch.device("cuda", torch.cuda.current_device())
+        self.device_operations = prepare_device_operations(device, torch_module=torch)
+        self.device = self.device_operations.device
         self.rank = rank
         self.entries: dict[str, WeightEntry] = {}
-        self.pool = PinnedPool(max_pinned_bytes, pin=self.device.type == "cuda")
+        self.pool = PinnedPool(max_pinned_bytes, pin=self.device_operations.pin_host_memory)
         self.device_pool: PinnedPool | None = None
         self.slots_configured = False
         self.retained_keys: tuple[str, ...] = ()
@@ -343,7 +344,8 @@ class WeightStore:
                     raise ValueError("Direct weight acquisition requires resident or retained weights")
             for key in keys:
                 self.entries[key].active_leases += 1
-        return WeightLease(tensors, keys, version, parameter_layouts=self.layouts_for(keys))
+        return WeightLease(tensors, keys, version, parameter_layouts=self.layouts_for(keys),
+                           device_operations=self.device_operations)
 
     def load_weights(self, staging: WeightStaging, ctx: TaskContext) -> WeightLease:
         """H2D task: create a lease usable after this task's completion event."""
@@ -396,7 +398,8 @@ class WeightStore:
             for key in staging.keys:
                 self.entries[key].active_leases += 1
         lease = WeightLease(tensors, staging.keys, staging.version, buffers=buffers,
-                            parameter_layouts=self.layouts_for(staging.keys))
+                            parameter_layouts=self.layouts_for(staging.keys),
+                            device_operations=self.device_operations)
         ctx.retain(staging, lease)
         return lease
 

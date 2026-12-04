@@ -269,6 +269,10 @@ class FusedRuntimeTests(unittest.TestCase):
         registrations = [implementation]
         tensor_module = ModuleType("torch")
         tensor_module.device = lambda name: SimpleNamespace(type="cpu")
+        tensor_module.Tensor = type("Tensor", (), {})
+        tensor_module.get_rng_state = lambda: None
+        tensor_module.set_rng_state = lambda state: None
+        tensor_module.random = SimpleNamespace(fork_rng=lambda **kwargs: nullcontext())
         with patch.dict("sys.modules", {"torch": tensor_module}):
             with TorchBackend("cpu", fused_implementations=registrations) as backend:
                 registrations.clear()

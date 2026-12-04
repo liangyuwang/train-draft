@@ -3,7 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from tierweave.core import TaskContext
 from tierweave.runtime.memory import PinnedPool
@@ -17,7 +17,11 @@ from test_temporary_optimizer_buffers import Tensor, TrackedTorch
 class WeightStagingConcurrencyTests(unittest.TestCase):
     def setUp(self):
         torch = TrackedTorch()
-        torch.device = lambda name: SimpleNamespace(type=str(name), index=None)
+        torch.device = lambda name: (name if isinstance(name, SimpleNamespace)
+                                      else SimpleNamespace(type=str(name), index=None))
+        torch.get_rng_state = Mock(side_effect=AssertionError("Staging must not snapshot RNG"))
+        torch.set_rng_state = Mock(side_effect=AssertionError("Staging must not restore RNG"))
+        torch.random = SimpleNamespace(fork_rng=Mock(side_effect=AssertionError("Staging must not fork RNG")))
         torch.no_grad = nullcontext
         torch.Tensor = Tensor
         original_copy = Tensor.copy_

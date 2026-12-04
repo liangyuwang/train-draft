@@ -85,6 +85,7 @@ class EngineConfigurationTests(unittest.TestCase):
         engine._validated_manifest = None
         engine._control_group = None
         engine._mesh = None
+        engine._record_external_event = None
         engine.optimizer_plan = None
         engine._optimizer_runtime = OptimizerRuntimeAdmission()
         engine.version = 0

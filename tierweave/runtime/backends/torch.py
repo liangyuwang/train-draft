@@ -17,6 +17,7 @@ from ...core.step_context import run_with_step_context
 from ..fused import FusedImplementation, _ExecutionLease
 from ..profiling import RuntimeProfiler, profile_task
 from ..communication_policy import CommunicationCapability, claim_device, release_device
+from .device import prepare_device_operations
 
 
 def _run_action(
@@ -213,6 +214,7 @@ class TorchBackend:
                 raise RuntimeError("CUDA is unavailable; use an existing CUDA-enabled environment")
             if self.device.index is None:
                 self.device = torch.device("cuda", torch.cuda.current_device())
+        self.device_operations = prepare_device_operations(self.device, torch_module=torch)
         self._pool = ThreadPoolExecutor(max_workers=cpu_workers, thread_name_prefix="tierweave-cpu")
         # A collective may wait for remote progress. It must never occupy
         # the workers needed by local producers and transfer consumers.

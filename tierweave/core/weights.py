@@ -14,6 +14,9 @@ class WeightView(Protocol):
     Native leases track mapping replacements and may cache storage identities
     and layout-name indexes for that mapping generation. Tensor values may be
     published only after all readers retire under the owner's version rules.
+    An optional device_operations capability supplies prepared runtime mechanics
+    for this lease's device. Legacy views may omit it; adapters retain fallback
+    behavior based on the actual input device, not the template module device.
     """
 
     @property
