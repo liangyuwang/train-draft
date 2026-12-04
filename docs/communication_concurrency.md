@@ -16,8 +16,7 @@ for the whole batch.
 
 ## Initialization and automatic fallback
 
-All repository distributed examples call the following hook before creating the
-default process group:
+Call the following hook before creating the default process group:
 
 ```python
 from tierweave.runtime import prepare_nccl_environment
@@ -102,10 +101,8 @@ those boundaries. Before exchanging graph descriptions:
 4. Execute the resulting certified graph. A manifests-only preflight cannot
    certify concurrent queue admission.
 
-The standalone [pipeline example](../examples/train_pipeline.py) demonstrates
-this flow for both CPU/Gloo and CUDA/NCCL. The executor rejects uncertified queued
-concurrency; it does not mutate the graph to invent a local fallback after
-certification.
+The executor rejects uncertified queued concurrency; it does not mutate the
+graph to invent a local fallback after certification.
 
 CPU fixture tests cover enqueue-before-completion behavior, queue FIFO, true
 cross-queue dependencies, buffer retention, frozen routing, activation ownership,

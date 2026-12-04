@@ -142,8 +142,7 @@ per-stage forward/backward costs, and a memory report for every physical rank.
 Feed `plan.layout` and `plan.stage_costs` into `PipelineConfig`, or into
 `TrainingDescription.pipeline_layout` and `stage_costs` for inspection. Adapters
 still declare actual boundary shapes, parameter replicas and module groups.
-The planner does not infer those contracts from profiles. See the runnable
-[metadata-only example](../examples/inspect_virtual_pipeline.py).
+The planner does not infer those contracts from profiles.
 
 Unlike ordinary stage partitioning, all chunks on one physical GPU share one
 `rank_memory_bytes` limit. Accounting sums their persistent weights, gradients
@@ -325,7 +324,6 @@ The following commands are for later execution; they are not part of the
 current static-only refactor validation:
 
 ```sh
-python -m examples.plan
 python -m unittest discover -s tests -p 'test_planning.py' -v
 python -m unittest discover -s tests -p 'test_executor.py' -v
 ```

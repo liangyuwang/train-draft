@@ -263,8 +263,5 @@ parameter keys rather than physical offsets. Restore copies into existing
 arenas and requires compatible owners and bucket versions/optimizer steps;
 changing ownership needs an explicit checkpoint reshard adapter.
 
-See `examples/inspect_bucket_layout.py` for metadata construction and the toy/DP/
-pipeline-offload examples for store integration. These examples and the added
-regression definitions were **not executed** during this source-only change.
 See [CPU offload](cpu_offload.md) for per-block weight/gradient policies and
 shared host storage setup.

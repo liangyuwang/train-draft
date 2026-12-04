@@ -154,8 +154,6 @@ global coverage, including disjoint QKV intervals, and derives transport sources
 from the actual DP optimizer owners. It selects a registered group covering those
 owners, which can differ from the model's forward TP group. Add the layout's
 `optimizer_groups` to the process-group registry before native setup as usual.
-The [runnable example](../examples/train_tensor_parallel.py) performs the exchange
-and supports `--optimizer muon`.
 
 `plan.optimizer_plan` contains immutable tasks, host assignments, microgroups,
 rank-local splits/offsets, full math schemas and original shard declarations.
@@ -261,11 +259,7 @@ phases, states and normalization. Muon and AdamW declare it; custom optimizers d
 to false. The current layout contract supports fixed-size row/column blocks in 2D
 parameters; arbitrary indexed or heterogeneous units require a further contract.
 
-In the runnable example and its `training_session`, selecting Muon without a
-unit option uses `head` for QKV and O. `--muon-unit whole` explicitly restores
-whole-matrix updates; other parameters retain their existing policy. AdamW remains
-the default optimizer and keeps its existing behavior. Both native and official
-PyTorch TP backends use the same canonical unit policy.
+Both native and official PyTorch TP backends use the same canonical unit policy.
 
 ## Placement and offload
 

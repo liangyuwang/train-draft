@@ -221,7 +221,7 @@ master and optimizer-state mutations wait for global acceptance. A failed execut
 the engine unusable; rebuilding/recovering collectively is required before
 issuing further communication.
 
-## Preflight and example
+## Distributed preflight
 
 Before the first distributed step, provide a world-sized Gloo control group.
 Preflight uses `tierweave.compiler` to check the combined communication
@@ -240,53 +240,6 @@ requirements still require rebuilding storage and the engine.
 The initial control group is retained and must remain the same object on later
 calls; it remains caller-owned. Legacy communicator adapters without a mesh
 retain their fixed-manifest path and do not support named phase switching.
-
-`examples/train_pipeline_offload.py` constructs unequal-width local stages with
-deterministically identical replica initialization. Whole-parameter buckets
-receive balanced owners drawn from their actual stage DP group before arena
-allocation. `--bucket-kib` sets the FP32 gradient-byte target; zero selects a
-small target appropriate for this example. `--residency` accepts
-one policy or one comma-separated policy per stage; `mixed` keeps alternate
-blocks resident and streams the others. The example holds global batch size
-fixed across topology choices and derives the local microbatch size from DP.
-
-The following commands are for a future machine with PyTorch already available.
-They were not executed as part of this code-only implementation.
-
-CPU/Gloo: emulate four logical nodes, two pipeline stages and two dense replicas:
-
-```bash
-torchrun --standalone --nproc-per-node=4 -m examples.train_pipeline_offload \
-  --device cpu --gpus-per-node 1 --pp 2 --residency resident,streamed \
-  --widths 16,24,12 --global-batch-size 64 --microbatches 4 --verify
-```
-
-CPU/Gloo: PP=1 with mixed residency uses the identical engine entry point:
-
-```bash
-torchrun --standalone --nproc-per-node=2 -m examples.train_pipeline_offload \
-  --device cpu --gpus-per-node 1 --pp 1 --residency mixed --verify
-```
-
-Two physical GPU nodes, four processes per node, PP=2 and four dense replicas;
-run on both nodes with a shared rendezvous address and the corresponding node
-rank:
-
-```bash
-torchrun --nnodes=2 --nproc-per-node=4 --node-rank="$NODE_RANK" \
-  --master-addr="$MASTER_ADDR" --master-port=29500 \
-  -m examples.train_pipeline_offload --device cuda --gpus-per-node 4 --pp 2 \
-  --residency mixed,streamed --global-batch-size 64 --microbatches 4 \
-  --dtype bfloat16 --optimizer muon
-```
-
-`--optimizer muon` uses complete matrix Muon updates and AdamW for vectors.
-`--verify` requires float32 and AdamW. After the first step's final version
-fence, it gathers owner FP32 masters and compares them with a full CPU serial
-AdamW step over every dense replica's inputs. The reference uses the same global
-loss scale and clipping rule, and also compares the global mean loss. Reporting
-and verification use the Gloo control group after the training graph completes;
-they are diagnostics, not additional optimizer communication inside the DAG.
 
 No performance claim follows from static checks. Numerical comparisons,
 multi-process deadlock checks, CUDA lifetime checks and overlap profiling still

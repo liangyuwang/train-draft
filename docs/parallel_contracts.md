@@ -51,9 +51,8 @@ No paths means PP degree one. Blocks reference module group names through their
 existing `BlockCommunication` declarations. Parameters reference replica group
 names through `ParameterPlacement`. The executable adapter still implements
 routing, dispatch/combine and local expert computation; this metadata does not
-implement them. The [inspection example](../examples/inspect_module_groups.py)
-compiles this relationship into an inert preview without importing PyTorch or
-allocating process groups.
+implement them. `compile_training_preview` compiles these declarations into an
+inert preview without importing PyTorch or allocating process groups.
 
 Different blocks may declare different participation groups. Each atomic phase
 still has one outer participant group and a complete protocol. A native adapter

@@ -1,5 +1,12 @@
 # Validation boundaries
 
+## Current CPU regression (2026-12-04)
+
+The current main workspace ran **1,607 tests with 22 skips and no failures** in
+62.574 seconds. Static validation checked 372 Python files and 175 project
+modules with zero errors. These CPU checks cover the retained framework and
+nanoGPT example; they do not establish CUDA/NCCL performance or numerical results.
+
 ## Shared device and transport metadata (2026-12-04)
 
 Runtime's [device capabilities](../tierweave/runtime/backends/device.py) now
@@ -88,8 +95,7 @@ initialization and tied token/output weights. Its README documents the differenc
 from the original LayerNorm-based model. No library or dataset was vendored.
 
 The isolated example commit snapshot passed **all 24 nanoGPT tests** in
-15.761 seconds using Python 3.11/PyTorch 2.5.1 CPU. Existing feature examples
-and their tests retain their parent-commit contents. Static validation checked
+15.761 seconds using Python 3.11/PyTorch 2.5.1 CPU. Static validation checked
 361 Python files and 153 project modules with zero errors. Staged diff, launcher
 shell syntax and 111 local Markdown link checks passed.
 
@@ -114,7 +120,7 @@ failures** in 69.425 seconds using Python 3.11/PyTorch 2.5.1 CPU. It includes
 71 new checkpoint tests. Static validation checked 348 Python files and
 153 project modules with zero errors; the staged diff check passed. Skips
 cover unavailable CUDA/NCCL and optional kernels. This snapshot excludes the
-pending model recipes and examples/tutorials reorganization.
+pending model recipes.
 
 Checkpoint tests exercise public PyTorch DCP synchronous and asynchronous saves,
 native tensor payloads, independent restore staging, logical/layout contracts,
@@ -174,13 +180,6 @@ checked 326 Python files and 144 project modules with zero errors;
 `git diff --check` passed. Skips cover CUDA/NCCL or optional external kernel
 backends unavailable or not enabled in this environment.
 
-After making `head` the attention Muon entry point's default, all 12 targeted
-headwise/TP training tests passed in 13.083 seconds. The headwise full-model tests
-omit the unit option, whole-matrix references explicitly request `whole`, and
-AdamW retains its default. Both the default AdamW CLI and official-TP Muon CLI
-without `--muon-unit` completed two steps on two ranks. Static and diff checks
-also passed after this default change.
-
 Real Gloo full-model tests compare native TP=1/2/4 and official PyTorch TP=2 with
 the same dense reference for two updates. The reference calls Muon separately on
 each 2D head slice, checking normalization, Newton–Schulz, aspect-ratio scaling,
@@ -198,10 +197,9 @@ checkpoint layout mismatch and conservative layout-conversion memory. Graph test
 certify mixed local/communicating windows without cross-rank cycles and preserve
 reader, commit and publication dependencies.
 
-The two-rank CLI completed two steps with
-`--tp-backend torch --optimizer muon --muon-unit head`. No dependency was installed
-or vendored. These CPU/Gloo checks establish neither CUDA/NCCL numerical behavior
-nor GB200 performance, overlap or a convergence advantage over whole-matrix Muon.
+No dependency was installed or vendored. These CPU/Gloo checks establish neither
+CUDA/NCCL numerical behavior nor GB200 performance, overlap or a convergence
+advantage over whole-matrix Muon.
 
 ## Official PyTorch TP/SP backend (2026-12-03)
 
@@ -227,8 +225,7 @@ external DTensors, meta weights and destroyed groups are rejected.
 
 Two-rank complete-model training checks AdamW and full-matrix Muon across
 retain/recompute and resident/streamed storage for two steps, including cached
-plan reuse, host optimizer states and released leases/buffers. The CLI completed
-two steps on both ranks with `--tp-backend torch --optimizer muon`.
+plan reuse, host optimizer states and released leases/buffers.
 
 Communication uses synchronous official layout redistribution with its own
 autograd. PyTorch 2.5.1 inference-mode collective allocation is handled by an
@@ -259,8 +256,7 @@ every rank before any state is restored. Graph checks cover bounded lookahead,
 collective ordering, and publication without dependency cycles.
 
 A real TP/SP attention and EP MoE model matches its complete-model reference
-through two Muon steps. The two-rank `train_tensor_parallel` CLI also completed
-two steps with `--optimizer muon`. Device-designated tensors ran on CPU locally;
+through two Muon steps. Device-designated tensors ran on CPU locally;
 CUDA/NCCL execution, overlap, and GB200 throughput remain unverified. Checkpoints
 require the same task layout. Baseline task configurations remain fixed by the
 plan; numerical fields can now use explicit runtime bindings without rebuilding
@@ -288,8 +284,6 @@ A real two-rank Gloo test covers two optimizer owners, shared CPU gradients,
 resident/retain and streamed/recompute, changed controls on cached steps, an
 unchanged-state step and the following gradient epoch. It compares loss and
 updates with a serial reference and rejects divergent controls before execution.
-The runnable CPU example completed six training steps with two no-update steps,
-four optimizer updates and two cached phase templates.
 
 CUDA context/autograd checks remain skipped locally; these results do not
 establish GB200/NCCL correctness, overlap or throughput. Arbitrary autograd
@@ -310,8 +304,7 @@ behavior. No external dependency was installed or vendored.
 
 The full suite ran **1268 tests with 20 skips and no failures** in 24.300 seconds
 using Python 3.11.10/PyTorch 2.5.1 CPU. Static validation checked 282 Python files
-and 128 project modules with zero errors; `git diff --check` passed. The tiny
-GPT example previously completed two streamed/retain training steps on CPU.
+and 128 project modules with zero errors; `git diff --check` passed.
 
 Universal-contract tests construct all 21 factories with optional-library CPU
 substitutes and verify complete parameter coverage, shapes, supported bias flags,
@@ -339,12 +332,9 @@ and exact padded slot admission. These are PyTorch operation and storage checks,
 not measurements of CUDA kernels, overlap or throughput. Persistent parameter
 payload is not duplicated; transfer alignment padding is explicitly budgeted.
 
-The [SonicMoE profiler](../examples/profile_sonic_moe.py) compares direct-module,
-native prepacked, planned retain and planned recompute paths, checking outputs
-and canonical gradients before timing. It includes the planned gradient sink
-but excludes whole-engine scheduling, optimizer and communication. Real GB200
-execution was unavailable. DeepEP's reference weight-gradient computation and
-FlashComm's reference backward remain unchanged; no end-to-end speedup is claimed.
+Real GB200 execution was unavailable. DeepEP's reference weight-gradient
+computation and FlashComm's reference backward remain unchanged; no end-to-end
+speedup is claimed.
 
 ## Functional training packages (2026-12-03)
 
@@ -538,7 +528,7 @@ Components now use functional packages with mathematical-family files:
 `embedding/learned.py` and `head/linear.py`. Package maps and opening implementation
 indices describe the shared math, supported configurations and backend limits.
 The `mlp` selection slot still covers dense FFN and MoE. LayerNorm and its Liger
-implementation were removed, and GPT plus the training CLI now default to
+implementation were removed, and GPT now defaults to
 `rms_norm`. This default change intentionally changes the model; no equivalence
 to the previous LayerNorm default is claimed. No new backend or automatic
 precision-alignment mechanism was added.
@@ -717,9 +707,8 @@ FlashAttention dropout replay, when run in an appropriate installed environment.
 
 The 57-record default/alternate/dropout GPT comparison remained exactly equal
 for initialization, parameter paths, logits, gradients, RNG and two streamed
-AdamW steps under retain/recompute. The CPU native RMSNorm training example also
-completed two streamed BF16 steps, with losses 4.291332 and 4.267273. Those are
-synthetic execution checks, not convergence or throughput evidence.
+AdamW steps under retain/recompute. These are synthetic execution checks, not
+convergence or throughput evidence.
 
 The final full suite ran 986 tests with 13 skips, 1 failure and 7 errors. Its
 failure/error cases exactly match the unchanged `4315889` baseline below; the
@@ -775,8 +764,7 @@ Actual multiprocess checks cover:
 - Lazy imports, native group/protocol binding, declaration drift rejection and
   completion-only backend registration. CP requires dropout zero.
 
-The CP-only and EP-only two-process `torchrun` example branches each completed
-two steps. The full suite ran 939 tests with 9 skips, 1 failure and 7 errors.
+The full suite ran 939 tests with 9 skips, 1 failure and 7 errors.
 An isolated checkout of the unchanged baseline (`4315889`, 927 tests) reproduced
 the identical failing cases under the same environment and permissions: old
 tests omit `bucket_target_bytes` and one old checkpoint assertion omits
@@ -807,9 +795,8 @@ contract preservation. Invalid partitions and altered invocation identities,
 policies or parameter keys are rejected. Extracting a submodule from a temporary
 library-style component does not keep discarded modules alive.
 
-`python -m examples.compose_gpt` completed forward/backward with logits of shape
-`(2, 8, 32)` and the whole-model invocation `model`. Static architecture checking
-passed for 208 Python files and 98 project modules; `git diff --check` passed.
+Static architecture checking passed for 208 Python files and 98 project modules;
+`git diff --check` passed.
 The complete suite ran 927 tests and retained the same baseline 1 failure,
 8 errors and 9 skips documented below. No parallel library kernel, distributed
 GPT execution, structured-state pipeline boundary, inference or RL was added
@@ -830,11 +817,6 @@ changed. All 11 tests in `tests.test_gpt` passed, covering:
 - Nonzero-dropout gradient and outer RNG agreement for retain/recompute.
 - Two AdamW steps against ordinary PyTorch for retain/recompute and
   resident/streamed compute weights.
-
-`examples.train_gpt` completed two steps for streamed/recompute with the default
-components and resident/retain with RMSNorm/SwiGLU. The latter losses were
-4.360607 and 4.354129; default-component losses were 4.294763 and 4.254577.
-These synthetic runs are execution checks, not convergence or performance evidence.
 
 The complete suite ran 918 tests with 9 skips, 1 failure and 8 errors. An isolated
 checkout of the unchanged baseline (`688bd48`, 907 tests) reproduced exactly the
@@ -863,12 +845,9 @@ architecture-checker enforcement of canonical dependencies. CPU route tests
 observe representative selection, local fences, preparation and completion
 using transport spies; they do not initialize a distributed backend.
 
-Outputs from six metadata examples were compared byte-for-byte with an isolated
-pre-refactor checkout: configuration preview, virtual pipeline, bucket layout,
-module groups, fused contracts and placement. All six outputs were identical,
-including their serialized plans and identifiers. Migrated training block,
-optimizer and precision contracts, schedule protocols and functional adapter
-were also compared by AST to confirm their executable definitions were preserved.
+Migrated training block, optimizer and precision contracts, schedule protocols
+and functional adapter were also compared by AST to confirm their executable
+definitions were preserved.
 The storage and communication boundary changes have dedicated regression tests.
 
 `python3 scripts/check_structure.py` passed for 198 Python files and 92 project
@@ -923,8 +902,7 @@ serialized contracts without tensor allocation when run later.
 The bucketized ZeRO-1/layout change follows the same boundary: planner coverage,
 owner balancing, arena aliases, slot generations, bucket dependencies,
 publication and checkpoint regression definitions were added or updated, but
-not executed. The toy, distributed and pipeline examples now construct planned
-storage. The metadata-only bucket inspection example was also not invoked.
+not executed.
 Static checks cannot confirm runtime address stability, numerical equivalence,
 CUDA buffer lifetimes or any reduction in measured copies or communication time.
 
@@ -978,8 +956,7 @@ equivalence, convergence quality, hardware memory peaks or throughput.
 
 The fused distributed-operation interface also has static-only validation in
 this environment. Contract, resource-admission, certification, backend-finalizer
-and preview regression definitions are provided, together with the inert
-`examples.inspect_fused` metadata example. None of these definitions or examples
+and preview regression definitions are provided. None of these definitions
 has been executed here. No native fused implementation is bundled or certified
 by the presence of the interface; see [its integration contract](fused_operations.md).
 
@@ -997,7 +974,7 @@ distributed phase-switch liveness.
 
 Configuration and plan inspection are implemented APIs, described in
 [public interfaces](public_interfaces.md). They were not invoked for this change;
-neither their examples nor their regression tests were executed. Reading source
+their regression tests were not executed. Reading source
 and compiling its syntax is distinct from calling a metadata graph compiler.
 
 When invoked later, the registry validates registered types, ranges, defaults
@@ -1026,7 +1003,6 @@ These are future validation commands, not results of the current static review:
 
 ```sh
 python3 -m unittest discover -s tests -v
-python3 -m examples.plan
 ```
 
 The dependency-free suite checks cycles, communication order, lifetimes, resource
@@ -1046,9 +1022,7 @@ validation, CLI/JSON parsing, capability evidence, inert plan serialization and
 stable IDs. Training-preview cases include mixed residency, repeated keys,
 complete rank/replica membership, owner-only Muon/AdamW state accounting,
 dtype-aware staging bounds and rejection of tensor/runtime initialization.
-These definitions have not been run. The metadata-only
-[inspection example](../examples/inspect_configuration.py) is also for later use;
-it requires an existing compatible Python interpreter but no tensor runtime.
+These definitions have not been run.
 
 Synthetic planner inputs are not measurements. Execution traces record host-
 observed intervals; CUDA events/device profilers measure kernel/transfer service
@@ -1082,8 +1056,7 @@ For these changes specifically, compare PP degrees 2/3/4 with both fewer
 microbatches than stages and several steady-state iterations. Device traces
 should show paired forward/backward P2P launches and sends preceding the next
 warmup/drain receive. Repeat with skewed stage compute times to expose ordering
-stalls. Check several optimizer steps, not only the examples' first-step
-reference comparison.
+stalls. Check several optimizer steps against the serial reference.
 
 For each residency policy, compare parameter groups of size one and greater
 than one. Single-replica streamed publication should have no publication H2D,
@@ -1102,8 +1075,7 @@ Begin with two ranks, then validate the intended mesh:
 - PP agrees with a serial reference for one microbatch, fewer microbatches than
   stages, and multiple steady steps.
 - Integrated PP/DP resident, streamed and mixed stages agree with a serial
-  reference at the same global batch and loss scale. Use the integrated example's
-  optional verification mode in an already provisioned runtime.
+  reference at the same global batch and loss scale.
 - Preflight rejects mismatched collectives, roots, peers, dtypes and split sizes.
 - Alternate admitted phases and microbatch counts across several steps. Exercise
   asymmetric local cache eviction and cached templates from different joint
@@ -1197,11 +1169,6 @@ the restricted process sandbox. No dependency sources were added to the repo.
   caller-supplied offsets or position IDs, unequal local slices and summed table
   gradients, input validation and prepared offset guards. No communicator or
   distributed gradient policy is introduced into embedding math.
-- `test_tensor_parallel_training`: actual two-process TierWeave TP+SP attention
-  followed by existing EP MoE, two AdamW steps under retain/recompute crossed
-  with resident/streamed storage. Loss, local backing/master weights, versions
-  and lease release match the dense reference using the fixed-spec TP path.
-  The two-process torchrun CLI also completed both steps.
 - `test_parameter_sharding`: immutable global/local regions, QKV disjoint row
   intervals, alias/coverage checks, store-key mappings, declaration mutation,
   rejection of matrix optimizers on TP shards and incorrect TP/SP replica

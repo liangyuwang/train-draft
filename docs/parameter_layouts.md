@@ -215,5 +215,5 @@ weight-gradient path and FlashComm are unchanged.
 
 CPU tests establish numerical behavior, storage aliasing and tensor-operation
 counts. They do not establish CUDA kernel counts, overlap or speedups on GB200.
-Use [the SonicMoE profiling example](../examples/profile_sonic_moe.py) in an
-existing compatible CUDA environment and profile complete training separately.
+Profile the selected kernels and complete training in an existing compatible
+CUDA environment before drawing performance conclusions.
