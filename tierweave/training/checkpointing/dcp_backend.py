@@ -3,18 +3,22 @@
 DCP owns tensor serialization, file layout, metadata and collective I/O plans.
 A small tree description preserves tuple/list/empty-container distinctions while
 every tensor remains a native DCP tensor. Rank namespaces prevent replica
-deduplication from merging distinct shards or random streams. This adapter does
-not implement global shard conversion or changed-layout restoration.
+deduplication from merging distinct shards or random streams. Metadata-only
+catalogues and selective tensor reads support reshard planners without changing
+the persisted format or loading every source tensor into memory.
 """
 from __future__ import annotations
 
 from concurrent.futures import Future
+from collections.abc import Mapping
 from dataclasses import dataclass
 import json
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 from .contracts import CheckpointError, validate_state_tree
+from .tensor_references import TensorRead, TensorReference
 
 
 def _rank_key(rank: int) -> str:
@@ -46,10 +50,12 @@ def _encode(payload: Any) -> dict[str, Any]:
     return {"structure": structure, "tensors": tensors}
 
 
-def _decode(record: dict[str, Any]) -> Any:
+def _decode(record: dict[str, Any], *, metadata_only: bool = False) -> Any:
     if set(record) != {"structure", "tensors"} or type(record["structure"]) is not str:
         raise ValueError("DCP checkpoint tree record is invalid")
     tensors, used = record["tensors"], set()
+    if metadata_only and any(not isinstance(value, TensorReference) for value in tensors.values()):
+        raise ValueError("Checkpoint catalogue tensor slots require metadata references")
 
     def visit(node: Any) -> Any:
         if type(node) is not list or len(node) != 2 or type(node[0]) is not str:
@@ -63,6 +69,7 @@ def _decode(record: dict[str, Any]) -> Any:
         if kind == "scalar":
             if value is not None and type(value) not in (str, int, float, bool):
                 raise ValueError("DCP checkpoint scalar node is invalid")
+            validate_state_tree(value)
             return value
         if kind in ("list", "tuple") and type(value) is list:
             items = [visit(item) for item in value]
@@ -80,7 +87,8 @@ def _decode(record: dict[str, Any]) -> Any:
     result = visit(json.loads(record["structure"]))
     if used != set(tensors):
         raise ValueError("DCP checkpoint contains unreferenced tensor slots")
-    validate_state_tree(result)
+    if not metadata_only:
+        validate_state_tree(result)
     return result
 
 
@@ -216,4 +224,160 @@ def load(staging: _Staging, *, process_group: Any = None) -> Any:
         raise CheckpointError(f"DCP load failed: {error}") from error
 
 
-__all__ = ("save", "async_save", "wait_save", "prepare_load", "load")
+@dataclass
+class _CatalogueStaging:
+    reader: Any
+    state: dict[str, Any]
+    references: Mapping[str, TensorReference]
+    world_size: int
+
+
+def _rank_references(metadata: Any, rank: int) -> dict[str, TensorReference]:
+    """Validate the saved dense tensor inventory without allocating payloads."""
+    import torch
+    from torch.distributed.checkpoint.metadata import BytesStorageMetadata, TensorStorageMetadata
+
+    prefix = f"rank_state.{_rank_key(rank)}."
+    tensor_prefix = prefix + "tensors."
+    tensors, structure_present = {}, False
+    for name, item in metadata.state_dict_metadata.items():
+        if not name.startswith(prefix):
+            continue
+        if name == prefix + "structure" and isinstance(item, BytesStorageMetadata):
+            structure_present = True
+        elif name.startswith(tensor_prefix) and isinstance(item, TensorStorageMetadata):
+            if (item.properties.layout != torch.strided
+                    or any(type(size) is not int or size < 0 for size in item.size)
+                    or len(item.chunks) != 1
+                    or tuple(item.chunks[0].offsets) != (0,) * len(item.size)
+                    or tuple(item.chunks[0].sizes) != tuple(item.size)):
+                raise ValueError("DCP checkpoint tensor metadata is not a complete dense local tensor")
+            slot = name[len(tensor_prefix):]
+            tensors[slot] = TensorReference(rank, slot, tuple(item.size),
+                                           str(item.properties.dtype).removeprefix("torch."))
+        else:
+            raise ValueError("DCP checkpoint contains an unexpected rank-state field")
+    if (not structure_present
+            or sorted(tensors) != [f"{index:08d}" for index in range(len(tensors))]):
+        raise ValueError("DCP checkpoint rank state or tensor slots are incomplete")
+    return tensors
+
+
+def prepare_catalogue(directory: str | Path, *, world_size: int) -> _CatalogueStaging:
+    """Prepare a metadata-only view of every saved rank; no collective or tensor allocation.
+
+    ``world_size`` is the saved world size. Current readers may use a different
+    process count. Every current rank must subsequently call ``load_catalogue``.
+    """
+    import torch.distributed.checkpoint as dcp
+
+    if type(world_size) is not int or world_size < 1:
+        raise ValueError("Saved checkpoint world size must be a positive integer")
+    reader = dcp.FileSystemReader(directory)
+    metadata = reader.read_metadata()
+    state, references = {}, {}
+    for rank in range(world_size):
+        state[f"rank_state.{_rank_key(rank)}.structure"] = ""
+        references.update((ref.fqn, ref) for ref in _rank_references(metadata, rank).values())
+    if set(metadata.state_dict_metadata) != set(state) | set(references):
+        raise ValueError("DCP checkpoint rank namespaces differ from the saved world size")
+    return _CatalogueStaging(reader, state, MappingProxyType(references), world_size)
+
+
+def load_catalogue(staging: _CatalogueStaging, *, process_group: Any = None) -> dict[int, Any]:
+    """Read scalar/container metadata, replacing tensor leaves with references."""
+    import torch.distributed.checkpoint as dcp
+
+    try:
+        dcp.load(staging.state, storage_reader=staging.reader, process_group=process_group,
+                 planner=dcp.DefaultLoadPlanner(flatten_state_dict=False, flatten_sharded_tensors=False))
+        return {rank: _decode({
+            "structure": staging.state[f"rank_state.{_rank_key(rank)}.structure"],
+            "tensors": {ref.slot: ref for ref in staging.references.values() if ref.rank == rank},
+        }, metadata_only=True) for rank in range(staging.world_size)}
+    except (Exception, dcp.CheckpointException) as error:
+        raise CheckpointError(f"DCP catalogue load failed: {error}") from error
+
+
+@dataclass
+class _ReadStaging:
+    reader: Any
+    state: dict[str, Any]
+    requests: Mapping[str, TensorRead]
+
+
+def prepare_reads(catalogue: _CatalogueStaging, requests: Mapping[str, TensorRead]) -> _ReadStaging:
+    """Allocate only requested CPU rectangles, validating every source first.
+
+    Preparation is noncollective so a manager can exchange errors before DCP
+    execution. Empty requests still participate in ``load_reads`` on the current
+    world. Filesystem readers may decode a complete saved tensor chunk before
+    extracting a region; this bounds destinations, not storage-reader scratch.
+    """
+    import torch
+
+    if not isinstance(requests, Mapping):
+        raise TypeError("Checkpoint tensor reads must be a mapping")
+    requests = dict(requests)
+    for key, request in requests.items():
+        if type(key) is not str or not key or not isinstance(request, TensorRead):
+            raise TypeError("Checkpoint tensor reads require string keys and TensorRead values")
+        if catalogue.references.get(request.reference.fqn) != request.reference:
+            raise ValueError("Checkpoint tensor reference is not in the source catalogue")
+        if not isinstance(getattr(torch, request.reference.dtype, None), torch.dtype):
+            raise ValueError("Checkpoint tensor reference has an unsupported dtype")
+    state = {key: torch.empty(request.lengths, dtype=getattr(torch, request.reference.dtype), device="cpu")
+             for key, request in requests.items()}
+    return _ReadStaging(catalogue.reader, state, MappingProxyType(requests))
+
+
+def _read_planner(requests: Mapping[str, TensorRead]) -> Any:
+    """Use public DCP read items to map source rectangles to independent targets."""
+    import torch
+    import torch.distributed.checkpoint as dcp
+    from torch.distributed.checkpoint.metadata import MetadataIndex
+    from torch.distributed.checkpoint.planner import LoadItemType, LoadPlan, ReadItem
+
+    class SelectivePlanner(dcp.DefaultLoadPlanner):
+        def __init__(self):
+            super().__init__(flatten_state_dict=False, flatten_sharded_tensors=False)
+
+        def create_local_plan(self):
+            # The reader obtains metadata again during load. Reject a changed
+            # inventory before resolving any user-supplied target tensor.
+            checked = {}
+            items = []
+            for key, request in requests.items():
+                ref = request.reference
+                if ref.rank not in checked:
+                    checked[ref.rank] = _rank_references(self.metadata, ref.rank)
+                if checked[ref.rank].get(ref.slot) != ref:
+                    raise ValueError("Checkpoint tensor metadata changed after catalogue preparation")
+                zeros = (0,) * len(ref.shape)
+                items.append(ReadItem(
+                    type=LoadItemType.TENSOR, dest_index=MetadataIndex(key),
+                    dest_offsets=torch.Size(zeros), storage_index=MetadataIndex(ref.fqn, zeros, 0),
+                    storage_offsets=torch.Size(request.offsets), lengths=torch.Size(request.lengths),
+                ))
+            return LoadPlan(items)
+
+        def resolve_tensor(self, read_item):
+            return self.state_dict[read_item.dest_index.fqn]
+
+    return SelectivePlanner()
+
+
+def load_reads(staging: _ReadStaging, *, process_group: Any = None) -> dict[str, Any]:
+    """Collectively fill selective staging; no live model tensors are supplied."""
+    import torch.distributed.checkpoint as dcp
+
+    try:
+        dcp.load(staging.state, storage_reader=staging.reader, process_group=process_group,
+                 planner=_read_planner(staging.requests))
+        return staging.state
+    except (Exception, dcp.CheckpointException) as error:
+        raise CheckpointError(f"DCP selective load failed: {error}") from error
+
+
+__all__ = ("save", "async_save", "wait_save", "prepare_load", "load", "prepare_catalogue",
+           "load_catalogue", "prepare_reads", "load_reads")

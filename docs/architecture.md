@@ -100,12 +100,14 @@ the engine's phase, plan-cache and communication helpers operate on the same
 engine instance. Drained tensor snapshot export/validation/restore lives in
 `training.state.snapshots`. The [checkpointing layer](checkpointing.md) uses
 PyTorch Distributed Checkpoint for tensor persistence and coordinates
-synchronous or asynchronous publication and same-layout resume for named state owners,
+synchronous or asynchronous publication and restoration for named state owners,
 with separate logical and physical layout descriptions. Applications register
 their RNG, progress and scheduler/data state. Async persistence begins only after
 the independent CPU snapshot is complete, uses an isolated communication group,
-and retires before the next snapshot allocation. Resharding and overlap of
-live-state staging remain future work.
+and retires before the next snapshot allocation. Explicit resharded restoration
+maps global parameter/optimizer identities into new DP ownership and storage
+layouts while preserving tensor partitions and optimizer mathematics. TP-region
+conversion and overlap of live-state staging remain future work.
 
 Weight staging reserves source readers and destination slot/accounting before
 copying. The synchronous CPU copy runs outside the store and pool metadata
@@ -370,7 +372,8 @@ In-memory rollback and distributed process-failure recovery are not implemented.
 
 `state_dict` and `load_state_dict` are drained-boundary primitives requiring
 matching keys, ownership, shapes, dtypes and optimizer settings. They do not
-reshard checkpoints across worlds. Production checkpoint IO must coordinate
-rank files and atomically publish a global manifest after every rank succeeds.
+reshard checkpoints across worlds themselves. The checkpoint layer coordinates
+rank files, publishes a global manifest, and can prepare a target-compatible
+snapshot through its explicit reshard mode before invoking these primitives.
 Checkpoint export normalizes device master/state tensors to CPU through explicit
 blocking copies at the drained boundary; restore targets the configured placement.

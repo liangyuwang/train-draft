@@ -1,4 +1,4 @@
-"""Same-layout durable training checkpoints with explicit logical state contracts."""
+"""Durable training checkpoints with exact-layout and explicit reshard restores."""
 from .contracts import CheckpointError, CheckpointInfo, CheckpointState, StateDescriptor
 from .manager import CheckpointManager
 from .lifecycle import CheckpointSave

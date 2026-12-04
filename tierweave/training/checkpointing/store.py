@@ -2,9 +2,9 @@
 
 Logical IDs name canonical parameters and mathematical optimizer units. Layout
 records map those IDs to current store keys, task hosts, packs and arenas. The
-payload retains the store's established snapshot schema; only exact-layout
-restoration is supported. Undeclared parameters explicitly have local identity,
-so a future resharder cannot mistake a TP slice for a complete global tensor.
+payload retains the store's established snapshot schema. The reshard planner
+translates source metadata into that schema before ordinary store validation.
+Undeclared parameters explicitly have local identity and cannot be resharded.
 """
 from __future__ import annotations
 

@@ -152,8 +152,11 @@ checkpoint format v1. Explicit scope is included in layout schema 7 and its
 signature. Locally stored explicitly scoped parameters use checkpoint format v2,
 which records subgroup membership, state owners and canonical owners.
 
-Restore requires the same ownership topology; automatic checkpoint resharding
-is not implemented. Replicated layouts restore collectively across all world
+Direct `ParameterStore.load_state_dict` requires the same ownership topology.
+The [checkpoint manager's explicit reshard mode](checkpointing.md#resharded-restore)
+can translate declared global parameter/unit state into new DP/ZeRO/HSDP owners,
+copies and packs while preserving tensor partitions and optimizer mathematics.
+Replicated layouts restore collectively across all world
 ranks. Before writing tensors, restore validates versions, backing fingerprints
 across parameter replicas, and master/state/optimizer-step fingerprints across
 the state owners. Shared CPU backing still has one designated writer per arena,

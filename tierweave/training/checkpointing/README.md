@@ -5,7 +5,9 @@ This package adapts named training states to PyTorch Distributed Checkpoint
 state semantics, coordinated validation and complete-checkpoint publication.
 The implementation captures independent CPU snapshots at drained step boundaries,
 then persists them synchronously or through DCP's asynchronous save API. It uses a
-shared filesystem and restores the same physical layout on the same world size.
+shared filesystem. Default restoration requires the same physical layout;
+explicit resharded restoration can change DP size and storage/optimizer ownership
+while preserving parameters, tensor partitions and optimizer mathematics.
 It uses the existing PyTorch 2.5+
 dependency without vendoring another library.
 
@@ -17,6 +19,9 @@ dependency without vendoring another library.
 | [dcp_backend.py](dcp_backend.py) | Public sync/async DCP API adapter, rank-local namespaces, owned-snapshot staging and isolated restore staging |
 | [filesystem.py](filesystem.py) | Small manifest/latest publication and DCP file integrity records |
 | [store.py](store.py) | ParameterStore adapter and logical parameter/optimizer identity mapped to current placement |
+| [resharding.py](resharding.py) | Global parameter/unit regions, source consistency and target snapshot planning |
+| [reshard_restore.py](reshard_restore.py) | Coordinated admission, streaming replica audit, selective staging and application-state source policies |
+| [tensor_references.py](tensor_references.py) | Immutable saved tensor references and rectangular read requests |
 | [states.py](states.py) | MappingState, explicit StatefulState adapters and selected RNG streams |
 
 Start with [the checkpointing guide](../../../docs/checkpointing.md) for usage,
@@ -24,7 +29,7 @@ format guarantees and limitations.
 
 **CUDA migration dependency:** checkpointing retains CUDA-specific RNG selection
 and schema fields in [states.py](states.py), native RNG format handling in the
-[runtime helpers](../../runtime/backends/rng.py), and exact device-placement
+[runtime helpers](../../runtime/backends/rng.py), and device-type/application-layout
 matching through [store.py](store.py) and [manager.py](manager.py). CPU-only
 checkpoints and CPU/Gloo persistence remain supported; this label identifies a
 saved-state/API boundary to migrate, not a CUDA-only DCP implementation. See the
@@ -42,9 +47,12 @@ types, packs and buffers. Undeclared parameter identity is explicitly local.
 The DCP adapter keeps each rank's state in a separate namespace, with tensor
 values stored as native DCP tensors. Container structure is separate, preserving
 tuples, lists and empty mappings without hiding tensor values in a single blob.
-This stage does not translate TierWeave's TP/task metadata into a global DCP
-sharding plan; resharding, replica deduplication and rank-independent loading
-remain future work.
+Resharding indexes those namespaces without reading full rank payloads, matches
+global parameter/unit identities, validates saved replicas, and loads selected
+tensors into new rank allocations. Source and target parameter/unit partitions
+must match; TP-region conversion and save-time replica deduplication remain
+future work. The independent I/O layer also supports rectangular region reads
+for future planners that change partitions.
 
 Loading uses independent CPU staging allocated from saved DCP metadata. Only
 after local and distributed semantic checks pass does the store apply state.

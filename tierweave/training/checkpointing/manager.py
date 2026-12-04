@@ -1,9 +1,9 @@
-"""Same-layout training contracts and publication around PyTorch DCP.
+"""Training checkpoint contracts and publication around PyTorch DCP.
 
 Save: immutable CPU snapshot -> DCP save -> integrity -> manifest -> latest.
 Async save returns after staging; a private Gloo group isolates background I/O.
 Load: integrity checks -> DCP into staging -> validate every provider -> apply.
-Only bounded agreement digests are exchanged; full manifests stay off collectives.
+Full manifests stay off collectives; resharding exchanges target layout metadata.
 One healthy, drained training job owns the directory. Staging stays synchronous
 until training has a source-lifetime fence; persistence may overlap later steps.
 """
@@ -321,7 +321,8 @@ class CheckpointManager:
     def __exit__(self, exc_type, exc, traceback) -> None:
         self.close()
 
-    def _read_manifest(self, path: str | Path | None, expected_compatibility: Mapping) -> tuple[Path, dict]:
+    def _read_manifest(self, path: str | Path | None, expected_compatibility: Mapping,
+                       *, reshard: bool = False) -> tuple[Path, dict]:
         if not isinstance(expected_compatibility, Mapping):
             raise TypeError("Expected checkpoint compatibility must be a JSON mapping")
         directory = self.directory if path is None else Path(path).resolve()
@@ -340,9 +341,11 @@ class CheckpointManager:
                 or manifest["format"] != FORMAT or type(manifest["format_version"]) is not int
                 or manifest["format_version"] != FORMAT_VERSION or manifest["backend"] != BACKEND
                 or type(manifest["world_size"]) is not int
-                or manifest["world_size"] != self.world_size
+                or manifest["world_size"] < 1
                 or directory.name != filesystem.step_name(manifest["step"])):
-            raise ValueError("Checkpoint format, step or world size differs; resharding is not supported")
+            raise ValueError("Checkpoint format, step or world size is invalid")
+        if not reshard and manifest["world_size"] != self.world_size:
+            raise ValueError("Checkpoint world size differs; use reshard=True for supported layout changes")
         if latest is not None and latest["step"] != manifest["step"]:
             raise ValueError("Checkpoint latest pointer and manifest disagree")
         if not isinstance(manifest["metadata"], dict) or not isinstance(manifest["compatibility"], dict):
@@ -371,57 +374,41 @@ class CheckpointManager:
         return directory, manifest
 
     def load(self, path: str | Path | None = None, *, states: Mapping[str, CheckpointState],
-             expected_compatibility: Mapping[str, Any]) -> CheckpointInfo:
+             expected_compatibility: Mapping[str, Any], reshard: bool = False,
+             state_sources: Mapping[str, int | None] | None = None) -> CheckpointInfo:
+        """Restore at a drained boundary, before constructing the training engine.
+
+        ``reshard=True`` remaps explicitly global parameter/optimizer identities
+        across DP ownership and storage layouts, preserving TP regions and
+        optimizer mathematics. With a changed world size, every other provider
+        needs an explicit ``state_sources`` entry: an old rank to restore or
+        ``None`` to keep its caller-initialized state. Selected application
+        states still require matching descriptors. No RNG/data policy is inferred.
+        """
         self._begin()
         try:
             failure, agreement = None, None
             try:
+                if type(reshard) is not bool:
+                    raise TypeError("reshard must be a bool")
+                if state_sources is not None and not reshard:
+                    raise ValueError("state_sources requires reshard=True")
                 providers, descriptors, registry = self._providers(states)
-                directory, manifest = self._read_manifest(path, expected_compatibility)
+                directory, manifest = self._read_manifest(path, expected_compatibility, reshard=reshard)
                 if metadata_digest(manifest["providers"]) != metadata_digest(registry):
                     raise ValueError("Checkpoint state provider registry differs")
-                agreement = (str(directory), metadata_digest(manifest))
+                agreement = (str(directory), metadata_digest(manifest), reshard)
             except Exception as error:
                 failure = error
             self._coordinate("read admission", failure, agreement=agreement)
-            # DCP writes into supplied tensor storage. Allocate from saved
-            # metadata, independently of live providers and their current shapes.
-            failure = None
-            try:
-                staging = dcp_backend.prepare_load(directory / "data", rank=self.rank)
-            except Exception as error:
-                failure = error
-            self._coordinate("staging preparation", failure, agreement=agreement)
-            failure = None
-            try:
-                payload = dcp_backend.load(staging, process_group=self.control_group)
-                if (not isinstance(payload, dict)
-                        or set(payload) != {"format", "format_version", "rank", "step", "states"}
-                        or payload["format"] != FORMAT or type(payload["format_version"]) is not int
-                        or payload["format_version"] != FORMAT_VERSION or type(payload["rank"]) is not int
-                        or payload["rank"] != self.rank or type(payload["step"]) is not int
-                        or payload["step"] != manifest["step"] or not isinstance(payload["states"], dict)
-                        or set(payload["states"]) != set(providers)):
-                    raise ValueError("Checkpoint rank payload differs from its manifest")
-                records = payload["states"]
-                for name, provider in providers.items():
-                    record = records[name]
-                    if not isinstance(record, dict) or set(record) != {"descriptor", "state"}:
-                        raise ValueError(f"Checkpoint state record {name!r} is invalid")
-                    descriptor = record["descriptor"]
-                    expected = descriptors[name]
-                    if (not isinstance(descriptor, dict) or set(descriptor) != set(expected)
-                            or descriptor["kind"] != expected["kind"] or type(descriptor["version"]) is not int
-                            or descriptor["version"] != expected["version"]):
-                        raise ValueError(f"Checkpoint state schema differs for {name!r}")
-                    if metadata_digest(descriptor["logical"]) != metadata_digest(expected["logical"]):
-                        raise ValueError(f"Checkpoint logical state differs for {name!r}")
-                    if metadata_digest(descriptor["layout"]) != metadata_digest(expected["layout"]):
-                        raise ValueError(f"Checkpoint physical layout differs for {name!r}; resharding is not supported")
-                    self._validate_provider(provider, record["state"], manifest["step"])
-            except Exception as error:
-                failure = error
-            self._coordinate("read validation", failure, agreement=agreement)
+            if reshard:
+                from .reshard_restore import read_resharded
+
+                providers, records = read_resharded(
+                    self, directory, manifest, providers, descriptors, agreement, state_sources,
+                )
+            else:
+                records = self._read_same_layout(directory, manifest, providers, descriptors, agreement)
             self._distributed_validation(providers, records, agreement)
             for name, provider in providers.items():
                 failure = None
@@ -433,6 +420,48 @@ class CheckpointManager:
             return CheckpointInfo(manifest["step"], directory, manifest["metadata"])
         finally:
             self._running = False
+
+    def _read_same_layout(self, directory: Path, manifest: dict, providers: dict,
+                          descriptors: dict, agreement: Any) -> dict:
+        # DCP writes into supplied tensor storage. Allocate from saved
+        # metadata, independently of live providers and their current shapes.
+        failure = None
+        try:
+            staging = dcp_backend.prepare_load(directory / "data", rank=self.rank)
+        except Exception as error:
+            failure = error
+        self._coordinate("staging preparation", failure, agreement=agreement)
+        failure = None
+        try:
+            payload = dcp_backend.load(staging, process_group=self.control_group)
+            if (not isinstance(payload, dict)
+                    or set(payload) != {"format", "format_version", "rank", "step", "states"}
+                    or payload["format"] != FORMAT or type(payload["format_version"]) is not int
+                    or payload["format_version"] != FORMAT_VERSION or type(payload["rank"]) is not int
+                    or payload["rank"] != self.rank or type(payload["step"]) is not int
+                    or payload["step"] != manifest["step"] or not isinstance(payload["states"], dict)
+                    or set(payload["states"]) != set(providers)):
+                raise ValueError("Checkpoint rank payload differs from its manifest")
+            records = payload["states"]
+            for name, provider in providers.items():
+                record = records[name]
+                if not isinstance(record, dict) or set(record) != {"descriptor", "state"}:
+                    raise ValueError(f"Checkpoint state record {name!r} is invalid")
+                descriptor = record["descriptor"]
+                expected = descriptors[name]
+                if (not isinstance(descriptor, dict) or set(descriptor) != set(expected)
+                        or descriptor["kind"] != expected["kind"] or type(descriptor["version"]) is not int
+                        or descriptor["version"] != expected["version"]):
+                    raise ValueError(f"Checkpoint state schema differs for {name!r}")
+                if metadata_digest(descriptor["logical"]) != metadata_digest(expected["logical"]):
+                    raise ValueError(f"Checkpoint logical state differs for {name!r}")
+                if metadata_digest(descriptor["layout"]) != metadata_digest(expected["layout"]):
+                    raise ValueError(f"Checkpoint physical layout differs for {name!r}; use reshard=True for supported layout changes")
+                self._validate_provider(provider, record["state"], manifest["step"])
+        except Exception as error:
+            failure = error
+        self._coordinate("read validation", failure, agreement=agreement)
+        return records
 
 
 __all__ = ("CheckpointManager",)
