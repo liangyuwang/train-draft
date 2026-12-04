@@ -1,5 +1,38 @@
 # Validation boundaries
 
+## DP and optimizer-owner checkpoint resharding (2026-12-04)
+
+The explicit `CheckpointManager.load(..., reshard=True)` path indexes the existing
+rank-namespaced DCP format, plans state by global parameter/unit identities and
+regions, audits source replicas, and stages selected tensors before any live
+write. It preserves parameter and optimizer-unit partitions, dtypes, recipes and
+device type. Default exact-layout loading and the save format remain unchanged.
+
+The full suite ran **1,635 tests with 23 skips and no failures** in 81.044 seconds
+using Python 3.11.10/PyTorch 2.5.1 CPU. The checkpoint subset ran **92 tests with
+2 skips and no failures** in 23.829 seconds. Static validation checked 381 Python
+files and 178 project modules with zero errors; `git diff --check` passed.
+
+Real Gloo tests exercise 1→2→1 and 2→4→2 restores. AdamW cases change DP owners,
+HSDP copies, store keys, buckets and packs; fixed-TP whole/head Muon cases move
+optimizer task hosts/copies while preserving their global units. Restored jobs
+perform real TrainingEngine updates, save again and resume in the smaller world;
+weights, masters, moments and update counters match the reference continuation.
+Same-world repacking keeps existing live tensor allocations.
+
+Negative cases reject changed/undeclared mathematical identity, changed TP
+partitions, malformed source optimizer signatures, divergent backing/optimizer
+replicas, invalid application source policies and staging-budget overruns before
+provider application. A late application validator failure leaves all live
+providers unchanged. Region I/O tests load a three-rank checkpoint on two current
+ranks, including empty requests and metadata-only reads.
+
+These tests do not establish CUDA/NCCL recovery, arbitrary TP/EP partition
+conversion, cross-device-backend portability, large-world metadata scalability or
+bitwise-equivalent RNG/data continuation across world sizes. File checksums still
+read the published files; DCP reader scratch can include a complete source tensor
+chunk. The budget covers selected tensor staging and replica-audit batches.
+
 ## TP2 and EP4 setup and execution (2026-12-04)
 
 `BlockCommunication` and nested precision metadata now survive pickle object

@@ -1,4 +1,4 @@
-# Same-layout training checkpointing
+# Training checkpointing and layout changes
 
 `tierweave.training.checkpointing` adapts named training states to PyTorch
 Distributed Checkpoint (DCP), then restores them after coordinated validation.
@@ -6,6 +6,11 @@ It supports a single worker or a complete distributed training world,
 independent CPU snapshots and synchronous or asynchronous persistence on a shared
 filesystem. The source map is in its
 [package README](../tierweave/training/checkpointing/README.md).
+
+Loading defaults to exact-layout resume. Explicit `reshard=True` supports
+DP/world-size changes, ZeRO/HSDP owner/copy changes, store-key remapping and
+bucket/pack reorganization while preserving parameter partitions and optimizer
+mathematics. See [resharded restore](#resharded-restore).
 
 DCP owns distributed tensor reads/writes, storage metadata and read/write plans.
 TierWeave owns logical state identity, physical placement contracts, drained-step
@@ -27,7 +32,7 @@ checkpoint contract, not a requirement that DCP always run on CUDA.
 | --- | --- |
 | [`RNGState`](../tierweave/training/checkpointing/states.py) | The public `cuda_devices` argument, descriptor fields `cuda_streams`/`cuda_devices`, and payload field `torch_cuda` explicitly name CUDA. Named generators accept only CPU/CUDA and record their device types and placements. |
 | [Runtime RNG helpers](../tierweave/runtime/backends/rng.py) | Selected default CUDA generators and CUDA get/set-state callbacks implement capture/restore. Validation creates a scratch generator on the declared device; CPU byte tensors do not make its RNG format portable across backends. |
-| [`ParameterStoreState`](../tierweave/training/checkpointing/store.py) and [restore validation](../tierweave/training/checkpointing/manager.py) | Store descriptors include `device_type`; RNG descriptors include selected device identities. Loading requires matching logical and physical descriptions, so changing device placement is not automatically a supported resume. |
+| [`ParameterStoreState`](../tierweave/training/checkpointing/store.py) and [restore validation](../tierweave/training/checkpointing/manager.py) | Store descriptors include `device_type`; RNG descriptors include selected device identities. Exact-layout loading compares both descriptions. Resharded store loading preserves device type; selected application/RNG states still require exact descriptors. Cross-backend migration is not inferred. |
 
 A migration therefore needs an explicit compatibility policy for old checkpoint
 schemas, device identities and RNG formats, alongside any transfer changes.
@@ -182,8 +187,8 @@ Each provider emits a versioned `StateDescriptor` with two independent records:
 
 The store adapter reuses distributed optimizer shard declarations. Other global
 parameter identities can be supplied explicitly as a mapping from store keys to
-`core.ParameterShard`. Undeclared identities are marked local; a future resharder
-must not treat them as proven complete global parameters. TP region coordinates
+`core.ParameterShard`. Undeclared identities are marked local and rejected by
+resharded restore. TP region coordinates
 belong to the layout mapping, not the definition of a global logical tensor.
 
 Snapshots store canonical parameter tensors, not opaque packed arenas. The
@@ -192,11 +197,79 @@ record explains the physical keys/task IDs within those payloads. Global optimiz
 unit descriptions remain independent of their current host or local batch size.
 Changing whole-matrix Muon to headwise Muon changes logical mathematics.
 
-This release requires both logical and physical descriptors to match, including
+Default loading requires both logical and physical descriptors to match, including
 world size, task/ownership/pack layout and device placement as described by each
-provider. It rejects changed layouts explicitly; it does not reshard tensors or
-change optimizer semantics. Same-layout resume is implemented, not a claim of
-arbitrary parallel-topology portability or thousand-GPU scalability.
+provider. Layout changes require the explicit mode below; neither mode changes
+optimizer semantics automatically.
+
+## Resharded restore
+
+Create the target groups, allocation plan and store first, using the desired DP
+size, optimizer owner scope and physical packing. Every parameter needs an
+explicit global identity. Distributed optimizer bindings supply it automatically;
+for other parameters, pass `parameter_shards` to `ParameterStoreState`. A complete
+parameter can use `ParameterShard("model.layers.0.weight", global_shape)`; use
+actual axis/ranges for a TP shard, never declare a slice as a complete tensor.
+
+```python
+restored = manager.load(
+    checkpoint_path,
+    states={
+        "store": ParameterStoreState(target_store, parameter_shards=global_parameters),
+        "progress": MappingState(progress),
+        "rng": RNGState(cuda_devices=selected_cuda_devices),
+    },
+    expected_compatibility=compatibility,
+    reshard=True,
+    state_sources={"progress": 0, "rng": None},
+)
+# Build TrainingEngine afterward using target_store and its new plan.
+```
+
+The provider registry and compatibility contract must match the checkpoint.
+Keep model/data/schedule identity in that contract; putting world size or owner
+IDs in it deliberately prevents a changed-topology load.
+
+| Change | First-stage restore rule |
+| --- | --- |
+| DP world size, parameter owner, ZeRO/HSDP scope or copy count | Reuse canonical parameter/master/optimizer state; validate saved copies before choosing one. |
+| Buckets, packs, store keys and allocation placement within the same device type | Build a snapshot using target keys/signatures, then run normal store validation. Bucket members must still have compatible optimizer steps. |
+| Whole/head Muon task IDs and hosts | Match logical optimizer units and their unit ranges, then move state to new hosts/copies. |
+| Parameter or optimizer-unit partition changes | Rejected. Existing TP partitions can stay fixed while DP or ownership changes. |
+| Dtype, optimizer configuration/recipe, whole-matrix versus headwise mathematics | Rejected; these require explicit semantic conversion. |
+
+Whole expert parameters can move by their global IDs; this does not infer EP
+configuration or provide arbitrary TP/EP-degree conversion. Direct per-parameter
+optimizer state and distributed optimizer-task state must retain their respective
+representations. Unknown global identities, missing regions, conflicting
+versions/steps and divergent source copies fail before any live state is applied.
+
+`state_sources` controls **non-store** providers only. A saved rank selects that
+provider's state; `None` keeps its caller-initialized state untouched. With a
+changed world size every non-store provider requires an explicit entry. With
+the same world size omitted entries default to the current rank. Rank mappings
+may differ between target ranks, but whether a provider is restored or kept must
+agree across the target world. Selected states must still match their logical
+and physical descriptors. This does not remap CUDA RNG streams or sampler
+cursors, or promise bitwise-identical continuation after data redistribution.
+Construct and seed skipped states before loading.
+
+The loader reads source structure/descriptor metadata, exchanges target
+descriptors, and plans transfers by global identity plus tensor region. It audits
+replicated source tensors in batches, exchanging only fingerprints, then reads
+each rank's selected tensors into independent CPU staging. All local and
+distributed validation finishes before applying any provider. Save format v2 is
+unchanged; existing checkpoints with sufficient global declarations work.
+
+`max_staging_bytes` also bounds selected restore tensor payloads and replica-audit
+batches in this mode. Metadata, Python allocations, live target storage and DCP
+reader scratch are outside that bound. The filesystem reader may decode an entire
+saved tensor chunk even for a region read. Source metadata is currently indexed
+on each target rank; very large-world metadata scaling and CUDA/NCCL execution
+have not been established by the CPU tests.
+File-integrity validation still reads all published checkpoint files across the
+target world before selective tensor loading; selection limits tensor staging,
+not total checksum I/O.
 
 ## DCP representation
 
@@ -209,11 +282,11 @@ are separate native DCP tensors; the snapshot is not serialized into one opaque
 tensor-bearing Python blob.
 
 The logical/layout provider descriptors remain distinct from this storage
-representation. In this first stage, the backend does not translate TierWeave's
-TP coordinates, optimizer task hosts or HSDP copies into a global DCP sharding
-plan. Its rank namespaces deliberately enforce same-layout recovery. DCP's
-resharding capabilities do not by themselves make TierWeave's custom optimizer
-state portable across layouts.
+representation. The reshard reader indexes existing rank namespaces without
+rewriting the save format. TierWeave resolves logical IDs and regions; DCP reads
+selected tensors or rectangular regions through its load planner. Region reads
+are available in the I/O layer, while the first store policy deliberately
+requires unchanged parameter and optimizer-unit partitions.
 
 ## Publication and restoration
 
