@@ -7,7 +7,7 @@ to runtime payloads, never these plan identities.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 import re
 from types import MappingProxyType
 from typing import Any, Mapping, Sequence
@@ -60,7 +60,20 @@ def _freeze(value: Any) -> Any:
     return value
 
 
+def _restore_precision_metadata(cls: type, values: dict[str, Any]) -> Any:
+    return cls(**values)
+
+
 class _PrecisionMetadata:
+    def __reduce__(self) -> tuple[Any, tuple[Any, ...]]:
+        # Serialize constructor fields, not mapping proxies or signature caches.
+        # Nested precision declarations use the same protocol; construction
+        # restores their validation and immutable mappings after object exchange.
+        values = {item.name: getattr(self, item.name) for item in fields(self) if item.init}
+        values = {name: dict(value) if isinstance(value, Mapping) else value
+                  for name, value in values.items()}
+        return _restore_precision_metadata, (type(self), values)
+
     @property
     def signature(self) -> tuple[Any, ...]:
         """Deterministic immutable values suitable for a plan/cache identity."""

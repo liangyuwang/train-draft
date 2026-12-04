@@ -31,6 +31,7 @@ class NeutralRuntimeTests(unittest.TestCase):
             dist.is_initialized = lambda: True
             dist.get_world_size = lambda: 4
             dist.get_rank = lambda: 0
+            dist.all_gather_object = lambda outputs, packet, **kw: outputs.__setitem__(slice(None), [packet] * len(outputs))
 
             def create_group(*, ranks, backend):
                 handle = object()

@@ -28,6 +28,24 @@ from .coalescing import (
 _RUNTIME_OPERATIONS = ("reduce", "broadcast", "all_reduce", "all_to_all", "p2p", "barrier")
 
 
+def _agree_group_creation(dist: Any, world_size: int, manifest: Any, error: str | None) -> None:
+    """Reject divergent setup before native subgroup names/store keys are allocated."""
+    packet = (manifest, error)
+    packets = [packet] if world_size == 1 else [None] * world_size
+    if world_size > 1:
+        dist.all_gather_object(packets, packet, group=dist.group.WORLD)
+    failures = [f"rank {rank}: {item[1]}" for rank, item in enumerate(packets) if item[1] is not None]
+    if failures:
+        raise ValueError("Process group setup failed before subgroup creation: " + "; ".join(failures))
+    different = [rank for rank, item in enumerate(packets) if item[0] != packets[0][0]]
+    if different:
+        raise ValueError(
+            f"Process group creation settings differ from rank 0 on ranks {different}; "
+            "every rank must supply the same complete group registry, backends, warmup and timeout "
+            "(including groups it does not belong to)"
+        )
+
+
 class ProcessGroups:
     """Own subgroup handles created in the SAME order on every world rank."""
 
@@ -124,35 +142,53 @@ class ProcessGroups:
     ) -> ProcessGroups:
         """Caller initializes torch.distributed and binds the CUDA device first.
 
+        All world ranks collectively validate the complete group registry and
+        settings before any subgroup is created. A rank-local registry is not
+        sufficient, even when separate TP groups use disjoint ranks.
         Warmup barriers occur only at setup. They initialize NCCL communicators
         so a later subset of PP-group ranks can safely use batched P2P calls.
         """
         import torch.distributed as dist
 
-        parallel = as_parallel_topology(mesh)
-        requested = dict(group_backends or {})
-        if set(requested) - {spec.name for spec in parallel.groups()}:
-            raise ValueError("Backend selections reference unknown communication groups")
-        if any(not isinstance(value, str) or not value.strip() for value in requested.values()):
-            raise ValueError("Communication backend selections must be nonempty names")
         if not dist.is_initialized():
             raise RuntimeError("Initialize torch.distributed explicitly before creating groups")
-        if dist.get_world_size() != parallel.world_size:
-            raise ValueError("Distributed world size does not match the mesh")
+        world_size = dist.get_world_size()
         rank = dist.get_rank()
-        actual_world = str(dist.get_backend(dist.group.WORLD)).lower() if hasattr(dist, "get_backend") else None
-        if "world" in requested and actual_world != requested["world"].lower():
-            raise ValueError("Existing WORLD backend differs from its explicit selection")
-        selected = {spec.name: requested.get(spec.name, backend)
-                    for spec in parallel.groups() if spec.name != "world"}
-        # Validate every transport before the first creation: a later invalid
-        # override must not leave earlier subgroup resources behind.
-        for name, value in selected.items():
-            selected[name] = validate_group_backend(value, dist_module=dist)
-        if actual_world is not None:
-            validate_group_backend(actual_world, dist_module=dist)
-        capability = (prepare_nccl_environment() if any(value == "nccl" for value in selected.values()) or actual_world == "nccl" else
-                      CommunicationCapability(False, "Concurrent CUDA queues require NCCL process groups"))
+        manifest, error = None, None
+        try:
+            parallel = as_parallel_topology(mesh)
+            requested = dict(group_backends or {})
+            if set(requested) - {spec.name for spec in parallel.groups()}:
+                raise ValueError("Backend selections reference unknown communication groups")
+            if any(not isinstance(value, str) or not value.strip() for value in requested.values()):
+                raise ValueError("Communication backend selections must be nonempty names")
+            if world_size != parallel.world_size:
+                raise ValueError("Distributed world size does not match the mesh")
+            if type(warmup) is not bool:
+                raise TypeError("warmup must be a bool")
+            if timeout is not None and not isinstance(timeout, timedelta):
+                raise TypeError("timeout must be a timedelta or None")
+            actual_world = str(dist.get_backend(dist.group.WORLD)).lower() if hasattr(dist, "get_backend") else None
+            if "world" in requested and actual_world != requested["world"].lower():
+                raise ValueError("Existing WORLD backend differs from its explicit selection")
+            selected = {spec.name: requested.get(spec.name, backend)
+                        for spec in parallel.groups() if spec.name != "world"}
+            # Collect local validation failures as well as mismatches. Raising
+            # on only one rank would strand peers in new_group or warmup.
+            for name, value in selected.items():
+                selected[name] = validate_group_backend(value, dist_module=dist)
+            if actual_world is not None:
+                validate_group_backend(actual_world, dist_module=dist)
+            # Preserve preparation before the first possible NCCL collective,
+            # including the WORLD object exchange used for setup agreement.
+            capability = (prepare_nccl_environment() if any(value == "nccl" for value in selected.values()) or actual_world == "nccl" else
+                          CommunicationCapability(False, "Concurrent CUDA queues require NCCL process groups"))
+            manifest = (tuple((spec.name, spec.kind, spec.ranks,
+                               actual_world if spec.name == "world" else selected[spec.name])
+                              for spec in parallel.groups()), warmup, timeout)
+        except Exception as failure:
+            error = f"{type(failure).__name__}: {failure}"
+        _agree_group_creation(dist, world_size, manifest, error)
         handles: dict[str, Any] = {"world": dist.group.WORLD}
         try:
             for spec in parallel.groups():

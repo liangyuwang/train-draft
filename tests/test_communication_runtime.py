@@ -68,6 +68,7 @@ class CommunicationRuntimeTests(unittest.TestCase):
         self.dist.is_initialized = lambda: True
         self.dist.get_rank = lambda group=None: 0
         self.dist.get_world_size = lambda group=None: len((group or self.world).ranks)
+        self.dist.all_gather_object = lambda outputs, packet, **kw: outputs.__setitem__(slice(None), [packet] * len(outputs))
         self.dist.get_backend = lambda group: group.backend
         self.dist.get_process_group_ranks = lambda group: list(group.ranks)
         self.dist.ReduceOp = SimpleNamespace(SUM="sum", MAX="max")

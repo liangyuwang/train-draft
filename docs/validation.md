@@ -1,6 +1,36 @@
 # Validation boundaries
 
-## Current CPU regression (2026-12-04)
+## TP2 and EP4 setup and execution (2026-12-04)
+
+`BlockCommunication` and nested precision metadata now survive pickle object
+exchange, restoring their validation and immutable mappings. Tests cover every
+supported pickle protocol and compare forward/backward signatures after reload.
+
+A four-process Gloo reproduction against `dbf2090` registered only each rank's
+local TP group plus a shared EP4 group. One TP group completed its first reduction
+while the other timed out or remained in subgroup creation. The bounded test
+terminated remaining workers after 20 seconds. `ProcessGroups.create` now agrees
+on the complete registry and setup settings over WORLD before any subgroup is
+created. The [setup regression](../tests/test_process_group_agreement.py) checks
+six divergent/error configurations, collective rejection before `new_group`, and
+successful TP2/EP4 collectives afterward using the same WORLD.
+
+The [training regression](../tests/test_tp_ep_training.py) uses four processes,
+two TP2 attention groups and one EP4 group. Native and official PyTorch TP both
+match a dense reference's loss and AdamW updates across retain/recompute,
+two microbatches and two steps, including expert owners with no routed tokens.
+Block plans are exchanged as real distributed objects. Fake CUDA tests vary
+rank priorities and event delays to check host launch order and stream waits.
+
+The full suite ran **1,614 tests with 23 skips and no failures** in 70.457 seconds
+using Python 3.11.10 and PyTorch 2.5.1 on CPU. Static validation checked 374 Python
+files and 175 project modules with zero errors. A four-GPU NCCL entry point reuses
+the same training checks in [the opt-in NCCL suite](../tests/test_nccl_communication_queues.py);
+it was not executed on this host. The reproduced registry bug is a confirmed
+hang path, not proof that every reported GB200/NCCL hang has the same cause.
+Group agreement runs only during initialization; runtime overlap policy is unchanged.
+
+## CPU regression (2026-12-04)
 
 The current main workspace ran **1,607 tests with 22 skips and no failures** in
 62.574 seconds. Static validation checked 372 Python files and 175 project

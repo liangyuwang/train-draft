@@ -26,6 +26,31 @@ unchanged.
 | TE CP Attention | Already-sharded `[B,S_local,H]` using DualChunkSwap: rank `r` owns global chunks `r` and `2P-1-r` out of `2P` chunks. Local length must be even. | Same complete replicated QKV/projection parameters; local gradient contributions are SUM-reduced once. |
 | TP Attention with SP, native or PyTorch DTensor | Equal contiguous `[B,S_local,H]` sequence shards; gather before QKV, reduce-scatter after O. | QKV rows and O columns are complementary shards. O bias is replicated and its local token gradients need SUM. |
 
+## Independent TP and EP groups
+
+TP and EP are separate component choices; their degrees do not have to multiply
+to the world size. Four ranks can use attention TP groups `(0, 1)` and `(2, 3)`
+alongside one MoE EP group `(0, 1, 2, 3)`. With SP, each TP group processes its own
+sequence and each member supplies its local token slice to EP. Attention shard
+replicas then use `(0, 2)` and `(1, 3)`; the router is replicated over all four
+ranks, while each expert belongs to its EP owner. Communication membership alone
+does not determine parameter replica groups.
+
+Every rank must pass the **complete global group registry** to
+`ProcessGroups.create`, including both TP groups even when it belongs to only one.
+Setup collectively checks group names, membership, backends, warmup and timeout
+before creating native subgroups. Registering only the local TP group can assign
+the same native group-creation ordinal to incompatible memberships; it is rejected
+before any subgroup is created. This agreement runs only at initialization.
+
+Separate TP groups may progress independently. Shared EP calls still require a
+consistent protocol and order across their participants. Keep attention and MoE
+in separate execution units, bind their own groups with
+`make_parallel_invocation_factory()`, and provide the complete rank-indexed
+`BlockPlan` registry to the training engine. `BlockCommunication` and nested
+precision declarations support pickle-based object exchange and remain immutable
+after deserialization.
+
 ## Attention TP with default SP
 
 ```python

@@ -1,6 +1,7 @@
 """Precision metadata and wire-identity contracts without tensor execution."""
 from dataclasses import FrozenInstanceError, replace
 import json
+import pickle
 from types import SimpleNamespace
 import unittest
 
@@ -84,6 +85,28 @@ class PrecisionPolicyTests(unittest.TestCase):
 
 
 class AdapterPrecisionTests(unittest.TestCase):
+    def test_complete_block_plan_can_be_exchanged_without_thawing_precision(self):
+        declared = BlockPlan("site", "recompute", communication(),
+            ResolvedBlockPrecision((parameter(),), profile()))
+        signature = declared.signature
+        for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+            with self.subTest(protocol=protocol):
+                restored = pickle.loads(pickle.dumps({0: (declared,)}, protocol=protocol))[0][0]
+                self.assertEqual(restored, declared)
+                self.assertEqual(restored.signature, signature)
+                for phase in ("forward", "backward"):
+                    self.assertEqual(restored.contract(phase), declared.contract(phase))
+                adapter = restored.precision.adapter
+                compute = adapter.phases["forward"].roles["worker"]
+                for mapping, key, value in ((adapter.phases, "forward", None),
+                        (adapter.rank_roles, 0, "other"),
+                        (adapter.phases["forward"].roles, "worker", None),
+                        (compute.inputs, "weight", "float32"),
+                        (compute.outputs, "activation", "float32"),
+                        (compute.guarantees, "gemm_accumulator", "unknown")):
+                    with self.assertRaises(TypeError):
+                        mapping[key] = value
+
     def test_inputs_are_copied_frozen_and_serialized_without_live_objects(self):
         guarantees = {"gemm_accumulator": "float32"}
         inputs = {"weight": "bfloat16"}
