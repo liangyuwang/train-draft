@@ -15,6 +15,7 @@ parallelism and other feature contracts.
 | Work | Read first | Main entry |
 | --- | --- | --- |
 | Run steps, register phases, reuse or certify plans | [engine](engine/README.md) | `TrainingEngine` |
+| Save and restore complete named training states | [checkpointing](checkpointing/README.md) | `CheckpointManager`, `ParameterStoreState`, `RNGState` |
 | Allocate or mutate parameters, gradients and optimizer state | [state](state/README.md) | `ParameterStore`, `BucketLayoutPlan` |
 | Choose placement, optimizer owners or buckets | [planning](planning/README.md) | `partition_pipeline`, `plan_bucket_layout` |
 | Turn a selected training plan into one task graph | [compilation](compilation/README.md) | `compile_training_step` |
@@ -51,9 +52,14 @@ required inputs, owned state and collaborator protocol. Extract that interface
 without passing the whole engine/store into a new helper. Until then, preserve
 the single state owner and existing lock/version rules.
 
-The current checkpoint boundary is [state/snapshots.py](state/snapshots.py):
-drained state export and same-layout restore. Durable checkpointing, resharding
-and full training resume have not been added by this structural refactor.
+The tensor snapshot boundary remains [state/snapshots.py](state/snapshots.py):
+drained state export, nonmutating validation and same-layout restore.
+[checkpointing](checkpointing/README.md) uses PyTorch Distributed Checkpoint for
+synchronous or asynchronous persistence and coordinates restoration of
+store/application/RNG states. Staging captures an independent CPU snapshot before
+training resumes; background I/O uses an isolated Gloo group and one in-flight
+request. TierWeave retains logical/layout contracts and validation before live
+writes. Resharding and overlap of live-state staging remain future capabilities.
 
 See [package dependency rules](../../docs/package_structure.md) and
 [runtime architecture](../../docs/architecture.md) for the broader contracts.

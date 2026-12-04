@@ -97,9 +97,15 @@ one coordinated lock. Its private implementation groups separate gradient,
 optimizer-update, publication and snapshot methods inside `training.state`;
 they do not create additional stores or independent lifecycle state. Likewise,
 the engine's phase, plan-cache and communication helpers operate on the same
-engine instance. Existing drained snapshot export/restore lives in
-`training.state.snapshots`; durable checkpoint I/O, resharding and full training
-resume remain future work.
+engine instance. Drained tensor snapshot export/validation/restore lives in
+`training.state.snapshots`. The [checkpointing layer](checkpointing.md) uses
+PyTorch Distributed Checkpoint for tensor persistence and coordinates
+synchronous or asynchronous publication and same-layout resume for named state owners,
+with separate logical and physical layout descriptions. Applications register
+their RNG, progress and scheduler/data state. Async persistence begins only after
+the independent CPU snapshot is complete, uses an isolated communication group,
+and retires before the next snapshot allocation. Resharding and overlap of
+live-state staging remain future work.
 
 Weight staging reserves source readers and destination slot/accounting before
 copying. The synchronous CPU copy runs outside the store and pool metadata
