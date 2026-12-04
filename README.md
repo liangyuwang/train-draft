@@ -15,6 +15,7 @@ by mathematical family. Inference engines and RL are not implemented.
 | Task | Start here |
 | --- | --- |
 | Understand the architecture or find a design document | [Documentation index](docs/README.md) |
+| Locate a package or source file | [TierWeave source map](tierweave/README.md) |
 | Build a model, choose a kernel or add a component | [Modeling README](tierweave/modeling/README.md) |
 | Work on graph execution, memory, streams or communication | [Runtime README](tierweave/runtime/README.md) |
 | Run or change training, placement, optimizer state or scheduling | [Training README](tierweave/training/README.md) |
