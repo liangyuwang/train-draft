@@ -43,7 +43,7 @@ from .dense import gelu_mlp, swiglu_mlp
 from ..contracts import ComponentCommunication
 from ..precision_recipes import _channel, _matching_contracts
 from ..registry import register_component
-from ..utils import _validate_process_group
+from ..utils import _named_parameter_checks, _parameter_check_values, _validate_process_group
 from .....core.communication import GroupSpec
 from .....core.parameter_layout import ParameterPack, declare_parameter_layout, get_parameter_view
 
@@ -336,7 +336,9 @@ def build_scattermoe(config: GPTConfig, *, num_experts: int = 4, top_k: int = 2)
                                           for index in range(num_experts)})
 
         def parameter_layouts(self):
-            return _gelu_parameter_layouts(config, self.experts)
+            if not hasattr(self, "_parameter_layouts_cache"):
+                self._parameter_layouts_cache = _gelu_parameter_layouts(config, self.experts)
+            return self._parameter_layouts_cache
 
         def forward(self, hidden):
             if type(hidden) not in (torch.Tensor, nn.Parameter):
@@ -349,7 +351,7 @@ def build_scattermoe(config: GPTConfig, *, num_experts: int = 4, top_k: int = 2)
                 raise ValueError("ScatterMoE requires CUDA float16, bfloat16 or float32 input")
             if torch.is_autocast_enabled("cuda"):
                 raise ValueError("ScatterMoE requires explicit matching dtypes, without CUDA autocast")
-            for name, parameter in self.named_parameters():
+            for name, parameter in _named_parameter_checks(self):
                 if type(parameter) not in (torch.Tensor, nn.Parameter):
                     raise TypeError(f"ScatterMoE parameter {name} must be a plain local Tensor or Parameter")
                 if parameter.layout != torch.strided:
@@ -362,7 +364,7 @@ def build_scattermoe(config: GPTConfig, *, num_experts: int = 4, top_k: int = 2)
             if not flat.shape[0]:
                 # Avoid zero-grid Triton launches while retaining zero gradients
                 # for every optimizer unit and the empty input.
-                anchor = sum(parameter.reshape(-1)[0] * 0 for parameter in self.parameters())
+                anchor = sum(parameter.reshape(-1)[0] * 0 for parameter in _parameter_check_values(self))
                 return (flat + anchor).reshape(hidden.shape)
             selected, expert_ids = self.router(flat).float().topk(top_k, dim=-1)
             gates = selected.softmax(dim=-1).to(flat.dtype)
@@ -455,7 +457,9 @@ def build_sonicmoe(config: GPTConfig, *, num_experts: int = 4, top_k: int = 2) -
                                           for index in range(num_experts)})
 
         def parameter_layouts(self):
-            return _swiglu_parameter_layouts(config, self.experts, permutation=(1, 2, 0))
+            if not hasattr(self, "_parameter_layouts_cache"):
+                self._parameter_layouts_cache = _swiglu_parameter_layouts(config, self.experts, permutation=(1, 2, 0))
+            return self._parameter_layouts_cache
 
         def forward(self, hidden):
             if type(hidden) not in (torch.Tensor, nn.Parameter):
@@ -476,7 +480,7 @@ def build_sonicmoe(config: GPTConfig, *, num_experts: int = 4, top_k: int = 2) -
                 raise ValueError("SonicMoE requires explicit matching dtypes, without CUDA autocast")
             if torch.compiler.is_compiling():
                 raise ValueError("SonicMoE adapter does not support torch.compile")
-            for name, parameter in self.named_parameters():
+            for name, parameter in _named_parameter_checks(self):
                 if type(parameter) not in (torch.Tensor, nn.Parameter):
                     raise TypeError(f"SonicMoE parameter {name} must be a plain local Tensor or Parameter")
                 if parameter.layout != torch.strided:
@@ -489,10 +493,10 @@ def build_sonicmoe(config: GPTConfig, *, num_experts: int = 4, top_k: int = 2) -
             if flat.shape[0] * top_k >= 2 ** 31:
                 raise ValueError("SonicMoE routed token count exceeds int32 metadata capacity")
             if not flat.shape[0]:
-                anchor = sum(parameter.reshape(-1)[0] * 0 for parameter in self.parameters())
+                anchor = sum(parameter.reshape(-1)[0] * 0 for parameter in _parameter_check_values(self))
                 return (flat + anchor).reshape(hidden.shape)
 
-            experts = tuple(self.experts.values())
+            experts = self.experts.values()
             # Upstream concatenated layout: [gate rows, up rows] per expert.
             # The trailing expert axis is a view over contiguous [E, rows, H].
             w1 = get_parameter_view(self, "gate_up.weight")
@@ -709,7 +713,9 @@ def build_deep_ep_deepgemm_moe(
             )
 
         def parameter_layouts(self):
-            return _swiglu_parameter_layouts(config, self.experts)
+            if not hasattr(self, "_parameter_layouts_cache"):
+                self._parameter_layouts_cache = _swiglu_parameter_layouts(config, self.experts)
+            return self._parameter_layouts_cache
 
         def forward(self, hidden):
             if (self.parallel_buffer is not buffer or buffer.runtime is not runtime
@@ -719,7 +725,7 @@ def build_deep_ep_deepgemm_moe(
                 raise RuntimeError("DeepGEMM global alignment changed after component construction")
             valid = True
             try:
-                _validate_deep_ep_tensors(hidden, self.parameters(), device, config.hidden_size)
+                _validate_deep_ep_tensors(hidden, _parameter_check_values(self), device, config.hidden_size)
                 valid = hidden.numel() // config.hidden_size <= max_tokens_per_rank
             except (TypeError, ValueError):
                 valid = False
@@ -990,14 +996,16 @@ def build_flash_comm_moe(
             )
 
         def parameter_layouts(self):
-            return _swiglu_parameter_layouts(config, self.experts)
+            if not hasattr(self, "_parameter_layouts_cache"):
+                self._parameter_layouts_cache = _swiglu_parameter_layouts(config, self.experts)
+            return self._parameter_layouts_cache
 
         def forward(self, hidden):
             if context_signature() != bound_context or self.parallel_buffer is not kernels:
                 raise ValueError("FlashComm context changed after module construction")
             if _validate_process_group(group, process_group) is not process_group:
                 raise ValueError("FlashComm process-group binding changed")
-            parameters = tuple(self.parameters())
+            parameters = _parameter_check_values(self)
             local = (type(hidden) in (torch.Tensor, nn.Parameter) and hidden.layout == torch.strided
                      and hidden.ndim in (2, 3) and hidden.shape[-1] == config.hidden_size
                      and hidden.is_cuda and hidden.dtype == torch.bfloat16

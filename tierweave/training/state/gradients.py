@@ -6,12 +6,13 @@ locks. This implementation fragment owns no storage or independent lifecycle.
 from __future__ import annotations
 
 from dataclasses import replace
+from collections import OrderedDict
 from typing import Any, Mapping, Sequence
 
 from ...core import TaskContext
 from ...runtime.profiling import profile_lock, profile_span
 from ...runtime.parameter_layout import (
-    allocate_layout_batch, complete_layouts, copy_layout_tensors, packed_view,
+    allocate_layout_batch, complete_layouts, copy_layout_tensors, packed_view, prepare_layout_transfer,
 )
 
 from .records import GradientTransfer
@@ -19,6 +20,29 @@ from .records import GradientTransfer
 
 class _GradientLifecycle:
     """Private implementation fragment sharing the authoritative store state."""
+
+    def _gradient_layout_target(self, layout: Any) -> tuple[Any, Any, str]:
+        """Bind fixed accumulation storage once per store structure generation."""
+        token = self._state_cache_token()
+        if token is None or token != getattr(self, "_gradient_targets_token", None):
+            self._gradient_targets = {}
+            self._gradient_targets_token = token
+        target = self._gradient_targets.get(layout.name)
+        if target is not None and target[0] is layout:
+            return target[1:]
+        configured = self.parameter_layout_by_name.get(layout.name)
+        if configured is not layout and configured != layout:
+            raise ValueError("Packed gradient layout is not configured on this store")
+        entries = tuple(self.entries[key] for key in layout.keys)
+        placement = entries[0].spec.gradient_residency
+        if any(entry.spec.gradient_residency != placement for entry in entries):
+            raise ValueError("Packed gradients must share one placement")
+        arena = self._gradient_arenas.get(layout.first_key)
+        if any(self._gradient_arenas.get(key) is not arena for key in layout.keys):
+            raise ValueError("Packed CPU gradients must share one arena lifecycle")
+        value = packed_view({key: entry.gradient for key, entry in zip(layout.keys, entries)}, layout)
+        self._gradient_targets[layout.name] = (layout, value, arena, placement)
+        return value, arena, placement
 
     def begin_step(self, version: int) -> None:
         """Call on the compute lane before gradient writes for this step."""
@@ -29,9 +53,9 @@ class _GradientLifecycle:
                 raise RuntimeError("Cannot begin a step with an unpublished master version")
             cleared = set()
             for layout in getattr(self, "parameter_layouts", ()):
-                first = self.entries[layout.keys[0]]
-                if first.spec.gradient_residency != "cpu" or layout.keys[0] not in self._gradient_arenas:
-                    packed_view({key: self.entries[key].gradient for key in layout.keys}, layout).zero_()
+                target, arena, placement = self._gradient_layout_target(layout)
+                if placement != "cpu" or arena is None:
+                    target.zero_()
                 cleared.update(layout.keys)
             for key, entry in self.entries.items():
                 if key in cleared:
@@ -68,13 +92,11 @@ class _GradientLifecycle:
         """Accumulate one physical family while retaining logical optimizer views."""
         import torch
 
-        if layout not in getattr(self, "parameter_layouts", ()):
-            raise ValueError("Packed gradient layout is not configured on this store")
-        if any(self.entries[key].spec.gradient_residency == "cpu" for key in layout.keys):
+        target, _, placement = self._gradient_layout_target(layout)
+        if placement == "cpu":
             raise RuntimeError("CPU gradients require the explicit D2H/accumulation path")
         if gradient is None:
             return
-        target = packed_view({key: self.entries[key].gradient for key in layout.keys}, layout)
         if (not isinstance(gradient, torch.Tensor) or gradient.layout != torch.strided
                 or gradient.dtype not in {torch.float16, torch.bfloat16, torch.float32}
                 or tuple(gradient.shape) != layout.shape or gradient.device != target.device):
@@ -86,23 +108,36 @@ class _GradientLifecycle:
         import torch
 
         keys = tuple(dict.fromkeys(keys))
-        templates = {}
         for key in keys:
             entry = self.entries[key]
             if entry.spec.gradient_residency != "cpu" or entry.version != version:
                 raise RuntimeError("Gradient transfer differs from parameter placement/version")
-            for dtype in {entry.spec.dtype, "float32"}:
-                if dtype not in {"bfloat16", "float16", "float32", "float64"}:
-                    raise ValueError("Unsupported offloaded gradient dtype")
-                templates[f"{key}:{dtype}"] = torch.empty(
-                    tuple(entry.backing.shape), dtype=getattr(torch, dtype), device="meta")
-        layouts = []
-        for layout in complete_layouts(keys, getattr(self, "parameter_layouts", ())):
-            for dtype in {self.entries[layout.keys[0]].spec.dtype, "float32"}:
-                layouts.append(replace(layout, name=f"{layout.name}:{dtype}", members=tuple(
-                    replace(member, key=f"{member.key}:{dtype}") for member in layout.members)))
+        token = (self._state_cache_token(), self.weights.slots_configured)
+        if token[0] is None or token != getattr(self, "_gradient_recipes_token", None):
+            self._gradient_recipes = OrderedDict()
+            self._gradient_recipes_token = token
+        cached = self._gradient_recipes.get(keys)
+        group = "gradients" if self.weights.slots_configured else None
+        if cached is None:
+            templates, layouts = {}, []
+            for key in keys:
+                entry = self.entries[key]
+                for dtype in dict.fromkeys((entry.spec.dtype, "float32")):
+                    if dtype not in {"bfloat16", "float16", "float32", "float64"}:
+                        raise ValueError("Unsupported offloaded gradient dtype")
+                    templates[f"{key}:{dtype}"] = torch.empty(
+                        tuple(entry.backing.shape), dtype=getattr(torch, dtype), device="meta")
+            for layout in self.parameter_layout_index.complete(keys):
+                for dtype in dict.fromkeys((self.entries[layout.first_key].spec.dtype, "float32")):
+                    layouts.append(replace(layout, name=f"{layout.name}:{dtype}", members=tuple(
+                        replace(member, key=f"{member.key}:{dtype}") for member in layout.members)))
+            recipe = prepare_layout_transfer(self.pool, templates, layouts, group=group)
+            cached = self._gradient_recipes[keys] = (templates, tuple(layouts), recipe)
+            if len(self._gradient_recipes) > 256:
+                self._gradient_recipes.popitem(last=False)
+        templates, layouts, recipe = cached
         return GradientTransfer(version, keys, allocate_layout_batch(
-            self.pool, templates, layouts, group="gradients" if self.weights.slots_configured else None))
+            self.pool, templates, layouts, group=group, recipe=recipe))
 
     def copy_gradients_to_cpu(
         self, packet: Mapping[str, Any], transfer: GradientTransfer, ctx: TaskContext,
@@ -123,7 +158,7 @@ class _GradientLifecycle:
             sources[key], targets[key] = gradient.detach(), target
             transfer.gradients[key] = target
             ctx.retain(gradient)
-        copy_layout_tensors(targets, sources, getattr(self, "parameter_layouts", ()), non_blocking=True)
+        copy_layout_tensors(targets, sources, self.parameter_layout_index, non_blocking=True)
         ctx.retain(transfer)
         return transfer
 
@@ -136,7 +171,8 @@ class _GradientLifecycle:
         try:
             with torch.no_grad():
                 grouped = set()
-                for layout in complete_layouts(transfer.keys, getattr(self, "parameter_layouts", ())):
+                contributions = {}
+                for layout in self.parameter_layout_index.complete(transfer.keys):
                     values = {key: transfer.gradients[key] for key in layout.keys}
                     if all(value is None for value in values.values()):
                         gradient = None
@@ -146,31 +182,35 @@ class _GradientLifecycle:
                         gradient = packed_view(values, layout, strict=False)
                         if gradient is None:
                             continue
-                    target = packed_view({key: self.entries[key].gradient for key in layout.keys}, layout)
-                    arena = self._gradient_arenas.get(layout.keys[0])
-                    if any(self._gradient_arenas.get(key) is not arena for key in layout.keys):
-                        raise ValueError("Packed CPU gradients must share one arena lifecycle")
-                    self._accumulate_cpu_span(layout.name, target, gradient, arena, transfer.version)
+                    target, arena, _ = self._gradient_layout_target(layout)
+                    contributions.setdefault(id(arena), (arena, []))[1].append((layout.name, target, gradient))
                     grouped.update(layout.keys)
                 for key in transfer.keys:
                     if key in grouped:
                         continue
                     gradient = transfer.gradients[key]
                     arena = self._gradient_arenas.get(key)
-                    self._accumulate_cpu_span(key, self.entries[key].gradient, gradient, arena, transfer.version)
+                    contributions.setdefault(id(arena), (arena, []))[1].append((key, self.entries[key].gradient, gradient))
+                for arena, spans in contributions.values():
+                    self._accumulate_cpu_spans(spans, arena, transfer.version)
         finally:
             transfer.gradients.clear()
             transfer.host.release()
 
     def _accumulate_cpu_span(self, name: str, target: Any, gradient: Any, arena: Any, version: int) -> None:
+        self._accumulate_cpu_spans(((name, target, gradient),), arena, version)
+
+    def _accumulate_cpu_spans(self, spans: Any, arena: Any, version: int) -> None:
+        metadata = {"parameter": spans[0][0]} if len(spans) == 1 else {"parameters": tuple(item[0] for item in spans)}
         if arena is None:
-            with profile_lock(self.lock, "gradients.store", parameter=name):
-                if gradient is not None:
-                    with profile_span("gradients.accumulate", "cpu_accumulate", parameter=name):
-                        target.add_(gradient)
+            with profile_lock(self.lock, "gradients.store", **metadata):
+                with profile_span("gradients.accumulate", "cpu_accumulate", **metadata):
+                    for _, target, gradient in spans:
+                        if gradient is not None:
+                            target.add_(gradient)
             return
-        with profile_lock(arena.lock(), "gradients.arena", parameter=name):
-            with profile_span("gradients.ensure_version", "cpu_epoch", parameter=name):
+        with profile_lock(arena.lock(), "gradients.arena", **metadata):
+            with profile_span("gradients.ensure_version", "cpu_epoch", **metadata):
                 if type(version) is not int or not 0 <= version < 2 ** 63:
                     raise ValueError("Gradient version must be a nonnegative signed 64-bit integer")
                 epoch = arena.read_version()
@@ -180,6 +220,7 @@ class _GradientLifecycle:
                     # Clear the entire shared arena once, including on an all-None pack.
                     arena.tensor.zero_()
                     arena.write_version(version)
-            if gradient is not None:
-                with profile_span("gradients.accumulate", "cpu_accumulate", parameter=name):
-                    target.add_(gradient)
+            with profile_span("gradients.accumulate", "cpu_accumulate", **metadata):
+                for _, target, gradient in spans:
+                    if gradient is not None:
+                        target.add_(gradient)

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cached_property
 
 from ...core.communication import GroupSpec
 from ...core.precision import DEFAULT_WEIGHT_DTYPE
@@ -47,28 +48,26 @@ def _optimizer_owners(values, canonical: int) -> tuple[OptimizerOwnership, ...]:
 
 
 class _OptimizerOwnershipView:
-    @property
+    @cached_property
     def owner_ranks(self) -> tuple[int, ...]:
         return (tuple(sorted(value.owner_rank for value in self.optimizer_owners))
                 if self.optimizer_owners else (self.owner_rank,))
 
+    @cached_property
+    def _ownership_index(self) -> dict[int, OptimizerOwnership]:
+        return {rank: value for value in self.optimizer_owners for rank in value.group.ranks}
+
     def owner_for(self, rank: int) -> int:
         if not self.optimizer_owners:
             return self.owner_rank
-        for value in self.optimizer_owners:
-            if rank in value.group.ranks:
-                return value.owner_rank
-        raise KeyError(rank)
+        return self._ownership_index[rank].owner_rank
 
     def optimizer_group_for(self, rank: int) -> GroupSpec | None:
         if not self.optimizer_owners:
             return None
-        for value in self.optimizer_owners:
-            if rank in value.group.ranks:
-                return value.group
-        raise KeyError(rank)
+        return self._ownership_index[rank].group
 
-    @property
+    @cached_property
     def owner_group(self) -> GroupSpec | None:
         if not self.optimizer_owners:
             return None

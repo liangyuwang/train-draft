@@ -18,6 +18,7 @@ from typing import Any
 
 from ...config import GPTConfig
 from .....core.parameter_layout import declare_parameter_layout
+from .....core.module_effects import declare_forward_rng
 from ..precision_recipes import _embedding_contracts
 from ..registry import register_component
 
@@ -49,7 +50,8 @@ def learned_embedding(config: GPTConfig) -> Any:
             positions = torch.arange(tokens.shape[1], device=tokens.device)
             return self.dropout(self.token(tokens) + self.position(positions))
 
-    return declare_parameter_layout(Embedding(), "embedding.token_position.direct.v1")
+    module = declare_parameter_layout(Embedding(), "embedding.token_position.direct.v1")
+    return declare_forward_rng(module, config.dropout != 0, guard_attributes=(("dropout", "p"),))
 
 
 __all__ = ("learned_embedding",)

@@ -11,6 +11,7 @@ expert-parallel ranks can own different global expert parameter names.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from functools import lru_cache
 from hashlib import sha256
 import json
 from types import MappingProxyType
@@ -20,6 +21,7 @@ from ...core.precision import AdapterComputePrecision, AdapterPhasePrecision
 from ...modeling.gpt.components.contracts import BoundComponentContract
 from ...modeling.gpt.components.registry import get_component_binding
 from ..policy.contracts import AdapterPrecisionProfile
+from .schema import ModuleSchema
 
 
 def collect_bindings(module: Any) -> tuple[tuple[str, Any, BoundComponentContract], ...]:
@@ -41,8 +43,19 @@ def _dtype(tensor: Any) -> str:
     return str(getattr(tensor, "dtype", None)).removeprefix("torch.")
 
 
+@lru_cache(maxsize=32)
+def _native_dtype(expected: str) -> Any:
+    import torch
+
+    return getattr(torch, expected, None)
+
+
 def _check_dtype(tensor: Any, expected: str | None, port: str) -> None:
-    if expected is not None and _dtype(tensor) != expected:
+    if expected is None:
+        return
+    actual = getattr(tensor, "dtype", None)
+    native = _native_dtype(expected)
+    if (native is None or actual is not native) and _dtype(tensor) != expected:
         raise ValueError(f"Component {port} dtype {_dtype(tensor)!r} disagrees with bound {expected!r}")
 
 
@@ -54,6 +67,7 @@ class ComponentBindings:
     weights: Mapping[str, str]
     gradients: Mapping[str, str]
     profile: AdapterPrecisionProfile
+    schema: ModuleSchema
 
     @classmethod
     def from_module(
@@ -137,20 +151,13 @@ class ComponentBindings:
                                               inputs, outputs, guarantees)
             phases[phase] = AdapterPhasePrecision({"local": compute}, tuple(payloads))
         profile = AdapterPrecisionProfile(phases, {} if group is None else {rank: "local" for rank in group.ranks})
-        return cls(selections, MappingProxyType(weights), MappingProxyType(gradients), profile)
+        return cls(selections, MappingProxyType(weights), MappingProxyType(gradients), profile, ModuleSchema(module))
 
     def validate_selection(self, module: Any) -> None:
-        current = collect_bindings(module)
-        if len(current) != len(self.selections) or any(
-            path != old_path or child is not old_child or binding.signature != old_binding.signature
-            for (path, child, binding), (old_path, old_child, old_binding) in zip(current, self.selections)
-        ):
+        if module is not self.schema.module:
             raise RuntimeError("Component bindings changed after adapter construction; rebuild the adapter and plan")
-        for _, child, binding in current:
-            for communication in binding.contract.communication:
-                if (getattr(child, "parallel_group", None) != binding.groups[communication.group]
-                        or getattr(child, "parallel_adapter", "native") != communication.adapter):
-                    raise RuntimeError("Component communication binding changed after adapter construction")
+        self.schema.check_topology()
+        self.schema.check_metadata()
 
     def validate_parameters(self, module: Any, parameters: Any) -> None:
         self.validate_selection(module)
@@ -194,3 +201,16 @@ class ComponentBindings:
     def validate_gradient(self, key: str, gradient: Any) -> None:
         if gradient is not None:
             _check_dtype(gradient, self.gradients.get(key), f"weight gradient {key!r}")
+
+    def gradient_pack_checks(self, layouts: Any) -> Mapping[str, tuple[str, ...]]:
+        """Prepare each physical family's distinct logical precision obligations."""
+        return MappingProxyType({layout.name: tuple(dict.fromkeys(
+            self.gradients[key] for key in layout.keys if key in self.gradients)) for layout in layouts})
+
+    @staticmethod
+    def validate_packed_gradient(name: str, expected: tuple[str, ...], gradient: Any) -> None:
+        # Every logical slice has this physical tensor's dtype. Checking each
+        # distinct obligation is equivalent without constructing logical views.
+        if gradient is not None:
+            for dtype in expected:
+                _check_dtype(gradient, dtype, f"packed weight gradient {name!r}")

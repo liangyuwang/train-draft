@@ -8,6 +8,10 @@ Training placement lives in `training.planning`, while measurement tools remain
 in `profiling`. The top-level package exports only basic graph
 types. Shared package imports do not load training or PyTorch. See
 [package structure](package_structure.md) for dependency rules and API ownership.
+Repeated execution follows the [development guide](development/README.md#repeated-execution):
+prepare structural metadata at its owning layer, use bounded guards during
+execution, and invalidate on relevant changes. These rules apply to new
+components and backends too.
 
 Within training, functional packages separate persistent state, layout planning,
 pipeline policy, graph compilation, engine lifecycle and inspection. The

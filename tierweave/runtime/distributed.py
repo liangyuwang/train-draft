@@ -14,6 +14,7 @@ from ..core.communication import (
 )
 from ..core.graph import Lane, TaskContext
 from ..core.collectives import CpuCommunicationPlan, CpuCommunicationSource, SharedCollectiveRoute
+from ..core.cache import VersionedDict
 from .communication_policy import CommunicationCapability, prepare_nccl_environment
 from .coalescing import (
     CoalescingCapability, probe_coalescing_capability, submit_collective_batch,
@@ -31,6 +32,7 @@ class ProcessGroups:
         self.parallel = as_parallel_topology(mesh)
         self.parallel.stage_of(rank)
         self.rank = rank
+        self._routing_revision = 0
         self.specs = {spec.name: spec for spec in self.parallel.groups()}
         self.handles = dict(handles)
         self.backend = backend
@@ -42,6 +44,29 @@ class ProcessGroups:
         self._communication_capability = CommunicationCapability(False, "Externally supplied process groups have unknown initialization settings")
         self._communication_handles: dict[str, Any] = {}
         self._communication_specs: dict[str, GroupSpec] = {}
+        self._verified_routes: Any = None
+
+    @property
+    def handles(self) -> VersionedDict[str, Any]:
+        return self._handles
+
+    @handles.setter
+    def handles(self, handles: Mapping[str, Any]) -> None:
+        self._handles = VersionedDict(handles)
+        self._routing_revision += 1
+
+    @property
+    def specs(self) -> VersionedDict[str, GroupSpec]:
+        return self._specs
+
+    @specs.setter
+    def specs(self, specs: Mapping[str, GroupSpec]) -> None:
+        self._specs = VersionedDict(specs)
+        self._routing_revision += 1
+
+    def route_token(self) -> tuple[Any, ...]:
+        """Owned routing metadata revision; handles themselves remain owner-managed."""
+        return (self._routing_revision, self.handles.revision, self.specs.revision, self.rank, self._closed)
 
     @classmethod
     def create(
@@ -97,10 +122,13 @@ class ProcessGroups:
         capability = self._communication_capability
         if self._closed:
             return CommunicationCapability(False, "Process groups are closed")
-        if (self.handles.keys() != self._communication_handles.keys()
-                or any(self.handles[key] is not value for key, value in self._communication_handles.items())
-                or self.specs != self._communication_specs):
-            return CommunicationCapability(False, "Process group handles changed or were supplied externally")
+        token = self.route_token()
+        if token != self._verified_routes:
+            if (self.handles.keys() != self._communication_handles.keys()
+                    or any(self.handles[key] is not value for key, value in self._communication_handles.items())
+                    or self.specs != self._communication_specs):
+                return CommunicationCapability(False, "Process group handles changed or were supplied externally")
+            self._verified_routes = token
         if capability.supported:
             current = prepare_nccl_environment()
             if not current.supported or current.nccl_version != capability.nccl_version:
@@ -244,6 +272,7 @@ class Communicator:
     def __init__(self, groups: ProcessGroups) -> None:
         self.groups = groups
         self._coalescing_configuration: CoalescingCapability | None = None
+        self._batch_plans: dict[int, Any] = {}
 
     def coalescing_capability(self, device: Any) -> CoalescingCapability:
         """Local setup evidence; negotiate support/compatibility across ranks."""
@@ -280,7 +309,7 @@ class Communicator:
         No dynamic grouping or fallback occurs here. The planner and all-rank
         setup select the batch before execution. CPU/Gloo retain ordinary tasks.
         """
-        tensors, calls = validate_collective_batch(context, tensors, calls, self.groups)
+        tensors, calls = validate_collective_batch(context, tensors, calls, self.groups, cache=self._batch_plans)
         capability = self._coalescing_configuration
         if capability is None:
             raise ValueError("Collective coalescing requires negotiated configuration")
@@ -293,7 +322,7 @@ class Communicator:
         # protect the action's selected route without probing every PG per batch.
         import torch.distributed as dist
 
-        route = next((entry for entry in capability.signature[5] if entry[0] == calls[0].group), None)
+        route = capability.routes.get(calls[0].group)
         spec, handle = self.groups.resolve(calls[0].group)
         if (route is None or tuple(spec.ranks) != route[1] or id(handle) != route[3]
                 or id(dist.distributed_c10d._coalescing_manager) != capability.signature[3]):
@@ -327,8 +356,7 @@ class Communicator:
         context.retain(*tensors)
         # Calls from multiple groups inside a single action still establish
         # current-stream ordering before entering the next communicator.
-        for work in context.works:
-            work.wait()
+        context.join_works()
         return spec, handle, dist
 
     def _host_barrier(self, context: TaskContext, group: str) -> None:
@@ -336,7 +364,7 @@ class Communicator:
         if spec.size > 1:
             work = dist.barrier(group=handle, async_op=True)
             context.track_work(work)
-            work.wait()
+            context.join_works()
 
     def _host_route(self, context: TaskContext, route_id: str, tensor: Any) -> SharedCollectiveRoute:
         if context.lane is not Lane.CPU_COMM or self.groups.cpu_layout is None:
@@ -365,8 +393,7 @@ class Communicator:
         if self.groups.rank == route.representative(self.groups.rank):
             self.reduce_to_owner(context, tensor, group=route.representative_group.name,
                                  owner=route.root_rank)
-            for work in context.works:
-                work.wait()
+            context.join_works()
         self._host_barrier(context, local.name)
         return tensor
 
@@ -390,8 +417,7 @@ class Communicator:
         if self.groups.rank == route.representative(self.groups.rank):
             self.broadcast(context, tensor, group=route.representative_group.name,
                            owner=route.root_rank)
-            for work in context.works:
-                work.wait()
+            context.join_works()
         self._host_barrier(context, local.name)
         return tensor
 

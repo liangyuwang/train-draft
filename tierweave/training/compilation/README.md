@@ -19,6 +19,13 @@ owning an engine or its cache. Actions capture only their needed state and
 bindings. Keep the parameter-version, buffer-lifetime and communication-order
 dependencies visible in the graph.
 
+Invocations whose weights are all resident or retained acquire readers directly
+on the H2D lane, preserving device-event dependencies without allocating an empty
+host transfer lease. Retained readers still retire after backward and all readers
+must retire before publication. Offloaded gradient packets use the runtime's
+lease storage index to protect escaping weight aliases without scanning all
+weights for each contribution. No per-step tensor belongs in a cached template.
+
 The separate `tierweave.compiler` package owns workload-independent graph
 validation, previews and coalescing transformations. Training-specific batch
 agreement belongs to [engine/coalescing.py](../engine/coalescing.py).

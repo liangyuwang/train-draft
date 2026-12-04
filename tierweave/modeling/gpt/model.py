@@ -6,6 +6,7 @@ from typing import Any, Sequence
 
 from .config import GPTComponents, GPTConfig
 from .composition import BlockFactory, GPTBuilder, ModelFactory
+from ...core.module_effects import declare_composed_forward_rng
 
 
 def build_transformer_block(builder: GPTBuilder, layer_index: int) -> Any:
@@ -30,7 +31,11 @@ def build_transformer_block(builder: GPTBuilder, layer_index: int) -> Any:
             hidden = hidden + self.residual_dropout(self.attention(self.attention_norm(hidden)))
             return hidden + self.residual_dropout(self.mlp(self.mlp_norm(hidden)))
 
-    return GPTBlock()
+    module = GPTBlock()
+    return declare_composed_forward_rng(
+        module, (module.attention_norm, module.attention, module.mlp_norm, module.mlp),
+        uses_rng=config.dropout != 0, guard_attributes=(("residual_dropout", "p"),),
+    )
 
 
 def build_sequential_gpt(builder: GPTBuilder) -> Any:
@@ -54,6 +59,7 @@ def build_sequential_gpt(builder: GPTBuilder) -> Any:
             self.head = nn.Sequential(OrderedDict((
                 ("norm", builder.component("norm")), ("projection", builder.component("head")),
             )))
+            declare_composed_forward_rng(self.head, (self.head.norm, self.head.projection))
 
         def forward(self, tokens):
             hidden = self.embedding(tokens)
@@ -66,7 +72,8 @@ def build_sequential_gpt(builder: GPTBuilder) -> Any:
                     *((f"blocks.{index}", block) for index, block in enumerate(self.blocks)),
                     ("head", self.head))
 
-    return GPT()
+    module = GPT()
+    return declare_composed_forward_rng(module, (module.embedding, *module.blocks, module.head))
 
 
 def build_gpt(

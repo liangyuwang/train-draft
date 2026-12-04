@@ -15,6 +15,8 @@ import warnings
 from typing import Any, Iterable, Mapping, Sequence
 
 from ...core import TaskContext
+from ...core.cache import VersionedDict
+from ...core.parameter_layout import ParameterLayoutIndex
 from ..optimizers.contracts import OptimizerPlan
 from .layout import BucketLayout, BucketLayoutPlan, ParameterRegion, PersistentBufferSpec
 from ...runtime.memory import HostBatch, PinnedPool
@@ -52,7 +54,7 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _PublicationLifecycl
 
     def __init__(self, device: Any = "cuda", rank: int = 0, max_pinned_bytes: int = DEFAULT_MAX_PINNED_BYTES) -> None:
         self.weights = WeightStore(device=device, rank=rank, max_pinned_bytes=max_pinned_bytes)
-        self.entries: dict[str, ParameterEntry] = {}
+        self.entries: dict[str, ParameterEntry] = VersionedDict()
         self.layout_plan: BucketLayoutPlan | None = None
         self.buckets: dict[str, BucketLayout] = {}
         self.bucket_order: tuple[str, ...] = ()
@@ -63,12 +65,46 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _PublicationLifecycl
         self._publication_buffers: dict[str, HostBatch] = {}
         self._slot_signature: Any = None
         self._host_arenas: dict[str, SharedArena] = {}
-        self._gradient_arenas: dict[str, SharedArena] = {}
+        self._gradient_arenas: dict[str, SharedArena] = VersionedDict()
         self._gradient_version = -1
         self._communicator: Any = None
         self._cpu_publication_mirrors: dict[str, tuple[int, HostBatch]] = {}
         self._bf16_gradient_warning_emitted = False
         self.parameter_layouts: tuple[Any, ...] = ()
+        self._parameter_layout_index = ParameterLayoutIndex(())
+        self._state_structure_generation = 0
+
+    def _state_structure_changed(self) -> None:
+        self._state_structure_generation += 1
+
+    @property
+    def parameter_layout_index(self) -> ParameterLayoutIndex:
+        layouts = getattr(self, "parameter_layouts", ())
+        current = getattr(self, "_parameter_layout_index", None)
+        if current is None or current.layouts is not layouts:
+            self._parameter_layout_index = ParameterLayoutIndex(layouts)
+        return self._parameter_layout_index
+
+    @property
+    def parameter_layout_by_name(self) -> Mapping[str, Any]:
+        return self.parameter_layout_index.by_name
+
+    def _state_cache_token(self) -> Any:
+        revision = getattr(self.entries, "revision", None)
+        if revision is None:
+            return None  # Legacy external mutable mappings remain conservatively uncached.
+        identity = (id(self.entries), revision)
+        if identity != getattr(self, "_guarded_entries", None):
+            for entry in self.entries.values():
+                if not isinstance(entry, ParameterEntry):
+                    return None
+                entry.bind_structure_guard(self._state_structure_changed)
+            self._guarded_entries = identity
+        arenas_revision = getattr(getattr(self, "_gradient_arenas", None), "revision", None)
+        if arenas_revision is None:
+            return None
+        return (identity, getattr(self, "_state_structure_generation", 0), id(getattr(self, "parameter_layouts", ())),
+                id(self._gradient_arenas), arenas_revision)
 
     def _warn_bf16_gradients(self, keys: Iterable[str]) -> None:
         """Warn once during allocation setup, including callers without a policy."""
@@ -308,6 +344,7 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _PublicationLifecycl
                     get_optimizer(spec.optimizer).initialize_state_(master, states, spec.optimizer)
                 store.weights.entries[key] = weight
                 store.entries[key] = ParameterEntry(spec, weight, view(key, "gradient"), master, states)
+                store.entries[key].bind_structure_guard(store._state_structure_changed)
             for bucket in plan.buckets:
                 if not set(bucket.keys).issubset(local_keys):
                     continue
@@ -436,6 +473,7 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _PublicationLifecycl
             weight = self.weights.register(spec.weight_spec(), initial)
             entry = ParameterEntry(spec, weight, gradient, master, optimizer_state)
             self.entries[spec.key] = entry
+            entry.bind_structure_guard(self._state_structure_changed)
             region = ParameterRegion(spec.key, 0, initial.numel(), tuple(initial.shape))
             self.buckets[spec.key] = BucketLayout(
                 id=spec.key, keys=(spec.key,), group=f"local/{self.rank}", stage=0,
@@ -490,6 +528,9 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _PublicationLifecycl
             self._bucket_gradients.clear()
             self._bucket_residents.clear()
             self._gradient_arenas.clear()
+            getattr(self, "_gradient_targets", {}).clear()
+            getattr(self, "_gradient_recipes", {}).clear()
+            getattr(self, "_optimizer_recipes", {}).clear()
             self.arenas.clear()
             for arena in self._host_arenas.values():
                 arena.close()
@@ -576,6 +617,15 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _PublicationLifecycl
 
     def load_weights(self, staging: WeightStaging, ctx: TaskContext) -> WeightLease:
         return self.weights.load_weights(staging, ctx)
+
+    def acquire_weights(self, keys: Iterable[str], version: int) -> WeightLease:
+        keys = tuple(dict.fromkeys(keys))
+        with profile_lock(self.lock, "weights.store"):
+            for key in keys:
+                entry = self.entries[key]
+                if entry.master is not None and entry.master_version != version:
+                    raise RuntimeError(f"Cannot read {key} while a new publication is pending")
+            return self.weights.acquire_weights(keys, version)
 
     def release_weights(self, lease: WeightLease) -> None:
         self.weights.release_weights(lease)

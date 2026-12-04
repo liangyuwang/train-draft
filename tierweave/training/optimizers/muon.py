@@ -14,6 +14,9 @@ class MuonOptimizer(Optimizer):
     kind = "muon"
     recipe = "tierweave.muon.v1"
 
+    def plan_cache_key(self, config: OptimizerConfig) -> Any:
+        return (config.orthogonal_dtype,) if type(self) is MuonOptimizer else None
+
     def validate_shape(self, shape: Sequence[int], config: OptimizerConfig) -> None:
         super().validate_shape(shape, config)
         if len(shape) < 2 or not all(shape[-2:]):

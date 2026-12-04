@@ -70,7 +70,7 @@ class Executor:
 
     def __init__(
         self, backend: Backend, *, capacities: Mapping[str, int] | None = None,
-        max_in_flight: int = 64, poll_seconds: float = 0.0005,
+        max_in_flight: int = 64, poll_seconds: float = 0.0005, trace: bool = True,
     ) -> None:
         if (isinstance(max_in_flight, bool) or not isinstance(max_in_flight, int) or
                 max_in_flight <= 0 or isinstance(poll_seconds, bool) or
@@ -86,6 +86,9 @@ class Executor:
         self.capacities = MappingProxyType(configured)
         self.max_in_flight = max_in_flight
         self.poll_seconds = poll_seconds
+        if type(trace) is not bool:
+            raise TypeError("trace must be a bool")
+        self.trace = trace
         self._run_lock = threading.Lock()
 
     def run(self, graph: TaskGraph, *, outputs: Sequence[str] = ()) -> ExecutionResult:
@@ -109,12 +112,11 @@ class Executor:
             # Warm the source graph so repeated runs share structural analysis;
             # the snapshot still checks its own signature before execution.
             graph.execution_plan()
+            graph.execution_features()
             graph = graph.copy()
             plan = graph.execution_plan()
-            fused = any(task.fused is not None for task in graph.tasks.values())
-            coalesced = any(task.coalesced for task in graph.tasks.values())
-            queued = graph.communication_concurrency and any(
-                task.communication_queue is not None for task in graph.tasks.values())
+            fused, coalesced, queues, resources = graph.execution_features()
+            queued = graph.communication_concurrency and bool(queues)
             if fused and graph.fused_certificate != plan.signature:
                 raise ValueError("Fused execution requires certification of the current graph")
             if queued and graph.fused_certificate != plan.signature:
@@ -136,12 +138,11 @@ class Executor:
             wanted = set(outputs)
             if wanted - graph.tasks.keys():
                 raise ValueError(f"Unknown output tasks: {sorted(wanted - graph.tasks.keys())}")
-            for task in graph.tasks.values():
-                for resource, amount in task.resources.items():
-                    if resource not in self.capacities:
-                        raise ValueError(f"No capacity configured for {resource!r}")
-                    if amount > self.capacities[resource]:
-                        raise ValueError(f"Task {task.id!r} exceeds capacity of {resource!r}")
+            for resource, amount in resources.items():
+                if resource not in self.capacities:
+                    raise ValueError(f"No capacity configured for {resource!r}")
+                if amount > self.capacities[resource]:
+                    raise ValueError(f"Task exceeds capacity of {resource!r}")
             begin_graph = getattr(self.backend, "begin_graph", None)
             if callable(begin_graph):
                 begin_graph(graph)
@@ -165,6 +166,12 @@ class Executor:
     def _run(
         self, graph: TaskGraph, wanted: set[str], plan: GraphExecutionPlan,
     ) -> ExecutionResult:
+        bound_natively = (
+            getattr(self.backend, "supports_execution_bindings", False)
+            and getattr(self.backend, "_execution_bindings", None) is graph.execution_bindings
+        )
+        tasks = graph.execution_tasks if bound_natively else graph.tasks
+        submit = getattr(self.backend, "_submit_ready", self.backend.submit)
         dependencies = plan.dependencies
         consumers = dict(plan.consumer_counts)
         in_degree = dict(plan.in_degree)
@@ -177,7 +184,7 @@ class Executor:
         waiting_dependencies: dict[str, set[str]] = {}
         backend_waiters: set[str] = set()
         handles: dict[str, Completion] = {}
-        active: set[str] = set()
+        active: dict[str, None] = {}
         ordinary_active = 0
         cpu_communication_active = False
         used = {name: 0 for name in self.capacities}
@@ -191,7 +198,7 @@ class Executor:
         delay = initial_delay
 
         def enqueue(key: str) -> None:
-            task = graph.tasks[key]
+            task = tasks[key]
             if profiler is not None:
                 ready_times.setdefault(key, time.monotonic())
             heapq.heappush(ready[task.lane is Lane.CPU_COMM], (
@@ -216,12 +223,12 @@ class Executor:
                 for key in backend_waiters:
                     enqueue(key)
                 backend_waiters.clear()
-                for key in sorted(active):
+                for key in tuple(active):
                     if handles[key].done():
                         # done() must surface exceptions, value() is also checked
                         # by the backend before dependency consumers launch.
-                        active.remove(key)
-                        task = graph.tasks[key]
+                        del active[key]
+                        task = tasks[key]
                         if task.lane is Lane.CPU_COMM:
                             cpu_communication_active = False
                         else:
@@ -238,8 +245,9 @@ class Executor:
                                     if not others:
                                         del completion_waiters[dependency]
                             enqueue(waiter)
-                        spans.append(TraceSpan(key, graph.tasks[key].lane.value,
-                                               start_times[key], time.monotonic() - started))
+                        if self.trace:
+                            spans.append(TraceSpan(key, task.lane.value,
+                                                   start_times.pop(key), time.monotonic() - started))
                         discard(key)
                         progress = True
                 while True:
@@ -252,7 +260,7 @@ class Executor:
                         break
                     queue = min(eligible, key=lambda domain: ready[domain][0])
                     _, _, key = heapq.heappop(ready[queue])
-                    task = graph.tasks[key]
+                    task = tasks[key]
                     blocked_resource = next((
                         name for name, amount in task.resources.items()
                         if used[name] + amount > self.capacities[name]
@@ -277,7 +285,7 @@ class Executor:
                         else:
                             backend_waiters.add(key)
                         continue
-                    submitted = time.monotonic() - started
+                    submitted = time.monotonic() - started if self.trace or profiler is not None else 0.0
                     if profiler is not None:
                         profiler.record(RuntimeSpan(
                             key, task.lane.value, "task.admission", "admission_wait",
@@ -285,11 +293,12 @@ class Executor:
                             {"dependencies": list(dependencies[key]),
                              "observed_waits": sorted(observed_waits.pop(key, ()))},
                         ))
-                    handle = self.backend.submit(task, dep_handles)
+                    handle = submit(task, dep_handles)
                     handles[key] = handle
-                    start_times[key] = submitted
+                    if self.trace:
+                        start_times[key] = submitted
                     remaining -= 1
-                    active.add(key)
+                    active[key] = None
                     if task.lane is Lane.CPU_COMM:
                         cpu_communication_active = True
                     else:
@@ -382,6 +391,13 @@ class ThreadBackend:
     device-lane timing; use TorchBackend to run actual tensor operations.
     """
 
+    @property
+    def supports_execution_bindings(self) -> bool:
+        # A custom submit implementation may construct its own TaskContext.
+        # Preserve the action-wrapper protocol unless it explicitly opts in.
+        return (type(self).submit is ThreadBackend.submit and "submit" not in self.__dict__
+                and type(self)._submit is ThreadBackend._submit and "_submit" not in self.__dict__)
+
     def __init__(self, workers: int = 4, *, profile: bool = False) -> None:
         if isinstance(workers, bool) or not isinstance(workers, int) or workers <= 0:
             raise ValueError("workers must be a positive integer")
@@ -393,6 +409,8 @@ class ThreadBackend:
         self._closed = False
         self._execution_lease = _ExecutionLease()
         self.profiler = RuntimeProfiler() if profile else None
+        self._execution_bindings: Any = None
+        self._graph_running = False
 
     def acquire_execution(self) -> None:
         self._execution_lease.acquire()
@@ -406,15 +424,23 @@ class ThreadBackend:
             raise
 
     def release_execution(self, *, failed: bool = False) -> None:
+        self._execution_bindings = None
+        self._graph_running = False
+        if not failed:
+            self._pending = [completion for completion in self._pending if not completion.done()]
         self._execution_lease.release(failed=failed)
 
+    def begin_graph(self, graph: TaskGraph) -> None:
+        self._execution_bindings = graph.execution_bindings
+        self._graph_running = True
+
     def validate_graph(self, graph: TaskGraph) -> None:
-        if any(task.coalesced for task in graph.tasks.values()):
+        fused, coalesced, queues, _ = graph.execution_features()
+        if coalesced:
             raise ValueError("ThreadBackend does not support coalesced NCCL communication")
-        if any(task.fused is not None for task in graph.tasks.values()):
+        if fused:
             raise ValueError("ThreadBackend does not implement fused distributed protocols")
-        if graph.communication_concurrency and any(task.communication_queue is not None
-                                                  for task in graph.tasks.values()):
+        if graph.communication_concurrency and queues:
             raise ValueError("ThreadBackend requires a serial communication plan")
 
     def can_submit(self, task: Task, dependencies: Sequence[Completion]) -> bool:
@@ -430,31 +456,45 @@ class ThreadBackend:
         with self._execution_lease.submission():
             return self._submit(task, dependencies)
 
-    def _submit(self, task: Task, dependencies: Mapping[str, Completion]) -> Completion:
-        if not self.can_submit(task, tuple(dependencies.values())):
+    def _submit_ready(self, task: Task, dependencies: Mapping[str, Completion]) -> Completion:
+        if (not self._graph_running or type(self).submit is not ThreadBackend.submit
+                or "submit" in self.__dict__ or type(self)._submit is not ThreadBackend._submit
+                or "_submit" in self.__dict__):
+            return self.submit(task, dependencies)
+        # An executor owns admission and checked these exact dependencies.
+        with self._execution_lease.submission():
+            return self._submit(task, dependencies, ready=True)
+
+    def _submit(self, task: Task, dependencies: Mapping[str, Completion], *, ready: bool = False) -> Completion:
+        if not ready and not self.can_submit(task, tuple(dependencies.values())):
             raise RuntimeError(f"Task {task.id!r} has unfinished dependencies")
-        self._pending = [completion for completion in self._pending if not completion.done()]
+        if not self._graph_running:
+            self._pending = [completion for completion in self._pending if not completion.done()]
         context = TaskContext(
             task.id, {key: dep.value() for key, dep in dependencies.items()}, self,
             lane=task.lane, communication_order=task.communication_order,
             fused=task.fused,
             communication_queue=task.communication_queue,
+            bindings=self._execution_bindings,
         )
 
         def run() -> Any:
             result = None
             error: BaseException | None = None
             try:
-                with profile_task(self.profiler, task.id, task.lane.value):
+                if self.profiler is None:
                     result = task.action(context)
+                else:
+                    with profile_task(self.profiler, task.id, task.lane.value):
+                        result = task.action(context)
             except BaseException as exc:
                 error = exc
             # A failing action may already have launched asynchronous work.
             # Drain every registered operation before the future completes,
             # retaining its context and preserving the originating failure.
-            for work in context.works:
+            while context._joined_works < len(context.works):
                 try:
-                    work.wait()
+                    context.join_works()
                 except BaseException as exc:
                     if error is None:
                         error = exc

@@ -1,11 +1,12 @@
 """Per-execution inputs for a reusable training graph template."""
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 import math
 from typing import Any, Callable
 
 from ...core.graph import TaskContext, TaskGraph
+from ...core.execution_bindings import ExecutionAction as _BoundAction
 
 
 @dataclass(frozen=True)
@@ -33,28 +34,12 @@ def require_step_bindings(ctx: TaskContext) -> StepBindings:
     return ctx.bindings
 
 
-@dataclass(frozen=True)
-class _BoundAction:
-    action: Callable[[TaskContext], Any]
-    bindings: StepBindings
-
-    def __call__(self, ctx: TaskContext) -> Any:
-        # Preserve the context's work/retention lists used by backend completion.
-        ctx.bindings = self.bindings
-        return self.action(ctx)
-
-
 def bind_step_graph(template: TaskGraph, bindings: StepBindings) -> TaskGraph:
-    """Copy task actions without changing the cached structure or its certificate.
+    """Bind run state to shared task descriptors without per-task reconstruction.
 
     Only the returned graph owns this step's tensors, loss callable and event.
     Never put this graph back in the template cache.
     """
     if not isinstance(bindings, StepBindings):
         raise TypeError("bindings must be StepBindings")
-    if any(isinstance(task.action, _BoundAction) for task in template.tasks.values()):
-        raise ValueError("Bind a template, not an already bound step graph")
-    graph = template.copy()
-    for key, task in template.tasks.items():
-        graph.tasks[key] = replace(task, action=_BoundAction(task.action, bindings))
-    return graph
+    return template.bind(bindings)

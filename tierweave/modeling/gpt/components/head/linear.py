@@ -18,6 +18,7 @@ from typing import Any
 
 from ...config import GPTConfig
 from .....core.parameter_layout import declare_parameter_layout
+from .....core.module_effects import declare_forward_rng
 from ..precision_recipes import _matching_contracts
 from ..registry import register_component
 
@@ -35,8 +36,9 @@ def linear_head(config: GPTConfig) -> Any:
     from torch import nn
 
     # Untied weights keep the first model usable across pipeline boundaries.
-    return declare_parameter_layout(nn.Linear(config.hidden_size, config.vocab_size, bias=False),
-                                    "head.linear.direct.v1")
+    module = declare_parameter_layout(nn.Linear(config.hidden_size, config.vocab_size, bias=False),
+                                      "head.linear.direct.v1")
+    return declare_forward_rng(module, False)
 
 
 __all__ = ("linear_head",)

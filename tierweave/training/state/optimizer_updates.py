@@ -7,11 +7,14 @@ methods manage versions, transfers, candidate lifetimes and accepted writes.
 from __future__ import annotations
 
 import math
+from collections import OrderedDict
+from types import SimpleNamespace
 from typing import Any, Mapping
 
 from ...core import TaskContext
 from ...runtime.memory import HostBatch
 from ..optimizers import get_optimizer
+from ..optimizers.base import Optimizer
 
 from .records import (
     OptimizerStaging, DeviceOptimizerState, DeviceUpdate, HostUpdate,
@@ -21,6 +24,82 @@ from .records import (
 
 class _OptimizerUpdates:
     """Private implementation fragment sharing the authoritative store state."""
+
+    def _optimizer_bucket_recipe(self, bucket: Any) -> Any:
+        """Compile transfer geometry, never values, for one stable state schema.
+
+        Entry structure and owned state mappings provide cheap invalidation.
+        Unknown mappings retain conservative field inspection. Cached region
+        views belong only to persistent pool slots, never transient updates.
+        """
+        import torch
+
+        entries = tuple(self.entries[key] for key in bucket.keys)
+        token = self._state_cache_token()
+        schema = tuple((id(entry.optimizer_state),
+                        getattr(entry.optimizer_state, "revision", None)
+                        if hasattr(entry.optimizer_state, "revision")
+                        else tuple(entry.optimizer_state)) for entry in entries)
+        signature = token, id(bucket), schema
+        cache = getattr(self, "_optimizer_recipes", None)
+        if cache is None or getattr(self, "_optimizer_recipe_generation", None) != token:
+            cache = self._optimizer_recipes = OrderedDict()
+            self._optimizer_recipe_generation = token
+        cached = cache.get(bucket.id) if token is not None else None
+        if cached is not None and cached.signature == signature:
+            return cached
+        names = tuple(sorted(set().union(*(entry.optimizer_state for entry in entries))))
+        template = torch.empty(bucket.numel, dtype=torch.float32, device="meta")
+        incoming = {name: template for name in names}
+        outgoing = {"direction": template, **{f"state:{name}": template for name in names}}
+        offset = 0
+        covered = True
+        for region in sorted(bucket.regions, key=lambda item: item.offset_elements):
+            covered = covered and region.offset_elements == offset
+            offset = region.offset_elements + region.numel
+        covered = covered and offset == bucket.numel
+        complete = frozenset(name for name in names if covered and all(name in entry.optimizer_state for entry in entries))
+        regions = tuple((region, self.entries[region.key], tuple(self.entries[region.key].optimizer_state))
+                        for region in bucket.regions)
+        component_in, component_out = {}, {}
+        component_copy = []
+        for key, entry in zip(bucket.keys, entries):
+            if entry.spec.gradient_residency == "cpu":
+                component_in[f"gradient:{key}"] = entry.gradient
+            if entry.spec.optimizer_state_residency == "cpu":
+                component_in.update({f"state:{key}:{name}": value for name, value in entry.optimizer_state.items()})
+            value = torch.empty(tuple(entry.backing.shape), dtype=torch.float32, device="meta")
+            component_out[f"direction:{key}"] = value
+            component_out.update({f"state:{key}:{name}": value for name in entry.optimizer_state})
+            if entry.spec.master_weight_residency == "device":
+                component_out[f"backing:{key}"] = torch.empty(tuple(entry.backing.shape), dtype=entry.backing.dtype, device="meta")
+                component_copy.append(f"backing:{key}")
+            else:
+                component_copy.append(f"direction:{key}")
+            if entry.spec.optimizer_state_residency == "cpu":
+                component_copy.extend(f"state:{key}:{name}" for name in entry.optimizer_state)
+        result = SimpleNamespace(signature=signature, entries=entries, names=names, incoming=incoming,
+                                 outgoing=outgoing, regions=regions, complete=complete,
+                                 component_in=component_in, component_out=component_out,
+                                 component_copy=tuple(component_copy), transform_templates={}, view_key=object())
+        if token is not None:
+            cache[bucket.id] = result
+            if len(cache) > 256:
+                cache.popitem(last=False)
+        return result
+
+    def _optimizer_packet_views(self, batch: HostBatch, recipe: Any, *, output: bool = False) -> Any:
+        def build():
+            return tuple((region,
+                          {name: batch.tensors[f"state:{name}" if output else name].narrow(
+                              0, region.offset_elements, region.numel).view(region.shape)
+                           for name in names},
+                          batch.tensors["direction"].narrow(0, region.offset_elements, region.numel).view(region.shape)
+                          if output else None)
+                         for region, entry, names in recipe.regions)
+        pool = batch.pool
+        return (pool.cached_views(batch, (recipe.view_key, output), build)
+                if pool is not None else build())
 
     def prepare_cpu_update(self, bucket_id: str, coefficient: float = 1.0) -> CpuOptimizerUpdate:
         """Prepare a bounded owner update without mutating authoritative state."""
@@ -70,8 +149,12 @@ class _OptimizerUpdates:
         import torch
 
         if update.device_input is not None:
-            templates = {key: torch.empty(tuple(value.shape), dtype=torch.float32, device="meta")
-                         for key, value in update.device_input.tensors.items()}
+            recipe = self._optimizer_bucket_recipe(self.buckets[update.key])
+            keys = tuple(update.device_input.tensors)
+            templates = recipe.transform_templates.get(keys)
+            if templates is None:
+                templates = {key: recipe.component_out[f"direction:{key}"] for key in keys}
+                recipe.transform_templates[keys] = templates
             update.device_output = self.weights.device_pool.allocate(templates, group="optimizer_transform_out")
             for key, value in update.device_input.tensors.items():
                 config = self.entries[key].spec.optimizer
@@ -135,8 +218,9 @@ class _OptimizerUpdates:
             raise ValueError("Gradient coefficient must be finite and nonnegative")
         with self.lock:
             bucket = self.buckets[bucket_id]
-            entries = [self.entries[key] for key in bucket.keys]
-            templates, versions, steps = {}, set(), set()
+            recipe = self._optimizer_bucket_recipe(bucket)
+            entries = recipe.entries
+            templates, versions, steps = recipe.component_in, set(), set()
             for entry in entries:
                 self._require_owner(entry)
                 if entry.master_version != entry.version or entry.weight.pending_version is not None:
@@ -144,11 +228,6 @@ class _OptimizerUpdates:
                 key = entry.spec.key
                 versions.add(entry.version)
                 steps.add(entry.optimizer_step + 1)
-                if entry.spec.gradient_residency == "cpu":
-                    templates[f"gradient:{key}"] = entry.gradient
-                if entry.spec.optimizer_state_residency == "cpu":
-                    templates.update({f"state:{key}:{name}": value
-                                      for name, value in entry.optimizer_state.items()})
             if len(versions) != 1 or len(steps) != 1:
                 raise RuntimeError("Component bucket members must have matching versions and optimizer steps")
             host = (self.pool.allocate(templates, copy=True,
@@ -183,16 +262,9 @@ class _OptimizerUpdates:
 
         if not update.loaded or update.computed or update.consumed:
             raise RuntimeError("Component update requires fresh loaded inputs")
-        templates = {}
         bucket = self.buckets[update.key]
-        for key in bucket.keys:
-            entry = self.entries[key]
-            template = torch.empty(tuple(entry.backing.shape), dtype=torch.float32, device="meta")
-            templates[f"direction:{key}"] = template
-            templates.update({f"state:{key}:{name}": template for name in entry.optimizer_state})
-            if entry.spec.master_weight_residency == "device":
-                templates[f"backing:{key}"] = entry.backing
-        update.device_output, update.outputs = self._component_device_buffers(templates, "component_out")
+        recipe = self._optimizer_bucket_recipe(bucket)
+        update.device_output, update.outputs = self._component_device_buffers(recipe.component_out, "component_out")
         with torch.no_grad():
             for key in bucket.keys:
                 entry = self.entries[key]
@@ -253,14 +325,8 @@ class _OptimizerUpdates:
         """D2H task: copy CPU components and a device-master publication mirror."""
         if not update.device_committed or update.copied or update.consumed:
             raise RuntimeError("Component output copy requires a fresh device commit")
-        templates = {}
-        for key in self.buckets[update.key].keys:
-            entry = self.entries[key]
-            name = f"direction:{key}" if entry.spec.master_weight_residency == "cpu" else f"backing:{key}"
-            templates[name] = update.outputs[name]
-            if entry.spec.optimizer_state_residency == "cpu":
-                templates.update({f"state:{key}:{name}": update.outputs[f"state:{key}:{name}"]
-                                  for name in entry.optimizer_state})
+        recipe = self._optimizer_bucket_recipe(self.buckets[update.key])
+        templates = {name: update.outputs[name] for name in recipe.component_copy}
         update.host_output = self.pool.allocate(
             templates, group="component_out" if self.weights.slots_configured else None)
         for name, value in templates.items():
@@ -400,16 +466,16 @@ class _OptimizerUpdates:
             steps = {entry.optimizer_step for entry in entries}
             if len(versions) != 1 or len(steps) != 1:
                 raise RuntimeError("Bucket members must have matching versions and optimizer steps")
-            names = sorted(set().union(*(entry.optimizer_state for entry in entries)))
-            # Optimizer state remains FP32 even if gradient storage is BF16.
-            template = torch.empty(bucket.numel, dtype=torch.float32, device="meta")
-            host = self.pool.allocate({name: template for name in names},
+            recipe = self._optimizer_bucket_recipe(bucket)
+            # Only schema holes require initialization; complete fields are overwritten.
+            host = self.pool.allocate(recipe.incoming,
                                       group="optimizer_in" if self.weights.slots_configured else None)
-            for tensor in host.tensors.values():
-                tensor.zero_()
-            for region in bucket.regions:
-                for name, state in self.entries[region.key].optimizer_state.items():
-                    host.tensors[name].narrow(0, region.offset_elements, region.numel).view(region.shape).copy_(state)
+            for name, tensor in host.tensors.items():
+                if name not in recipe.complete:
+                    tensor.zero_()
+            for region, targets, _ in self._optimizer_packet_views(host, recipe):
+                for name, target in targets.items():
+                    target.copy_(self.entries[region.key].optimizer_state[name])
             return OptimizerStaging(bucket_id, next(iter(versions)), next(iter(steps)) + 1, host)
 
     def load_optimizer_bucket(self, staging: OptimizerStaging, ctx: TaskContext) -> DeviceOptimizerState:
@@ -436,18 +502,25 @@ class _OptimizerUpdates:
         bucket = self.buckets[bucket_id]
         if loaded.key != bucket_id:
             raise RuntimeError("Optimizer state belongs to another bucket")
-        template = torch.empty(bucket.numel, dtype=torch.float32, device="meta")
-        templates = {"direction": template, **{f"state:{name}": template for name in loaded.states}}
+        recipe = self._optimizer_bucket_recipe(bucket)
+        if loaded.states.keys() != set(recipe.names):
+            raise ValueError("Optimizer packet fields differ from the bucket state schema")
+        templates = recipe.outgoing
         buffers = None
         if self.weights.device_pool is not None:
             buffers = self.weights.device_pool.allocate(templates, group="optimizer_out")
             tensors = buffers.tensors
         else:
-            tensors = {name: torch.empty_like(template, device=self.device) for name in templates}
+            tensors = {name: torch.empty_like(template, device=self.device) for name, template in templates.items()}
         states = {name: tensors[f"state:{name}"] for name in loaded.states}
-        # Unused fields in heterogeneous state-schema packets are deterministic.
-        for tensor in states.values():
-            tensor.zero_()
+        # The generic phase runner returns every input state. Custom overrides
+        # may return partial state, so preserve their deterministic zero holes.
+        complete = recipe.complete if all(
+            getattr(get_optimizer(entry.spec.optimizer).update_direction, "__func__", None)
+            is Optimizer.update_direction for entry in recipe.entries) else frozenset()
+        for name, tensor in states.items():
+            if name not in complete:
+                tensor.zero_()
         for region in bucket.regions:
             entry = self.entries[region.key]
             self._require_owner(entry)
@@ -463,7 +536,7 @@ class _OptimizerUpdates:
             for name, value in new_states.items():
                 states[name].narrow(0, region.offset_elements, region.numel).view(region.shape).copy_(value)
         result = DeviceUpdate(bucket_id, loaded.version, loaded.step, tensors["direction"], states, buffers)
-        ctx.retain(loaded, result, template)
+        ctx.retain(loaded, result)
         return result
 
     def copy_bucket_update_to_cpu(self, update: DeviceUpdate, ctx: TaskContext) -> HostUpdate:

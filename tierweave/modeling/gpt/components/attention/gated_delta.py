@@ -34,8 +34,10 @@ from typing import Any
 
 from ...config import GPTConfig
 from .....core.parameter_layout import declare_parameter_layout
+from .....core.module_effects import declare_forward_rng
 from ..precision_recipes import _matching_contracts
 from ..registry import register_component
+from ..utils import _parameter_check_values
 
 
 _SCHEMA = "gated_delta.qkv_decay_beta_gated_rms_projection.v1"
@@ -63,7 +65,7 @@ def _configuration(config: GPTConfig, head_dim: int | None, value_head_dim: int 
 def _check_input(hidden: Any, module: Any, config: GPTConfig) -> None:
     import torch
 
-    tensors = (hidden, *module.parameters())
+    tensors = (hidden, *_parameter_check_values(module))
     if any(type(value) not in (torch.Tensor, torch.nn.Parameter) for value in tensors):
         raise TypeError("Gated DeltaNet requires plain local tensors; implicit distributed tensors are unsupported")
     if (hidden.ndim != 3 or hidden.shape[-1] != config.hidden_size
@@ -210,7 +212,7 @@ def gated_delta_attention(config: GPTConfig, *, head_dim: int | None = None,
     """Construct the PyTorch recurrence; head widths default to hidden_size/num_heads."""
     head_dim, value_head_dim, scale = _configuration(config, head_dim, value_head_dim, qk_norm_eps, scale)
     module = _build(config, head_dim=head_dim, value_head_dim=value_head_dim, qk_norm_eps=qk_norm_eps, scale=scale)
-    return declare_parameter_layout(module, "attention.gated_delta.direct.v1")
+    return declare_forward_rng(declare_parameter_layout(module, "attention.gated_delta.direct.v1"), False)
 
 
 @register_component(

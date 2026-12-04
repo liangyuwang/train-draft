@@ -110,7 +110,8 @@ class FunctionalActivationTests(unittest.TestCase):
         store, block = self.setup_block(module, "retain", self.Residency.STREAMED)
         lease = self.lease(store, block)
         value = torch.ones(4, 3)
-        with patch.object(torch.func, "functional_call", wraps=torch.func.functional_call) as invoke:
+        # Count mathematical forwards independently of the injection mechanism.
+        with patch.object(module, "forward", wraps=module.forward) as invoke:
             record = block.forward(value, lease, 0)
             after_forward = torch.get_rng_state().clone()
             block.backward(record, torch.ones_like(record.output), lease, store)

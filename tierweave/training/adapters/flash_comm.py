@@ -58,6 +58,8 @@ class _FlashCommFunctionalBlock(_ParallelFunctionalBlock):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._bindings = _bindings(self.module)
+        children = dict(self._schema.nodes)
+        self._binding_owners = tuple((children[path], kernels, overlap) for path, kernels, overlap in self._bindings)
         self._device = None
         if self._bindings:
             import torch
@@ -69,16 +71,20 @@ class _FlashCommFunctionalBlock(_ParallelFunctionalBlock):
 
     def _prepare(self, context: TaskContext, phase: str) -> _FlashCommCompletion:
         self._validate_context(context, phase)
-        bindings = _bindings(self.module)
-        if len(bindings) != len(self._bindings) or any(
-            path != bound_path or kernels is not bound_kernels or overlap is not bound_overlap
-            for (path, kernels, overlap), (bound_path, bound_kernels, bound_overlap)
-            in zip(bindings, self._bindings)
-        ):
-            raise RuntimeError("FlashComm contexts changed after invocation construction")
-        if bindings and getattr(context.backend, "device", None) != self._device:
+        for child, kernels, overlap in self._binding_owners:
+            if (getattr(child, "parallel_buffer", None) is not kernels
+                    or getattr(kernels, "overlap_context", None) is not overlap):
+                raise RuntimeError("FlashComm contexts changed after invocation construction")
+            if getattr(kernels, "_finalized", True):
+                raise RuntimeError("FlashComm context is uninitialized or finalized")
+            if getattr(kernels, "ep_group", None) is not self._process_group:
+                raise ValueError("FlashComm context group differs from the module binding")
+            if (not callable(getattr(kernels, "dispatch_group_gemm", None))
+                    or not callable(getattr(kernels, "group_gemm_combine", None))):
+                raise TypeError("FlashComm parallel_buffer must be an EPOverlapKernels context")
+        if self._bindings and getattr(context.backend, "device", None) != self._device:
             raise ValueError("FlashComm context must use the bound CUDA task backend device")
-        completion = _FlashCommCompletion(bindings)
+        completion = _FlashCommCompletion(self._bindings)
         context.retain(completion)
         return completion
 

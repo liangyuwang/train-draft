@@ -13,6 +13,7 @@ from ...core.graph import Lane, Task, TaskContext, TaskGraph
 from ..adapters.contracts import Invocation
 from ...core.communication import CommunicationCall
 from ...runtime.parameter_layout import split_packed
+from ...runtime.weights import Residency, lease_owns_storage
 from ..state.store import ParameterStore
 from .bindings import require_step_bindings
 
@@ -27,7 +28,7 @@ class _GradientPacket:
         self.keys = frozenset(keys)
         # None still retires this backward's contribution to a shared key.
         self.gradients: dict[str, Any] = dict.fromkeys(cpu_keys)
-        self.weights = tuple(lease.tensors.values())
+        self.lease = lease
 
     def parameter_version(self, key: str) -> int:
         return self.store.parameter_version(key)
@@ -39,13 +40,10 @@ class _GradientPacket:
             self.store.accumulate(key, gradient)
         elif gradient is not None:
             value = gradient.detach()
-            if value.numel():
-                pointer = value.untyped_storage().data_ptr()
-                if any(weight.device == value.device and weight.numel()
-                       and weight.untyped_storage().data_ptr() == pointer for weight in self.weights):
-                    # Weight slots retire after backward, independently of D2H.
-                    # Copy only a custom adapter's escaping weight alias.
-                    value = value.clone()
+            if value.numel() and lease_owns_storage(self.lease, value):
+                # Weight slots retire after backward, independently of D2H.
+                # Copy only a custom adapter's escaping weight alias.
+                value = value.clone()
             previous = self.gradients[key]
             # FunctionalBlock contributes once. Adapters may contribute the
             # same key repeatedly without mutating an autograd-owned tensor.
@@ -53,20 +51,21 @@ class _GradientPacket:
 
     def accumulate_packed(self, layout: Any, gradient: Any) -> None:
         """Keep one canonical contribution intact through accumulation or D2H."""
-        if not set(layout.keys).issubset(self.keys) or layout not in self.store.parameter_layouts:
+        registered = getattr(self.store, "parameter_layout_by_name", None)
+        configured = (layout in self.store.parameter_layouts if registered is None
+                      else registered.get(layout.name) == layout)
+        if not layout.key_set.issubset(self.keys) or not configured:
             raise ValueError("A backward may only contribute its declared physical parameter layout")
-        cpu = set(layout.keys).intersection(self.gradients)
+        cpu = layout.key_set.intersection(self.gradients)
         if not cpu:
             self.store.accumulate_packed(layout, gradient)
             return
-        if cpu != set(layout.keys):
+        if cpu != layout.key_set:
             raise ValueError("A physical gradient layout cannot mix device and CPU accumulation")
         if gradient is None:
             return
         value = gradient.detach()
-        pointer = value.untyped_storage().data_ptr()
-        if any(weight.device == value.device and weight.numel()
-               and weight.untyped_storage().data_ptr() == pointer for weight in self.weights):
+        if lease_owns_storage(self.lease, value):
             value = value.clone()
         logical = split_packed(value, layout)
         if all(self.gradients[key] is None for key in layout.keys):
@@ -294,13 +293,25 @@ class _ChunkLowerer:
             raise ValueError("The first pipeline stage needs each microbatch input")
         self._copy_payload(f"mb{microbatch}/input", microbatch, "input", dependencies, output_id=task_id)
 
-    def _weights(self, name: str, keys: tuple[str, ...]) -> tuple[str, str]:
+    def _weights(self, name: str, keys: tuple[str, ...]) -> tuple[str | None, str]:
         # The working set is the invocation's complete key set, which may span
         # multiple buckets. Weight views keep parameter identity and shape;
         # bucket layout only changes their backing storage and transfer slots.
         dependencies = [self.begin_id]
         if len(self.rank_context.operation_releases) >= self.rank_context.prefetch_depth:
             dependencies.append(self.rank_context.operation_releases[-self.rank_context.prefetch_depth])
+        retained = self.rank_context.retained_keys
+        retained_load = self.rank_context.retained_load
+        acquire = getattr(self.store, "acquire_weights", None)
+        if callable(acquire) and all(self.store.entries[key].spec.residency is Residency.RESIDENT
+                                     or key in retained for key in keys):
+            if retained_load is not None and any(key in retained for key in keys):
+                dependencies.append(retained_load)
+            # The lane preserves device-event dependencies without a CPU wait;
+            # the action only acquires readers and performs no transfer/allocation.
+            loaded = self._add(f"{name}/load", Lane.H2D,
+                               lambda ctx: acquire(keys, self._version(ctx)), dependencies)
+            return None, loaded
         staged = self._add(f"{name}/stage", Lane.CPU,
                            lambda ctx: self.store.stage_weights(keys, self._version(ctx)), dependencies)
         loaded = self._add(f"{name}/load", Lane.H2D,
@@ -308,12 +319,18 @@ class _ChunkLowerer:
                            (staged, *((self.rank_context.retained_load,) if any(key in self.rank_context.retained_keys for key in keys) else ())))
         return staged, loaded
 
-    def _release_staging(self, name: str, microbatch: int, staged: str, loaded: str, computed: str) -> str:
+    def _release_staging(self, name: str, microbatch: int, staged: str | None,
+                         loaded: str, computed: str) -> str:
         """Retire a retain forward's transfer window, without ending its reader.
 
         All its weights are resident or in the separate step cache. No transient
         device-weight slot survives this forward operation.
         """
+        if staged is None:
+            # There is no transfer lease to retire. Preserve the existing
+            # prefetch/admission boundary using the actual compute completion.
+            self.rank_context.operation_releases.append(computed)
+            return computed
         released = self._add(f"{name}/input_release", Lane.CPU,
                              lambda ctx: ctx.get(staged).release(), (staged, loaded, computed), priority=20)
         self.rank_context.operation_releases.append(released)
@@ -322,13 +339,16 @@ class _ChunkLowerer:
         return released
 
     def _release(
-        self, name: str, microbatch: int, keys: tuple[str, ...], staged: str, loaded: str, computed: str,
+        self, name: str, microbatch: int, keys: tuple[str, ...], staged: str | None,
+        loaded: str, computed: str,
     ) -> str:
         def release(ctx: TaskContext) -> None:
             self.store.release_weights(ctx.get(loaded))
-            ctx.get(staged).release()
+            if staged is not None:
+                ctx.get(staged).release()
 
-        released = self._add(f"{name}/release", Lane.CPU, release, (staged, loaded, computed), priority=20)
+        dependencies = (loaded, computed) if staged is None else (staged, loaded, computed)
+        released = self._add(f"{name}/release", Lane.CPU, release, dependencies, priority=20)
         self.rank_context.operation_releases.append(released)
         self.cleanup.append(released)
         self._microbatch_cleanup.setdefault(microbatch, []).append(released)
@@ -359,8 +379,10 @@ class _ChunkLowerer:
             def forward(ctx: TaskContext, block=call.block, src=source, load=loaded, first=index == 0,
                         declared=call.plan.contract("forward") is not None) -> Any:
                 value = ctx.get(src)
-                kwargs = {"context": ctx} if declared else {}
-                return block.forward(value if first else value.output, ctx.get(load), self._version(ctx), **kwargs)
+                value = value if first else value.output
+                if declared:
+                    return block.forward(value, ctx.get(load), self._version(ctx), context=ctx)
+                return block.forward(value, ctx.get(load), self._version(ctx))
 
             deps = (loaded, source, *(dependencies if index == 0 else ()))
             computed = self._add(name, Lane.COMPUTE, forward, deps, seconds=call.forward_seconds)
@@ -405,6 +427,8 @@ class _ChunkLowerer:
             import torch
 
             value = ctx.get(loss_id)[1]
+            if value.device.type == "cpu":
+                return value.reshape(())
             host = torch.empty((), dtype=value.dtype, device="cpu", pin_memory=self.store.device.type == "cuda")
             host.copy_(value.reshape(()), non_blocking=True)
             ctx.retain(value, host)
@@ -447,11 +471,13 @@ class _ChunkLowerer:
             def backward(ctx: TaskContext, block=call.block, rid=record, load=loaded, grad=upstream,
                          keys=keys, cpu_keys=cpu_keys,
                          declared=call.plan.contract("backward") is not None) -> Any:
-                kwargs = {"context": ctx} if declared else {}
                 if not cpu_keys:
-                    return block.backward(ctx.get(rid), ctx.get(grad), ctx.get(load), self.store, **kwargs)
+                    if declared:
+                        return block.backward(ctx.get(rid), ctx.get(grad), ctx.get(load), self.store, context=ctx)
+                    return block.backward(ctx.get(rid), ctx.get(grad), ctx.get(load), self.store)
                 packet = _GradientPacket(self.store, keys, cpu_keys, ctx.get(load))
-                input_gradient = block.backward(ctx.get(rid), ctx.get(grad), ctx.get(load), packet, **kwargs)
+                input_gradient = (block.backward(ctx.get(rid), ctx.get(grad), ctx.get(load), packet, context=ctx)
+                                  if declared else block.backward(ctx.get(rid), ctx.get(grad), ctx.get(load), packet))
                 return _BackwardResult(input_gradient, packet.gradients)
 
             deps = (loaded, record, upstream,
@@ -489,7 +515,7 @@ class _ChunkLowerer:
             released = self._add(f"{name}/record_release", Lane.CPU,
                                  lambda ctx, rid=record: ctx.get(rid).release(), (record, computed), priority=20)
             self.cleanup.append(released)
-            self._microbatch_cleanup[microbatch].append(released)
+            self._microbatch_cleanup.setdefault(microbatch, []).append(released)
             if retained:
                 reader_release = self._add(f"{name}/release", Lane.CPU,
                     lambda ctx, load=loaded: self.store.release_weights(ctx.get(load)),

@@ -83,8 +83,8 @@ class _CommunicationOperations:
     def _validate_backend(self, graph: TaskGraph) -> None:
         """Surface local admission errors in the control exchange, including hits."""
         backend = self.executor.backend
-        if any(task.fused is not None or task.coalesced or (graph.communication_concurrency and task.communication_queue is not None)
-               for task in graph.tasks.values()) and not all(
+        fused, coalesced, queues, resources = graph.execution_features()
+        if (fused or coalesced or (graph.communication_concurrency and queues)) and not all(
             callable(getattr(backend, name, None))
             for name in ("validate_graph", "acquire_execution", "release_execution")
         ):
@@ -93,9 +93,9 @@ class _CommunicationOperations:
         if policy is not None and (dict(policy.capacities) != dict(self.executor.capacities)
                                   or policy.max_in_flight != self.executor.max_in_flight):
             raise ValueError("Executor limits differ from the scheduling policy")
-        for task in graph.tasks.values():
-            if any(amount > self.executor.capacities.get(name, 0) for name, amount in task.resources.items()):
-                raise ValueError(f"Task {task.id!r} exceeds executor resource capacity")
+        for name, amount in resources.items():
+            if amount > self.executor.capacities.get(name, 0):
+                raise ValueError(f"Graph exceeds executor resource capacity for {name!r}")
         validate = getattr(backend, "validate_graph", None)
         if callable(validate):
             validate(graph)

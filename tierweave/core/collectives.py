@@ -6,6 +6,7 @@ ranks. They contain no parameter layout, gradient, or optimizer state policy.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cached_property
 import hashlib
 import json
 from typing import Any, Protocol
@@ -63,17 +64,20 @@ class SharedCollectiveRoute:
         object.__setattr__(self, "local_groups", groups)
         object.__setattr__(self, "representatives", representatives)
 
+    @cached_property
+    def _local_by_rank(self) -> dict[int, GroupSpec]:
+        return {rank: group for group in self.local_groups for rank in group.ranks}
+
+    @cached_property
+    def _representative_by_rank(self) -> dict[int, int]:
+        return {rank: representative for group, representative in zip(self.local_groups, self.representatives)
+                for rank in group.ranks}
+
     def local_group(self, rank: int) -> GroupSpec:
-        for group in self.local_groups:
-            if rank in group.ranks:
-                return group
-        raise KeyError(rank)
+        return self._local_by_rank[rank]
 
     def representative(self, rank: int) -> int:
-        for group, representative in zip(self.local_groups, self.representatives):
-            if rank in group.ranks:
-                return representative
-        raise KeyError(rank)
+        return self._representative_by_rank[rank]
 
 
 @dataclass(frozen=True)
@@ -110,13 +114,14 @@ class CpuCommunicationPlan:
         object.__setattr__(self, "groups", groups)
         object.__setattr__(self, "routes", routes)
 
-    def route(self, identifier: str) -> SharedCollectiveRoute:
-        for route in self.routes:
-            if route.id == identifier:
-                return route
-        raise KeyError(identifier)
+    @cached_property
+    def _routes_by_id(self) -> dict[str, SharedCollectiveRoute]:
+        return {route.id: route for route in self.routes}
 
-    @property
+    def route(self, identifier: str) -> SharedCollectiveRoute:
+        return self._routes_by_id[identifier]
+
+    @cached_property
     def signature(self) -> str:
         def group(value: GroupSpec) -> tuple[str, str, tuple[int, ...]]:
             return value.name, value.kind, value.ranks

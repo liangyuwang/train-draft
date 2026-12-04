@@ -48,22 +48,21 @@ class _TransformerEngineFunctionalBlock(_ParallelFunctionalBlock):
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._streams = _streams(self.module)
+        children = dict(self._schema.nodes)
+        self._stream_owners = tuple((children[path], stream) for path, stream in self._streams)
+        self._unique_streams = tuple({id(stream): stream for _, stream in self._streams}.values())
 
     def _prepare_completion(self, context: TaskContext, phase: str) -> _TECompletion:
         self._validate_context(context, phase)
-        streams = _streams(self.module)
-        if (len(streams) != len(self._streams)
-                or any(path != bound_path or stream is not bound_stream
-                       for (path, stream), (bound_path, bound_stream) in zip(streams, self._streams))):
+        if any(getattr(child, "parallel_stream", None) is not stream for child, stream in self._stream_owners):
             raise RuntimeError("Transformer Engine parallel streams changed after invocation construction")
         device = getattr(context.backend, "device", None)
-        if streams and (getattr(device, "type", None) != "cuda"
-                        or any(stream.device != device for _, stream in streams)):
+        if self._streams and (getattr(device, "type", None) != "cuda"
+                              or any(stream.device != device for stream in self._unique_streams)):
             raise ValueError("Transformer Engine streams must use the CUDA task backend's device")
         # Shared streams are joined once, while child paths still participate in
         # the binding check above. A new record belongs to each scheduled phase.
-        unique = {id(stream): stream for _, stream in streams}
-        completion = _TECompletion(tuple(unique.values()))
+        completion = _TECompletion(self._unique_streams)
         context.retain(completion)
         return completion
 

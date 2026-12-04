@@ -4,6 +4,7 @@ from __future__ import annotations
 import heapq
 from dataclasses import dataclass
 from enum import Enum
+from functools import lru_cache
 
 
 def _nonnegative_integer(name: str, value: int) -> None:
@@ -186,6 +187,12 @@ def make_1f1b_schedule(stages: int, microbatches: int) -> PipelineSchedule:
         _nonnegative_integer(name, value)
         if value == 0:
             raise ValueError(f"{name} must be positive")
+    return _make_1f1b_schedule(stages, microbatches)
+
+
+@lru_cache(maxsize=32)
+def _make_1f1b_schedule(stages: int, microbatches: int) -> PipelineSchedule:
+    """Bounded cache of validated, immutable schedules; no execution state."""
     per_stage: list[tuple[PipelineOperation, ...]] = []
     for stage in range(stages):
         warmup = min(stages - stage - 1, microbatches)
@@ -221,6 +228,13 @@ def make_interleaved_1f1b_schedule(
         return make_1f1b_schedule(physical_stages, microbatches)
     if microbatches % physical_stages:
         raise ValueError("Interleaved VPP requires microbatches divisible by the physical PP degree")
+    return _make_interleaved_1f1b_schedule(physical_stages, microbatches, virtual_chunks)
+
+
+@lru_cache(maxsize=32)
+def _make_interleaved_1f1b_schedule(
+    physical_stages: int, microbatches: int, virtual_chunks: int,
+) -> PipelineSchedule:
     total = microbatches * virtual_chunks
 
     def operation(rank: int, index: int, phase: Phase) -> PipelineOperation:

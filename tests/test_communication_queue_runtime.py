@@ -112,7 +112,9 @@ class CommunicationQueueRuntimeTests(unittest.TestCase):
             first_waits = [item for item in log if item[0] == "wait_stream"]
             self.assertEqual(len(first_waits), 2)
             log.clear()
-            executor.run(graph)
+            with patch("tierweave.runtime.backends.torch.sorted", create=True,
+                       side_effect=AssertionError("Warm queue topology was sorted again")):
+                executor.run(graph)
             self.assertEqual([item for item in log if item[0] == "wait_stream"], first_waits)
             self.assertEqual(len(streams), 2, "Queue streams should be reused across graphs")
 

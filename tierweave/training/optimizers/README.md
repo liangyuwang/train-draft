@@ -20,3 +20,20 @@ placement and bucket packing do not change those units.
 The store owns optimizer tensors and commit versions. Update task scheduling
 lives in [compilation/updates.py](../compilation/updates.py). Keep mathematical
 state transformations here without importing the engine, inspection or store.
+
+An optimizer may opt into prepared plan reuse with `plan_cache_key(config)`.
+Its hashable key must include every configuration field affecting phase/state
+schema or workspace. The common planner adds algorithm/recipe, parameter shape,
+`plan_generation`, and declaration method identities, and bounds the cache to
+256 metadata-only plans. Advance `plan_generation` when mutable algorithm
+metadata changes. Numeric hyperparameters still flow into every execution; a
+shared plan never caches parameter values, gradients or update results.
+
+AdamW and Muon declare their structural inputs in their own files. Custom
+algorithms, including subclasses of built-ins, remain uncached until explicitly
+opting in. Fresh phase payloads retain shape, dtype, device and state-access
+validation on every execution. The store owns packet coverage and persistent
+transfer-view reuse; algorithms only own their mathematical schema and formulas.
+Follow the [hot-path development rules](../../../docs/development/README.md),
+and test both repeated plan construction and schema mutation before extending
+the cache contract.

@@ -7,6 +7,7 @@ and payload contracts. Inputs to phase math must never be mutated in place.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections import OrderedDict
 from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
@@ -14,9 +15,22 @@ from .contracts import OptimizerPhaseSpec, OptimizerPlan, OptimizerStateSpec
 from .config import OptimizerConfig
 
 
+_EMPTY_STATE = MappingProxyType({})
+
+
 class Optimizer(ABC):
     kind: str
     recipe: str
+    plan_generation: int = 0
+
+    def plan_cache_key(self, config: OptimizerConfig) -> Any:
+        """Explicit structural-cache declaration; custom algorithms default to uncached.
+
+        A key must cover every configuration field used by plan construction.
+        Authors with mutable algorithm state must advance plan_generation when
+        it changes. Returned plans contain metadata only, never tensor values.
+        """
+        return None
 
     def validate_config(self, config: OptimizerConfig) -> None:
         if config.kind != self.kind:
@@ -46,11 +60,28 @@ class Optimizer(ABC):
         shape = tuple(shape)
         self.validate_config(config)
         self.validate_shape(shape, config)
+        declared = self.plan_cache_key(config)
+        key = None
+        if declared is not None:
+            methods = tuple(getattr(method, "__func__", method) for method in (
+                self.state_specs, self.phases, self.cpu_offload_boundary, self.workspace_bytes))
+            key = (self.kind, self.recipe, self.plan_generation, shape, declared, methods)
+            cache = getattr(self, "_plan_cache", None)
+            if cache is None:
+                cache = self._plan_cache = OrderedDict()
+            cached = cache.get(key)
+            if cached is not None:
+                return cached
         states = tuple(self.state_specs(shape, config))
         if any(state.shape != shape or state.dtype != "float32" for state in states):
             raise ValueError("Optimizer storage currently requires same-shape FP32 states")
-        return OptimizerPlan(self.kind, self.recipe, states, tuple(self.phases(config)),
-                             self.cpu_offload_boundary(config), self.workspace_bytes(shape, config), shape)
+        result = OptimizerPlan(self.kind, self.recipe, states, tuple(self.phases(config)),
+                               self.cpu_offload_boundary(config), self.workspace_bytes(shape, config), shape)
+        if key is not None:
+            cache[key] = result
+            if len(cache) > 256:
+                cache.popitem(last=False)
+        return result
 
     def initial_state(self, master: Any, config: OptimizerConfig, *, device: Any = None) -> dict[str, Any]:
         import torch
@@ -87,7 +118,7 @@ class Optimizer(ABC):
         """
         import torch
 
-        if str(master.dtype).removeprefix("torch.") != "float32":
+        if master.dtype != getattr(torch, "float32", "torch.float32"):
             raise ValueError("Optimizer master updates require FP32 storage")
         with torch.no_grad():
             master.mul_(1 - config.lr * config.weight_decay)
@@ -108,6 +139,7 @@ class Optimizer(ABC):
         if type(step) is not int or step < 1:
             raise ValueError("Optimizer step numbering starts at one")
         states = dict(state)
+        state_view = MappingProxyType(states)
         shape = tuple(value.shape)
         with torch.no_grad():
             for phase in plan.phases[start:stop]:
@@ -115,7 +147,7 @@ class Optimizer(ABC):
                 if value.device.type not in phase.supported_devices:
                     raise ValueError(f"Optimizer phase {phase.name!r} does not support {value.device.type!r} execution")
                 device = self._device_key(value)
-                inputs = MappingProxyType(states if phase.reads_state else {})
+                inputs = state_view if phase.reads_state else _EMPTY_STATE
                 if any(self._device_key(tensor) != device for tensor in inputs.values()):
                     raise ValueError(f"Optimizer phase {phase.name!r} state is on another device")
                 value, changes = self.execute_phase(phase.name, value, inputs, config, step)
@@ -124,7 +156,7 @@ class Optimizer(ABC):
                     raise ValueError(f"Optimizer phase {phase.name!r} changed its payload device")
                 if changes and not phase.writes_state:
                     raise ValueError(f"Optimizer phase {phase.name!r} changed undeclared state")
-                if set(changes) - set(plan.state_names):
+                if any(name not in plan.state_name_set for name in changes):
                     raise ValueError(f"Optimizer phase {phase.name!r} returned undeclared state")
                 for name, tensor in changes.items():
                     self._check_payload(tensor, shape, "float32", f"state {name}")
@@ -141,11 +173,15 @@ class Optimizer(ABC):
 
     @staticmethod
     def _check_payload(value: Any, shape: tuple[int, ...], dtype: str, name: str) -> None:
-        if tuple(value.shape) != shape or str(value.dtype).removeprefix("torch.") != dtype:
+        import torch
+
+        expected = getattr(torch, dtype, None)
+        actual = value.dtype if expected is not None else str(value.dtype).removeprefix("torch.")
+        if tuple(value.shape) != shape or actual != (expected if expected is not None else dtype):
             raise ValueError(f"Optimizer {name!r} payload differs from its declared shape/dtype")
 
     def _validate_state(self, state: Mapping[str, Any], plan: OptimizerPlan) -> None:
-        if set(state) != set(plan.state_names):
+        if state.keys() != plan.state_name_set:
             raise ValueError("Optimizer state fields differ from the declared schema")
         for spec in plan.states:
             self._check_payload(state[spec.name], spec.shape, spec.dtype, f"state {spec.name}")

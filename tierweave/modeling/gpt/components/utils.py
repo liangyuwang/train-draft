@@ -7,6 +7,7 @@ Symbol index (private helpers, not registered components):
     _check_te_precision      Reject FP8/quantized initialization and calibration.
     _check_te_tensor         Local hidden/parameter and DualChunkSwap shape checks.
     _check_te_qkv            Projected QKV dtype/device and CP stream checks.
+    _parameter_check_values  Current logical or certified physical weight views.
 
 Backend-specific computation stays in its component file. TE asynchronous
 completion belongs to training/adapters/transformer_engine.py.
@@ -16,7 +17,19 @@ from __future__ import annotations
 from typing import Any
 
 from ....core.communication import GroupSpec
+from ....core.parameter_execution import get_parameter_checks
 from ..config import GPTConfig
+
+
+def _parameter_check_values(module: Any) -> tuple[Any, ...]:
+    """Use call-scoped physical coverage; standalone calls inspect every weight."""
+    prepared = get_parameter_checks(module)
+    return tuple(module.parameters()) if prepared is None else prepared
+
+
+def _named_parameter_checks(module: Any) -> Any:
+    prepared = get_parameter_checks(module)
+    return module.named_parameters() if prepared is None else enumerate(prepared)
 
 
 def _validate_liger_tensors(
@@ -89,7 +102,7 @@ def _check_te_tensor(hidden: Any, config: GPTConfig, module: Any) -> None:
     import torch
 
     local_types = (torch.Tensor, torch.nn.Parameter)
-    if type(hidden) not in local_types or any(type(value) not in local_types for value in module.parameters()):
+    if type(hidden) not in local_types or any(type(value) not in local_types for value in _parameter_check_values(module)):
         raise TypeError("te_context_parallel requires local tensors and parameters; implicit DTensor communication is unsupported")
     if (hidden.ndim != 3 or hidden.shape[-1] != config.hidden_size
             or min(hidden.shape[:2]) < 1 or hidden.shape[1] % 2

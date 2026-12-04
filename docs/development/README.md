@@ -1,0 +1,191 @@
+# Development guide
+
+This guide defines development rules for TierWeave. Start with the
+[package boundaries](../package_structure.md) and the relevant package README;
+use the [documentation index](../README.md) to locate the feature's contracts.
+Package READMEs identify source owners and entry points. Feature documents
+describe behavior; [validation records](../validation.md) describe what was
+actually checked.
+
+## Contents
+
+- [Ownership](#ownership)
+- [Repeated execution](#repeated-execution)
+- [Cache contracts](#cache-contracts)
+- [Boundaries and guards](#boundaries-and-guards)
+- [Mathematics and external dependencies](#mathematics-and-external-dependencies)
+- [Validation](#validation)
+- [Documentation maintenance](#documentation-maintenance)
+
+## Ownership
+
+Place reusable mechanisms in the layer that owns their semantics. Keep
+backend-specific requirements with the component or adapter that understands
+them. Add a shared contract when callers need it, and make specialized
+implementations consume that contract. Do not dispatch on backend names inside
+generic storage, graph execution or training-state code.
+
+Internal imports use the owning leaf module; package initializers expose APIs.
+Follow the [dependency rules](../package_structure.md#dependency-rules), including
+training's feature boundaries. Keep component folders organized by function,
+with implementations of the same mathematical family together; see the
+[modeling source map](../../tierweave/modeling/README.md).
+
+| Responsibility | Owner |
+| --- | --- |
+| Tensor-free immutable descriptors and observable metadata mappings | `core` |
+| Graph snapshots and per-execution binding mechanism | `core` |
+| Streams, completion, storage slots, allocation recipes, transfer mechanics | `runtime` |
+| Generic graph certification and inert execution descriptions | `compiler` |
+| Configuration schemas and declared capability metadata | `configuration` |
+| Model computation and kernel input/layout requirements | `modeling` |
+| Precision resolution and training admission | `training/policy`, `training/engine` |
+| Parameter/gradient/optimizer storage and publication epochs | `training/state` |
+| Optimizer mathematics and its structural plan | `training/optimizers` |
+| Module schema, parameter injection and backend completion adaptation | `training/adapters` |
+
+The source maps for [runtime](../../tierweave/runtime/README.md),
+[modeling](../../tierweave/modeling/README.md) and
+[training](../../tierweave/training/README.md) locate the implementation files.
+The architecture checks in `scripts/check_structure.py` enforce source
+dependencies; they do not prove correct ownership of arbitrary behavior.
+
+## Repeated execution
+
+Execution code has three phases: prepare a validated description, execute it
+with current inputs and bounded guards, and invalidate or rebuild it when its
+structural contract changes. This applies to all components and backends.
+
+Resolve module topology, parameter aliases, layout membership, communication
+routes, precision recipes, optimizer plans and transfer geometry before repeated
+execution. Cache hits must not repeat discovery, serialization, sorting or plan
+construction for unchanged metadata. A local invocation must not scan all model
+parameters, packs, process groups or graph nodes.
+
+## Cache contracts
+
+A cache documents five things: its owner, key, invalidation rule, memory bound,
+and retained references. Prepared descriptions contain names, dimensions,
+offsets, dtype objects, topology and immutable requirements. Invocation-specific
+autograd leaves, gradients, completion events and step tensors remain owned by
+their invocation or lease.
+
+`core.cache.VersionedDict` owns its metadata mapping and increments `revision`
+on public membership/reference changes. Copies and readonly snapshots share
+storage until a write. Mutating objects stored inside the mapping needs their
+own guard; the mapping revision does not certify tensor storage or numerical
+contents. Raw writes to private implementation fields are outside the contract.
+
+`TaskGraph` uses observed task-map and policy mutations to cache signatures and
+backend requirements. Immutable Task metadata is shared across executions.
+Binding a run creates fresh execution state without recreating every Task.
+Native backends receive this binding through TaskContext; direct calls to
+`graph.tasks[key].action(context)` retain a lazy compatibility wrapper.
+Graph copies preserve membership isolation through copy-on-write storage.
+
+Torch module structure needs a different guard: ordinary module dictionaries
+are externally mutable. Cache the known module/attribute locations and compare
+the relevant references or structural fields, rather than rediscovering the
+tree. Custom dynamic declaration providers retain validation unless they supply
+an explicit immutable contract. Disabling `strict` or tie handling alone is not
+a substitute for proving parameter coverage and alias equivalence.
+
+For storage, distinguish a static recipe from an allocation. A recipe can cache
+shape/dtype variants and offsets. A persistent arena/slot can also cache views
+under its lifetime/generation contract. A temporary device allocation must not
+be kept alive by a view cache. Lease storage membership can accelerate escaping
+alias checks, but must be invalidated when the lease's tensor mapping changes.
+Count persistent buffers in memory budgets. Cache geometry independently of
+storage, and require an explicit runtime owner and allocation/lifetime evidence
+before caching tensor views. Do not retain old step bindings, current inputs,
+gradients or graph-connected tensors past their invocation or lease.
+
+## Boundaries and guards
+
+Run full validation on construction, phase registration, configuration changes,
+new shape specializations, and explicit diagnostics. On repeated execution use
+the smallest reliable guard: immutable descriptor identity, observed revision,
+allocation generation, current tensor metadata, or numerical version.
+
+Do not replace an uncached traversal with an equally expensive fingerprint.
+Avoid per-parameter lookups that scan every pack or every bucket. Resolve each
+invocation's own members and process-group routes ahead of time. Missing caches
+must have bounded fallback work and must not silently reuse stale evidence.
+
+The following remain dynamic: input/output shape or dtype where not constrained
+by a certified lease, input in-place mutation, released/consumed state, numerical
+weight version, publication readers, async completion, collective plan agreement,
+and shared-memory epochs under their lock. Dynamic routing results cannot be
+reused from a previous microbatch. New RNG exemptions require an explicit
+randomness contract; absence of a Dropout module is insufficient evidence.
+`core.module_effects.declare_forward_rng` makes this contract explicit;
+`declare_composed_forward_rng` requires declarations from every child. The
+adapter guards declared scalar attributes and forward implementations. Unknown
+external kernels and custom modules keep RNG preservation; forward hooks also
+require preservation. Declaration-time evidence uses weak references to bind
+the owned implementations and composition dependencies. Changes before adapter
+construction make the declaration unknown; changes after admission require
+rebuilding the adapter. Hook and child-module order are part of the guard.
+This is an opt-in semantic promise, not module-name detection.
+
+Unknown custom modules, allocators, optimizers or backends keep the validated
+fallback. A fast path must not guess their semantics from a name or silently
+remove hooks, cleanup, collective ordering, or optimizer matrix boundaries.
+
+## Mathematics and external dependencies
+
+Preserve logical parameter identities, aliases, optimizer units, reduction
+semantics and declared completion when changing physical layouts or batching.
+In particular, concatenating independent Muon matrices changes their update
+rule; their mathematical boundaries must survive storage and transfer packing.
+Changes to fusion or arithmetic need their own numerical validation at the
+declared precision.
+
+Document optional libraries, supported interfaces and setup in the
+[component backend guide](../component_backends.md). Keep those libraries
+external to the repository and load them only on selected execution paths.
+Shared packages and metadata inspection must retain their documented import
+boundaries. Use an existing dependency environment for validation.
+
+## Validation
+
+Use warmed-call tests that fail if named-module discovery, plan construction,
+protocol parsing, sorting or serialization unexpectedly recurs. Test both a
+cache hit and invalidation, including direct metadata replacement where the API
+permits it. Verify outputs/gradients, alias preservation, exception restoration,
+retain/recompute, slot reuse and finite/publication fences as relevant.
+Do not weaken an existing mutation or error test to make a cache pass.
+
+Run the tests relevant to the changed behavior. For execution changes spanning
+layers, run the complete suite in an existing environment, and record any
+dependency or hardware skips. From the repository root:
+
+```sh
+python -B -m unittest discover -s tests
+python3 scripts/check_structure.py
+git diff --check
+```
+
+Documentation-only changes need link and structure checks; they do not require
+rerunning training tests. Static checks use the standard library and execute no
+project code. Runtime tests require the applicable existing dependencies; see
+the [validation guide](../validation.md).
+
+Timing microbenchmarks supplement these tests; they are not portable pass/fail
+thresholds. GPU performance must be measured on the target backend. CPU timing
+or fewer Python calls does not establish CUDA overlap or end-to-end throughput.
+Kernel fusion and reference backward replacements remain separate mathematical
+changes requiring their own numerical and backend validation.
+
+## Documentation maintenance
+
+Keep the root README focused on project scope, quick start and reading routes.
+Use package READMEs for file responsibilities and feature entry points. Put
+shared development rules here, detailed behavior in its owning feature document,
+and measured results in the validation record.
+
+When adding or moving a component, update its nearest source map and affected
+links. Prefer links to the authoritative explanation over copying the same
+contract into several READMEs. Label implemented behavior, optional backend
+requirements and future designs explicitly. A reader should be able to reach
+the relevant code and contract without reading every package document.

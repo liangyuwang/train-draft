@@ -17,7 +17,9 @@ from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from collections import OrderedDict
 import math
+from types import MappingProxyType
 from typing import Any, Iterator, Mapping, Sequence
 
 from .storage import ParameterRegion
@@ -64,6 +66,20 @@ class ParameterPack:
         object.__setattr__(self, "members", members)
         object.__setattr__(self, "shape", shape)
         object.__setattr__(self, "permutation", permutation)
+        keys = tuple(member.key for member in members)
+        stride, strides = 1, []
+        for dimension in reversed(shape):
+            strides.append(stride)
+            stride *= dimension
+        object.__setattr__(self, "_keys", keys)
+        object.__setattr__(self, "key_set", frozenset(keys))
+        object.__setattr__(self, "first_key", keys[0])
+        object.__setattr__(self, "strides", tuple(reversed(strides)))
+        object.__setattr__(self, "_numel", end)
+        object.__setattr__(self, "_signature", (
+            self.name, tuple((member.key, member.offset_elements, member.shape) for member in members),
+            shape, permutation, alignment,
+        ))
 
     @classmethod
     def from_shapes(cls, name: str, members: Sequence[tuple[str, Sequence[int]]],
@@ -79,16 +95,15 @@ class ParameterPack:
 
     @property
     def keys(self) -> tuple[str, ...]:
-        return tuple(member.key for member in self.members)
+        return self._keys
 
     @property
     def numel(self) -> int:
-        return math.prod(self.shape)
+        return self._numel
 
     @property
     def signature(self) -> tuple[Any, ...]:
-        return (self.name, tuple((member.key, member.offset_elements, member.shape) for member in self.members),
-                self.shape, self.permutation, self.alignment_bytes)
+        return self._signature
 
     def bind(self, names: Mapping[str, str], *, name: str | None = None) -> ParameterPack:
         return replace(self, name=self.name if name is None else name,
@@ -100,6 +115,53 @@ class ParameterPack:
              "numel": member.numel, "shape": list(member.shape)} for member in self.members],
             "shape": list(self.shape), "permutation": list(self.permutation),
             "alignment_bytes": self.alignment_bytes}
+
+
+class ParameterLayoutIndex:
+    """Store-scoped metadata index; local requests never scan unrelated packs.
+
+    The immutable declarations are retained, never tensor payloads. Replacing a
+    store's layout tuple requires a new index. Selection caching is bounded and
+    preserves the declaration order used by storage planning.
+    """
+
+    def __init__(self, layouts: Sequence[ParameterPack], *, cache_size: int = 256) -> None:
+        if type(cache_size) is not int or cache_size < 1:
+            raise ValueError("Layout selection cache size must be positive")
+        self.layouts = tuple(layouts)
+        names, keys, order = {}, {}, {}
+        for position, layout in enumerate(self.layouts):
+            if not isinstance(layout, ParameterPack):
+                raise TypeError("Layout indexes require ParameterPack entries")
+            if layout.name in names or any(key in keys for key in layout.keys):
+                raise ValueError("Layout indexes require unique names and disjoint members")
+            names[layout.name], order[layout.name] = layout, position
+            keys.update((key, layout) for key in layout.keys)
+        self.by_name = MappingProxyType(names)
+        self.by_key = MappingProxyType(keys)
+        self._order = order
+        self._cache_size = cache_size
+        self._selections: OrderedDict[tuple[str, ...], tuple[ParameterPack, ...]] = OrderedDict()
+
+    def __iter__(self):
+        return iter(self.layouts)
+
+    def complete(self, keys: Sequence[str]) -> tuple[ParameterPack, ...]:
+        keys = tuple(keys)
+        if not keys or not self.layouts:
+            return ()
+        result = self._selections.get(keys)
+        if result is not None:
+            return result
+        available = frozenset(keys)
+        candidates = {layout.name: layout for key in available
+                      if (layout := self.by_key.get(key)) is not None}
+        result = tuple(layout for name in sorted(candidates, key=self._order.__getitem__)
+                       if (layout := candidates[name]).key_set.issubset(available))
+        self._selections[keys] = result
+        if len(self._selections) > self._cache_size:
+            self._selections.popitem(last=False)
+        return result
 
 
 @dataclass(frozen=True)
@@ -269,12 +331,12 @@ def parameter_transfer_blocks(
     Persistent arenas retain their separately validated no-padding geometry.
     """
     widths = {"float16": 2, "bfloat16": 2, "float32": 4, "float64": 8}
-    selected = tuple(layout for layout in layouts if set(layout.keys).issubset(parameters))
+    selected = tuple(layout for layout in layouts if layout.key_set.issubset(parameters))
     members = {key: layout for layout in selected for key in layout.keys}
     if len(members) != sum(len(layout.keys) for layout in selected):
         raise ValueError("Transfer parameter layouts cannot overlap")
     for layout in selected:
-        dtype = parameters[layout.keys[0]][1]
+        dtype = parameters[layout.first_key][1]
         if any(parameters[member.key] != (member.numel, dtype) for member in layout.members):
             raise ValueError("Transfer parameter layouts require matching member sizes and one dtype")
     blocks, offsets = [], {}
@@ -282,7 +344,7 @@ def parameter_transfer_blocks(
         if type(numel) is not int or numel < 0 or dtype not in widths:
             raise ValueError("Transfer parameters require nonnegative element counts and floating dtypes")
         layout = members.get(key)
-        if layout is not None and key != layout.keys[0]:
+        if layout is not None and key != layout.first_key:
             continue
         offset = offsets.get(dtype, 0)
         if layout is not None:
@@ -297,6 +359,6 @@ def parameter_transfer_blocks(
     return tuple(blocks)
 
 
-__all__ = ("DirectParameterLayout", "ParameterPack", "ParameterLayoutContract",
+__all__ = ("DirectParameterLayout", "ParameterPack", "ParameterLayoutIndex", "ParameterLayoutContract",
            "declare_parameter_layout", "get_parameter_layout_contract", "validate_parameter_layout_contract",
            "get_parameter_view", "bind_parameter_views", "parameter_transfer_blocks")
