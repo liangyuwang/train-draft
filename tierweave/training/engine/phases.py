@@ -42,6 +42,12 @@ class _Phase:
 class _PhaseOperations:
     """Private methods sharing TrainingEngine ownership and lifecycle."""
 
+    def _validate_parameter_replication(self, calls: Sequence[Invocation]) -> None:
+        for call in calls:
+            validate = getattr(call.block, "validate_parameter_replication", None)
+            if callable(validate):
+                validate(self._parameter_replica_specs, self.store.rank)
+
     def _validate_parameter_layouts(self, calls: Sequence[Invocation]) -> None:
         cache = getattr(self, "_layout_admissions", None)
         if cache is None:
@@ -62,7 +68,7 @@ class _PhaseOperations:
         signatures = getattr(self, "_storage_admission", None)
         if signatures is None:
             signatures = self._storage_admission = StorageSignatures()
-        return signatures.read(self.store.entries)
+        return signatures.read(self.store.entries, optimizer_plan=getattr(self, "optimizer_plan", None))
 
     def _current_setup_signature(self) -> tuple[Any, ...]:
         if not isinstance(self.behavior, StepBehavior):
@@ -82,6 +88,7 @@ class _PhaseOperations:
                 self._mesh, getattr(groups, "rank", None),
                 id(self.store), id(self.communicator), id(self.executor),
                 getattr(self.store, "layout_plan", None),
+                getattr(self, "optimizer_plan", None), getattr(self.store, "optimizer_plan", None),
                 getattr(self.store, "parameter_layouts", ()),
                 getattr(getattr(self.store, "weights", None), "parameter_layouts", ()))
 
@@ -116,8 +123,10 @@ class _PhaseOperations:
             raise ValueError("A phase must reference exactly the existing store keys")
         calls = resolve_invocation_precision(
             calls, {key: entry.spec for key, entry in self.store.entries.items()}, rank=self.store.rank,
+            optimizer_shards=self._optimizer_shards,
         )
         self._validate_parameter_layouts(calls)
+        self._validate_parameter_replication(calls)
         selected_config = self.config if config is None else config
         if not isinstance(selected_config, EngineConfig):
             raise TypeError("config must be an EngineConfig")
@@ -205,6 +214,7 @@ class _PhaseOperations:
             key: (entry.backing.numel(), entry.spec.dtype, entry.spec.residency.value,
                   tuple(entry.optimizer_state)) for key, entry in self.store.entries.items()
         }
+        managed = () if self.optimizer_plan is None else tuple(self.optimizer_plan.tasks_by_key)
         result = buffer_slot_layouts(
             parameters, self.buckets, self.store.rank, selected.config.prefetch_depth,
             selected.config.optimizer_window, tuple(call.block.parameter_keys for call in selected.invocations),
@@ -212,8 +222,10 @@ class _PhaseOperations:
             gradient_residencies={key: entry.spec.gradient_residency for key, entry in self.store.entries.items()},
             grad_transfer_window=selected.config.grad_transfer_window,
             optimizer_plans={key: get_optimizer(entry.spec.optimizer).plan(tuple(entry.backing.shape), entry.spec.optimizer)
-                             for key, entry in self.store.entries.items()},
+                             for key, entry in self.store.entries.items() if key not in managed},
             parameter_layouts=getattr(self.store, "parameter_layouts", ()),
+            optimizer_task_keys=managed,
+            optimizer_task_plan=self.optimizer_plan,
         )
         cache[phase] = (selected, result)
         return result

@@ -19,6 +19,8 @@ from ..adapters.contracts import BlockPlan
 from ...core.pipeline_layout import PipelineLayout
 from ...compiler.validation import deterministic_topological_order as _topological
 from .validation import validate_optimizer_ownership
+from .optimizer_tasks import collective_call, collective_schedule, collective_token
+from ..optimizers.distributed import DistributedOptimizerPlan
 
 
 def _integer(value: int, name: str, *, positive: bool = False) -> None:
@@ -111,6 +113,8 @@ def plan_joint_communication(
     buckets: Sequence[BucketLayout] | None = None,
     block_plans: Mapping[int, Sequence[BlockPlan]] | None = None,
     block_stages: Mapping[int, Mapping[str, int]] | None = None,
+    optimizer_plan: DistributedOptimizerPlan | None = None,
+    optimizer_window: int = 2,
 ) -> JointCommunicationPlan:
     """Interleave stage-ready reductions with the PP drain without a global barrier.
 
@@ -357,19 +361,36 @@ def plan_joint_communication(
         dependencies["statistics"] = reduction_nodes
         priority["statistics"] = (3, 0)
         update_nodes["statistics"] = "statistics"
+    task_schedule = collective_schedule(optimizer_plan, optimizer_window)
+    previous_task = None
+    for position, (microgroup, phase) in enumerate(task_schedule):
+        if groups.get(microgroup.group.name) != microgroup.group:
+            raise ValueError("Optimizer microgroup is not in the declared communication topology")
+        token = collective_token(microgroup, phase)
+        deps = list(ready_nodes.values()) if phase == "gather" else [collective_token(microgroup, "gather")]
+        if statistics:
+            deps.append("statistics")
+        if previous_task is not None:
+            deps.append(previous_task)
+        dependencies[token] = tuple(dict.fromkeys(deps))
+        priority[token] = (3, position + 1)
+        update_nodes[token] = token
+        previous_task = token
     for index, bucket in enumerate(buckets):
         key = bucket.id
         publication = f"publish/{key}"
         deps = [ready_nodes[key]]
         if statistics:
             deps.append("statistics")
+        if previous_task is not None:
+            deps.append(previous_task)
         if virtual_chunks > 1:
             deps.extend(last_backward(rank, stage) for rank in groups[bucket.group].ranks
                         for stage in layout.stages_for_rank(rank))
         if previous_publication is not None:
             deps.append(previous_publication)
         dependencies[publication] = tuple(deps)
-        priority[publication] = (3, index + 1)
+        priority[publication] = (3, len(task_schedule) + index + 1)
         update_nodes[publication] = publication
         previous_publication = publication
     dependencies["commit"] = tuple(dict.fromkeys(
@@ -421,6 +442,10 @@ def plan_joint_communication(
                     (bucket.numel,), bucket.grad_storage_dtype, domain=domain,
                     communication_queue=owners.name if domain == "device" else None,
                 ))
+    for microgroup, phase in task_schedule:
+        for rank in microgroup.group.ranks:
+            manifests[rank].append(collective_call(
+                microgroup, phase, rank, update_orders[collective_token(microgroup, phase)]))
     for calls in manifests.values():
         if statistics:
             domain = "cpu" if host_statistics else "device"

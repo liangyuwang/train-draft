@@ -73,6 +73,7 @@ def compile_training_step(request: StepCompileRequest) -> CompiledStep:
     loss_scale = request.loss_scale
     capture_external_stream = request.capture_external_stream
     dynamic_step = request.dynamic_step
+    update_parameters = request.update_parameters
     version = 0 if request.dynamic_step else request.version
     prefix = "step" if dynamic_step else f"step{version}"
     lowerer = FunctionalStageLowerer(
@@ -126,6 +127,9 @@ def compile_training_step(request: StepCompileRequest) -> CompiledStep:
             clipping=request.config.max_grad_norm is not None,
             buckets=request.layout_plan.buckets if request.layout_plan is not None else None,
             block_plans=request.block_plans,
+            optimizer_plan=(getattr(request.layout_plan, "optimizer_plan", None)
+                            if request.update_parameters else None),
+            optimizer_window=request.config.optimizer_window,
         )
         graph = TaskGraph(scheduling=request.scheduling,
                           communication_concurrency=request.communication_concurrency)
@@ -192,6 +196,8 @@ def compile_training_step(request: StepCompileRequest) -> CompiledStep:
         expected_version = (require_step_bindings(ctx).version if dynamic_step else version) + 1
         if any(entry.version != expected_version for entry in store.entries.values()):
             raise RuntimeError("Step ended before every local parameter publication committed")
+        if getattr(store, "optimizer_plan", None) is not None:
+            store.finish_optimizer_tasks(expected_version, updated=update_parameters)
         return sum(float(ctx.get(source).item()) for source in lowerer.loss_copies)
 
     result_id = f"{prefix}/result"

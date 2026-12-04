@@ -6,6 +6,7 @@ Start at [base.py](base.py) when implementing an optimizer.
 | File | Responsibility |
 | --- | --- |
 | [contracts.py](contracts.py) | State tensors, numerical phases and versioned optimizer plans |
+| [distributed.py](distributed.py) | Complete optimizer tasks, TP regions, hosts and prepared transport offsets |
 | [base.py](base.py) | Common optimizer lifecycle and execution interface |
 | [config.py](config.py) | Validated algorithm configuration |
 | [registry.py](registry.py) | Algorithm registration and lookup |
@@ -16,6 +17,12 @@ Start at [base.py](base.py) when implementing an optimizer.
 Public entries include `Optimizer`, `OptimizerConfig`, `get_optimizer` and
 `register_optimizer`. Optimizers consume complete registered optimization units;
 placement and bucket packing do not change those units.
+
+TP execution uses the same local algorithm interface. The task planner and
+state owner reconstruct inputs and keep full states at a static host; see
+[TP task execution](../../../docs/optimizers.md#tp-task-execution). State shapes
+are independently declared. Legacy local packed arenas retain same-shape state;
+the task store supports factored and scalar states.
 
 Numerical execution may consume the current `core.StepContext` for periodic
 behavior within its declared state and payload contract. The explicit `step`

@@ -19,14 +19,16 @@ from ..optimizers import OptimizerConfig
 
 @dataclass(frozen=True)
 class ParameterSpec:
-    """One complete registered parameter with this rank's optimizer owner.
+    """One registered local parameter with this rank's master-weight owner.
 
     A block may register multiple parameters with different owners. Ownership
-    and offload move whole units; they do not split a matrix across ranks.
+    and offload move whole local tensors. Explicit distributed optimizer task
+    plans may map these tensors to shards of a larger logical matrix and assign
+    its complete state to a separate compute host.
     A planned optimizer subgroup resolves this owner locally; the global layout
     retains every state replica and its canonical norm owner. The adapter is
-    responsible for registering the intended complete Muon
-    matrix or batch of matrices rather than an unreported external slice.
+    responsible for declaring those slices; an unreported local TP slice is
+    never inferred to be a complete Muon matrix.
     """
 
     key: str

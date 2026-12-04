@@ -18,6 +18,7 @@ from ...core.graph import Lane, Task, TaskContext, TaskGraph
 from ..state.layout import BucketLayout, ParameterRegion
 from ..state.store import ParameterStore
 from .bindings import require_step_bindings
+from .optimizer_tasks import collective_schedule, collective_token, lower_optimizer_tasks
 from ..optimizers.norms import accepted_coefficient, finite_statistics, merge_statistics, squared_norm_statistics
 from ..optimizers import get_optimizer
 
@@ -175,6 +176,12 @@ class UpdateGraphBuilder:
         if len(set(members)) != len(members) or set(members) != set(self.keys):
             raise ValueError("Each parameter must occur in exactly one local bucket")
         layout = getattr(store, "layout_plan", None)
+        planned_tasks = getattr(layout, "optimizer_plan", None)
+        self.optimizer_plan = planned_tasks if update_parameters else None
+        self.managed_keys = frozenset(() if planned_tasks is None else planned_tasks.tasks_by_key)
+        if self.optimizer_plan is not None and communicator is None:
+            raise ValueError("Distributed optimizer tasks require a communicator")
+        task_schedule = collective_schedule(self.optimizer_plan, self.settings.optimizer_window)
         self.host_statistics = any(bucket.gradient_residency == "cpu" for bucket in (
             layout.buckets if layout is not None else self.buckets))
         self.bucket_order = layout.bucket_ids if layout is not None else self.parameter_order
@@ -196,6 +203,8 @@ class UpdateGraphBuilder:
                         if bucket.id in self.owner_groups and self.local_owners[bucket.id] == store.rank)
         if self.settings.check_finite or self.settings.max_grad_norm is not None:
             required.append("statistics")
+        required.extend(collective_token(group, phase) for group, phase in task_schedule
+                        if store.rank in group.group.ranks)
         if communication_orders is None:
             # Use the global layout even on ranks that own no replica. A fixed
             # bucket-sized interval keeps the statistics order world-consistent.
@@ -206,7 +215,9 @@ class UpdateGraphBuilder:
                 **{f"reduce/{bucket.id}": index[bucket.id] for bucket in self.buckets},
                 **{f"owner_sync/{bucket.id}": len(index) + index[bucket.id]
                    for bucket in self.buckets if bucket.id in self.owner_groups},
-                **{f"publish/{bucket.id}": statistics_order + 1 + index[bucket.id]
+                **{collective_token(group, phase): statistics_order + 1 + position
+                   for position, (group, phase) in enumerate(task_schedule)},
+                **{f"publish/{bucket.id}": statistics_order + 1 + len(task_schedule) + index[bucket.id]
                    for bucket in self.buckets},
                 "statistics": statistics_order,
             }
@@ -455,6 +466,17 @@ class UpdateGraphBuilder:
                  *(task for readers in releases.values() for task in readers), *commit_dependencies))
 
         commits: list[str] = []
+        task_applied = {}
+        if self.optimizer_plan is not None:
+            task_applied, task_cleanup, task_calls = lower_optimizer_tasks(
+                self.optimizer_plan, store=self.store, communicator=self.communicator,
+                add=add, orders=self.orders, window=self.settings.optimizer_window,
+                begin_id=begin_id, reductions=reductions, acceptance_id=acceptance_id,
+                reader_releases=releases, commit_dependencies=commit_dependencies,
+                optimizer_dependencies=optimizer_dependencies, version=self._version,
+            )
+            cleanup.extend(task_cleanup)
+            manifest.extend(task_calls)
         previous_device_publication: str | None = None
         for position, bucket in enumerate(self.buckets):
             key = bucket.id
@@ -473,6 +495,9 @@ class UpdateGraphBuilder:
             update_deps: tuple[str, ...] = slot_deps
             component_update = (bucket.master_weight_residency == "device"
                                 or bucket.optimizer_state_residency == "device")
+            managed = bool(self.managed_keys.intersection(bucket.keys))
+            if managed and not self.managed_keys.issuperset(bucket.keys):
+                raise ValueError("Distributed optimizer parameters require independent buckets")
             if not self.update_parameters:
                 # A globally selected no-update phase keeps collective ordering
                 # and ordinary publication, but never enters optimizer math.
@@ -483,6 +508,11 @@ class UpdateGraphBuilder:
                         (*slot_deps, reductions[key], *bucket_releases, *commit_dependencies,
                          *optimizer_dependencies, *((acceptance_id,) if acceptance_id is not None else ())))
                     update_deps = (prepared,)
+                elif acceptance_id is not None:
+                    update_deps = (*slot_deps, acceptance_id)
+            elif managed:
+                if owner == self.store.rank:
+                    update_deps = (*slot_deps, *(task_applied[member] for member in bucket.keys))
                 elif acceptance_id is not None:
                     update_deps = (*slot_deps, acceptance_id)
             elif component_update:
@@ -509,7 +539,7 @@ class UpdateGraphBuilder:
                 elif acceptance_id is not None:
                     update_deps = (*slot_deps, acceptance_id)
             if bucket.gradient_residency == "cpu":
-                if self.update_parameters and not component_update and owner == self.store.rank:
+                if self.update_parameters and not managed and not component_update and owner == self.store.rank:
                     prepare_deps = (*slot_deps, reductions[key],
                                     *((acceptance_id,) if acceptance_id is not None else ()))
 
@@ -540,7 +570,7 @@ class UpdateGraphBuilder:
                         lambda ctx, src=source: self.store.apply_cpu_update(ctx.get(src)),
                         (source, *retire_deps, *bucket_releases, *commit_dependencies))
                     update_deps = (applied,)
-                elif self.update_parameters and not component_update and acceptance_id is not None:
+                elif self.update_parameters and not managed and not component_update and acceptance_id is not None:
                     update_deps = (*slot_deps, acceptance_id)
 
                 def publish_cpu(ctx: TaskContext, key: str = key,
@@ -574,7 +604,7 @@ class UpdateGraphBuilder:
                 commits.append(add(f"publish/{key}/commit", Lane.CPU,
                     lambda ctx, key=key: self.store.commit_cpu_publication(key, self._version(ctx) + 1), publication_deps))
                 continue
-            if self.update_parameters and not component_update and owner == self.store.rank:
+            if self.update_parameters and not managed and not component_update and owner == self.store.rank:
                 staged = add(f"optimizer/{key}/stage", Lane.CPU,
                              lambda ctx, key=key: self.store.stage_optimizer_bucket(key), slot_deps)
                 loaded = add(f"optimizer/{key}/load", Lane.H2D,
@@ -608,7 +638,7 @@ class UpdateGraphBuilder:
                 applied = add(f"optimizer/{key}/apply", Lane.CPU,
                               lambda ctx, source=copied: self.store.apply_bucket_update(ctx.get(source)), apply_deps)
                 update_deps = (applied,)
-            elif self.update_parameters and not component_update and acceptance_id is not None:
+            elif self.update_parameters and not managed and not component_update and acceptance_id is not None:
                 update_deps = (*slot_deps, acceptance_id)
 
             publication_deps = (*update_deps, *bucket_releases, *commit_dependencies)

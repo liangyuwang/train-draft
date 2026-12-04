@@ -13,8 +13,10 @@ hidden = hidden + dropout(mlp(mlp_norm(hidden)))
 The model maps integer token IDs `[batch, sequence]` to logits
 `[batch, sequence, vocab_size]`. Loss and label shifting belong to the caller.
 Positions start at zero; default inputs are full, unpadded sequences. Alternative
-EP/CP components are available below; the default GPT has no distributed layout
-policy. No cache, packed sequence mask, weight tying, TP/SP implementation,
+TP/SP, EP and CP components are selected through the same factories below;
+the default GPT has no distributed layout policy. Callers supply local inputs,
+global positions and groups; see [module parallelism](module_parallelism.md).
+No cache, packed sequence mask, weight tying,
 inference engine or RL system is introduced here.
 
 ## Construct and replace components
@@ -216,11 +218,27 @@ python -m examples.compose_gpt
 ## Existing training engine
 
 `tierweave.training.adapters.gpt_invocations(model)` reads the model's explicit
-`execution_blocks()` declaration: ordered `(submodule_path, module)` pairs whose
-sequential execution must reproduce its forward. The default GPT declares
+`execution_blocks()` declaration: ordered `(submodule_path, module)` pairs or
+`ExecutionPart(id, module, parameter_paths)` records whose sequential execution
+must reproduce its forward. The default GPT declares
 embedding, each transformer block and head, preserving the original invocation
 IDs and complete parameter paths, such as `blocks.0.attention.qkv.weight`.
 Replacing attention does not create another scheduling boundary.
+
+To split the default residual block into attention and FFN invocations, use
+`model_factory=partial(build_sequential_gpt, split_blocks=True)` with the same
+`build_gpt` entry point. Each block's `execution_parts()` explicitly declares
+its two residual computations; custom blocks supply their own declarations.
+An `ExecutionPart` registers the actual component submodules in an execution
+view and maps its local parameter names to original model paths. The adapter
+checks identities, aliases and coverage; the usual functional/RNG/schema guards
+apply to the view. Parameter names and `state_dict()` remain unchanged, including
+`attention_norm`, `attention`, `mlp_norm` and `mlp`. Parameter-free, buffer-free
+modules such as residual dropout may be shared between parts; trainable ties
+across invocations remain unsupported. Declaring a part is an explicit claim
+that it reproduces that section of forward; it does not trace arbitrary Python
+or infer boundaries from communication markers. This lets attention and FFN
+bind different TP/EP groups without a parallel-specific model class.
 
 Without this declaration, the adapter wraps the **whole model** as one
 `FunctionalBlock` named `model`, retaining its original parameter keys. This
@@ -282,7 +300,7 @@ units: TP-sharded optimization, including Muon's full-matrix semantics, is not
 established by injecting an Attention implementation. This refactor adds no
 custom parallel kernels, HC, Engram, YOCO, inference engine or automatic sparse loading.
 Executable EP/CP modules and their training adapter are now available through
-[module parallelism](module_parallelism.md); TP/SP remains deferred. CP Attention
+[module parallelism](module_parallelism.md), alongside attention-only TP with default SP. CP Attention
 expects caller-supplied sequence shards, including a consistent global position
 policy in the surrounding model.
 

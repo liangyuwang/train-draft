@@ -7,20 +7,24 @@ import math
 
 from ...core.communication import GroupSpec
 from ...core.parameter_layout import ParameterPack
+from ..optimizers import OptimizerConfig
+from ..optimizers.distributed import OptimizerParameterShard
 from ..state.layout import BucketHierarchy, BucketLayout, BucketLayoutPlan, OptimizerShardLayout, ParameterLayoutSpec, ParameterRegion, PersistentBufferSpec, validate_parameter_layouts
 from ..state.ownership import OptimizerOwnership
 from ...core.topology import MemoryDomain, ResourceTopology
 from .profiles import InfeasiblePlacementError
+from .optimizer_tasks import prepare_optimizer_parameters, plan_optimizer_tasks
 
 
 _DTYPE_WIDTH = {"bfloat16": 2, "float16": 2, "float32": 4}
-_PlacementDomain = tuple[int, str, str, str, str, str, str, str]
+_PlacementDomain = tuple[int, str, str, str, str, str, str, str, str]
 _BucketCandidate = tuple[_PlacementDomain, tuple[ParameterLayoutSpec, ...], int | None]
 
 
 def _placement_domain(item: ParameterLayoutSpec | BucketLayout) -> _PlacementDomain:
     return (item.stage, item.group, item.dtype, item.residency, item.gradient_residency,
-            item.master_weight_residency, item.optimizer_state_residency, item.grad_storage_dtype)
+            item.master_weight_residency, item.optimizer_state_residency, item.grad_storage_dtype,
+            item.optimizer_unit or "")
 
 
 def _integer(value: int, name: str, *, positive: bool = False) -> None:
@@ -343,6 +347,9 @@ def plan_bucket_layout(
     topology: ResourceTopology | None = None,
     optimizer_shard_groups: Mapping[str, Sequence[GroupSpec]] | None = None,
     parameter_layouts: Sequence[ParameterPack] = (),
+    optimizer_parameter_shards: Sequence[OptimizerParameterShard] = (),
+    optimizer_configs: Mapping[str, OptimizerConfig] | None = None,
+    optimizer_group_bytes: int = 64 << 20,
 ) -> BucketLayoutPlan:
     """Pack compatible whole parameters, assign whole buckets, then lay out arenas.
 
@@ -391,6 +398,13 @@ def plan_bucket_layout(
     order. Bucket boundaries and owners may split the group; the containing
     backing, gradient and resident arenas preserve its contiguous layout.
     Alignment must fit the realized offsets; this planner adds no padding.
+
+    optimizer_configs explicitly selects complete logical TP units. Bindings
+    identify their original global coordinates and rank-local store keys;
+    selected shards retain local masters but carry no local optimizer states.
+    After DP owners are assigned, the optimizer plan places full states on
+    legal hosts and batches FP32 gradient/direction transport. No optimizer
+    algorithm is selected from its name or a parameter's tensor rank.
     """
     _integer(bucket_target_bytes, "bucket_target_bytes", positive=True)
     if balance_by not in {"state_bytes", "compute_seconds"}:
@@ -404,6 +418,8 @@ def plan_bucket_layout(
         raise ValueError("Provide nonempty ParameterLayoutSpec entries")
     if any(not isinstance(item, GroupSpec) for item in groups):
         raise TypeError("groups must contain GroupSpec values")
+    parameters, optimizer_parameter_shards = prepare_optimizer_parameters(
+        parameters, groups, optimizer_parameter_shards, optimizer_configs)
     by_key = {item.key: item for item in parameters}
     by_group = {item.name: item for item in groups}
     if len(by_key) != len(parameters) or len(by_group) != len(groups):
@@ -541,10 +557,19 @@ def plan_bucket_layout(
     buckets = tuple(BucketLayout(
         f"bucket{index}", tuple(item.key for item in items), domain[1], domain[0], owners[index],
         domain[2], domain[3], sum(item.numel for item in items), _regions(items),
-        domain[4], domain[5], domain[6], domain[7], bindings[index],
+        domain[4], domain[5], domain[6], domain[7], bindings[index], domain[8] or None,
     ) for index, (domain, items, _) in enumerate(candidates))
 
     shards, buffers, hierarchies = _plan_storage(buckets, domains, used_groups, by_key, topology, cpu_ranks)
+    optimizer_plan = plan_optimizer_tasks(parameters, buckets, groups, optimizer_parameter_shards, optimizer_configs,
+        state_bytes_by_rank=state_bytes, state_memory_limits=limits, buffers=buffers, topology=topology,
+        rank_stages=stages_by_rank, group_bytes=optimizer_group_bytes)
+    if optimizer_plan is not None:
+        state_bytes = {rank: size + optimizer_plan.state_bytes_by_rank.get(rank, 0)
+                       for rank, size in state_bytes.items()}
+        # No measured whole-unit duration is inferred from local shard timings.
+        seconds = {rank: (None if rank in optimizer_plan.tasks_by_host else value)
+                   for rank, value in seconds.items()}
     return BucketLayoutPlan(
         tuple(by_key[key] for bucket in buckets for key in bucket.keys),
         tuple(used_groups[name] for name in sorted(used_groups)), buckets, shards, buffers,
@@ -552,6 +577,7 @@ def plan_bucket_layout(
         rank_stages=({rank: stages_by_rank[rank] for rank in ranks}
                      if any(len(stages_by_rank[rank]) > 1 for rank in ranks) else {}),
         parameter_layouts=parameter_layouts,
+        optimizer_plan=optimizer_plan,
     )
 
 

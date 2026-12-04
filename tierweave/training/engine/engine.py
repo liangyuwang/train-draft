@@ -14,7 +14,7 @@ from types import MappingProxyType
 from typing import Any, Callable, Mapping, Sequence
 from ..adapters.contracts import BlockPlan, Invocation
 from ...core.fused import SchedulingPolicy
-from ...core.communication import CommunicationCall, ParallelLayout, as_parallel_topology
+from ...core.communication import CommunicationCall, GroupSpec, ParallelLayout, as_parallel_topology
 from ...core.pipeline_layout import PipelineLayout
 from ...core.step_context import Scalar
 from ...runtime.distributed import Communicator
@@ -99,8 +99,12 @@ class TrainingEngine(_PhaseOperations, _PlanOperations, _CommunicationOperations
         if referenced != set(store.entries):
             raise ValueError("Store keys must exactly match the invocations' unique parameter keys")
         self.store = store
+        self.optimizer_plan = getattr(getattr(store, "layout_plan", None), "optimizer_plan", None)
+        self._optimizer_shards = ({} if self.optimizer_plan is None else
+                                 self.optimizer_plan.parameter_shards_by_rank.get(store.rank, {}))
         self.invocations = resolve_invocation_precision(
             invocations, {key: entry.spec for key, entry in store.entries.items()}, rank=store.rank,
+            optimizer_shards=self._optimizer_shards,
         )
         self._validate_parameter_layouts(self.invocations)
         self._local_block_plans = tuple(call.plan for call in self.invocations)
@@ -227,22 +231,36 @@ class TrainingEngine(_PhaseOperations, _PlanOperations, _CommunicationOperations
         self.buckets = describe_local_buckets(store, self.keys, self.parameter_groups)
         self.bucket_order = (self.layout_plan.bucket_ids if self.layout_plan is not None
                              else self.parameter_order)
+        parameter_replica_specs = {}
         for key in self.keys:
             spec = store.entries[key].spec
             if communicator is None:
                 if spec.owner_rank != store.rank:
                     raise ValueError("Remote optimizer owners require a communicator")
+                group = GroupSpec(f"local-replica/{store.rank}", "replica", (store.rank,))
             else:
                 if key not in self.parameter_groups:
                     raise ValueError(f"Missing reduction/publication group for {key}")
                 group, _ = communicator.groups.resolve(self.parameter_groups[key])
                 if spec.owner_rank not in group.ranks or store.rank not in group.ranks:
                     raise ValueError("Owner and replica must both belong to the parameter group")
-            if spec.owner_rank == store.rank:
+            parameter_replica_specs[key] = group
+            managed = self.optimizer_plan is not None and key in self.optimizer_plan.tasks_by_key
+            if spec.owner_rank == store.rank and not managed:
                 plan = get_optimizer(spec.optimizer).plan(tuple(store.entries[key].backing.shape), spec.optimizer)
                 plan.validate_execution(store.device.type, cpu_offload=(spec.gradient_residency == "cpu"
                     and getattr(spec, "master_weight_residency", "cpu") == "cpu"
                     and getattr(spec, "optimizer_state_residency", "cpu") == "cpu"))
+        if self.optimizer_plan is not None:
+            if communicator is None:
+                raise ValueError("Distributed optimizer tasks require a communicator")
+            for group in self.optimizer_plan.groups:
+                if store.rank in group.ranks and communicator.groups.resolve(group.name)[0] != group:
+                    raise ValueError("Distributed optimizer communication group differs from its plan")
+            for task in self.optimizer_plan.tasks_by_host.get(store.rank, ()):
+                task.math_plan.validate_execution(store.device.type)
+        self._parameter_replica_specs = MappingProxyType(parameter_replica_specs)
+        self._validate_parameter_replication(self.invocations)
         versions = {entry.version for entry in store.entries.values()}
         if len(versions) != 1:
             raise ValueError("All local parameters must start at the same committed version")

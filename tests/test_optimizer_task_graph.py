@@ -1,0 +1,176 @@
+"""Certify complete optimizer transport with bounded lookahead and publication."""
+from types import SimpleNamespace
+import unittest
+
+from tierweave.compiler import describe_rank_graph, validate_joint_graphs
+from tierweave.core import GroupRegistry, GroupSpec, Lane, ParallelTopology, SchedulingPolicy, Task, TaskGraph
+from tierweave.core.parameter_sharding import ParameterShard
+from tierweave.training import EngineConfig, OptimizerConfig, ParameterSpec, PipelineGraphBuilder, StageCallbacks
+from tierweave.training.compilation.joint import plan_joint_communication
+from tierweave.training.compilation.optimizer_tasks import collective_schedule, collective_token
+from tierweave.training.compilation.updates import UpdateGraphBuilder
+from tierweave.training.optimizers.distributed import OptimizerParameterShard
+from tierweave.training.planning import plan_bucket_layout
+from tierweave.training.state.layout import ParameterLayoutSpec
+
+
+def fixture(*, multiple_groups=False, group_bytes=1):
+    world = GroupSpec("world", "world", (0, 1, 2, 3))
+    tps = (GroupSpec("tp/0", "tp", (0, 1)), GroupSpec("tp/1", "tp", (2, 3)))
+    dps = (GroupSpec("dp/0", "replica", (0, 2)), GroupSpec("dp/1", "replica", (1, 3)))
+    config = OptimizerConfig()
+    parameters, declarations = [], []
+    pairs = ((0, 3), (0, 1), (2, 3), (0, 3)) if multiple_groups else ((0, 3),) * 4
+    for index, owners in enumerate(pairs):
+        unit = f"matrix/{index}"
+        for shard_index, dp in enumerate(dps):
+            key = f"{unit}/part/{shard_index}"
+            shard = ParameterShard("weight", (8, 4), 0, ((4 * shard_index, 4 * shard_index + 4),))
+            parameters.append(ParameterLayoutSpec(key, shard.local_shape, 0, dp.name, owner_rank=owners[shard_index]))
+            for rank in dp.ranks:
+                declarations.append(OptimizerParameterShard(unit, key, rank, tps[rank // 2], shard))
+    layout = plan_bucket_layout(parameters, (*tps, *dps, world), rank_stages=dict.fromkeys(range(4), 0),
+        bucket_target_bytes=1 << 20, optimizer_parameter_shards=declarations,
+        optimizer_configs={item.logical_key: config for item in declarations}, optimizer_group_bytes=group_bytes)
+    registered = {group.name: group for group in (*tps, *dps, *layout.optimizer_groups)}
+    topology = ParallelTopology(GroupRegistry(4, tuple(registered.values())))
+    return layout, topology
+
+
+def ancestors(graph, key, *, effective=True):
+    dependencies = (graph.effective_dependencies() if effective else
+                    {name: task.dependencies for name, task in graph.tasks.items()})
+    result, pending = set(), list(dependencies[key])
+    while pending:
+        node = pending.pop()
+        if node not in result:
+            result.add(node)
+            pending.extend(dependencies[node])
+    return result
+
+
+def rank_graph(layout, topology, rank, *, window, concurrent, orders=None, scheduling=True):
+    groups = {group.name: group for group in topology.groups()}
+    local = tuple(bucket for bucket in layout.buckets if rank in groups[bucket.group].ranks)
+    parameters = {item.key: item for item in layout.parameters}
+    config = layout.optimizer_plan.tasks[0].optimizer
+    entries = {key: SimpleNamespace(spec=ParameterSpec(key, owner_rank=bucket.owner_for(rank), optimizer=config),
+                                   backing=SimpleNamespace(shape=parameters[key].shape), optimizer_state={})
+               for bucket in local for key in bucket.keys}
+    store = SimpleNamespace(rank=rank, device=SimpleNamespace(type="cpu"), entries=entries,
+                            buckets={bucket.id: bucket for bucket in local}, layout_plan=layout)
+    communicator = SimpleNamespace(groups=SimpleNamespace(resolve=lambda name: (groups[name], None)))
+    graph = TaskGraph(communication_concurrency=concurrent,
+                      scheduling=SchedulingPolicy(max_in_flight=4) if scheduling else None)
+    graph.add(Task("begin", Lane.CPU, lambda _: None))
+    graph.add(Task("backward", Lane.COMPUTE, lambda _: None, ("begin",)))
+    graph.add(Task("readers_released", Lane.CPU, lambda _: None, ("backward",)))
+    graph.add(Task("old_version_drained", Lane.CPU, lambda _: None, ("readers_released",)))
+    builder = UpdateGraphBuilder(store, tuple(entries), layout.parameter_order,
+        EngineConfig(optimizer_window=window), communicator,
+        {key: parameters[key].group for key in entries}, 0, communication_orders=orders)
+    updates = builder.build(graph, begin_id="begin", last_backward=dict.fromkeys(entries, "backward"),
+        reader_releases=dict.fromkeys(entries, ("readers_released",)),
+        commit_dependencies=("old_version_drained",), optimizer_dependencies=("readers_released",))
+    graph.validate()
+    return graph, updates
+
+
+class OptimizerTaskGraphTests(unittest.TestCase):
+    def test_many_units_share_exactly_two_all_to_all_calls_per_microgroup(self):
+        layout, topology = fixture(group_bytes=1 << 20)
+        self.assertEqual(len(layout.optimizer_plan.tasks), 4)
+        self.assertEqual(len(layout.optimizer_plan.microgroups), 1)
+        descriptions, manifests = {}, {}
+        for rank in range(4):
+            graph, updates = rank_graph(layout, topology, rank, window=2, concurrent=False)
+            all_to_all = [call for call in updates.manifest if call.operation == "all_to_all"]
+            self.assertEqual(len(all_to_all), 2)
+            self.assertEqual(all_to_all[0].input_splits, all_to_all[1].output_splits)
+            self.assertEqual(all_to_all[0].output_splits, all_to_all[1].input_splits)
+            descriptions[rank], manifests[rank] = describe_rank_graph(graph), updates.manifest
+        validate_joint_graphs(topology, descriptions, manifests)
+
+    def test_windows_groups_hosts_and_publications_have_no_cross_rank_cycle(self):
+        for multiple_groups in (False, True):
+            layout, topology = fixture(multiple_groups=multiple_groups)
+            self.assertGreater(len(layout.optimizer_plan.microgroups), 2)
+            self.assertGreater(len({task.host_rank for task in layout.optimizer_plan.tasks}), 1)
+            for window in (1, 2, 3):
+                for concurrent in (False, True):
+                    for scheduling in ((True,) if concurrent else (False, True)):
+                        with self.subTest(groups=multiple_groups, window=window, concurrent=concurrent, scheduling=scheduling):
+                            descriptions, manifests = {}, {}
+                            for rank in range(4):
+                                graph, updates = rank_graph(layout, topology, rank, window=window,
+                                                            concurrent=concurrent, scheduling=scheduling)
+                                descriptions[rank], manifests[rank] = describe_rank_graph(graph), updates.manifest
+                                for index, group in enumerate(layout.optimizer_plan.microgroups):
+                                    if rank not in group.group.ranks:
+                                        continue
+                                    prefix = f"step0/optimizer_task/{group.id}"
+                                    pack, retire = prefix + "/pack", prefix + "/retire"
+                                    required = ancestors(graph, pack)
+                                    self.assertFalse(any("/publish/" in name for name in required))
+                                    for previous in layout.optimizer_plan.microgroups[:max(0, index - window + 1)]:
+                                        if rank in previous.group.ranks:
+                                            self.assertIn(f"step0/optimizer_task/{previous.id}/retire", required)
+                                    self.assertIn("old_version_drained", ancestors(graph, retire))
+                                self.assertTrue(any(call.operation == "broadcast" for call in updates.manifest))
+                            validate_joint_graphs(topology, descriptions, manifests)
+
+    def test_candidate_and_scattered_views_remain_live_through_copy_and_commit(self):
+        layout, topology = fixture()
+        for rank in range(4):
+            graph, _ = rank_graph(layout, topology, rank, window=2, concurrent=False)
+            execution = graph.execution_plan()
+            for group in layout.optimizer_plan.microgroups:
+                prefix = f"step0/optimizer_task/{group.id}"
+                computed, copied = prefix + "/compute", prefix + "/copy"
+                self.assertIn(computed, graph.tasks[copied].dependencies)
+                self.assertIn(prefix + "/scatter", graph.tasks[copied].dependencies)
+                self.assertIn(copied, graph.tasks[prefix + "/device_apply"].dependencies)
+                self.assertIn(copied, graph.tasks[prefix + "/retire"].dependencies)
+                self.assertGreaterEqual(execution.consumer_counts[computed], 2)
+                self.assertGreaterEqual(execution.consumer_counts[copied], 2)
+
+    def test_gathering_all_groups_before_scattering_would_deadlock_a_single_slot(self):
+        layout, topology = fixture()
+        count = len(layout.buckets)
+        wrong = ([(group, "gather") for group in layout.optimizer_plan.microgroups]
+                 + [(group, "scatter") for group in layout.optimizer_plan.microgroups])
+        orders = {f"reduce/{bucket.id}": index for index, bucket in enumerate(layout.buckets)}
+        orders["statistics"] = count
+        orders.update({collective_token(group, phase): count + 1 + index
+                       for index, (group, phase) in enumerate(wrong)})
+        orders.update({f"publish/{bucket.id}": count + 1 + len(wrong) + index
+                       for index, bucket in enumerate(layout.buckets)})
+        with self.assertRaisesRegex(ValueError, "cycle"):
+            rank_graph(layout, topology, 0, window=1, concurrent=False, orders=orders)
+
+    def test_joint_schedule_projects_the_same_bounded_lookahead_before_publications(self):
+        layout, topology = fixture(multiple_groups=True)
+        metadata = PipelineGraphBuilder(topology, 0, (),
+            SimpleNamespace(groups=SimpleNamespace(parallel=topology, rank=0))).build(2,
+                StageCallbacks(lambda *_: None, lambda *_: None), input_fn=lambda _: None,
+                loss_grad_fn=lambda *_: None, synchronize_step=False)
+        for window in (1, 2, 3):
+            joint = plan_joint_communication(topology, metadata, layout.placements, microbatches=2,
+                parameter_order=layout.parameter_order, buckets=layout.buckets,
+                optimizer_plan=layout.optimizer_plan, optimizer_window=window)
+            expected = tuple(collective_token(group, phase) for group, phase in collective_schedule(layout.optimizer_plan, window))
+            actual = tuple(token for token in joint.communication_nodes if token.startswith("optimizer_task/"))
+            self.assertEqual(actual, expected)
+            self.assertLess(max(joint.update_orders[token] for token in expected),
+                            min(joint.update_orders[f"publish/{bucket.id}"] for bucket in layout.buckets))
+            for concurrent in (False, True):
+                descriptions, manifests = {}, {}
+                for rank in range(4):
+                    graph, updates = rank_graph(layout, topology, rank, window=window, concurrent=concurrent,
+                                                orders=joint.update_orders)
+                    descriptions[rank], manifests[rank] = describe_rank_graph(graph), updates.manifest
+                validate_joint_graphs(topology, descriptions, manifests)
+
+
+if __name__ == "__main__":
+    unittest.main()

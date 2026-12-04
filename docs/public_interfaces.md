@@ -229,8 +229,9 @@ its referenced runtime tests `not_run`. Queries never probe installed packages,
 hardware or free memory; availability is `not_probed`.
 
 Residency, PP, bucketized optimizer offload/layout, functional blocks, placement and inspection are
-declared implemented. Inference orchestration, distillation, CP/SP/TP operator
-adapters and automatic tuning are explicitly unsupported.
+declared implemented. Native attention TP with SP has a restricted implemented
+path; see [module parallelism](module_parallelism.md). Inference orchestration,
+distillation and automatic tuning remain unsupported.
 
 ## Describe mixed-residency PP
 

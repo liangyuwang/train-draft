@@ -1,5 +1,34 @@
 # Validation boundaries
 
+## TP matrix optimizer tasks (2026-12-03)
+
+The [optimizer task protocol](optimizers.md#tp-task-execution) routes TP gradient
+shards to statically balanced hosts, executes complete optimizer units, and
+returns update shards through fused all-to-all microgroups. Full optimizer state
+lives on the task host; local master updates and publication retain the existing
+training lifecycle. The protocol supports independently shaped state and does
+not dispatch on Muon by name.
+
+The full suite ran **1,422 tests with 21 skips and no failures** in 34.271 seconds
+using the existing Python 3.11/PyTorch 2.5.1 CPU environment. Static validation
+checked 319 Python files and 142 project modules with zero errors;
+`git diff --check` passed. No dependency was installed or vendored.
+
+Real Gloo tests cover two-rank TP and four-rank TP with DP or HSDP, row/column
+shards, disjoint QKV ranges, mixed optimizers, factored state, clipping,
+microbatches, no-update steps, nonfinite rejection, and checkpoint restoration.
+They compare multiple accepted updates with complete-matrix references. HSDP
+copies retain identical state, and damage to one checkpoint copy is rejected by
+every rank before any state is restored. Graph checks cover bounded lookahead,
+collective ordering, and publication without dependency cycles.
+
+A real TP/SP attention and EP MoE model matches its complete-model reference
+through two Muon steps. The two-rank `train_tensor_parallel` CLI also completed
+two steps with `--optimizer muon`. Device-designated tensors ran on CPU locally;
+CUDA/NCCL execution, overlap, and NVIDIA GPU throughput remain unverified. Checkpoints
+require the same task layout, and task optimizer configurations are fixed by
+the plan; changing them requires rebuilding it.
+
 ## Step-dependent behavior (2026-12-03)
 
 The [step behavior contract](step_behavior.md) separates phase-owned structure
@@ -897,6 +926,60 @@ change caches terminal completion state and avoids CPU loss-scalar copies.
 Reference-kernel fusion, dynamic EP/CP routing synchronization and new backend
 backward kernels still require target-device traces and numerical validation;
 their current-input results cannot be cached as static metadata.
+
+## Attention TP/SP and unified composition validation (2026-12-03)
+
+The native SDPA/MHA TP implementation defaults to sequence parallelism and
+leaves MoE experts complete. It uses ordinary `build_gpt` component factories,
+with explicit generic execution parts for separate attention/FFN boundaries.
+No TP-specific model constructor or SP-specific embedding remains.
+Validation used the existing Python 3.11 / PyTorch
+2.5.1 CPU environment; Gloo loopback and local IPC required execution outside
+the restricted process sandbox. No dependency sources were added to the repo.
+
+- `test_tensor_parallel_attention`: actual `(1, 2)` subgroup in a three-process
+  world; SP on/off, bias/no-bias, batch sizes 1/2, dense output/input/parameter
+  gradient equivalence, causal masking, meta functional injection and rejection
+  of inconsistent distributed inputs/configuration. Explicit fixed `input_spec`
+  preparation covers shape/dtype/configuration agreement, local guards and
+  destroyed groups. Warm forward/backward and checkpoint recompute execute the
+  expected data collectives without metadata all-gather, member rediscovery or
+  host metadata extraction. Meta construction and functional injection pass.
+- `test_tensor_parallel_gpt`: two-process full GPT position offsets, residuals,
+  replica gradients and split execution units using unchanged parameter paths;
+  four-process full GPT with
+  orthogonal TP `(0,1)/(2,3)` and EP `(0,2)/(1,3)` groups matches dense outputs
+  and gradients after the declared replica reductions. This EP recipe uses SP;
+  composition does not infer token multiplicity from communication markers.
+- `test_execution_parts`: original state-dict/parameter identities, explicit
+  aliases and coverage, separate residual output/gradient equivalence, shared
+  dropout train/eval and retain/recompute through the training engine, metadata
+  and topology guards, and rejection of parent forward/backward hooks that a
+  default split would bypass.
+- `test_embedding_positions`: unchanged default initialization/dropout,
+  caller-supplied offsets or position IDs, unequal local slices and summed table
+  gradients, input validation and prepared offset guards. No communicator or
+  distributed gradient policy is introduced into embedding math.
+- `test_tensor_parallel_training`: actual two-process TierWeave TP+SP attention
+  followed by existing EP MoE, two AdamW steps under retain/recompute crossed
+  with resident/streamed storage. Loss, local backing/master weights, versions
+  and lease release match the dense reference using the fixed-spec TP path.
+  The two-process torchrun CLI also completed both steps.
+- `test_parameter_sharding`: immutable global/local regions, QKV disjoint row
+  intervals, alias/coverage checks, store-key mappings, declaration mutation,
+  rejection of matrix optimizers on TP shards and incorrect TP/SP replica
+  groups at engine initialization and phase registration.
+
+Final full regression: **1385 tests, 21 skips, no failures**, 29.727 seconds.
+Static structure validation: 309 Python files, 137 project modules, zero errors.
+`git diff --check` passed. The public capability catalog records test references
+as `not_run`; this log records the actual execution evidence separately.
+
+NCCL/GPU execution, BF16 performance, communication/compute overlap and NVIDIA GPU
+throughput were not tested. The dynamic reference path still validates input
+metadata collectively each forward; the prepared path validates it once at
+construction. GQA, Gated DeltaNet TP, CP+TP and
+distributed full-matrix optimizer execution are outside this initial subset.
 
 ## Performance acceptance
 

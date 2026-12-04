@@ -93,17 +93,11 @@ class OptimizerPlan:
             raise ValueError("Optimizer phases must contain nonempty OptimizerPhaseSpec values")
         if len({item.name for item in states}) != len(states) or len({item.name for item in phases}) != len(phases):
             raise ValueError("Optimizer state and phase names must be unique")
-        if len({item.shape for item in states}) > 1:
-            raise ValueError("Optimizer state fields currently require the same parameter shape")
         shape = self.parameter_shape
-        if shape is None and states:
-            shape = states[0].shape
         if shape is not None:
             shape = tuple(shape)
             if any(type(size) is not int or size < 0 for size in shape):
                 raise ValueError("Optimizer parameter shape must contain nonnegative dimensions")
-            if any(state.shape != shape for state in states):
-                raise ValueError("Optimizer state fields currently require the same parameter shape")
         if phases[0].input_dtype != "float32" or phases[-1].output_dtype != "float32":
             raise ValueError("Optimizer plans consume FP32 gradients and return FP32 directions")
         if any(left.output_dtype != right.input_dtype for left, right in zip(phases, phases[1:])):
@@ -121,6 +115,7 @@ class OptimizerPlan:
         object.__setattr__(self, "parameter_shape", shape)
         object.__setattr__(self, "_state_names", tuple(state.name for state in states))
         object.__setattr__(self, "state_name_set", frozenset(state.name for state in states))
+        object.__setattr__(self, "_state_specs_by_name", {state.name: state for state in states})
         object.__setattr__(self, "_signature", (self.algorithm, self.recipe,
             tuple((state.name, state.shape, state.dtype) for state in states),
             tuple((phase.name, phase.kind, phase.input_dtype, phase.output_dtype,
@@ -130,6 +125,10 @@ class OptimizerPlan:
     @property
     def state_names(self) -> tuple[str, ...]:
         return self._state_names
+
+    def state_spec(self, name: str) -> OptimizerStateSpec:
+        """Look up one field's geometry without rebuilding the state schema."""
+        return self._state_specs_by_name[name]
 
     @property
     def has_cpu_transform(self) -> bool:

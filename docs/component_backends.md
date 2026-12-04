@@ -21,12 +21,12 @@ reference and optional backend implementations in one file:
 
 | Functional directory | Mathematical family and source | Implementations |
 | --- | --- | --- |
-| `attention/` | [softmax attention](../tierweave/modeling/gpt/components/attention/softmax.py) | SDPA, eager, FlashAttention-2/4, native CP and TE CP |
+| `attention/` | [softmax attention](../tierweave/modeling/gpt/components/attention/softmax.py) | SDPA, eager, FlashAttention-2/4, native CP, TP with default SP and TE CP |
 | `attention/` | [Gated DeltaNet](../tierweave/modeling/gpt/components/attention/gated_delta.py) | PyTorch reference and FLA chunk recurrence |
 | `ffn/` | [dense feed-forward](../tierweave/modeling/gpt/components/ffn/dense.py) | GELU, SwiGLU and Liger SwiGLU |
 | `ffn/` | [mixture of experts](../tierweave/modeling/gpt/components/ffn/moe.py) | Native EP, ScatterMoE, SonicMoE, DeepEP + DeepGEMM and FlashComm |
 | `norm/` | [RMS normalization](../tierweave/modeling/gpt/components/norm/rms.py) | Reference, PyTorch and Liger RMSNorm |
-| `embedding/` | [learned embeddings](../tierweave/modeling/gpt/components/embedding/learned.py) | Token and absolute-position embeddings |
+| `embedding/` | [learned embeddings](../tierweave/modeling/gpt/components/embedding/learned.py) | Token and absolute-position embeddings with explicit offsets or position IDs |
 | `head/` | [linear projection](../tierweave/modeling/gpt/components/head/linear.py) | Untied vocabulary projection |
 
 `GPTComponents.mlp` and catalogue `kind="mlp"` remain the selection interface for

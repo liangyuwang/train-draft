@@ -13,6 +13,7 @@ Navigation:
 | Responsibility | Implementation |
 | --- | --- |
 | Immutable declarations and call-scoped views | [core/parameter_layout.py](../tierweave/core/parameter_layout.py) |
+| Global tensor regions and local TP shards | [core/parameter_sharding.py](../tierweave/core/parameter_sharding.py) |
 | Module declarations to store keys | [adapters/layouts.py](../tierweave/training/adapters/layouts.py) |
 | Bucket ordering and arena validation | [planning/buckets.py](../tierweave/training/planning/buckets.py), [state/layout.py](../tierweave/training/state/layout.py) |
 | Physical views, staging and copies | [runtime/parameter_layout.py](../tierweave/runtime/parameter_layout.py), [runtime/weights.py](../tierweave/runtime/weights.py) |
@@ -21,14 +22,14 @@ Navigation:
 
 ## Declare and plan
 
-All 21 builtins explicitly declare their layout in the registry and on each
+All 22 builtins explicitly declare their layout in the registry and on each
 constructed module. Ordinary direct components participate in the same checks;
 they do not create artificial packs or change the planner's parameter ordering.
 
 | Components | Default layout |
 | --- | --- |
-| Learned embeddings, linear head, all three RMSNorm implementations | Direct |
-| SDPA, eager, FlashAttention-2/4, native CP, TE CP | Direct QKV/projection parameters |
+| Position-aware learned embeddings, linear head, all three RMSNorm implementations | Direct |
+| SDPA, eager, FlashAttention-2/4, native CP, TE CP, TP/SP | Direct local QKV/projection parameters |
 | Reference and FLA Gated DeltaNet | Direct projections, decay/beta parameters and output norm |
 | GELU, SwiGLU, Liger SwiGLU, native EP with default experts | Direct |
 | ScatterMoE, SonicMoE, DeepEP + DeepGEMM, FlashComm | Packed experts plus direct router |
@@ -38,9 +39,33 @@ a versioned `parameter_layout_recipe` for known layouts. It describes the
 default factory, without importing Torch or optional kernels. A concrete
 contract resolves dimensions, expert IDs and optional biases. Its `direct`
 and `packs` entries must cover every parameter name exactly once, with the
-complete logical shape. An empty contract explicitly describes a parameter-free
+declared local shape. A separate sharding contract describes global regions for
+TP parameters; a contiguous local tensor need not be a complete global matrix.
+An empty contract explicitly describes a parameter-free
 module; a missing contract or `None` means unknown. Custom native-EP expert
 factories remain unknown rather than inheriting the default expert recipe.
+
+### Distributed regions
+
+`ParameterShard(key, global_shape, axis, ranges)` describes a local parameter as
+the concatenation of ordered intervals along a global axis. Fused QKV uses
+three row intervals; O uses one column interval. `axis=None` describes a complete
+replica. `gradient_reduction="sum"` marks distinct local contributions from SP;
+it declares a requirement and does not insert a gradient hook or communication.
+
+`ParameterShardingContract(group, rank, parameters)` binds these records to a
+group-local rank and covers every parameter of the declaring module.
+`collect_parameter_sharding(model)` returns full model paths mapped to
+`(contract, shard)` pairs. Declarations are immutable and guarded by functional
+adapters, including phase changes and cached execution. Unknown modules receive
+no inferred distribution. Store keys and actual replica groups remain explicit.
+
+The [complete-unit optimizer task path](optimizers.md#tp-task-execution) binds
+these regions to logical model paths and actual storage owners. Local AdamW can
+update declared TP shards. Matrix/reduction-phase optimizers require a matching
+task plan that reconstructs the complete unit; without it the adapter rejects
+the shard. A storage shard never silently becomes a Muon matrix. See
+[TP/SP modeling and training](module_parallelism.md#attention-tp-with-default-sp).
 
 An author can declare the ordinary contiguous parameters explicitly at the end
 of a factory, preserving the original module type and parameter initialization:

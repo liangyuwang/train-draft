@@ -37,6 +37,52 @@ class _StateSnapshots:
             for bucket in self.buckets.values() if bucket.optimizer_owners for key in bucket.keys
         }
 
+    def _parameter_optimizer_signature(self, key: str) -> Any:
+        entry = self.entries[key]
+        if key in self.optimizer_task_keys:
+            return ("tasks", tuple((task.id, task.math_plan.signature)
+                                   for task in self.optimizer_plan.tasks_by_key[key]))
+        return get_optimizer(entry.spec.optimizer).plan(tuple(entry.backing.shape), entry.spec.optimizer).signature
+
+    def _checkpoint_task_states(self) -> dict[str, Any]:
+        return {
+            task_id: {"version": state.version, "optimizer_step": state.optimizer_step,
+                      "states": {name: value.detach().to(device="cpu", copy=True)
+                                 for name, value in state.states.items()}}
+            for task_id, state in self.optimizer_unit_states.items()
+        }
+
+    def _validate_task_checkpoint(self, checkpoint: Mapping[str, Any]) -> None:
+        import torch
+
+        expected = None if self.optimizer_plan is None else self.optimizer_plan.signature
+        if checkpoint.get("optimizer_task_plan") != expected:
+            raise ValueError("Checkpoint optimizer task topology or recipe changed")
+        saved_tasks = checkpoint.get("optimizer_tasks", {})
+        if not isinstance(saved_tasks, Mapping) or set(saved_tasks) != set(self.optimizer_unit_states):
+            raise ValueError("Checkpoint optimizer task host ownership changed")
+        parameters = checkpoint.get("parameters", {})
+        for task_id, state in self.optimizer_unit_states.items():
+            saved = saved_tasks[task_id]
+            if not isinstance(saved, Mapping):
+                raise ValueError("Checkpoint optimizer task state must be a mapping")
+            for field in ("version", "optimizer_step"):
+                if type(saved.get(field)) is not int or saved[field] < 0:
+                    raise ValueError("Checkpoint optimizer task versions/steps must be nonnegative integers")
+            values = saved.get("states", {})
+            if not isinstance(values, Mapping) or set(values) != set(state.states):
+                raise ValueError("Checkpoint optimizer task state schema changed")
+            for name, target in state.states.items():
+                source = values[name]
+                if (not isinstance(source, torch.Tensor) or source.device.type != "cpu"
+                        or source.shape != target.shape or source.dtype != target.dtype):
+                    raise ValueError("Checkpoint optimizer task tensor shape, dtype, or device mismatch")
+            for shard in state.task.shards:
+                if shard.key in parameters and parameters[shard.key]["version"] != saved["version"]:
+                    raise ValueError("Checkpoint task and shard versions disagree")
+                if shard.owner_rank == self.rank and parameters[shard.key]["optimizer_step"] != saved["optimizer_step"]:
+                    raise ValueError("Checkpoint task and local master optimizer steps disagree")
+
     def state_dict(self) -> dict[str, Any]:
         """CPU checkpoint at a drained step boundary.
 
@@ -45,6 +91,7 @@ class _StateSnapshots:
         """
         with self.lock:
             self.weights.require_drained()
+            self._require_optimizer_tasks_drained()
             if any(
                 entry.weight.pending_version is not None
                 or entry.weight.backing_version != entry.version
@@ -53,16 +100,26 @@ class _StateSnapshots:
             ):
                 raise RuntimeError("Checkpoint cannot contain an uncommitted weight publication")
             ownership = self._checkpoint_optimizer_ownership()
+            if self.optimizer_plan is not None:
+                for state in self.optimizer_unit_states.values():
+                    for shard in state.task.shards:
+                        if shard.key not in self.entries:
+                            continue
+                        entry = self.entries[shard.key]
+                        if (entry.version != state.version or
+                                (shard.owner_rank == self.rank and entry.optimizer_step != state.optimizer_step)):
+                            raise RuntimeError("Checkpoint optimizer task state has an unpublished training version")
             return {
-                "format_version": 2 if ownership else 1,
+                "format_version": 3 if self.optimizer_plan is not None else (2 if ownership else 1),
                 **({"optimizer_ownership": ownership} if ownership else {}),
+                **({"optimizer_task_plan": self.optimizer_plan.signature,
+                    "optimizer_tasks": self._checkpoint_task_states()} if self.optimizer_plan is not None else {}),
                 "rank": self.rank,
                 "parameters": {
                     key: {
                         "owner_rank": entry.spec.owner_rank,
                         "optimizer": asdict(entry.spec.optimizer),
-                        "optimizer_plan_signature": get_optimizer(entry.spec.optimizer).plan(
-                            tuple(entry.backing.shape), entry.spec.optimizer).signature,
+                        "optimizer_plan_signature": self._parameter_optimizer_signature(key),
                         "version": entry.version,
                         "optimizer_step": entry.optimizer_step,
                         "backing": entry.backing.detach().to(device="cpu", copy=True),
@@ -84,16 +141,20 @@ class _StateSnapshots:
         any rank can reuse a gradient epoch. Replicated optimizer layouts also
         restore collectively and validate all state copies before writing;
         they use schema v2 with explicit shard memberships and owner identities.
-        Legacy layouts retain the v1 schema.
+        Distributed optimizer tasks use v3, including full host states and the
+        exact task/transport plan. Legacy layouts retain the v1 schema.
         """
         import torch
 
         with self.lock, torch.no_grad():
-            parameters, failure, fingerprints = {}, None, {}
+            parameters, failure, fingerprints, task_records = {}, None, {}, {}
             replicated = (self.layout_plan is not None and
                           any(len(bucket.owner_ranks) > 1 for bucket in self.layout_plan.buckets))
             try:
                 parameters = self._validate_checkpoint(checkpoint)
+                for task_id, saved in checkpoint.get("optimizer_tasks", {}).items():
+                    task_records[task_id] = (saved["version"], saved["optimizer_step"], tuple(
+                        (name, _tensor_fingerprint(value)) for name, value in sorted(saved["states"].items())))
                 if replicated:
                     for bucket in self.buckets.values():
                         if not bucket.optimizer_owners:
@@ -109,18 +170,22 @@ class _StateSnapshots:
             except Exception as error:
                 failure = error
             collective = (self._communicator is not None and self.layout_plan is not None
-                          and (bool(self.layout_plan.hierarchies) or replicated))
+                          and (bool(self.layout_plan.hierarchies) or replicated or self.optimizer_plan is not None))
             if collective:
                 packet = (None if failure is None else f"{type(failure).__name__}: {failure}",
-                          {key: saved["version"] for key, saved in parameters.items()}, fingerprints)
+                          {key: saved["version"] for key, saved in parameters.items()}, fingerprints,
+                          task_records, {key: saved["optimizer_step"] for key, saved in parameters.items()},
+                          checkpoint.get("optimizer_task_plan"))
                 # Explicit checkpoint boundary: propagate local validation
                 # failures and retire every rank before changing shared bytes.
                 packets = self._communicator.groups.exchange_cpu_metadata(packet)
                 failures = [packet[0] for packet in packets if packet[0] is not None]
                 if failures:
                     raise ValueError("Distributed checkpoint validation failed: " + "; ".join(failures)) from failure
+                if any(packet[5] != packets[0][5] for packet in packets[1:]):
+                    raise ValueError("Checkpoint optimizer task plans disagree across ranks")
                 versions = {}
-                for _, saved_versions, _ in packets:
+                for _, saved_versions, _, _, _, _ in packets:
                     for key, version in saved_versions.items():
                         if versions.setdefault(key, version) != version:
                             raise ValueError("Checkpoint replicas disagree on parameter versions")
@@ -136,6 +201,19 @@ class _StateSnapshots:
                                 raise ValueError(f"Checkpoint replicas disagree on parameter backing for {key}")
                             if any(value != states[0] for value in states[1:]):
                                 raise ValueError(f"Checkpoint optimizer state replicas disagree for {key}")
+                if self.optimizer_plan is not None:
+                    copies = {}
+                    for task in self.optimizer_plan.tasks:
+                        record = packets[task.host_rank][3].get(task.id)
+                        if record is None:
+                            raise ValueError("Checkpoint is missing an optimizer task host state")
+                        for shard in task.shards:
+                            if (packets[shard.owner_rank][1][shard.key] != record[0]
+                                    or packets[shard.owner_rank][4][shard.key] != record[1]):
+                                raise ValueError("Checkpoint optimizer task and shard epochs disagree")
+                        previous = copies.setdefault(task.unit_key, record)
+                        if previous != record:
+                            raise ValueError("Checkpoint optimizer task replicas disagree")
             elif failure is not None:
                 raise failure
             self.weights.restore_many({
@@ -155,6 +233,12 @@ class _StateSnapshots:
                 entry.optimizer_step = saved["optimizer_step"]
                 if key not in self._gradient_arenas:
                     entry.gradient.zero_()
+            for task_id, state in self.optimizer_unit_states.items():
+                saved = checkpoint["optimizer_tasks"][task_id]
+                for name, target in state.states.items():
+                    target.copy_(saved["states"][name])
+                state.version = saved["version"]
+                state.optimizer_step = saved["optimizer_step"]
             for arena in {id(value): value for value in self._gradient_arenas.values()}.values():
                 with arena.lock():
                     # Restore runs after all producers retire; the barrier below
@@ -177,8 +261,9 @@ class _StateSnapshots:
         import torch
 
         self.weights.require_drained()
+        self._require_optimizer_tasks_drained()
         ownership = self._checkpoint_optimizer_ownership()
-        if (checkpoint.get("format_version") != (2 if ownership else 1)
+        if (checkpoint.get("format_version") != (3 if self.optimizer_plan is not None else (2 if ownership else 1))
                 or checkpoint.get("rank") != self.rank):
             raise ValueError("Checkpoint format or rank does not match")
         if checkpoint.get("optimizer_ownership", {}) != ownership:
@@ -196,8 +281,7 @@ class _StateSnapshots:
             # Older v1 checkpoints have no phase metadata. New checkpoints
             # also reject changed algorithm recipes or state/phase layouts.
             if ("optimizer_plan_signature" in saved and saved["optimizer_plan_signature"]
-                    != get_optimizer(entry.spec.optimizer).plan(
-                        tuple(entry.backing.shape), entry.spec.optimizer).signature):
+                    != self._parameter_optimizer_signature(key)):
                 raise ValueError(f"Optimizer implementation plan changed for {key}")
             if (isinstance(saved["version"], bool) or not isinstance(saved["version"], int)
                     or saved["version"] < 0):
@@ -222,4 +306,5 @@ class _StateSnapshots:
             steps = {parameters[key]["optimizer_step"] for key in bucket.keys}
             if len(versions) != 1 or len(steps) != 1:
                 raise ValueError("Checkpoint bucket members must have matching versions and optimizer steps")
+        self._validate_task_checkpoint(checkpoint)
         return parameters

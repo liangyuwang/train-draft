@@ -24,6 +24,7 @@ training. Synthetic planning costs are inputs, not measured performance.
 | Exercise the low-level pipeline builder | [train_pipeline.py](train_pipeline.py) | CPU/Gloo or CUDA/NCCL; [pipeline guide](../docs/pipeline.md) |
 | Combine PP, DP, placement and offload | [train_pipeline_offload.py](train_pipeline_offload.py) | CPU/Gloo or CUDA/NCCL; [CPU offload](../docs/cpu_offload.md) |
 | Train explicitly sharded EP/CP modules | [train_parallel_modules.py](train_parallel_modules.py) | CPU or CUDA; [module parallelism](../docs/module_parallelism.md) |
+| Train attention TP with SP and complete EP experts | [train_tensor_parallel.py](train_tensor_parallel.py) | CPU/Gloo or CUDA/NCCL; `--optimizer muon` enables [complete-matrix TP tasks](../docs/optimizers.md#tp-task-execution) |
 | Compare SonicMoE component execution paths | [profile_sonic_moe.py](profile_sonic_moe.py) | Existing CUDA/SonicMoE runtime; [component guide](../docs/component_backends.md) |
 
 [toy_model.py](toy_model.py) supplies the shared toy model and block fixtures.
@@ -80,6 +81,7 @@ For a CPU/Gloo pipeline or module-parallel example:
 ```sh
 torchrun --standalone --nproc-per-node=2 -m examples.train_pipeline --device cpu --verify
 torchrun --standalone --nproc-per-node=2 -m examples.train_parallel_modules --device cpu --strategy both
+torchrun --standalone --nproc-per-node=2 -m examples.train_tensor_parallel --device cpu --steps 2
 ```
 
 These commands describe available entry points, not completed validation runs

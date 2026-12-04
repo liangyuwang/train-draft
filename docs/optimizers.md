@@ -5,6 +5,10 @@
 placement, complete-unit owners, communication, temporary leases, acceptance of global
 gradient statistics, and versioned publication.
 
+Navigation: [contracts](#contracts-and-common-logic), [TP task execution](#tp-task-execution),
+[placement](#placement-and-offload), [extensions](#adding-an-algorithm),
+[checkpoint and verification](#algorithm-api-and-verification).
+
 | Algorithm | Declared phases |
 | --- | --- |
 | AdamW | Elementwise moments → elementwise bias-corrected direction |
@@ -13,8 +17,9 @@ gradient statistics, and versioned publication.
 Phase kind describes data dependencies, not the required device. Matrix parameters
 can use AdamW; matrix phases can support CPU and CUDA. Muon preserves the final two
 matrix dimensions with independent batch dimensions such as `[experts, out, in]`.
-No logical parameter is split across owners. Parameter-to-algorithm selection
-remains an explicit application/adapter decision.
+Each optimizer call consumes its complete logical matrix or matrix batch.
+Explicit TP tasks reconstruct that unit from storage shards. Parameter-to-algorithm
+selection remains an application/adapter decision.
 
 ## Contracts and common logic
 
@@ -52,6 +57,79 @@ gradient and execute the same algorithm, recipe and optimizer step. The
 canonical owner alone contributes that logical parameter's norm term. State
 copies consume additional memory and optimizer work; they do not change Muon's
 matrix dimensions or introduce optimizer-internal collectives.
+
+## TP task execution
+
+The common task path follows the host-task abstraction in
+[Canzona section 4](https://arxiv.org/pdf/2602.06079#page=5). The numerical
+optimizer still receives a complete gradient and its state; it contains no TP
+collectives. Static planning assigns each task a compute host, allocates its full
+state there, and groups tasks into bounded communication microgroups. Each group
+uses two fused All-to-All exchanges: gradient shards to task hosts, then update
+shards back to local master owners. Parameter values and optimizer states are
+not exchanged across TP during an update.
+
+Prepare declarations before allocating the store:
+
+```python
+from tierweave.training.adapters import collect_optimizer_parameter_shards
+from tierweave.training import OptimizerConfig
+from tierweave.training.planning import plan_bucket_layout
+
+local_bindings = collect_optimizer_parameter_shards(model, parameter_names)
+# Exchange these immutable records over the existing setup/control group.
+all_bindings = tuple(binding for packet in bindings_from_all_ranks for binding in packet)
+muon = OptimizerConfig(kind="muon", lr=0.02)
+plan = plan_bucket_layout(
+    global_parameter_descriptions, groups,
+    optimizer_parameter_shards=all_bindings,
+    optimizer_configs={"attention.qkv.weight": muon, "attention.projection.weight": muon},
+    optimizer_group_bytes=64 << 20,
+)
+```
+
+The config keys are original logical model paths; `parameter_names` supplies
+the distinct local storage keys. Their spelling never implies a shard axis or
+TP rank. Every actual replica supplies its declaration. The planner checks exact
+global coverage, including disjoint QKV intervals, and derives transport sources
+from the actual DP optimizer owners. It selects a registered group covering those
+owners, which can differ from the model's forward TP group. Add the layout's
+`optimizer_groups` to the process-group registry before native setup as usual.
+The [runnable example](../examples/train_tensor_parallel.py) performs the exchange
+and supports `--optimizer muon`.
+
+`plan.optimizer_plan` contains immutable tasks, host assignments, microgroups,
+rank-local splits/offsets, full math schemas and original shard declarations.
+Selected local entries retain their master shards but no shard optimizer state.
+Only task hosts allocate full state in `store.optimizer_unit_states`. Explicit
+optimizer subgroups retain one full task-state copy per subgroup copy. Persistent
+state limits include these tensors, with their actual shapes and CPU/device location.
+
+The graph preserves DP reduction, finite acceptance, global clipping, reader
+retirement and publication. It admits at most `optimizer_window` microgroups and
+can gather a following group while another group's optimizer math executes.
+Transport buffers and next-state candidates retire before reusing a window slot.
+Host transfer slots and known device payload are budgeted; kernel workspace remains
+explicitly unknown when the algorithm supplies no estimate. CPU-gradient/device-master
+publication mirrors have a longer, separately budgeted lifetime through publication.
+`optimizer_group_bytes` bounds fused gradient payload, not all scratch memory;
+an indivisible oversized unit forms its own group. No group concatenates independent
+matrices into one optimizer call.
+
+The execution machinery also supports registered algorithms with independently
+shaped FP32 state tensors. `initial_state_for_shape(shape, config, device=...)`
+initializes host state without reading weights. Its default zero initializer is
+available only when the old `initialize_state_` hook is unchanged; custom
+weight-dependent initializers must explicitly provide the new initialization
+contract. Unmanaged legacy arena updates still require same-shape state.
+
+Current tasks represent complete declared global parameters, including matrix
+batches. Automatic per-head/gate optimizer policy selection is a separate feature.
+Task configuration, host assignment and shard layout are fixed for the store;
+changing them requires rebuilding the plan and storage. The implementation does
+not distribute the internal NS/SVD operations of a single task across ranks.
+CPU/Gloo correctness and graph certification do not establish CUDA/NCCL overlap
+or NVIDIA GPU throughput; measure those on the target hardware.
 
 ## Placement and offload
 
@@ -106,11 +184,13 @@ Use `get_optimizer(config).plan(shape, config).state_names` when constructing
 `ParameterLayoutSpec`. Additional configuration can use a frozen `OptimizerConfig`
 subclass with its own validation.
 
-The first version supports a sequential same-shape tensor payload, same-shape FP32
-states, and one optional state-free offload continuation. Gradient inputs and direction
-outputs are FP32; intermediate payloads can be FP32 or BF16. Factored states,
-master-dependent direction phases, cross-parameter algorithms and optimizer-internal
-collectives require additional contracts and are not silently supported.
+The numerical interface supports a sequential same-shape tensor payload,
+independently shaped FP32 states, and one optional state-free offload continuation.
+Gradient inputs and direction outputs are FP32; intermediate payloads can be FP32
+or BF16. The complete-unit task store supports factored state; legacy local arena
+updates retain their same-shape restriction. Master-dependent direction phases,
+cross-parameter algorithms and optimizer-internal collectives require additional
+contracts and are not silently supported.
 
 ## Algorithm API and verification
 
@@ -122,7 +202,8 @@ generated task names and slots use `transform`.
 The legacy `muon_orthogonal_dtype` override is handled by the Muon adapter. Precision
 reports now include recipe and phases. Explicit resolved precision records must be
 regenerated before execution; certified global registries are not silently upgraded.
-Structural signatures include state/phase layout and recipe; LR changes stay compatible.
+Structural signatures include state/phase layout and recipe. Local arena updates
+retain compatible LR changes; distributed task configurations are fixed in their plan.
 
 Default-scope v1 checkpoints include an optimizer plan signature and reject changed
 recipes or state/phase layouts. Existing v1 checkpoints without this optional field
@@ -131,6 +212,14 @@ use v2 checkpoints with the subgroup and owner identities. Replicated state rest
 collectively checks versions and tensor fingerprints before writing; topology
 changes require a separate checkpoint conversion. Planned initialization also
 checks that custom initializers produce identical master/state copies.
+
+Distributed task stores use v3 snapshots containing the task-plan signature and
+only this rank's hosted full states. Restore validates all parameter and task
+records before writing, and requires identical topology and host assignment.
+No-update steps preserve state and optimizer counters while advancing the training
+epoch. A nonfinite rejection precedes every task-state/master write. A device or
+transport failure after accepted writes is not an automatic rollback; recovery
+uses a drained runtime and a validated checkpoint.
 
 Metadata tests cover custom registration, mixed algorithms, typed slots, non-owner
 behavior and VPP/module-group certification. Optional PyTorch tests compare independent

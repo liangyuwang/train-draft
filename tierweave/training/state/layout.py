@@ -21,6 +21,7 @@ from ...core.parameter_layout import ParameterPack
 from .ownership import OptimizerOwnership, ParameterPlacement, _OptimizerOwnershipView, _optimizer_owners
 from ...core.precision import DEFAULT_WEIGHT_DTYPE
 from ..policy.contracts import DEFAULT_GRAD_STORAGE_DTYPE
+from ..optimizers.distributed import DistributedOptimizerPlan
 from ...core.topology import MemoryDomain, ResourceTopology
 
 
@@ -97,9 +98,11 @@ def _seconds(value: Any) -> float | None:
 
 @dataclass(frozen=True)
 class ParameterLayoutSpec:
-    """One indivisible optimization unit; owner_rank optionally constrains it.
+    """One indivisible storage tensor; owner_rank optionally constrains it.
 
-    State names describe FP32 state tensors with the same shape as the unit.
+    State names describe local FP32 state tensors with this tensor's shape.
+    A selected optimizer_unit instead assigns complete logical optimizer state
+    through the distributed task plan and leaves local state_names empty.
     Master storage is counted separately. Unknown timing remains None. A model
     adapter is responsible for assigning shared aliases one key and deriving
     ready_order from all uses of that key.
@@ -119,6 +122,7 @@ class ParameterLayoutSpec:
     master_weight_residency: str = "cpu"
     optimizer_state_residency: str = "cpu"
     grad_storage_dtype: str = DEFAULT_GRAD_STORAGE_DTYPE
+    optimizer_unit: str | None = None
 
     def __post_init__(self) -> None:
         _text(self.key, "parameter key")
@@ -134,6 +138,10 @@ class ParameterLayoutSpec:
             _text(name, "state name")
         if len(set(names)) != len(names):
             raise ValueError("State names must be unique")
+        if self.optimizer_unit is not None:
+            _text(self.optimizer_unit, "distributed optimizer unit")
+            if names:
+                raise ValueError("Distributed optimizer shard storage cannot declare local optimizer state")
         object.__setattr__(self, "shape", _shape(self.shape))
         object.__setattr__(self, "state_names", names)
         object.__setattr__(self, "residency", _residency(self.residency))
@@ -192,7 +200,7 @@ def validate_parameter_layouts(
             current = (parameter.stage, parameter.group, parameter.dtype, parameter.residency,
                        parameter.gradient_residency, parameter.master_weight_residency,
                        parameter.optimizer_state_residency, parameter.grad_storage_dtype,
-                       parameter.ready_order)
+                       parameter.ready_order, parameter.optimizer_unit)
             if domain is not None and current != domain:
                 raise ValueError("Physical parameter layout members must share one placement domain "
                                  "and ready_order boundary")
@@ -287,6 +295,7 @@ class BucketLayout(_OptimizerOwnershipView):
     optimizer_state_residency: str = "cpu"
     grad_storage_dtype: str = DEFAULT_GRAD_STORAGE_DTYPE
     optimizer_owners: tuple[OptimizerOwnership, ...] = ()
+    optimizer_unit: str | None = None
 
     def __post_init__(self) -> None:
         _text(self.id, "bucket id")
@@ -294,6 +303,8 @@ class BucketLayout(_OptimizerOwnershipView):
         _integer(self.stage, "bucket stage")
         _integer(self.owner_rank, "bucket owner")
         _integer(self.numel, "bucket numel", positive=True)
+        if self.optimizer_unit is not None:
+            _text(self.optimizer_unit, "distributed optimizer unit")
         if self.dtype not in _DTYPE_BYTES:
             raise ValueError("Unsupported bucket dtype")
         keys = _tuple(self.keys, "bucket keys")
@@ -437,6 +448,7 @@ class BucketLayoutPlan:
     topology: ResourceTopology | None = None
     rank_stages: Mapping[int, tuple[int, ...]] = field(default_factory=dict)
     parameter_layouts: tuple[ParameterPack, ...] = ()
+    optimizer_plan: DistributedOptimizerPlan | None = None
     _region_index: Mapping[tuple[str, str, str | None], tuple[PersistentBufferSpec, ParameterRegion]] = field(
         init=False, repr=False, compare=False)
     _bucket_index: Mapping[str, BucketLayout] = field(init=False, repr=False, compare=False)
@@ -451,6 +463,8 @@ class BucketLayoutPlan:
                 raise ValueError(f"{name} must contain nonempty {kind.__name__} entries")
             object.__setattr__(self, name, values)
         parameters = {item.key: item for item in self.parameters}
+        if self.optimizer_plan is not None and not isinstance(self.optimizer_plan, DistributedOptimizerPlan):
+            raise TypeError("optimizer_plan must be a DistributedOptimizerPlan or None")
         groups = {item.name: item for item in self.groups}
         buckets = {item.id: item for item in self.buckets}
         if len(parameters) != len(self.parameters) or len(groups) != len(self.groups):
@@ -504,6 +518,8 @@ class BucketLayoutPlan:
                     bucket.master_weight_residency, bucket.optimizer_state_residency, bucket.grad_storage_dtype
                 ) or spec.owner_rank not in (None, bucket.owner_rank):
                     raise ValueError("Bucket differs from a parameter's placement or owner constraint")
+                if spec.optimizer_unit != bucket.optimizer_unit:
+                    raise ValueError("Buckets cannot mix distributed optimizer units")
                 owners[spec.key] = bucket.owner_ranks
         object.__setattr__(self, "_bucket_index", MappingProxyType({
             key: bucket for bucket in self.buckets for key in bucket.keys
@@ -599,6 +615,37 @@ class BucketLayoutPlan:
             if buffer.kind in {"master", "state"}:
                 for rank in buffer.ranks:
                     expected_bytes[rank] += buffer.nbytes
+        managed = {item.key: item for item in self.parameters if item.optimizer_unit is not None}
+        if self.optimizer_plan is None:
+            if managed:
+                raise ValueError("Distributed optimizer shard storage requires its complete optimizer plan")
+        else:
+            if set(self.optimizer_plan.tasks_by_key) != set(managed):
+                raise ValueError("Distributed optimizer tasks must cover exactly the managed storage keys")
+            actual_owners = {key: [] for key in managed}
+            for task in self.optimizer_plan.tasks:
+                if task.host_rank not in ranks:
+                    raise ValueError("Distributed optimizer host must participate in the parameter registry")
+                if not set(task.group.ranks).issubset(ranks):
+                    raise ValueError("Distributed optimizer collective participants require registered parameters")
+                task_stage = managed[task.shards[0].key].stage
+                host_stages = hosted_stages.get(task.host_rank, (stages_by_rank.get(task.host_rank),))
+                if task_stage not in host_stages:
+                    raise ValueError("Distributed optimizer hosts must belong to their logical unit's pipeline stage")
+                expected_bytes[task.host_rank] += task.state_bytes
+                for shard in task.shards:
+                    spec = managed[shard.key]
+                    if (spec.optimizer_unit != task.unit_key or spec.shape != shard.shard.local_shape
+                            or spec.optimizer_state_residency != task.state_residency or spec.stage != task_stage):
+                        raise ValueError("Distributed optimizer task differs from local storage metadata")
+                    actual_owners[shard.key].append(shard.owner_rank)
+            if any(tuple(sorted(actual_owners[key])) != owners[key] for key in managed):
+                raise ValueError("Distributed optimizer tasks must cover every shard owner exactly once")
+            declared_ranks = {key: set() for key in managed}
+            for binding in self.optimizer_plan.parameter_shards:
+                declared_ranks[binding.store_key].add(binding.rank)
+            if any(declared_ranks[key] != set(groups[spec.group].ranks) for key, spec in managed.items()):
+                raise ValueError("Distributed optimizer declarations must cover actual shard replicas")
         if state_bytes != expected_bytes:
             raise ValueError("Owner state accounting differs from the actual buffer capacities")
         seconds = {rank: _seconds(value) for rank, value in self.seconds_by_rank.items()}
@@ -769,6 +816,10 @@ class BucketLayoutPlan:
                 previous = groups.setdefault(group.name, group)
                 if previous != group or (group.name in replicas and replicas[group.name] != group):
                     raise ValueError("Optimizer group name denotes different memberships")
+        for group in (() if self.optimizer_plan is None else self.optimizer_plan.groups):
+            previous = groups.setdefault(group.name, group)
+            if previous != group or (group.name in replicas and replicas[group.name] != group):
+                raise ValueError("Optimizer group name denotes different memberships")
         return tuple(groups[name] for name in sorted(groups))
 
     def _cpu_routes(self) -> tuple[SharedCollectiveRoute, ...]:
@@ -795,7 +846,7 @@ class BucketLayoutPlan:
 
     def cpu_communication_plan(self) -> CpuCommunicationPlan:
         """Project only the execution routes needed by shared CPU collectives."""
-        groups = {group.name: group for group in (*self.groups, *self.cpu_groups)}
+        groups = {group.name: group for group in (*self.groups, *self.optimizer_groups, *self.cpu_groups)}
         return CpuCommunicationPlan(tuple(groups.values()), self._cpu_routes(), self.signature)
 
     @property
@@ -843,6 +894,10 @@ class BucketLayoutPlan:
             if buffer.location == "cpu":
                 for rank in sorted(set(buffer.cpu_locations)):
                     result[rank] = result.get(rank, 0) + buffer.nbytes
+        if self.optimizer_plan is not None:
+            for task in self.optimizer_plan.tasks:
+                if task.state_residency == "cpu":
+                    result[task.host_rank] = result.get(task.host_rank, 0) + task.state_bytes
         return MappingProxyType(result)
 
     @property
@@ -853,6 +908,10 @@ class BucketLayoutPlan:
             if buffer.location == "device":
                 for rank in buffer.ranks:
                     result[rank] += buffer.nbytes
+        if self.optimizer_plan is not None:
+            for task in self.optimizer_plan.tasks:
+                if task.state_residency == "device":
+                    result[task.host_rank] += task.state_bytes
         return MappingProxyType(result)
 
     @property
@@ -884,12 +943,13 @@ class BucketLayoutPlan:
         except ValueError:
             by_host = None
         return {
-            "schema_version": (8 if self.parameter_layouts else
+            "schema_version": (9 if self.optimizer_plan is not None else 8 if self.parameter_layouts else
                                7 if any(bucket.optimizer_owners for bucket in self.buckets) else
                                6 if self.rank_stages else 5),
             "kind": "tierweave.bucket_layout", "offset_unit": "elements",
             **({"parameter_layouts": [layout.to_dict() for layout in self.parameter_layouts]}
                if self.parameter_layouts else {}),
+            **({"optimizer_plan": self.optimizer_plan.to_dict()} if self.optimizer_plan is not None else {}),
             **({"rank_stages": {str(rank): list(stages) for rank, stages in sorted(self.rank_stages.items())}}
                if self.rank_stages else {}),
             "parameters": [{"key": item.key, "shape": list(item.shape), "stage": item.stage,
@@ -899,7 +959,8 @@ class BucketLayoutPlan:
                             "gradient_residency": item.gradient_residency,
                             "master_weight_residency": item.master_weight_residency,
                             "optimizer_state_residency": item.optimizer_state_residency,
-                            "grad_storage_dtype": item.grad_storage_dtype}
+                            "grad_storage_dtype": item.grad_storage_dtype,
+                            **({"optimizer_unit": item.optimizer_unit} if item.optimizer_unit is not None else {})}
                            for item in self.parameters],
             "groups": [{"name": item.name, "kind": item.kind, "ranks": list(item.ranks)} for item in self.groups],
             "buckets": [{"id": item.id, "keys": list(item.keys), "group": item.group, "stage": item.stage,
@@ -909,6 +970,7 @@ class BucketLayoutPlan:
                          "master_weight_residency": item.master_weight_residency,
                          "optimizer_state_residency": item.optimizer_state_residency,
                          "grad_storage_dtype": item.grad_storage_dtype,
+                         **({"optimizer_unit": item.optimizer_unit} if item.optimizer_unit is not None else {}),
                          **({"optimizer_owners": [{"group": {"name": value.group.name, "kind": value.group.kind,
                                                                "ranks": list(value.group.ranks)},
                                                     "owner_rank": value.owner_rank}

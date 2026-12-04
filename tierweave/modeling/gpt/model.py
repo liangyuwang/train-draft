@@ -5,7 +5,7 @@ from collections import OrderedDict
 from typing import Any, Sequence
 
 from .config import GPTComponents, GPTConfig
-from .composition import BlockFactory, GPTBuilder, ModelFactory
+from .composition import BlockFactory, ExecutionPart, GPTBuilder, ModelFactory
 from ...core.module_effects import declare_composed_forward_rng
 
 
@@ -17,6 +17,21 @@ def build_transformer_block(builder: GPTBuilder, layer_index: int) -> Any:
 
     def make(kind):
         return builder.component(kind, layer_index=layer_index)
+
+    class ResidualPart(nn.Module):
+        def __init__(self, norm, operation, dropout, training):
+            super().__init__()
+            self.norm = norm
+            self.operation = operation
+            self.residual_dropout = dropout
+            self.training = training
+            declare_composed_forward_rng(
+                self, (norm, operation), uses_rng=dropout.p != 0,
+                guard_attributes=(("residual_dropout", "p"),),
+            )
+
+        def forward(self, hidden):
+            return hidden + self.residual_dropout(self.operation(self.norm(hidden)))
 
     class GPTBlock(nn.Module):
         def __init__(self):
@@ -31,6 +46,30 @@ def build_transformer_block(builder: GPTBuilder, layer_index: int) -> Any:
             hidden = hidden + self.residual_dropout(self.attention(self.attention_norm(hidden)))
             return hidden + self.residual_dropout(self.mlp(self.mlp_norm(hidden)))
 
+        def execution_parts(self):
+            # Splitting this owned implementation bypasses the parent call.
+            # Hooks or a replacement forward require a matching custom split.
+            if (self._forward_pre_hooks or self._forward_hooks
+                    or self._backward_pre_hooks or self._backward_hooks
+                    or self.__dict__.get("forward") is not None
+                    or type(self).forward is not original_forward):
+                raise ValueError("A customized block forward requires its own execution_parts declaration")
+            parts = []
+            for name, norm_name, operation_name in (
+                ("attention", "attention_norm", "attention"), ("ffn", "mlp_norm", "mlp"),
+            ):
+                view = ResidualPart(getattr(self, norm_name), getattr(self, operation_name),
+                                    self.residual_dropout, self.training)
+                roots = {"norm": norm_name, "operation": operation_name,
+                         "residual_dropout": "residual_dropout"}
+                paths = {}
+                for path, _ in view.named_parameters(remove_duplicate=False):
+                    child, _, suffix = path.partition(".")
+                    paths[path] = roots[child] + ("." + suffix if suffix else "")
+                parts.append(ExecutionPart(name, view, paths))
+            return tuple(parts)
+
+    original_forward = GPTBlock.forward
     module = GPTBlock()
     return declare_composed_forward_rng(
         module, (module.attention_norm, module.attention, module.mlp_norm, module.mlp),
@@ -38,15 +77,22 @@ def build_transformer_block(builder: GPTBuilder, layer_index: int) -> Any:
     )
 
 
-def build_sequential_gpt(builder: GPTBuilder) -> Any:
+def build_sequential_gpt(builder: GPTBuilder, *, split_blocks: bool = False) -> Any:
     """Default Tensor chain, with its execution partition declared explicitly.
 
     Custom model factories may implement richer internal state and cross-layer
     reuse. Only declare execution_blocks when sequentially calling those parts
     exactly reproduces forward; otherwise the pure training adapter treats the
-    whole model as one unit.
+    whole model as one unit. ``split_blocks=True`` uses each block's explicit
+    ``execution_parts()`` declaration, allowing residual stages to have separate
+    execution/communication boundaries while preserving the model's module tree.
+    The default block declares attention and FFN residual stages. Custom blocks
+    must supply their own mathematically equivalent declaration.
     """
     from torch import nn
+
+    if type(split_blocks) is not bool:
+        raise TypeError("split_blocks must be a bool")
 
     class GPT(nn.Module):
         def __init__(self):
@@ -68,6 +114,22 @@ def build_sequential_gpt(builder: GPTBuilder) -> Any:
             return self.head(hidden)
 
         def execution_blocks(self):
+            if split_blocks:
+                parts = [("embedding", self.embedding)]
+                for index, block in enumerate(self.blocks):
+                    declaration = getattr(block, "execution_parts", None)
+                    if not callable(declaration):
+                        raise ValueError("Split blocks require an explicit execution_parts declaration")
+                    declared = tuple(declaration())
+                    if not declared or any(not isinstance(part, ExecutionPart) for part in declared):
+                        raise ValueError("execution_parts must return one or more ExecutionPart values")
+                    prefix = f"blocks.{index}."
+                    parts.extend(ExecutionPart(prefix + part.id, part.module,
+                                               {name: prefix + path
+                                                for name, path in part.parameter_paths.items()})
+                                 for part in declared)
+                parts.append(("head", self.head))
+                return tuple(parts)
             return (("embedding", self.embedding),
                     *((f"blocks.{index}", block) for index, block in enumerate(self.blocks)),
                     ("head", self.head))

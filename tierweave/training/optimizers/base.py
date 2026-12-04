@@ -42,7 +42,7 @@ class Optimizer(ABC):
 
     @abstractmethod
     def state_specs(self, shape: tuple[int, ...], config: OptimizerConfig) -> tuple[OptimizerStateSpec, ...]:
-        """Declare persistent state; this runtime currently supports same-shape FP32 state."""
+        """Declare each persistent FP32 field's independent shape."""
 
     @abstractmethod
     def phases(self, config: OptimizerConfig) -> tuple[OptimizerPhaseSpec, ...]:
@@ -73,8 +73,6 @@ class Optimizer(ABC):
             if cached is not None:
                 return cached
         states = tuple(self.state_specs(shape, config))
-        if any(state.shape != shape or state.dtype != "float32" for state in states):
-            raise ValueError("Optimizer storage currently requires same-shape FP32 states")
         result = OptimizerPlan(self.kind, self.recipe, states, tuple(self.phases(config)),
                                self.cpu_offload_boundary(config), self.workspace_bytes(shape, config), shape)
         if key is not None:
@@ -87,10 +85,33 @@ class Optimizer(ABC):
         import torch
 
         plan = self.plan(tuple(master.shape), config)
-        state = {spec.name: torch.empty_like(master, dtype=torch.float32, device=device)
+        state = {spec.name: torch.empty(spec.shape, dtype=torch.float32,
+                                       device=master.device if device is None else device)
                  for spec in plan.states}
         self.initialize_state_(master, state, config)
+        self._validate_state(state, plan)
         return state
+
+    def initial_state_for_shape(
+        self, shape: Sequence[int], config: OptimizerConfig, *, device: Any,
+    ) -> dict[str, Any]:
+        """Initialize state when an optimizer host has no complete weight tensor.
+
+        The default zero initialization needs only declared geometry. An
+        overridden weight-based initializer may depend on weight values and
+        must explicitly implement this method to support such hosts.
+        """
+        import torch
+
+        initializer = getattr(self.initialize_state_, "__func__", self.initialize_state_)
+        if initializer is not Optimizer.initialize_state_:
+            raise ValueError(
+                "Optimizer overrides initialize_state_; implement initial_state_for_shape "
+                "explicitly for initialization without complete parameter values"
+            )
+        plan = self.plan(shape, config)
+        return {spec.name: torch.zeros(spec.shape, dtype=torch.float32, device=device)
+                for spec in plan.states}
 
     def initialize_state_(
         self, master: Any, state: Mapping[str, Any], config: OptimizerConfig,
@@ -159,7 +180,8 @@ class Optimizer(ABC):
                 if any(name not in plan.state_name_set for name in changes):
                     raise ValueError(f"Optimizer phase {phase.name!r} returned undeclared state")
                 for name, tensor in changes.items():
-                    self._check_payload(tensor, shape, "float32", f"state {name}")
+                    spec = plan.state_spec(name)
+                    self._check_payload(tensor, spec.shape, spec.dtype, f"state {name}")
                     if self._device_key(tensor) != device:
                         raise ValueError(f"Optimizer phase {phase.name!r} changed state {name!r} to another device")
                 states.update(changes)

@@ -3,6 +3,7 @@
 Navigation: records.py defines entries/transfer packets; gradients.py handles
 accumulation; optimizer_updates.py manages candidate updates; publication.py
 commits visible weights; snapshots.py implements drained state export/restore.
+optimizer_tasks.py holds complete-unit state on an independent compute rank.
 Private implementation fragments share this one store and lock, own no state
 and do not initialize a separate lifecycle. WeightStore remains responsible
 for compute-weight copies, transfer leases and published versions.
@@ -37,17 +38,20 @@ from .records import (
 )
 from .gradients import _GradientLifecycle
 from .optimizer_updates import _OptimizerUpdates
+from .optimizer_tasks import _OptimizerTasks
 from .publication import _PublicationLifecycle
 from .snapshots import _StateSnapshots, _tensor_fingerprint
 
 
-class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _PublicationLifecycle, _StateSnapshots):
+class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerTasks, _PublicationLifecycle, _StateSnapshots):
     """One rank's training state, with weights delegated to WeightStore.
 
     Owner ranks are global ranks. Every replica must register the same initial
-    value or explicitly synchronize before training. Only owners allocate FP32
-    master parameters and optimizer state on their independently declared
-    CPU/device placements. CPU gradients use FP32 storage; device gradients
+    value or explicitly synchronize before training. Master owners allocate FP32
+    parameters; local optimizers colocate their state with that ownership.
+    Distributed optimizer tasks instead retain full-unit state on their declared
+    compute hosts, independently of parameter shards and CPU/device placement.
+    CPU gradients use FP32 storage; device gradients
     may use FP32 or BF16 storage with FP32 arithmetic in accumulation kernels.
     Backward gradients are transient inputs to that accumulation buffer.
     """
@@ -73,6 +77,7 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _PublicationLifecycl
         self.parameter_layouts: tuple[Any, ...] = ()
         self._parameter_layout_index = ParameterLayoutIndex(())
         self._state_structure_generation = 0
+        self._configure_optimizer_tasks(None)
 
     def _state_structure_changed(self) -> None:
         self._state_structure_generation += 1
@@ -148,6 +153,11 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _PublicationLifecycl
             raise TypeError("plan must be a BucketLayoutPlan")
         store = cls(device=device, rank=rank, max_pinned_bytes=max_pinned_bytes)
         store._communicator = communicator
+        optimizer_plan = getattr(plan, "optimizer_plan", None)
+        store.optimizer_plan = optimizer_plan
+        store.optimizer_tasks = {} if optimizer_plan is None else dict(optimizer_plan.task_by_id)
+        store.optimizer_task_keys = frozenset(
+            shard.key for task in store.optimizer_tasks.values() for shard in task.shards)
         replicated_optimizers = any(len(bucket.owner_ranks) > 1 for bucket in plan.buckets)
         if replicated_optimizers and communicator is None:
             raise ValueError("Replicated optimizer state requires communicator= on every world rank")
@@ -157,7 +167,7 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _PublicationLifecycl
                 plan.topology.cpu_locality(buffer.cpu_location(member)) is not None for member in buffer.ranks
             ) for buffer in plan.buffers
         )
-        cpu_setup = bool(cpu_buckets) or explicit_placement or replicated_optimizers
+        cpu_setup = bool(cpu_buckets) or explicit_placement or replicated_optimizers or optimizer_plan is not None
         if cpu_setup and communicator is not None:
             communicator.groups.configure_cpu(plan.cpu_communication_plan())
         if cpu_buckets and communicator is None and any(
@@ -255,8 +265,14 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _PublicationLifecycl
                         or spec.optimizer_state_residency != bucket.optimizer_state_residency
                         or spec.grad_storage_dtype != bucket.grad_storage_dtype):
                     raise ValueError(f"Parameter dtype/residency differs from the layout: {key}")
-                optimizer_plan = store._optimizer_plan(spec, tuple(initial.shape))
-                expected_states = set(optimizer_plan.state_names)
+                if key in store.optimizer_task_keys:
+                    tasks = store.optimizer_plan.tasks_by_key[key]
+                    if any(task.optimizer != spec.optimizer for task in tasks):
+                        raise ValueError(f"Optimizer task configuration differs from its parameter: {key}")
+                    expected_states = set()
+                else:
+                    math_plan = store._optimizer_plan(spec, tuple(initial.shape))
+                    expected_states = set(math_plan.state_names)
                 declared = declared_parameters[key]
                 if set(declared.state_names) != expected_states:
                     raise ValueError(f"Optimizer state schema differs from the layout: {key}")
@@ -269,6 +285,12 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _PublicationLifecycl
             failure = error
         finish_setup(failure, "setup")
 
+        if optimizer_plan is not None and communicator is not None:
+            signatures = communicator.groups.exchange_cpu_metadata(optimizer_plan.signature)
+            if any(signature != signatures[0] for signature in signatures[1:]):
+                store.close()
+                raise ValueError("Distributed optimizer task plans disagree across ranks")
+
         if replicated_optimizers:
             # Distinct optimizer owners must start from the same complete
             # parameters and algorithm. Exchange fingerprints, not model data.
@@ -276,7 +298,9 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _PublicationLifecycl
             try:
                 records = {
                     key: (_tensor_fingerprint(initial_values[key]), asdict(spec.optimizer),
-                          store._optimizer_plan(spec, tuple(initial_values[key].shape)).signature)
+                          (tuple(task.math_plan.signature for task in store.optimizer_plan.tasks_by_key[key])
+                           if key in store.optimizer_task_keys else
+                           store._optimizer_plan(spec, tuple(initial_values[key].shape)).signature))
                     for key, spec in specs.items()
                     if plan.bucket_for_parameter(key).optimizer_owners
                 }
@@ -339,9 +363,10 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _PublicationLifecycl
                 if spec.owner_rank == rank:
                     master = view(key, "master")
                     master.copy_(initial)
-                    names = get_optimizer(spec.optimizer).plan(tuple(initial.shape), spec.optimizer).state_names
-                    states = {name: view(key, "state", name) for name in names}
-                    get_optimizer(spec.optimizer).initialize_state_(master, states, spec.optimizer)
+                    if key not in store.optimizer_task_keys:
+                        names = get_optimizer(spec.optimizer).plan(tuple(initial.shape), spec.optimizer).state_names
+                        states = {name: view(key, "state", name) for name in names}
+                        get_optimizer(spec.optimizer).initialize_state_(master, states, spec.optimizer)
                 store.weights.entries[key] = weight
                 store.entries[key] = ParameterEntry(spec, weight, view(key, "gradient"), master, states)
                 store.entries[key].bind_structure_guard(store._state_structure_changed)
@@ -371,6 +396,7 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _PublicationLifecycl
                     raise ValueError("A parameter layout cannot span shared gradient arenas")
             store.weights.configure_parameter_layouts(layouts)
             store.parameter_layouts = layouts
+            store._configure_optimizer_tasks(optimizer_plan)
 
         def refresh_residents() -> None:
             for bucket in store.buckets.values():
@@ -398,7 +424,7 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _PublicationLifecycl
                 # writes before any rank refreshes resident device weights.
                 finish_setup(failure, phase)
                 if phase == "initialization" and replicated_optimizers:
-                    records, failure = {}, None
+                    records, task_records, failure = {}, {}, None
                     try:
                         records = {
                             key: (_tensor_fingerprint(entry.master), tuple(
@@ -407,18 +433,28 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _PublicationLifecycl
                             for key, entry in store.entries.items()
                             if entry.master is not None and plan.bucket_for_parameter(key).optimizer_owners
                         }
+                        task_records = {task_id: tuple((name, _tensor_fingerprint(value))
+                            for name, value in sorted(state.states.items()))
+                            for task_id, state in store.optimizer_unit_states.items()}
                     except Exception as error:
                         failure = error
                     finish_setup(failure, "initialized optimizer state")
-                    packets = communicator.groups.exchange_cpu_metadata(records)
+                    packets = communicator.groups.exchange_cpu_metadata((records, task_records))
                     try:
                         for bucket in plan.buckets:
                             if not bucket.optimizer_owners:
                                 continue
                             for key in bucket.keys:
-                                states = [packets[owner][key] for owner in bucket.owner_ranks]
+                                states = [packets[owner][0][key] for owner in bucket.owner_ranks]
                                 if any(value != states[0] for value in states[1:]):
                                     raise ValueError(f"Initialized optimizer state replicas disagree for {key}")
+                        if optimizer_plan is not None:
+                            copies = {}
+                            for task in optimizer_plan.tasks:
+                                states = packets[task.host_rank][1][task.id]
+                                previous = copies.setdefault(task.unit_key, states)
+                                if previous != states:
+                                    raise ValueError(f"Initialized optimizer task replicas disagree for {task.unit_key}")
                     except BaseException:
                         store.close()
                         raise
@@ -522,6 +558,10 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _PublicationLifecycl
         """
         with self.lock:
             self.weights.require_drained()
+            for candidate in self._optimizer_task_candidates.values():
+                candidate.release()
+            self._optimizer_task_candidates.clear()
+            self.optimizer_unit_states.clear()
             self.entries.clear()
             self.weights.entries.clear()
             self._bucket_backings.clear()
@@ -553,8 +593,10 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _PublicationLifecycl
                                                         for key, entry in self.entries.items()},
                                    optimizer_plans={key: get_optimizer(entry.spec.optimizer).plan(
                                        tuple(entry.backing.shape), entry.spec.optimizer)
-                                       for key, entry in self.entries.items()},
-                                   parameter_layouts=self.parameter_layouts)
+                                       for key, entry in self.entries.items() if key not in self.optimizer_task_keys},
+                                   parameter_layouts=self.parameter_layouts,
+                                   optimizer_task_keys=self.optimizer_task_keys,
+                                   optimizer_task_plan=self.optimizer_plan)
 
     @staticmethod
     def _slot_bytes(layouts: Mapping[str, tuple[Mapping[str, int], int]]) -> int:
@@ -589,6 +631,7 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _PublicationLifecycl
         signature = (host, device, retained_keys)
         with self.lock:
             self.weights.require_drained()
+            self._require_optimizer_tasks_drained()
             if self._slot_signature is not None:
                 if self._slot_signature != signature:
                     raise ValueError("Rebuild the store to change preallocated slot windows")
@@ -647,6 +690,8 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _PublicationLifecycl
 
     def _optimizer_plan(self, spec: ParameterSpec, shape: tuple[int, ...]) -> OptimizerPlan:
         plan = get_optimizer(spec.optimizer).plan(shape, spec.optimizer)
+        if any(state.shape != shape or state.dtype != "float32" for state in plan.states):
+            raise ValueError("Local optimizer storage requires same-shape FP32 state; use an optimizer task")
         cpu_offload = (spec.gradient_residency == "cpu" and spec.master_weight_residency == "cpu"
                        and spec.optimizer_state_residency == "cpu")
         plan.validate_execution(self.device.type, cpu_offload=cpu_offload)
