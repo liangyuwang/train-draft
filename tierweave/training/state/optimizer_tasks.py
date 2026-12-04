@@ -14,6 +14,25 @@ from typing import Any
 from ..optimizers import get_optimizer
 
 
+def _task_math_gradient(gradient: Any, task: Any) -> Any:
+    """Expose all complete update units as one batch, without per-unit copies."""
+    layout = task.unit_layout
+    if layout is None:
+        return gradient
+    if layout.axis == 0:
+        return gradient.reshape(task.math_shape)
+    return gradient.reshape(task.shape[0], -1, layout.block_size).movedim(1, 0)
+
+
+def _task_raw_direction(direction: Any, task: Any) -> Any:
+    """Restore the canonical local/full parameter shape used by shard commits."""
+    if task.unit_layout is None:
+        return direction
+    if task.unit_layout.axis == 1:
+        direction = direction.movedim(0, 1)
+    return direction.reshape(task.shape)
+
+
 @dataclass
 class OptimizerTaskState:
     task: Any
@@ -65,11 +84,13 @@ class _OptimizerTasks:
                 if task.host_rank != self.rank:
                     continue
                 algorithm = get_optimizer(task.optimizer)
-                if algorithm.plan(task.shape, task.optimizer).signature != task.math_plan.signature:
+                if task.unit_layout is not None and not algorithm.supports_independent_matrix_batches:
+                    raise ValueError("Optimizer no longer declares independent matrix-batch semantics")
+                if algorithm.plan(task.math_shape, task.optimizer).signature != task.math_plan.signature:
                     raise ValueError("Optimizer task math plan changed before state allocation")
                 task.math_plan.validate_execution(self.device.type)
                 device = self.device if task.state_residency == "device" else "cpu"
-                states = algorithm.initial_state_for_shape(task.shape, task.optimizer, device=device)
+                states = algorithm.initial_state_for_shape(task.math_shape, task.optimizer, device=device)
                 algorithm._validate_state(states, task.math_plan)
                 if any(value.device != torch.device(device) for value in states.values()):
                     raise ValueError("Optimizer task initializer returned a state on the wrong device")
@@ -152,13 +173,17 @@ class _OptimizerTasks:
                     or not full_gradient.is_floating_point()):
                 raise ValueError("Optimizer task requires its complete gradient on the compute device")
             algorithm = get_optimizer(task.optimizer)
-            if algorithm.plan(task.shape, task.optimizer).signature != task.math_plan.signature:
+            if task.unit_layout is not None and not algorithm.supports_independent_matrix_batches:
+                raise ValueError("Optimizer no longer declares independent matrix-batch semantics")
+            if algorithm.plan(task.math_shape, task.optimizer).signature != task.math_plan.signature:
                 raise ValueError("Optimizer task math plan changed")
             inputs = {name: value.to(device=self.device, non_blocking=True)
                       for name, value in state.states.items()}
+            gradient = _task_math_gradient(full_gradient, task)
             direction, new_states = algorithm.update_direction(
-                algorithm.scale_gradient(full_gradient, coefficient), inputs,
+                algorithm.scale_gradient(gradient, coefficient), inputs,
                 task.optimizer, state.optimizer_step + 1)
+            direction = _task_raw_direction(direction, task)
             # Phase implementations are pure; cloning also separates an
             # unchanged state returned by identity from persistent storage.
             new_states = {name: value.clone() if value is inputs.get(name) else value

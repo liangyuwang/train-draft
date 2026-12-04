@@ -22,6 +22,10 @@ class Optimizer(ABC):
     kind: str
     recipe: str
     plan_generation: int = 0
+    # Explicit promise: leading dimensions batch independent matrices; every
+    # phase, state field and normalization preserves those unit boundaries.
+    # Algorithms that reduce across a whole tensor must leave this disabled.
+    supports_independent_matrix_batches: bool = False
 
     def plan_cache_key(self, config: OptimizerConfig) -> Any:
         """Explicit structural-cache declaration; custom algorithms default to uncached.

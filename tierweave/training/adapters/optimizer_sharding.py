@@ -9,14 +9,18 @@ from ..optimizers.distributed import OptimizerParameterShard
 
 
 def collect_optimizer_parameter_shards(
-    model: Any, parameter_names: Mapping[str, str] | None = None,
+    model: Any, parameter_names: Mapping[str, str] | None = None, *, include_complete: bool = False,
 ) -> tuple[OptimizerParameterShard, ...]:
     """Describe this rank; callers exchange records before global planning.
 
     Logical identity is the first original model path of a tied parameter.
     Storage keys are explicit; their spelling never implies TP coordinates.
-    Complete replicas need no assembly task and are omitted.
+    Complete replicas are omitted by default. ``include_complete=True`` also
+    emits declared complete parameters, allowing explicit optimizer-unit
+    policies at TP size one without changing their mathematical boundaries.
     """
+    if type(include_complete) is not bool:
+        raise TypeError("include_complete must be a bool")
     parameters = dict(model.named_parameters(remove_duplicate=False))
     if parameter_names is not None and (not isinstance(parameter_names, Mapping)
                                        or set(parameter_names) != set(parameters)):
@@ -36,7 +40,7 @@ def collect_optimizer_parameter_shards(
         if declared is None:
             continue
         contract, shard = declared
-        if shard.axis is None or not shard.is_sharded:
+        if not include_complete and (shard.axis is None or not shard.is_sharded):
             continue
         bound = OptimizerParameterShard(logical, key, contract.group.ranks[contract.rank], contract.group, shard)
         if logical in result and result[logical].signature != bound.signature:

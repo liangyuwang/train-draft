@@ -18,6 +18,9 @@ Implementation index (slot: attention; names are registry selections):
     tensor_parallel -> build_tensor_parallel_attention
         PyTorch SDPA; QKV heads/O columns sharded; SP on by default;
         training/prefill; explicit group/handle; dropout=0.
+    torch_tensor_parallel -> build_torch_tensor_parallel_attention
+        Official PyTorch DTensor Colwise/RowwiseParallel and SDPA; same local
+        parameters and canonical shards; SP on by default; training/prefill.
     flash_attn4 -> flash_attention4
         FlashAttention-4 CuTe; local CUDA kernel; training/prefill;
         NVIDIA GPU; dropout=0; no CP.
@@ -377,6 +380,63 @@ def build_tensor_parallel_attention(
     captured at construction. With ``input_spec=None``, standalone dynamic
     execution retains collective metadata validation on every forward.
     """
+    return _build_tensor_parallel_attention(
+        config, group, process_group, sequence_parallel=sequence_parallel, input_spec=input_spec,
+    )
+
+
+@register_component(
+    "attention", "torch_tensor_parallel", modes=("training", "prefill"), backend="torch",
+    contracts=_matching_contracts(
+        "tierweave.attention.torch_tensor_parallel", modes=("training", "prefill"),
+        forward_guarantees={"attention_arithmetic": "backend_defined", "projection_arithmetic": "backend_defined"},
+        backward_guarantees={"arithmetic": "backend_defined"},
+        communication=lambda dtype: (ComponentCommunication(
+            group="tp", adapter="native", forward_protocol="tierweave.parallel.forward.v1",
+            backward_protocol="tierweave.parallel.backward.v1", backends=("gloo", "nccl"),
+            forward=(_channel("shape_metadata", "int64"), _channel("sequence_inputs", dtype),
+                     _channel("projection_partials", dtype, reduction="sum")),
+            backward=(_channel("output_gradients", dtype), _channel("input_gradients", dtype, reduction="sum")),
+            constraints=("Official DTensor layout redistribution and autograd on the caller-owned TP group.",
+                         "SP defaults on: sequence all-gather then SUM reduce-scatter; backward reverses these operations.",
+                         "Without SP: replicated full-sequence input/output, output SUM and input-gradient SUM.",
+                         "An explicit input_spec prepares metadata once; dynamic calls check it collectively.",
+                         "QKV uses an internal rank-major execution view; canonical storage keeps three global row intervals.",
+                         "Projection bias is added after reduction; SP bias gradients require external replica SUM."),
+        ),)),
+    dependencies=("torch>=2.5",), devices=("cpu", "cuda"),
+    constraints=("Explicit GroupSpec and native process_group; num_heads divisible by TP size; dropout=0",
+                 "Causal MHA with complete heads per rank; SDPA; no CP, KV cache or incremental decode",
+                 "SP inputs/outputs are equal contiguous [batch, local_sequence, hidden] shards",
+                 "Local ordinary parameters support functional injection; DTensor execution views are call-scoped",
+                 "Parameter synchronization and loss normalization are caller-declared"),
+    parameter_schema="attention.qkv_projection.v1",
+    parameter_layout_kind="direct", parameter_layout_recipe="attention.qkv_projection.direct.v1",
+)
+def build_torch_tensor_parallel_attention(
+    config: GPTConfig, group: GroupSpec, process_group: Any, *, sequence_parallel: bool = True,
+    input_spec: TensorSpec | None = None,
+) -> Any:
+    """Use official PyTorch TP/SP with the native backend's storage contract.
+
+    See ``build_tensor_parallel_attention`` for sequence, loss and parameter
+    gradient semantics. The public parameters and checkpoint coordinates are
+    identical. Only internal execution views use a rank-major QKV row order;
+    those DTensors must never be interpreted as canonical global QKV weights.
+    DeviceMesh and parallel styles are prepared once from the existing group.
+    Current weights are wrapped without packing or copying at every invocation.
+    """
+    return _build_tensor_parallel_attention(
+        config, group, process_group, sequence_parallel=sequence_parallel, input_spec=input_spec,
+        torch_parallel=True,
+    )
+
+
+def _build_tensor_parallel_attention(
+    config: GPTConfig, group: GroupSpec, process_group: Any, *, sequence_parallel: bool,
+    input_spec: TensorSpec | None, torch_parallel: bool = False,
+) -> Any:
+    """Share mathematical configuration, input admission and canonical shards."""
     if not isinstance(config, GPTConfig):
         raise TypeError("config must be a GPTConfig")
     if not isinstance(group, GroupSpec):
@@ -405,6 +465,11 @@ def build_tensor_parallel_attention(
     local_heads = config.num_heads // group.size
     head_size = config.hidden_size // config.num_heads
     backend = dist.get_backend(process_group)
+    if torch_parallel:
+        from torch.distributed.tensor import DTensor
+
+        execution_device = (torch.device("cuda", torch.cuda.current_device())
+                            if backend == "nccl" else torch.device("cpu"))
     dtypes = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
     prepared_device = None
     prepared_world = None
@@ -512,8 +577,15 @@ def build_tensor_parallel_attention(
     class TensorParallelAttention(nn.Module):
         def __init__(self):
             super().__init__()
-            self.qkv = nn.Linear(config.hidden_size, 3 * local_width, bias=config.bias)
-            self.projection = nn.Linear(local_width, config.hidden_size, bias=config.bias)
+            if torch_parallel:
+                from ..parallel_linear import make_torch_parallel_linears
+
+                self.qkv, self.projection = make_torch_parallel_linears(
+                    config.hidden_size, local_width, config.bias, group, process_group, sequence_parallel,
+                )
+            else:
+                self.qkv = nn.Linear(config.hidden_size, 3 * local_width, bias=config.bias)
+                self.projection = nn.Linear(local_width, config.hidden_size, bias=config.bias)
             self.parallel_group = group
             self.parallel_process_group = process_group
             self.parallel_signature = (
@@ -522,10 +594,14 @@ def build_tensor_parallel_attention(
                 "qkv=head-sharded;projection=column-sharded;projection-bias=replicated;"
                 f"input_spec={input_spec!r}"
             )
+            if torch_parallel:
+                self.parallel_signature += f";implementation=torch_dtensor;torch={torch.__version__}"
 
         def _check_input(self, hidden):
             if not isinstance(hidden, torch.Tensor):
                 raise TypeError("TP attention expects a Tensor")
+            if torch_parallel and isinstance(hidden, DTensor):
+                raise TypeError("Official TP attention expects an ordinary local Tensor, not a DTensor")
             if input_spec is not None:
                 # Native membership is immutable. Guard its registration and
                 # WORLD generation instead of rediscovering members each call.
@@ -540,21 +616,41 @@ def build_tensor_parallel_attention(
             _validate_process_group(group, process_group)
             shape = tuple(hidden.shape) if hidden.ndim == 3 else (-1, -1, -1)
             dtype = dtypes.index(hidden.dtype) if hidden.dtype in dtypes else -1
-            return check_metadata(shape, dtype, hidden.layout == torch.strided, hidden.device)
+            strided = hidden.layout == torch.strided
+            if torch_parallel:
+                # DTensor.from_local can silently move tensors to the mesh
+                # device. Validate collectively before entering its hooks.
+                return check_metadata(shape, dtype, strided and hidden.device == execution_device, execution_device)
+            return check_metadata(shape, dtype, strided, hidden.device)
 
         def forward(self, hidden):
+            if torch_parallel and torch.is_inference_mode_enabled():
+                # Older PyTorch process-group workers write collective outputs
+                # outside InferenceMode. Allocate ordinary no-grad tensors so
+                # prefill remains valid without copying weights or activations.
+                with torch.inference_mode(False), torch.no_grad():
+                    return self._forward(hidden)
+            return self._forward(hidden)
+
+        def _forward(self, hidden):
             batch, length = self._check_input(hidden)
-            projected_input = (GatherSequence.apply(hidden) if sequence_parallel
-                               else CopyToTensorParallel.apply(hidden))
+            if torch_parallel:
+                projected_input = hidden
+            else:
+                projected_input = (GatherSequence.apply(hidden) if sequence_parallel
+                                   else CopyToTensorParallel.apply(hidden))
             full_length = length * group.size if sequence_parallel else length
             q, k, v = self.qkv(projected_input).reshape(
                 batch, full_length, 3, local_heads, head_size,
             ).permute(2, 0, 3, 1, 4).unbind(0)
             attended = F.scaled_dot_product_attention(q, k, v, is_causal=True, dropout_p=0.0)
-            partial = F.linear(attended.transpose(1, 2).reshape(batch, full_length, local_width),
-                               self.projection.weight)
-            output = (ReduceScatterSequence.apply(partial) if sequence_parallel
-                      else ReduceTensorParallel.apply(partial))
+            attended = attended.transpose(1, 2).reshape(batch, full_length, local_width)
+            if torch_parallel:
+                output = self.projection(attended)
+            else:
+                partial = F.linear(attended, self.projection.weight)
+                output = (ReduceScatterSequence.apply(partial) if sequence_parallel
+                          else ReduceTensorParallel.apply(partial))
             return output if self.projection.bias is None else output + self.projection.bias
 
     module = declare_parameter_layout(TensorParallelAttention(), "attention.qkv_projection.direct.v1")
@@ -764,4 +860,5 @@ def build_transformer_engine_attention(
 
 
 __all__ = ("sdpa_attention", "eager_attention", "flash_attention", "flash_attention4",
-           "build_context_parallel_attention", "build_transformer_engine_attention", "build_tensor_parallel_attention")
+           "build_context_parallel_attention", "build_transformer_engine_attention", "build_tensor_parallel_attention",
+           "build_torch_tensor_parallel_attention")

@@ -6,6 +6,7 @@ placement, complete-unit owners, communication, temporary leases, acceptance of 
 gradient statistics, and versioned publication.
 
 Navigation: [contracts](#contracts-and-common-logic), [TP task execution](#tp-task-execution),
+[independent matrix units](#independent-matrix-units-and-per-head-muon),
 [placement](#placement-and-offload), [extensions](#adding-an-algorithm),
 [checkpoint and verification](#algorithm-api-and-verification).
 
@@ -18,7 +19,7 @@ Phase kind describes data dependencies, not the required device. Matrix paramete
 can use AdamW; matrix phases can support CPU and CUDA. Muon preserves the final two
 matrix dimensions with independent batch dimensions such as `[experts, out, in]`.
 Each optimizer call consumes its complete logical matrix or matrix batch.
-Explicit TP tasks reconstruct that unit from storage shards. Parameter-to-algorithm
+Explicit TP tasks reconstruct that unit when it spans storage shards. Parameter-to-algorithm
 selection remains an application/adapter decision.
 
 ## Contracts and common logic
@@ -64,7 +65,7 @@ The common task path follows the host-task abstraction in
 [Canzona section 4](https://arxiv.org/pdf/2602.06079#page=5). The numerical
 optimizer still receives a complete gradient and its state; it contains no TP
 collectives. Static planning assigns each task a compute host, allocates its full
-state there, and groups tasks into bounded communication microgroups. Each group
+state there, and groups tasks into bounded microgroups. Each communication group
 uses two fused All-to-All exchanges: gradient shards to task hosts, then update
 shards back to local master owners. Parameter values and optimizer states are
 not exchanged across TP during an update.
@@ -123,13 +124,90 @@ available only when the old `initialize_state_` hook is unchanged; custom
 weight-dependent initializers must explicitly provide the new initialization
 contract. Unmanaged legacy arena updates still require same-shape state.
 
-Current tasks represent complete declared global parameters, including matrix
-batches. Automatic per-head/gate optimizer policy selection is a separate feature.
+At the low-level planning API, omitting `optimizer_unit_layouts` keeps complete
+declared global parameters, including matrix batches. The planner does not infer
+heads or gates from parameter names or shapes. Model-aware callers select smaller
+matrices through explicit layouts, as described below.
 Task configuration, host assignment and shard layout are fixed for the store;
 changing them requires rebuilding the plan and storage. The implementation does
 not distribute the internal NS/SVD operations of a single task across ranks.
 CPU/Gloo correctness and graph certification do not establish CUDA/NCCL overlap
 or NVIDIA GPU throughput; measure those on the target hardware.
+
+## Independent matrix units and per-head Muon
+
+`OptimizerUnitLayout(axis, block_size)` declares equal-width independent matrices
+inside a canonical 2D parameter. It is an optimizer policy, separate from physical
+parameter layout and TP partitioning. Its block size stays fixed as TP changes.
+The attention training example defaults to per-head Muon for QKV and O. Per-head
+Muon changes the algorithm and is not claimed equivalent to applying Muon once
+to a fused projection matrix.
+
+For attention with hidden width `H` and head dimension `d`, use these policies:
+
+| Parameter | Unit layout | Matrix consumed by each independent update |
+| --- | --- | --- |
+| Q, K, V, or canonical fused QKV | `OptimizerUnitLayout(0, d)` | `[d, H]` |
+| Output projection O | `OptimizerUnitLayout(1, d)` | `[H, d]` |
+
+The planner batches complete local units in a leading dimension. Momentum,
+normalization, Newton–Schulz iterations and aspect-ratio scaling operate on each
+matrix independently. Heads are not concatenated into a larger update matrix;
+the implementation invokes the optimizer once per tensor batch, without a Python
+loop launching math separately for each head. In particular, O's shape scaling
+uses `[H, d]`, not the whole projection shape.
+
+```python
+from tierweave.training.optimizers import OptimizerUnitLayout
+
+# Include explicit complete declarations so TP=1 uses the same unit policy.
+local_bindings = collect_optimizer_parameter_shards(
+    model, parameter_names, include_complete=True,
+)
+# Exchange declarations as in the TP task setup above, then:
+plan = plan_bucket_layout(
+    global_parameter_descriptions, groups,
+    optimizer_parameter_shards=all_bindings,
+    optimizer_configs={"attention.qkv.weight": muon, "attention.projection.weight": muon},
+    optimizer_unit_layouts={
+        "attention.qkv.weight": OptimizerUnitLayout(axis=0, block_size=head_dim),
+        "attention.projection.weight": OptimizerUnitLayout(axis=1, block_size=head_dim),
+    },
+)
+```
+
+Layout keys are a subset of `optimizer_configs`; omitted keys keep their complete
+parameter policy. The collector reads declared shard coordinates and does not infer
+heads from names or shapes. A full unit is local only if the shard contains the
+whole parameter, or its axis matches the unit axis and every interval boundary
+aligns with the block size. This also handles disjoint fused-QKV intervals.
+
+When all shards contain complete units, each local batch and its state stay on the
+actual DP optimizer owner. Its graph has no optimizer gather/scatter or transport
+buffers. Otherwise the existing task path assembles the complete parameter gradient,
+applies the same independent-unit math, and returns directions to shard owners.
+Changing TP never silently changes the unit dimensions. Model TP/SP communication,
+DP/HSDP gradient reduction, finite checks, global clipping and publication remain.
+
+Local and communicating batches share the bounded optimizer window. Persistent
+state, candidate state, gradient/direction buffers, offload leases and a conservative
+FP32 layout-conversion buffer are budgeted; local batches omit transport buffers.
+Local batches cannot migrate to a different host to satisfy a memory limit.
+HSDP fingerprints compare corresponding canonical unit regions across state copies,
+rather than comparing different TP head batches. Layouts are part of checkpoint
+signatures; changing units or topology requires an explicit conversion/rebuild.
+
+Algorithms must declare `supports_independent_matrix_batches = True` before they
+can use this policy. That promises independence across leading dimensions for all
+phases, states and normalization. Muon and AdamW declare it; custom optimizers default
+to false. The current layout contract supports fixed-size row/column blocks in 2D
+parameters; arbitrary indexed or heterogeneous units require a further contract.
+
+In the runnable example and its `training_session`, selecting Muon without a
+unit option uses `head` for QKV and O. `--muon-unit whole` explicitly restores
+whole-matrix updates; other parameters retain their existing policy. AdamW remains
+the default optimizer and keeps its existing behavior. Both native and official
+PyTorch TP backends use the same canonical unit policy.
 
 ## Placement and offload
 

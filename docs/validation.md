@@ -1,5 +1,81 @@
 # Validation boundaries
 
+## Independent optimizer units and per-head Muon (2026-12-04)
+
+The [explicit unit policy](optimizers.md#independent-matrix-units-and-per-head-muon)
+preserves fixed mathematical block sizes across TP degrees. QKV row-head units
+and O column-head units run as batched independent matrices. Complete local
+batches stay on the actual DP owner and emit no optimizer collectives; units
+crossing TP boundaries use the existing assembly/scatter path with the same math.
+
+The full suite ran **1,449 tests with 21 skips and no failures** in 45.508 seconds
+using the existing Python 3.11/PyTorch 2.5.1 CPU environment. Static validation
+checked 326 Python files and 144 project modules with zero errors;
+`git diff --check` passed. Skips cover CUDA/NCCL or optional external kernel
+backends unavailable or not enabled in this environment.
+
+After making `head` the attention Muon entry point's default, all 12 targeted
+headwise/TP training tests passed in 13.083 seconds. The headwise full-model tests
+omit the unit option, whole-matrix references explicitly request `whole`, and
+AdamW retains its default. Both the default AdamW CLI and official-TP Muon CLI
+without `--muon-unit` completed two steps on two ranks. Static and diff checks
+also passed after this default change.
+
+Real Gloo full-model tests compare native TP=1/2/4 and official PyTorch TP=2 with
+the same dense reference for two updates. The reference calls Muon separately on
+each 2D head slice, checking normalization, Newton–Schulz, aspect-ratio scaling,
+momentum, loss and parameter values. The local path rejects any attempted
+optimizer all-to-all. Four-rank TP2×DP2 tests cover deliberately crossed ZeRO
+owners, HSDP state copies, global clipping, checkpoint roundtrips and lease cleanup.
+A separate TP2 test cuts units across ranks and checks actual all-to-all counts
+and numerical agreement with independent units.
+
+The local path also checks no-update state preservation, nonfinite rejection
+before persistent writes, and recovery followed by a correct update. Metadata and
+state tests cover row/column blocks, disjoint QKV intervals, uneven complete-unit
+counts, exact coverage, batch-capability rejection, original coordinate validation,
+checkpoint layout mismatch and conservative layout-conversion memory. Graph tests
+certify mixed local/communicating windows without cross-rank cycles and preserve
+reader, commit and publication dependencies.
+
+The two-rank CLI completed two steps with
+`--tp-backend torch --optimizer muon --muon-unit head`. No dependency was installed
+or vendored. These CPU/Gloo checks establish neither CUDA/NCCL numerical behavior
+nor NVIDIA GPU performance, overlap or a convergence advantage over whole-matrix Muon.
+
+## Official PyTorch TP/SP backend (2026-12-03)
+
+The optional `torch_tensor_parallel` Attention backend uses public PyTorch
+DTensor, DeviceMesh and TP styles with local ordinary parameter storage. Its
+canonical QKV/O shapes and shard coordinates match the native implementation,
+including the complete fused QKV matrix used by Muon. See the
+[backend contract](component_backends.md#official-pytorch-tpsp-attention).
+
+The full suite ran **1,425 tests with 21 skips and no failures** in 37.371 seconds
+using the existing Python 3.11/PyTorch 2.5.1 CPU environment. Static validation
+checked 321 Python files and 143 project modules with zero errors;
+`git diff --check` passed. No dependency was installed or vendored.
+
+Real Gloo subgroup tests compare outputs, input gradients and all local
+parameter gradients with both native TP and complete-model references, with SP
+on/off, bias on/off, recompute, and inference-mode prefill. They verify ordinary
+completed Tensor results, current-weight injection after moving placeholders to
+meta, meta construction, unchanged canonical shards, and wrapping the actual
+weight tensors without repacking. Warm calls reject repartitioning, mesh/group
+rediscovery and the native backend's communication path. Invalid input layouts,
+external DTensors, meta weights and destroyed groups are rejected.
+
+Two-rank complete-model training checks AdamW and full-matrix Muon across
+retain/recompute and resident/streamed storage for two steps, including cached
+plan reuse, host optimizer states and released leases/buffers. The CLI completed
+two steps on both ranks with `--tp-backend torch --optimizer muon`.
+
+Communication uses synchronous official layout redistribution with its own
+autograd. PyTorch 2.5.1 inference-mode collective allocation is handled by an
+ordinary no-grad execution scope; gradients remain disabled. These CPU/Gloo
+checks do not establish CUDA/NCCL execution, NVIDIA GPU throughput, or improved
+communication/computation overlap.
+
 ## TP matrix optimizer tasks (2026-12-03)
 
 The [optimizer task protocol](optimizers.md#tp-task-execution) routes TP gradient

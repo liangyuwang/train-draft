@@ -40,7 +40,7 @@ def _dense_model(config, num_experts):
     return model
 
 
-def _worker(rank, rendezvous, optimizer_kind="adamw"):
+def _worker(rank, rendezvous, optimizer_kind="adamw", tp_backend="native"):
     import torch
     import torch.distributed as dist
     from examples.train_parallel_modules import loss_sum, synthetic_batch
@@ -54,8 +54,9 @@ def _worker(rank, rendezvous, optimizer_kind="adamw"):
                             timeout=timedelta(seconds=40))
     try:
         config = GPTConfig(vocab_size=17, hidden_size=8, num_heads=2, num_layers=1, bias=False)
-        policies = ("retain", "recompute") if optimizer_kind == "adamw" else ("recompute",)
-        residencies = ("resident", "streamed") if optimizer_kind == "adamw" else ("streamed",)
+        all_placements = optimizer_kind == "adamw" or tp_backend == "torch"
+        policies = ("retain", "recompute") if all_placements else ("recompute",)
+        residencies = ("resident", "streamed") if all_placements else ("streamed",)
         for policy in policies:
             for residency in residencies:
                 reference = _dense_model(config, 4)
@@ -68,7 +69,9 @@ def _worker(rank, rendezvous, optimizer_kind="adamw"):
                 states = ({name: get_optimizer(settings[name]).initial_state(parameter, settings[name])
                            for name, parameter in reference_parameters.items()} if optimizer is None else {})
                 with training_session(config, num_experts=4, activation_policy=policy,
-                    residency=residency, optimizer=optimizer_kind) as (engine, control, parameter_names, sharding):
+                    residency=residency, optimizer=optimizer_kind,
+                    muon_unit="whole" if optimizer_kind == "muon" else None,
+                    tp_backend=tp_backend) as (engine, control, parameter_names, sharding):
                     by_key = {key: name for name, key in parameter_names.items()}
                     # Different TP slices never share a parameter replica key;
                     # complete EP experts retain their canonical global names.
@@ -78,6 +81,7 @@ def _worker(rank, rendezvous, optimizer_kind="adamw"):
                     if optimizer is None:
                         assert {task.unit_key for task in engine.store.optimizer_plan.tasks} == {
                             "attention.qkv.weight", "attention.projection.weight"}
+                    cached_template = None
                     for step in range(2):
                         hidden, target = synthetic_batch(config, 2, step)
                         reference.zero_grad(set_to_none=True)
@@ -100,6 +104,11 @@ def _worker(rank, rendezvous, optimizer_kind="adamw"):
                         batch = Microbatch(hidden[:, shard].contiguous(), target[:, shard].contiguous())
                         result = engine.train_step([batch], loss_sum, control_group=control,
                                                    loss_scale=1 / target.numel())
+                        assert len(engine._plan_cache) == 1
+                        template = next(iter(engine._plan_cache.values())).template
+                        if cached_template is not None:
+                            assert template is cached_template, "Second update rebuilt the training template"
+                        cached_template = template
                         actual_loss = torch.tensor(result.local_loss, dtype=torch.float64)
                         dist.all_reduce(actual_loss)
                         torch.testing.assert_close(actual_loss, expected_loss.double(), rtol=2e-5, atol=2e-6)
@@ -131,13 +140,13 @@ def _worker(rank, rendezvous, optimizer_kind="adamw"):
 @unittest.skipUnless(importlib.util.find_spec("torch") and importlib.util.find_spec("numpy"),
                      "PyTorch and NumPy are required for distributed object certification")
 class TensorParallelTrainingTests(unittest.TestCase):
-    def run_worker(self, optimizer_kind):
+    def run_worker(self, optimizer_kind, tp_backend="native"):
         environment = dict(os.environ, OMP_NUM_THREADS="1", MKL_NUM_THREADS="1")
         with tempfile.TemporaryDirectory(prefix="tierweave-tp-training-") as directory:
             rendezvous = (Path(directory) / "rendezvous").as_uri()
             workers = [subprocess.Popen(
                 [sys.executable, "-B", "-m", "tests.test_tensor_parallel_training", "worker",
-                 str(rank), rendezvous, optimizer_kind],
+                 str(rank), rendezvous, optimizer_kind, tp_backend],
                 cwd=Path(__file__).resolve().parents[1], env=environment,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
             ) for rank in range(2)]
@@ -156,9 +165,16 @@ class TensorParallelTrainingTests(unittest.TestCase):
     def test_tp_attention_muon_matches_complete_matrix_reference(self):
         self.run_worker("muon")
 
+    def test_torch_tp_sp_ep_two_steps_match_dense_for_both_policies_and_residencies(self):
+        self.run_worker("adamw", "torch")
+
+    def test_torch_tp_muon_matches_complete_matrix_for_both_policies_and_residencies(self):
+        self.run_worker("muon", "torch")
+
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "worker":
-        _worker(int(sys.argv[2]), sys.argv[3], sys.argv[4] if len(sys.argv) > 4 else "adamw")
+        _worker(int(sys.argv[2]), sys.argv[3], sys.argv[4] if len(sys.argv) > 4 else "adamw",
+                sys.argv[5] if len(sys.argv) > 5 else "native")
     else:
         unittest.main()

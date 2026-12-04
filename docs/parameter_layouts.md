@@ -22,14 +22,14 @@ Navigation:
 
 ## Declare and plan
 
-All 22 builtins explicitly declare their layout in the registry and on each
+All 23 builtins explicitly declare their layout in the registry and on each
 constructed module. Ordinary direct components participate in the same checks;
 they do not create artificial packs or change the planner's parameter ordering.
 
 | Components | Default layout |
 | --- | --- |
 | Position-aware learned embeddings, linear head, all three RMSNorm implementations | Direct |
-| SDPA, eager, FlashAttention-2/4, native CP, TE CP, TP/SP | Direct local QKV/projection parameters |
+| SDPA, eager, FlashAttention-2/4, native CP, TE CP, native/PyTorch TP/SP | Direct local QKV/projection parameters |
 | Reference and FLA Gated DeltaNet | Direct projections, decay/beta parameters and output norm |
 | GELU, SwiGLU, Liger SwiGLU, native EP with default experts | Direct |
 | ScatterMoE, SonicMoE, DeepEP + DeepGEMM, FlashComm | Packed experts plus direct router |

@@ -42,7 +42,7 @@ class StorageSignatures:
             algorithm = previous[4] if previous is not None and entry.spec is previous[0] else get_optimizer(entry.spec.optimizer)
             guard = algorithm_guards.get(id(algorithm))
             if guard is None:
-                guard = (algorithm.recipe, algorithm.plan_generation,
+                guard = (algorithm.recipe, algorithm.plan_generation, algorithm.supports_independent_matrix_batches,
                          *(getattr(method, "__func__", method) for method in (
                              algorithm.plan_cache_key, algorithm.state_specs, algorithm.phases,
                              algorithm.cpu_offload_boundary, algorithm.workspace_bytes)))
@@ -56,7 +56,9 @@ class StorageSignatures:
             tasks = () if optimizer_plan is None else optimizer_plan.tasks_by_key.get(key, ())
             if tasks and any(task.optimizer != spec.optimizer for task in tasks):
                 raise ValueError("Distributed optimizer configuration changed; rebuild its task plan and engine")
-            math_shape = tasks[0].shape if tasks else shape
+            if tasks and tasks[0].unit_layout is not None and not algorithm.supports_independent_matrix_batches:
+                raise ValueError("Optimizer no longer declares independent matrix-batch semantics")
+            math_shape = tasks[0].math_shape if tasks else shape
             plan = algorithm.plan(math_shape, spec.optimizer)
             if tasks and plan.signature != tasks[0].math_plan.signature:
                 raise ValueError("Distributed optimizer mathematics changed; rebuild its task plan and storage")

@@ -1,13 +1,15 @@
 # Tensor, sequence, expert and context parallel modules
 
-EP belongs to the MoE component; TP/SP and CP belong to Attention. All are
-available through `tierweave.modeling.gpt.components`, using the same factory
-interface as the dense components. There is no separate `modeling.parallel`
-strategy layer. The repository supplies reference implementations composed from
-PyTorch Linear, activation, SDPA and autograd collectives; applications may supply
-their own factories or wrappers for existing libraries. There are no custom CUDA
-kernels or mandatory third-party kernel dependencies. Attention-only TP with
-default SP and explicit complete-matrix optimizer tasks across TP shards are available.
+The built-in MoE component provides EP, and Attention provides TP/SP and CP
+implementations through `tierweave.modeling.gpt.components`. They use the same
+factory interface as dense components. SP also governs the sequence layout of
+surrounding per-token operations. There is no separate `modeling.parallel`
+strategy layer. Native references compose PyTorch Linear, activation, SDPA and
+autograd collectives; the official PyTorch TP backend uses DTensor and TP styles
+for the projection communication. Applications may supply their own factories
+or wrappers for existing libraries. There are no custom CUDA kernels or mandatory
+third-party kernel dependencies. Attention-only TP with default SP and explicit
+complete-matrix or explicit independent-unit optimizer tasks across TP shards are available.
 
 The [component backend catalogue](component_backends.md) lists registered
 training/prefill/decode capabilities and optional local kernels. Its ScatterMoE
@@ -22,7 +24,7 @@ unchanged.
 | EP MoE | Independent local tokens, `[N,H]` or `[B,S,H]`; output has the same shape. Token counts may differ or be zero. | Router copies share one replica group. Each expert is a complete parameter set present only on its owner lane and any actual expert-DP replicas. |
 | CP Attention | Already-sharded `[B,S_local,H]`; equal-length, contiguous sequence intervals in group-rank order. Output contains the same local query positions. | Complete QKV and output-projection parameters are replicated over the sequence partitions and any actual DP replicas. |
 | TE CP Attention | Already-sharded `[B,S_local,H]` using DualChunkSwap: rank `r` owns global chunks `r` and `2P-1-r` out of `2P` chunks. Local length must be even. | Same complete replicated QKV/projection parameters; local gradient contributions are SUM-reduced once. |
-| TP Attention with SP | Equal contiguous `[B,S_local,H]` sequence shards; gather before QKV, reduce-scatter after O. | QKV rows and O columns are complementary shards. O bias is replicated and its local token gradients need SUM. |
+| TP Attention with SP, native or PyTorch DTensor | Equal contiguous `[B,S_local,H]` sequence shards; gather before QKV, reduce-scatter after O. | QKV rows and O columns are complementary shards. O bias is replicated and its local token gradients need SUM. |
 
 ## Attention TP with default SP
 
@@ -47,16 +49,22 @@ model = build_gpt(config, components,
 local_logits = model(local_token_ids)  # [B, T_local, vocab_size]
 ```
 
-The attention factory defaults `sequence_parallel=True`. The first implementation
-uses causal SDPA MHA with `dropout=0` and complete heads per rank; `num_heads`
-must be divisible by the TP size. It does not add GQA, Gated DeltaNet TP,
-CP+TP composition, packed masks or incremental decode. NCCL uses native
-all-gather/reduce-scatter; the CPU Gloo reference emulates reduce-scatter using
-all-reduce and slicing. An explicit `input_spec` prepares fixed local shape,
+Select `build_tensor_parallel_attention` (`tensor_parallel`) for the native
+reference or `build_torch_tensor_parallel_attention` (`torch_tensor_parallel`)
+for the official PyTorch TP implementation. Both factories take the same explicit
+group, process group and optional `input_spec`, and default `sequence_parallel=True`.
+They use causal SDPA MHA with `dropout=0` and complete heads per rank; `num_heads`
+must be divisible by the TP size. Neither adds GQA, Gated DeltaNet TP,
+CP+TP composition, packed masks or incremental decode. The native backend uses
+NCCL all-gather/reduce-scatter and emulates Gloo reduce-scatter using all-reduce
+and slicing. The official backend delegates projection collectives and their
+autograd rules to PyTorch DTensor and `ColwiseParallel`/`RowwiseParallel`.
+An explicit `input_spec` prepares fixed local shape,
 dtype and the communication device once, with collective agreement during
 construction. All participants must choose the same preparation protocol.
-Warm forward/recompute then use local guards and the real activation collectives,
-without metadata all-gather, host metadata extraction or group rediscovery.
+TierWeave's warm forward/recompute then use local guards and the real activation
+collectives, without its dynamic metadata all-gather or host metadata extraction.
+The official backend retains PyTorch's own DTensor operator dispatch.
 Omitting `input_spec` retains cross-rank input validation on each call for the
 dynamic reference path. Neither mode is evidence of measured high-performance
 communication/compute overlap.
@@ -67,6 +75,25 @@ by `core.ParameterShardingContract`. `collect_parameter_sharding(model)` exposes
 these facts independently of the existing contiguous/packed physical layout.
 Weights must be initialized/loaded from the corresponding global regions;
 constructing independently seeded shards is not a full-model checkpoint loader.
+
+The official backend keeps these same local ordinary parameters, names and
+optimizer boundaries. Each call wraps the currently supplied weights in
+temporary DTensor execution views. QKV's execution view uses rank-major rows,
+`[Q_0; K_0; V_0; Q_1; K_1; V_1; ...]`, so each local stored tensor is a contiguous
+`Shard(0)`. Its output is converted to a local tensor before interpreting the
+local heads. Canonical checkpoint and optimizer coordinates remain
+`[Q_all; K_all; V_all]`; the private DTensor ordering is not an exported parameter
+schema. No full QKV weight is assembled or repacked on forward. The output
+projection uses its ordinary column shard, and its bias is added as a local
+tensor after the output reduction.
+
+This boundary preserves functional weight injection, streamed/resident storage,
+retain/recompute and full-matrix Muon tasks. The existing native training adapter
+declares a whole forward/backward communication protocol for either backend;
+it does not expose each internal projection collective as a separate graph task.
+An installed PyTorch with the public DTensor/TP interfaces is required; no extra
+dependency package is introduced. See the
+[official backend contract](component_backends.md#official-pytorch-tpsp-attention).
 
 The ordinary learned embedding accepts `position_offset`; a custom input path
 may instead pass explicit `position_ids` to its forward. It has no SP-specific
@@ -98,14 +125,25 @@ those semantics, so model composition does not infer a generic FFN restriction.
 Muon and other reduction/matrix-phase optimizers require a matching
 [complete-unit task plan](optimizers.md#tp-task-execution). The common executor
 gathers gradients to static hosts, runs complete optimizer math with host-resident
-state, and returns update shards. Run TP+SP attention followed by existing EP MoE:
+state, and returns update shards. An explicit [per-head unit policy](optimizers.md#independent-matrix-units-and-per-head-muon)
+keeps complete head batches on their DP owners without optimizer gather/scatter.
+Run TP+SP attention followed by existing EP MoE:
 
 ```sh
 torchrun --standalone --nproc-per-node=2 -m examples.train_tensor_parallel --device cpu --steps 2
 torchrun --standalone --nproc-per-node=2 -m examples.train_tensor_parallel --device cpu --optimizer muon --steps 2
+torchrun --standalone --nproc-per-node=2 -m examples.train_tensor_parallel --device cpu --tp-backend torch --optimizer muon --steps 2
+torchrun --standalone --nproc-per-node=2 -m examples.train_tensor_parallel --device cpu --optimizer muon --muon-unit whole --steps 2
 python -m unittest tests.test_tensor_parallel_attention tests.test_tensor_parallel_gpt tests.test_tensor_parallel_training -v
 ```
 
+The example defaults to `--tp-backend native`; `--tp-backend torch` selects the
+official implementation without changing storage or optimizer configuration.
+Selecting `--optimizer muon` defaults to `--muon-unit head` for independent Q/K/V
+and O head matrices. Use `--muon-unit whole` for whole-matrix Muon; these are
+different mathematical update policies. The same head dimensions apply at every
+TP size. Complete local heads need no optimizer unit-assembly communication;
+TP/SP and DP collectives remain. AdamW remains the default optimizer.
 The Gloo checks compare forward/backward with unsharded references and exercise
 two AdamW steps under retain/recompute and resident/streamed storage, plus full-matrix
 Muon updates and host states through the model's joint communication plan. GPU/NCCL

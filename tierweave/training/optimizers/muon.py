@@ -13,6 +13,7 @@ from .config import OptimizerConfig
 class MuonOptimizer(Optimizer):
     kind = "muon"
     recipe = "tierweave.muon.v1"
+    supports_independent_matrix_batches = True
 
     def plan_cache_key(self, config: OptimizerConfig) -> Any:
         return (config.orthogonal_dtype,) if type(self) is MuonOptimizer else None

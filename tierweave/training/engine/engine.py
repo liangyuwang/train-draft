@@ -252,7 +252,7 @@ class TrainingEngine(_PhaseOperations, _PlanOperations, _CommunicationOperations
                     and getattr(spec, "master_weight_residency", "cpu") == "cpu"
                     and getattr(spec, "optimizer_state_residency", "cpu") == "cpu"))
         if self.optimizer_plan is not None:
-            if communicator is None:
+            if self.optimizer_plan.groups and communicator is None:
                 raise ValueError("Distributed optimizer tasks require a communicator")
             for group in self.optimizer_plan.groups:
                 if store.rank in group.ranks and communicator.groups.resolve(group.name)[0] != group:

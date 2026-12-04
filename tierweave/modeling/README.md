@@ -20,7 +20,8 @@ examples live in the linked guides; this page is the navigation entry point.
 | [components/contracts.py](gpt/components/contracts.py) | Correlated mode, precision and communication requirements |
 | [components/precision_recipes.py](gpt/components/precision_recipes.py) | Shared declarations selected explicitly by factories |
 | [components/utils.py](gpt/components/utils.py) | Shared backend loading and input/group validation helpers |
-| [attention/softmax.py](gpt/components/attention/softmax.py) | Causal softmax attention, including local, CP and TP/SP implementations |
+| [components/parallel_linear.py](gpt/components/parallel_linear.py) | Official PyTorch TP projection hooks and temporary DTensor views of local weights |
+| [attention/softmax.py](gpt/components/attention/softmax.py) | Causal softmax attention, including local, CP and native/PyTorch DTensor TP/SP implementations |
 | [attention/gated_delta.py](gpt/components/attention/gated_delta.py) | Gated DeltaNet reference recurrence and optional FLA implementation |
 | [ffn/dense.py](gpt/components/ffn/dense.py) | Dense feed-forward computation with configurable activation/gating |
 | [ffn/moe.py](gpt/components/ffn/moe.py) | Routed expert computation and its local/distributed implementations |

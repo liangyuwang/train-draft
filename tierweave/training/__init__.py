@@ -9,6 +9,7 @@ Internal imports use the owning leaf module, not this aggregate API.
 from .adapters.contracts import Block, BlockCommunication, BlockPlan, ForwardState, GradientSink, Invocation
 from .state.ownership import OptimizerOwnership, ParameterPlacement
 from .optimizers.contracts import OptimizerPhaseSpec, OptimizerPlan, OptimizerStateSpec
+from .optimizers.units import OptimizerUnitLayout
 from .pipeline.schedule_contracts import PipelineScheduleView, ScheduledOperation, VirtualPipelineScheduleView
 from .policy.contracts import AdapterPrecisionProfile, ParameterPrecision, ResolvedBlockPrecision
 from .state.layout import BucketHierarchy, BucketLayout, BucketLayoutPlan, OptimizerShardLayout, ParameterLayoutSpec, PersistentBufferSpec
@@ -51,6 +52,7 @@ __all__ = [
     "OptimizerPhaseSpec",
     "OptimizerPlan",
     "OptimizerStateSpec",
+    "OptimizerUnitLayout",
     "PipelineScheduleView",
     "ScheduledOperation",
     "VirtualPipelineScheduleView",

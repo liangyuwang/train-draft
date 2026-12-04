@@ -626,7 +626,7 @@ class BucketLayoutPlan:
             for task in self.optimizer_plan.tasks:
                 if task.host_rank not in ranks:
                     raise ValueError("Distributed optimizer host must participate in the parameter registry")
-                if not set(task.group.ranks).issubset(ranks):
+                if task.needs_communication and not set(task.group.ranks).issubset(ranks):
                     raise ValueError("Distributed optimizer collective participants require registered parameters")
                 task_stage = managed[task.shards[0].key].stage
                 host_stages = hosted_stages.get(task.host_rank, (stages_by_rank.get(task.host_rank),))

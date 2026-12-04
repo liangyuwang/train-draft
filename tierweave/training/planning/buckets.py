@@ -8,6 +8,7 @@ import math
 from ...core.communication import GroupSpec
 from ...core.parameter_layout import ParameterPack
 from ..optimizers import OptimizerConfig
+from ..optimizers.units import OptimizerUnitLayout
 from ..optimizers.distributed import OptimizerParameterShard
 from ..state.layout import BucketHierarchy, BucketLayout, BucketLayoutPlan, OptimizerShardLayout, ParameterLayoutSpec, ParameterRegion, PersistentBufferSpec, validate_parameter_layouts
 from ..state.ownership import OptimizerOwnership
@@ -349,6 +350,7 @@ def plan_bucket_layout(
     parameter_layouts: Sequence[ParameterPack] = (),
     optimizer_parameter_shards: Sequence[OptimizerParameterShard] = (),
     optimizer_configs: Mapping[str, OptimizerConfig] | None = None,
+    optimizer_unit_layouts: Mapping[str, OptimizerUnitLayout] | None = None,
     optimizer_group_bytes: int = 64 << 20,
 ) -> BucketLayoutPlan:
     """Pack compatible whole parameters, assign whole buckets, then lay out arenas.
@@ -405,6 +407,11 @@ def plan_bucket_layout(
     After DP owners are assigned, the optimizer plan places full states on
     legal hosts and batches FP32 gradient/direction transport. No optimizer
     algorithm is selected from its name or a parameter's tensor rank.
+
+    optimizer_unit_layouts explicitly changes selected matrices into independent
+    equal-width mathematical units. Complete local units run as one batch at
+    their actual DP owner; a shard cutting a unit retains complete-parameter
+    assembly. Unit boundaries stay fixed when the TP degree changes.
     """
     _integer(bucket_target_bytes, "bucket_target_bytes", positive=True)
     if balance_by not in {"state_bytes", "compute_seconds"}:
@@ -419,7 +426,7 @@ def plan_bucket_layout(
     if any(not isinstance(item, GroupSpec) for item in groups):
         raise TypeError("groups must contain GroupSpec values")
     parameters, optimizer_parameter_shards = prepare_optimizer_parameters(
-        parameters, groups, optimizer_parameter_shards, optimizer_configs)
+        parameters, groups, optimizer_parameter_shards, optimizer_configs, optimizer_unit_layouts)
     by_key = {item.key: item for item in parameters}
     by_group = {item.name: item for item in groups}
     if len(by_key) != len(parameters) or len(by_group) != len(groups):
@@ -562,6 +569,7 @@ def plan_bucket_layout(
 
     shards, buffers, hierarchies = _plan_storage(buckets, domains, used_groups, by_key, topology, cpu_ranks)
     optimizer_plan = plan_optimizer_tasks(parameters, buckets, groups, optimizer_parameter_shards, optimizer_configs,
+        unit_layouts=optimizer_unit_layouts,
         state_bytes_by_rank=state_bytes, state_memory_limits=limits, buffers=buffers, topology=topology,
         rank_stages=stages_by_rank, group_bytes=optimizer_group_bytes)
     if optimizer_plan is not None:

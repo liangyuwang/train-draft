@@ -20,7 +20,7 @@ from unittest.mock import patch
 BUILTINS = {
     "embedding": ("learned",),
     "attention": ("sdpa", "eager", "flash_attn", "context_parallel", "flash_attn4",
-                  "te_context_parallel", "tensor_parallel", "gated_delta", "fla_gated_delta"),
+                  "te_context_parallel", "tensor_parallel", "torch_tensor_parallel", "gated_delta", "fla_gated_delta"),
     "mlp": ("gelu", "swiglu", "liger_swiglu", "expert_parallel", "scattermoe",
             "sonicmoe", "deep_ep_deepgemm", "flash_comm"),
     "norm": ("rms_norm", "torch_rms_norm", "liger_rms_norm"),
@@ -84,13 +84,24 @@ def _constructed(kind, name, *, bias):
             from tests.test_sonic_moe import _cpu_sonic_spy
             stack.enter_context(_cpu_sonic_spy())
             options["num_experts"] = 4
-        if name in ("context_parallel", "te_context_parallel", "tensor_parallel"):
-            if name == "tensor_parallel":
+        if name in ("context_parallel", "te_context_parallel", "tensor_parallel", "torch_tensor_parallel"):
+            if name in ("tensor_parallel", "torch_tensor_parallel"):
                 stack.enter_context(patch("torch.distributed.get_rank", return_value=0))
             options.update(group=GroupSpec("context", "cp", (0, 1)), process_group=object())
             stack.enter_context(patch.object(softmax, "_validate_process_group",
                                             side_effect=lambda group, handle: handle))
             stack.enter_context(patch("torch.distributed.get_backend", return_value="gloo"))
+            if name == "torch_tensor_parallel":
+                from tierweave.modeling.gpt.components import parallel_linear
+
+                def construction_linears(hidden_size, local_width, bias, *args, **kwargs):
+                    # This test covers the factory's storage contracts only;
+                    # real DTensor hooks and collectives have distributed tests.
+                    return (torch.nn.Linear(hidden_size, 3 * local_width, bias=bias),
+                            torch.nn.Linear(local_width, hidden_size, bias=bias))
+
+                stack.enter_context(patch.object(parallel_linear, "make_torch_parallel_linears",
+                                                side_effect=construction_linears))
             if name == "te_context_parallel":
                 from tests.test_transformer_engine_attention import _cpu_te_spy
                 spy = stack.enter_context(_cpu_te_spy())
@@ -144,7 +155,7 @@ class ComponentParameterLayoutMetadataTests(unittest.TestCase):
                                 cwd=ROOT, capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         records = json.loads(result.stdout)
-        self.assertEqual(len(records), 22)
+        self.assertEqual(len(records), 23)
         for record in records:
             self.assertIn(record["parameter_layout_kind"], ("direct", "packed"))
             self.assertTrue(record["parameter_layout_recipe"])
@@ -206,7 +217,7 @@ class ComponentParameterLayoutConstructionTests(unittest.TestCase):
                     with self.subTest(kind=kind, name=name, bias=bias), _constructed(kind, name, bias=bias) as module:
                         self.assert_complete(module, kind, name)
                         observed.add((kind, name))
-        self.assertEqual(len(observed), 22)
+        self.assertEqual(len(observed), 23)
 
     def test_parameterless_known_contract_is_distinct_from_unknown_custom_module(self):
         import torch

@@ -9,7 +9,7 @@ This package lowers explicit training metadata into one task graph. Start at
 | [step.py](step.py) | `StepCompileRequest` and complete step graph assembly |
 | [blocks.py](blocks.py) | Block/chunk forward-backward lowering and staging lifetimes |
 | [updates.py](updates.py) | Reduction, statistics, optimizer and publication tasks |
-| [optimizer_tasks.py](optimizer_tasks.py) | Fused gradient/update All-to-All, whole-unit callbacks and bounded TP task lifetimes |
+| [optimizer_tasks.py](optimizer_tasks.py) | Local unit math or fused gradient/update All-to-All, shared commit and bounded lifetimes |
 | [joint.py](joint.py) | Combined PP/block/DP communication order and manifests |
 | [resources.py](resources.py) | Declared topology resources bound to graph tasks |
 | [validation.py](validation.py) | Registry, chunk, boundary and bucket checks |

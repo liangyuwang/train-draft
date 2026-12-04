@@ -277,7 +277,7 @@ default `gpt_invocations` path rejects explicit parallel declarations unless a
 suitable invocation factory is supplied. Registering a component name alone
 does not declare its collectives.
 
-The bundled EP MoE and CP Attention factories are exposed by
+The bundled EP MoE, CP Attention and TP/SP Attention factories are exposed by
 `gpt/components/__init__.py`, with their math in
 [`components/ffn/moe.py`](../tierweave/modeling/gpt/components/ffn/moe.py) and
 [`components/attention/softmax.py`](../tierweave/modeling/gpt/components/attention/softmax.py).
@@ -288,6 +288,13 @@ and catalogue `kind="mlp"`. Configuration and block/model composition stay at
 the `gpt/` level. Existing `from tierweave.modeling.gpt.components import ...`
 imports use the same entry point for retained implementations. See the
 [component source map](component_backends.md) for navigation and maintenance rules.
+Attention TP offers `build_tensor_parallel_attention` for the native reference
+and `build_torch_tensor_parallel_attention` for official PyTorch DTensor/TP
+execution. The latter is registered as `torch_tensor_parallel`; both take
+explicit existing groups and share local parameter names, canonical global
+shard coordinates and optimizer units. The official implementation's DTensor
+views are temporary execution representations of the injected local weights.
+See [TP/SP setup](module_parallelism.md#attention-tp-with-default-sp).
 They carry explicit group/signature declarations. The native training factory
 `make_parallel_invocation_factory()` reads these declarations per execution unit
 and builds the existing communication contracts; the runtime continues to own

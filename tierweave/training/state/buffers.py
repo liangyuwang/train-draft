@@ -230,16 +230,22 @@ def buffer_slot_layouts(
                 else:
                     short_mirrors += 1
             transient_mirror_slots = max(transient_mirror_slots, short_mirrors)
-            transfer = group.rank_transfers[rank]
-            # Conservative known device payload: both exchanges, complete
+            transfer_elements = 0
+            if not group.is_local:
+                transfer = group.rank_transfers[rank]
+                transfer_elements = 2 * (transfer.send_numel + transfer.receive_numel)
+            # Conservative known device payload: exchanges when needed, complete
             # gradient/direction, candidate state and CPU-state H2D inputs.
+            # Unit batches may need a canonical direction copy while their
+            # batched direction is still live, including for local tasks.
             # The graph scopes these ordinary allocations to its window;
             # this temporary slot reserves budget, not persistent storage.
             state_count = sum(math.prod(state.shape) for task in hosted for state in task.math_plan.states)
             cpu_state_count = sum(math.prod(state.shape) for task in cpu_states for state in task.math_plan.states)
+            layout_copy_count = sum(task.layout_conversion_bytes // 4 for task in hosted)
             compute_elements = max(compute_elements,
-                2 * (transfer.send_numel + transfer.receive_numel)
-                + 2 * sum(task.numel for task in hosted) + state_count + cpu_state_count)
+                transfer_elements
+                + 2 * sum(task.numel for task in hosted) + state_count + cpu_state_count + layout_copy_count)
         if state_elements:
             host["optimizer_task_states"] = ({"float32": state_elements}, optimizer_window * state_slots)
         if direction_elements:

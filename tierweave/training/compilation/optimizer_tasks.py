@@ -1,4 +1,4 @@
-"""Lower complete optimizer tasks to bounded, fused TP redistribution work.
+"""Lower optimizer units to bounded local math or fused TP redistribution.
 
 Navigation: collective_schedule/collective_call define the common rank protocol;
 lower_optimizer_tasks emits its pack, exchange, compute, commit and release DAG.
@@ -22,10 +22,13 @@ def collective_schedule(plan: DistributedOptimizerPlan | None, window: int) -> t
     if plan is None:
         return ()
     groups = plan.microgroups
-    result = [(group, "gather") for group in groups[:window]]
+    # Keep global window positions: filtering local groups before windowing can
+    # order a later gather before the retirement needed to release its slot.
+    result = [(group, "gather") for group in groups[:window] if not group.is_local]
     for index, group in enumerate(groups):
-        result.append((group, "scatter"))
-        if index + window < len(groups):
+        if not group.is_local:
+            result.append((group, "scatter"))
+        if index + window < len(groups) and not groups[index + window].is_local:
             result.append((groups[index + window], "gather"))
     return tuple(result)
 
@@ -35,6 +38,8 @@ def collective_token(group: OptimizerMicroGroup, phase: str) -> str:
 
 
 def collective_call(group: OptimizerMicroGroup, phase: str, rank: int, order: int) -> CommunicationCall:
+    if group.is_local:
+        raise ValueError("Local optimizer units have no transport collective")
     transfer = group.rank_transfers[rank]
     sends, receives = transfer.send_splits, transfer.receive_splits
     if phase == "scatter":
@@ -61,6 +66,9 @@ class _CommitInputs:
 
 def _copy_regions(full: Any, local: Any, shard: Any, *, assembling: bool) -> None:
     """Map disjoint fused-QKV regions, preserving the global matrix order."""
+    if shard.axis is None:
+        (full if assembling else local).copy_(local if assembling else full)
+        return
     offset = 0
     for start, stop in shard.ranges:
         count = stop - start
@@ -94,6 +102,8 @@ def lower_optimizer_tasks(
         transfer = group.rank_transfers[rank]
         incoming = tuple(route for route in group.routes if route.owner_rank == rank)
         hosted = tuple(task for task in group.tasks if task.host_rank == rank)
+        if group.is_local and not hosted:
+            continue
         task_index = {task.id: task for task in hosted}
         shard_index = {(task.id, shard.key): shard.shard for task in group.tasks for shard in task.shards}
         outgoing = tuple(route for route in group.routes if route.host_rank == rank)
@@ -102,101 +112,142 @@ def lower_optimizer_tasks(
         slot = tuple(task for position, task in completed.items() if position <= index - window)
         prefix = f"optimizer_task/{group.id}"
 
-        def pack(ctx, routes=incoming, transfer=transfer):
-            import torch
+        if group.is_local:
+            def stage_gradients(ctx, hosted=hosted):
+                import torch
 
-            send = torch.empty(transfer.send_numel, dtype=torch.float32, device=store.device)
-            receive = torch.empty(transfer.receive_numel, dtype=torch.float32, device=store.device)
-            for route in routes:
-                gradient = store.entries[route.key].gradient
-                send.narrow(0, route.send_offset, route.numel).copy_(gradient.reshape(-1), non_blocking=True)
-                ctx.retain(gradient)
-            ctx.retain(send, receive)
-            return _Transfer(send, receive)
+                gradients = {}
+                for task in hosted:
+                    gradient = store.entries[task.shards[0].key].gradient
+                    gradients[task.id] = gradient.to(device=store.device, dtype=torch.float32, non_blocking=True)
+                    ctx.retain(gradient, gradients[task.id])
+                return gradients
 
-        packed = add(f"{prefix}/pack", Lane.H2D, pack, (*base, *slot))
+            staged = add(f"{prefix}/stage", Lane.H2D, stage_gradients, (*base, *slot))
 
-        def exchange(ctx, source=packed, group=group, phase="gather"):
-            value = ctx.get(source)
-            transfer = group.rank_transfers[rank]
-            sends, receives = transfer.send_splits, transfer.receive_splits
-            if phase == "scatter":
-                sends, receives = receives, sends
-            communicator.all_to_all(ctx, value.receive, value.send, group=group.group.name,
-                                    input_splits=sends, output_splits=receives)
-            return value.receive
+            def compute_local(ctx, source=staged, hosted=hosted):
+                gradients = ctx.get(source)
+                coefficient = ctx.get(acceptance_id) if acceptance_id is not None else 1.0
+                return {task.id: store.compute_task(task.id, gradients[task.id], coefficient, version(ctx), ctx)
+                        for task in hosted}
 
-        gathered = add(f"{prefix}/gather", Lane.COMM, exchange, (packed,),
-                       order=orders[collective_token(group, "gather")], communication_queue=group.group.name)
-        calls.append(collective_call(group, "gather", rank, orders[collective_token(group, "gather")]))
+            computed = add(f"{prefix}/compute", Lane.AUX_COMPUTE, compute_local,
+                           (staged, *((acceptance_id,) if acceptance_id is not None else ())))
 
-        def compute(ctx, source=gathered, hosted=hosted, routes=outgoing,
-                    task_index=task_index, shard_index=shard_index):
-            import torch
+            def copy_local_outputs(ctx, source=computed, hosted=hosted):
+                candidates = ctx.get(source)
+                for candidate in candidates.values():
+                    store.copy_task_candidate(candidate, ctx)
+                directions = {task.shards[0].key: candidates[task.id].direction for task in hosted}
+                host_templates = {key: direction for key, direction in directions.items()
+                                  if store.device.type == "cuda"
+                                  and store.entries[key].spec.master_weight_residency == "cpu"}
+                host = (store.pool.allocate(host_templates,
+                        group="optimizer_task_directions" if store.weights.slots_configured else None)
+                        if host_templates else None)
+                for key in host_templates:
+                    host.tensors[key].copy_(directions[key], non_blocking=True)
+                    directions[key] = host.tensors[key]
+                ctx.retain(candidates, host, *directions.values())
+                return _CommitInputs(candidates, directions, host)
 
-            payload = ctx.get(source)
-            full = {task.id: torch.empty(task.shape, dtype=torch.float32, device=store.device) for task in hosted}
-            for route in routes:
-                shard = shard_index[route.task_id, route.key]
-                local = payload.narrow(0, route.receive_offset, route.numel).view(shard.local_shape)
-                _copy_regions(full[route.task_id], local, shard, assembling=True)
-            coefficient = ctx.get(acceptance_id) if acceptance_id is not None else 1.0
-            candidates = {}
-            for task in hosted:
-                candidates[task.id] = store.compute_task(task.id, full[task.id], coefficient, version(ctx), ctx)
-            ctx.retain(payload, *full.values())
-            return candidates
+            copied = add(f"{prefix}/copy", Lane.D2H, copy_local_outputs, (computed,))
+        else:
+            def pack(ctx, routes=incoming, transfer=transfer):
+                import torch
 
-        computed = add(f"{prefix}/compute", Lane.AUX_COMPUTE, compute,
-                       (gathered, *((acceptance_id,) if acceptance_id is not None else ())))
+                send = torch.empty(transfer.send_numel, dtype=torch.float32, device=store.device)
+                receive = torch.empty(transfer.receive_numel, dtype=torch.float32, device=store.device)
+                for route in routes:
+                    gradient = store.entries[route.key].gradient
+                    send.narrow(0, route.send_offset, route.numel).copy_(gradient.reshape(-1), non_blocking=True)
+                    ctx.retain(gradient)
+                ctx.retain(send, receive)
+                return _Transfer(send, receive)
 
-        def pack_updates(ctx, source=computed, routes=outgoing, transfer=transfer, shard_index=shard_index):
-            import torch
+            packed = add(f"{prefix}/pack", Lane.H2D, pack, (*base, *slot))
 
-            candidates = ctx.get(source)
-            send = torch.empty(transfer.receive_numel, dtype=torch.float32, device=store.device)
-            receive = torch.empty(transfer.send_numel, dtype=torch.float32, device=store.device)
-            for route in routes:
-                shard = shard_index[route.task_id, route.key]
-                target = send.narrow(0, route.receive_offset, route.numel).view(shard.local_shape)
-                _copy_regions(candidates[route.task_id].direction, target, shard, assembling=False)
-            ctx.retain(send, receive, candidates)
-            return _Transfer(send, receive)
+            def exchange(ctx, source=packed, group=group, phase="gather"):
+                value = ctx.get(source)
+                transfer = group.rank_transfers[rank]
+                sends, receives = transfer.send_splits, transfer.receive_splits
+                if phase == "scatter":
+                    sends, receives = receives, sends
+                communicator.all_to_all(ctx, value.receive, value.send, group=group.group.name,
+                                        input_splits=sends, output_splits=receives)
+                return value.receive
 
-        packed_updates = add(f"{prefix}/pack_updates", Lane.AUX_COMPUTE, pack_updates, (computed,))
-        scattered = add(f"{prefix}/scatter", Lane.COMM,
-            lambda ctx, source=packed_updates, group=group, exchange=exchange: exchange(ctx, source, group, "scatter"),
-            (packed_updates,), order=orders[collective_token(group, "scatter")], communication_queue=group.group.name)
-        calls.append(collective_call(group, "scatter", rank, orders[collective_token(group, "scatter")]))
+            gathered = add(f"{prefix}/gather", Lane.COMM, exchange, (packed,),
+                           order=orders[collective_token(group, "gather")], communication_queue=group.group.name)
+            calls.append(collective_call(group, "gather", rank, orders[collective_token(group, "gather")]))
 
-        def copy_outputs(ctx, source=scattered, state_source=computed, routes=incoming, shard_index=shard_index):
-            import torch
+            def compute(ctx, source=gathered, hosted=hosted, routes=outgoing,
+                        task_index=task_index, shard_index=shard_index):
+                import torch
 
-            candidates = ctx.get(state_source)
-            for candidate in candidates.values():
-                store.copy_task_candidate(candidate, ctx)
-            payload, directions = ctx.get(source), {}
-            host_templates = {
-                route.key: payload.narrow(0, route.send_offset, route.numel).view(shard_index[route.task_id, route.key].local_shape)
-                for route in routes if store.device.type == "cuda"
-                and store.entries[route.key].spec.master_weight_residency == "cpu"
-            }
-            host = (store.pool.allocate(host_templates,
-                    group="optimizer_task_directions" if store.weights.slots_configured else None)
-                    if host_templates else None)
-            for route in routes:
-                entry = store.entries[route.key]
-                value = payload.narrow(0, route.send_offset, route.numel).view(shard_index[route.task_id, route.key].local_shape)
-                if entry.spec.master_weight_residency == "cpu" and store.device.type == "cuda":
-                    target = host.tensors[route.key]
-                    target.copy_(value, non_blocking=True)
-                    directions[route.key] = target
-                else:
-                    directions[route.key] = value
-            ctx.retain(payload, candidates, host, *directions.values())
-            return _CommitInputs(candidates, directions, host)
+                payload = ctx.get(source)
+                full = {task.id: torch.empty(task.shape, dtype=torch.float32, device=store.device) for task in hosted}
+                for route in routes:
+                    shard = shard_index[route.task_id, route.key]
+                    local = payload.narrow(0, route.receive_offset, route.numel).view(shard.local_shape)
+                    _copy_regions(full[route.task_id], local, shard, assembling=True)
+                coefficient = ctx.get(acceptance_id) if acceptance_id is not None else 1.0
+                candidates = {}
+                for task in hosted:
+                    candidates[task.id] = store.compute_task(task.id, full[task.id], coefficient, version(ctx), ctx)
+                ctx.retain(payload, *full.values())
+                return candidates
 
-        copied = add(f"{prefix}/copy", Lane.D2H, copy_outputs, (scattered, computed))
+            computed = add(f"{prefix}/compute", Lane.AUX_COMPUTE, compute,
+                           (gathered, *((acceptance_id,) if acceptance_id is not None else ())))
+
+            def pack_updates(ctx, source=computed, routes=outgoing, transfer=transfer, shard_index=shard_index):
+                import torch
+
+                candidates = ctx.get(source)
+                send = torch.empty(transfer.receive_numel, dtype=torch.float32, device=store.device)
+                receive = torch.empty(transfer.send_numel, dtype=torch.float32, device=store.device)
+                for route in routes:
+                    shard = shard_index[route.task_id, route.key]
+                    target = send.narrow(0, route.receive_offset, route.numel).view(shard.local_shape)
+                    _copy_regions(candidates[route.task_id].direction, target, shard, assembling=False)
+                ctx.retain(send, receive, candidates)
+                return _Transfer(send, receive)
+
+            packed_updates = add(f"{prefix}/pack_updates", Lane.AUX_COMPUTE, pack_updates, (computed,))
+            scattered = add(f"{prefix}/scatter", Lane.COMM,
+                lambda ctx, source=packed_updates, group=group, exchange=exchange: exchange(ctx, source, group, "scatter"),
+                (packed_updates,), order=orders[collective_token(group, "scatter")], communication_queue=group.group.name)
+            calls.append(collective_call(group, "scatter", rank, orders[collective_token(group, "scatter")]))
+
+            def copy_outputs(ctx, source=scattered, state_source=computed, routes=incoming, shard_index=shard_index):
+                import torch
+
+                candidates = ctx.get(state_source)
+                for candidate in candidates.values():
+                    store.copy_task_candidate(candidate, ctx)
+                payload, directions = ctx.get(source), {}
+                host_templates = {
+                    route.key: payload.narrow(0, route.send_offset, route.numel).view(shard_index[route.task_id, route.key].local_shape)
+                    for route in routes if store.device.type == "cuda"
+                    and store.entries[route.key].spec.master_weight_residency == "cpu"
+                }
+                host = (store.pool.allocate(host_templates,
+                        group="optimizer_task_directions" if store.weights.slots_configured else None)
+                        if host_templates else None)
+                for route in routes:
+                    entry = store.entries[route.key]
+                    value = payload.narrow(0, route.send_offset, route.numel).view(shard_index[route.task_id, route.key].local_shape)
+                    if entry.spec.master_weight_residency == "cpu" and store.device.type == "cuda":
+                        target = host.tensors[route.key]
+                        target.copy_(value, non_blocking=True)
+                        directions[route.key] = target
+                    else:
+                        directions[route.key] = value
+                ctx.retain(payload, candidates, host, *directions.values())
+                return _CommitInputs(candidates, directions, host)
+
+            copied = add(f"{prefix}/copy", Lane.D2H, copy_outputs, (scattered, computed))
         device_keys = tuple(route.key for route in incoming if store.entries[route.key].spec.master_weight_residency == "device")
         cpu_keys = tuple(route.key for route in incoming if store.entries[route.key].spec.master_weight_residency == "cpu")
         device_states = tuple(task.id for task in hosted if task.state_residency == "device")
