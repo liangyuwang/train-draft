@@ -1,4 +1,4 @@
-"""Cross-world DP/HSDP recovery preserves canonical tensors and the next update."""
+"""Cross-world recovery preserves tensors and runtime-bound scheduled updates."""
 from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import replace
@@ -22,12 +22,14 @@ def _worker(rank, world_size, rendezvous, directory, mode, phase):
     from tierweave.core.parameter_layout import ParameterPack, declare_parameter_layout
     from tierweave.core.parameter_sharding import ParameterShard, ParameterShardingContract, declare_parameter_sharding
     from tierweave.runtime import Communicator, Executor, ProcessGroups, Residency, TorchBackend
-    from tierweave.training import EngineConfig, Microbatch, OptimizerConfig, ParameterSpec, ParameterStore, TrainingEngine
+    from tierweave.training import (
+        EngineConfig, Microbatch, ParameterSpec, ParameterStore, StepBehavior, StepField, TrainingEngine,
+    )
     from tierweave.training.adapters.contracts import Invocation
     from tierweave.training.adapters.functional import FunctionalBlock
     from tierweave.training.checkpointing import CheckpointError, CheckpointManager, MappingState, ParameterStoreState, RNGState
     from tierweave.training.checkpointing import dcp_backend
-    from tierweave.training.optimizers import OptimizerUnitLayout, get_optimizer
+    from tierweave.training.optimizers import OptimizerUnitLayout, RuntimeOptimizerConfig, get_optimizer
     from tierweave.training.optimizers.distributed import OptimizerParameterShard
     from tierweave.training.planning import plan_bucket_layout
     from tierweave.training.state.layout import ParameterLayoutSpec
@@ -53,9 +55,19 @@ def _worker(rank, world_size, rendezvous, directory, mode, phase):
                        for index, ranks in enumerate(((0, 1), (2, 3)) if not muon else
                                                      tuple((owner,) for owner in group.ranks)))
                        for member, group in enumerate(replicas)} if expanded else None)
-        config = OptimizerConfig(kind="muon" if muon else "adamw", lr=.013, weight_decay=.04,
-                                  momentum=.8, ns_steps=3, orthogonal_dtype="float32")
+        bound_fields = ("lr", "weight_decay", "momentum", "ns_steps") if muon else ("lr", "weight_decay", "beta1")
+        config = RuntimeOptimizerConfig(kind="muon" if muon else "adamw", lr=.013, weight_decay=.04,
+            momentum=.8, ns_steps=3, orthogonal_dtype="float32",
+            bindings={field: f"optim.{field}" for field in bound_fields})
         algorithm = get_optimizer(config)
+
+        def controls_for(version):
+            values = {"lr": .03 if version == 3 else .006, "weight_decay": .01 if version == 3 else .08}
+            if muon:
+                values.update(momentum=.4 if version == 3 else .7, ns_steps=1 if version == 3 else 2)
+            else:
+                values["beta1"] = .6 if version == 3 else .8
+            return {f"optim.{field}": value for field, value in values.items()}
 
         def shard_for(name, member):
             return (ParameterShard(f"model.{name}", shape, 0, ((4 * member, 4 * member + 4),))
@@ -142,17 +154,20 @@ def _worker(rank, world_size, rendezvous, directory, mode, phase):
                            for name in names}
 
         def update_expected(version):
+            controls = controls_for(version)
+            effective = replace(config, **{field: controls[name] for field, name in config.bindings})
             for name in names:
                 units = expected[name].split(2, dim=0) if name == "heads" else (expected[name],)
                 gradients = gradient(name, version).split(2, dim=0) if name == "heads" else (gradient(name, version),)
                 for index, (unit, grad) in enumerate(zip(units, gradients)):
                     direction, expected_states[name][index] = algorithm.update_direction(
-                        grad, expected_states[name][index], config, version)
-                    algorithm.apply_master_(unit, direction, config)
+                        grad, expected_states[name][index], effective, version)
+                    algorithm.apply_master_(unit, direction, effective)
 
         def check_store(version):
             for name, key in local_names.items():
                 entry = store.entries[key]
+                assert entry.spec.optimizer == config
                 torch.testing.assert_close(entry.backing, local_value(expected[name]), rtol=3e-5, atol=3e-6)
                 assert entry.version == version
                 if entry.master is not None:
@@ -162,6 +177,7 @@ def _worker(rank, world_size, rendezvous, directory, mode, phase):
                     for field, value in entry.optimizer_state.items():
                         torch.testing.assert_close(value, expected_states[name][0][field], rtol=3e-5, atol=3e-6)
             for state in store.optimizer_unit_states.values():
+                assert state.task.optimizer == config
                 name = state.task.unit_key.removeprefix("model.")
                 if name == "heads":
                     indices = [index for start, stop in state.task.shards[0].shard.ranges
@@ -240,11 +256,15 @@ def _worker(rank, world_size, rendezvous, directory, mode, phase):
                 engine = TrainingEngine(store, (Invocation("objective", block, activation_bytes=1024),),
                     Executor(backend), communicator=communicator,
                     parameter_groups={key: replicas[tp_rank].name for key in values},
+                    behavior=StepBehavior(runtime={name: StepField(
+                        "int" if type(getattr(config, field)) is int else "float", getattr(config, field))
+                        for field, name in config.bindings}),
                     config=EngineConfig(prefetch_depth=1, optimizer_window=1))
                 coefficients = torch.cat([local_value(gradient(name, expected_version)).flatten() for name in names])
                 update_expected(expected_version)
                 result = engine.train_step((Microbatch(coefficients, torch.zeros(())),),
-                    lambda output, target: output - target, loss_scale=1 / dp_size, control_group=dist.group.WORLD)
+                    lambda output, target: output - target, loss_scale=1 / dp_size, control_group=dist.group.WORLD,
+                    controls=controls_for(expected_version))
                 assert result.version == expected_version + 1
             check_store(expected_version + 1)
             if expanded:
