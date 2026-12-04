@@ -181,7 +181,8 @@ def bind_communication(process_group: Any = None, *, group_spec: GroupSpec | Non
 
 An injected provider is useful for executable test adapters. Explicit metadata
 may supply observations absent from such a provider; real provider observations
-always take precedence and must agree with requested backend/group metadata.
+always take precedence and must agree with requested backend/group/rank metadata.
+Without a rank observer, an explicit global_rank is required.
 """
     dist = distributed(dist_module)
     if dist_module is None and not dist.is_initialized():
@@ -208,19 +209,21 @@ always take precedence and must agree with requested backend/group metadata.
         raise TypeError("group_spec must be GroupSpec")
     elif members is not None and members != group_spec.ranks:
         raise ValueError("Declared communication members differ from the actual process group")
-    if global_rank is not None:
-        if type(global_rank) is not int or global_rank not in group_spec.ranks:
-            raise ValueError("global_rank must belong to the bound group")
+    if global_rank is not None and (type(global_rank) is not int or global_rank not in group_spec.ranks):
+        raise ValueError("global_rank must belong to the bound group")
+    observe_rank = getattr(dist, "get_rank", None)
+    if callable(observe_rank):
+        local_rank = observe_rank(group)
+        if type(local_rank) is not int or not 0 <= local_rank < group_spec.size:
+            raise ValueError(f"Invalid observed communication group-local rank: {local_rank!r}")
+        if global_rank is not None and group_spec.ranks[local_rank] != global_rank:
+            raise ValueError(
+                f"Declared global_rank {global_rank} differs from observed group-local rank "
+                f"{local_rank} (global rank {group_spec.ranks[local_rank]})")
+    elif global_rank is not None:
         local_rank = group_spec.ranks.index(global_rank)
     else:
-        observe_rank = getattr(dist, "get_rank", None)
-        rank = observe_rank(group) if callable(observe_rank) else None
-        if type(rank) is not int or not 0 <= rank < group_spec.size:
-            if dist_module is not None:
-                rank = 0
-            else:
-                raise ValueError("Current process is not a member of the communication group")
-        local_rank = rank
+        raise ValueError("global_rank is required when the provider has no group-rank observer")
     requested = {} if implementations is None else dict(implementations)
     if any(type(key) is not str or type(value) is not str for key, value in requested.items()):
         raise TypeError("implementations must map operation names to implementation names")
