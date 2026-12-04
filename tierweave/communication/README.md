@@ -89,6 +89,12 @@ root/peer and completion mode remain dynamically validated. Group lifetime,
 stream ordering, distributed agreement and Work completion remain owned by the
 caller. Binding never creates or closes a native group.
 
+Binding checks the provider's observed group-local rank against any explicit
+`global_rank`; conflicting declarations, invalid observations and rank-query
+failures are rejected. An injected provider without a rank observer must receive
+an explicit `global_rank`. Missing or invalid rank information never defaults
+to local rank zero.
+
 Unsupported selections fail explicitly. Gloo's tensor gather and reduce-scatter
 reference paths use the names `torch_all_gather_concat` and
 `torch_all_reduce_slice`; they are never silently substituted for native

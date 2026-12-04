@@ -21,7 +21,14 @@ def _worker(rank, rendezvous):
     dist.init_process_group("gloo", rank=rank, world_size=2, init_method=rendezvous,
                             timeout=timedelta(seconds=45))
     try:
+        try:
+            bind_communication(dist.group.WORLD, global_rank=1 - rank, operations=())
+        except ValueError as error:
+            assert "global_rank" in str(error) and "observed" in str(error), str(error)
+        else:
+            raise AssertionError("Binding accepted a global rank that conflicts with the real group")
         bound = bind_communication(dist.group.WORLD, group_spec=GroupSpec("world", "world", (0, 1)),
+            global_rank=rank,
             implementations={"all_gather_into_tensor": "torch_all_gather_concat",
                              "reduce_scatter": "torch_all_reduce_slice"})
         tensor = torch.full((2,), float(rank + 1))
