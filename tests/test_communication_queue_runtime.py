@@ -211,6 +211,7 @@ class NcclCapabilityTests(unittest.TestCase):
         self.initialized = False
         self.version = (2, 26, 0)
         self.dist.is_initialized = lambda: self.initialized
+        self.dist.all_gather_object = lambda outputs, packet, **kw: outputs.__setitem__(slice(None), [packet] * len(outputs))
         self.torch.distributed = self.dist
         self.torch.cuda = SimpleNamespace(nccl=SimpleNamespace(version=lambda: self.version))
         for change in (

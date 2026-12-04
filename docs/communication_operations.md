@@ -95,6 +95,12 @@ choices and the routes actually bound; it performs no hidden profiling.
 Provide the same global selection/topology mappings on every rank, including
 entries for groups that rank does not join. Only local member routes are bound.
 
+`ProcessGroups.create` first exchanges setup metadata over the initialized WORLD.
+Different group registries, backend choices, warmup settings or timeouts fail
+collectively before the first `new_group`. Local validation errors are also
+exchanged so other ranks cannot proceed into subgroup creation alone. This
+requires every WORLD rank to call setup; it adds no per-step checks or barriers.
+
 Training admission agrees on implementation-selection signatures before data
 communication, including cache hits. Module selections also enter whole-phase
 protocol signatures. Native NCCL coalescing is disabled for alternative selected

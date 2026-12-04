@@ -54,6 +54,11 @@ class BlockCommunication:
                     raise ValueError("Block resources require names and positive integers")
             object.__setattr__(self, f"{phase}_resources", MappingProxyType(resources))
 
+    def __reduce__(self) -> tuple[Any, tuple[Any, ...]]:
+        # Control-plane object exchange must reconstruct and freeze the maps.
+        return type(self), (self.forward, self.backward, dict(self.forward_resources),
+                            dict(self.backward_resources))
+
     @property
     def signature(self) -> tuple[Any, ...]:
         """Plain immutable metadata, safe for a control-plane object exchange."""

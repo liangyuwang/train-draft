@@ -1,5 +1,6 @@
 """Block protocol planning definitions; source-checked, not executed here."""
 from dataclasses import replace
+import pickle
 from types import SimpleNamespace
 import unittest
 
@@ -59,6 +60,24 @@ def compile_plan(mesh, block_plans, microbatches=3):
 
 
 class BlockCommunicationPlanTests(unittest.TestCase):
+    def test_control_plane_pickle_preserves_contracts_and_resource_immutability(self):
+        forward = FusedOpContract("forward.v1", "module/0", "layout=v1")
+        backward = FusedOpContract("backward.v1", "module/0", "layout=v1")
+        for declared in (BlockCommunication(forward=forward),
+                         BlockCommunication(backward=backward),
+                         communication("module/0", ordering="launch")):
+            plan = BlockPlan("site", "retain", declared)
+            for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+                with self.subTest(phase=declared.signature, protocol=protocol):
+                    restored = pickle.loads(pickle.dumps((declared, plan), protocol=protocol))
+                    self.assertEqual(restored, (declared, plan))
+                    self.assertEqual(restored[1].signature, plan.signature)
+                    for phase in ("forward", "backward"):
+                        self.assertEqual(restored[1].contract(phase), plan.contract(phase))
+                        resources = getattr(restored[0], f"{phase}_resources")
+                        with self.assertRaises(TypeError):
+                            resources["module/context"] = 2
+
     def test_invocation_exposes_inert_metadata_and_freezes_resources(self):
         resources = {"module/context": 1}
         contract = FusedOpContract("forward.v1", "world", "layout=v1")
