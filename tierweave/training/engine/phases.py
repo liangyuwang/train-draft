@@ -85,6 +85,7 @@ class _PhaseOperations:
                 tuple(sorted(getattr(self.executor, "capacities", {}).items())),
                 getattr(self.executor, "max_in_flight", None),
                 id(groups), getattr(groups, "mesh", None), getattr(groups, "parallel", None),
+                getattr(self.communicator, "selection_signature", ()),
                 self._mesh, getattr(groups, "rank", None),
                 id(self.store), id(self.communicator), id(self.executor),
                 getattr(self.store, "layout_plan", None),

@@ -103,6 +103,7 @@ class _Buffer:
 @contextmanager
 def _substitutes(buffer, distributed=False):
     import torch
+    from tests.communication_substitutes import cpu_collectives, cpu_deep_ep
     ep, dg = ModuleType('deep_ep'), ModuleType('deep_gemm')
     ep.EPBuffer, ep.topk_idx_t = _Buffer, torch.int64
     dg.get_mk_alignment_for_contiguous_layout = lambda: 4
@@ -134,6 +135,8 @@ def _substitutes(buffer, distributed=False):
     with patch.dict(sys.modules, {'deep_ep': ep, 'deep_gemm': dg}), \
             patch.object(moe, '_validate_process_group', side_effect=lambda group, handle: handle), \
             patch.object(moe, '_validate_deep_ep_tensors', side_effect=cpu_validate), \
+            patch.object(moe, 'bind_communication', side_effect=cpu_collectives), \
+            patch('tierweave.communication.collectives.moe_routing.bind_deep_ep', side_effect=cpu_deep_ep), \
             patch('torch.distributed.get_backend', return_value='nccl'), \
             patch('torch.cuda.is_available', return_value=True), \
             patch('torch.cuda.get_device_capability', return_value=(9, 0)), \

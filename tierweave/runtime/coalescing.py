@@ -7,14 +7,18 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import cached_property
-import inspect
-import re
 from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
 from ..core.communication import CommunicationCall
 from ..core.graph import Lane, TaskContext
-from .communication_policy import _nccl_version
+from ..communication.backends.nccl import (
+    _nccl_version, coalescing_group_error, coalescing_library_error,
+    inspect,  # Preserve the existing runtime probe-patching seam.
+)
+from ..communication.registry import resolve_communication_implementation
+
+_NCCL_BATCH = resolve_communication_implementation("collective_batch", "nccl", name="torch_nccl_coalesced")
 
 
 @dataclass(frozen=True)
@@ -64,8 +68,6 @@ def probe_coalescing_capability(groups: Any, device: Any) -> CoalescingCapabilit
         if getattr(groups, "_closed", False):
             return CoalescingCapability(False, "Process groups are closed", prefix)
         nccl = _nccl_version(torch)
-        if nccl is None or nccl < (2, 2, 0):
-            return CoalescingCapability(False, "Loaded NCCL does not provide collective grouping", prefix)
         manager = getattr(dist.distributed_c10d, "_coalescing_manager", None)
         token_provider = getattr(groups, "route_token", None)
         token = None
@@ -75,23 +77,18 @@ def probe_coalescing_capability(groups: Any, device: Any) -> CoalescingCapabilit
             previous = cache.get(str(selected))
             if previous is not None and previous[0] == token:
                 return previous[1]
-        version_match = re.match(r"^(\d+)\.(\d+)", version)
-        if version_match is None or int(version_match[1]) != 2 or int(version_match[2]) < 5:
-            return CoalescingCapability(False, "Collective coalescing requires the supported PyTorch 2.x API (2.5+)", prefix)
-        if not callable(manager) or not {"group", "device", "async_ops"}.issubset(inspect.signature(manager).parameters):
-            return CoalescingCapability(False, "PyTorch collective manager has an unsupported interface", prefix)
+        unsupported = coalescing_library_error(version, nccl, manager)
+        if unsupported is not None:
+            return CoalescingCapability(False, unsupported, prefix)
         routes = []
         for name, spec in sorted(groups.specs.items()):
             if groups.rank not in spec.ranks:
                 continue
             handle = groups.handles[name]
             backend = str(dist.get_backend(handle)).lower()
-            if backend != "nccl":
-                return CoalescingCapability(False, "Device process groups are not uniformly NCCL", prefix)
-            if any(not callable(getattr(handle, method, None)) for method in (
-                "_start_coalescing", "_end_coalescing", "allreduce_coalesced",
-            )):
-                return CoalescingCapability(False, "NCCL process group lacks collective coalescing hooks", prefix)
+            unsupported = coalescing_group_error(backend, handle)
+            if unsupported is not None:
+                return CoalescingCapability(False, unsupported, prefix)
             routes.append((name, tuple(spec.ranks), backend, id(handle)))
         if not routes:
             return CoalescingCapability(False, "No local NCCL process groups are available", prefix)
@@ -206,32 +203,8 @@ def submit_collective_batch(
     launch failure inside the context so it receives a normal exit and can
     close its native group. Preserve the original failure if cleanup also fails.
     """
-    failure: BaseException | None = None
-    manager = None
-    # all_reduce is captured in Python and lowered to allreduce_coalesced,
-    # whose NCCL implementation owns its native group and completion event.
-    # Rooted operations instead need the manager's native start/end hooks.
-    device = tensors[0].device if calls[0].operation in {"reduce", "broadcast"} else None
-    try:
-        with dist.distributed_c10d._coalescing_manager(
-            group=handle, device=device, async_ops=True,
-        ) as manager:
-            try:
-                for tensor, call in zip(tensors, calls):
-                    if call.operation == "reduce":
-                        dist.reduce(tensor, dst=call.root, op=dist.ReduceOp.SUM, group=handle, async_op=True)
-                    elif call.operation == "broadcast":
-                        dist.broadcast(tensor, src=call.root, group=handle, async_op=True)
-                    else:
-                        op = dist.ReduceOp.SUM if call.operation == "all_reduce_sum" else dist.ReduceOp.MAX
-                        dist.all_reduce(tensor, op=op, group=handle, async_op=True)
-            except BaseException as error:
-                failure = error
-    except BaseException as error:
-        if failure is None:
-            failure = error
-    finally:
-        if manager is not None:
-            context.track_work(manager)
-    if failure is not None:
-        raise failure
+    submission = _NCCL_BATCH.execute(tensors, calls, handle=handle, dist=dist)
+    if submission.work is not None:
+        context.track_work(submission.work)
+    if submission.failure is not None:
+        raise submission.failure

@@ -42,6 +42,7 @@ class _CommunicationOperations:
                           description.scheduling, self.slot_layouts(), self._activation_signature,
                           self.retained_keys, self.config.max_retained_bytes, self._block_signature,
                           self._offload_signature,
+                          getattr(self.communicator, "selection_signature", ()),
                           tuple(layout.signature for layout in getattr(self.store, "parameter_layouts", ()))))
 
     def _certify_pipeline(
@@ -101,6 +102,9 @@ class _CommunicationOperations:
             validate(graph)
 
     def _communication_offer(self) -> tuple[bool, str]:
+        prepare = getattr(self.communicator, "prepare_communication", None)
+        if callable(prepare):
+            prepare()
         backend = self.executor.backend
         probe = getattr(backend, "communication_capability", None)
         configure = getattr(backend, "configure_communication", None)
@@ -221,6 +225,7 @@ class _CommunicationOperations:
         offer = (False, "Capability could not be established")
         coalescing_offer = (False, "Capability could not be established", ())
         settings = (("off", 8, 1048576) if cached is None else cached.template.coalescing_settings)
+        selection_signature = getattr(self.communicator, "selection_signature", ())
         try:
             if error is None:
                 offer = self._communication_offer()
@@ -237,7 +242,7 @@ class _CommunicationOperations:
                   None if error is None else f"{type(error).__name__}: {error}",
                   offer, self._communication_concurrency, settings, coalescing_offer,
                   False if cached is None else cached.coalescing_resolved,
-                  behavior_signature)
+                  behavior_signature, selection_signature)
         packets: list[Any] = [None] * mesh.world_size
         dist.all_gather_object(packets, packet, group=control_group)
         if {item[0] for item in packets} != set(range(mesh.world_size)):
@@ -249,6 +254,8 @@ class _CommunicationOperations:
             raise ValueError("Ranks selected different versions, phases or microbatch counts")
         if any(item[11] != behavior_signature for item in packets):
             raise ValueError("Ranks disagree on declared step behavior or control values")
+        if any(item[12] != selection_signature for item in packets):
+            raise ValueError("Ranks disagree on communication implementation selections")
         if any(item[8] != settings for item in packets):
             raise ValueError("Ranks disagree on collective coalescing settings")
         if cached is None:

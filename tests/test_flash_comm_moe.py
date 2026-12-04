@@ -18,6 +18,7 @@ def _cpu_flash_kernels(config, group, process_group, *, max_tokens=8):
     import torch
     import torch.distributed as dist
     from torch.nn import functional as F
+    from tests.communication_substitutes import cpu_collectives
 
     class EPOverlapKernels:
         cluster_tile_m = 128
@@ -105,6 +106,7 @@ def _cpu_flash_kernels(config, group, process_group, *, max_tokens=8):
         return original_tensor(*args, **kwargs)
 
     with mock.patch.dict(sys.modules, {"flash_comm": package, "flash_comm.ep_overlap": overlap}), \
+            mock.patch("tierweave.modeling.gpt.components.ffn.moe.bind_communication", side_effect=cpu_collectives), \
             mock.patch("torch.tensor", side_effect=tensor_on_cpu), \
             mock.patch("torch.distributed.get_backend", return_value="nccl"), \
             mock.patch("torch.cuda.is_available", return_value=True), \

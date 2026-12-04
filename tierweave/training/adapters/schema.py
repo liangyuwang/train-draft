@@ -16,6 +16,7 @@ from ...core.module_effects import get_forward_rng_contract
 _ABSENT = object()
 _FIELDS = ("_tierweave_component_info", "_tierweave_component_binding", "_tierweave_contracts_unknown",
            "parallel_group", "parallel_process_group", "parallel_signature", "parallel_adapter",
+           "parallel_communication", "parallel_routing",
            "_tierweave_forward_rng", "_tierweave_parameter_sharding_contract")
 
 

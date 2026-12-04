@@ -48,6 +48,7 @@ def _optional_modules(modules):
 @contextmanager
 def _constructed(kind, name, *, bias):
     import torch
+    from tests.communication_substitutes import cpu_collectives
     from tierweave.core import GroupSpec
     from tierweave.modeling.gpt import GPTComponents, GPTConfig
     from tierweave.modeling.gpt.components import resolve_components
@@ -85,11 +86,11 @@ def _constructed(kind, name, *, bias):
             stack.enter_context(_cpu_sonic_spy())
             options["num_experts"] = 4
         if name in ("context_parallel", "te_context_parallel", "tensor_parallel", "torch_tensor_parallel"):
-            if name in ("tensor_parallel", "torch_tensor_parallel"):
-                stack.enter_context(patch("torch.distributed.get_rank", return_value=0))
+            stack.enter_context(patch("torch.distributed.get_rank", return_value=0))
             options.update(group=GroupSpec("context", "cp", (0, 1)), process_group=object())
             stack.enter_context(patch.object(softmax, "_validate_process_group",
                                             side_effect=lambda group, handle: handle))
+            stack.enter_context(patch.object(softmax, "bind_communication", side_effect=cpu_collectives))
             stack.enter_context(patch("torch.distributed.get_backend", return_value="gloo"))
             if name == "torch_tensor_parallel":
                 from tierweave.modeling.gpt.components import parallel_linear
@@ -120,6 +121,8 @@ def _constructed(kind, name, *, bias):
                 process_group = object()
                 stack.enter_context(patch.object(moe, "_validate_process_group", return_value=process_group))
                 options.update(group=group, process_group=process_group, num_experts=4)
+                if name == "expert_parallel":
+                    stack.enter_context(patch.object(moe, "bind_communication", side_effect=cpu_collectives))
                 if name == "flash_comm":
                     from tests.test_flash_comm_moe import _cpu_flash_kernels
                     options["kernels"] = stack.enter_context(_cpu_flash_kernels(config, group, process_group))
@@ -237,6 +240,7 @@ class ComponentParameterLayoutConstructionTests(unittest.TestCase):
 
     def test_custom_expert_factory_does_not_inherit_default_expert_layout_recipe(self):
         import torch
+        from tests.communication_substitutes import cpu_collectives
         from tierweave.core import GroupSpec
         from tierweave.core.parameter_layout import get_parameter_layout_contract, validate_parameter_layout_contract
         from tierweave.modeling.gpt import GPTConfig
@@ -244,6 +248,7 @@ class ComponentParameterLayoutConstructionTests(unittest.TestCase):
 
         config = GPTConfig(vocab_size=19, hidden_size=8, num_heads=2, intermediate_size=12)
         with patch.object(moe, "_validate_process_group", return_value=None), \
+                patch.object(moe, "bind_communication", side_effect=cpu_collectives), \
                 patch("torch.distributed.get_rank", return_value=0):
             module = moe.build_expert_parallel_moe(
                 config, GroupSpec("experts", "ep", (0, 1)), None, num_experts=4,

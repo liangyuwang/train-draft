@@ -42,6 +42,9 @@ def engine_metadata(policy="recompute", *, rank=0):
     mesh = ParallelMesh(2, 1, extra_groups=(GroupSpec("module", "custom", (0, 1)),))
     group_handles = {group.name: None for group in mesh.groups()}
     communicator = Communicator(ProcessGroups(mesh, rank, group_handles, "gloo"))
+    # These fixtures execute graph admission with metadata-only tensors and a
+    # fake executor; native process-group preparation belongs to runtime tests.
+    communicator.prepare_communication = Mock(return_value=())
     store = SimpleNamespace(rank=rank, device=SimpleNamespace(type="cpu"),
         pool=SimpleNamespace(capacity_bytes=1 << 20), entries={"weight": SimpleNamespace(
             spec=ParameterSpec("weight", dtype="float32", residency=Residency.STREAMED),
@@ -134,6 +137,7 @@ class BlockTrainingEngineTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "changed"):
                 engine.train_step((Microbatch(object(), object()),), lambda *_: None)
         self.assertEqual(executor.run.call_count, 2)
+        engine.communicator.prepare_communication.assert_called()
 
     def test_adding_a_contract_after_setup_cannot_bypass_binding_and_certification(self):
         store, invocation, executor, kwargs = engine_metadata()
@@ -205,6 +209,7 @@ class BlockTrainingEngineTests(unittest.TestCase):
             # certification, before the executor receives its marker.
             self.assertEqual(engine.executor.backend.validate_graph.call_count, 1)
             engine.executor.run.assert_called_once()
+            engine.communicator.prepare_communication.assert_called_once()
 
     def test_remote_setup_failure_prevents_a_locally_supported_plan(self):
         store, invocation, executor, kwargs = engine_metadata()
