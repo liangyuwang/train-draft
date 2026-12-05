@@ -152,6 +152,11 @@ The component declares its kernel requirement; the inference adapter binds
 explicit state kernel without importing CUDA or FlashInfer. The backend prepares
 wrappers and workspace once and accounts supplied workspace through a runtime
 pool (`backend.nbytes`); cache-bounded planning metadata uses the same accounting.
+Resource options are supplied separately from model construction, for example
+`gpt_adapter(model, backend_options={"flashinfer": {"workspace_bytes": 64 << 20}})`.
+The adapter copies these mappings at construction and forwards them to the
+selected backend, which owns defaults and validation. The default remains
+32 MiB per prefill/decode workspace; compatible layers share the allocation.
 Wrappers only retain backend-owned scratch views, not retired invocation tensors.
 Upstream wrapper-private scratch is additional library overhead.
 Compatible layers reuse one plan per invocation, while new calls plan current

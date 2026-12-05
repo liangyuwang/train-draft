@@ -192,7 +192,7 @@ class ModelingCacheTests(unittest.TestCase):
         model = build_gpt(self.config, GPTComponents(attention="flashinfer")).eval()
         reference = build_gpt(self.config).eval()
         reference.load_state_dict(model.state_dict())
-        self.assertEqual(model.blocks[0].attention.cache_backend, ("flashinfer", 32 << 20))
+        self.assertEqual(model.blocks[0].attention.cache_backend, "flashinfer")
         tokens = self.torch.tensor([[1, 2, 3]])
         states = self.states(model.cache_specs(), self.storage(model), (0,), 3)
         with self.torch.no_grad():

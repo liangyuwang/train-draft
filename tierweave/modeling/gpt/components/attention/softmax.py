@@ -188,20 +188,18 @@ def eager_attention(config: GPTConfig) -> Any:
     parameter_schema="attention.qkv_projection.v1",
     parameter_layout_kind="direct", parameter_layout_recipe="attention.qkv_projection.direct.v1",
 )
-def flashinfer_attention(config: GPTConfig, *, workspace_bytes: int = 32 << 20) -> Any:
+def flashinfer_attention(config: GPTConfig) -> Any:
     """QKV/output projections with an explicitly adapted attention backend.
 
     The model declares backend requirements but never loads a native kernel,
     allocates workspace, or interprets page metadata. The inference adapter
     prepares FlashInfer and supplies its call-scoped AttentionState capability.
     """
-    if type(workspace_bytes) is not int or workspace_bytes < 1:
-        raise ValueError("FlashInfer workspace_bytes must be positive")
     from torch import nn
 
     class FlashInferAttention(nn.Module):
         cache_spec_static = True
-        cache_backend = ("flashinfer", workspace_bytes)
+        cache_backend = "flashinfer"
 
         def __init__(self):
             super().__init__()

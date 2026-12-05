@@ -24,11 +24,12 @@ the causal mask; storage need not be paged. Full-sequence training is unchanged.
 Its native loading, CUDA checks, bounded workspaces and paged plan/run calls live
 in the [inference backend](../../../../inference/backends/flashinfer.py).
 Select the component through `use_components(attention="flashinfer")` or
-`GPTComponents(attention="flashinfer")`; `partial(flashinfer_attention,
-workspace_bytes=...)` declares its workspace requirement. The inference adapter
-binds that capability explicitly, with no silent fallback or request state in
-the model. No CUDA graph capture is provided; GPU results require validation on
-the installed FlashInfer/CUDA pair.
+`GPTComponents(attention="flashinfer")`. The component declares only the backend
+identity and computation requirements. Workspace budgets belong to the
+[inference adapter's backend options](../../../../inference/adapters/README.md).
+The adapter binds that capability explicitly, with no silent fallback or request
+state in the model. No CUDA graph capture is provided; GPU results require
+validation on the installed FlashInfer/CUDA pair.
 
 FA2/FA4, CP/TP and TE wrappers still have no historical cache argument. Gated
 DeltaNet uses its own recurrence, gates and per-head normalization; the reference

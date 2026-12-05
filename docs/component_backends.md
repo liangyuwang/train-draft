@@ -121,8 +121,11 @@ interfaces. Page indices, indptr and last-page lengths are int32; callers alloca
 and reserve pages before append. Causal prefill aligns appended queries with the
 end of each sequence's K/V history. Decode appends one token per request.
 
-`partial(flashinfer_attention, workspace_bytes=...)` configures external workspace
-(default 32 MiB per phase/geometry). Workspace is zero-initialized once and held
+Configure workspace in inference with
+`gpt_adapter(model, backend_options={"flashinfer": {"workspace_bytes": 64 << 20}})`.
+Options are copied when adapting the model and passed directly to the backend
+constructor at preparation. The backend owns validation and the default of
+32 MiB per phase/geometry; attention carries no workspace budget. Workspace is zero-initialized once and held
 by a runtime pool owned by the prepared backend; wrapper-internal allocations
 are additional backend overhead. Cache capacity also bounds the backend's
 preallocated planning metadata. Wrappers reference these owned buffers rather
