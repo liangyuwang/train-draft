@@ -26,6 +26,7 @@ LAYERS = {
     "runtime": frozenset({"core", "communication", "runtime"}),
     "compiler": frozenset({"core", "compiler"}),
     "modeling": frozenset({"core", "communication", "modeling"}),
+    "inference": frozenset({"core", "communication", "runtime", "compiler", "modeling", "inference", "configuration"}),
     "training": frozenset({"core", "communication", "runtime", "compiler", "modeling", "training", "configuration"}),
     "profiling": frozenset({"core", "profiling"}),
     "configuration": frozenset({"core", "configuration"}),
@@ -379,6 +380,12 @@ def check_repository(root: Path) -> Report:
     def dependency(source: Source, target: str, line: int) -> None:
         if source.module is None or target not in modules:
             return
+        if (source.module.startswith("tierweave.inference.")
+                and not source.module.startswith("tierweave.inference.adapters.")
+                and source.module != "tierweave.inference.adapters"
+                and (target == "tierweave.modeling" or target.startswith("tierweave.modeling."))):
+            error(source.relative_path, line, "inference-layer",
+                  "model discovery and component admission belong in inference.adapters")
         # Check the explicitly imported module, not its implicit initializers:
         # every leaf import loads training's public facade as a Python ancestor.
         # Facades may aggregate implementations, but feature code must import

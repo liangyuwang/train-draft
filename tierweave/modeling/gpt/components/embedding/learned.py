@@ -6,7 +6,7 @@ Equivalence requires matching tables, positions and dropout semantics.
 Implementation index (slot: embedding):
     learned -> learned_embedding
         PyTorch token + position tables and dropout; CPU/CUDA;
-        training/prefill; integer token IDs shaped [batch, sequence];
+        training/prefill/decode; integer token IDs shaped [batch, sequence];
         caller-owned position offset or explicit absolute position IDs.
 
 Positions default to zero on every call. Sequence partitions may supply their
@@ -27,7 +27,7 @@ from ..registry import register_component
 
 
 @register_component(
-    "embedding", "learned", modes=("training", "prefill"), backend="torch",
+    "embedding", "learned", modes=("training", "prefill", "decode"), backend="torch",
     dependencies=("torch",), devices=("cpu", "cuda"), dtypes=("int32", "int64"),
     contracts=_embedding_contracts(),
     parameter_schema="embedding.token_position.v1",

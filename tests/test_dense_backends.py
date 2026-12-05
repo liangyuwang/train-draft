@@ -44,13 +44,17 @@ def liger_substitutes(torch, *, allow_cpu=True):
             super().__init__()
             calls["rms_init"].append(dict(options))
             self.weight = torch.nn.Parameter(torch.ones(hidden_size))
-            self.options = options
+            self.variance_epsilon = options["eps"]
+            self.offset = options["offset"]
+            self.casting_mode = options["casting_mode"]
+            self.in_place = options["in_place"]
+            self.row_mode = None
 
         def forward(self, hidden):
             calls["rms"].append(hidden)
             value = hidden.float()
-            value = value * torch.rsqrt(value.square().mean(-1, keepdim=True) + self.options["eps"])
-            return value.to(hidden.dtype) * self.weight
+            value = value * torch.rsqrt(value.square().mean(-1, keepdim=True) + self.variance_epsilon)
+            return value.to(hidden.dtype) * (self.weight + self.offset)
 
     class SiLUMulFunction:
         @staticmethod

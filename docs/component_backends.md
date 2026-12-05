@@ -3,8 +3,8 @@
 Each component implementation registers its factory and immutable capabilities
 with `@register_component`. The implementation stays in the corresponding file
 under `modeling/gpt/components/`. Registration, selection resolution and catalogue
-queries import neither PyTorch nor optional kernel libraries. Only constructing
-a selected factory loads its dependencies. There is no automatic installation,
+queries import neither PyTorch nor optional kernel libraries. Selected factories or their explicit execution adapters load dependencies
+when preparing that implementation. There is no automatic installation,
 performance-based selection or silent fallback to another implementation.
 
 `tierweave.modeling.gpt.components` is the common public entry point: its
@@ -21,7 +21,7 @@ reference and optional backend implementations in one file:
 
 | Functional directory | Mathematical family and source | Implementations |
 | --- | --- | --- |
-| `attention/` | [softmax attention](../tierweave/modeling/gpt/components/attention/softmax.py) | SDPA, eager, FlashAttention-2/4, native CP, native or PyTorch DTensor TP/SP and TE CP |
+| `attention/` | [softmax attention](../tierweave/modeling/gpt/components/attention/softmax.py) | SDPA, eager, FlashInfer cached attention, FlashAttention-2/4, native CP, native or PyTorch DTensor TP/SP and TE CP |
 | `attention/` | [Gated DeltaNet](../tierweave/modeling/gpt/components/attention/gated_delta.py) | PyTorch reference and FLA chunk recurrence |
 | `ffn/` | [dense feed-forward](../tierweave/modeling/gpt/components/ffn/dense.py) | GELU, SwiGLU and Liger SwiGLU |
 | `ffn/` | [mixture of experts](../tierweave/modeling/gpt/components/ffn/moe.py) | Native EP, ScatterMoE, SonicMoE, DeepEP + DeepGEMM and FlashComm |
@@ -91,13 +91,47 @@ Modes describe the component's calculation, not availability of an engine:
   required input/state contract. Token-local Norm, MLP and Head components may
   support this without implementing any cache themselves.
 
-The current full-sequence Attention factories have no cache/history argument,
-so none declares decode; TE CP is training-only, while the others also declare
-prefill. Calling them with one token does not
-make them an incremental decoder. Learned embeddings also omit decode because
-their positions always start at zero. No inference engine or KV cache execution
-is introduced. Mode tags do not change `nn.Module.training`, enable/disable
-autograd or select a different forward function.
+SDPA/eager support explicit cached prefill/decode as well as their original
+full-sequence training path. Learned embeddings accept explicit absolute positions
+and support decode. FlashInfer is prefill/decode-only. FlashAttention-2/4 and
+parallel attention still have full-sequence contracts; TE CP is training-only.
+Calling a full-sequence-only kernel with one token does not make it an incremental
+decoder. Mode tags do not change `nn.Module.training` or autograd. See the
+[inference guide](inference_design.md) for the actual cache contract and engine.
+
+## FlashInfer cached attention
+
+Select `GPTComponents(attention="flashinfer")` or decorate a Block/Model factory
+with `@use_components(attention="flashinfer")`. The component retains the same
+QKV/projection parameter schema and declares
+its cache-kernel requirement. The implementation is bound by the inference adapter
+to [its backend](../tierweave/inference/backends/flashinfer.py).
+It requires an external compatible `flashinfer-python` installation on NVIDIA
+CUDA, FP16/BF16 weights and activations, eval mode, disabled gradients and explicit
+state implementing the component's attention-kernel contract. It does not support
+backward or CP. Importing the catalogue
+does not import FlashInfer; adapter preparation loads the selected backend and
+never silently falls back to SDPA.
+
+The adapter reuses the public
+[`append_paged_kv_cache`](https://docs.flashinfer.ai/generated/flashinfer.page.append_paged_kv_cache.html),
+[`BatchPrefillWithPagedKVCacheWrapper`](https://docs.flashinfer.ai/generated/flashinfer.prefill.BatchPrefillWithPagedKVCacheWrapper.html)
+and [`BatchDecodeWithPagedKVCacheWrapper`](https://docs.flashinfer.ai/generated/flashinfer.decode.BatchDecodeWithPagedKVCacheWrapper.html)
+interfaces. Page indices, indptr and last-page lengths are int32; callers allocate
+and reserve pages before append. Causal prefill aligns appended queries with the
+end of each sequence's K/V history. Decode appends one token per request.
+
+`partial(flashinfer_attention, workspace_bytes=...)` configures external workspace
+(default 32 MiB per phase/geometry). Workspace is zero-initialized once and held
+by a runtime pool owned by the prepared backend; wrapper-internal allocations
+are additional backend overhead. Cache capacity also bounds the backend's
+preallocated planning metadata. Wrappers reference these owned buffers rather
+than retaining request tensors. Compatible layers share a plan within a call;
+a generation guard prevents reuse after another batch changes that plan.
+Backend `nbytes` counts supplied workspace and planning metadata, separately from
+`PagedKVCache.nbytes`. No kernel source is vendored, and no CUDA graph capture or
+workspace budget tuner is provided. The optional CUDA numerical test requires the installed backend;
+CPU metadata/reference tests alone do not validate GPU execution or performance.
 
 Capabilities are declarations, not evidence that a package is installed or a
 GPU kernel has been validated on this machine. Querying them does not probe the
@@ -690,4 +724,5 @@ factory. Linear+cross-entropy needs an explicit head/loss training boundary.
 Ring/USP and unsupported distributed variants still need explicit completion
 and group adapters; these are not implied by registering a library name.
 TE CP, DeepEP and FlashComm have dedicated adapters for the subsets documented
-above. No inference engine is implemented.
+above. The initial local [inference engine](inference_design.md) has its own
+explicit cache contract and does not reuse these training communication adapters.

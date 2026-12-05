@@ -7,20 +7,22 @@ imports use the owning leaf module. The public `tierweave.training` exports,
 the `engine`/`state`/`pipeline` package entries and the small `training.contracts`
 record facade remain available; other former flat module paths have moved to
 their functional packages. The structure below contains existing modules only.
-Modeling includes a reference GPT; inference and RL remain unimplemented.
+Modeling includes a reference GPT; inference provides cached execution and
+in-process concurrent serving. RL remains unimplemented.
 See [hot-path development](development/README.md) for cache ownership,
 invalidation, lifetimes and the required regression evidence.
 
-[Future inference and KV cache ownership](inference_design.md) records the planned
+[Inference and KV cache ownership](inference_design.md) records the implemented
 boundary: modeling owns cache computation and cross-layer state semantics,
 inference owns request lifecycles, and runtime owns physical storage and access
-completion. It adds no package or dependency edge to the implemented structure
-below, and does not introduce a reverse dependency from modeling into an engine.
+completion. Modeling does not depend on either engine; training and inference
+do not import one another.
 
 ```text
 tierweave/
   __init__.py              Minimal graph API
   core/
+    model_state.py         Tensor-free state geometry and model computation-view protocols
     cache.py               Observable metadata mappings and copy-on-write snapshots
     execution_bindings.py  Fresh execution bindings over shared task descriptors
     step_context.py        Immutable per-execution scalar controls and scoped access
@@ -49,6 +51,7 @@ tierweave/
     backends/torch.py      PyTorch stream/event backend
     backends/device.py     Prepared CPU/CUDA transfers and external-event mechanics
     backends/rng.py        Random-stream capture/replay and device-state validation
+    backends/module.py     Prepared Torch parameter/buffer injection shared by adapters
     distributed.py         ProcessGroups and Communicator execution
     coalescing.py          NCCL batch capability checks, submission and aggregate work
     memory.py              Bounded typed host/device slots and retirement leases
@@ -96,6 +99,13 @@ tierweave/
     inspection/            Metadata preview, candidate validation and capability catalogue
     optimizers/            Optimizer contracts, registry, gradient statistics and phase math
     adapters/              Block protocols, model mapping and external-backend completion
+  inference/
+    contracts.py           Model-independent execution adapter and token/sequence limits
+    adapters/              Prepared model schema, GPT admission and kernel binding
+    backends/              Paged tensor views and optional kernel/workspace integration
+    engine.py              WeightStore/Executor binding for explicit cached model calls
+    cache.py               Sequence lengths, bounded pages and append transactions
+    serving.py             In-process batching, streaming, sampling and cancellation
   profiling/
     database.py            Measured cost database and graph estimates
     simulation.py          Lane/resource timing simulation
@@ -129,6 +139,12 @@ the feature-level rules below. Standard-library imports are omitted.
 | `modeling` | `core`, `communication` | Model computation and component construction |
 | `profiling` | `core` | Store measured costs and simulate core graphs |
 | `training` | `core`, `communication`, `runtime`, `compiler`, `modeling`, `configuration` | Own training contracts, adapters, planning, state and execution policy |
+| `inference` | `core`, `communication`, `runtime`, `compiler`, `modeling`, `configuration` | Own sequence/cache state, request scheduling and cached execution policy |
+
+Within inference, only `adapters` may import modeling. The engine and cache
+consume explicit contracts; backends consume shared state geometry and runtime
+mechanisms. Modeling never imports inference or depends on its concrete page
+views. The structure checker enforces this adapter boundary.
 
 The root `tierweave` initializer exports only `Lane`, `Task`, `TaskContext`
 and `TaskGraph`. Public APIs for the other components are explicit exports of
@@ -138,7 +154,8 @@ tensor execution; importing a public package does not initialize a backend or
 distributed state.
 
 Ordinary imports of `core`, `communication`, `runtime`, `compiler`, `configuration`, `profiling`
-and `modeling` do not load `training` or PyTorch. Training contracts, adapters
+and `modeling` do not load `training`, `inference` or PyTorch. Importing inference
+also leaves Torch, optional kernels and training unloaded. Training contracts, adapters
 and planners are imported from their training-owned modules. The structure
 checker enforces these dependencies without special compatibility exceptions.
 

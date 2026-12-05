@@ -9,6 +9,7 @@ ownership and completion, then follow the relevant entry below.
 | [torch.py](torch.py) | `TorchBackend`, CPU workers, CUDA lane streams/events, tracked Work, fused finalization and completion cleanup |
 | [device.py](device.py) | `get_device_capabilities`, `prepare_device_operations` and `device_operations_for`: CPU/CUDA metadata, staging, copies and external-event callbacks |
 | [rng.py](rng.py) | `prepare_rng`, selected CUDA RNG device normalization and scratch-generator state validation |
+| [module.py](module.py) | Prepared Torch parameter/buffer injection; adapters own precision, model state and mode policies |
 
 Use `TorchBackend` with an explicit CPU or CUDA device in an existing PyTorch
 environment. The standard-library `ThreadBackend` lives in

@@ -16,8 +16,9 @@ Positions start at zero; default inputs are full, unpadded sequences. Alternativ
 TP/SP, EP and CP components are selected through the same factories below;
 the default GPT has no distributed layout policy. Callers supply local inputs,
 global positions and groups; see [module parallelism](module_parallelism.md).
-No cache, packed sequence mask, weight tying,
-inference engine or RL system is introduced here.
+The default SDPA/eager attention also accepts explicit cached state and absolute
+positions for [incremental inference](inference_design.md). Packed sequences,
+automatic weight tying and RL remain outside this reference model.
 
 ## Construct and replace components
 
@@ -298,7 +299,7 @@ See [parallel contracts](parallel_contracts.md). Module participant groups diffe
 from parameter replica groups. Parameters still represent complete optimizer
 units: TP-sharded optimization, including Muon's full-matrix semantics, is not
 established by injecting an Attention implementation. This refactor adds no
-custom parallel kernels, HC, Engram, YOCO, inference engine or automatic sparse loading.
+custom parallel kernels, HC, Engram, YOCO or automatic sparse loading.
 Executable EP/CP modules and their training adapter are now available through
 [module parallelism](module_parallelism.md), alongside attention-only TP with default SP. CP Attention
 expects caller-supplied sequence shards, including a consistent global position
@@ -313,11 +314,15 @@ python -m unittest tests.test_gpt -v
 `modeling` imports neither training nor runtime; importing
 the model configuration and registering factories also does not load PyTorch.
 
-## Future inference reuse
+## Cached inference reuse
 
-The same modeling layer is intended for training, prefill and decode. Future
-cache-aware components will receive explicit per-call state; Model composition
-may pass shared cache views to multiple layers. The current reference Attention
-has no KV cache or incremental decode interface. Request policy and physical
-cache storage remain engine/runtime responsibilities, following the
-[future inference and KV cache design agreements](inference_design.md).
+Training, prefill and decode share the same modeling layer. Default GPT accepts
+`positions` and a state-keyed `cache` mapping of shared `AttentionState` protocols;
+`cache_specs()` declares its KV requirements. `gpt_adapter` resolves these before
+execution and binds concrete state/kernel backends outside modeling. SDPA/eager
+preserve their original no-cache training path and add
+cached execution. FlashInfer supplies optional paged prefill/decode kernels.
+Custom Block/Model factories can define their own producer/consumer composition;
+shared state is not required to identify a layer number. Request policy and
+physical storage stay in inference/runtime. See the
+[inference guide](inference_design.md) for the current API and limitations.

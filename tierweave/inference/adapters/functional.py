@@ -1,0 +1,280 @@
+"""Prepared Torch computation binding, independent of a particular model family."""
+from __future__ import annotations
+
+from dataclasses import fields, is_dataclass
+from types import MappingProxyType
+from typing import Any, Callable, Mapping, Sequence
+
+from ...core.model_state import KVCacheSpec
+from ...core.module_effects import ForwardRNGContract
+from ...core.parameter_execution import ParameterCheckPlan, bind_parameter_checks
+from ...core.parameter_layout import bind_parameter_views, get_parameter_layout_contract, validate_parameter_layout_contract
+from ...runtime.backends.module import ParameterInjection
+from ...runtime.parameter_layout import packed_view
+from ..contracts import ModelLimits
+
+
+_ABSENT = object()
+_METADATA = ("_tierweave_component_info", "_tierweave_component_binding", "_tierweave_contracts_unknown",
+             "_tierweave_parameter_sharding_contract", "parallel_group", "parallel_process_group",
+             "parallel_signature", "parallel_adapter", "parallel_communication", "parallel_routing",
+             "_tierweave_forward_rng", "cache_backend", "cache_specs", "cache_spec")
+_HOOKS = ("_forward_pre_hooks", "_forward_hooks", "_forward_hooks_with_kwargs",
+          "_forward_pre_hooks_with_kwargs", "_forward_hooks_always_called",
+          "_backward_pre_hooks", "_backward_hooks")
+_STATE_CONFIGURATION = ("cache_key", "cache_spec_static", "cache_specs_static")
+
+
+def _identity(value: Any) -> Any:
+    return getattr(value, "__func__", value)
+
+
+def _configuration_value(value: Any) -> bool:
+    return (type(value) in (str, int, float, bool, type(None))
+            or isinstance(value, tuple) and all(_configuration_value(item) for item in value)
+            or is_dataclass(value) and not isinstance(value, type)
+            and getattr(type(value).__dataclass_params__, "frozen", False)
+            and all(_configuration_value(getattr(value, field.name)) for field in fields(value)))
+
+
+def _cached_kwargs(positions: Any, cache: Mapping[str, Any]) -> Mapping[str, Any]:
+    return {"positions": positions, "cache": cache}
+
+
+class TorchModelAdapter:
+    """Adapt an eval Torch module using explicit limits, state and call mapping.
+
+    No ``model.config`` or ``model.cache_specs`` method is required. ``call_kwargs``
+    translates explicit positions/cache to the module's keyword arguments.
+    Registered buffers are frozen computation inputs, copied once at prepare;
+    mutation during forward is rejected. Models must not mutate parameters or
+    unguarded computation settings. Diagnostic counters are not computation
+    settings. ``guard_attributes`` names additional (module path, attribute)
+    pairs whose immutable configuration values must remain fixed. One prepared
+    adapter belongs to one engine.
+
+    Prepared descriptions retain module references, names, layouts and guards.
+    They never retain invocation tensors or leases. Kernel backends and copied
+    buffers are bounded by the fixed model and counted in ``nbytes``; close clears
+    them only after the engine has observed completion.
+    """
+
+    def __init__(self, module: Any, *, limits: ModelLimits, cache_specs: Sequence[KVCacheSpec],
+                 dtype: Any = None, parameter_names: Mapping[str, str] | None = None,
+                 call_kwargs: Callable[[Any, Mapping[str, Any]], Mapping[str, Any]] = _cached_kwargs,
+                 prepare_backends: Callable[[Any], Mapping[str, Any]] | None = None,
+                 guard_attributes: Sequence[tuple[str, str]] = ()) -> None:
+        import torch
+        import torch.nn.modules.module as module_runtime
+
+        if not isinstance(limits, ModelLimits):
+            raise TypeError("limits must be explicit ModelLimits")
+        specs = tuple(cache_specs)
+        if not specs or any(not isinstance(spec, KVCacheSpec) for spec in specs):
+            raise TypeError("cache_specs must explicitly declare KVCacheSpec values")
+        if len({spec.key for spec in specs}) != len(specs):
+            raise ValueError("Cache state identities must be unique")
+        if not callable(call_kwargs) or prepare_backends is not None and not callable(prepare_backends):
+            raise TypeError("Call mapping and backend preparation must be callable")
+        self.module, self.limits, self.cache_specs = module, limits, specs
+        self._nodes = tuple(module.named_modules())
+        modules = tuple(child for _, child in self._nodes)
+        if any(child.training for child in modules):
+            raise ValueError("Inference requires an eval model; call model.eval() before adapting it")
+        parameters = dict(module.named_parameters())
+        if not parameters:
+            raise ValueError("Inference requires model parameters")
+        self.dtype = next(iter(parameters.values())).dtype if dtype is None else dtype
+        if self.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+            raise ValueError("Compute weights require float16, bfloat16 or float32")
+        names = dict(parameter_names) if parameter_names is not None else {name: name for name in parameters}
+        if (set(names) != set(parameters) or any(type(name) is not str or not name or name.strip() != name
+                                               for name in names.values())
+                or len(set(names.values())) != len(names)):
+            raise ValueError("parameter_names must map every unique parameter to a distinct nonempty weight key")
+        self.parameters = MappingProxyType(parameters)
+        self.parameter_names = MappingProxyType(names)
+        self.parameter_keys = tuple(names.values())
+        canonical = {id(value): name for name, value in parameters.items()}
+        self._aliases = {name: names[canonical[id(value)]]
+                         for name, value in module.named_parameters(remove_duplicate=False)}
+        self._original_buffers = dict(module.named_buffers(remove_duplicate=False))
+        self._injection = ParameterInjection(module, self._aliases, modules=modules,
+                                             buffer_names=tuple(self._original_buffers))
+        self._call_kwargs = call_kwargs
+        self._prepare_backends = prepare_backends
+        self._buffers: dict[str, Any] = {}
+        self._buffer_versions: tuple[Any, ...] = ()
+        self.cache_backends: Mapping[str, Any] = MappingProxyType({})
+        self._device = None
+        self._closed = False
+        self._guards = tuple(
+            (child, tuple(child._modules.items()), tuple(child._parameters.items()), tuple(child._buffers.items()),
+             _identity(child.forward), tuple((name, _identity(getattr(child, name, _ABSENT))) for name in _METADATA))
+            for child in modules)
+        self._configuration_guards: dict[tuple[int, str], tuple[Any, str, Any]] = {}
+        # Exact known implementations have explicit computation requirements.
+        # Custom subclasses supply their own declarations; unrelated fields are
+        # never inferred from __dict__, scalar types or dataclass types.
+        torch_configuration = {
+            torch.nn.Embedding: ("padding_idx", "max_norm", "norm_type"),
+            torch.nn.Dropout: ("p", "inplace"),
+            torch.nn.RMSNorm: ("eps", "normalized_shape"),
+            torch.nn.LayerNorm: ("eps", "normalized_shape"),
+            torch.nn.GELU: ("approximate",),
+        }
+        for child in modules:
+            self._guard_attributes(child, torch_configuration.get(type(child), ()))
+            self._guard_attributes(child, tuple(name for name in _STATE_CONFIGURATION if hasattr(child, name)))
+            contract = getattr(child, "_tierweave_forward_rng", None)
+            if contract is not None:
+                if not isinstance(contract, ForwardRNGContract):
+                    raise TypeError("Forward RNG declaration must be a ForwardRNGContract or None")
+                # Reuse only the explicit attribute list, not the RNG proof.
+                # Capture current configuration even if declaration-time values
+                # changed before this adapter was constructed.
+                for path, name, _ in contract.attributes:
+                    owner = child.get_submodule(path) if path else child
+                    self._guard_attributes(owner, (name,))
+        for declaration in guard_attributes:
+            if (not isinstance(declaration, tuple) or len(declaration) != 2
+                    or any(not isinstance(item, str) for item in declaration)):
+                raise TypeError("guard_attributes requires (module path, attribute name) pairs")
+            path, name = declaration
+            self._guard_attributes(module.get_submodule(path) if path else module, (name,))
+        self._hooks = tuple((child, name, tuple(getattr(child, name).items()))
+                            for child in modules for name in _HOOKS if hasattr(child, name))
+        self._hooks += tuple((module_runtime, name, tuple(getattr(module_runtime, name).items()))
+                             for name in ("_global_forward_pre_hooks", "_global_forward_hooks")
+                             if hasattr(module_runtime, name))
+        self._layouts, self._packs, checks, occupied = [], [], {}, set()
+        for path, child in self._nodes:
+            contract = validate_parameter_layout_contract(child)
+            self._layouts.append((child, contract))
+            if contract is None:
+                continue
+            prefix = path + "." if path else ""
+            checks[id(child)] = ParameterCheckPlan(tuple(prefix + item.key for item in contract.direct),
+                tuple((pack.name, tuple(prefix + key for key in pack.keys)) for pack in contract.packs))
+            for pack in contract.packs:
+                binding = {key: self._aliases[prefix + key] for key in pack.keys}
+                if occupied.intersection(binding.values()):
+                    raise ValueError("Physical packs cannot overlap or duplicate tied parameter regions")
+                occupied.update(binding.values())
+                self._packs.append((id(child), pack.name, pack.bind(binding, name=prefix + pack.name)))
+        self._parameter_checks = MappingProxyType(checks)
+
+    def _guard_attributes(self, owner: Any, names: Sequence[str]) -> None:
+        """Resolve an adapter's explicit configuration requirements at setup."""
+        for name in names:
+            if not name:
+                raise ValueError("Configuration guard attribute names must be nonempty")
+            value = getattr(owner, name)
+            if not _configuration_value(value):
+                raise TypeError("Guarded configuration must contain immutable scalar, tuple or frozen-dataclass values")
+            self._configuration_guards[id(owner), name] = (owner, name, value)
+
+    @property
+    def nbytes(self) -> int:
+        buffers = {id(value): value for value in self._buffers.values()}
+        backends = {id(value): value for value in self.cache_backends.values() if value is not None}
+        return (sum(value.numel() * value.element_size() for value in buffers.values())
+                + sum(value.nbytes for value in backends.values()))
+
+    def prepare(self, device_operations: Any) -> None:
+        import torch
+
+        if self._closed or self._device is not None:
+            raise RuntimeError("An adapter can be prepared for only one engine; create another adapter")
+        self.check()
+        self._device = device_operations.device
+        by_identity = {}
+        try:
+            # Frozen computation buffers need version counters even if the
+            # caller constructs its engine under an outer inference_mode scope.
+            with torch.inference_mode(False), torch.no_grad():
+                for name, value in self._original_buffers.items():
+                    if id(value) not in by_identity:
+                        dtype = self.dtype if value.is_floating_point() else value.dtype
+                        by_identity[id(value)] = value.detach().to(self._device, dtype=dtype, copy=True)
+                    self._buffers[name] = by_identity[id(value)]
+            self._buffer_versions = tuple((value, value._version) for value in by_identity.values())
+            backends = {} if self._prepare_backends is None else dict(self._prepare_backends(device_operations))
+            self.cache_backends = MappingProxyType(backends)
+            if not set(backends).issubset(spec.key for spec in self.cache_specs):
+                raise ValueError("Backend state identities must belong to the adapter's declared cache")
+        except BaseException:
+            self.close()
+            raise
+
+    def check(self) -> None:
+        if self._closed:
+            raise RuntimeError("Inference adapter is closed")
+        if self._injection.slots is None:
+            current = tuple(self.module.named_modules())
+            if len(current) != len(self._nodes) or any(
+                    path != old_path or child is not old for (path, child), (old_path, old) in zip(current, self._nodes)):
+                raise RuntimeError("Model topology changed; rebuild the inference adapter")
+        for child, children, parameters, buffers, forward, metadata in self._guards:
+            if child.training or _identity(child.forward) is not forward:
+                raise RuntimeError("Model mode or implementation changed; rebuild the inference adapter")
+            for current, previous in ((child._modules, children), (child._parameters, parameters), (child._buffers, buffers)):
+                if len(current) != len(previous) or any(
+                        name != old_name or value is not old for (name, value), (old_name, old) in zip(current.items(), previous)):
+                    raise RuntimeError("Model structure changed; rebuild the inference adapter")
+            for name, original in metadata:
+                current = _identity(getattr(child, name, _ABSENT))
+                if current is not original:
+                    raise RuntimeError("Model metadata changed; rebuild the inference adapter")
+        for owner, name, original in self._configuration_guards.values():
+            current = getattr(owner, name, _ABSENT)
+            changed = (current is not original if is_dataclass(original)
+                       else type(current) is not type(original) or current != original)
+            if changed:
+                raise RuntimeError(f"Model configuration attribute {name!r} changed; rebuild the inference adapter")
+        for owner, name, original in self._hooks:
+            current = getattr(owner, name)
+            if len(current) != len(original) or any(
+                    key != previous or callback is not old
+                    for (key, callback), (previous, old) in zip(current.items(), original)):
+                raise RuntimeError("Model hooks changed; rebuild the inference adapter")
+        for module, original in self._layouts:
+            current = get_parameter_layout_contract(module)
+            if current is not original and current != original:
+                raise RuntimeError("Parameter layout declarations changed; rebuild the inference adapter")
+        self._injection.check_schema()
+
+    def forward(self, tokens: Any, lease: Any, *, positions: Any, cache: Mapping[str, Any]) -> Any:
+        import torch
+
+        if self._closed or self._device is None:
+            raise RuntimeError("Prepare the inference adapter before execution")
+        if lease.released:
+            raise RuntimeError("Inference requires a live weight lease")
+        parameters = {name: lease.tensors[key] for name, key in self._aliases.items()}
+        views = {(identifier, name): value for identifier, name, layout in self._packs
+                 if (value := packed_view(lease.tensors, layout, strict=False)) is not None}
+        with torch.inference_mode(), bind_parameter_views(views), \
+                bind_parameter_checks(self._parameter_checks, parameters, views):
+            result = self._injection(parameters, tokens, buffers=self._buffers,
+                                     kwargs=self._call_kwargs(positions, cache))
+        if any(value._version != version for value, version in self._buffer_versions):
+            raise RuntimeError("Inference model mutated a frozen computation buffer")
+        if (not isinstance(result, torch.Tensor) or result.shape != (*tokens.shape, self.limits.vocab_size)
+                or result.dtype != self.dtype or result.device != self._device):
+            raise ValueError("Adapted model must return logits matching batch/query, vocabulary, dtype and device")
+        return result
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        for backend in {id(value): value for value in self.cache_backends.values() if value is not None}.values():
+            backend.close()
+        self.cache_backends = MappingProxyType({})
+        self._buffers.clear()
+        self._buffer_versions = ()
+        self._prepare_backends = None
+        self._closed = True
+
+
+__all__ = ("TorchModelAdapter",)

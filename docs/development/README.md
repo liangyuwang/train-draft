@@ -40,17 +40,30 @@ with implementations of the same mathematical family together; see the
 | Generic graph certification and inert execution descriptions | `compiler` |
 | Configuration schemas and declared capability metadata | `configuration` |
 | Model computation and kernel input/layout requirements | `modeling` |
+| Tensor-free model-state geometry and computation-view protocols | `core/model_state` |
+| Sequence/cache policy, admission and request scheduling | `inference` |
+| Model-to-inference admission, schema guards and prepared calls | `inference/adapters` |
+| Paged tensor access and optional inference kernel/workspace integration | `inference/backends` |
+| Prepared Torch parameter/buffer injection mechanism | `runtime/backends/module` |
 | Registered communication implementations and external transport adapters | `communication` |
 | Precision resolution and training admission | `training/policy`, `training/engine` |
 | Parameter/gradient/optimizer storage and publication epochs | `training/state` |
 | Optimizer mathematics and its structural plan | `training/optimizers` |
-| Module schema, parameter injection and backend completion adaptation | `training/adapters` |
+| Training module admission, autograd/replay and backend completion adaptation | `training/adapters` |
 
 The source maps for [runtime](../../tierweave/runtime/README.md),
 [modeling](../../tierweave/modeling/README.md) and
 [training](../../tierweave/training/README.md) locate the implementation files.
 The architecture checks in `scripts/check_structure.py` enforce source
 dependencies; they do not prove correct ownership of arbitrary behavior.
+
+Inference engines consume an adapter contract. Model-family discovery and
+component admission stay in `inference/adapters`, just as training adapts models
+from outside. Modeling consumes explicit computation-state protocols; it must
+not require an inference allocator, concrete paged view, request phase or kernel
+workspace. Backend preparation owns native-device interpretation and optional
+kernel resources. Sharing parameter injection does not move training policies
+or inference cache policy into the shared runtime.
 
 Use the [CUDA dependency map](../cuda_dependencies.md) when reviewing device
 migration work. Update it when moving a native operation or device assumption;
@@ -135,6 +148,17 @@ Run full validation on construction, phase registration, configuration changes,
 new shape specializations, and explicit diagnostics. On repeated execution use
 the smallest reliable guard: immutable descriptor identity, observed revision,
 allocation generation, current tensor metadata, or numerical version.
+
+Guard configuration because an explicit contract or known implementation uses
+it for computation, layout or prepared execution. A field being a scalar or a
+frozen dataclass does not establish that role. Do not freeze diagnostic counters,
+logging settings or unrelated descriptions by scanning a module's dictionary.
+Adapters resolve declared attribute owners and configuration values at setup,
+then check those prepared locations. Custom implementations must declare their
+additional computation settings; unchecked mutation is not an execution-control
+interface. Existing forward-effect attribute lists may inform configuration
+guards without claiming that their RNG proof is valid. See the
+[inference adapter contract](../../tierweave/inference/adapters/README.md).
 
 Do not replace an uncached traversal with an equally expensive fingerprint.
 Avoid per-parameter lookups that scan every pack or every bucket. Resolve each

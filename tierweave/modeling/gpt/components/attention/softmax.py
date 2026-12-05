@@ -7,10 +7,13 @@ same global sequence. Backend arithmetic may differ in floating-point rounding.
 
 Implementation index (slot: attention; names are registry selections):
     sdpa -> sdpa_attention
-        PyTorch SDPA; local CPU/CUDA full sequences; training/prefill; no communication.
+        PyTorch SDPA; local CPU/CUDA; training/prefill/decode; explicit attention state.
     eager -> eager_attention
         PyTorch explicit causal reference; local CPU/CUDA full sequences;
-        training/prefill; no communication.
+        training/prefill/decode; explicit attention state; no communication.
+    flashinfer -> flashinfer_attention
+        FlashInfer prefill/decode requirement; adapted AttentionState execution;
+        no native kernel loading, workspace, backward or CP in this component.
     flash_attn -> flash_attention
         FlashAttention-2; local CUDA kernel; training/prefill; no CP.
     context_parallel -> build_context_parallel_attention
@@ -38,8 +41,8 @@ binding lives in training/adapters/parallel.py and transformer_engine.py.
 
 TP shards QKV/projection weights and declares their global coordinates; other
 implementations keep complete parameters. Callers partition CP/SP inputs;
-local FA wrappers do not provide CP. No entry accepts historical KV
-or implements incremental decode. Dependencies load only at construction;
+local FA wrappers do not provide CP. SDPA/eager and FlashInfer accept explicit
+historical KV; the other wrappers remain full-sequence. Dependencies load only at construction;
 exact versions, dtypes and shape limits are in each register_component record.
 Every factory declares QKV/projection weights and optional biases as direct
 contiguous parameters; the TE attention core must remain parameter-free.
@@ -49,6 +52,7 @@ from __future__ import annotations
 from typing import Any, Mapping
 
 from ...config import GPTConfig
+from .....core.model_state import AttentionState, KVCacheSpec
 from .....core.parameter_layout import declare_parameter_layout
 from .....core.module_effects import declare_forward_rng
 from .....core.communication import GroupSpec
@@ -64,25 +68,65 @@ from ..utils import (
 )
 
 
+def _check_cache_call(module: Any, hidden: Any, positions: Any, cache: AttentionState, config: GPTConfig) -> None:
+    import torch
+
+    if module.training or torch.is_grad_enabled():
+        raise RuntimeError("Cached Attention requires eval and no_grad or inference_mode")
+    if cache is None:
+        raise TypeError("Cached Attention requires explicit computation state")
+    state_positions = cache.positions
+    if (not isinstance(hidden, torch.Tensor) or hidden.ndim != 3
+            or tuple(hidden.shape[:2]) != tuple(state_positions.shape)
+            or hidden.shape[-1] != config.hidden_size
+            or cache.spec.num_heads != config.num_heads
+            or cache.spec.head_dim != config.hidden_size // config.num_heads
+            or hidden.dtype != cache.dtype or hidden.device != cache.device):
+        raise ValueError("Attention input and state geometry, dtype and device must match")
+    if (not isinstance(positions, torch.Tensor) or positions.shape != state_positions.shape
+            or positions.dtype != state_positions.dtype or positions.device != state_positions.device
+            or positions is not state_positions and not torch.equal(positions, state_positions)):
+        raise ValueError("Cached Attention requires matching explicit state positions")
+
+
 def _attention(config: GPTConfig, *, sdpa: bool) -> Any:
     import torch
     from torch import nn
     from torch.nn import functional as F
 
     class CausalAttention(nn.Module):
+        cache_spec_static = True
+
         def __init__(self):
             super().__init__()
             self.qkv = nn.Linear(config.hidden_size, 3 * config.hidden_size, bias=config.bias)
             self.projection = nn.Linear(config.hidden_size, config.hidden_size, bias=config.bias)
 
-        def forward(self, hidden):
+        def cache_spec(self, key):
+            return KVCacheSpec(key, config.num_heads, config.hidden_size // config.num_heads)
+
+        def forward(self, hidden, *, positions=None, cache=None):
+            if cache is not None:
+                _check_cache_call(self, hidden, positions, cache, config)
             batch, length, width = hidden.shape
             head_size = width // config.num_heads
             q, k, v = self.qkv(hidden).reshape(
                 batch, length, 3, config.num_heads, head_size
             ).permute(2, 0, 3, 1, 4).unbind(0)
             dropout = config.dropout if self.training else 0.0
-            if sdpa:
+            if cache is not None:
+                cache.append(k.transpose(1, 2), v.transpose(1, 2))
+                keys, values, valid = cache.read()
+                k, v = keys.transpose(1, 2), values.transpose(1, 2)
+                key_positions = torch.arange(keys.shape[1], device=hidden.device)
+                allowed = valid[:, None, None, :] & (key_positions[None, None, None, :] <= positions[:, None, :, None])
+                if sdpa:
+                    value = F.scaled_dot_product_attention(q, k, v, attn_mask=allowed, dropout_p=0.0)
+                else:
+                    scores = (q.float() @ k.float().transpose(-2, -1)) * (head_size ** -0.5)
+                    probabilities = scores.masked_fill(~allowed, float("-inf")).softmax(dim=-1).to(v.dtype)
+                    value = probabilities @ v
+            elif sdpa:
                 value = F.scaled_dot_product_attention(q, k, v, is_causal=True, dropout_p=dropout)
             else:
                 scores = (q.float() @ k.float().transpose(-2, -1)) * (head_size ** -0.5)
@@ -95,13 +139,13 @@ def _attention(config: GPTConfig, *, sdpa: bool) -> Any:
 
 
 @register_component(
-    "attention", "sdpa", modes=("training", "prefill"), backend="torch",
+    "attention", "sdpa", modes=("training", "prefill", "decode"), backend="torch",
     contracts=_matching_contracts(
-        "tierweave.attention.sdpa", modes=("training", "prefill"),
+        "tierweave.attention.sdpa", modes=("training", "prefill", "decode"),
         forward_guarantees={"attention_arithmetic": "backend_defined", "projection_arithmetic": "backend_defined"},
         backward_guarantees={"arithmetic": "backend_defined"}),
     dependencies=("torch",), devices=("cpu", "cuda"),
-    constraints=("Full sequences; no KV cache or incremental decode",),
+    constraints=("Training uses full sequences; cached prefill/decode requires explicit attention state, eval and no_grad.",),
     parameter_schema="attention.qkv_projection.v1",
     parameter_layout_kind="direct", parameter_layout_recipe="attention.qkv_projection.direct.v1",
 )
@@ -111,16 +155,16 @@ def sdpa_attention(config: GPTConfig) -> Any:
 
 
 @register_component(
-    "attention", "eager", modes=("training", "prefill"), backend="torch",
+    "attention", "eager", modes=("training", "prefill", "decode"), backend="torch",
     contracts=_matching_contracts(
-        "tierweave.attention.eager", modes=("training", "prefill"),
+        "tierweave.attention.eager", modes=("training", "prefill", "decode"),
         forward_guarantees=lambda dtype: {
             "qk_matmul_operands": "float32", "attention_scores": "float32", "softmax": "float32",
             "probabilities": dtype, "matmul_arithmetic": "backend_defined"},
         backward_guarantees={"softmax_operands": "float32", "matmul_arithmetic": "backend_defined"},
         constraints=("Q/K and softmax explicitly use float32 even for float64 inputs; probabilities cast to V dtype.",)),
     dependencies=("torch",), devices=("cpu", "cuda"),
-    constraints=("Full sequences; no KV cache or incremental decode",),
+    constraints=("Training uses full sequences; cached prefill/decode requires explicit attention state, eval and no_grad.",),
     parameter_schema="attention.qkv_projection.v1",
     parameter_layout_kind="direct", parameter_layout_recipe="attention.qkv_projection.direct.v1",
 )
@@ -128,6 +172,53 @@ def eager_attention(config: GPTConfig) -> Any:
     """Explicit causal attention with the same parameter schema as SDPA."""
     module = declare_parameter_layout(_attention(config, sdpa=False), "attention.qkv_projection.direct.v1")
     return declare_forward_rng(module, config.dropout != 0)
+
+
+@register_component(
+    "attention", "flashinfer", modes=("prefill", "decode"), backend="flashinfer",
+    dependencies=("torch", "flashinfer-python"), devices=("cuda",), dtypes=("float16", "bfloat16"),
+    contracts=_matching_contracts(
+        "tierweave.attention.flashinfer", modes=("prefill", "decode"), dtypes=("float16", "bfloat16"),
+        forward_guarantees={"attention_arithmetic": "backend_defined", "projection_arithmetic": "backend_defined"},
+        backward_guarantees={},
+        constraints=("Explicit matching NHD KV pages; cache dtype matches activation and weights.",)),
+    constraints=("Explicit adapted AttentionState, eval and no_grad/inference_mode; no backward or CP.",
+                 "NVIDIA CUDA FP16/BF16; shared query length, decode length one.",
+                 "The inference backend owns batch plans and configurable GPU workspace.",),
+    parameter_schema="attention.qkv_projection.v1",
+    parameter_layout_kind="direct", parameter_layout_recipe="attention.qkv_projection.direct.v1",
+)
+def flashinfer_attention(config: GPTConfig, *, workspace_bytes: int = 32 << 20) -> Any:
+    """QKV/output projections with an explicitly adapted attention backend.
+
+    The model declares backend requirements but never loads a native kernel,
+    allocates workspace, or interprets page metadata. The inference adapter
+    prepares FlashInfer and supplies its call-scoped AttentionState capability.
+    """
+    if type(workspace_bytes) is not int or workspace_bytes < 1:
+        raise ValueError("FlashInfer workspace_bytes must be positive")
+    from torch import nn
+
+    class FlashInferAttention(nn.Module):
+        cache_spec_static = True
+        cache_backend = ("flashinfer", workspace_bytes)
+
+        def __init__(self):
+            super().__init__()
+            self.qkv = nn.Linear(config.hidden_size, 3 * config.hidden_size, bias=config.bias)
+            self.projection = nn.Linear(config.hidden_size, config.hidden_size, bias=config.bias)
+
+        def cache_spec(self, key):
+            return KVCacheSpec(key, config.num_heads, config.hidden_size // config.num_heads)
+
+        def forward(self, hidden, *, positions=None, cache=None):
+            _check_cache_call(self, hidden, positions, cache, config)
+            q, k, v = self.qkv(hidden).reshape(
+                *hidden.shape[:2], 3, config.num_heads, config.hidden_size // config.num_heads).unbind(2)
+            attended = cache.attention(q, k, v)
+            return self.projection(attended.reshape(*hidden.shape))
+
+    return declare_forward_rng(declare_parameter_layout(FlashInferAttention(), "attention.qkv_projection.direct.v1"), False)
 
 
 def _check_flash_attention_input(name: str, hidden: Any, module: Any, config: GPTConfig) -> None:
@@ -893,6 +984,6 @@ def build_transformer_engine_attention(
     return declare_parameter_layout(TransformerEngineAttention(), "attention.qkv_projection.direct.v1")
 
 
-__all__ = ("sdpa_attention", "eager_attention", "flash_attention", "flash_attention4",
+__all__ = ("sdpa_attention", "eager_attention", "flash_attention", "flash_attention4", "flashinfer_attention",
            "build_context_parallel_attention", "build_transformer_engine_attention", "build_tensor_parallel_attention",
            "build_torch_tensor_parallel_attention")

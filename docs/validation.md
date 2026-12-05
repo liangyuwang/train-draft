@@ -1,5 +1,76 @@
 # Validation boundaries
 
+## Explicit inference configuration guards (2026-12-04)
+
+After narrowing `TorchModelAdapter` configuration checks, the full suite ran
+**1,720 tests with 24 skips and no failures** in 80.740 seconds using Python
+3.11.10/PyTorch 2.5.1 CPU. After correcting the Liger native field names and
+excluding its backward-only setting, the inference/modeling-cache/dense-backend
+subset ran **88 tests with 2 skips and no failures** in 1.724 seconds. Static
+validation checked 405 Python files and 194 project modules with zero errors;
+`git diff --check` and relative documentation link checks passed.
+
+Regressions allow forward counters, log settings and unrelated frozen diagnostic
+records to change across chunked prefill/decode, while preserving full-forward
+logits. Explicit custom computation changes are rejected before cache append.
+Known Torch mathematical fields, GPT configuration, cache identities/static
+flags and declared attributes remain guarded, including declarations whose
+values changed before adaptation. Existing topology, binding, layout, hook and
+buffer checks remain covered.
+
+The Liger CPU substitute mirrors native `variance_epsilon`, `offset`,
+`casting_mode` and `row_mode` fields. Their mutation is rejected; the
+backward-only `in_place` flag is not frozen by inference. This verifies adapter
+integration, not real CUDA kernel behavior. No train/inference coordinator,
+session-resume API or compatibility alias was added.
+
+## Cached inference and adapter boundaries (2026-12-04)
+
+The full suite ran **1,714 tests with 24 skips and no failures** in 80.277 seconds
+using Python 3.11.10/PyTorch 2.5.1 CPU. This includes existing training, real Gloo
+and checkpoint regressions. Static validation checked 405 Python files and 194
+project modules with zero errors; `git diff --check` and relative documentation
+link/directory-guide checks passed.
+
+After the final native-kernel context adjustment, the inference-focused subset
+ran **68 tests with 1 CUDA skip and no failures** in 0.806 seconds.
+
+Numerical tests compare SDPA/eager full sequences with chunked prefill and
+token decode, including unequal prefix lengths, page boundaries, recycled pages
+and uninitialized padding. Real tiny-GPT concurrent serving produces the same
+greedy continuations as full-forward generation. Inference leaves caller model
+parameters, gradients and subsequent training results unchanged; tied parameters
+and externally named `WeightStore` entries retain their semantics.
+
+Lifecycle tests cover whole-batch capacity rejection, reservation rollback,
+expired views, metadata mutation rejection, version mismatch, successful drain
+before lease/page retirement, and retained resources when drain cannot be
+confirmed. Serving tests cover bounded admission, decode fairness, per-request
+seeded sampling, streaming, async cancellation, in-flight shutdown, failed requests
+and request-ID collisions. Import tests and structure guards keep inference
+independent of training and keep Torch/optional kernels lazy. Source rules require
+model discovery and capability admission to stay in inference adapters.
+
+Adapter tests reject changed child order, explicit precision mismatches, layout,
+hook and configuration changes. Warm tests prohibit named-module/parameter
+discovery, generic functional-call injection and repeated static state schema
+construction. Training and inference use the same prepared injection mechanism,
+with ties, keyword arguments, buffers and exception restoration covered. Custom
+dynamic modules retain the strict fallback, while an external model needs no GPT
+configuration or cache-declaration methods to satisfy the explicit adapter API.
+
+Modeling is tested with a completely custom nonpaged state, with no inference
+batch, workspace or lifecycle API. Weak-reference tests show that retired views
+do not keep cache owners or page allocations alive. Fake FlashInfer tests verify
+workspace/metadata accounting, setup failure cleanup, backend-owned plan buffers,
+interleaved batch replanning, cross-context persistent storage and real SDPA
+mathematics through the complete adapter/engine path. The
+optional real CUDA/FlashInfer prefill/decode parity test is skipped on this CPU
+host, alongside existing hardware/dependency skips. These results do not prove
+GPU kernel correctness, CUDA overlap, serving throughput or performance comparable
+to a mature inference framework. See the [inference guide](inference_design.md)
+for the implemented scope and deferred capabilities.
+
 ## DP and optimizer-owner checkpoint resharding (2026-12-04)
 
 The explicit `CheckpointManager.load(..., reshard=True)` path indexes the existing

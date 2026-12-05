@@ -7,7 +7,7 @@ and completion contracts. Start with [contracts.py](contracts.py).
 | --- | --- |
 | [contracts.py](contracts.py) | Blocks, invocations, saved-state and gradient-sink protocols |
 | [functional.py](functional.py) | Functional PyTorch blocks with retain/recompute behavior |
-| [schema.py](schema.py) | Prepared module topology, alias paths, injection and effect guards |
+| [schema.py](schema.py) | Prepared training module topology, metadata and effect guards |
 | [layouts.py](layouts.py) | Layout admission, namespaced storage bindings and cheap declaration guards |
 | [optimizer_sharding.py](optimizer_sharding.py) | Bind model TP regions to complete optimizer units and distinct storage keys |
 | [gpt.py](gpt.py) | GPT block partitioning and parameter mapping |
@@ -36,7 +36,7 @@ module discovery, aliases, precision and resource bindings at construction;
 warm execution checks cached owners, live handles and current tensor metadata.
 `check_execution_contracts()` is the warm admission guard, while
 `validate_parameter_layouts()` performs full structural admission. Prepared
-parameter injection keeps ordinary module hooks and restores parameters after
+parameter injection in [runtime](../../runtime/backends/module.py) keeps ordinary module hooks and restores parameters after
 exceptions. Unknown/custom schemas retain the full functional-call fallback.
 Current injected tensors and autograd leaves belong to one invocation; cached
 physical storage views must be detached into fresh leaves on every use.

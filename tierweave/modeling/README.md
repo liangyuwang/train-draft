@@ -15,6 +15,7 @@ The [GPT directory guide](gpt/README.md) covers model construction; the
 
 | Source | Responsibility |
 | --- | --- |
+| [Shared model-state contract](../core/model_state.py) | `KVCacheSpec` geometry and `AttentionState` computation protocol; concrete cache implementations stay outside modeling |
 | [gpt/config.py](gpt/config.py) | Architecture settings and component selections |
 | [gpt/composition.py](gpt/composition.py) | `GPTBuilder`, fresh factory construction, scoped overrides and explicit execution parts |
 | [gpt/model.py](gpt/model.py) | Default residual blocks, model composition and explicit execution boundaries |
@@ -102,7 +103,14 @@ Their [training adapters](../training/adapters/README.md) translate declarations
 into invocation protocols and completion requirements. Group creation and model
 input sharding remain explicit caller responsibilities.
 
-Component `prefill`/`decode` tags describe supported calculations. The repository
-does not yet implement an inference engine or KV cache execution. Future cache
-computation belongs in modeling, with request scheduling and physical storage
-assigned to their respective owning layers in the inference design guide.
+Component `prefill`/`decode` tags describe supported calculations. Default GPT
+now accepts explicit positions and cache views; SDPA/eager and optional
+FlashInfer implement cached attention. Other Attention implementations still
+need their own state interface; a mode tag alone does not create one.
+Modeling declares geometry and consumes the shared `AttentionState` protocol:
+explicit positions, append/read semantics, or a prepared attention capability.
+It does not depend on a concrete paged view, request lifecycle or workspace.
+The [inference adapters](../inference/adapters/README.md) prepare model schemas
+and parameter injection; [inference backends](../inference/backends/README.md)
+provide concrete state views and kernel resources. Page assignment and committed
+lengths stay in inference, while physical storage and completion reuse runtime.

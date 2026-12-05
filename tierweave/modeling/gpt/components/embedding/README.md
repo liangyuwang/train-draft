@@ -13,6 +13,9 @@ dimension. Positions begin at the factory's `position_offset`, defaulting to
 zero, or come from explicit `position_ids` supplied to forward. Sequence-sharded
 callers own the correct global positions and any table-replica gradient reduction.
 The module keeps complete tables and performs no communication.
+The decode declaration uses explicit per-call `position_ids`; mutating the
+factory's offset is not a request-state mechanism. Default GPT forwards its
+explicit `positions` argument to this input.
 
 Read the factory registration for modes and integer-input/floating-output
 precision combinations. The implementation uses learned absolute positions;

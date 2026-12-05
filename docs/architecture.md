@@ -21,15 +21,22 @@ ownership; `training.compilation` lowers selected plans to tasks;
 `training.engine` selects, certifies and executes them. `training.inspection`
 uses that same compilation path with metadata-only inputs.
 
-## Future inference boundary
+## Inference boundary
 
-Future inference will reuse `modeling`. Attention/Model own cache representation,
+Inference reuses `modeling`. Attention/Model own cache representation,
 read/write semantics and cross-layer sharing; inference engines own request
 lifecycles and logical cache bindings; runtime supplies storage, transfers and
 completion-based retirement. Cache handles and invocation metadata are passed
-explicitly, with no requirement for one cache per layer. These are design
-agreements, not implemented inference capabilities. See
-[future inference and KV cache ownership](inference_design.md).
+explicitly, with no requirement for one cache per layer. The first implementation
+provides paged KV state, chunked prefill, token decode and in-process batching.
+Its engine consumes an explicit inference adapter, using the same `WeightStore`,
+`PinnedPool` and `Executor` mechanisms as training. Adapters bind model schemas,
+precision and compute calls; shared prepared Torch injection preserves parameter
+aliases and hooks. Concrete paged views and optional native kernels live in
+inference backends. Modeling consumes a small shared computation-state protocol,
+without depending on an engine or its storage representation. Shared producers/consumers
+and distributed inference remain extensions. See
+[inference and KV cache ownership](inference_design.md).
 
 ## Identity, execution and placement
 

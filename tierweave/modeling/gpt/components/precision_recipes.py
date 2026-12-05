@@ -21,7 +21,6 @@ from .contracts import ComponentCommunication, ComponentContract
 
 _FLOAT_DTYPES = ("float16", "bfloat16", "float32", "float64")
 _ALL_MODES = ("training", "prefill", "decode")
-_SEQUENCE_MODES = ("training", "prefill")
 _Guarantees = Mapping[str, str] | Callable[[str], Mapping[str, str]]
 
 
@@ -76,7 +75,7 @@ def _embedding_contracts() -> tuple[ComponentContract, ...]:
         for weight_dtype in _FLOAT_DTYPES:
             result.append(ComponentContract(
                 name=f"{index_dtype}-{weight_dtype}",
-                modes=_SEQUENCE_MODES,
+                modes=_ALL_MODES,
                 forward=AdapterComputePrecision(
                     recipe="tierweave.embedding.learned.forward.v1",
                     inputs={"activation": index_dtype, "weight": weight_dtype},

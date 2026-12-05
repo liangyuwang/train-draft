@@ -32,6 +32,11 @@ A factory's `register_component` record is the capability source. Query
 precision contracts and communication requirements. These declarations do not
 probe installed libraries or prove measured performance. Registration leaves
 optional kernels unloaded; construction loads only the selected implementation.
+The `flashinfer` Attention factory is prefill/decode-only and declares a prepared
+backend requirement; its inference adapter loads FlashInfer. SDPA/eager offer
+explicit computation-state paths in addition to their unchanged
+full-sequence training computation. State availability is checked through concrete
+`cache_spec()` declarations, separately from mode/precision metadata.
 
 Factories declare concrete parameter layouts, including ordinary direct
 parameters. Model-specific fused compute/communication remains together in its

@@ -7,7 +7,7 @@ matching configurations, weights and logical input layouts.
 
 | File | Main entries and responsibility |
 | --- | --- |
-| [softmax.py](softmax.py) | `eager_attention`, `sdpa_attention`, FlashAttention factories, native CP/TP, official PyTorch TP/SP and Transformer Engine CP |
+| [softmax.py](softmax.py) | `eager_attention`, `sdpa_attention`, adapted `flashinfer_attention` projection component, FlashAttention factories, native CP/TP, official PyTorch TP/SP and Transformer Engine CP |
 | [gated_delta.py](gated_delta.py) | `gated_delta_attention` reference recurrence and `fla_gated_delta_attention` chunk-kernel implementation |
 | [__init__.py](__init__.py) | Public attention factories |
 
@@ -17,10 +17,22 @@ callers provide process groups and partition CP/SP inputs. Local FlashAttention
 factories do not provide CP. Consult the file's implementation index and each
 registration for the selected mode, precision and group requirements.
 
-Gated DeltaNet uses its own recurrence, gates and per-head normalization. The
-reference and FLA paths implement the same subset without short convolution;
-each call starts with zero state. Neither attention family currently provides
-incremental decoding with a persistent cache.
+SDPA/eager accept explicit `positions` and the shared `AttentionState` computation
+protocol in eval/no-grad calls. They append K/V, read valid history and compute
+the causal mask; storage need not be paged. Full-sequence training is unchanged.
+`flashinfer` keeps QKV/output projection math and declares a backend requirement.
+Its native loading, CUDA checks, bounded workspaces and paged plan/run calls live
+in the [inference backend](../../../../inference/backends/flashinfer.py).
+Select the component through `use_components(attention="flashinfer")` or
+`GPTComponents(attention="flashinfer")`; `partial(flashinfer_attention,
+workspace_bytes=...)` declares its workspace requirement. The inference adapter
+binds that capability explicitly, with no silent fallback or request state in
+the model. No CUDA graph capture is provided; GPU results require validation on
+the installed FlashInfer/CUDA pair.
+
+FA2/FA4, CP/TP and TE wrappers still have no historical cache argument. Gated
+DeltaNet uses its own recurrence, gates and per-head normalization; the reference
+and FLA paths start each call at zero state and do not yet expose persistent state.
 
 See [module parallelism](../../../../../docs/module_parallelism.md) for layout
 and group ownership, [component backends](../../../../../docs/component_backends.md)
