@@ -15,7 +15,7 @@ READMEs locate code; feature documents explain its contracts; the
 | Find model/component implementation files | [Modeling source map](../tierweave/modeling/README.md) |
 | Find executor, memory and communication files | [Runtime source map](../tierweave/runtime/README.md) |
 | Find training lifecycle, state, planner and adapter files | [Training source map](../tierweave/training/README.md) |
-| Run cached inference, concurrent serving or agent turns | [Inference and KV ownership](inference_design.md) |
+| Load compute weights, run cached inference, serving or agent turns | [Inference and KV ownership](inference_design.md) |
 | Train a model from a complete recipe | [Model examples](../examples/README.md) |
 
 ## Models and backend integration

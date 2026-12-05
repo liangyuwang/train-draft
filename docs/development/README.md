@@ -42,12 +42,14 @@ with implementations of the same mathematical family together; see the
 | Model computation and kernel input/layout requirements | `modeling` |
 | Tensor-free model-state geometry and computation-view protocols | `core/model_state` |
 | Sequence/cache policy, admission and request scheduling | `inference` |
+| Canonical compute-weight loading and inference target validation | `inference/weights` |
 | Model-to-inference admission, schema guards and prepared calls | `inference/adapters` |
 | Paged tensor access and optional inference kernel/workspace integration | `inference/backends` |
 | Prepared Torch parameter/buffer injection mechanism | `runtime/backends/module` |
 | Registered communication implementations and external transport adapters | `communication` |
 | Precision resolution and training admission | `training/policy`, `training/engine` |
 | Parameter/gradient/optimizer storage and publication epochs | `training/state` |
+| Training snapshots, checkpoint providers and coordinated resume | `training/checkpointing` |
 | Optimizer mathematics and its structural plan | `training/optimizers` |
 | Training module admission, autograd/replay and backend completion adaptation | `training/adapters` |
 
@@ -64,6 +66,25 @@ not require an inference allocator, concrete paged view, request phase or kernel
 workspace. Backend preparation owns native-device interpretation and optional
 kernel resources. Sharing parameter injection does not move training policies
 or inference cache policy into the shared runtime.
+
+Inference loads compute weights against an already declared adapter. Model
+recipes own configuration decoding, source-name conversion and validation of
+duplicated tied weights; buffers must be initialized before adapter construction
+and remain part of its frozen execution state. The weight loader consumes the
+adapter's canonical unique parameter names, not an arbitrary model `state_dict`
+containing aliases or buffers. Training checkpoint resume separately owns master
+weights, optimizer state, RNG and progress. Neither side imports the other's
+state-management code.
+
+Reuse existing `core` contracts and `runtime` storage, transfer and completion
+mechanisms. Shared implementation does not require training and inference to
+share a store or memory: separate deployments can own independent `WeightStore`
+instances. Borrowing one store requires compatible local execution and an
+explicit weight version. Add shared
+mechanisms when both consumers need them rather than creating a shared
+checkpoint package or placeholder coordination API in advance. The
+[inference loading contract](../inference_design.md#loading-compute-weights)
+defines the implemented format, ownership and version limits.
 
 Use the [CUDA dependency map](../cuda_dependencies.md) when reviewing device
 migration work. Update it when moving a native operation or device assumption;

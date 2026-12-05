@@ -7,15 +7,16 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from threading import Lock
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 from ..core.graph import Lane, Task, TaskGraph
 from ..runtime.backends.device import prepare_device_operations
 from ..runtime.backends.torch import TorchBackend
 from ..runtime.executor import Executor
-from ..runtime.weights import WeightSpec, WeightStore
+from ..runtime.weights import WeightStore
 from .cache import PagedKVCache
 from .contracts import InferenceAdapter
+from .weights import load_weights
 
 
 class InferenceEngine:
@@ -23,12 +24,19 @@ class InferenceEngine:
 
     The adapter defines model limits, state requirements and weight injection.
     A supplied WeightStore is borrowed at one fixed version, with resident or
-    already-retained compute weights. No model discovery occurs in the engine.
+    already-retained compute weights. Alternatively, canonical ``weight_values``
+    initialize an engine-owned store at version zero. Without either, parameters
+    are copied from the model template. No model discovery occurs in the engine.
     """
 
     def __init__(self, adapter: InferenceAdapter, *, device: Any = "cpu",
                  num_pages: int = 256, page_size: int = 16, max_batch_size: int = 16,
-                 weights: WeightStore | None = None, model_version: int = 0) -> None:
+                 weights: WeightStore | None = None, weight_values: Mapping[str, Any] | None = None,
+                 model_version: int = 0) -> None:
+        if weights is not None and weight_values is not None:
+            raise ValueError("weights and weight_values are mutually exclusive")
+        if weight_values is not None and not isinstance(weight_values, Mapping):
+            raise TypeError("weight_values must be a canonical parameter mapping")
         if type(max_batch_size) is not int or max_batch_size < 1:
             raise ValueError("max_batch_size must be a positive integer")
         if type(model_version) is not int or model_version < 0:
@@ -42,7 +50,7 @@ class InferenceEngine:
         # Device interpretation is prepared once by the runtime backend.
         self.device, self.dtype = operations.device, adapter.dtype
         self._owns_weights = weights is None
-        self.weights = WeightStore(device=self.device) if weights is None else weights
+        self.weights = weights
         self._keys = adapter.parameter_keys
         self._model_version = model_version
         self.max_batch_size = max_batch_size
@@ -59,7 +67,11 @@ class InferenceEngine:
         try:
             adapter.prepare(operations)
             prepared = True
-            self._initialize_weights()
+            if self._owns_weights:
+                values = (weight_values if weight_values is not None else
+                          {name: value.detach().cpu() for name, value in adapter.parameters.items()})
+                self.weights = load_weights(adapter, values, device=self.device)
+            self._validate_weights()
             probe = self.weights.acquire_weights(self._keys, model_version)
             self.weights.release_weights(probe)
             self.cache = PagedKVCache(adapter.cache_specs, num_pages=num_pages, page_size=page_size,
@@ -77,16 +89,12 @@ class InferenceEngine:
                 self.cache.close()
             if prepared:
                 adapter.close()
-            if self._owns_weights:
+            if self._owns_weights and self.weights is not None:
                 self.weights.entries.clear()
             raise
 
-    def _initialize_weights(self) -> None:
+    def _validate_weights(self) -> None:
         dtype_name = str(self.dtype).removeprefix("torch.")
-        if self._owns_weights:
-            for name, value in self.adapter.parameters.items():
-                key = self.adapter.parameter_names[name]
-                self.weights.register(WeightSpec(key, dtype=dtype_name), value.detach().cpu())
         for name, key in self.adapter.parameter_names.items():
             entry = self.weights.entries.get(key)
             if (entry is None or tuple(entry.backing.shape) != tuple(self.adapter.parameters[name].shape)
