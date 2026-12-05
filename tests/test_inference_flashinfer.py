@@ -208,17 +208,26 @@ class FlashInferBackendTests(unittest.TestCase):
         tokens = torch.tensor([[1, 2, 3, 4, 5, 6]])
         with torch.no_grad():
             expected = reference(tokens)
-        with mock.patch.dict(sys.modules, {"flashinfer": self.library, "flashinfer.page": self.page}), \
-                mock.patch("tierweave.inference.backends.flashinfer._check_device"), \
-                mock.patch("torch.cuda.device", return_value=nullcontext()), \
-                InferenceEngine(gpt_adapter(model), num_pages=8, page_size=2) as engine:
-            engine.create("a")
-            outputs = [engine.prefill(("a",), tokens[:, :3]), engine.prefill(("a",), tokens[:, 3:5]),
-                       engine.decode(("a",), tokens[:, 5:])]
-            torch.testing.assert_close(torch.cat(outputs, dim=1), expected, rtol=1e-2, atol=3e-3)
-            self.assertEqual(len(self.constructed), 2)
-            self.assertEqual(len(self.plans), 3)
-            self.assertEqual(engine.cached_length("a"), 6)
+        for options, workspace_bytes in ((None, 32 << 20), ({"flashinfer": {"workspace_bytes": 256}}, 256)):
+            with self.subTest(workspace_bytes=workspace_bytes):
+                self.constructed.clear()
+                self.plans.clear()
+                adapter = gpt_adapter(model, backend_options=options)
+                with mock.patch.dict(sys.modules, {"flashinfer": self.library, "flashinfer.page": self.page}), \
+                        mock.patch("tierweave.inference.backends.flashinfer._check_device"), \
+                        mock.patch("torch.cuda.device", return_value=nullcontext()), \
+                        InferenceEngine(adapter, num_pages=8, page_size=2) as engine:
+                    engine.create("a")
+                    outputs = [engine.prefill(("a",), tokens[:, :3]), engine.prefill(("a",), tokens[:, 3:5]),
+                               engine.decode(("a",), tokens[:, 5:])]
+                    torch.testing.assert_close(torch.cat(outputs, dim=1), expected, rtol=1e-2, atol=3e-3)
+                    self.assertEqual([size for _, _, size, *_ in self.constructed], [workspace_bytes] * 2)
+                    self.assertEqual(adapter.nbytes, 2 * workspace_bytes + 264)
+                    self.assertEqual(len({id(backend) for backend in adapter.cache_backends.values()}), 1)
+                    self.assertEqual(len(self.plans), 3)
+                    self.assertEqual(engine.cached_length("a"), 6)
+                self.assertEqual(adapter.nbytes, 0)
+                self.assertTrue(all(reference() is None for reference, *_ in self.constructed))
 
     def test_dynamic_input_liveness_and_closed_guards_are_preserved(self):
         backend = self.fake_backend()

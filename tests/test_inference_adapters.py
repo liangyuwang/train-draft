@@ -87,16 +87,44 @@ class InferenceAdapterTests(unittest.TestCase):
                 self.closed = True
 
         model = build_gpt(self.model.config, GPTComponents(attention="flashinfer")).eval()
-        adapter = gpt_adapter(model, dtype=self.torch.float16)
+        options = {"flashinfer": {"workspace_bytes": 256}}
+        adapter = gpt_adapter(model, dtype=self.torch.float16, backend_options=options)
+        # Delayed preparation uses the inference configuration snapshot.
+        options["flashinfer"]["workspace_bytes"] = 1024
+        options.clear()
         self.assertEqual(adapter.nbytes, 0)
         with patch("tierweave.inference.backends.flashinfer.FlashInferBackend", Backend):
             adapter.prepare(prepare_device_operations("cpu"))
         self.assertEqual(len(prepared), 1)
         self.assertEqual(len(adapter.cache_backends), 2)
-        self.assertEqual(adapter.nbytes, prepared[0].nbytes)
+        self.assertEqual(adapter.nbytes, 512)
         adapter.close()
         self.assertTrue(prepared[0].closed)
         self.assertEqual(adapter.nbytes, 0)
+
+    def test_backend_options_reject_unselected_backends_and_invalid_options(self):
+        from tierweave.inference.adapters import gpt_adapter
+        from tierweave.modeling.gpt import GPTComponents, build_gpt
+        from tierweave.runtime.backends.device import prepare_device_operations
+
+        with self.assertRaisesRegex(ValueError, "selected"):
+            gpt_adapter(self.model, backend_options={"flashinfer": {"workspace_bytes": 256}})
+        model = build_gpt(self.model.config, GPTComponents(attention="flashinfer")).eval()
+        with self.assertRaisesRegex(ValueError, "selected"):
+            gpt_adapter(model, backend_options={"flashinfr": {"workspace_bytes": 256}})
+        with self.assertRaisesRegex(TypeError, "mappings"):
+            gpt_adapter(model, backend_options={"flashinfer": 256})
+        for options, error, message in (({"workspace_bytes": 0}, ValueError, "workspace_bytes"),
+                                         ({"workspace_bytes": True}, ValueError, "workspace_bytes"),
+                                         ({"workspace_byte": 256}, TypeError, "workspace_byte")):
+            with self.subTest(options=options):
+                adapter = gpt_adapter(model, dtype=self.torch.float16,
+                                      backend_options={"flashinfer": options})
+                with patch("tierweave.inference.backends.flashinfer._check_device") as device_check:
+                    with self.assertRaisesRegex(error, message):
+                        adapter.prepare(prepare_device_operations("cpu"))
+                device_check.assert_not_called()
+                self.assertEqual(adapter.nbytes, 0)
 
     def test_binding_layout_hook_and_scalar_changes_invalidate_prepared_adapter(self):
         from dataclasses import replace

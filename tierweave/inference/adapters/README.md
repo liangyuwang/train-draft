@@ -18,6 +18,14 @@ adapters accept fixed eval models and frozen computation buffers. Kernel
 workspaces are owned by [inference backends](../backends/README.md), prepared once,
 counted in adapter `nbytes`, and closed only after engine completion.
 
+Configure backend resources through the existing adapter entry point:
+`gpt_adapter(model, backend_options={"flashinfer": {"workspace_bytes": 64 << 20}})`.
+This supplies constructor options directly to the selected backend. The adapter
+copies both mappings at construction, rejects options for unselected backends,
+and shares compatible layers' backend instances. Option validation and defaults
+remain in the backend; FlashInfer defaults to 32 MiB per prefill/decode workspace.
+Model components declare implementation and computation requirements only.
+
 One prepared adapter belongs to one engine. Rebuild it after topology, parameter
 schema, binding, layout, hook or guarded configuration changes. Ordinary module
 calls use prepared slots; custom attribute implementations retain Torch's full

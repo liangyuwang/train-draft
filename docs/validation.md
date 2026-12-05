@@ -1,5 +1,20 @@
 # Validation boundaries
 
+## Inference-owned FlashInfer workspace configuration (2026-12-04)
+
+The full suite ran **1,722 tests with 24 skips and no failures** in 82.374 seconds
+using Python 3.11.10/PyTorch 2.5.1 CPU. The adapter, FlashInfer, modeling-cache and
+component-registry subset ran **46 tests with 1 skip and no failures** in 1.178
+seconds. Static validation checked 405 Python files and 194 project modules;
+`git diff --check` and 786 relative documentation links passed.
+
+CPU kernel substitutes verify unchanged chunked-prefill/decode logits with both
+the backend's default workspace and an explicit inference `backend_options`
+budget. Tests cover configuration snapshots, compatible-layer sharing, byte
+accounting, release, and invalid/unused options. Attention no longer accepts a
+workspace budget or carries the old tuple declaration. Real FlashInfer/CUDA
+execution remains hardware-skipped.
+
 ## Explicit inference configuration guards (2026-12-04)
 
 After narrowing `TorchModelAdapter` configuration checks, the full suite ran
