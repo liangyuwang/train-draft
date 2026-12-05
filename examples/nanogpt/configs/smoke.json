@@ -1,4 +1,10 @@
 {
-  "model": {"vocab_size": 128, "block_size": 32, "n_layer": 2, "n_head": 4, "n_embd": 64, "dropout": 0.0, "bias": false, "tie_weights": true},
-  "training": {"steps": 10, "batch_size": 4, "microbatches": 2, "eval_interval": 5, "eval_batches": 2, "warmup_steps": 2, "decay_steps": 100}
+  "vocab_size": 128,
+  "block_size": 32,
+  "n_layer": 2,
+  "n_head": 4,
+  "n_embd": 64,
+  "dropout": 0.0,
+  "bias": false,
+  "tie_weights": true
 }

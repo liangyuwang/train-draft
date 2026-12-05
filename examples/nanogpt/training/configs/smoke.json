@@ -1,0 +1,9 @@
+{
+  "steps": 10,
+  "batch_size": 4,
+  "microbatches": 2,
+  "eval_interval": 5,
+  "eval_batches": 2,
+  "warmup_steps": 2,
+  "decay_steps": 100
+}

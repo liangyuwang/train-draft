@@ -15,11 +15,11 @@ Framework implementation maps: [modeling](../tierweave/modeling/README.md),
 Run from the repository root in an existing PyTorch environment:
 
 ```sh
-python -m examples.nanogpt.train --device cpu --steps 2 --out-dir runs/nanogpt-smoke
+python -m examples.nanogpt.training.train --device cpu --steps 2 --out-dir runs/nanogpt-smoke
 ```
 
 The default smoke recipe uses synthetic tokens and requires no dataset download.
-See [nanoGPT's launch guide](nanogpt/README.md#launching-workers) for CPU/GPU workers
+See [nanoGPT's launch guide](nanogpt/training/README.md#launching-workers) for CPU/GPU workers
 and [inference guide](nanogpt/inference/README.md) for generation, continuation
 and the local HTTP interface. GPT-2 text generation optionally uses
 `tiktoken`; its first vocabulary lookup may download tokenizer data. Inference

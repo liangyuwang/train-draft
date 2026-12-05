@@ -9,30 +9,41 @@ checkpoint's recipe. No downloaded model code or unrestricted pickle is executed
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import fields
 from os import PathLike
 from typing import Any
 
 from ..model import NanoGPTConfig
 
 
-def read_checkpoint(path: str | PathLike[str]) -> tuple[NanoGPTConfig, dict[str, Any]]:
+def read_checkpoint(path: str | PathLike[str], *,
+                    model_config: NanoGPTConfig | None = None) -> tuple[NanoGPTConfig, dict[str, Any]]:
     """Return validated geometry and unique CPU FP32 parameters for a WeightStore.
 
     A single torch.compile ``_orig_mod.`` prefix is removed from source names;
     collisions are rejected before conversion. The tied output head is represented
     only by ``embedding.token.weight``. No model is constructed or mutated here;
     template construction, WeightStore loading and tokenization belong to callers.
+    An explicit model configuration must match every checkpoint configuration
+    field; it never overrides the checkpoint's computation or tensor geometry.
     """
+    if model_config is not None and not isinstance(model_config, NanoGPTConfig):
+        raise TypeError("model_config must be a NanoGPTConfig")
     import torch
 
     checkpoint = torch.load(path, map_location="cpu", weights_only=True)
     if not isinstance(checkpoint, Mapping) or set(checkpoint) != {"model", "model_args"}:
         raise ValueError("Checkpoint must contain exactly model and model_args")
     arguments, original = checkpoint["model_args"], checkpoint["model"]
-    fields = {"n_layer", "n_head", "n_embd", "block_size", "bias", "vocab_size", "dropout"}
-    if not isinstance(arguments, Mapping) or set(arguments) != fields:
+    required = {"n_layer", "n_head", "n_embd", "block_size", "bias", "vocab_size", "dropout"}
+    if not isinstance(arguments, Mapping) or set(arguments) != required:
         raise ValueError("model_args must declare the complete RMSNorm nanoGPT geometry and dropout")
     config = NanoGPTConfig(**arguments, tie_weights=True, norm_eps=1e-5)
+    if model_config is not None:
+        mismatched = [field.name for field in fields(config)
+                      if getattr(model_config, field.name) != getattr(config, field.name)]
+        if mismatched:
+            raise ValueError(f"Model configuration differs from checkpoint: {', '.join(mismatched)}")
     if not isinstance(original, Mapping):
         raise TypeError("Checkpoint model must be a mapping of parameter names to tensors")
     weights = {}

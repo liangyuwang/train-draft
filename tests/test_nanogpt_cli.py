@@ -16,10 +16,61 @@ from tests.checkpoint_fixtures import read_payload
 ROOT = Path(__file__).resolve().parents[1]
 
 
+class NanoGPTConfigTests(unittest.TestCase):
+    def test_model_and_training_files_are_independent(self):
+        from examples.nanogpt.model import NanoGPTConfig
+        from examples.nanogpt.training.train import parse_args
+
+        root = ROOT / "examples/nanogpt"
+        model_path = root / "configs/gpt2.json"
+        shared = NanoGPTConfig.from_json(model_path)
+        _, model, training = parse_args(["--model-config", str(model_path)])
+        self.assertEqual(NanoGPTConfig(**model), shared)
+        self.assertEqual((shared.n_layer, shared.n_embd), (12, 768))
+        self.assertEqual((training.steps, training.dtype, training.warmup_steps), (10, "float32", 2))
+
+        _, model, training = parse_args(["--config", str(root / "training/configs/gpt2.json")])
+        self.assertEqual((model["n_layer"], model["n_embd"]), (2, 64))
+        self.assertEqual((training.steps, training.dtype), (600000, "bfloat16"))
+
+    def test_overrides_are_applied_before_validation(self):
+        from examples.nanogpt.training.train import parse_args
+
+        with tempfile.TemporaryDirectory() as directory:
+            model_path, training_path = Path(directory) / "model.json", Path(directory) / "training.json"
+            model_path.write_text(json.dumps({"n_embd": 15, "n_head": 2}))
+            training_path.write_text(json.dumps({"learning_rate": 1e-6, "min_lr": 6e-5}))
+            _, model, training = parse_args([
+                "--model-config", str(model_path), "--config", str(training_path),
+                "--n-embd", "16", "--learning-rate", ".002",
+            ])
+            self.assertEqual((model["n_embd"], model["n_head"]), (16, 2))
+            self.assertEqual((training.learning_rate, training.min_lr), (.002, 6e-5))
+
+    def test_configuration_scope_and_object_shape_are_strict(self):
+        from examples.nanogpt.model import NanoGPTConfig
+        from examples.nanogpt.training.config import TrainConfig
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            for loader, foreign in ((NanoGPTConfig.from_json, {"steps": 3}),
+                                    (TrainConfig.from_json, {"n_layer": 3})):
+                for value in (foreign, {"model": {}, "training": {}}, {"typo": 1}):
+                    with self.subTest(loader=loader, value=value):
+                        path.write_text(json.dumps(value))
+                        with self.assertRaises(TypeError):
+                            loader(path)
+                for value in ([], None, 3):
+                    with self.subTest(loader=loader, value=value):
+                        path.write_text(json.dumps(value))
+                        with self.assertRaisesRegex(ValueError, "JSON object"):
+                            loader(path)
+
+
 @unittest.skipUnless(importlib.util.find_spec("torch"), "Requires an existing PyTorch runtime")
 class NanoGPTCLITests(unittest.TestCase):
     def run_train(self, output, *arguments):
-        result = subprocess.run([sys.executable, "-B", "-m", "examples.nanogpt.train",
+        result = subprocess.run([sys.executable, "-B", "-m", "examples.nanogpt.training.train",
             "--out-dir", str(output), "--n-layer", "1", "--n-head", "2", "--n-embd", "16",
             "--block-size", "8", "--batch-size", "2", "--microbatches", "2",
             "--dropout", ".2", "--eval-interval", "1", "--eval-batches", "1", *arguments],
@@ -77,7 +128,7 @@ class NanoGPTCLITests(unittest.TestCase):
                 self.assert_nested_equal(first, second)
 
     def test_prepared_text_infers_vocabulary_and_muon_defaults_to_heads(self):
-        from examples.nanogpt.prepare import prepare_text
+        from examples.nanogpt.training.prepare import prepare_text
         with tempfile.TemporaryDirectory(prefix="tierweave-nanogpt-text-") as directory:
             root = Path(directory)
             source, data, output = root / "text.txt", root / "data", root / "run"
@@ -96,8 +147,8 @@ class NanoGPTCLITests(unittest.TestCase):
             self.assertNotIn("head.projection.weight", state["parameters"])
 
     def test_muon_cosine_and_invalid_options(self):
-        from examples.nanogpt.train import parse_args
-        from examples.nanogpt.config import TrainConfig, load_recipe, learning_rate
+        from examples.nanogpt.training.train import parse_args
+        from examples.nanogpt.training.config import TrainConfig, learning_rate
         _, _, muon = parse_args(["--optimizer", "muon", "--lr-schedule", "cosine"])
         self.assertEqual(muon.lr_schedule, "cosine")
         self.assertEqual(muon.checkpoint_mode, "async")
@@ -110,9 +161,9 @@ class NanoGPTCLITests(unittest.TestCase):
                 parse_args(arguments)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "config.json"
-            path.write_text('{"training": {"typo": 1}}')
-            with self.assertRaisesRegex(ValueError, "Unknown training"):
-                load_recipe(path)
+            path.write_text('{"typo": 1}')
+            with self.assertRaisesRegex(TypeError, "typo"):
+                TrainConfig.from_json(path)
         config = TrainConfig(warmup_steps=2, decay_steps=4)
         self.assertAlmostEqual(learning_rate(config, 0), config.learning_rate / 2)
         self.assertAlmostEqual(learning_rate(config, 1), config.learning_rate)

@@ -36,7 +36,7 @@ in the [modeling guide](tierweave/modeling/README.md#optional-backends-and-evide
 Run commands from the repository root:
 
 ```sh
-python -m examples.nanogpt.train --device cpu --steps 2 --out-dir runs/nanogpt-smoke
+python -m examples.nanogpt.training.train --device cpu --steps 2 --out-dir runs/nanogpt-smoke
 ```
 
 The [nanoGPT recipe](examples/nanogpt/README.md) includes its RMSNorm architecture,

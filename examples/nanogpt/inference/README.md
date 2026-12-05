@@ -17,6 +17,7 @@ See the [model guide](../README.md) for architecture and training, and the
 | [checkpoint.py](checkpoint.py) | Read the known RMSNorm checkpoint into configuration and canonical CPU FP32 parameters |
 | [serve.py](serve.py) | Loopback text-only Chat Completions/SSE bridge over the existing inference service |
 | [../model.py](../model.py) | Shared model dimensions, component composition, tied embeddings and initialization |
+| [../configs/](../configs/README.md) | Shared pure model JSON configurations |
 
 Commands below run from the repository root in an existing Python/PyTorch
 environment. GPT-2 text generation uses optional `tiktoken`; its first vocabulary
@@ -36,6 +37,17 @@ Untagged weights cannot identify normalization mathematics: the caller must know
 that the checkpoint follows this RMSNorm recipe. A general LayerNorm importer,
 arbitrary training-checkpoint conversion and DCP-to-inference export are not
 provided.
+
+Both generation and serving accept optional `--model-config /path/to/model.json`.
+They read the same flat model JSON format as training through
+`NanoGPTConfig.from_json()`. Without this option, configuration comes entirely
+from the checkpoint. With it, every resolved model field must match the
+checkpoint-derived configuration, including normalization and tied-weight
+settings; mismatches fail instead of overriding checkpoint metadata. Programmatic
+callers can supply `read_checkpoint(path, model_config=config)`.
+Training settings and inference runtime options are separate from this model
+configuration. An explicit configuration does not add a weights-only checkpoint
+import mode.
 
 The CLI builds an evaluation template on `meta` and passes the mapping through
 `make_engine(..., weight_values=weight_values)` to the framework's

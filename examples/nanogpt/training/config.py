@@ -1,11 +1,11 @@
-"""JSON recipe loading, validated training options and the learning-rate schedule.
+"""Training configuration loading, validation and the learning-rate schedule.
 
 Model geometry is owned by model.NanoGPTConfig. Runtime choices here belong to
 this example; configuration files contain data, never executable Python.
 """
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass
 import json
 import math
 from pathlib import Path
@@ -63,18 +63,13 @@ class TrainConfig:
         if self.lr_schedule == "cosine" and self.decay_steps <= self.warmup_steps:
             raise ValueError("decay_steps must exceed warmup_steps")
 
-
-def load_recipe(path: str | Path) -> tuple[dict, dict]:
-    value = json.loads(Path(path).read_text(encoding="utf-8"))
-    if not isinstance(value, dict) or set(value) - {"model", "training"}:
-        raise ValueError("A recipe contains only model and training objects")
-    model, training = value.get("model", {}), value.get("training", {})
-    if not isinstance(model, dict) or not isinstance(training, dict):
-        raise ValueError("Recipe model/training must be objects")
-    unknown = set(training) - {field.name for field in fields(TrainConfig)}
-    if unknown:
-        raise ValueError(f"Unknown training options: {sorted(unknown)}")
-    return dict(model), dict(training)
+    @classmethod
+    def from_json(cls, path: str | Path, **overrides) -> TrainConfig:
+        """Read training fields and validate after applying CLI overrides."""
+        values = json.loads(Path(path).read_text(encoding="utf-8"))
+        if not isinstance(values, dict):
+            raise ValueError("Training configuration must be a JSON object")
+        return cls(**{**values, **overrides})
 
 
 def learning_rate(config: TrainConfig, step: int) -> float:
@@ -99,4 +94,4 @@ def resume_contract(model, training: TrainConfig, dataset, world_size: int, devi
         "dataset": dataset.signature, "world_size": world_size, "device_type": device.split(":")[0]}))
 
 
-__all__ = ["TrainConfig", "load_recipe", "learning_rate", "resume_contract"]
+__all__ = ["TrainConfig", "learning_rate", "resume_contract"]

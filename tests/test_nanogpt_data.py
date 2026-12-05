@@ -12,8 +12,8 @@ import sys
 import tempfile
 import unittest
 
-from examples.nanogpt.data import SyntheticTokens, TokenDataset
-from examples.nanogpt.prepare import prepare_text
+from examples.nanogpt.training.data import SyntheticTokens, TokenDataset
+from examples.nanogpt.training.prepare import prepare_text
 
 
 def write_tokens(path, values):
@@ -158,7 +158,7 @@ class NanoGPTBatchTests(unittest.TestCase):
 class NanoGPTLaunchTests(unittest.TestCase):
     def test_single_and_multi_node_launcher_preserve_args_from_other_directory(self):
         repository = Path(__file__).resolve().parents[1]
-        script = repository / "examples/nanogpt/launch.sh"
+        script = repository / "examples/nanogpt/training/launch.sh"
         subprocess.run(["bash", "-n", str(script)], check=True)
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -171,7 +171,7 @@ class NanoGPTLaunchTests(unittest.TestCase):
             subprocess.run(["bash", str(script), *options], cwd=root, env=environment, check=True)
             args = (root / "args").read_text().splitlines()
             self.assertEqual(args, ["-m", "torch.distributed.run", "--nnodes", "1", "--nproc-per-node", "2",
-                                    "--standalone", "-m", "examples.nanogpt.train", *options])
+                                    "--standalone", "-m", "examples.nanogpt.training.train", *options])
             self.assertEqual(Path((root / "cwd").read_text().strip()), repository)
             environment.update(NNODES="2", NODE_RANK="1", MASTER_ADDR="example-host", MASTER_PORT="29601")
             subprocess.run(["bash", str(script), *options], cwd=root, env=environment, check=True)
@@ -182,7 +182,7 @@ class NanoGPTLaunchTests(unittest.TestCase):
             self.assertEqual(args[args.index("--master-port") + 1], "29601")
 
     def test_invalid_launcher_geometry_fails_before_python(self):
-        script = Path(__file__).resolve().parents[1] / "examples/nanogpt/launch.sh"
+        script = Path(__file__).resolve().parents[1] / "examples/nanogpt/training/launch.sh"
         for values in ({"NNODES": "0"}, {"NPROC_PER_NODE": "0"}, {"NODE_RANK": "2"}, {"NODE_RANK": "08"}):
             environment = dict(os.environ, PYTHON="/does/not/exist", NNODES="1", NPROC_PER_NODE="1", NODE_RANK="0")
             environment.update(values)

@@ -1,7 +1,7 @@
 """Train the RMSNorm nanoGPT recipe with TierWeave, on one worker or dense DP.
 
-Entry points: config.py validates recipes; model.py owns architecture;
-training.py binds execution; data.py samples tokens; training.checkpointing persists runs.
+Entry points: config.py validates recipes; ../model.py owns architecture;
+session.py binds execution; data.py samples tokens; training.checkpointing persists runs.
 Use --help for overrides. Nothing downloads data or installs dependencies.
 """
 from __future__ import annotations
@@ -13,13 +13,17 @@ import os
 from pathlib import Path
 from time import perf_counter
 
-from .config import TrainConfig, learning_rate, load_recipe, resume_contract
-from .model import NanoGPTConfig
+from .config import TrainConfig, learning_rate, resume_contract
+from ..model import NanoGPTConfig
 
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, default=Path(__file__).with_name("configs") / "smoke.json")
+    parser.add_argument("--model-config", type=Path,
+                        default=Path(__file__).resolve().parents[1] / "configs" / "smoke.json",
+                        help="Shared model configuration JSON")
+    parser.add_argument("--config", type=Path, default=Path(__file__).with_name("configs") / "smoke.json",
+                        help="Training configuration JSON")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--data-dir", type=Path, help="Prepared uint16 train.bin/val.bin directory; omitted uses synthetic data")
     parser.add_argument("--out-dir", type=Path, default=Path("runs/nanogpt"))
@@ -35,19 +39,13 @@ def parse_args(argv=None):
     parser.add_argument("--tie-weights", action=argparse.BooleanOptionalAction, default=None)
     args = parser.parse_args(argv)
     try:
-        model, training = load_recipe(args.config)
-        for field in fields(TrainConfig):
-            value = getattr(args, field.name)
-            if value is not None:
-                training[field.name] = value
-        for name in ("vocab_size", "block_size", "n_layer", "n_head", "n_embd", "dropout", "bias", "tie_weights"):
-            value = getattr(args, name)
-            if value is not None:
-                model[name] = value
-        settings = TrainConfig(**training)
-        unknown = set(model) - {field.name for field in fields(NanoGPTConfig)}
-        if unknown:
-            raise ValueError(f"Unknown model options: {sorted(unknown)}")
+        training = {field.name: getattr(args, field.name) for field in fields(TrainConfig)
+                    if getattr(args, field.name) is not None}
+        model = {name: getattr(args, name) for name in
+                 ("vocab_size", "block_size", "n_layer", "n_head", "n_embd", "dropout", "bias", "tie_weights")
+                 if getattr(args, name) is not None}
+        settings = TrainConfig.from_json(args.config, **training)
+        model = asdict(NanoGPTConfig.from_json(args.model_config, **model))
     except (ValueError, TypeError, OSError) as error:
         parser.error(str(error))
     return args, model, settings
@@ -76,7 +74,7 @@ def run(args, model_options, config):
     from tierweave.training import Microbatch
     from tierweave.training.checkpointing import CheckpointManager, RNGState
     from .data import SyntheticTokens, TokenDataset
-    from .training import causal_loss_sum, evaluate, make_session, progress_state, propagate_error
+    from .session import causal_loss_sum, evaluate, make_session, progress_state, propagate_error
 
     world_size, rank = int(os.environ.get("WORLD_SIZE", "1")), int(os.environ.get("RANK", "0"))
     if world_size < 1 or not 0 <= rank < world_size:
