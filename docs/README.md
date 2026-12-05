@@ -15,7 +15,7 @@ READMEs locate code; feature documents explain its contracts; the
 | Find model/component implementation files | [Modeling source map](../tierweave/modeling/README.md) |
 | Find executor, memory and communication files | [Runtime source map](../tierweave/runtime/README.md) |
 | Find training lifecycle, state, planner and adapter files | [Training source map](../tierweave/training/README.md) |
-| Run cached inference or in-process concurrent serving | [Inference and KV ownership](inference_design.md) |
+| Run cached inference, concurrent serving or agent turns | [Inference and KV ownership](inference_design.md) |
 | Train a model from a complete recipe | [Model examples](../examples/README.md) |
 
 ## Models and backend integration
@@ -62,5 +62,6 @@ Capability declarations describe supported contracts; validation records describ
 observed evidence for a specific environment. Keep the distinction when selecting
 an optional backend or interpreting a performance result.
 
-The [inference guide](inference_design.md#extension-boundaries) distinguishes the
-implemented first stage from planned session, prefix-sharing and distributed work.
+The [inference guide](inference_design.md#retained-sessions-for-agent-turns) describes
+implemented multi-turn sessions and the boundaries with future prefix sharing
+and distributed work.

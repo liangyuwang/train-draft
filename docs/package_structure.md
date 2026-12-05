@@ -8,7 +8,7 @@ the `engine`/`state`/`pipeline` package entries and the small `training.contract
 record facade remain available; other former flat module paths have moved to
 their functional packages. The structure below contains existing modules only.
 Modeling includes a reference GPT; inference provides cached execution and
-in-process concurrent serving. RL remains unimplemented.
+in-process concurrent serving with retained sessions. RL remains unimplemented.
 See [hot-path development](development/README.md) for cache ownership,
 invalidation, lifetimes and the required regression evidence.
 
@@ -105,7 +105,7 @@ tierweave/
     backends/              Paged tensor views and optional kernel/workspace integration
     engine.py              WeightStore/Executor binding for explicit cached model calls
     cache.py               Sequence lengths, bounded pages and append transactions
-    serving.py             In-process batching, streaming, sampling and cancellation
+    serving.py             Generation jobs, retained sessions, batching and cancellation
   profiling/
     database.py            Measured cost database and graph estimates
     simulation.py          Lane/resource timing simulation

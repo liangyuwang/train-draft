@@ -1,8 +1,8 @@
 """Bounded, in-process generation with one thread owning engine execution.
 
-The service borrows its engine exclusively until close. HTTP, persistent sessions
-and shared prefixes are outside this interface. Cancellation retires a request
-after its current engine call returns; it never frees in-flight cache pages.
+The service borrows its engine exclusively until close. Sessions retain cache
+between generation jobs; HTTP and shared prefixes remain outside this interface.
+Cancellation never frees in-flight cache pages.
 """
 from __future__ import annotations
 
@@ -111,18 +111,32 @@ class GenerationHandle:
 
 
 @dataclass
+class _Session:
+    id: str | None
+    sequence_id: str
+    model_version: Any
+    created: bool = False
+    length: int = 0
+    pending_token: int | None = None
+    pages: int = 0  # Actual retained pages when idle; reserved budget while active.
+    busy: str | None = None
+    closing: bool = False
+    released: Future[None] = field(default_factory=Future)
+
+
+@dataclass
 class _Request:
     id: str
     prompt: tuple[int, ...]
     sampling: SamplingParams
     pages: int
     handle: GenerationHandle
+    session: _Session
+    inputs: tuple[int, ...]
     cancelled: Event = field(default_factory=Event)
     generated: list[int] = field(default_factory=list)
     prefilled: int = 0
-    created: bool = False
     generator: Any = None
-    model_version: Any = None
 
 
 class InferenceServing:
@@ -132,20 +146,24 @@ class InferenceServing:
     requests. token_budget bounds tokens in each engine call. Every scheduling
     round gives decode a turn before another prefill chunk. Admission reserves
     each request's worst-case KV pages, so admitted requests can finish without
-    preempting one another. The final sampled token need not enter the cache.
+    preempting one another. Idle sessions retain their actual pages, not their
+    last generation budget. A final sampled token is appended on the next turn.
 
     The engine and its cache must not be used or mutated elsewhere while this
     service is alive. By default close releases requests but leaves the borrowed
-    engine open; own_engine=True also closes it on the worker thread.
+    engine open; own_engine=True also closes it on the worker thread. Sessions
+    allow one live job each and must be released explicitly or by service close.
     """
 
     def __init__(self, engine: Any, *, max_pending: int = 128,
                  max_batch_size: int | None = None, prefill_chunk_size: int = 128,
-                 token_budget: int = 1024, own_engine: bool = False) -> None:
+                 token_budget: int = 1024, max_sessions: int = 128,
+                 own_engine: bool = False) -> None:
         maximum = engine.max_batch_size
         batch = maximum if max_batch_size is None else max_batch_size
         for name, value in (("max_pending", max_pending), ("max_batch_size", batch),
-                            ("prefill_chunk_size", prefill_chunk_size), ("token_budget", token_budget)):
+                            ("prefill_chunk_size", prefill_chunk_size), ("token_budget", token_budget),
+                            ("max_sessions", max_sessions)):
             if type(value) is not int or value < 1:
                 raise ValueError(f"{name} must be a positive integer")
         if batch > maximum:
@@ -155,6 +173,7 @@ class InferenceServing:
         self.engine = engine
         self.max_pending, self.max_batch_size = max_pending, batch
         self.prefill_chunk_size, self.token_budget = prefill_chunk_size, token_budget
+        self.max_sessions = max_sessions
         self._capacity_pages = engine.cache.num_free_pages
         self._page_size = engine.cache.page_size
         self._max_seq_len = min(engine.limits.max_seq_len, engine.cache.max_seq_len)
@@ -163,6 +182,7 @@ class InferenceServing:
         self._condition = Condition()
         self._pending: deque[_Request] = deque()
         self._live: dict[str, _Request] = {}
+        self._sessions: dict[str, _Session] = {}
         self._active: dict[str, _Request] = {}
         self._prefill_ready: deque[str] = deque()
         self._decode_ready: deque[str] = deque()
@@ -173,20 +193,53 @@ class InferenceServing:
         self._worker = Thread(target=self._run, name="tierweave-inference", daemon=True)
         self._worker.start()
 
+    def create_session(self, session_id: str | None = None) -> str:
+        """Create an empty retained sequence; KV pages are allocated on execution."""
+        identifier = uuid4().hex if session_id is None else session_id
+        if type(identifier) is not str or not identifier or identifier.strip() != identifier:
+            raise ValueError("session_id must be nonempty trimmed text")
+        with self._condition:
+            if self._closing or self._failure is not None:
+                raise RuntimeError("Inference serving is closed or failed") from self._failure
+            if identifier in self._sessions:
+                raise ValueError("session_id is already in use")
+            if len(self._sessions) >= self.max_sessions:
+                raise Full("Inference session capacity is full")
+            # Session cache identity is independent of every generation job ID.
+            sequence_id = "session:" + uuid4().hex
+            while sequence_id in self._live or any(
+                    session.sequence_id == sequence_id for session in self._sessions.values()):
+                sequence_id = "session:" + uuid4().hex
+            self._sessions[identifier] = _Session(identifier, sequence_id, self.engine.model_version)
+            return identifier
+
+    def release_session(self, session_id: str, *, timeout: float | None = None) -> None:
+        """Cancel any job and wait for the worker to safely release its cache.
+
+        A timeout only stops waiting; release remains requested. Unknown or
+        already released sessions raise KeyError.
+        """
+        if current_thread() is self._worker:
+            raise RuntimeError("release_session must be called outside the serving worker")
+        with self._condition:
+            session = self._sessions[session_id]
+            session.closing = True
+            if session.busy is not None:
+                self._live[session.busy].cancelled.set()
+            self._condition.notify()
+        session.released.result(timeout)
+
     def submit(self, prompt_tokens: Sequence[int], sampling_params: SamplingParams | None = None,
-               *, request_id: str | None = None) -> GenerationHandle:
+               *, request_id: str | None = None, session_id: str | None = None) -> GenerationHandle:
+        """Generate once, or append new tokens to a retained session's history."""
         params = SamplingParams() if sampling_params is None else sampling_params
         if not isinstance(params, SamplingParams):
             raise TypeError("sampling_params must be SamplingParams")
         prompt = tuple(prompt_tokens)
-        if not prompt or any(type(token) is not int or not 0 <= token < self._vocab_size for token in prompt):
-            raise ValueError("prompt_tokens must be a nonempty sequence of vocabulary token IDs")
+        if any(type(token) is not int or not 0 <= token < self._vocab_size for token in prompt):
+            raise ValueError("prompt_tokens must contain vocabulary token IDs")
         if any(token >= self._vocab_size for token in params.stop_token_ids):
             raise ValueError("stop_token_ids must belong to the model vocabulary")
-        length = len(prompt) + params.max_new_tokens - 1
-        pages = (length + self._page_size - 1) // self._page_size
-        if length > self._max_seq_len or pages > self._capacity_pages:
-            raise ValueError("Request's prompt and generation budget exceed the engine's cache capacity")
         identifier = uuid4().hex if request_id is None else request_id
         if type(identifier) is not str or not identifier or identifier.strip() != identifier:
             raise ValueError("request_id must be nonempty trimmed text")
@@ -195,29 +248,48 @@ class InferenceServing:
                 raise RuntimeError("Inference serving is closed or failed") from self._failure
             if identifier in self._live:
                 raise ValueError("request_id is already in use")
+            if session_id is None:
+                if any(session.sequence_id == identifier for session in self._sessions.values()):
+                    raise ValueError("request_id conflicts with a retained cache sequence")
+                session = _Session(None, identifier, self.engine.model_version)
+            else:
+                session = self._sessions[session_id]
+                if session.closing or session.busy is not None:
+                    raise RuntimeError("Session is closing or already has a live generation job")
+            inputs = (() if session.pending_token is None else (session.pending_token,)) + prompt
+            if not inputs:
+                raise ValueError("An empty sequence requires nonempty prompt_tokens")
+            length = session.length + len(inputs) + params.max_new_tokens - 1
+            pages = (length + self._page_size - 1) // self._page_size
+            if length > self._max_seq_len or pages > self._capacity_pages:
+                raise ValueError("Request's history, prompt and generation budget exceed the engine's cache capacity")
             if len(self._pending) >= self.max_pending:
                 raise Full("Inference request queue is full")
             handle = GenerationHandle(identifier, params.max_new_tokens, lambda: self._cancel(identifier, handle))
-            request = _Request(identifier, prompt, params, pages, handle)
+            request = _Request(identifier, prompt, params, pages, handle, session, inputs)
             # asyncio cancellation also cancels its wrapped concurrent Future.
             handle.future.add_done_callback(lambda future: self._cancel(identifier, handle) if future.cancelled() else None)
             self._live[identifier] = request
+            session.busy = identifier
             self._pending.append(request)
             self._condition.notify()
             return handle
 
     def generate(self, prompt_tokens: Sequence[int], sampling_params: SamplingParams | None = None,
-                 *, request_id: str | None = None, timeout: float | None = None) -> GenerationResult:
-        return self.submit(prompt_tokens, sampling_params, request_id=request_id).result(timeout)
+                 *, request_id: str | None = None, session_id: str | None = None,
+                 timeout: float | None = None) -> GenerationResult:
+        return self.submit(prompt_tokens, sampling_params, request_id=request_id, session_id=session_id).result(timeout)
 
     async def generate_async(self, prompt_tokens: Sequence[int], sampling_params: SamplingParams | None = None,
-                             *, request_id: str | None = None) -> GenerationResult:
-        return await self.submit(prompt_tokens, sampling_params, request_id=request_id).result_async()
+                             *, request_id: str | None = None, session_id: str | None = None) -> GenerationResult:
+        return await self.submit(prompt_tokens, sampling_params, request_id=request_id,
+                                 session_id=session_id).result_async()
 
     def _cancel(self, identifier: str, handle: GenerationHandle) -> bool:
         with self._condition:
             request = self._live.get(identifier)
-            if request is None or request.handle is not handle or request.cancelled.is_set():
+            if (request is None or request.handle is not handle or request.cancelled.is_set()
+                    or handle.future.running()):
                 return False
             request.cancelled.set()
             self._condition.notify()
@@ -231,10 +303,12 @@ class InferenceServing:
             self._closing = True
             for request in self._live.values():
                 request.cancelled.set()
+            for session in self._sessions.values():
+                session.closing = True
             self._condition.notify()
         self._worker.join()
         if self._close_error is not None:
-            raise RuntimeError("Failed to close the owned inference engine") from self._close_error
+            raise RuntimeError("Failed to release inference resources") from self._close_error
 
     def __enter__(self) -> InferenceServing:
         return self
@@ -244,28 +318,63 @@ class InferenceServing:
 
     def _finish(self, request: _Request, reason: str | None = None,
                 error: BaseException | None = None) -> None:
-        if request.created:
-            self.engine.release(request.id)
-            request.created = False
-        if self._active.pop(request.id, None) is not None:
-            self._reserved -= request.pages
+        future, session = request.handle.future, request.session
+        with self._condition:
+            if self._live.get(request.id) is not request:
+                return
+            if not future.done() and (error is not None or not request.cancelled.is_set()):
+                # Claim completion before deciding whether to retain history.
+                future.set_running_or_notify_cancel()
+            cancelled = request.cancelled.is_set() or future.cancelled()
+        active = self._active.pop(request.id, None) is not None
+        cleanup_error = None
+        try:
+            if active and session.id is not None and error is None and not (session.closing or cancelled):
+                session.length = self.engine.cached_length(session.sequence_id)
+                session.pending_token = request.generated[-1]
+                pages = (session.length + self._page_size - 1) // self._page_size
+                self._reserved += pages - session.pages
+                session.pages = pages
+            elif active or session.closing or session.id is None:
+                self._release_session(session)
+        except BaseException as failure:
+            cleanup_error = error = failure
+            if not session.released.done():
+                session.released.set_exception(failure)
         self._prefill_ready = deque(identifier for identifier in self._prefill_ready if identifier != request.id)
         self._decode_ready = deque(identifier for identifier in self._decode_ready if identifier != request.id)
         with self._condition:
             self._live.pop(request.id, None)
-        future = request.handle.future
-        if not future.done():
-            if error is None and request.cancelled.is_set():
-                future.cancel()
-            elif future.set_running_or_notify_cancel():
-                # Atomically claim completion against Future.cancel(), including
-                # cancellation propagated by asyncio.wrap_future.
-                if error is not None:
-                    future.set_exception(error)
-                else:
-                    future.set_result(GenerationResult(request.id, request.prompt, tuple(request.generated),
-                                                       reason or "length", request.model_version))
+            session.busy = None
+        if future.running():
+            if error is not None:
+                future.set_exception(error)
+            else:
+                future.set_result(GenerationResult(request.id, request.prompt, tuple(request.generated),
+                                                   reason or "length", session.model_version))
+        elif not future.done():
+            future.cancel()
         request.handle._events.put_nowait(_END)
+        if cleanup_error is not None:
+            raise cleanup_error
+
+    def _release_session(self, session: _Session) -> None:
+        if session.created:
+            self.engine.release(session.sequence_id)
+            session.created = False
+        self._reserved -= session.pages
+        session.pages = 0
+        with self._condition:
+            if session.id is not None and self._sessions.get(session.id) is session:
+                del self._sessions[session.id]
+        if not session.released.done():
+            session.released.set_result(None)
+
+    def _retire_sessions(self) -> None:
+        with self._condition:
+            idle = tuple(session for session in self._sessions.values() if session.closing and session.busy is None)
+        for session in idle:
+            self._release_session(session)
 
     def _retire_cancelled(self) -> None:
         with self._condition:
@@ -280,18 +389,28 @@ class InferenceServing:
             with self._condition:
                 if self._closing or not self._pending:
                     return
-                request = self._pending[0]
-                if request.pages > self._capacity_pages - self._reserved:
+                # A retained session may block the queue head while another
+                # continuation can still fit. Inspect this bounded queue once.
+                request = next((item for item in self._pending if item.cancelled.is_set()
+                                or item.pages - item.session.pages <= self._capacity_pages - self._reserved), None)
+                if request is None and self._active:
                     return
-                self._pending.popleft()
+                blocked = request is None
+                request = self._pending[0] if blocked else request
+                self._pending.remove(request)
             if request.cancelled.is_set():
                 self._finish(request)
                 continue
+            if blocked:
+                self._finish(request, error=MemoryError("Retained session caches leave insufficient KV capacity; release a session"))
+                continue
+            session = request.session
             self._active[request.id] = request
-            self._reserved += request.pages
-            self.engine.create(request.id)
-            request.created = True
-            request.model_version = getattr(self.engine, "model_version", None)
+            self._reserved += request.pages - session.pages
+            session.pages = request.pages
+            if not session.created:
+                self.engine.create(session.sequence_id)
+                session.created = True
             request.generator = torch.Generator(device="cpu")
             if request.sampling.seed is None:
                 request.generator.seed()
@@ -321,13 +440,13 @@ class InferenceServing:
 
     def _execute(self, torch: Any, batch: list[_Request], length: int, prefill: bool) -> None:
         for request in batch:
-            if getattr(self.engine, "model_version", None) != request.model_version:
+            if self.engine.model_version != request.session.model_version:
                 raise RuntimeError("Model version changed during a generation request")
-        tokens = [request.prompt[request.prefilled:request.prefilled + length] if prefill else
+        tokens = [request.inputs[request.prefilled:request.prefilled + length] if prefill else
                   (request.generated[-1],) for request in batch]
         inputs = torch.tensor(tokens, dtype=torch.int64)
         method = self.engine.prefill if prefill else self.engine.decode
-        logits = method([request.id for request in batch], inputs)
+        logits = method([request.session.sequence_id for request in batch], inputs)
         if (not isinstance(logits, torch.Tensor) or logits.device.type != "cpu"
                 or tuple(logits.shape) != (len(batch), length, self._vocab_size)):
             raise ValueError("Engine must return CPU logits with shape [batch, query_length, vocabulary]")
@@ -337,7 +456,7 @@ class InferenceServing:
                 continue
             if prefill:
                 request.prefilled += length
-                if request.prefilled < len(request.prompt):
+                if request.prefilled < len(request.inputs):
                     self._prefill_ready.append(request.id)
                     continue
             token = self._sample(torch, request, logits[index, -1])
@@ -370,7 +489,7 @@ class InferenceServing:
             if request.cancelled.is_set():
                 self._finish(request)
                 continue
-            chunk = min(self.prefill_chunk_size, self.token_budget, len(request.prompt) - request.prefilled)
+            chunk = min(self.prefill_chunk_size, self.token_budget, len(request.inputs) - request.prefilled)
             if not batch:
                 length = chunk
             if chunk == length and len(batch) < min(self.max_batch_size, self.token_budget // length):
@@ -386,17 +505,23 @@ class InferenceServing:
             self._closing = True
             requests = tuple(self._live.values())
             self._pending.clear()
+            for session in self._sessions.values():
+                session.closing = True
         for request in requests:
             try:
                 self._finish(request, error=error)
-            except BaseException:
-                # A failing release must not strand another request's Future.
-                if (not request.handle.future.done()
-                        and request.handle.future.set_running_or_notify_cancel()):
-                    request.handle.future.set_exception(error)
-                request.handle._events.put_nowait(_END)
+            except BaseException as failure:
+                self._close_error = failure
         with self._condition:
             self._live.clear()
+            sessions = tuple(self._sessions.values())
+        for session in sessions:
+            try:
+                self._release_session(session)
+            except BaseException as failure:
+                self._close_error = failure
+                if not session.released.done():
+                    session.released.set_exception(failure)
 
     def _run(self) -> None:
         try:
@@ -404,16 +529,19 @@ class InferenceServing:
 
             while True:
                 self._retire_cancelled()
+                self._retire_sessions()
                 with self._condition:
                     if self._closing:
                         break
-                    if not self._active and not self._pending:
+                    if (not self._active and not self._pending
+                            and not any(session.closing for session in self._sessions.values())):
                         self._condition.wait()
                         continue
                 self._admit(torch)
                 self._decode(torch)
                 self._prefill(torch)
             self._retire_cancelled()
+            self._retire_sessions()
         except BaseException as error:
             self._abort(error)
         finally:

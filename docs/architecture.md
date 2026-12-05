@@ -29,6 +29,9 @@ lifecycles and logical cache bindings; runtime supplies storage, transfers and
 completion-based retirement. Cache handles and invocation metadata are passed
 explicitly, with no requirement for one cache per layer. The first implementation
 provides paged KV state, chunked prefill, token decode and in-process batching.
+Serving separates generation jobs from retained sessions so tool waits and later
+appends reuse history without keeping a batch slot occupied. Session release and
+service close retire cache only after submitted computation completes.
 Its engine consumes an explicit inference adapter, using the same `WeightStore`,
 `PinnedPool` and `Executor` mechanisms as training. Adapters bind model schemas,
 precision and compute calls; shared prepared Torch injection preserves parameter

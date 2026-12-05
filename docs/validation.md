@@ -1,5 +1,32 @@
 # Validation boundaries
 
+## Retained agent sessions and multi-turn continuation (2026-12-04)
+
+The full suite ran **1,738 tests with 24 skips and no failures** in 79.961 seconds
+using Python 3.11.10/PyTorch 2.5.1 CPU. The new session subset ran **16 tests with
+no skips or failures** in 0.801 seconds. Static validation checked 406 Python
+files and 194 project modules; `git diff --check` and 787 relative documentation
+links passed.
+
+A real tiny GPT matches full-history greedy generation across an initial turn,
+a tool-result suffix and an empty-input continuation. KV lengths exclude the
+last sampled token until the next call; stop tokens are appended exactly once.
+Tests verify that tool waits release execution slots, differing session histories
+can batch without cross-contamination, and only new tokens enter prefill.
+
+Lifecycle coverage includes bounded session metadata, one live job per session,
+incremental page budgets, blocked-head scheduling, capacity errors without
+service failure, queued versus admitted cancellation, async turns, independent
+request/cache identities, version checks and borrowed-engine cleanup. A gated
+notification test covers release between the worker's cleanup scan and idle wait.
+Failed-completion tests end all request futures/streams while retaining unsafe
+cache allocations and reporting cleanup errors.
+
+Production changes are confined to serving policy/state; modeling, cache storage,
+native kernels and runtime remain unchanged. No prefix sharing, branches,
+eviction, tool execution or compatibility layer is introduced. Real CUDA
+execution remains hardware-skipped.
+
 ## Inference-owned FlashInfer workspace configuration (2026-12-04)
 
 The full suite ran **1,722 tests with 24 skips and no failures** in 82.374 seconds
