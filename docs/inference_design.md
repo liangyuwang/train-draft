@@ -76,7 +76,9 @@ source schema validation precedes target store allocation. Runtime copies values
 into independent backing/device storage and converts to the adapter's explicit
 float32, float16 or bfloat16 compute dtype. The caller must keep source tensors
 stable during loading; the returned store retains no mutable source aliases.
-Ordinary conversion is supported; quantization and cross-layout resharding are not.
+Ordinary conversion is supported; loading quantized weight formats and cross-layout
+resharding are not. Selected components may prepare internal low-precision copies
+from these leased weights; see [internal computation](#internal-low-precision-computation).
 
 For engine-owned loading, pass the normalized mapping directly:
 
@@ -285,6 +287,55 @@ at adapter close. CUDA graph capture is not implemented.
 Mode tags alone still do not establish incremental cache support: FlashAttention-2/4,
 TE CP, parallel attention and recurrent attention need explicit compatible cache
 interfaces before they can use this engine.
+
+## Internal low-precision computation
+
+The [FlashInfer projection selections](component_backends.md#flashinfer-low-precision-projections)
+cover attention QKV/output, dense FFN and vocabulary-head GEMMs. They use FP8 or
+NVFP4 internally while keeping FP16/BF16 input, weight and output contracts.
+[Fused MoE selections](component_backends.md#flashinfer-low-precision-moe) use
+BF16 boundaries and prepare all SwiGLU experts as a group. Modeling retains the
+router and selected-top-k softmax; FlashInfer performs fused expert computation
+and combine. Attention-core arithmetic and KV storage retain their existing
+precision; norm and embedding have no new low-precision implementation.
+Modeling declares computation requirements and consumes scoped kernel bindings;
+the GPT adapter supplies implementations from
+[`backends/low_precision.py`](../tierweave/inference/backends/low_precision.py)
+and [`backends/moe.py`](../tierweave/inference/backends/moe.py). Native-device checks
+and optional imports stay in these backends.
+
+The generic `TorchModelAdapter.prepare_compute` callback creates an owned resource
+with `bind(lease)`, `nbytes` and `close()`. The adapter binds it for each computation,
+includes its bytes in `adapter.nbytes`, and closes it after runtime completion.
+GPT's `_ComputeKernels` resolves component slots once and shares compatible
+resources by canonical weight keys, implementation and computation geometry.
+`bind_component_kernels` supplies call-scoped implementations through modeling's
+existing utilities; it does not make modeling depend on inference.
+When a head is tied to its embedding table, the head may prepare a quantized copy
+without changing the shared original parameter or embedding lookup.
+
+Each backend prepares one quantized weight payload and its scales on first leased
+use. The cache belongs to that adapter and one model version. A changed lease
+version, source tensor identity/schema or observable tensor version is rejected;
+rebuild the adapter instead of replacing potentially in-flight copies. Source
+references are weak; no weight lease or activation is retained. Inference tensors
+without mutation counters must still remain immutable within the leased model
+version. Restoring weights requires rebuilding the adapter, even if a restored
+version number matches. Dynamic activation quantization and MoE routing run on
+each call; current routing tensors are not retained in a prepared runner.
+
+Storage is bounded to one payload/scales set per distinct prepared projection
+or expert group. Projection alignment pads N/K internally to multiples of 128
+and crops outputs to logical N; original parameter shapes and vocabulary size
+do not change. The MoE backend instead requires aligned hidden/intermediate
+widths. Actual retained bytes enter `adapter.nbytes` after first use, including
+projection padding and deduplicating shared MoE weight-view storage. The original
+FP16/BF16 `WeightStore` remains present, so these additional copies do not reduce
+total weight memory. FlashInfer's per-stream dense GEMM workspaces, temporary MoE
+workspaces and JIT resources remain library-owned overhead, outside this
+accounting and adapter close. The [backend guide](component_backends.md#flashinfer-low-precision-projections)
+gives the admitted library version and resource limits. Native numerical behavior
+and throughput require validation on the target GPU.
 
 ## Agent-oriented continuation: learning from SGLang
 

@@ -7,7 +7,7 @@ matching configurations, weights and logical input layouts.
 
 | File | Main entries and responsibility |
 | --- | --- |
-| [softmax.py](softmax.py) | `eager_attention`, `sdpa_attention`, adapted `flashinfer_attention` projection component, FlashAttention factories, native CP/TP, official PyTorch TP/SP and Transformer Engine CP |
+| [softmax.py](softmax.py) | `eager_attention`, `sdpa_attention`, adapted `flashinfer_attention`, `flashinfer_fp8_attention` / `flashinfer_nvfp4_attention`, FlashAttention factories, native CP/TP, official PyTorch TP/SP and Transformer Engine CP |
 | [gated_delta.py](gated_delta.py) | `gated_delta_attention` reference recurrence and `fla_gated_delta_attention` chunk-kernel implementation |
 | [__init__.py](__init__.py) | Public attention factories |
 
@@ -30,6 +30,16 @@ identity and computation requirements. Workspace budgets belong to the
 The adapter binds that capability explicitly, with no silent fallback or request
 state in the model. No CUDA graph capture is provided; GPU results require
 validation on the installed FlashInfer/CUDA pair.
+
+`use_components(attention="flashinfer_fp8")` or `"flashinfer_nvfp4"` selects
+low-precision QKV/output projections with FP16/BF16 external contracts. These
+use the shared prepared-linear helper and inference-owned projection backend.
+Their attention-core choice defaults to `attention_backend="sdpa"`; bind
+`flashinfer_fp8_attention` or `flashinfer_nvfp4_attention` with
+`functools.partial(..., attention_backend="flashinfer")` to select
+the existing paged kernel. Both core paths and KV storage keep their original
+precision. These variants support prefill/decode, not training or CP; see the
+[projection backend guide](../../../../../docs/component_backends.md#flashinfer-low-precision-projections).
 
 FA2/FA4, CP/TP and TE wrappers still have no historical cache argument. Gated
 DeltaNet uses its own recurrence, gates and per-head normalization; the reference

@@ -221,6 +221,15 @@ rule; their mathematical boundaries must survive storage and transfer packing.
 Changes to fusion or arithmetic need their own numerical validation at the
 declared precision.
 
+Component precision contracts describe external input, weight and output
+representations. Internal casts, scaling and mixed arithmetic belong to the
+selected implementation; optional recipes and guarantees describe that behavior,
+not a framework-controlled per-operation precision plan. Inference adapters bind
+prepared computation resources without making modeling depend on inference.
+Derived weight copies still need an explicit owner, version/invalidation rule,
+bounded storage accounting and completion-safe retirement. Document external
+library caches separately when their public API does not expose ownership.
+
 Document optional libraries, supported interfaces and setup in the
 [component backend guide](../component_backends.md). Keep those libraries
 external to the repository and load them only on selected execution paths.

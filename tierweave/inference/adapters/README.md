@@ -7,23 +7,32 @@ allocator. Start with [gpt.py](gpt.py) for the reference GPT or
 
 | File | Responsibility |
 | --- | --- |
-| [functional.py](functional.py) | `TorchModelAdapter`: prepared parameter/buffer injection, layout/schema guards and explicit cached calls |
-| [gpt.py](gpt.py) | `gpt_adapter`: GPT limits, component precision admission and cache-kernel backend selection |
+| [functional.py](functional.py) | `TorchModelAdapter`: prepared parameter/buffer injection, layout/schema guards, explicit cached calls and optional computation-resource ownership |
+| [gpt.py](gpt.py) | `gpt_adapter`: GPT limits, component precision admission and cache/computation backend selection |
 | [__init__.py](__init__.py) | Public adapter factories without eager tensor or optional-kernel imports |
 
 The [shared injection mechanism](../../runtime/backends/module.py) preserves
 ordinary module hooks and restores tensor slots after failures. Training uses
 the same mechanism with its own gradient, replay and mode policies. Inference
-adapters accept fixed eval models and frozen computation buffers. Kernel
-workspaces are owned by [inference backends](../backends/README.md), prepared once,
-counted in adapter `nbytes`, and closed only after engine completion.
+adapters accept fixed eval models and frozen computation buffers. Resources owned
+by [inference backends](../backends/README.md) enter adapter `nbytes` and close
+only after engine completion. External-library caches are documented separately.
+
+`prepare_compute(device_operations)` optionally returns a resource with
+`bind(lease)`, `nbytes` and `close()`. The generic adapter supplies its live weight
+lease during the call and owns cleanup, without discovering model-family kernels.
+GPT uses `_ComputeKernels` to bind selected attention, FFN and vocabulary-head
+projections and complete fused MoE computation through `bind_component_kernels`.
+Modeling declares requirements but does not import inference. Derived weight
+preparation, sharing and invalidation follow the
+[low-precision lifecycle](../../../docs/inference_design.md#internal-low-precision-computation).
 
 Configure backend resources through the existing adapter entry point:
 `gpt_adapter(model, backend_options={"flashinfer": {"workspace_bytes": 64 << 20}})`.
 This supplies constructor options directly to the selected backend. The adapter
 copies both mappings at construction, rejects options for unselected backends,
 and shares compatible layers' backend instances. Option validation and defaults
-remain in the backend; FlashInfer defaults to 32 MiB per prefill/decode workspace.
+remain in the backend; FlashInfer attention defaults to 32 MiB per prefill/decode workspace.
 Model components declare implementation and computation requirements only.
 
 One prepared adapter belongs to one engine. Rebuild it after topology, parameter

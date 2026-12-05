@@ -1,5 +1,49 @@
 # Validation boundaries
 
+## Internal FP8/NVFP4 inference components (2026-12-05)
+
+Attention QKV/output projections, dense GELU/SwiGLU FFNs and vocabulary heads
+keep FP16/BF16 input, weight and output contracts. Local fused SwiGLU MoE keeps
+BF16 boundaries and selected-top-k softmax routing. Inference-owned backends
+prepare internal quantized weights from the current lease and reuse them across
+calls. Internal conversion and arithmetic do not add framework precision
+controls. Existing defaults, training paths and weight-loading formats are unchanged.
+
+The complete suite ran **1,847 tests with 27 skips and no failures** in
+86.030 seconds on Python 3.11.10/PyTorch 2.5.1, macOS ARM64 CPU. The five new
+test modules and component-registry suite ran **57 tests with three native-GPU
+skips and no failures** in 1.740 seconds.
+
+CPU checks use real Torch E4M3 conversion and reference matrix multiplication
+at the FlashInfer boundary. They cover full-sequence versus chunked cached
+logits, explicit attention/FFN/head combinations, ragged projection/vocabulary
+widths, tied heads, zero inputs and actual loaded weights rather than template
+values. MoE checks cover block-scaled FP8 expert math, sparse selected routes,
+FP32 routing weights, public preparation/API arguments and cached engine calls.
+NVFP4 substitutes verify packed-data/opaque-scale forwarding, preparation and
+global-scale direction; they do not implement the native quantizer numerically.
+
+Resource checks cover warm weight reuse with current activations/routing,
+observable mutation/version rejection, unique-storage accounting, weak
+references, outer component/router hooks, failed preparation and
+completion-before-cleanup ordering. Fused MoE bypasses individual expert
+forward calls, as do existing grouped implementations. No test claims those
+child forward hooks execute through a native fused kernel.
+
+The selected public interfaces were reviewed against FlashInfer v0.7.6 source.
+Optional native checks cover one-token/48-token projections, ragged widths,
+combined cached GPT components and both fused MoE variants; this environment
+has no CUDA, so these checks were skipped. Native B200 accuracy, model quality,
+throughput and cross-engine concurrency have not been measured. Original weights
+remain resident and derived copies add memory; library-managed workspace/JIT
+resources are outside adapter accounting and cleanup. Attention-core arithmetic
+and KV precision are unchanged; no distributed inference MoE was added. See the
+[projection limits](component_backends.md#flashinfer-low-precision-projections)
+and [MoE limits](component_backends.md#flashinfer-low-precision-moe).
+
+Static validation checked 424 Python files and 197 project modules; 902 relative
+Markdown links, 108 Markdown anchors and `git diff --check` passed.
+
 ## Prepared inference attribute guards (2026-12-05)
 
 Inference guards now reuse prepared metadata/forward attribute access,

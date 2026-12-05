@@ -5,7 +5,7 @@ then sum their weighted expert outputs. Compare backends with matching routing,
 top-k, expert definitions and parameters, mapping EP shards by global expert ID.
 Dispatch and grouped computation change execution, not that global function.
 
-Implementation index (slot: mlp; all support training/prefill/decode):
+Implementation index (slot: mlp; existing implementations support training/prefill/decode):
     expert_parallel -> build_expert_parallel_moe
         PyTorch reference; all-to-all dispatch/combine and per-expert compute;
         CPU/Gloo or CUDA/NCCL; explicit EP group/handle and num_experts;
@@ -23,6 +23,9 @@ Implementation index (slot: mlp; all support training/prefill/decode):
         FlashComm fused dispatch/FC1 and FC2/combine forward; native all-to-all
         and PyTorch replay backward; CUDA/NCCL; explicit EP group and
         caller-owned EPOverlapKernels.
+    flashinfer_fp8_moe / flashinfer_nvfp4_moe
+        Inference-only local SwiGLU experts; explicit selected-top-k routing,
+        with prepared external fused/grouped low-precision computation.
 
 All use selected-top-k softmax, with no auxiliary loss or token dropping;
 top_k=1 gives zero router gradient. Parameters remain complete optimizer units.
@@ -46,9 +49,74 @@ from ..contracts import ComponentCommunication
 from ..precision_recipes import _channel, _matching_contracts
 from ..registry import register_component
 from .....communication.binding import bind_communication
-from ..utils import _named_parameter_checks, _parameter_check_values, _validate_process_group
+from ..utils import _get_component_kernel, _named_parameter_checks, _parameter_check_values, _validate_process_group
 from .....core.communication import GroupSpec
 from .....core.parameter_layout import ParameterPack, declare_parameter_layout, get_parameter_view
+
+
+def _flashinfer_moe(config: GPTConfig, implementation: str, num_experts: int, top_k: int) -> Any:
+    """Declare ordinary expert parameters; a bound implementation owns fusion."""
+    if type(num_experts) is not int or num_experts < 1:
+        raise ValueError("num_experts must be a positive integer")
+    if type(top_k) is not int or not 1 <= top_k <= num_experts:
+        raise ValueError("top_k must be between one and num_experts")
+    if config.bias:
+        raise ValueError("FlashInfer low-precision MoE requires bias=False")
+    import torch
+    from torch import nn
+
+    class FlashInferMoE(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.hidden_size, self.intermediate_size = config.hidden_size, config.intermediate_size
+            self.num_experts, self.top_k = num_experts, top_k
+            self.moe_backend = implementation
+            self.router = nn.Linear(config.hidden_size, num_experts, bias=False)
+            self.experts = nn.ModuleDict({str(index): swiglu_mlp(config) for index in range(num_experts)})
+
+        def forward(self, hidden):
+            if self.training or torch.is_grad_enabled() or torch.is_autocast_enabled(hidden.device.type):
+                raise RuntimeError("Prepared MoE requires eval, disabled gradients and explicit precision")
+            if hidden.ndim not in (2, 3) or hidden.shape[-1] != self.hidden_size:
+                raise ValueError("MoE expects [tokens, hidden] or [batch, sequence, hidden]")
+            flat = hidden.reshape(-1, self.hidden_size)
+            selected, expert_ids = self.router(flat).float().topk(self.top_k, dim=-1)
+            gates = selected.softmax(dim=-1)
+            weights = tuple(getattr(expert, name).weight for expert in self.experts.values()
+                            for name in ("gate", "up", "down"))
+            return _get_component_kernel(self)(flat, expert_ids, gates, weights).reshape(hidden.shape)
+
+    return declare_parameter_layout(FlashInferMoE(), "moe.swiglu_experts.direct.v1")
+
+
+@register_component(
+    "mlp", "flashinfer_fp8_moe", modes=("prefill", "decode"), backend="flashinfer",
+    dependencies=("torch", "flashinfer-python>=0.7.6,<0.7.7"), devices=("cuda",), dtypes=("bfloat16",),
+    contracts=_matching_contracts("tierweave.ffn.flashinfer_fp8_moe", modes=("prefill", "decode"),
+                                  dtypes=("bfloat16",), forward_guarantees={}, backward_guarantees={}),
+    parameter_schema="moe.router_global_swiglu_experts.v1", parameter_layout_kind="direct",
+    parameter_layout_recipe="moe.swiglu_experts.direct.v1",
+    constraints=("Local inference only: no EP, backward, token dropping or auxiliary loss.",
+                 "Selected-top-k softmax; bias-free SwiGLU experts with BF16 boundary tensors.",
+                 "SM100; hidden and intermediate widths must be multiples of 128; prepared kernels required."),
+)
+def flashinfer_fp8_moe(config: GPTConfig, *, num_experts: int = 8, top_k: int = 2) -> Any:
+    return _flashinfer_moe(config, "flashinfer_fp8_moe", num_experts, top_k)
+
+
+@register_component(
+    "mlp", "flashinfer_nvfp4_moe", modes=("prefill", "decode"), backend="flashinfer",
+    dependencies=("torch", "flashinfer-python>=0.7.6,<0.7.7"), devices=("cuda",), dtypes=("bfloat16",),
+    contracts=_matching_contracts("tierweave.ffn.flashinfer_nvfp4_moe", modes=("prefill", "decode"),
+                                  dtypes=("bfloat16",), forward_guarantees={}, backward_guarantees={}),
+    parameter_schema="moe.router_global_swiglu_experts.v1", parameter_layout_kind="direct",
+    parameter_layout_recipe="moe.swiglu_experts.direct.v1",
+    constraints=("Local inference only: no EP, backward, token dropping or auxiliary loss.",
+                 "Selected-top-k softmax; bias-free SwiGLU experts with BF16 boundary tensors.",
+                 "SM100; hidden and intermediate widths must be multiples of 128; prepared kernels required."),
+)
+def flashinfer_nvfp4_moe(config: GPTConfig, *, num_experts: int = 8, top_k: int = 2) -> Any:
+    return _flashinfer_moe(config, "flashinfer_nvfp4_moe", num_experts, top_k)
 
 
 def _swiglu_parameter_layouts(
@@ -536,7 +604,7 @@ def build_sonicmoe(config: GPTConfig, *, num_experts: int = 4, top_k: int = 2) -
 
 
 __all__ = ("build_expert_parallel_moe", "build_scattermoe", "build_sonicmoe",
-           "build_deep_ep_deepgemm_moe", "build_flash_comm_moe")
+           "build_deep_ep_deepgemm_moe", "build_flash_comm_moe", "flashinfer_fp8_moe", "flashinfer_nvfp4_moe")
 
 
 @register_component(

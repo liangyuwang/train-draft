@@ -13,10 +13,12 @@ from .softmax import (
     build_context_parallel_attention, build_transformer_engine_attention, build_tensor_parallel_attention,
     build_torch_tensor_parallel_attention,
     eager_attention, flash_attention, flash_attention4, flashinfer_attention, sdpa_attention,
+    flashinfer_fp8_attention, flashinfer_nvfp4_attention,
 )
 from .gated_delta import gated_delta_attention, fla_gated_delta_attention
 
 __all__ = ("sdpa_attention", "eager_attention", "flash_attention", "flash_attention4", "flashinfer_attention",
+           "flashinfer_fp8_attention", "flashinfer_nvfp4_attention",
            "build_context_parallel_attention", "build_transformer_engine_attention", "build_tensor_parallel_attention",
            "build_torch_tensor_parallel_attention",
            "gated_delta_attention", "fla_gated_delta_attention")

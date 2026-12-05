@@ -1,11 +1,71 @@
 """Reference GPT admission and optional cached-kernel adaptation."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
 from ...modeling.gpt.components.registry import get_component_binding
+from ...modeling.gpt.components.utils import bind_component_kernels
 from ..contracts import ModelLimits
 from .functional import TorchModelAdapter
+
+
+class _ComputeKernels:
+    """Adapter-owned resources for explicitly selected component implementations.
+
+    A prepared group belongs to one engine and one weight version. Actual
+    parameters are borrowed only inside bind/forward; model templates are never
+    quantized. Compatible tied projections share their prepared weight copy.
+    """
+
+    def __init__(self, requests, moe_requests, dtype, operations):
+        from ..backends.low_precision import FlashInferLinearBackend
+
+        self._backends = {}
+        self._version = None
+        try:
+            kernels = {}
+            for identifier, key, implementation, inputs, outputs in requests:
+                identity = (key, implementation, inputs, outputs)
+                if identity not in self._backends:
+                    self._backends[identity] = FlashInferLinearBackend(
+                        implementation, inputs, outputs, dtype, operations)
+                kernels[identifier] = self._backends[identity].run
+            if moe_requests:
+                from ..backends.moe import FlashInferMoEBackend
+
+                for identifier, keys, implementation, hidden, intermediate, experts, top_k in moe_requests:
+                    identity = (keys, implementation, hidden, intermediate, experts, top_k)
+                    if identity not in self._backends:
+                        self._backends[identity] = FlashInferMoEBackend(
+                            implementation, hidden, intermediate, experts, top_k, dtype, operations)
+                    kernels[identifier] = self._backends[identity].run
+            self._kernels = MappingProxyType(kernels)
+        except BaseException:
+            self.close()
+            raise
+
+    @property
+    def nbytes(self):
+        return sum(backend.nbytes for backend in self._backends.values())
+
+    @contextmanager
+    def bind(self, lease):
+        if lease.released:
+            raise RuntimeError("Component kernels require a live weight lease")
+        if self._version is None:
+            self._version = lease.version
+        elif lease.version != self._version:
+            raise RuntimeError("Prepared computation weight version changed; rebuild the inference adapter")
+        with bind_component_kernels(self._kernels):
+            yield
+
+    def close(self):
+        for backend in self._backends.values():
+            backend.close()
+        self._backends.clear()
+        self._kernels = MappingProxyType({})
 
 
 def gpt_adapter(model: Any, *, dtype: Any = None,
@@ -34,7 +94,26 @@ def gpt_adapter(model: Any, *, dtype: Any = None,
         cache_specs=specs, dtype=dtype, parameter_names=parameter_names,
         guard_attributes=(("", "config"), *guard_attributes))
     dtype_name = str(adapter.dtype).removeprefix("torch.")
-    for _, module in adapter._nodes:
+    projections, mixtures = [], []
+    for path, module in adapter._nodes:
+        projection = getattr(module, "projection_backend", None)
+        if projection is not None:
+            if projection not in ("flashinfer_fp8", "flashinfer_nvfp4"):
+                raise ValueError("GPT projection backend declaration is unsupported by this adapter")
+            adapter._guard_attributes(module, ("in_features", "out_features"))
+            weight_name = (path + "." if path else "") + "weight"
+            projections.append((id(module), adapter._aliases[weight_name], projection,
+                                module.in_features, module.out_features))
+        mixture = getattr(module, "moe_backend", None)
+        if mixture is not None:
+            if mixture not in ("flashinfer_fp8_moe", "flashinfer_nvfp4_moe"):
+                raise ValueError("GPT MoE backend declaration is unsupported by this adapter")
+            adapter._guard_attributes(module, ("hidden_size", "intermediate_size", "num_experts", "top_k"))
+            prefix = path + "." if path else ""
+            keys = tuple(adapter._aliases[f"{prefix}experts.{index}.{name}.weight"]
+                         for index in range(module.num_experts) for name in ("gate", "up", "down"))
+            mixtures.append((id(module), keys, mixture, module.hidden_size, module.intermediate_size,
+                             module.num_experts, module.top_k))
         if any(hasattr(module, field) for field in
                ("parallel_group", "parallel_process_group", "parallel_signature", "parallel_adapter")):
             raise ValueError("Distributed components need an inference communication adapter")
@@ -97,6 +176,11 @@ def gpt_adapter(model: Any, *, dtype: Any = None,
                     backend.close()
                 raise
         adapter._prepare_backends = prepare_backends
+    if projections or mixtures:
+        projection_requests = tuple(projections)
+        moe_requests = tuple(mixtures)
+        adapter._prepare_compute = lambda operations: _ComputeKernels(
+            projection_requests, moe_requests, adapter.dtype, operations)
     return adapter
 
 

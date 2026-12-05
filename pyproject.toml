@@ -16,6 +16,7 @@ flash-attn4 = ["torch>=2.5", "flash-attn-4>=4.0.0b28,<4.1"]
 transformer-engine = ["torch>=2.5", "transformer-engine[pytorch]>=2.21,<2.22"]
 liger = ["torch>=2.5", "liger-kernel"]
 scattermoe = ["torch>=2.5", "scattermoe>=0.3,<0.4"]
+flashinfer-low-precision = ["torch>=2.5", "flashinfer-python>=0.7.6,<0.7.7"]
 
 [tool.setuptools.packages.find]
 include = ["tierweave", "tierweave.*"]
