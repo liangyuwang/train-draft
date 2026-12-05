@@ -103,6 +103,7 @@ tierweave/
     contracts.py           Model-independent execution adapter and token/sequence limits
     adapters/              Prepared model schema, GPT admission and kernel binding
     backends/              Paged tensor views and optional kernel/workspace integration
+    weights.py             Canonical compute-weight loading into a fresh WeightStore
     engine.py              WeightStore/Executor binding for explicit cached model calls
     cache.py               Sequence lengths, bounded pages and append transactions
     serving.py             Generation jobs, retained sessions, batching and cancellation
@@ -139,7 +140,7 @@ the feature-level rules below. Standard-library imports are omitted.
 | `modeling` | `core`, `communication` | Model computation and component construction |
 | `profiling` | `core` | Store measured costs and simulate core graphs |
 | `training` | `core`, `communication`, `runtime`, `compiler`, `modeling`, `configuration` | Own training contracts, adapters, planning, state and execution policy |
-| `inference` | `core`, `communication`, `runtime`, `compiler`, `modeling`, `configuration` | Own sequence/cache state, request scheduling and cached execution policy |
+| `inference` | `core`, `communication`, `runtime`, `compiler`, `modeling`, `configuration` | Own compute-weight loading, sequence/cache state, request scheduling and cached execution policy |
 
 Within inference, only `adapters` may import modeling. The engine and cache
 consume explicit contracts; backends consume shared state geometry and runtime
@@ -318,6 +319,15 @@ The weight store tracks backing and pending versions and blocks readers until
 publication commits on both sources and receiving replicas. Training checkpoint
 metadata and optimizer restore remain in `training.state`; drained weight
 restore belongs to `runtime.weights`.
+
+`inference.weights` owns canonical computation-parameter admission and loading;
+model recipes own external format/configuration interpretation and tied-source
+normalization. Training retains complete checkpoint restore semantics. Both
+consume the existing `core` and `runtime` layers; independent `WeightStore`
+instances permit separate physical storage without a new shared checkpoint
+hierarchy. This loading path does not add DCP import, partition conversion or
+cross-job synchronization. The [loading contract](inference_design.md#loading-compute-weights)
+defines source validation, frozen buffers, ownership and version limits.
 
 CPU gradient offload keeps the same boundaries: `training.policy.offload` resolves
 block choices to one placement per unique parameter before allocation;

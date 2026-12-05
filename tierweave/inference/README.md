@@ -1,7 +1,7 @@
 # Inference
 
-Inference owns sequence state, cache capacity and request scheduling. Model math
-and cache formats belong to [modeling](../modeling/README.md); physical storage,
+Inference owns compute-weight loading, sequence state, cache capacity and request
+scheduling. Model math and cache formats belong to [modeling](../modeling/README.md); physical storage,
 compute weights and completion belong to [runtime](../runtime/README.md).
 There is no dependency on training.
 
@@ -10,6 +10,7 @@ There is no dependency on training.
 | [contracts.py](contracts.py) | Model-independent `InferenceAdapter` and `ModelLimits` |
 | [adapters](adapters/README.md) | Prepared model admission, parameter injection and GPT adaptation |
 | [backends](backends/README.md) | Paged tensor access and optional kernel/workspace adaptation |
+| [weights.py](weights.py) | Canonical compute-weight validation and loading into a fresh runtime `WeightStore` |
 | [engine.py](engine.py) | `InferenceEngine`: adapter calls, `WeightStore` readers and `Executor` completion |
 | [cache.py](cache.py) | `PagedKVCache`: bounded pages, sequence lengths and transactional append reservations |
 | [serving.py](serving.py) | `InferenceServing`: concurrent generation jobs, retained sessions, batching, streaming and safe cancellation/release |
@@ -27,6 +28,16 @@ live job, while idle sessions retain pages without occupying a batch slot. See
 the [session contract](../../docs/inference_design.md#retained-sessions-for-agent-turns)
 for pending-token handling, capacity and cancellation. HTTP, prefix sharing and
 distributed inference are future work.
+
+For weight loading, start with `load_weights(adapter, source, device="cpu")` in
+[weights.py](weights.py): canonical parameter tensors or a plain weights-only
+Torch file initialize a caller-owned `WeightStore`. `InferenceEngine(weight_values=...)`
+owns its new store; `weights=store` borrows an existing one. Model recipes own
+format/configuration interpretation and tied-source normalization; buffers remain
+adapter-owned. See the [loading contract](../../docs/inference_design.md#loading-compute-weights)
+for exact source validation, dtype, ownership and version rules. Loading reuses
+runtime storage without depending on training checkpointing, and does not provide
+online updates or cross-layout resharding.
 
 See the [parent source map](../README.md) and
 [development rules](../../docs/development/README.md) before extending this layer.

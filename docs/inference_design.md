@@ -61,6 +61,65 @@ The model template can be on meta when externally supplied weights and its
 buffers permit it. Default compute weights support float32, float16 and bfloat16;
 component/backend restrictions also apply.
 
+## Loading compute weights
+
+`inference.load_weights(adapter, source, device="cpu")` validates canonical
+parameter tensors and returns a new runtime `WeightStore` at version zero.
+`source` is a mapping from the adapter's unique model parameter names to dense,
+nonempty CPU floating tensors, or a path to a Torch file containing exactly that
+mapping. File loading uses `weights_only=True` and `map_location="cpu"`, with no
+unrestricted-pickle fallback or automatic checkpoint-envelope detection.
+
+The source must contain exactly the names in `adapter.parameters`, with matching
+shapes. `adapter.parameter_names` maps those names to runtime storage keys. All
+source schema validation precedes target store allocation. Runtime copies values
+into independent backing/device storage and converts to the adapter's explicit
+float32, float16 or bfloat16 compute dtype. The caller must keep source tensors
+stable during loading; the returned store retains no mutable source aliases.
+Ordinary conversion is supported; quantization and cross-layout resharding are not.
+
+For engine-owned loading, pass the normalized mapping directly:
+
+```python
+# A format adapter normally supplies these canonical values. This example
+# snapshots the model already constructed above, without using state_dict aliases.
+values = {name: tensor.detach().cpu() for name, tensor in model.named_parameters()}
+with InferenceEngine(gpt_adapter(model), device="cpu", weight_values=values) as engine:
+    engine.create("loaded")
+    logits = engine.prefill(("loaded",), torch.tensor([[1, 2, 3]], dtype=torch.long))
+```
+
+`weight_values` is mutually exclusive with `weights=store`; an empty mapping is
+an error, not a request to fall back to template values. Without either argument,
+the engine copies the template parameters through the same loader. Stores created
+by the engine are cleared after safe completion on close. A direct `load_weights`
+call returns a caller-owned store: pass it as `weights=store`, and the engine will
+borrow it without clearing it. Both new-store paths start at version zero;
+borrowing an existing store retains the explicit `model_version` contract above.
+Loading is a setup operation and adds no file reads, schema discovery or source
+validation to prefill/decode.
+
+The input is deliberately not an arbitrary Torch `state_dict`. A model recipe or
+format adapter owns architecture/configuration, external parameter names, QKV
+transforms and consistency checks on saved tied aliases. It emits one canonical
+entry per unique parameter; the computation adapter preserves the target ties.
+Necessary registered buffers must be initialized before adapting the model and
+remain frozen under the existing buffer contract. Extra alias, buffer, optimizer
+or envelope keys are rejected, not silently discarded. Explicit values can load
+a meta parameter template when its computation buffers permit preparation. The
+template's parameters, gradients, mode and storage are unchanged by loading.
+
+Shared mechanisms already live in sibling `core` and `runtime` packages. Training
+and inference each consume `WeightStore`; they may own different instances in
+different processes or device groups. Reuse does not require shared physical
+weight memory. Training checkpointing keeps master/optimizer state, RNG, progress,
+snapshot admission and distributed restoration. This loader does not import it
+or read its DCP envelope. A future training export or online transfer can target
+canonical computation weights, but stable source snapshots, cross-job identity,
+layout conversion and coordinated version activation are not implemented here.
+Current engines and KV caches remain bound to one fixed model version; this API
+does not replace weights in a live engine or migrate existing sessions.
+
 ## In-process concurrent serving
 
 ```python

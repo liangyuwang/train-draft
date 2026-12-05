@@ -1,5 +1,28 @@
 # Validation boundaries
 
+## Canonical inference compute-weight loading (2026-12-04)
+
+The framework-only tree ran **1,756 tests with 24 skips and no failures** in
+85.410 seconds using Python 3.11.10/PyTorch 2.5.1 CPU. It includes 18 new
+weight-loading tests. Static validation checked 408 Python files and 195 project
+modules; `git diff --check` and 792 relative Markdown links passed.
+
+Coverage includes exact canonical parameter names and shapes, source tensor
+constraints, validation before store allocation, explicit compute-dtype
+conversion, plain weights-only files and rejection of unsafe pickle objects.
+Duplicate tied aliases and buffer entries are rejected instead of ignored.
+Tests exercise model-name to store-key mappings, independent source/target
+storage, meta templates, tied parameters and actual chunked prefill/decode.
+Engine-owned and caller-owned store lifetimes are checked after successful
+execution, partial allocation failure and later engine setup failure.
+
+Warm execution cannot reread files or rediscover model parameters/modules.
+Public imports keep Torch, optional kernels and training unloaded. Existing
+training, checkpoint and distributed regressions passed; actual CUDA execution
+remains hardware-skipped. Training, modeling and runtime implementations were
+unchanged. The loading API does not implement inference DCP import, online
+weight synchronization, cross-layout resharding or live model-version switching.
+
 ## Retained agent sessions and multi-turn continuation (2026-12-04)
 
 The full suite ran **1,738 tests with 24 skips and no failures** in 79.961 seconds
