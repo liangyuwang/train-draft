@@ -1,10 +1,11 @@
 # nanoGPT with RMSNorm
 
-This example trains a decoder-only language model through TierWeave. It follows
+This example trains and runs a decoder-only language model through TierWeave. It follows
 [nanoGPT's architecture](https://github.com/karpathy/nanoGPT/blob/master/model.py): learned positions, causal multi-head attention and dense GELU blocks,
-with **RMSNorm replacing LayerNorm**. It is a TierWeave model recipe, not a loader
-for upstream nanoGPT checkpoints. No upstream repository or dependency source is
-copied into this directory.
+with **RMSNorm replacing LayerNorm**. It includes a strict importer for the
+RMSNorm recipe in a `model`/`model_args` checkpoint. This does not
+import ordinary LayerNorm nanoGPT models or restore TierWeave training checkpoints.
+No upstream repository or dependency source is copied into this directory.
 
 ## Source map
 
@@ -16,6 +17,7 @@ copied into this directory.
 | [training.py](training.py) | TierWeave block adapter, optimizer policy, parameter ownership and evaluation |
 | [data.py](data.py) | Read-only token files and repeatable synthetic token batches |
 | [prepare.py](prepare.py) | Convert a local UTF-8 text file into character tokens and vocabulary metadata |
+| [inference/](inference/README.md) | Checkpoint interpretation, cached generation/continuation and a local text-only Chat Completions bridge |
 | [training/checkpointing](../../tierweave/training/checkpointing/README.md) | Framework checkpoint publication, validation and same-layout restore |
 | [launch.sh](launch.sh) | `torchrun` launcher for one or more CPU/GPU workers |
 | [configs/smoke.json](configs/smoke.json) | Small CPU-friendly model with synthetic-token defaults |
@@ -25,8 +27,9 @@ copied into this directory.
 Use an existing Python 3.10+ environment with PyTorch 2.5+; distributed object
 collectives also require NumPy. Optional attention kernels need their own existing
 installations, described in the [backend guide](../../docs/component_backends.md).
-Nothing here installs libraries or downloads datasets. Commands below run from
-the repository root.
+The example does not install libraries or download datasets. GPT-2 text generation
+optionally uses external `tiktoken`, whose first vocabulary lookup may download
+tokenizer data. Commands below run from the repository root.
 
 ## Model and optimization
 
@@ -42,7 +45,8 @@ Linear/embedding weights start with standard deviation `0.02`. Attention output
 and MLP down-projection weights use `0.02 / sqrt(2 * n_layer)`; linear biases start
 at zero and RMSNorm scales at one. The supplied recipes disable projection biases.
 RMSNorm and these selected settings mean this is not mathematically identical to
-the original LayerNorm-based nanoGPT model.
+the original LayerNorm-based nanoGPT model. Adding explicit positions and cache
+views has not changed the default training computation or tied-weight behavior.
 
 AdamW is the default optimizer, with warmup followed by cosine LR decay. The
 first warmup update has a positive LR. Weight decay applies to matrix parameters;
@@ -234,10 +238,18 @@ budget may change. Existing
 published step directories are not overwritten. All model initialization and
 seeding precede state restoration; the engine is constructed afterward using
 the store's restored version. Saves use a shared filesystem and require the same
-state layout. Upstream nanoGPT checkpoint conversion and changing topology during
-restore are not implemented. The
+state layout. Changing topology during restore is not implemented. The separate
+[RMSNorm weight importer](inference/README.md#cached-text-generation) does not
+load these DCP checkpoints or restore optimizer/training state. The
 [checkpointing guide](../../docs/checkpointing.md#asynchronous-persistence-and-staging)
 describes the common API, completion/error handling and scaling boundaries.
+
+## Inference
+
+Use the [inference guide](inference/README.md) for known RMSNorm checkpoint
+loading, cached generation with retained-session continuation, and a loopback
+Chat Completions/SSE bridge. These entry points reuse this directory's model
+and the framework's inference/runtime implementations.
 
 See [validation boundaries](../../docs/validation.md) for recorded tests. CUDA/NCCL
 execution, NVIDIA GPU throughput and convergence need measurements on the target setup.

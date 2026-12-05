@@ -73,6 +73,7 @@ def build_model(config: NanoGPTConfig, *, attention: str = "sdpa") -> Any:
                     ("norm", builder.component("norm")),
                     ("projection", builder.component("head")),
                 )))
+                self.cache_specs_static = all(block.cache_specs_static for block in self.blocks)
                 self.tie_weights()
                 declare_composed_forward_rng(self.head, (self.head.norm, self.head.projection))
 
@@ -81,11 +82,19 @@ def build_model(config: NanoGPTConfig, *, attention: str = "sdpa") -> Any:
                 if self.config.tie_weights:
                     self.head.projection.weight = self.embedding.token.weight
 
-            def forward(self, tokens):
-                hidden = self.embedding(tokens)
+            def cache_specs(self):
+                """Expose the composed attention states to an external adapter."""
+                return tuple(spec for block in self.blocks for spec in block.cache_specs())
+
+            def forward(self, tokens, *, positions=None, cache=None, output_vocab_size=None):
+                if output_vocab_size is not None and (
+                        type(output_vocab_size) is not int or not 1 <= output_vocab_size <= config.vocab_size):
+                    raise ValueError("output_vocab_size must select a nonempty prefix of the model vocabulary")
+                hidden = self.embedding(tokens) if positions is None else self.embedding(tokens, position_ids=positions)
                 for block in self.blocks:
-                    hidden = block(hidden)
-                return self.head(hidden)
+                    hidden = block(hidden) if cache is None else block(hidden, positions=positions, cache=cache)
+                logits = self.head(hidden)
+                return logits if output_vocab_size is None else logits[..., :output_vocab_size]
 
             def execution_blocks(self):
                 """Declare the Tensor chain; the training adapter owns alias keys."""
