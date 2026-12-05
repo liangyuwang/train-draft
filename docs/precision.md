@@ -122,6 +122,12 @@ One scalar `compute_dtype` cannot express that behavior. Its optional
 - A common rank-to-role map when participating in communication. Different
   roles may have different input/output types; peers agree on the whole profile.
 
+The framework checks the external contracts it consumes. It does not trace or
+configure the implementation's internal conversions and arithmetic. In particular,
+BF16 input, weight and output ports may describe a component that internally uses
+FP8 or FP4 GEMMs. Internal guarantees are optional implementation claims, not
+additional precision controls.
+
 For example, a local adapter can expose:
 
 ```python
@@ -244,6 +250,17 @@ the existing single-group invocation adapters do not execute multi-group recipes
 See [component capabilities](component_backends.md) for queries, dependencies and
 registration examples. These contracts support inspection and validation;
 automatic precision alignment is not implemented.
+
+The [FlashInfer inference projections](component_backends.md#flashinfer-low-precision-projections)
+keep matching FP16/BF16 input, weight and output ports while their prepared
+backend owns FP8/NVFP4 conversions and GEMMs in attention projections, dense FFNs
+and vocabulary heads. Attention-core arithmetic and KV precision are unchanged.
+[Fused MoE selections](component_backends.md#flashinfer-low-precision-moe) use
+BF16 boundaries and internal FP8/NVFP4 expert computation; the router retains
+BF16 logits with FP32 selected-top-k softmax. Both groups declare prefill/decode only;
+selecting them does not extend training precision or the `WeightStore` loading
+format. Derived weights are version-bound backend resources, as described in the
+[inference lifecycle](inference_design.md#internal-low-precision-computation).
 
 ## FP32 norm and clipping
 

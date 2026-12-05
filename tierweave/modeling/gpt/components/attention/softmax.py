@@ -14,6 +14,9 @@ Implementation index (slot: attention; names are registry selections):
     flashinfer -> flashinfer_attention
         FlashInfer prefill/decode requirement; adapted AttentionState execution;
         no native kernel loading, workspace, backward or CP in this component.
+    flashinfer_fp8 / flashinfer_nvfp4 -> flashinfer_fp8_attention / flashinfer_nvfp4_attention
+        Adapted low-precision QKV/output projections; FP16/BF16 boundaries;
+        prefill/decode; SDPA or explicitly selected FlashInfer attention core.
     flash_attn -> flash_attention
         FlashAttention-2; local CUDA kernel; training/prefill; no CP.
     context_parallel -> build_context_parallel_attention
@@ -49,7 +52,8 @@ contiguous parameters; the TE attention core must remain parameter-free.
 """
 from __future__ import annotations
 
-from typing import Any, Mapping
+from functools import partial
+from typing import Any, Callable, Mapping
 
 from ...config import GPTConfig
 from .....core.model_state import AttentionState, KVCacheSpec
@@ -64,7 +68,7 @@ from ..precision_recipes import _channel, _matching_contracts
 from ..registry import register_component
 from ..utils import (
     _check_te_precision, _check_te_qkv, _check_te_tensor, _load_transformer_engine, _validate_process_group,
-    _parameter_check_values,
+    _parameter_check_values, _prepared_linear,
 )
 
 
@@ -89,18 +93,20 @@ def _check_cache_call(module: Any, hidden: Any, positions: Any, cache: Attention
         raise ValueError("Cached Attention requires matching explicit state positions")
 
 
-def _attention(config: GPTConfig, *, sdpa: bool) -> Any:
+def _attention(config: GPTConfig, *, sdpa: bool, linear_factory: Callable[..., Any] | None = None) -> Any:
     import torch
     from torch import nn
     from torch.nn import functional as F
+
+    linear = nn.Linear if linear_factory is None else linear_factory
 
     class CausalAttention(nn.Module):
         cache_spec_static = True
 
         def __init__(self):
             super().__init__()
-            self.qkv = nn.Linear(config.hidden_size, 3 * config.hidden_size, bias=config.bias)
-            self.projection = nn.Linear(config.hidden_size, config.hidden_size, bias=config.bias)
+            self.qkv = linear(config.hidden_size, 3 * config.hidden_size, bias=config.bias)
+            self.projection = linear(config.hidden_size, config.hidden_size, bias=config.bias)
 
         def cache_spec(self, key):
             return KVCacheSpec(key, config.num_heads, config.hidden_size // config.num_heads)
@@ -195,7 +201,13 @@ def flashinfer_attention(config: GPTConfig) -> Any:
     allocates workspace, or interprets page metadata. The inference adapter
     prepares FlashInfer and supplies its call-scoped AttentionState capability.
     """
+    return declare_forward_rng(_flashinfer_attention(config), False)
+
+
+def _flashinfer_attention(config: GPTConfig, *, linear_factory: Callable[..., Any] | None = None) -> Any:
     from torch import nn
+
+    linear = nn.Linear if linear_factory is None else linear_factory
 
     class FlashInferAttention(nn.Module):
         cache_spec_static = True
@@ -203,8 +215,8 @@ def flashinfer_attention(config: GPTConfig) -> Any:
 
         def __init__(self):
             super().__init__()
-            self.qkv = nn.Linear(config.hidden_size, 3 * config.hidden_size, bias=config.bias)
-            self.projection = nn.Linear(config.hidden_size, config.hidden_size, bias=config.bias)
+            self.qkv = linear(config.hidden_size, 3 * config.hidden_size, bias=config.bias)
+            self.projection = linear(config.hidden_size, config.hidden_size, bias=config.bias)
 
         def cache_spec(self, key):
             return KVCacheSpec(key, config.num_heads, config.hidden_size // config.num_heads)
@@ -216,7 +228,47 @@ def flashinfer_attention(config: GPTConfig) -> Any:
             attended = cache.attention(q, k, v)
             return self.projection(attended.reshape(*hidden.shape))
 
-    return declare_forward_rng(declare_parameter_layout(FlashInferAttention(), "attention.qkv_projection.direct.v1"), False)
+    return declare_parameter_layout(FlashInferAttention(), "attention.qkv_projection.direct.v1")
+
+
+def _low_precision_attention(config: GPTConfig, implementation: str, attention_backend: str) -> Any:
+    if attention_backend not in ("sdpa", "flashinfer"):
+        raise ValueError("Low-precision attention_backend must be sdpa or flashinfer")
+    linear = partial(_prepared_linear, backend=implementation)
+    if attention_backend == "flashinfer":
+        return _flashinfer_attention(config, linear_factory=linear)
+    return declare_parameter_layout(_attention(config, sdpa=True, linear_factory=linear),
+                                    "attention.qkv_projection.direct.v1")
+
+
+@register_component(
+    "attention", "flashinfer_fp8", modes=("prefill", "decode"), backend="flashinfer",
+    dependencies=("torch", "flashinfer-python>=0.7.6,<0.7.7"), devices=("cuda",), dtypes=("float16", "bfloat16"),
+    contracts=_matching_contracts("tierweave.attention.flashinfer_fp8", modes=("prefill", "decode"),
+                                  dtypes=("float16", "bfloat16"), forward_guarantees={}, backward_guarantees={}),
+    parameter_schema="attention.qkv_projection.v1", parameter_layout_kind="direct",
+    parameter_layout_recipe="attention.qkv_projection.direct.v1",
+    constraints=("NVIDIA GPU; prepared projections with FP16/BF16 input, weight, output and KV.",
+                 "attention_backend selects sdpa (default) or adapted flashinfer attention.",
+                 "Projection alignment padding belongs to the backend."),
+)
+def flashinfer_fp8_attention(config: GPTConfig, *, attention_backend: str = "sdpa") -> Any:
+    return _low_precision_attention(config, "flashinfer_fp8", attention_backend)
+
+
+@register_component(
+    "attention", "flashinfer_nvfp4", modes=("prefill", "decode"), backend="flashinfer",
+    dependencies=("torch", "flashinfer-python>=0.7.6,<0.7.7"), devices=("cuda",), dtypes=("float16", "bfloat16"),
+    contracts=_matching_contracts("tierweave.attention.flashinfer_nvfp4", modes=("prefill", "decode"),
+                                  dtypes=("float16", "bfloat16"), forward_guarantees={}, backward_guarantees={}),
+    parameter_schema="attention.qkv_projection.v1", parameter_layout_kind="direct",
+    parameter_layout_recipe="attention.qkv_projection.direct.v1",
+    constraints=("NVIDIA GPU; prepared projections with FP16/BF16 input, weight, output and KV.",
+                 "attention_backend selects sdpa (default) or adapted flashinfer attention.",
+                 "Projection alignment padding belongs to the backend."),
+)
+def flashinfer_nvfp4_attention(config: GPTConfig, *, attention_backend: str = "sdpa") -> Any:
+    return _low_precision_attention(config, "flashinfer_nvfp4", attention_backend)
 
 
 def _check_flash_attention_input(name: str, hidden: Any, module: Any, config: GPTConfig) -> None:
@@ -983,5 +1035,6 @@ def build_transformer_engine_attention(
 
 
 __all__ = ("sdpa_attention", "eager_attention", "flash_attention", "flash_attention4", "flashinfer_attention",
+           "flashinfer_fp8_attention", "flashinfer_nvfp4_attention",
            "build_context_parallel_attention", "build_transformer_engine_attention", "build_tensor_parallel_attention",
            "build_torch_tensor_parallel_attention")

@@ -45,7 +45,7 @@ class ComponentRegistryTests(unittest.TestCase):
         self.assertTrue(rows)
         self.assertTrue(all("decode" in row["modes"] for row in rows))
         self.assertEqual({row["name"] for row in rows if row["kind"] == "attention"},
-                         {"sdpa", "eager", "flashinfer"})
+                         {"sdpa", "eager", "flashinfer", "flashinfer_fp8", "flashinfer_nvfp4"})
         self.assertEqual({row["name"] for row in rows if row["kind"] == "embedding"}, {"learned"})
         self.assertEqual({row["name"] for row in rows if row["kind"] == "norm"},
                          {"rms_norm", "torch_rms_norm", "liger_rms_norm"})

@@ -21,13 +21,13 @@ reference and optional backend implementations in one file:
 
 | Functional directory | Mathematical family and source | Implementations |
 | --- | --- | --- |
-| `attention/` | [softmax attention](../tierweave/modeling/gpt/components/attention/softmax.py) | SDPA, eager, FlashInfer cached attention, FlashAttention-2/4, native CP, native or PyTorch DTensor TP/SP and TE CP |
+| `attention/` | [softmax attention](../tierweave/modeling/gpt/components/attention/softmax.py) | SDPA, eager, FlashInfer cached attention, FP8/NVFP4 projection variants, FlashAttention-2/4, native CP, native or PyTorch DTensor TP/SP and TE CP |
 | `attention/` | [Gated DeltaNet](../tierweave/modeling/gpt/components/attention/gated_delta.py) | PyTorch reference and FLA chunk recurrence |
-| `ffn/` | [dense feed-forward](../tierweave/modeling/gpt/components/ffn/dense.py) | GELU, SwiGLU and Liger SwiGLU |
-| `ffn/` | [mixture of experts](../tierweave/modeling/gpt/components/ffn/moe.py) | Native EP, ScatterMoE, SonicMoE, DeepEP + DeepGEMM and FlashComm |
+| `ffn/` | [dense feed-forward](../tierweave/modeling/gpt/components/ffn/dense.py) | GELU, SwiGLU, Liger SwiGLU and FlashInfer FP8/NVFP4 inference variants |
+| `ffn/` | [mixture of experts](../tierweave/modeling/gpt/components/ffn/moe.py) | Native EP, ScatterMoE, SonicMoE, DeepEP + DeepGEMM, FlashComm and FlashInfer FP8/NVFP4 inference |
 | `norm/` | [RMS normalization](../tierweave/modeling/gpt/components/norm/rms.py) | Reference, PyTorch and Liger RMSNorm |
 | `embedding/` | [learned embeddings](../tierweave/modeling/gpt/components/embedding/learned.py) | Token and absolute-position embeddings with explicit offsets or position IDs |
-| `head/` | [linear projection](../tierweave/modeling/gpt/components/head/linear.py) | Untied vocabulary projection |
+| `head/` | [linear projection](../tierweave/modeling/gpt/components/head/linear.py) | Reference and FlashInfer FP8/NVFP4 vocabulary projections |
 
 `GPTComponents.mlp` and catalogue `kind="mlp"` remain the selection interface for
 both dense FFN and MoE. Backend loading and validation helpers stay in
@@ -139,6 +139,138 @@ CPU metadata/reference tests alone do not validate GPU execution or performance.
 Capabilities are declarations, not evidence that a package is installed or a
 GPU kernel has been validated on this machine. Querying them does not probe the
 environment. See [validation](validation.md) for separate execution evidence.
+
+## FlashInfer low-precision projections
+
+Attention projections, dense FFNs and vocabulary heads provide prefill/decode-only
+selections that share one prepared projection backend:
+
+| Slot | Selection | Low-precision computation |
+| --- | --- | --- |
+| `attention` | `flashinfer_fp8`, `flashinfer_nvfp4` | QKV and output projection GEMMs |
+| `mlp` | `flashinfer_fp8_gelu`, `flashinfer_nvfp4_gelu` | GELU up/down projection GEMMs |
+| `mlp` | `flashinfer_fp8_swiglu`, `flashinfer_nvfp4_swiglu` | SiLU gate/up/down projection GEMMs |
+| `head` | `flashinfer_fp8`, `flashinfer_nvfp4` | Hidden-to-vocabulary projection GEMM |
+
+Select through `GPTComponents` or decorate a Block/Model factory, for example
+`@use_components(attention="flashinfer_fp8", mlp="flashinfer_fp8_gelu", head="flashinfer_fp8")`.
+Each preserves the matching reference's parameter names, shapes and optional biases.
+Inputs, original weights and outputs all retain the selected FP16/BF16 dtype;
+internal conversion and accumulation are implementation details. These factories
+require eval mode, disabled gradients/autocast and prepared projection bindings
+from `gpt_adapter`. They do not silently run reference math when a binding is
+missing.
+
+The attention variants use `attention_backend="sdpa"` by default; a bound factory
+with `attention_backend="flashinfer"` selects the existing paged attention kernel.
+This option changes attention-core execution, independently of projection
+precision:
+
+```python
+from functools import partial
+from tierweave.modeling.gpt import GPTComponents
+from tierweave.modeling.gpt.components import flashinfer_fp8_attention
+
+components = GPTComponents(attention=partial(flashinfer_fp8_attention,
+                                            attention_backend="flashinfer"))
+```
+
+Attention-core arithmetic is unchanged, and KV storage retains its original dtype.
+These selections do not quantize norm or embedding implementations. MoE has
+[separate fused selections](#flashinfer-low-precision-moe).
+If model composition ties a head to its embedding table, only the head's GEMM
+uses a derived quantized copy; the shared original weight and embedding lookup
+remain FP16/BF16. These selections do not add training support.
+
+The [inference backend](../tierweave/inference/backends/low_precision.py) admits
+`flashinfer-python>=0.7.6,<0.7.7` on a supported NVIDIA GPU. Positive projection widths
+need not be aligned: the backend pads N/K to multiples of 128 before quantization
+and crops the output to logical N. Parameter shapes, checkpoint layouts and
+vocabulary size remain unchanged. Optional dependencies and
+device checks run only when preparing that selected backend. Catalogue queries
+and model construction do not import FlashInfer or initialize CUDA.
+The optional dependency set is available with
+`pip install -e '.[flashinfer-low-precision]'` in a compatible CUDA environment.
+
+FP8 uses per-tensor E4M3 data and FP32 scales with the public
+[`bmm_fp8`](https://docs.flashinfer.ai/generated/flashinfer.gemm.bmm_fp8.html)
+CUTLASS backend. Scaling, clamping and conversion use Torch arithmetic. NVFP4 uses
+[`nvfp4_quantize`](https://docs.flashinfer.ai/generated/flashinfer.quantization.nvfp4_quantize.html)
+with block size 16, 128x4 scale layout, no shuffle, the CUDA backend and explicit
+`nvfp4_4over6=None`; this prevents ambient 4over6 settings from changing the
+recipe. The public
+[`mm_fp4`](https://docs.flashinfer.ai/generated/flashinfer.gemm.mm_fp4.html)
+CUTLASS path consumes the packed operands and scales. Scale calculations use
+FP32 and retain device tensors, without host scalar reads. Quantized scales and
+padding retain the upstream representation.
+Per-tensor activation scales depend on the current batch/chunk contents. Compare
+chunked and full-sequence results with numerical tolerances; this path does not
+promise batch-invariant or bitwise-identical outputs.
+
+Only weight conversion is reused. It occurs on first leased use and its derived
+payload/scales, including alignment padding, are owned and counted by the adapter;
+current activations are quantized on every call. The existing FP16/BF16 weight store is retained, so this
+path adds a derived copy rather than reducing total weight memory. The
+[inference contract](inference_design.md#internal-low-precision-computation)
+specifies sharing, invalidation, weak references and completion-safe retirement.
+
+The reviewed public GEMM APIs also allocate FlashInfer-owned workspaces per
+precision and CUDA stream; their size is determined by the installed library.
+They expose no caller workspace argument. Those caches and upstream JIT resources
+are additional library overhead: they are not
+included in `adapter.nbytes` and are not freed by adapter close. No private-cache
+patching or workspace-ownership claim is made. Dynamic activation conversion and
+kernel calls still contribute per-call cost. CPU/mock tests do not establish
+native accuracy or throughput; consult [validation](validation.md) for actual
+hardware evidence.
+
+## FlashInfer low-precision MoE
+
+`use_components(mlp="flashinfer_fp8_moe")` or `flashinfer_nvfp4_moe` selects
+local, prefill/decode-only SwiGLU experts. Both factories default to eight
+experts and top-k two; use `partial` to select other expert counts and top-k.
+Inputs, original weights and outputs are BF16. The admitted subset requires
+`bias=False`, NVIDIA GPU, hidden/intermediate widths divisible by 128 and
+`flashinfer-python>=0.7.6,<0.7.7`. Unlike dense projections, this backend does not
+pad logical expert widths. It adds no backward, EP communication, token dropping
+or auxiliary loss.
+
+The component retains the ordinary router and complete per-expert gate/up/down
+parameters. It computes router logits in BF16, selects top-k in FP32 and applies
+softmax over those selected logits. Expert IDs and FP32 routing weights go to
+the [inference MoE backend](../tierweave/inference/backends/moe.py), which adapts
+FlashInfer's public weight/activation preparation and fused expert/combine APIs.
+FP8 uses `TrtllmFp8BlockConfig` with DeepSeek-style block scaling; NVFP4 uses
+`TrtllmFp4Config`. The public
+[`trtllm_fp8_block_scale_routed_moe`](https://docs.flashinfer.ai/generated/flashinfer.fused_moe.trtllm_fp8_block_scale_routed_moe.html)
+and
+[`trtllm_fp4_block_scale_routed_moe`](https://docs.flashinfer.ai/generated/flashinfer.fused_moe.trtllm_fp4_block_scale_routed_moe.html)
+perform the fused computation. This replaces the complete expert computation,
+not individual expert linears. The router remains at the model boundary precision.
+
+Preparation builds one packed expert group from the live leased weights and
+retains only the quantized payload/scales. The shared
+[computation-resource lifecycle](inference_design.md#internal-low-precision-computation)
+governs ownership, invalidation and retirement. Byte accounting deduplicates
+storage shared by prepared weight views. Current routing and activations are
+prepared per call and are not cached. The flat fused functions avoid retaining a
+`MoELayer` runner and its call-specific routing tensors. Native temporary
+workspace is library-managed per call; JIT resources remain additional library
+overhead. NVFP4 preparation reads FlashInfer's ambient 4over6 setting, so the
+backend rejects an enabled setting at construction and execution and passes
+explicit `nvfp4_4over6=None` to the kernel; it does not mutate the environment.
+CPU/mock coverage does not establish GPU accuracy or throughput.
+
+FlashInfer provides the complete local fused path needed here. Other libraries
+remain distinct implementations: [DeepGEMM](https://github.com/deepseek-ai/DeepGEMM#interfaces)
+offers FP8 grouped kernels and a separate Mega MoE interface with communication
+resources; its current TierWeave binding uses BF16. The reviewed
+[SonicMoE binding](https://github.com/Dao-AILab/sonic-moe/blob/0.1.2/sonicmoe/functional/__init__.py)
+also remains FP16/BF16. Transformer Engine's
+[`GroupedLinear`](https://docs.nvidia.com/deeplearning/transformer-engine/api/pytorch.html#transformer_engine.pytorch.GroupedLinear)
+provides low-precision grouped computation with its own recipe and weight-cache
+lifecycle. These capabilities do not make the existing bindings quantized or
+provide an inference communication adapter automatically.
 
 ## Precision and communication contracts
 
@@ -261,12 +393,16 @@ The catalogue contains:
 | --- | --- | --- |
 | Embedding | `learned` | training, prefill |
 | Attention | `sdpa`, `eager`, `flash_attn`, `flash_attn4`, `context_parallel`, `tensor_parallel`, `torch_tensor_parallel` | training, prefill |
+| Cached/low-precision Attention | `flashinfer`, `flashinfer_fp8`, `flashinfer_nvfp4` | prefill, decode |
 | TE CP Attention | `te_context_parallel` | training |
 | Gated DeltaNet | `gated_delta`, `fla_gated_delta` | training, prefill |
 | Dense FFN (`mlp` slot) | `gelu`, `swiglu`, `liger_swiglu` | training, prefill, decode |
+| Low-precision dense FFN (`mlp` slot) | `flashinfer_fp8_gelu`, `flashinfer_fp8_swiglu`, `flashinfer_nvfp4_gelu`, `flashinfer_nvfp4_swiglu` | prefill, decode |
 | MoE (`mlp` slot) | `expert_parallel`, `scattermoe`, `sonicmoe`, `deep_ep_deepgemm`, `flash_comm` | training, prefill, decode |
+| Low-precision MoE (`mlp` slot) | `flashinfer_fp8_moe`, `flashinfer_nvfp4_moe` | prefill, decode |
 | Norm | `rms_norm`, `torch_rms_norm`, `liger_rms_norm` | training, prefill, decode |
 | Head | `linear` | training, prefill, decode |
+| Low-precision Head | `flashinfer_fp8`, `flashinfer_nvfp4` | prefill, decode |
 
 `context_parallel` needs explicit `group` (`GroupSpec`) and `process_group`
 (native handle); `expert_parallel` additionally needs `num_experts`.

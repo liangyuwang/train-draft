@@ -1,6 +1,7 @@
 """Prepared Torch computation binding, independent of a particular model family."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import fields, is_dataclass
 from types import FunctionType, GetSetDescriptorType, MappingProxyType, MethodType
 from typing import Any, Callable, Mapping, Sequence
@@ -21,7 +22,7 @@ _IDENTITY_TYPES = (*_PLAIN_TYPES, FunctionType, MethodType)
 _METADATA = ("_tierweave_component_info", "_tierweave_component_binding", "_tierweave_contracts_unknown",
              "_tierweave_parameter_sharding_contract", "parallel_group", "parallel_process_group",
              "parallel_signature", "parallel_adapter", "parallel_communication", "parallel_routing",
-             "_tierweave_forward_rng", "cache_backend", "cache_specs", "cache_spec")
+             "_tierweave_forward_rng", "cache_backend", "cache_specs", "cache_spec", "projection_backend", "moe_backend")
 _HOOKS = ("_forward_pre_hooks", "_forward_hooks", "_forward_hooks_with_kwargs",
           "_forward_pre_hooks_with_kwargs", "_forward_hooks_always_called",
           "_backward_pre_hooks", "_backward_hooks")
@@ -56,7 +57,9 @@ class TorchModelAdapter:
     unguarded computation settings. Diagnostic counters are not computation
     settings. ``guard_attributes`` names additional (module path, attribute)
     pairs whose immutable configuration values must remain fixed. One prepared
-    adapter belongs to one engine.
+    adapter belongs to one engine. ``prepare_compute`` may create an owned
+    resource exposing bind(lease), nbytes and close; it is bound only during
+    forward and retired after runtime completion, independently of KV backends.
 
     Prepared descriptions retain module references, names, layouts and guards.
     They never retain invocation tensors or leases. Kernel backends and copied
@@ -68,6 +71,7 @@ class TorchModelAdapter:
                  dtype: Any = None, parameter_names: Mapping[str, str] | None = None,
                  call_kwargs: Callable[[Any, Mapping[str, Any]], Mapping[str, Any]] = _cached_kwargs,
                  prepare_backends: Callable[[Any], Mapping[str, Any]] | None = None,
+                 prepare_compute: Callable[[Any], Any] | None = None,
                  guard_attributes: Sequence[tuple[str, str]] = ()) -> None:
         import torch
         import torch.nn.modules.module as module_runtime
@@ -79,7 +83,8 @@ class TorchModelAdapter:
             raise TypeError("cache_specs must explicitly declare KVCacheSpec values")
         if len({spec.key for spec in specs}) != len(specs):
             raise ValueError("Cache state identities must be unique")
-        if not callable(call_kwargs) or prepare_backends is not None and not callable(prepare_backends):
+        if (not callable(call_kwargs) or prepare_backends is not None and not callable(prepare_backends)
+                or prepare_compute is not None and not callable(prepare_compute)):
             raise TypeError("Call mapping and backend preparation must be callable")
         self.module, self.limits, self.cache_specs = module, limits, specs
         self._nodes = tuple(module.named_modules())
@@ -108,6 +113,8 @@ class TorchModelAdapter:
                                              buffer_names=tuple(self._original_buffers))
         self._call_kwargs = call_kwargs
         self._prepare_backends = prepare_backends
+        self._prepare_compute = prepare_compute
+        self._compute = None
         self._buffers: dict[str, Any] = {}
         self._buffer_versions: tuple[Any, ...] = ()
         self.cache_backends: Mapping[str, Any] = MappingProxyType({})
@@ -234,7 +241,8 @@ class TorchModelAdapter:
         buffers = {id(value): value for value in self._buffers.values()}
         backends = {id(value): value for value in self.cache_backends.values() if value is not None}
         return (sum(value.numel() * value.element_size() for value in buffers.values())
-                + sum(value.nbytes for value in backends.values()))
+                + sum(value.nbytes for value in backends.values())
+                + (0 if self._compute is None else self._compute.nbytes))
 
     def prepare(self, device_operations: Any) -> None:
         import torch
@@ -258,6 +266,8 @@ class TorchModelAdapter:
             self.cache_backends = MappingProxyType(backends)
             if not set(backends).issubset(spec.key for spec in self.cache_specs):
                 raise ValueError("Backend state identities must belong to the adapter's declared cache")
+            if self._prepare_compute is not None:
+                self._compute = self._prepare_compute(device_operations)
         except BaseException:
             self.close()
             raise
@@ -333,7 +343,8 @@ class TorchModelAdapter:
         parameters = {name: lease.tensors[key] for name, key in self._aliases.items()}
         views = {(identifier, name): value for identifier, name, layout in self._packs
                  if (value := packed_view(lease.tensors, layout, strict=False)) is not None}
-        with torch.inference_mode(), bind_parameter_views(views), \
+        compute = nullcontext() if self._compute is None else self._compute.bind(lease)
+        with torch.inference_mode(), compute, bind_parameter_views(views), \
                 bind_parameter_checks(self._parameter_checks, parameters, views):
             result = self._injection(parameters, tokens, buffers=self._buffers,
                                      kwargs=self._call_kwargs(positions, cache))
@@ -349,10 +360,14 @@ class TorchModelAdapter:
             return
         for backend in {id(value): value for value in self.cache_backends.values() if value is not None}.values():
             backend.close()
+        if self._compute is not None:
+            self._compute.close()
+            self._compute = None
         self.cache_backends = MappingProxyType({})
         self._buffers.clear()
         self._buffer_versions = ()
         self._prepare_backends = None
+        self._prepare_compute = None
         self._closed = True
 
 

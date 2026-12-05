@@ -6,8 +6,8 @@ contracts; each file's opening index identifies its implementations.
 
 | File | Main entries and responsibility |
 | --- | --- |
-| [dense.py](dense.py) | `gelu_mlp`, `swiglu_mlp`, `liger_swiglu_mlp`; dense projections with activation or gating |
-| [moe.py](moe.py) | `build_expert_parallel_moe`, `build_scattermoe`, `build_sonicmoe`, `build_deep_ep_deepgemm_moe`, `build_flash_comm_moe`; routing, expert computation and combine |
+| [dense.py](dense.py) | `gelu_mlp`, `swiglu_mlp`, `liger_swiglu_mlp` and `flashinfer_{fp8,nvfp4}_{gelu,swiglu}_mlp`; dense projections with activation or gating |
+| [moe.py](moe.py) | `build_expert_parallel_moe`, `build_scattermoe`, `build_sonicmoe`, `build_deep_ep_deepgemm_moe`, `build_flash_comm_moe`, `flashinfer_fp8_moe`, `flashinfer_nvfp4_moe`; routing, expert computation and combine |
 | [__init__.py](__init__.py) | Dense and MoE factory exports |
 
 Dense backend comparisons require matching activation, gating, widths, bias and
@@ -15,6 +15,25 @@ parameters. MoE additionally requires matching top-k routing, expert definitions
 and global expert identities. The routing family applies softmax to selected
 top-k logits and sums weighted expert outputs; it does not add an auxiliary
 loss or drop tokens.
+
+`use_components(mlp="flashinfer_fp8_gelu")` selects an inference-only variant;
+`flashinfer_fp8_swiglu`, `flashinfer_nvfp4_gelu` and `flashinfer_nvfp4_swiglu` use
+the same selection path. These preserve the matching reference's parameter
+schema and FP16/BF16 boundary dtypes. The component declares its projection
+requirement; the inference adapter binds the optional backend and owns derived
+weight resources. Internal quantization does not become a framework precision
+control. Exact dependency, device and width limits are in the registrations and
+[backend guide](../../../../../docs/component_backends.md#flashinfer-low-precision-projections).
+
+`flashinfer_fp8_moe` and `flashinfer_nvfp4_moe` select fused local SwiGLU expert
+computation for prefill/decode, with BF16 boundaries, no bias and aligned expert
+widths. The component computes the router and selected-top-k softmax; the prepared
+backend performs expert computation and combine. Defaults are eight experts and
+top-k two, configurable through a bound factory. Expert quantization is prepared
+once per leased model version; routing and activation preparation remain per-call.
+The [MoE backend guide](../../../../../docs/component_backends.md#flashinfer-low-precision-moe)
+records the supported subset and library-managed workspace. These implementations
+do not add training or EP inference support.
 
 Local grouped-compute implementations and EP implementations have different
 communication requirements. Consult their registrations before comparing them.

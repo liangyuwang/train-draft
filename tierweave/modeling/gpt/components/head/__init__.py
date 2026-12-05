@@ -6,6 +6,6 @@ Family index:
 See the family's index for its output contract; loss and sampling are external.
 """
 
-from .linear import linear_head
+from .linear import linear_head, flashinfer_fp8_head, flashinfer_nvfp4_head
 
-__all__ = ("linear_head",)
+__all__ = ("linear_head", "flashinfer_fp8_head", "flashinfer_nvfp4_head")

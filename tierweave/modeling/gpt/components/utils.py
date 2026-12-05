@@ -8,18 +8,66 @@ Symbol index (private helpers, not registered components):
     _check_te_tensor         Local hidden/parameter and DualChunkSwap shape checks.
     _check_te_qkv            Projected QKV dtype/device and CP stream checks.
     _parameter_check_values  Current logical or certified physical weight views.
+    bind_component_kernels Call-scoped external component implementations.
+    _prepared_linear        Ordinary Linear slots with an adapted projection.
 
 Backend-specific computation stays in its component file. TE asynchronous
 completion belongs to training/adapters/transformer_engine.py.
 """
 from __future__ import annotations
 
-from typing import Any
+from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import lru_cache
+from typing import Any, Callable, Iterator, Mapping
 
 from ....core.communication import GroupSpec
 from ....core.parameter_execution import get_parameter_checks
 from ....communication.backends.torch_distributed import describe_group_backend
 from ..config import GPTConfig
+
+
+_component_kernels: ContextVar[Mapping[int, Callable[..., Any]] | None] = ContextVar(
+    "tierweave_component_kernels", default=None)
+
+
+@contextmanager
+def bind_component_kernels(kernels: Mapping[int, Callable[..., Any]]) -> Iterator[None]:
+    """Bind prepared math for this call; resource ownership stays with the caller."""
+    token = _component_kernels.set(kernels)
+    try:
+        yield
+    finally:
+        _component_kernels.reset(token)
+
+
+def _get_component_kernel(module: Any) -> Callable[..., Any]:
+    kernels = _component_kernels.get()
+    kernel = None if kernels is None else kernels.get(id(module))
+    if kernel is None:
+        raise RuntimeError("This component requires a prepared adapter kernel binding")
+    return kernel
+
+
+@lru_cache(maxsize=1)
+def _prepared_linear_type():
+    """Load one module type lazily; this cache retains no models or tensors."""
+    import torch
+    from torch import nn
+
+    class Projection(nn.Linear):
+        def forward(self, hidden):
+            if self.training or torch.is_grad_enabled() or torch.is_autocast_enabled(hidden.device.type):
+                raise RuntimeError("Prepared projections require eval, disabled gradients and explicit precision")
+            return _get_component_kernel(self)(hidden, self.weight, self.bias)
+
+    return Projection
+
+
+def _prepared_linear(in_features: int, out_features: int, *, bias: bool, backend: str) -> Any:
+    module = _prepared_linear_type()(in_features, out_features, bias=bias)
+    module.projection_backend = backend
+    return module
 
 
 def _parameter_check_values(module: Any) -> tuple[Any, ...]:

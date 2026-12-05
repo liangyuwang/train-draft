@@ -5,7 +5,7 @@ down(activation(gate(x)) * up(x)). Activation, gating, widths and bias are
 configuration choices; compare backends only with matching choices and weights.
 Existing factories select ungated GELU or gated SiLU (SwiGLU).
 
-Implementation index (slot: mlp; all support training/prefill/decode):
+Implementation index (slot: mlp):
     gelu -> gelu_mlp
         PyTorch up -> GELU -> down; CPU/CUDA.
     swiglu -> swiglu_mlp
@@ -13,6 +13,10 @@ Implementation index (slot: mlp; all support training/prefill/decode):
     liger_swiglu -> liger_swiglu_mlp
         Liger/Triton SiLU-and-multiply kernel; local CUDA tensors;
         surrounding GEMMs remain separate; first-order, one backward per forward.
+    flashinfer_fp8_gelu / flashinfer_fp8_swiglu
+    flashinfer_nvfp4_gelu / flashinfer_nvfp4_swiglu
+        Prepared low-precision projections; prefill/decode only. External
+        activation/weight/output remain FP16 or BF16; adapters bind the kernels.
 
 These implementations perform no communication. Whole MoE implementations use
 the same mlp slot but live in moe.py. Liger input validation is in ../utils.py;
@@ -23,6 +27,7 @@ parameters; a containing MoE may explicitly replace that physical arrangement.
 from __future__ import annotations
 
 from collections import OrderedDict
+from functools import partial
 from typing import Any
 
 from ...config import GPTConfig
@@ -30,7 +35,7 @@ from .....core.parameter_layout import declare_parameter_layout
 from .....core.module_effects import declare_forward_rng
 from ..precision_recipes import _matching_contracts
 from ..registry import register_component
-from ..utils import _parameter_check_values, _validate_liger_tensors
+from ..utils import _parameter_check_values, _prepared_linear, _validate_liger_tensors
 
 
 @register_component("mlp", "gelu", backend="torch", dependencies=("torch",),
@@ -116,4 +121,88 @@ def liger_swiglu_mlp(config: GPTConfig) -> Any:
     return declare_parameter_layout(LigerSwiGLU(), "ffn.swiglu.direct.v1")
 
 
-__all__ = ("gelu_mlp", "swiglu_mlp", "liger_swiglu_mlp")
+def _flashinfer_mlp(config: GPTConfig, backend: str, *, gated: bool) -> Any:
+    """Keep ordinary parameter slots and module hooks around prepared projections."""
+    from torch import nn
+    from torch.nn import functional as F
+
+    linear = partial(_prepared_linear, bias=config.bias, backend=backend)
+
+    if gated:
+        class SwiGLU(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.gate = linear(config.hidden_size, config.intermediate_size)
+                self.up = linear(config.hidden_size, config.intermediate_size)
+                self.down = linear(config.intermediate_size, config.hidden_size)
+
+            def forward(self, hidden):
+                return self.down(F.silu(self.gate(hidden)) * self.up(hidden))
+
+        module, layout = SwiGLU(), "ffn.swiglu.direct.v1"
+    else:
+        module = nn.Sequential(OrderedDict((
+            ("up", linear(config.hidden_size, config.intermediate_size)),
+            ("activation", nn.GELU()),
+            ("down", linear(config.intermediate_size, config.hidden_size)),
+        )))
+        layout = "ffn.gelu.direct.v1"
+    return declare_parameter_layout(module, layout)
+
+
+@register_component(
+    "mlp", "flashinfer_fp8_gelu", backend="flashinfer", dependencies=("torch", "flashinfer-python>=0.7.6,<0.7.7"),
+    modes=("prefill", "decode"), devices=("cuda",), dtypes=("float16", "bfloat16"),
+    contracts=_matching_contracts("tierweave.ffn.flashinfer_fp8_gelu", modes=("prefill", "decode"),
+                                  dtypes=("float16", "bfloat16"), forward_guarantees={}, backward_guarantees={}),
+    parameter_schema="gelu.up_down.v1", parameter_layout_kind="direct", parameter_layout_recipe="ffn.gelu.direct.v1",
+    constraints=("Requires prepared projection kernels; external weights remain FP16/BF16.",
+                 "NVIDIA GPU; projection alignment padding belongs to the backend."),
+)
+def flashinfer_fp8_gelu_mlp(config: GPTConfig) -> Any:
+    return _flashinfer_mlp(config, "flashinfer_fp8", gated=False)
+
+
+@register_component(
+    "mlp", "flashinfer_fp8_swiglu", backend="flashinfer", dependencies=("torch", "flashinfer-python>=0.7.6,<0.7.7"),
+    modes=("prefill", "decode"), devices=("cuda",), dtypes=("float16", "bfloat16"),
+    contracts=_matching_contracts("tierweave.ffn.flashinfer_fp8_swiglu", modes=("prefill", "decode"),
+                                  dtypes=("float16", "bfloat16"), forward_guarantees={}, backward_guarantees={}),
+    parameter_schema="swiglu.gate_up_down.v1", parameter_layout_kind="direct",
+    parameter_layout_recipe="ffn.swiglu.direct.v1",
+    constraints=("Requires prepared projection kernels; external weights remain FP16/BF16.",
+                 "NVIDIA GPU; projection alignment padding belongs to the backend."),
+)
+def flashinfer_fp8_swiglu_mlp(config: GPTConfig) -> Any:
+    return _flashinfer_mlp(config, "flashinfer_fp8", gated=True)
+
+
+@register_component(
+    "mlp", "flashinfer_nvfp4_gelu", backend="flashinfer", dependencies=("torch", "flashinfer-python>=0.7.6,<0.7.7"),
+    modes=("prefill", "decode"), devices=("cuda",), dtypes=("float16", "bfloat16"),
+    contracts=_matching_contracts("tierweave.ffn.flashinfer_nvfp4_gelu", modes=("prefill", "decode"),
+                                  dtypes=("float16", "bfloat16"), forward_guarantees={}, backward_guarantees={}),
+    parameter_schema="gelu.up_down.v1", parameter_layout_kind="direct", parameter_layout_recipe="ffn.gelu.direct.v1",
+    constraints=("Requires prepared projection kernels; external weights remain FP16/BF16.",
+                 "NVIDIA GPU; projection alignment padding belongs to the backend."),
+)
+def flashinfer_nvfp4_gelu_mlp(config: GPTConfig) -> Any:
+    return _flashinfer_mlp(config, "flashinfer_nvfp4", gated=False)
+
+
+@register_component(
+    "mlp", "flashinfer_nvfp4_swiglu", backend="flashinfer", dependencies=("torch", "flashinfer-python>=0.7.6,<0.7.7"),
+    modes=("prefill", "decode"), devices=("cuda",), dtypes=("float16", "bfloat16"),
+    contracts=_matching_contracts("tierweave.ffn.flashinfer_nvfp4_swiglu", modes=("prefill", "decode"),
+                                  dtypes=("float16", "bfloat16"), forward_guarantees={}, backward_guarantees={}),
+    parameter_schema="swiglu.gate_up_down.v1", parameter_layout_kind="direct",
+    parameter_layout_recipe="ffn.swiglu.direct.v1",
+    constraints=("Requires prepared projection kernels; external weights remain FP16/BF16.",
+                 "NVIDIA GPU; projection alignment padding belongs to the backend."),
+)
+def flashinfer_nvfp4_swiglu_mlp(config: GPTConfig) -> Any:
+    return _flashinfer_mlp(config, "flashinfer_nvfp4", gated=True)
+
+
+__all__ = ("gelu_mlp", "swiglu_mlp", "liger_swiglu_mlp", "flashinfer_fp8_gelu_mlp", "flashinfer_fp8_swiglu_mlp",
+           "flashinfer_nvfp4_gelu_mlp", "flashinfer_nvfp4_swiglu_mlp")
