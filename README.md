@@ -9,7 +9,8 @@ optimizer sharding, CPU/GPU state placement, recompute/retain, ordinary and
 virtual pipeline schedules, and declared fused compute/communication backends.
 The reference GPT organizes attention, FFN, RMSNorm, embeddings and output heads
 by mathematical family. Initial inference supports paged KV state, chunked
-prefill, incremental decode and in-process concurrent serving. RL is not implemented.
+prefill, incremental decode and in-process concurrent serving with retained
+multi-turn sessions. RL is not implemented.
 
 ## Read by task
 

@@ -1,7 +1,7 @@
 # Inference and explicit cache state
 
-The first stage implements cached GPT execution and in-process concurrent
-serving. It reuses model computation, `WeightStore`, `PinnedPool`, `TorchBackend`
+Cached GPT execution and in-process concurrent serving support retained sessions
+for multi-turn agent inference. They reuse model computation, `WeightStore`, `PinnedPool`, `TorchBackend`
 and `Executor`. Training and inference remain independent sibling consumers.
 
 ## Ownership
@@ -80,7 +80,7 @@ requests. Each round gives decode an opportunity before another prefill chunk;
 prefill groups have matching query lengths. `max_pending` bounds waiting requests,
 `max_batch_size` bounds admitted requests, and `token_budget` bounds each model
 call. Admission reserves worst-case pages for
-`prompt_length + max_new_tokens - 1`, preventing mutually blocked requests when
+`committed_history + appended_input_length + max_new_tokens - 1`, preventing mutually blocked requests when
 the pool fills. This conservative policy sacrifices utilization for predictable
 completion; it does not evict another request.
 
@@ -99,6 +99,63 @@ If runtime drain itself fails, resources remain retained because completion
 cannot be assumed; there is no force-free path that could recycle in-flight pages.
 Serving exclusively borrows its engine/cache until closed; `own_engine=True`
 also closes the engine. HTTP is deferred.
+
+## Retained sessions for agent turns
+
+Generation jobs and retained cache sequences have separate lifetimes. Without a
+`session_id`, a job releases its sequence when it finishes. With a session, a
+successful job releases its execution slot but retains KV for the next turn:
+
+```python
+with InferenceEngine(gpt_adapter(model), num_pages=64, page_size=16) as engine:
+    with InferenceServing(engine, prefill_chunk_size=16) as service:
+        session = service.create_session()
+        first = service.generate([1, 2, 3], SamplingParams(max_new_tokens=8),
+                                 session_id=session)
+
+        # The application executes a tool and encodes its result while this
+        # session is idle. Other requests can run during that wait.
+        tool_result_tokens = [4, 5]
+        second = service.generate(tool_result_tokens, SamplingParams(max_new_tokens=8),
+                                  session_id=session)
+        service.release_session(session)
+```
+
+`submit`, `generate` and `generate_async` accept `session_id`. Supply only the
+new token suffix, including application-owned role/tool delimiters; do not resend
+the previous prompt or generated tokens. The application owns exact tokenization,
+dialogue formatting and tool execution. `GenerationResult.prompt_tokens` records
+only the tokens supplied for this job, and `token_ids` records its new output.
+Each job retains its own sampling parameters and seed. A session is bound to one
+complete model version, independent of its jobs' request IDs.
+
+The final sampled token, including a stop token, normally has not entered KV.
+Serving saves that token and prepends it to the next turn's actual prefill input,
+followed by the new suffix. Committed history is not replayed. Empty input can
+continue a successful session by processing its pending token; the first turn
+must have nonempty input. Session metadata keeps the committed length, page
+budget and pending token, not a duplicate of the entire transcript or any logits.
+
+One session permits at most one queued or active job. Idle sessions consume no
+batch slot but retain their actual pages; only active jobs reserve additional
+worst-case capacity. `max_sessions` bounds live session metadata (default 128),
+including empty sessions. Length/capacity validation includes existing history
+and the pending token. Scheduling can pass a blocked queue head to run a fitting
+continuation. If retained caches alone prevent admission and no active job can
+free budget, the blocked job fails with `MemoryError` while its previous session
+history remains intact. Release a session and resubmit to reclaim capacity;
+there is no eviction, offload, prefix lookup or branch sharing yet.
+
+Cancelling a queued turn preserves its previous session history. Cancelling an
+admitted turn closes that session after the current engine call completes;
+partially appended turns are not rolled back to their starting history.
+`release_session` cancels a live job and waits for safe cache release on the
+serving worker. Its optional timeout stops waiting, not the release request.
+Unknown or already released session IDs raise `KeyError`. A cancelled asyncio
+wait can finish before worker cleanup; explicit release/service close provides
+the completion boundary. Service close also releases idle sessions, including
+when the engine is borrowed. If completion cannot be confirmed, resources stay
+retained and cleanup reports the failure.
 
 ## Explicit state and bounded storage
 
@@ -177,23 +234,18 @@ and computation; runtime/backends provide storage, movement and completion.
 SGLang's [programming model and RadixAttention paper](https://arxiv.org/html/2312.07104v2)
 are references for generation/append/branch composition and prefix reuse. The
 useful distinction for TierWeave is that completing a generation job need not
-end the lifetime of reusable sequence state. The direct engine already permits
-repeated prefill/decode on a live sequence, but serving currently releases it
-after one generation job. Concurrent serving therefore does not yet provide
-tool-wait/resume, automatic prefix reuse or shared branches.
+end the lifetime of reusable sequence state. The implemented
+[retained-session lifecycle](#retained-sessions-for-agent-turns) now supports
+tool-wait/resume through the same serving worker. Automatic prefix reuse and
+shared branches remain future work.
 
 Future work should proceed in this order, without introducing placeholder APIs:
 
-1. Separate generation-job completion from retained sequence lifetime. Track the
-   exact committed token prefix, append tool-result tokens, and resume under the
-   same complete model version. Retaining or reconstructing history must have
-   explicit capacity and cancellation rules. Generated tokens not yet submitted
-   to the model are not already cached tokens.
-2. Add prefix indexing and shared branch references with copy-on-write for changed
+1. Add prefix indexing and shared branch references with copy-on-write for changed
    tails. Reuse requires identical token, position, mask, schema and weight-version
    semantics. Releasing a request drops its reference; physical reclamation also
    requires completion of submitted work and absence of other live references.
-3. Add eviction, offload and reload, followed by more efficient packed batching,
+2. Add eviction, offload and reload, followed by more efficient packed batching,
    device sampling and overlap. Keep logical policies in inference and native
    device operations in backends. HTTP can wrap the same in-process lifecycle.
 
@@ -201,9 +253,11 @@ The [SGLang session-cache contract](https://docs.sglang.io/docs/advanced_feature
 is a useful reference, not an automatic conversation manager: callers still
 supply the complete intended prompt. Session references are soft eviction
 protection, and closing a session removes references rather than immediately
-freeing every associated page. TierWeave should likewise distinguish retained
-reuse preferences from references protecting in-flight computation; a tool wait
-must not imply unlimited pinned GPU capacity.
+freeing every associated page. TierWeave's current sessions retain their pages
+until explicit release and use a fixed pool with admission errors under pressure.
+A future eviction policy should distinguish retained reuse preferences from
+references protecting in-flight computation; a tool wait must not imply
+unlimited pinned GPU capacity.
 
 [HiCache](https://docs.sglang.io/docs/advanced_features/hicache_design) provides a
 reference for GPU/host/external-storage caching and prefetch/writeback policies.
