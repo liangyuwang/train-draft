@@ -1,5 +1,35 @@
 # Validation boundaries
 
+## Physical quantized weights and independent inference precision (2026-12-05)
+
+The complete suite ran **1,884 tests with 28 skips and no failures** in
+85.560 seconds on Python 3.11.10/PyTorch 2.5.1, macOS ARM64 CPU. A final rerun
+of the six prequantized-MoE tests passed with no skips in 0.909 seconds, including
+invalid global-scale and mutation checks. Existing training, checkpoint and
+distributed regressions passed.
+
+The four new test modules cover lossless raw FP8/integer weight storage,
+publication, leases, staging and restore; per-parameter loading with distinct
+output, buffer and KV dtypes; and prequantized attention projections, FFNs,
+heads and local MoE. Real engine tests compare full, chunked-prefill and
+one-token decode results against floating reference computations using loaded
+weights. Custom block/model tests pass FP8 activations with explicit scales
+without re-encoding them. Invalid physical types, missing scales and conflicting
+component declarations fail before execution.
+
+CPU substitutes verify actual FP8 conversion/math, NVFP4 packed-data and scale
+layout forwarding, global dequantization scale direction, version guards,
+weak source references and derived-storage accounting. NVFP4 substitutes do not
+validate native E2M1 quantization numerically. Optional native projection checks
+cover one-token/48-token inputs and ragged output widths; this environment has
+no CUDA. Native prequantized projection/MoE accuracy, model quality, NVIDIA GPU speed
+and memory use remain unmeasured. KV storage remains ordinary floating point;
+no quantized KV, online weight synchronization or distributed inference MoE was
+added.
+
+Static validation checked 428 Python files and 197 project modules; 905 relative
+Markdown links, 108 Markdown anchors and `git diff --check` passed.
+
 ## Internal FP8/NVFP4 inference components (2026-12-05)
 
 Attention QKV/output projections, dense GELU/SwiGLU FFNs and vocabulary heads

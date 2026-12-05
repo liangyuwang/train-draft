@@ -17,6 +17,9 @@ Implementation index (slot: attention; names are registry selections):
     flashinfer_fp8 / flashinfer_nvfp4 -> flashinfer_fp8_attention / flashinfer_nvfp4_attention
         Adapted low-precision QKV/output projections; FP16/BF16 boundaries;
         prefill/decode; SDPA or explicitly selected FlashInfer attention core.
+    flashinfer_fp8_quantized / flashinfer_nvfp4_quantized
+        Prequantized QKV/output payload and scale parameters; floating activation
+        boundaries; SDPA or FlashInfer core; input/output dtype chosen separately.
     flash_attn -> flash_attention
         FlashAttention-2; local CUDA kernel; training/prefill; no CP.
     context_parallel -> build_context_parallel_attention
@@ -47,8 +50,10 @@ implementations keep complete parameters. Callers partition CP/SP inputs;
 local FA wrappers do not provide CP. SDPA/eager and FlashInfer accept explicit
 historical KV; the other wrappers remain full-sequence. Dependencies load only at construction;
 exact versions, dtypes and shape limits are in each register_component record.
-Every factory declares QKV/projection weights and optional biases as direct
-contiguous parameters; the TE attention core must remain parameter-free.
+Factories declare QKV/projection weights, optional biases and quantized scale
+slots as direct contiguous parameters; the TE core remains parameter-free.
+SDPA/eager read floating KV storage into query dtype. FlashInfer's adapter checks
+its stricter query/cache dtype requirement; quantized projections do not imply FP8 KV.
 """
 from __future__ import annotations
 
@@ -68,7 +73,7 @@ from ..precision_recipes import _channel, _matching_contracts
 from ..registry import register_component
 from ..utils import (
     _check_te_precision, _check_te_qkv, _check_te_tensor, _load_transformer_engine, _validate_process_group,
-    _parameter_check_values, _prepared_linear,
+    _parameter_check_values, _prepared_linear, _quantized_contracts, _quantized_linear,
 )
 
 
@@ -85,8 +90,8 @@ def _check_cache_call(module: Any, hidden: Any, positions: Any, cache: Attention
             or hidden.shape[-1] != config.hidden_size
             or cache.spec.num_heads != config.num_heads
             or cache.spec.head_dim != config.hidden_size // config.num_heads
-            or hidden.dtype != cache.dtype or hidden.device != cache.device):
-        raise ValueError("Attention input and state geometry, dtype and device must match")
+            or hidden.device != cache.device):
+        raise ValueError("Attention input and state geometry and device must match")
     if (not isinstance(positions, torch.Tensor) or positions.shape != state_positions.shape
             or positions.dtype != state_positions.dtype or positions.device != state_positions.device
             or positions is not state_positions and not torch.equal(positions, state_positions)):
@@ -123,7 +128,7 @@ def _attention(config: GPTConfig, *, sdpa: bool, linear_factory: Callable[..., A
             if cache is not None:
                 cache.append(k.transpose(1, 2), v.transpose(1, 2))
                 keys, values, valid = cache.read()
-                k, v = keys.transpose(1, 2), values.transpose(1, 2)
+                k, v = keys.transpose(1, 2).to(q.dtype), values.transpose(1, 2).to(q.dtype)
                 key_positions = torch.arange(keys.shape[1], device=hidden.device)
                 allowed = valid[:, None, None, :] & (key_positions[None, None, None, :] <= positions[:, None, :, None])
                 if sdpa:
@@ -239,6 +244,53 @@ def _low_precision_attention(config: GPTConfig, implementation: str, attention_b
         return _flashinfer_attention(config, linear_factory=linear)
     return declare_parameter_layout(_attention(config, sdpa=True, linear_factory=linear),
                                     "attention.qkv_projection.direct.v1")
+
+
+def _quantized_attention(config, implementation, attention_backend, output_dtype, input_dtype):
+    input_dtype = output_dtype if input_dtype is None else input_dtype
+    if input_dtype not in ("float16", "bfloat16"):
+        raise ValueError("Prequantized Attention currently requires floating activation inputs")
+    if attention_backend not in ("sdpa", "flashinfer"):
+        raise ValueError("Low-precision attention_backend must be sdpa or flashinfer")
+    # The first projection consumes the module input; the output projection
+    # consumes the floating attention-core result. Do not conflate the ports.
+    def linear(inputs, outputs, *, bias):
+        return _quantized_linear(inputs, outputs, bias=bias, backend=implementation, output_dtype=output_dtype,
+                                 input_dtype=input_dtype if outputs == 3 * config.hidden_size else output_dtype)
+
+    module = (_flashinfer_attention(config, linear_factory=linear) if attention_backend == "flashinfer"
+              else _attention(config, sdpa=True, linear_factory=linear))
+    module.component_input_dtype, module.component_output_dtype = input_dtype, output_dtype
+    module.component_weight_dtype = "float8_e4m3fn" if implementation == "flashinfer_fp8" else "uint8"
+    return declare_parameter_layout(module, f"attention.{implementation}.quantized.direct.v1")
+
+
+@register_component(
+    "attention", "flashinfer_fp8_quantized", modes=("prefill", "decode"), backend="flashinfer",
+    dependencies=("torch", "flashinfer-python>=0.7.6,<0.7.7"), devices=("cuda",), dtypes=("float16", "bfloat16"),
+    contracts=_quantized_contracts("tierweave.attention.flashinfer_fp8_quantized", "flashinfer_fp8", encoded_inputs=False),
+    parameter_schema="attention.fp8_qkv_projection_weight_scale.v1", parameter_layout_kind="direct",
+    parameter_layout_recipe="attention.flashinfer_fp8.quantized.direct.v1",
+    constraints=("NVIDIA GPU; prequantized FP8 projections; hidden width aligned to 128; floating activations and KV.",
+                 "attention_backend selects sdpa or adapted flashinfer; this does not quantize attention-core arithmetic."),
+)
+def flashinfer_fp8_quantized_attention(config: GPTConfig, *, attention_backend: str = "sdpa",
+                                       output_dtype: str = "bfloat16", input_dtype: str | None = None) -> Any:
+    return _quantized_attention(config, "flashinfer_fp8", attention_backend, output_dtype, input_dtype)
+
+
+@register_component(
+    "attention", "flashinfer_nvfp4_quantized", modes=("prefill", "decode"), backend="flashinfer",
+    dependencies=("torch", "flashinfer-python>=0.7.6,<0.7.7"), devices=("cuda",), dtypes=("float16", "bfloat16"),
+    contracts=_quantized_contracts("tierweave.attention.flashinfer_nvfp4_quantized", "flashinfer_nvfp4", encoded_inputs=False),
+    parameter_schema="attention.nvfp4_qkv_projection_weight_scales.v1", parameter_layout_kind="direct",
+    parameter_layout_recipe="attention.flashinfer_nvfp4.quantized.direct.v1",
+    constraints=("NVIDIA GPU; prequantized NVFP4 projections; hidden width aligned to 128; floating activations and KV.",
+                 "Linear group-16 scales and FP32 global dequant scales; no quantized KV or attention-core arithmetic."),
+)
+def flashinfer_nvfp4_quantized_attention(config: GPTConfig, *, attention_backend: str = "sdpa",
+                                         output_dtype: str = "bfloat16", input_dtype: str | None = None) -> Any:
+    return _quantized_attention(config, "flashinfer_nvfp4", attention_backend, output_dtype, input_dtype)
 
 
 @register_component(
@@ -1036,5 +1088,6 @@ def build_transformer_engine_attention(
 
 __all__ = ("sdpa_attention", "eager_attention", "flash_attention", "flash_attention4", "flashinfer_attention",
            "flashinfer_fp8_attention", "flashinfer_nvfp4_attention",
+           "flashinfer_fp8_quantized_attention", "flashinfer_nvfp4_quantized_attention",
            "build_context_parallel_attention", "build_transformer_engine_attention", "build_tensor_parallel_attention",
            "build_torch_tensor_parallel_attention")

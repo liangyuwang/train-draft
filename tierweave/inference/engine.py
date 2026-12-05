@@ -48,7 +48,7 @@ class InferenceEngine:
             raise ValueError("WeightStore and inference execution devices must match")
         self.adapter, self.limits = adapter, adapter.limits
         # Device interpretation is prepared once by the runtime backend.
-        self.device, self.dtype = operations.device, adapter.dtype
+        self.device = operations.device
         self._owns_weights = weights is None
         self.weights = weights
         self._keys = adapter.parameter_keys
@@ -75,7 +75,7 @@ class InferenceEngine:
             probe = self.weights.acquire_weights(self._keys, model_version)
             self.weights.release_weights(probe)
             self.cache = PagedKVCache(adapter.cache_specs, num_pages=num_pages, page_size=page_size,
-                                     max_seq_len=self.limits.max_seq_len, dtype=self.dtype,
+                                     max_seq_len=self.limits.max_seq_len, dtype=adapter.cache_dtype,
                                      device=self.device, model_version=model_version,
                                      backends=adapter.cache_backends)
             record = operations.record_external_event
@@ -94,11 +94,12 @@ class InferenceEngine:
             raise
 
     def _validate_weights(self) -> None:
-        dtype_name = str(self.dtype).removeprefix("torch.")
         for name, key in self.adapter.parameter_names.items():
             entry = self.weights.entries.get(key)
+            dtype_name = str(self.adapter.parameter_dtypes[name]).removeprefix("torch.")
             if (entry is None or tuple(entry.backing.shape) != tuple(self.adapter.parameters[name].shape)
-                    or entry.spec.dtype != dtype_name):
+                    or entry.spec.dtype != dtype_name
+                    or entry.backing.dtype != self.adapter.parameter_dtypes[name]):
                 raise ValueError(f"Incompatible compute weight for {name!r}")
 
     @property

@@ -34,10 +34,24 @@ def _load_moe_api(implementation: str):
                           "and their compatible PyTorch/CUDA installation") from error
 
 
+def _load_nvfp4_layout():
+    """Public, lossless checkpoint-to-kernel row/scale layout conversion."""
+    try:
+        from flashinfer.fused_moe import reorder_rows_for_gated_act_gemm
+        from flashinfer import shuffle_matrix_a, shuffle_matrix_sf_a
+
+        return reorder_rows_for_gated_act_gemm, shuffle_matrix_a, shuffle_matrix_sf_a
+    except (ImportError, OSError) as error:
+        raise ImportError("Prequantized NVFP4 MoE requires FlashInfer's public weight layout helpers") from error
+
+
 class FlashInferMoEBackend:
     """Local BF16-boundary SwiGLU experts with internal FP8 or NVFP4 compute.
 
-    ``expert_weights`` contains each expert's gate, up, down matrices in order.
+    ``expert_weights`` contains each expert's gate, up, down matrices in order,
+    or the declared prequantized group slots when ``quantized=True``. FP8 groups
+    borrow their native view only for the current call; NVFP4 groups retain only
+    a lossless layout conversion and copied global scales, never the sources.
     The adapter pins the model version; identity and observable tensor-version
     checks reject changes to those sources. Prepared storage is bounded by the
     expert geometry. ``nbytes`` counts unique prepared allocations, not native
@@ -46,7 +60,7 @@ class FlashInferMoEBackend:
     """
 
     def __init__(self, implementation: str, hidden_size: int, intermediate_size: int,
-                 num_experts: int, top_k: int, dtype: Any, device_operations: Any) -> None:
+                 num_experts: int, top_k: int, dtype: Any, device_operations: Any, *, quantized: bool = False) -> None:
         import torch
 
         if implementation not in ("flashinfer_fp8_moe", "flashinfer_nvfp4_moe"):
@@ -57,16 +71,35 @@ class FlashInferMoEBackend:
         if type(num_experts) is not int or num_experts < 1 or type(top_k) is not int or not 1 <= top_k <= num_experts:
             raise ValueError("Low-precision MoE requires positive num_experts and 1 <= top_k <= num_experts")
         if dtype != torch.bfloat16:
-            raise ValueError("Low-precision MoE requires BF16 input, expert weights and output")
+            raise ValueError("Low-precision MoE requires BF16 input and output")
+        if type(quantized) is not bool:
+            raise TypeError("quantized must be a bool")
         self.device, self.dtype = device_operations.device, dtype
         _check_device(torch, self.device)
         self._prepare, self._quant, self._kernel, self._recipe = _load_moe_api(implementation)
         self._check_recipe()
         self.implementation = implementation
+        self.quantized = quantized
         self.hidden_size, self.intermediate_size = hidden_size, intermediate_size
         self.num_experts, self.top_k = num_experts, top_k
         self._shapes = ((intermediate_size, hidden_size), (intermediate_size, hidden_size),
                         (hidden_size, intermediate_size)) * num_experts
+        self._dtypes = (dtype,) * len(self._shapes)
+        self._repack = None
+        if quantized:
+            fp8 = implementation == "flashinfer_fp8_moe"
+            self._shapes = ((num_experts, 2 * intermediate_size, hidden_size if fp8 else hidden_size // 2),
+                            (num_experts, hidden_size, intermediate_size if fp8 else intermediate_size // 2),
+                            (num_experts, 2 * intermediate_size // 128, hidden_size // 128) if fp8 else
+                            (num_experts, 2 * intermediate_size, hidden_size // 16),
+                            (num_experts, hidden_size // 128, intermediate_size // 128) if fp8 else
+                            (num_experts, hidden_size, intermediate_size // 16))
+            self._dtypes = ((torch.float8_e4m3fn,) * 2 + (torch.float32,) * 2 if fp8 else
+                            (torch.uint8,) * 2 + (torch.float8_e4m3fn,) * 2)
+            if not fp8:
+                self._shapes += ((num_experts, 2), (num_experts,))
+                self._dtypes += (torch.float32,) * 2
+                self._repack = _load_nvfp4_layout()
         self._sources = None
         self._prepared = None
         self._nbytes = 0
@@ -86,15 +119,21 @@ class FlashInferMoEBackend:
     def _prepare_weights(self, expert_weights) -> None:
         import torch
 
-        # Canonical FlashInfer order is [up, gate], not our logical [gate, up].
-        w1 = torch.stack(tuple(torch.cat((expert_weights[index + 1], expert_weights[index]), dim=0)
-                               for index in range(0, len(expert_weights), 3)))
-        w2 = torch.stack(expert_weights[2::3])
-        options = {} if self.implementation == "flashinfer_fp8_moe" else {"permute_cache": {}}
-        prepared = self._prepare.prepare_weights(
-            w1, w2, quant=self._quant, num_local_experts=self.num_experts,
-            hidden_size=self.hidden_size, intermediate_size=self.intermediate_size,
-            device=self.device, **options)
+        if self.quantized:
+            # Preparation-only checks may read the scale values. Warm calls use
+            # the guarded identities/versions, never re-scan scales or routing.
+            for scale in expert_weights[2:]:
+                values = scale.float()
+                if not bool(torch.isfinite(values).all()) or not bool((values >= 0).all()):
+                    raise ValueError("Prequantized MoE scales must be finite and nonnegative")
+            if self.implementation == "flashinfer_fp8_moe":
+                self._sources = tuple((ref(weight), _tensor_version(weight)) for weight in expert_weights)
+                return  # Native canonical FP8 tensors remain owned by this call's lease.
+            if any(not bool((scale > 0).all()) for scale in expert_weights[4:]):
+                raise ValueError("NVFP4 global dequant scales must be positive")
+            prepared = self._repack_nvfp4(expert_weights)
+        else:
+            prepared = self._quantize_weights(expert_weights)
         # Scales may share storage (NVFP4's expert scalars do). Enumerate only
         # during preparation; warm nbytes and execution do not inspect packs.
         allocations = {value.untyped_storage().data_ptr(): value.untyped_storage().nbytes()
@@ -102,6 +141,39 @@ class FlashInferMoEBackend:
         self._nbytes = sum(allocations.values())
         self._prepared = prepared
         self._sources = tuple((ref(weight), _tensor_version(weight)) for weight in expert_weights)
+
+    def _quantize_weights(self, expert_weights):
+        import torch
+
+        # Canonical FlashInfer order is [up, gate], not our logical [gate, up].
+        w1 = torch.stack(tuple(torch.cat((expert_weights[index + 1], expert_weights[index]), dim=0)
+                               for index in range(0, len(expert_weights), 3)))
+        w2 = torch.stack(expert_weights[2::3])
+        options = {} if self.implementation == "flashinfer_fp8_moe" else {"permute_cache": {}}
+        return self._prepare.prepare_weights(
+            w1, w2, quant=self._quant, num_local_experts=self.num_experts,
+            hidden_size=self.hidden_size, intermediate_size=self.intermediate_size,
+            device=self.device, **options)
+
+    def _repack_nvfp4(self, expert_weights):
+        import torch
+
+        w13, w2, s13, s2, g13, g2 = expert_weights
+        reorder, shuffle, shuffle_scale = self._repack
+        # The public scale helper includes the native 128x4 interleave. Do not
+        # interleave again or quantize already encoded checkpoint values.
+        first = torch.stack([shuffle(reorder(weight), 128) for weight in w13])
+        second = torch.stack([shuffle(weight, 128) for weight in w2])
+        first_scale = torch.stack([shuffle_scale(reorder(scale.view(torch.uint8)), 128)
+                                   for scale in s13]).reshape(s13.shape).view(torch.float8_e4m3fn)
+        second_scale = torch.stack([shuffle_scale(scale.view(torch.uint8), 128)
+                                    for scale in s2]).reshape(s2.shape).view(torch.float8_e4m3fn)
+        return {"gemm1_weights": first, "gemm2_weights": second,
+                "gemm1_weights_scale": first_scale, "gemm2_weights_scale": second_scale,
+                "output1_scale_scalar": g13[:, 0].clone(memory_format=torch.contiguous_format),
+                "output1_scale_gate_scalar": g13[:, 1].clone(memory_format=torch.contiguous_format),
+                "output2_scale_scalar": g2.clone(),
+                "gemm1_alpha": torch.ones(self.num_experts, dtype=torch.float32, device=self.device)}
 
     def run(self, hidden_flat: Any, expert_ids: Any, gates: Any, expert_weights: tuple[Any, ...]) -> Any:
         import torch
@@ -112,11 +184,11 @@ class FlashInferMoEBackend:
             raise RuntimeError("Low-precision MoE requires disabled gradients and autocast")
         self._check_recipe()
         if type(expert_weights) is not tuple or len(expert_weights) != len(self._shapes):
-            raise ValueError("Expected each expert's gate, up and down weights in order")
+            raise ValueError("MoE physical weight fields differ from the prepared backend")
         if any(type(value) not in (torch.Tensor, torch.nn.Parameter) or value.layout != torch.strided
-               or value.device != self.device or value.dtype != self.dtype
-               for value in (hidden_flat, *expert_weights)):
-            raise ValueError("MoE inputs and weights must be plain strided BF16 tensors on the prepared device")
+               or value.device != self.device or value.dtype != expected
+               for value, expected in zip((hidden_flat, *expert_weights), (self.dtype, *self._dtypes))):
+            raise ValueError("MoE inputs and weights must match their declared strided dtype/device slots")
         if (hidden_flat.ndim != 2 or hidden_flat.shape[0] < 1 or hidden_flat.shape[1] != self.hidden_size
                 or any(tuple(weight.shape) != shape or not weight.is_contiguous()
                        for weight, shape in zip(expert_weights, self._shapes))):
@@ -133,8 +205,13 @@ class FlashInferMoEBackend:
                 for (source, version), weight in zip(self._sources, expert_weights)):
             raise RuntimeError("Prepared MoE weight changed; rebuild the inference adapter")
         with torch.inference_mode(False), torch.no_grad():
-            if self._prepared is None:
+            if self._sources is None:
                 self._prepare_weights(expert_weights)
+            prepared = self._prepared
+            if self.quantized and self.implementation == "flashinfer_fp8_moe":
+                w13, w2, s13, s2 = expert_weights
+                prepared = {"gemm1_weights": w13, "gemm2_weights": w2,
+                            "gemm1_weights_scale": s13, "gemm2_weights_scale": s2}
             quantized, scale = self._prepare.prepare_activations(hidden_flat.contiguous(), quant=self._quant)
             options = ({"use_shuffled_weight": False} if self.implementation == "flashinfer_fp8_moe"
                        else {"gemm1_bias": None, "gemm1_beta": None, "gemm1_clamp_limit": None,
@@ -145,11 +222,12 @@ class FlashInferMoEBackend:
                 num_experts=self.num_experts, top_k=self.top_k, n_group=None, topk_group=None,
                 intermediate_size=self.intermediate_size, local_expert_offset=0,
                 local_num_experts=self.num_experts, routed_scaling_factor=None, do_finalize=True,
-                **self._prepared, **options)
+                **prepared, **options)
             return result if self.implementation == "flashinfer_fp8_moe" else result[0]
 
     def close(self) -> None:
         self._prepared = self._sources = None
+        self._repack = None
         self._nbytes = 0
         self._closed = True
 

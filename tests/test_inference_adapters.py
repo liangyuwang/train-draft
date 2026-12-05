@@ -29,7 +29,9 @@ class InferenceAdapterTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "selected contract"):
             gpt_adapter(self.model)
         adapter = gpt_adapter(self.model, dtype=self.torch.float16)
-        self.assertEqual(adapter.dtype, self.torch.float16)
+        self.assertEqual(adapter.output_dtype, self.torch.float16)
+        self.assertEqual(adapter.cache_dtype, self.torch.float16)
+        self.assertEqual(set(adapter.parameter_dtypes.values()), {self.torch.float16})
 
     def test_cached_execution_rejects_changed_child_order_before_append(self):
         engine = self.engine()

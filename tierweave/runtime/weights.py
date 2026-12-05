@@ -14,6 +14,7 @@ from typing import Any, Iterable, Mapping
 
 from ..core import TaskContext
 from ..core.precision import DEFAULT_WEIGHT_DTYPE
+from ..core.weights import WEIGHT_STORAGE_DTYPES
 from ..core.cache import VersionedDict
 from ..core.parameter_layout import ParameterLayoutIndex
 from .memory import HostBatch, PinnedPool
@@ -24,6 +25,23 @@ from .parameter_layout import (
 from .profiling import profile_lock
 
 DEFAULT_MAX_PINNED_BYTES = 1 << 30
+_CONVERTIBLE_DTYPES = frozenset({"float16", "bfloat16", "float32"})
+
+
+def _validate_cpu_source(value: Any, spec: WeightSpec, shape: Any = None, *, exact: bool = False) -> None:
+    """Validate physical storage without interpreting encoded bytes or scales."""
+    import torch
+
+    if (not isinstance(value, torch.Tensor) or value.is_nested or value.layout != torch.strided
+            or value.is_quantized or value.device.type != "cpu" or value.numel() == 0):
+        raise ValueError("Weight sources must be nonempty dense strided CPU tensors")
+    if shape is not None and tuple(value.shape) != tuple(shape):
+        raise ValueError("Weight source shape differs from the registered physical tensor")
+    if exact or spec.dtype not in _CONVERTIBLE_DTYPES:
+        if str(value.dtype).removeprefix("torch.") != spec.dtype:
+            raise ValueError("Weight sources must match the registered dtype; raw storage is never quantized")
+    elif not value.is_floating_point():
+        raise ValueError("Floating compute weights require a floating CPU source")
 
 
 class Residency(str, Enum):
@@ -33,7 +51,11 @@ class Residency(str, Enum):
 
 @dataclass(frozen=True)
 class WeightSpec:
-    """Compute-weight identity and the global rank that supplies publications."""
+    """Physical compute-weight tensor and its publication source.
+
+    Encoded payloads and scales have separate ordinary tensor identities. Their
+    mathematical grouping and interpretation belong to the computation adapter.
+    """
 
     key: str
     owner_rank: int = 0
@@ -45,7 +67,7 @@ class WeightSpec:
             raise ValueError("A weight needs a nonempty string identity")
         if isinstance(self.owner_rank, bool) or not isinstance(self.owner_rank, int) or self.owner_rank < 0:
             raise ValueError("A weight owner must be a nonnegative global rank")
-        if self.dtype not in {"float32", "float16", "bfloat16"}:
+        if self.dtype not in WEIGHT_STORAGE_DTYPES:
             raise ValueError("Unsupported weight dtype")
         if not isinstance(self.residency, Residency):
             raise TypeError("residency must be a Residency enum")
@@ -186,7 +208,9 @@ class HostPublication:
 class WeightStore:
     """One rank's CPU backing and optional resident device weight copies.
 
-    Registration allocates compute-dtype weights only. Publication is explicit:
+    Registration allocates declared physical storage. FP16/BF16/FP32 targets
+    permit floating conversion; raw FP8 and byte targets require exact source
+    dtypes and are copied without quantization. Publication is explicit:
     the source prepares the next backing version, replicas receive it, and each
     rank commits after D2H completion and old-reader retirement. A pending
     publication blocks new readers on sources and receiving replicas alike.
@@ -261,10 +285,7 @@ class WeightStore:
                 raise TypeError("spec must be a WeightSpec")
             if spec.key in self.entries:
                 raise ValueError(f"Duplicate weight identity: {spec.key}")
-            if not isinstance(initial, torch.Tensor) or initial.device.type != "cpu" or not initial.is_floating_point():
-                raise ValueError("Register floating CPU tensors before device execution starts")
-            if initial.numel() == 0:
-                raise ValueError("Empty weights are unsupported")
+            _validate_cpu_source(initial, spec)
             backing = initial.detach().to(dtype=getattr(torch, spec.dtype)).clone(memory_format=torch.contiguous_format)
             entry = WeightEntry(
                 spec, backing,
@@ -497,7 +518,8 @@ class WeightStore:
         """Replace the source's CPU backing; readers stay blocked until commit.
 
         The caller owns the numerical update and provides its completed CPU
-        value. Conversion to the registered compute dtype happens here.
+        value. Floating targets retain explicit conversion; raw storage must
+        already have its registered dtype.
         """
         import torch
 
@@ -508,9 +530,7 @@ class WeightStore:
             if (entry.active_leases or entry.pending_version is not None
                     or version != entry.version + 1 or entry.backing_version != entry.version):
                 raise RuntimeError("Publication preparation conflicts with readers or version ordering")
-            if (not isinstance(value, torch.Tensor) or value.device.type != "cpu"
-                    or not value.is_floating_point() or value.shape != entry.backing.shape):
-                raise ValueError("Publication source must be a matching floating CPU tensor")
+            _validate_cpu_source(value, entry.spec, entry.backing.shape)
             entry.backing.copy_(value)
             entry.backing_version = version
             entry.pending_version = version
@@ -554,14 +574,18 @@ class WeightStore:
 
     def copy_publication_to_cpu(self, key: str, version: int, tensor: Any, ctx: TaskContext) -> HostPublication:
         """D2H task after broadcast; refresh each replica's CPU backing copy."""
+        import torch
+
         with self.lock:
             entry = self.entries[key]
             if version != entry.version + 1 or entry.pending_version not in (None, version):
                 raise RuntimeError("Published tensor has a stale version")
             if self.rank == entry.spec.owner_rank and entry.backing_version != version:
                 raise RuntimeError("Source backing does not match the publication version")
-            if tuple(tensor.shape) != tuple(entry.backing.shape) or tensor.dtype != entry.backing.dtype:
-                raise ValueError("Published tensor shape/dtype differs from the registered weight")
+            if (not isinstance(tensor, torch.Tensor) or tensor.is_nested or tensor.layout != torch.strided
+                    or tensor.is_quantized or tensor.device != self.device
+                    or tuple(tensor.shape) != tuple(entry.backing.shape) or tensor.dtype != entry.backing.dtype):
+                raise ValueError("Published tensor shape, dtype, layout or device differs from the registered weight")
             if entry.spec.residency is Residency.RESIDENT and tensor is not entry.gpu_weight:
                 raise ValueError("Resident publication must use the registered device storage")
             host = self.pool.allocate({key: tensor})
@@ -644,9 +668,7 @@ class WeightStore:
                 entry = self.entries[key]
                 if isinstance(version, bool) or not isinstance(version, int) or version < 0:
                     raise ValueError("Weight versions must be nonnegative integers")
-                if (not isinstance(backing, torch.Tensor) or backing.device.type != "cpu"
-                        or backing.shape != entry.backing.shape or backing.dtype != entry.backing.dtype):
-                    raise ValueError(f"Restored weight shape, dtype, or device mismatch for {key}")
+                _validate_cpu_source(backing, entry.spec, entry.backing.shape, exact=True)
             for key, (backing, version) in payload.items():
                 entry = self.entries[key]
                 entry.backing.copy_(backing)

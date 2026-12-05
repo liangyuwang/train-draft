@@ -7,6 +7,7 @@ from types import FunctionType, GetSetDescriptorType, MappingProxyType, MethodTy
 from typing import Any, Callable, Mapping, Sequence
 
 from ...core.model_state import KVCacheSpec
+from ...core.weights import WEIGHT_STORAGE_DTYPES
 from ...core.module_effects import ForwardRNGContract
 from ...core.parameter_execution import ParameterCheckPlan, bind_parameter_checks
 from ...core.parameter_layout import bind_parameter_views, get_parameter_layout_contract, validate_parameter_layout_contract
@@ -61,6 +62,14 @@ class TorchModelAdapter:
     resource exposing bind(lease), nbytes and close; it is bound only during
     forward and retired after runtime completion, independently of KV backends.
 
+    ``parameter_dtypes`` overrides individual canonical parameter names. The
+    optional ``dtype`` only supplies the default for ordinary floating weights;
+    otherwise each physical parameter keeps its own dtype. ``output_dtype`` and
+    ``cache_dtype`` are independent; a unique ordinary parameter dtype can supply
+    their defaults. Floating scales require explicit overrides when using a
+    dense default. Buffers preserve their source dtype unless ``buffer_dtypes``
+    explicitly names a canonical buffer. Tied aliases share one declaration.
+
     Prepared descriptions retain module references, names, layouts and guards.
     They never retain invocation tensors or leases. Kernel backends and copied
     buffers are bounded by the fixed model and counted in ``nbytes``; close clears
@@ -69,6 +78,9 @@ class TorchModelAdapter:
 
     def __init__(self, module: Any, *, limits: ModelLimits, cache_specs: Sequence[KVCacheSpec],
                  dtype: Any = None, parameter_names: Mapping[str, str] | None = None,
+                 parameter_dtypes: Mapping[str, Any] | None = None,
+                 output_dtype: Any = None, cache_dtype: Any = None,
+                 buffer_dtypes: Mapping[str, Any] | None = None,
                  call_kwargs: Callable[[Any, Mapping[str, Any]], Mapping[str, Any]] = _cached_kwargs,
                  prepare_backends: Callable[[Any], Mapping[str, Any]] | None = None,
                  prepare_compute: Callable[[Any], Any] | None = None,
@@ -94,9 +106,29 @@ class TorchModelAdapter:
         parameters = dict(module.named_parameters())
         if not parameters:
             raise ValueError("Inference requires model parameters")
-        self.dtype = next(iter(parameters.values())).dtype if dtype is None else dtype
-        if self.dtype not in (torch.float16, torch.bfloat16, torch.float32):
-            raise ValueError("Compute weights require float16, bfloat16 or float32")
+        dense_dtypes = (torch.float16, torch.bfloat16, torch.float32)
+        if dtype is not None and dtype not in dense_dtypes:
+            raise ValueError("Default dense parameter dtype must be float16, bfloat16 or float32")
+        if parameter_dtypes is not None and not isinstance(parameter_dtypes, Mapping):
+            raise TypeError("parameter_dtypes must map canonical parameter names to torch dtypes")
+        requested_dtypes = {} if parameter_dtypes is None else dict(parameter_dtypes)
+        if requested_dtypes.keys() - parameters.keys():
+            raise ValueError("parameter_dtypes must name canonical model parameters")
+        resolved_dtypes = {
+            name: requested_dtypes.get(name, dtype if dtype is not None and value.dtype in dense_dtypes else value.dtype)
+            for name, value in parameters.items()
+        }
+        if any(not isinstance(value, torch.dtype) or str(value).removeprefix("torch.") not in WEIGHT_STORAGE_DTYPES
+               for value in resolved_dtypes.values()):
+            raise ValueError("Unsupported parameter storage dtype")
+        self.parameter_dtypes = MappingProxyType(resolved_dtypes)
+        ordinary = {value for value in resolved_dtypes.values() if value in dense_dtypes}
+        inferred = next(iter(ordinary)) if len(ordinary) == 1 else None
+        self.output_dtype = inferred if output_dtype is None else output_dtype
+        self.cache_dtype = inferred if cache_dtype is None else cache_dtype
+        if self.output_dtype not in dense_dtypes or self.cache_dtype not in dense_dtypes:
+            raise ValueError("output_dtype and cache_dtype require explicit float16, bfloat16 or float32 "
+                             "when parameter dtypes are mixed or contain no ordinary floating dtype")
         names = dict(parameter_names) if parameter_names is not None else {name: name for name in parameters}
         if (set(names) != set(parameters) or any(type(name) is not str or not name or name.strip() != name
                                                for name in names.values())
@@ -109,6 +141,17 @@ class TorchModelAdapter:
         self._aliases = {name: names[canonical[id(value)]]
                          for name, value in module.named_parameters(remove_duplicate=False)}
         self._original_buffers = dict(module.named_buffers(remove_duplicate=False))
+        buffers = dict(module.named_buffers())
+        if buffer_dtypes is not None and not isinstance(buffer_dtypes, Mapping):
+            raise TypeError("buffer_dtypes must map canonical buffer names to torch dtypes")
+        requested_buffers = {} if buffer_dtypes is None else dict(buffer_dtypes)
+        if requested_buffers.keys() - buffers.keys():
+            raise ValueError("buffer_dtypes must name canonical model buffers")
+        resolved_buffers = {name: requested_buffers.get(name, value.dtype) for name, value in buffers.items()}
+        if any(not isinstance(value, torch.dtype) for value in resolved_buffers.values()):
+            raise ValueError("Buffer dtypes must be torch dtype values")
+        self.buffer_dtypes = MappingProxyType(resolved_buffers)
+        self._buffer_dtypes = {id(value): resolved_buffers[name] for name, value in buffers.items()}
         self._injection = ParameterInjection(module, self._aliases, modules=modules,
                                              buffer_names=tuple(self._original_buffers))
         self._call_kwargs = call_kwargs
@@ -258,8 +301,8 @@ class TorchModelAdapter:
             with torch.inference_mode(False), torch.no_grad():
                 for name, value in self._original_buffers.items():
                     if id(value) not in by_identity:
-                        dtype = self.dtype if value.is_floating_point() else value.dtype
-                        by_identity[id(value)] = value.detach().to(self._device, dtype=dtype, copy=True)
+                        by_identity[id(value)] = value.detach().to(
+                            self._device, dtype=self._buffer_dtypes[id(value)], copy=True)
                     self._buffers[name] = by_identity[id(value)]
             self._buffer_versions = tuple((value, value._version) for value in by_identity.values())
             backends = {} if self._prepare_backends is None else dict(self._prepare_backends(device_operations))
@@ -351,7 +394,7 @@ class TorchModelAdapter:
         if any(value._version != version for value, version in self._buffer_versions):
             raise RuntimeError("Inference model mutated a frozen computation buffer")
         if (not isinstance(result, torch.Tensor) or result.shape != (*tokens.shape, self.limits.vocab_size)
-                or result.dtype != self.dtype or result.device != self._device):
+                or result.dtype != self.output_dtype or result.device != self._device):
             raise ValueError("Adapted model must return logits matching batch/query, vocabulary, dtype and device")
         return result
 

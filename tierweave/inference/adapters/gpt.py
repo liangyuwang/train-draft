@@ -19,27 +19,29 @@ class _ComputeKernels:
     quantized. Compatible tied projections share their prepared weight copy.
     """
 
-    def __init__(self, requests, moe_requests, dtype, operations):
+    def __init__(self, requests, moe_requests, operations):
         from ..backends.low_precision import FlashInferLinearBackend
 
         self._backends = {}
         self._version = None
         try:
             kernels = {}
-            for identifier, key, implementation, inputs, outputs in requests:
-                identity = (key, implementation, inputs, outputs)
+            for identifier, keys, implementation, inputs, outputs, dtype, input_dtype, quantized in requests:
+                identity = (keys, implementation, inputs, outputs, dtype, input_dtype, quantized)
                 if identity not in self._backends:
+                    options = {"quantized": True, "input_dtype": input_dtype} if quantized else {}
                     self._backends[identity] = FlashInferLinearBackend(
-                        implementation, inputs, outputs, dtype, operations)
+                        implementation, inputs, outputs, dtype, operations, **options)
                 kernels[identifier] = self._backends[identity].run
             if moe_requests:
                 from ..backends.moe import FlashInferMoEBackend
 
-                for identifier, keys, implementation, hidden, intermediate, experts, top_k in moe_requests:
-                    identity = (keys, implementation, hidden, intermediate, experts, top_k)
+                for identifier, keys, implementation, hidden, intermediate, experts, top_k, dtype, quantized in moe_requests:
+                    identity = (keys, implementation, hidden, intermediate, experts, top_k, dtype, quantized)
                     if identity not in self._backends:
+                        options = {"quantized": True} if quantized else {}
                         self._backends[identity] = FlashInferMoEBackend(
-                            implementation, hidden, intermediate, experts, top_k, dtype, operations)
+                            implementation, hidden, intermediate, experts, top_k, dtype, operations, **options)
                     kernels[identifier] = self._backends[identity].run
             self._kernels = MappingProxyType(kernels)
         except BaseException:
@@ -70,6 +72,9 @@ class _ComputeKernels:
 
 def gpt_adapter(model: Any, *, dtype: Any = None,
                 parameter_names: Mapping[str, str] | None = None,
+                parameter_dtypes: Mapping[str, Any] | None = None,
+                output_dtype: Any = None, cache_dtype: Any = None,
+                buffer_dtypes: Mapping[str, Any] | None = None,
                 guard_attributes: Sequence[tuple[str, str]] = (),
                 backend_options: Mapping[str, Mapping[str, Any]] | None = None) -> TorchModelAdapter:
     """Prepare GPT's explicit cache/precision declarations for inference.
@@ -81,6 +86,8 @@ def gpt_adapter(model: Any, *, dtype: Any = None,
     e.g. {"flashinfer": {"workspace_bytes": 64 << 20}}. Options are copied at
     adaptation; defaults and validation belong to the backend.
     """
+    import torch
+
     if backend_options is not None and not isinstance(backend_options, Mapping):
         raise TypeError("backend_options must map backend names to option mappings")
     options = {}
@@ -89,31 +96,82 @@ def gpt_adapter(model: Any, *, dtype: Any = None,
             raise TypeError("Backend options must be mappings of constructor arguments")
         options[name] = dict(values)
     specs = tuple(model.cache_specs())
+    parameters = dict(model.named_parameters())
+    canonical = {id(value): name for name, value in parameters.items()}
+    default_dtype = next(iter(parameters.values())).dtype if dtype is None else dtype
+    if default_dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        raise ValueError("GPT requires an explicit ordinary floating activation dtype")
+    if parameter_dtypes is not None and not isinstance(parameter_dtypes, Mapping):
+        raise TypeError("parameter_dtypes must map canonical parameter names to torch dtypes")
+    selected_dtypes = {} if parameter_dtypes is None else dict(parameter_dtypes)
+    # Physical quantization parameters are real tensor slots. Their declared
+    # storage types override the ordinary floating default, including FP32 scales.
+    for _, module in model.named_modules():
+        storage = getattr(module, "parameter_storage_dtypes", ())
+        for name, storage_dtype in storage:
+            parameter = module._parameters.get(name)
+            expected = getattr(torch, storage_dtype)
+            if parameter is None or parameter.dtype != expected:
+                raise ValueError(f"Quantized parameter {name!r} must retain its declared {storage_dtype} storage")
+            key = canonical[id(parameter)]
+            if key in selected_dtypes and selected_dtypes[key] != expected:
+                raise ValueError("A parameter dtype override conflicts with its physical quantization schema")
+            selected_dtypes[key] = expected
+    head = getattr(getattr(model, "head", None), "projection", None)
+    head_dtype = getattr(head, "component_output_dtype", str(default_dtype).removeprefix("torch."))
+    if (output_dtype is not None and getattr(head, "_tierweave_component_info", None) is not None
+            and output_dtype != getattr(torch, head_dtype)):
+        raise ValueError("output_dtype differs from the selected GPT head contract")
     adapter = TorchModelAdapter(model,
         limits=ModelLimits(model.config.vocab_size, model.config.max_seq_len),
         cache_specs=specs, dtype=dtype, parameter_names=parameter_names,
+        parameter_dtypes=selected_dtypes,
+        output_dtype=getattr(torch, head_dtype) if output_dtype is None else output_dtype,
+        cache_dtype=default_dtype if cache_dtype is None else cache_dtype, buffer_dtypes=buffer_dtypes,
         guard_attributes=(("", "config"), *guard_attributes))
-    dtype_name = str(adapter.dtype).removeprefix("torch.")
+    dtype_name = str(default_dtype).removeprefix("torch.")
+    aliases = {name: canonical[id(value)] for name, value in model.named_parameters(remove_duplicate=False)}
     projections, mixtures = [], []
     for path, module in adapter._nodes:
+        declared = tuple(name for name in ("parameter_storage_dtypes", "component_input_dtype",
+                                          "component_output_dtype", "component_weight_dtype")
+                         if hasattr(module, name))
+        adapter._guard_attributes(module, declared)
         projection = getattr(module, "projection_backend", None)
         if projection is not None:
             if projection not in ("flashinfer_fp8", "flashinfer_nvfp4"):
                 raise ValueError("GPT projection backend declaration is unsupported by this adapter")
             adapter._guard_attributes(module, ("in_features", "out_features"))
-            weight_name = (path + "." if path else "") + "weight"
-            projections.append((id(module), adapter._aliases[weight_name], projection,
-                                module.in_features, module.out_features))
+            prefix = path + "." if path else ""
+            quantized = getattr(module, "projection_quantized", False)
+            fields = tuple(name for name in ("projection_quantized", "projection_input_dtype", "projection_output_dtype")
+                           if hasattr(module, name))
+            adapter._guard_attributes(module, fields)
+            names = tuple(name for name, _ in module.parameter_storage_dtypes if name != "bias") if quantized else ("weight",)
+            keys = tuple(adapter._aliases[prefix + name] for name in names)
+            compute_dtype = (getattr(torch, module.projection_output_dtype) if quantized else
+                             adapter.parameter_dtypes[aliases[prefix + "weight"]])
+            input_dtype = getattr(module, "projection_input_dtype", str(compute_dtype).removeprefix("torch."))
+            projections.append((id(module), keys, projection, module.in_features, module.out_features,
+                                compute_dtype, input_dtype, quantized))
         mixture = getattr(module, "moe_backend", None)
         if mixture is not None:
             if mixture not in ("flashinfer_fp8_moe", "flashinfer_nvfp4_moe"):
                 raise ValueError("GPT MoE backend declaration is unsupported by this adapter")
             adapter._guard_attributes(module, ("hidden_size", "intermediate_size", "num_experts", "top_k"))
             prefix = path + "." if path else ""
-            keys = tuple(adapter._aliases[f"{prefix}experts.{index}.{name}.weight"]
-                         for index in range(module.num_experts) for name in ("gate", "up", "down"))
+            quantized = getattr(module, "moe_quantized", False)
+            if quantized:
+                adapter._guard_attributes(module, ("moe_quantized", "moe_weight_names"))
+                keys = tuple(adapter._aliases[prefix + name] for name in module.moe_weight_names)
+            else:
+                keys = tuple(adapter._aliases[f"{prefix}experts.{index}.{name}.weight"]
+                             for index in range(module.num_experts) for name in ("gate", "up", "down"))
+            compute_dtype = adapter.parameter_dtypes[aliases[prefix + "router.weight"]]
+            if quantized and compute_dtype != torch.bfloat16:
+                raise ValueError("Prequantized MoE requires its declared BF16 router weights")
             mixtures.append((id(module), keys, mixture, module.hidden_size, module.intermediate_size,
-                             module.num_experts, module.top_k))
+                             module.num_experts, module.top_k, compute_dtype, quantized))
         if any(hasattr(module, field) for field in
                ("parallel_group", "parallel_process_group", "parallel_signature", "parallel_adapter")):
             raise ValueError("Distributed components need an inference communication adapter")
@@ -127,9 +185,16 @@ def gpt_adapter(model: Any, *, dtype: Any = None,
             adapter._guard_attributes(module, ("variance_epsilon", "offset", "casting_mode"))
             if hasattr(module, "row_mode"):
                 adapter._guard_attributes(module, ("row_mode",))
-        inputs = {"activation": "int64" if info.kind == "embedding" else dtype_name,
-                  "weight": dtype_name}
-        outputs = {"activation": dtype_name}
+        local_types = {adapter.parameter_dtypes[aliases[(path + "." if path else "") + name]]
+                       for name, _ in module.named_parameters()}
+        weight_dtype = getattr(module, "component_weight_dtype", None)
+        if weight_dtype is None:
+            if len(local_types) > 1:
+                raise ValueError(f"Component {info.name!r} must declare its mixed parameter precision")
+            weight_dtype = str(next(iter(local_types), default_dtype)).removeprefix("torch.")
+        inputs = {"activation": "int64" if info.kind == "embedding" else
+                  getattr(module, "component_input_dtype", dtype_name), "weight": weight_dtype}
+        outputs = {"activation": getattr(module, "component_output_dtype", dtype_name)}
         for phase in ("prefill", "decode"):
             if bound is None:
                 choices = info.find_contracts(mode=phase, inputs=inputs, outputs=outputs)
@@ -150,6 +215,9 @@ def gpt_adapter(model: Any, *, dtype: Any = None,
             continue
         if request != "flashinfer":
             raise ValueError("GPT cache backend declaration is unsupported by this adapter")
+        query_dtype = getattr(torch, getattr(attention, "component_output_dtype", dtype_name))
+        if query_dtype != adapter.cache_dtype:
+            raise ValueError("FlashInfer paged attention currently requires matching query and KV storage dtypes")
         for spec in block.cache_specs():
             if known.get(spec.key) != spec:
                 raise ValueError("Block cache backend specification differs from the model declaration")
@@ -167,7 +235,7 @@ def gpt_adapter(model: Any, *, dtype: Any = None,
                     spec = known[key]
                     geometry = (spec.schema, spec.num_heads, spec.head_dim)
                     if geometry not in shared:
-                        shared[geometry] = FlashInferBackend(spec, adapter.dtype, operations,
+                        shared[geometry] = FlashInferBackend(spec, adapter.cache_dtype, operations,
                                                             **options.get(backend, {}))
                     result[key] = shared[geometry]
                 return result
@@ -180,7 +248,7 @@ def gpt_adapter(model: Any, *, dtype: Any = None,
         projection_requests = tuple(projections)
         moe_requests = tuple(mixtures)
         adapter._prepare_compute = lambda operations: _ComputeKernels(
-            projection_requests, moe_requests, adapter.dtype, operations)
+            projection_requests, moe_requests, operations)
     return adapter
 
 

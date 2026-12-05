@@ -163,9 +163,10 @@ class InferenceWeightTests(unittest.TestCase):
         torch = self.torch
         source = {"matrix": torch.ones(2, 3)}
         valid = dict(parameters=source, parameter_names={"matrix": "target"},
-                     parameter_keys=("target",), dtype=torch.float32, check=lambda: None)
+                     parameter_keys=("target",), parameter_dtypes={"matrix": torch.float32}, check=lambda: None)
         for changed in ({"parameter_names": {}}, {"parameter_names": {"matrix": ""}},
-                        {"parameter_keys": ("different",)}, {"dtype": torch.float64}):
+                        {"parameter_keys": ("different",)}, {"parameter_dtypes": {}},
+                        {"parameter_dtypes": {"matrix": torch.float64}}):
             with self.subTest(changed=tuple(changed)):
                 with patch("tierweave.inference.weights.WeightStore", side_effect=AssertionError("allocated")):
                     with self.assertRaises((ValueError, TypeError)):

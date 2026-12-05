@@ -8,10 +8,14 @@ Implementation index (slot: head):
         PyTorch bias-free Linear; CPU/CUDA; training/prefill/decode.
     flashinfer_fp8 / flashinfer_nvfp4 -> flashinfer_fp8_head / flashinfer_nvfp4_head
         Adapted low-precision projection; FP16/BF16 boundaries; prefill/decode.
+    flashinfer_fp8_quantized / flashinfer_nvfp4_quantized
+        Prequantized payload and scale parameters, floating or encoded input with
+        explicit scale arguments, and FP16/BF16 logits cropped to vocabulary width.
 
 Returns logits with an independent weight; loss and sampling belong to the
 caller. Fused Linear+CrossEntropy needs a different training boundary.
-The factory explicitly declares the complete weight as direct contiguous storage.
+Factories declare complete weights and quantized scale slots as direct storage;
+quantized payload rows include 128-row padding and cannot tie to a floating embedding.
 The factory's register_component record owns detailed capabilities.
 """
 from __future__ import annotations
@@ -23,7 +27,7 @@ from .....core.parameter_layout import declare_parameter_layout
 from .....core.module_effects import declare_forward_rng
 from ..precision_recipes import _matching_contracts
 from ..registry import register_component
-from ..utils import _prepared_linear
+from ..utils import _prepared_linear, _quantized_contracts, _quantized_linear
 
 
 @register_component(
@@ -76,4 +80,44 @@ def flashinfer_nvfp4_head(config: GPTConfig) -> Any:
                                                      bias=False, backend="flashinfer_nvfp4"), "head.linear.direct.v1")
 
 
-__all__ = ("linear_head", "flashinfer_fp8_head", "flashinfer_nvfp4_head")
+def _quantized_head(config, backend, output_dtype, input_dtype):
+    module = _quantized_linear(config.hidden_size, config.vocab_size, bias=False, backend=backend,
+                               output_dtype=output_dtype, input_dtype=input_dtype)
+    module.component_input_dtype = module.projection_input_dtype
+    module.component_output_dtype = module.projection_output_dtype
+    module.component_weight_dtype = "float8_e4m3fn" if backend == "flashinfer_fp8" else "uint8"
+    return declare_parameter_layout(module, f"head.{backend}.quantized.direct.v1")
+
+
+@register_component(
+    "head", "flashinfer_fp8_quantized", modes=("prefill", "decode"), backend="flashinfer",
+    dependencies=("torch", "flashinfer-python>=0.7.6,<0.7.7"), devices=("cuda",),
+    dtypes=("float16", "bfloat16", "float8_e4m3fn"),
+    contracts=_quantized_contracts("tierweave.head.flashinfer_fp8_quantized", "flashinfer_fp8", bias=False),
+    parameter_schema="head.fp8_weight_scale.v1", parameter_layout_kind="direct",
+    parameter_layout_recipe="head.flashinfer_fp8.quantized.direct.v1",
+    constraints=("NVIDIA GPU; prequantized FP8 weight and scalar dequant scale; hidden width aligned to 128.",
+                 "Physical vocabulary rows are padded to 128; returned floating logits retain logical vocabulary width."),
+)
+def flashinfer_fp8_quantized_head(config: GPTConfig, *, output_dtype: str = "bfloat16",
+                                  input_dtype: str | None = None) -> Any:
+    return _quantized_head(config, "flashinfer_fp8", output_dtype, input_dtype)
+
+
+@register_component(
+    "head", "flashinfer_nvfp4_quantized", modes=("prefill", "decode"), backend="flashinfer",
+    dependencies=("torch", "flashinfer-python>=0.7.6,<0.7.7"), devices=("cuda",),
+    dtypes=("float16", "bfloat16", "uint8"),
+    contracts=_quantized_contracts("tierweave.head.flashinfer_nvfp4_quantized", "flashinfer_nvfp4", bias=False),
+    parameter_schema="head.nvfp4_weight_scales.v1", parameter_layout_kind="direct",
+    parameter_layout_recipe="head.flashinfer_nvfp4.quantized.direct.v1",
+    constraints=("NVIDIA GPU; packed NVFP4 weight, linear group-16 E4M3 scales and FP32 global dequant scale.",
+                 "Hidden width aligned to 128; padded vocabulary rows are cropped in returned floating logits."),
+)
+def flashinfer_nvfp4_quantized_head(config: GPTConfig, *, output_dtype: str = "bfloat16",
+                                    input_dtype: str | None = None) -> Any:
+    return _quantized_head(config, "flashinfer_nvfp4", output_dtype, input_dtype)
+
+
+__all__ = ("linear_head", "flashinfer_fp8_head", "flashinfer_nvfp4_head",
+           "flashinfer_fp8_quantized_head", "flashinfer_nvfp4_quantized_head")

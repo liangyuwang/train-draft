@@ -138,12 +138,13 @@ class PagedAttentionState:
             raise RuntimeError("KV cache writes require no_grad or inference_mode")
         shape = (*self.batch.positions.shape, self.spec.num_heads, self.spec.head_dim)
         if any(not isinstance(item, torch.Tensor) or tuple(item.shape) != shape
-               or item.dtype != self.dtype or item.device != self.device for item in (key, value)):
+               or item.dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+               or item.device != self.device for item in (key, value)):
             raise ValueError("Appended KV tensors must match state geometry, dtype and device")
         slots = self.batch.slot_mapping.reshape(-1)
         for target, source in ((self.key, key), (self.value, value)):
             target.view(-1, self.spec.num_heads, self.spec.head_dim).index_copy_(
-                0, slots, source.reshape(-1, *shape[2:]))
+                0, slots, source.reshape(-1, *shape[2:]).to(dtype=self.dtype))
 
     def read(self) -> tuple[Any, Any, Any]:
         self.validate()

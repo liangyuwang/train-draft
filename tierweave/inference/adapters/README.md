@@ -18,6 +18,21 @@ adapters accept fixed eval models and frozen computation buffers. Resources owne
 by [inference backends](../backends/README.md) enter adapter `nbytes` and close
 only after engine completion. External-library caches are documented separately.
 
+`parameter_dtypes` maps canonical model parameter names to their individual
+physical dtypes, including packed weights and scales. The optional constructor
+`dtype` supplies a default cast for ordinary FP16/BF16/FP32 parameters; explicit
+per-parameter entries override it, and raw FP8/integer slots retain their dtype.
+There is no global adapter dtype. `output_dtype` validates logits and
+`cache_dtype` selects KV storage independently. A single ordinary parameter dtype
+can supply their defaults; multiple ordinary dtypes or no ordinary floating
+parameters require explicit values. Frozen
+buffers preserve their source dtypes unless `buffer_dtypes` explicitly overrides
+their canonical names. GPT reads each quantized component's explicit storage
+declaration to preserve its scales when configuring a dense default. Other
+model adapters supply their own per-parameter overrides; no scale names are
+inferred. Input/output representations and encoded-activation scale kwargs
+remain component/kernel contracts, not a generic tensor-bundle protocol.
+
 `prepare_compute(device_operations)` optionally returns a resource with
 `bind(lease)`, `nbytes` and `close()`. The generic adapter supplies its live weight
 lease during the call and owns cleanup, without discovering model-family kernels.

@@ -4,6 +4,13 @@ from __future__ import annotations
 from typing import Any, Mapping, Protocol
 
 
+WEIGHT_STORAGE_DTYPES = frozenset({
+    "float16", "bfloat16", "float32",
+    "float8_e4m3fn", "float8_e5m2", "float8_e4m3fnuz", "float8_e5m2fnuz",
+    "int8", "uint8",
+})
+
+
 class WeightView(Protocol):
     """Read-only view of a weight lease supplied by the execution owner.
 
@@ -29,4 +36,4 @@ class WeightView(Protocol):
     def released(self) -> bool: ...
 
 
-__all__ = ("WeightView",)
+__all__ = ("WEIGHT_STORAGE_DTYPES", "WeightView")

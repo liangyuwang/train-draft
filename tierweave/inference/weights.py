@@ -10,6 +10,7 @@ from collections.abc import Mapping
 from os import PathLike
 from typing import Any
 
+from ..core.weights import WEIGHT_STORAGE_DTYPES
 from ..runtime.weights import WeightSpec, WeightStore
 from .contracts import InferenceAdapter
 
@@ -19,10 +20,11 @@ def load_weights(adapter: InferenceAdapter, source: Mapping[str, Any] | str | Pa
     """Validate all parameters, then allocate an independent version-zero store.
 
     ``source`` maps the adapter's unique model parameter names to dense CPU
-    floating tensors, or names a file containing exactly that mapping. Files use
+    tensors, or names a file containing exactly that mapping. Files use
     Torch's weights-only CPU loader. ``parameter_names`` translates model names
     to runtime keys; model aliases remain the adapter's responsibility. Values
-    are copied and converted to the adapter's explicit compute dtype by runtime.
+    are copied to each parameter's declared dtype. Ordinary floating weights may
+    be converted; slots with raw FP8/integer storage must already match exactly.
 
     The caller owns the returned store. An engine borrowing it does not clear
     its weights on close. Buffers must already be configured on the model before
@@ -32,16 +34,18 @@ def load_weights(adapter: InferenceAdapter, source: Mapping[str, Any] | str | Pa
     import torch
 
     adapter.check()
-    if adapter.dtype not in (torch.float16, torch.bfloat16, torch.float32):
-        raise ValueError("Compute weights require float16, bfloat16 or float32")
     parameters, names = dict(adapter.parameters), dict(adapter.parameter_names)
+    dtypes = dict(adapter.parameter_dtypes)
     keys = tuple(adapter.parameter_keys)
-    if (not parameters or set(names) != set(parameters)
+    if (not parameters or set(names) != set(parameters) or set(dtypes) != set(parameters)
             or any(type(name) is not str or not name or name.strip() != name
                    for name in (*parameters, *names.values()))
             or len(set(names.values())) != len(names)
             or len(keys) != len(names) or set(keys) != set(names.values())):
         raise ValueError("Adapter must map unique parameter names to distinct weight keys")
+    if any(not isinstance(value, torch.dtype) or str(value).removeprefix("torch.") not in WEIGHT_STORAGE_DTYPES
+           for value in dtypes.values()):
+        raise ValueError("Unsupported parameter storage dtype")
     if isinstance(source, (str, PathLike)):
         source = torch.load(source, map_location="cpu", weights_only=True)
     if not isinstance(source, Mapping):
@@ -52,19 +56,22 @@ def load_weights(adapter: InferenceAdapter, source: Mapping[str, Any] | str | Pa
     if values.keys() != parameters.keys():
         missing, unexpected = sorted(parameters.keys() - values.keys()), sorted(values.keys() - parameters.keys())
         raise ValueError(f"Weight names differ from canonical parameters: missing={missing}, unexpected={unexpected}")
+    dense_dtypes = (torch.float16, torch.bfloat16, torch.float32)
     for name, value in values.items():
         if (not isinstance(value, torch.Tensor) or value.is_nested or value.layout != torch.strided
-                or value.device.type != "cpu" or not value.is_floating_point()
+                or value.device.type != "cpu"
                 or value.is_quantized or value.numel() == 0):
-            raise ValueError(f"Weight {name!r} must be a nonempty dense CPU floating tensor")
+            raise ValueError(f"Weight {name!r} must be a nonempty dense CPU tensor")
+        if ((dtypes[name] in dense_dtypes and value.dtype not in (*dense_dtypes, torch.float64))
+                or dtypes[name] not in dense_dtypes and value.dtype != dtypes[name]):
+            raise ValueError(f"Weight {name!r} source dtype does not match its declared parameter storage")
         if tuple(value.shape) != tuple(parameters[name].shape):
             raise ValueError(f"Weight {name!r} shape differs from the model parameter")
     # No target allocation occurs until the entire input schema has passed.
     store = WeightStore(device=device)
     try:
-        dtype = str(adapter.dtype).removeprefix("torch.")
         for name, value in values.items():
-            store.register(WeightSpec(names[name], dtype=dtype), value.detach())
+            store.register(WeightSpec(names[name], dtype=str(dtypes[name]).removeprefix("torch.")), value.detach())
         return store
     except BaseException:
         # Registration is synchronous and has no execution readers or leases.

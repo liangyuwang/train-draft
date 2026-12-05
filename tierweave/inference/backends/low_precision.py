@@ -1,10 +1,12 @@
-"""Internal FP8/NVFP4 projections with unchanged FP16/BF16 boundaries.
+"""FP8/NVFP4 projections with floating or explicit prequantized tensor slots.
 
 The inference adapter owns one backend per distinct weight/implementation. A
-live execution supplies the real weight; its quantized copy is prepared once,
-bounded by that matrix's geometry, and released after runtime completion.
-No model parameter, activation or weight lease is retained. FlashInfer owns
-its separate per-stream GEMM workspace and JIT caches.
+live execution supplies the real weight. Floating weights are quantized once;
+prequantized weights retain their payload and only NVFP4 scale layout is prepared.
+Encoded activations carry explicit scales; outputs are FP16/BF16. Derived storage
+is bounded by the matrix geometry and released after runtime completion. No model
+parameter, activation or weight lease is retained. FlashInfer owns its separate
+per-stream GEMM workspace and JIT caches.
 """
 from __future__ import annotations
 
@@ -56,8 +58,14 @@ def _tensor_version(value: Any) -> int | None:
     return None if value.is_inference() else value._version
 
 
+def _load_quantized_helpers():
+    from flashinfer.quantization import block_scale_interleave, fp4_quantize
+
+    return block_scale_interleave, fp4_quantize
+
+
 class FlashInferLinearBackend:
-    """A fixed projection, with one adapter-owned quantized weight allocation.
+    """A fixed projection with adapter-owned derived weight storage.
 
     The adapter pins the model version. Warm calls additionally reject changed
     source identity, schema or observable tensor version. A mismatch requires
@@ -67,7 +75,8 @@ class FlashInferLinearBackend:
     """
 
     def __init__(self, implementation: str, in_features: int, out_features: int,
-                 dtype: Any, device_operations: Any) -> None:
+                 dtype: Any, device_operations: Any, *, quantized: bool = False,
+                 input_dtype: Any = None) -> None:
         import torch
 
         if implementation not in ("flashinfer_fp8", "flashinfer_nvfp4"):
@@ -75,11 +84,27 @@ class FlashInferLinearBackend:
         if any(type(size) is not int or size < 1 for size in (in_features, out_features)):
             raise ValueError("Low-precision projection widths must be positive integers")
         if dtype not in (torch.float16, torch.bfloat16):
-            raise ValueError("Low-precision projections require FP16 or BF16 input, weight and output")
+            raise ValueError("Low-precision projections require FP16 or BF16 output")
+        if type(quantized) is not bool:
+            raise TypeError("quantized must be a bool")
+        if quantized and in_features % 128:
+            raise ValueError("Prequantized projection input width must be a multiple of 128")
+        input_dtype = dtype if input_dtype is None else input_dtype
+        if isinstance(input_dtype, str):
+            input_dtype = getattr(torch, input_dtype, None)
+        encoded_dtype = torch.float8_e4m3fn if implementation == "flashinfer_fp8" else torch.uint8
+        if input_dtype not in (torch.float16, torch.bfloat16, encoded_dtype):
+            raise ValueError("Projection input dtype is unsupported by the selected implementation")
+        if input_dtype == encoded_dtype and in_features % 128:
+            raise ValueError("Encoded projection input width must be a multiple of 128")
         self.device, self.dtype = device_operations.device, dtype
         _check_device(torch, self.device)
         self._gemm, self._quantize, self._scale_layout = _load_kernels(implementation)
         self.implementation = implementation
+        self.quantized, self.input_dtype = quantized, input_dtype
+        self._interleave = self._quantize_linear = None
+        if implementation == "flashinfer_nvfp4" and (quantized or input_dtype == torch.uint8):
+            self._interleave, self._quantize_linear = _load_quantized_helpers()
         self.in_features, self.out_features = in_features, out_features
         # Kernel alignment is private geometry, not a model/checkpoint shape.
         self._input_padding = (-in_features) % 128
@@ -89,6 +114,7 @@ class FlashInferLinearBackend:
         self._weight = None
         self._scale = None
         self._global_scale = None
+        self._quantized_sources = None
         self._closed = False
 
     @property
@@ -113,7 +139,37 @@ class FlashInferLinearBackend:
             sf_vec_size=16, backend="cuda", nvfp4_4over6=None)
         return quantized, scale, global_scale
 
-    def run(self, hidden: Any, weight: Any, bias: Any = None) -> Any:
+    def prepare_weight(self, weight: Any) -> dict[str, Any]:
+        """Produce this quantized representation's physical parameter slots.
+
+        The caller owns the returned tensors. NVFP4 uses the library quantizer,
+        linear block scales and a global *dequantization* multiplier; no model
+        or backend weight cache is populated by this offline conversion.
+        """
+        import torch
+        from torch.nn import functional as F
+
+        if self._closed or not self.quantized:
+            raise RuntimeError("Weight preparation requires an open prequantized projection backend")
+        if (type(weight) not in (torch.Tensor, torch.nn.Parameter) or weight.device != self.device
+                or weight.dtype not in (torch.float16, torch.bfloat16) or weight.layout != torch.strided
+                or tuple(weight.shape) != (self.out_features, self.in_features)):
+            raise ValueError("Expected a floating logical projection weight on the prepared device")
+        with torch.inference_mode(False), torch.no_grad():
+            aligned = F.pad(weight, (0, 0, 0, self._output_padding)) if self._output_padding else weight.contiguous()
+            if self.implementation == "flashinfer_fp8":
+                payload, scale, _ = self._encode(aligned)
+                return {"weight": payload, "weight_scale": scale}
+            global_scale = (448.0 * 6.0) / aligned.float().abs().amax().clamp_min(1e-12).reshape(1)
+            payload, scale = self._quantize_linear(
+                aligned, global_scale=global_scale, sf_vec_size=16, sf_use_ue8m0=False,
+                is_sf_swizzled_layout=False, nvfp4_4over6=None)
+            return {"weight": payload.view(torch.uint8),
+                    "weight_scale": scale.view(torch.float8_e4m3fn).reshape(aligned.shape[0], -1),
+                    "weight_global_scale": global_scale.reciprocal()}
+
+    def run(self, hidden: Any, weight: Any, bias: Any = None, *, weight_scale: Any = None,
+            weight_global_scale: Any = None, input_scale: Any = None, input_global_scale: Any = None) -> Any:
         import torch
         from torch.nn import functional as F
 
@@ -121,23 +177,64 @@ class FlashInferLinearBackend:
             raise RuntimeError("Low-precision projection backend is closed")
         if torch.is_grad_enabled() or torch.is_autocast_enabled(self.device.type):
             raise RuntimeError("Low-precision projections require disabled gradients and autocast")
-        values = (hidden, weight) if bias is None else (hidden, weight, bias)
+        values = (hidden, weight, bias, weight_scale, weight_global_scale, input_scale, input_global_scale)
         if any(type(value) not in (torch.Tensor, torch.nn.Parameter)
-               or value.layout != torch.strided or value.device != self.device or value.dtype != self.dtype
-               for value in values):
-            raise ValueError("Projection inputs must be plain strided tensors with the prepared dtype and device")
-        if (hidden.ndim < 1 or hidden.numel() == 0 or hidden.shape[-1] != self.in_features
-                or tuple(weight.shape) != (self.out_features, self.in_features)
-                or not weight.is_contiguous()
-                or bias is not None and tuple(bias.shape) != (self.out_features,)):
+               or value.layout != torch.strided or value.device != self.device
+               for value in values if value is not None):
+            raise ValueError("Projection inputs must be plain strided tensors on the prepared device")
+        fp8 = self.implementation == "flashinfer_fp8"
+        encoded_input = self.input_dtype in (torch.float8_e4m3fn, torch.uint8)
+        input_width = self.in_features // 2 if self.input_dtype == torch.uint8 else self.in_features
+        if (hidden.dtype != self.input_dtype or hidden.ndim < 1 or hidden.numel() == 0
+                or hidden.shape[-1] != input_width or not weight.is_contiguous()
+                or bias is not None and (tuple(bias.shape) != (self.out_features,) or bias.dtype != self.dtype)):
             raise ValueError("Projection input or parameter geometry differs from the prepared backend")
-        source_version = _tensor_version(weight)
-        if self._source is not None and (self._source() is not weight or source_version != self._source_version):
-            raise RuntimeError("Prepared projection weight changed; rebuild the inference adapter")
+        padded_outputs = self.out_features + self._output_padding
+        if self.quantized:
+            expected = (padded_outputs, self.in_features if fp8 else self.in_features // 2)
+            if (weight.dtype != (torch.float8_e4m3fn if fp8 else torch.uint8) or tuple(weight.shape) != expected
+                    or weight_scale is None or not weight_scale.is_contiguous()
+                    or weight_scale.dtype != (torch.float32 if fp8 else torch.float8_e4m3fn)
+                    or tuple(weight_scale.shape) != ((1,) if fp8 else (padded_outputs, self.in_features // 16))
+                    or fp8 and weight_global_scale is not None
+                    or not fp8 and (weight_global_scale is None or weight_global_scale.dtype != torch.float32
+                                    or tuple(weight_global_scale.shape) != (1,))):
+                raise ValueError("Prequantized weight payload and scale slots differ from the declared representation")
+            sources = (weight, weight_scale) if fp8 else (weight, weight_scale, weight_global_scale)
+            if self._quantized_sources is not None and any(
+                    source() is not value or version != _tensor_version(value)
+                    for (source, version), value in zip(self._quantized_sources, sources)):
+                raise RuntimeError("Prepared projection weight changed; rebuild the inference adapter")
+        else:
+            if (weight.dtype != self.dtype or tuple(weight.shape) != (self.out_features, self.in_features)
+                    or weight_scale is not None or weight_global_scale is not None):
+                raise ValueError("Dense projection weight differs from the prepared dtype or geometry")
+            source_version = _tensor_version(weight)
+            if self._source is not None and (self._source() is not weight or source_version != self._source_version):
+                raise RuntimeError("Prepared projection weight changed; rebuild the inference adapter")
+        if encoded_input:
+            rows = hidden.numel() // input_width
+            if (input_scale is None or not input_scale.is_contiguous()
+                    or input_scale.dtype != (torch.float32 if fp8 else torch.float8_e4m3fn)
+                    or tuple(input_scale.shape) != ((1,) if fp8 else (rows, self.in_features // 16))
+                    or fp8 and input_global_scale is not None
+                    or not fp8 and (input_global_scale is None or input_global_scale.dtype != torch.float32
+                                    or tuple(input_global_scale.shape) != (1,))):
+                raise ValueError("Encoded activation requires explicit matching block/global dequantization scales")
+        elif input_scale is not None or input_global_scale is not None:
+            raise ValueError("Floating projection inputs do not take encoded activation scales")
         # Public FlashInfer operations can initialize mutable native resources.
         # Keep those allocations independent of an outer inference_mode scope.
         with torch.inference_mode(False), torch.no_grad():
-            if self._source is None:
+            if self.quantized:
+                if self._quantized_sources is None:
+                    if not fp8:
+                        self._scale = self._interleave(weight_scale.view(torch.uint8))
+                    self._quantized_sources = tuple((ref(value), _tensor_version(value)) for value in sources)
+                native_weight = weight.t().unsqueeze(0) if fp8 else weight.t()
+                native_scale = weight_scale if fp8 else self._scale
+                native_global = weight_global_scale
+            elif self._source is None:
                 aligned_weight = (F.pad(weight, (0, self._input_padding, 0, self._output_padding))
                                   if self._input_padding or self._output_padding else weight)
                 encoded, scale, global_scale = self._encode(aligned_weight)
@@ -151,16 +248,26 @@ class FlashInferLinearBackend:
                     self._scale = scale.t() if scale.ndim == 2 else scale
                 self._global_scale = global_scale
                 self._source, self._source_version = ref(weight), source_version
-            flat = hidden.reshape(-1, self.in_features).contiguous()
-            if self._input_padding:
-                flat = F.pad(flat, (0, self._input_padding))
-            encoded, scale, global_scale = self._encode(flat)
-            if self.implementation == "flashinfer_fp8":
-                result = self._gemm(encoded.unsqueeze(0), self._weight, scale, self._scale,
+            if not self.quantized:
+                native_weight, native_scale = self._weight, self._scale
+                native_global = None if fp8 else self._global_scale.reciprocal()
+            flat = hidden.reshape(-1, input_width).contiguous()
+            if encoded_input:
+                encoded, scale, global_scale = flat, input_scale, input_global_scale
+                if not fp8:
+                    scale = self._interleave(scale.view(torch.uint8))
+            else:
+                if self._input_padding:
+                    flat = F.pad(flat, (0, self._input_padding))
+                encoded, scale, quant_scale = self._encode(flat)
+                global_scale = None if fp8 else quant_scale.reciprocal()
+            if fp8:
+                result = self._gemm(encoded.unsqueeze(0), native_weight, scale, native_scale,
                                     self.dtype, backend="cutlass").squeeze(0)
             else:
-                alpha = (global_scale * self._global_scale).reciprocal()
-                result = self._gemm(encoded, self._weight, scale, self._scale,
+                alpha = ((quant_scale * self._global_scale).reciprocal()
+                         if not self.quantized and not encoded_input else global_scale * native_global)
+                result = self._gemm(encoded, native_weight, scale, native_scale,
                                     alpha=alpha, out_dtype=self.dtype, block_size=16,
                                     use_8x4_sf_layout=False, backend="cutlass", use_nvfp4=True)
             if self._output_padding:
@@ -172,6 +279,7 @@ class FlashInferLinearBackend:
     def close(self) -> None:
         # The engine drains its runtime before the adapter retires resources.
         self._weight = self._scale = self._global_scale = self._source = None
+        self._quantized_sources = None
         self._closed = True
 
 

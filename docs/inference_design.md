@@ -54,31 +54,40 @@ settings can be named with `guard_attributes`; see the
 
 For an existing store, pass `weights=store` and `model_version=version` to the
 engine. Pass optional `parameter_names={unique_model_parameter_name: store_key}`
-and compute `dtype` to `gpt_adapter`. Tied aliases retain
-their identity. Shapes, dtype, version and resident/retained availability are
+and per-parameter `parameter_dtypes` to `gpt_adapter`. Tied aliases retain
+their identity. Physical shapes, each dtype, version and resident/retained availability are
 checked; a live lease covers every computation and is released after completion.
 The model template can be on meta when externally supplied weights and its
-buffers permit it. Default compute weights support float32, float16 and bfloat16;
-component/backend restrictions also apply.
+buffers permit it. The optional `dtype` argument supplies an ordinary float32,
+float16 or bfloat16 default cast for dense parameters; it is not a global engine
+precision. `output_dtype` controls the logits contract and `cache_dtype` selects
+floating KV storage independently. SDPA/eager can cast KV on append/read;
+FlashInfer paged attention currently requires matching query/KV dtype. FP8/FP4
+KV storage is not implemented. Buffers preserve their source dtype unless
+`buffer_dtypes` explicitly overrides a canonical buffer name.
 
 ## Loading compute weights
 
 `inference.load_weights(adapter, source, device="cpu")` validates canonical
 parameter tensors and returns a new runtime `WeightStore` at version zero.
 `source` is a mapping from the adapter's unique model parameter names to dense,
-nonempty CPU floating tensors, or a path to a Torch file containing exactly that
+nonempty CPU tensors, or a path to a Torch file containing exactly that
 mapping. File loading uses `weights_only=True` and `map_location="cpu"`, with no
 unrestricted-pickle fallback or automatic checkpoint-envelope detection.
 
 The source must contain exactly the names in `adapter.parameters`, with matching
-shapes. `adapter.parameter_names` maps those names to runtime storage keys. All
-source schema validation precedes target store allocation. Runtime copies values
-into independent backing/device storage and converts to the adapter's explicit
-float32, float16 or bfloat16 compute dtype. The caller must keep source tensors
-stable during loading; the returned store retains no mutable source aliases.
-Ordinary conversion is supported; loading quantized weight formats and cross-layout
-resharding are not. Selected components may prepare internal low-precision copies
-from these leased weights; see [internal computation](#internal-low-precision-computation).
+physical shapes. `adapter.parameter_names` maps those names to runtime storage
+keys; `adapter.parameter_dtypes` declares every slot's storage dtype. All schema
+and source-dtype validation precedes target store allocation. Ordinary floating
+sources may convert to float32, float16 or bfloat16 targets. Raw FP8/int8/uint8
+targets require the exact source dtype: loading never quantizes, repacks or
+guesses scale semantics. Payloads and scales are separate real parameters and
+receive the same versioned leases as other weights. The caller must keep source
+tensors stable during loading; runtime makes independent backing/device copies.
+Checkpoint-envelope/name/encoding conversion remains in the format adapter;
+cross-layout resharding is not implemented. Components may use prequantized slots
+or prepare derived copies from floating weights; see
+[low-precision computation](#internal-low-precision-computation).
 
 For engine-owned loading, pass the normalized mapping directly:
 
@@ -291,13 +300,20 @@ interfaces before they can use this engine.
 ## Internal low-precision computation
 
 The [FlashInfer projection selections](component_backends.md#flashinfer-low-precision-projections)
-cover attention QKV/output, dense FFN and vocabulary-head GEMMs. They use FP8 or
-NVFP4 internally while keeping FP16/BF16 input, weight and output contracts.
+cover attention QKV/output, dense FFN and vocabulary-head GEMMs. Floating-weight
+selections derive FP8/NVFP4 copies while preserving FP16/BF16 boundaries. Their
+`_quantized` counterparts declare physical payload/scale parameters directly;
+the same `WeightStore` loads and leases each slot at its declared dtype. They do
+not retain a full floating weight copy. Input and output contracts are selected
+independently; encoded input variants take explicit scale kwargs. The component
+and native backend own the concrete encoding, not the generic adapter or engine.
 [Fused MoE selections](component_backends.md#flashinfer-low-precision-moe) use
-BF16 boundaries and prepare all SwiGLU experts as a group. Modeling retains the
+BF16 activations and prepare all SwiGLU experts as a group. They also offer
+prequantized expert-group slots with a BF16 router. Modeling retains the
 router and selected-top-k softmax; FlashInfer performs fused expert computation
-and combine. Attention-core arithmetic and KV storage retain their existing
-precision; norm and embedding have no new low-precision implementation.
+and combine. Attention-core arithmetic remains floating, and KV storage uses
+supported ordinary floating dtypes independently of parameter storage; norm and
+embedding have no new low-precision implementation.
 Modeling declares computation requirements and consumes scoped kernel bindings;
 the GPT adapter supplies implementations from
 [`backends/low_precision.py`](../tierweave/inference/backends/low_precision.py)
@@ -311,27 +327,35 @@ GPT's `_ComputeKernels` resolves component slots once and shares compatible
 resources by canonical weight keys, implementation and computation geometry.
 `bind_component_kernels` supplies call-scoped implementations through modeling's
 existing utilities; it does not make modeling depend on inference.
-When a head is tied to its embedding table, the head may prepare a quantized copy
-without changing the shared original parameter or embedding lookup.
+For floating-source selections, a head tied to its embedding table may prepare a
+quantized copy without changing the shared original parameter or embedding lookup.
 
-Each backend prepares one quantized weight payload and its scales on first leased
-use. The cache belongs to that adapter and one model version. A changed lease
+Floating-source backends prepare weight payloads/scales on first leased use.
+Prequantized backends instead borrow native-ready slots inside the call and
+retain only required layout conversions: NVFP4 projection scale interleaving
+or NVFP4 expert-group rearrangement. FP8 paths reuse leased payload/scales
+directly. These are explicit backend implementations, not automatic decoding by
+the weight store. The cache belongs to that adapter and one model version. A changed lease
 version, source tensor identity/schema or observable tensor version is rejected;
 rebuild the adapter instead of replacing potentially in-flight copies. Source
 references are weak; no weight lease or activation is retained. Inference tensors
 without mutation counters must still remain immutable within the leased model
 version. Restoring weights requires rebuilding the adapter, even if a restored
-version number matches. Dynamic activation quantization and MoE routing run on
-each call; current routing tensors are not retained in a prepared runner.
+version number matches. Floating activation quantization and MoE routing run on
+each call. Explicit encoded activations and their scales are also call-local;
+neither activations nor current routing tensors remain in a prepared runner.
 
 Storage is bounded to one payload/scales set per distinct prepared projection
-or expert group. Projection alignment pads N/K internally to multiples of 128
-and crops outputs to logical N; original parameter shapes and vocabulary size
-do not change. The MoE backend instead requires aligned hidden/intermediate
-widths. Actual retained bytes enter `adapter.nbytes` after first use, including
-projection padding and deduplicating shared MoE weight-view storage. The original
-FP16/BF16 `WeightStore` remains present, so these additional copies do not reduce
-total weight memory. FlashInfer's per-stream dense GEMM workspaces, temporary MoE
+or expert group. Floating-source projection alignment pads N/K internally to
+multiples of 128 and crops outputs to logical N. Prequantized projections require
+aligned K and already-padded physical N, distinct from logical output/vocabulary
+size. MoE requires aligned hidden/intermediate widths. Actual retained bytes
+enter `adapter.nbytes` after first use, including padding and deduplicating shared
+MoE weight-view storage; borrowed weight slots remain counted by `WeightStore`.
+Floating-source selections retain their FP16/BF16 store plus derived copies, so
+they do not reduce total weight memory. Prequantized selections store only the
+declared payload/scales and any required backend layout copies. FlashInfer's
+per-stream dense GEMM workspaces, temporary MoE
 workspaces and JIT resources remain library-owned overhead, outside this
 accounting and adapter close. The [backend guide](component_backends.md#flashinfer-low-precision-projections)
 gives the admitted library version and resource limits. Native numerical behavior

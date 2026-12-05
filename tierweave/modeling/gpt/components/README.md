@@ -18,7 +18,7 @@ its opening implementation index. Components are selected through the slots in
 | [contracts.py](contracts.py) | Valid mode/input/compute/output precision combinations and logical communication-group requirements |
 | [precision_recipes.py](precision_recipes.py) | Shared precision declarations explicitly selected by factory registrations |
 | [parallel_linear.py](parallel_linear.py) | Official PyTorch TP projection hooks over local parameter storage |
-| [utils.py](utils.py) | Shared optional-library loading, tensor/group guards, prepared linear construction and scoped component-kernel bindings |
+| [utils.py](utils.py) | Shared optional-library loading, tensor/group guards, floating/prequantized linear construction and scoped component-kernel bindings |
 | [__init__.py](__init__.py) | Component factory and registration exports |
 
 Each family file groups one configurable mathematical definition. Compare
@@ -44,7 +44,24 @@ contracts remain FP16/BF16; internal conversions and
 arithmetic belong to the selected backend. The inference adapter supplies scoped
 kernel bindings to the shared prepared-linear helper, without a modeling dependency
 on inference. See the [backend guide](../../../../docs/component_backends.md#flashinfer-low-precision-projections)
-for selections and scope; attention-core arithmetic and KV precision are unchanged.
+for selections and scope; projection selection does not set attention-core or KV precision.
+
+The separate `flashinfer_fp8_quantized` / `flashinfer_nvfp4_quantized` attention
+and head registrations, and `flashinfer_{fp8,nvfp4}_quantized_{gelu,swiglu}` FFNs,
+declare physical tensor parameters instead: `weight`, `weight_scale`, and NVFP4's
+`weight_global_scale`. FP8 payload is E4M3 with a scalar FP32 dequantization scale;
+NVFP4 payload is packed `uint8` with linear E4M3 group-16 scales and a scalar FP32
+global dequantization scale. `parameter_storage_dtypes` declares each slot's dtype;
+the adapter preserves and validates it when loading weights. The native backend's
+`prepare_weight()` can produce those tensors outside modeling.
+
+These factories independently select `input_dtype` and `output_dtype`; output
+defaults to BF16. Attention keeps floating inputs. FFN and head also accept their
+encoded payload dtype, with explicit `input_scale` and, for NVFP4,
+`input_global_scale` call arguments. The default GPT does not insert encoders:
+custom composition supplies those inputs. No module owns a quantizer, native
+backend, cache, or active request. Consult each registration for its distinct
+physical parameter schema and precision ports.
 
 `flashinfer_fp8_moe` and `flashinfer_nvfp4_moe` select a complete fused local
 expert implementation with BF16 boundaries. Modeling keeps ordinary router and
