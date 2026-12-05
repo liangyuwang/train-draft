@@ -49,12 +49,28 @@ by both `TorchModelAdapter` and `gpt_adapter`. Values must be immutable scalars,
 tuples or frozen dataclasses containing such values. Explicit frozen records use
 identity guards; scalar/tuple guards compare types and values.
 
-Attribute owners and current values are resolved at adapter construction. An
+Attribute owners, current values and configuration comparison modes are resolved
+at adapter construction. An
 existing forward-effect declaration contributes its explicit attribute names,
 even if its original RNG proof is no longer valid; inference does not reuse that
-proof. Warm checks read only prepared locations. Authors remain responsible for
-declaring custom computation settings and not mutating unguarded math or weights;
-the adapter cannot infer arbitrary Python forward semantics.
+proof. Ordinary metadata and forward attributes use prepared instance/class
+lookup plans. Shared guards check the relevant raw class attributes and method
+resolution order; unchanged missing attributes need only direct dictionary
+lookups. Class changes invalidate this access shortcut, then normal lookup
+compares the effective value against the original expectation. They do not
+automatically reject a model whose guarded values remain unchanged. Descriptors,
+custom attribute handlers and registered-slot collisions retain normal lookup.
+
+Static layout declarations reuse their prepared result while the declaration
+reference and absence of a provider remain valid. Dynamic providers are queried
+on every check. Empty registries and hook maps avoid temporary iterators, but
+nonempty maps still check live order and object identity. Parameter shapes,
+mode, guarded configuration and computation-buffer mutations remain checked;
+these plans do not make all validation constant-time or cache a successful check
+indefinitely. Weight versions, live leases and completion remain per-execution
+contracts. Authors remain responsible for declaring custom computation settings
+and not mutating unguarded math or weights; the adapter cannot infer arbitrary
+Python forward semantics.
 
 See the [parent guide](../README.md),
 [inference contract](../../../docs/inference_design.md) and

@@ -230,7 +230,11 @@ passes no persistent inference cache.
 identities are block paths, but the schema does not require a layer number.
 The adapter resolves static declarations and parameter aliases before execution;
 warm calls guard prepared owners rather than rediscovering module trees or
-rebuilding descriptors. Training and inference share the runtime backend's
+rebuilding descriptors. Prepared attribute access and configuration comparison
+plans avoid repeated lookup discovery; relevant class changes invalidate the
+shortcut, while dynamic providers retain live validation. See the
+[adapter contract](../tierweave/inference/adapters/README.md) for invalidation
+and fallback boundaries. Training and inference share the runtime backend's
 prepared parameter injection, preserving hooks, ties and exception restoration.
 Unknown dynamic modules retain a strict validated fallback.
 

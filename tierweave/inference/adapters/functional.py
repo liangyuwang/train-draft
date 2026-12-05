@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import fields, is_dataclass
-from types import MappingProxyType
+from types import FunctionType, GetSetDescriptorType, MappingProxyType, MethodType
 from typing import Any, Callable, Mapping, Sequence
 
 from ...core.model_state import KVCacheSpec
@@ -15,6 +15,9 @@ from ..contracts import ModelLimits
 
 
 _ABSENT = object()
+_DYNAMIC = object()
+_PLAIN_TYPES = (str, int, float, bool, type(None), tuple, frozenset, bytes)
+_IDENTITY_TYPES = (*_PLAIN_TYPES, FunctionType, MethodType)
 _METADATA = ("_tierweave_component_info", "_tierweave_component_binding", "_tierweave_contracts_unknown",
              "_tierweave_parameter_sharding_contract", "parallel_group", "parallel_process_group",
              "parallel_signature", "parallel_adapter", "parallel_communication", "parallel_routing",
@@ -23,6 +26,8 @@ _HOOKS = ("_forward_pre_hooks", "_forward_hooks", "_forward_hooks_with_kwargs",
           "_forward_pre_hooks_with_kwargs", "_forward_hooks_always_called",
           "_backward_pre_hooks", "_backward_hooks")
 _STATE_CONFIGURATION = ("cache_key", "cache_spec_static", "cache_specs_static")
+_LAYOUT_ATTRIBUTES = ("parameter_layout_contract", "_tierweave_parameter_layout_contract")
+_PREPARED_ATTRIBUTES = ("forward", *_METADATA, *_LAYOUT_ATTRIBUTES)
 
 
 def _identity(value: Any) -> Any:
@@ -108,11 +113,16 @@ class TorchModelAdapter:
         self.cache_backends: Mapping[str, Any] = MappingProxyType({})
         self._device = None
         self._closed = False
+        self._attribute_defaults = {}
+        self._class_mros = {}
+        self._class_attributes = {}
+        access = {id(child): self._prepare_attribute_access(child) for child in modules}
         self._guards = tuple(
-            (child, tuple(child._modules.items()), tuple(child._parameters.items()), tuple(child._buffers.items()),
-             _identity(child.forward), tuple((name, _identity(getattr(child, name, _ABSENT))) for name in _METADATA))
+            (child, type(child), tuple(child._modules.items()), tuple(child._parameters.items()), tuple(child._buffers.items()),
+             tuple((name, _identity(getattr(child, name, _ABSENT)), access[id(child)][name])
+                   for name in ("forward", *_METADATA)))
             for child in modules)
-        self._configuration_guards: dict[tuple[int, str], tuple[Any, str, Any]] = {}
+        self._configuration_guards: dict[tuple[int, str], tuple[Any, str, Any, bool]] = {}
         # Exact known implementations have explicit computation requirements.
         # Custom subclasses supply their own declarations; unrelated fields are
         # never inferred from __dict__, scalar types or dataclass types.
@@ -150,7 +160,8 @@ class TorchModelAdapter:
         self._layouts, self._packs, checks, occupied = [], [], {}, set()
         for path, child in self._nodes:
             contract = validate_parameter_layout_contract(child)
-            self._layouts.append((child, contract))
+            self._layouts.append((child, type(child), contract,
+                                  *(access[id(child)][name] for name in _LAYOUT_ATTRIBUTES)))
             if contract is None:
                 continue
             prefix = path + "." if path else ""
@@ -164,6 +175,50 @@ class TorchModelAdapter:
                 self._packs.append((id(child), pack.name, pack.bind(binding, name=prefix + pack.name)))
         self._parameter_checks = MappingProxyType(checks)
 
+    def _prepare_attribute_access(self, module: Any) -> Mapping[str, Any]:
+        """Cache ordinary Python lookup without changing module dictionaries.
+
+        Relevant class slots are shared guards. Descriptors, custom attribute
+        handlers and registered tensor/child names keep normal getattr semantics.
+        A changed class only invalidates this shortcut, not the expected values.
+        """
+        from torch import nn
+
+        cls = type(module)
+        defaults = self._attribute_defaults.get(cls)
+        if defaults is None:
+            defaults = dict.fromkeys(_PREPARED_ATTRIBUTES, _DYNAMIC)
+            mro = cls.__mro__
+            dictionary = next((vars(base)["__dict__"] for base in mro if "__dict__" in vars(base)), None)
+            if (type(cls) is type and cls.__getattribute__ is nn.Module.__getattribute__
+                    and cls.__getattr__ is nn.Module.__getattr__
+                    and type(dictionary) is GetSetDescriptorType):
+                self._class_mros[cls] = mro
+                names = (*_PREPARED_ATTRIBUTES, "__getattribute__", "__getattr__", "__dict__")
+                for base in mro:
+                    if base not in self._class_attributes:
+                        namespace = vars(base)
+                        self._class_attributes[base] = tuple((name, namespace.get(name, _ABSENT)) for name in names)
+                for name in _PREPARED_ATTRIBUTES:
+                    value = next((vars(base)[name] for base in mro if name in vars(base)), _ABSENT)
+                    if value is _ABSENT or type(value) in (*_PLAIN_TYPES, FunctionType):
+                        defaults[name] = value
+            self._attribute_defaults[cls] = defaults
+        return {name: (_DYNAMIC if any(name in registry for registry in
+                                      (module._parameters, module._buffers, module._modules)) else value)
+                for name, value in defaults.items()}
+
+    def _attribute_classes_current(self) -> bool:
+        for cls, mro in self._class_mros.items():
+            if cls.__mro__ is not mro:
+                return False
+        for cls, attributes in self._class_attributes.items():
+            namespace = vars(cls)
+            for name, original in attributes:
+                if namespace.get(name, _ABSENT) is not original:
+                    return False
+        return True
+
     def _guard_attributes(self, owner: Any, names: Sequence[str]) -> None:
         """Resolve an adapter's explicit configuration requirements at setup."""
         for name in names:
@@ -172,7 +227,7 @@ class TorchModelAdapter:
             value = getattr(owner, name)
             if not _configuration_value(value):
                 raise TypeError("Guarded configuration must contain immutable scalar, tuple or frozen-dataclass values")
-            self._configuration_guards[id(owner), name] = (owner, name, value)
+            self._configuration_guards[id(owner), name] = (owner, name, value, is_dataclass(value))
 
     @property
     def nbytes(self) -> int:
@@ -215,30 +270,54 @@ class TorchModelAdapter:
             if len(current) != len(self._nodes) or any(
                     path != old_path or child is not old for (path, child), (old_path, old) in zip(current, self._nodes)):
                 raise RuntimeError("Model topology changed; rebuild the inference adapter")
-        for child, children, parameters, buffers, forward, metadata in self._guards:
-            if child.training or _identity(child.forward) is not forward:
+        classes_current = self._attribute_classes_current()
+        for child, cls, children, parameters, buffers, metadata in self._guards:
+            if child.training:
                 raise RuntimeError("Model mode or implementation changed; rebuild the inference adapter")
             for current, previous in ((child._modules, children), (child._parameters, parameters), (child._buffers, buffers)):
-                if len(current) != len(previous) or any(
-                        name != old_name or value is not old for (name, value), (old_name, old) in zip(current.items(), previous)):
+                if len(current) != len(previous):
                     raise RuntimeError("Model structure changed; rebuild the inference adapter")
-            for name, original in metadata:
-                current = _identity(getattr(child, name, _ABSENT))
-                if current is not original:
-                    raise RuntimeError("Model metadata changed; rebuild the inference adapter")
-        for owner, name, original in self._configuration_guards.values():
+                if previous:
+                    for (name, value), (old_name, old) in zip(current.items(), previous):
+                        if name != old_name or value is not old:
+                            raise RuntimeError("Model structure changed; rebuild the inference adapter")
+            direct = classes_current and type(child) is cls and cls in self._class_mros
+            namespace = child.__dict__ if direct else None
+            direct = direct and type(namespace) is dict
+            for name, original, default in metadata:
+                if direct and default is not _DYNAMIC:
+                    current = namespace.get(name, default)
+                    if current is _ABSENT and original is _ABSENT:
+                        continue
+                    if type(current) in _IDENTITY_TYPES and _identity(current) is original:
+                        continue
+                if _identity(getattr(child, name, _ABSENT)) is not original:
+                    kind = "mode or implementation" if name == "forward" else "metadata"
+                    raise RuntimeError(f"Model {kind} changed; rebuild the inference adapter")
+        for owner, name, original, identity in self._configuration_guards.values():
             current = getattr(owner, name, _ABSENT)
-            changed = (current is not original if is_dataclass(original)
+            changed = (current is not original if identity
                        else type(current) is not type(original) or current != original)
             if changed:
                 raise RuntimeError(f"Model configuration attribute {name!r} changed; rebuild the inference adapter")
         for owner, name, original in self._hooks:
             current = getattr(owner, name)
-            if len(current) != len(original) or any(
-                    key != previous or callback is not old
-                    for (key, callback), (previous, old) in zip(current.items(), original)):
+            if len(current) != len(original):
                 raise RuntimeError("Model hooks changed; rebuild the inference adapter")
-        for module, original in self._layouts:
+            if original:
+                for (key, callback), (previous, old) in zip(current.items(), original):
+                    if key != previous or callback is not old:
+                        raise RuntimeError("Model hooks changed; rebuild the inference adapter")
+        for module, cls, original, provider, declaration in self._layouts:
+            if (classes_current and type(module) is cls
+                    and provider is not _DYNAMIC and declaration is not _DYNAMIC):
+                namespace = module.__dict__
+                if type(namespace) is dict:
+                    current_provider = namespace.get("parameter_layout_contract", provider)
+                    current = namespace.get("_tierweave_parameter_layout_contract", declaration)
+                    if ((current_provider is _ABSENT or current_provider is None)
+                            and (current is original or current is _ABSENT and original is None)):
+                        continue
             current = get_parameter_layout_contract(module)
             if current is not original and current != original:
                 raise RuntimeError("Parameter layout declarations changed; rebuild the inference adapter")

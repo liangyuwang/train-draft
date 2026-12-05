@@ -152,6 +152,12 @@ the relevant references or structural fields, rather than rediscovering the
 tree. Custom dynamic declaration providers retain validation unless they supply
 an explicit immutable contract. Disabling `strict` or tie handling alone is not
 a substitute for proving parameter coverage and alias equivalence.
+Prepare attribute-access and comparison strategies as well as attribute names.
+An access shortcut needs evidence for Python class/descriptor semantics; when
+that evidence changes, use normal lookup against the original expected values.
+Plain mutable dictionaries still require live content checks unless mutations
+are reliably observed. Do not cache a successful validation without an
+invalidation rule.
 
 For storage, distinguish a static recipe from an allocation. A recipe can cache
 shape/dtype variants and offsets. A persistent arena/slot can also cache views

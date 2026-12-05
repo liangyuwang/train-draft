@@ -1,5 +1,39 @@
 # Validation boundaries
 
+## Prepared inference attribute guards (2026-12-05)
+
+Inference guards now reuse prepared metadata/forward attribute access,
+configuration comparison modes and static layout declarations. Relevant class
+slots and method-resolution order invalidate only the access shortcut; dynamic
+attributes and layout providers retain live checks against the original expected
+values. Nonempty registries, hooks, parameter shapes and execution lifetimes
+remain checked. No model dictionary or class is replaced by the adapter.
+
+The targeted adapter/engine suite ran **49 tests with no failures or skips**.
+The final complete suite ran **1,797 tests with 24 skips and no failures** in
+84.194 seconds in the same existing CPU environment.
+Twenty guard tests cover warm lookup reuse, instance/class/MRO and descriptor
+changes, custom attribute and dictionary behavior, metadata normalization,
+parameter shape mutation, dynamic layouts and hook ordering. Existing execution
+tests retain logits, cache append, mutation and failure-restoration coverage.
+
+An unprofiled same-process comparison against `7c81751` used Python 3.11.10,
+PyTorch 2.5.1, macOS ARM64, one CPU thread and meta model parameters. Each adapter
+received 20 warm checks, then seven alternating samples of 100 checks. Median
+milliseconds per check were:
+
+| Model geometry | Before | After |
+| --- | ---: | ---: |
+| 123.7M, 12 layers | 1.318 | 0.257 |
+| 0.536B, 24 layers | 2.433 | 0.498 |
+
+These isolate host-side guard cost, not model computation or end-to-end NVIDIA GPU
+decode throughput. Ordinary dictionary checks still scale with model structure;
+the optimization does not claim constant-time validation. Temporary measurement
+scripts and outputs remain outside the repository. Static checks validated 417
+Python files and 195 project modules; all 838 relative Markdown links and
+`git diff --check` passed.
+
 ## nanoGPT workflow organization and shared model configuration (2026-12-04)
 
 After grouping training entry points under `training/` and separating shared
