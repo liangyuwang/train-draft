@@ -330,7 +330,10 @@ def parameter_transfer_blocks(
     occur. Runtime allocation and slot admission use this exact calculation.
     Persistent arenas retain their separately validated no-padding geometry.
     """
+    from .weights import WEIGHT_STORAGE_DTYPES
+
     widths = {"float16": 2, "bfloat16": 2, "float32": 4, "float64": 8}
+    widths.update((dtype, 1) for dtype in WEIGHT_STORAGE_DTYPES - widths.keys())
     selected = tuple(layout for layout in layouts if layout.key_set.issubset(parameters))
     members = {key: layout for layout in selected for key in layout.keys}
     if len(members) != sum(len(layout.keys) for layout in selected):
@@ -342,7 +345,7 @@ def parameter_transfer_blocks(
     blocks, offsets = [], {}
     for key, (numel, dtype) in parameters.items():
         if type(numel) is not int or numel < 0 or dtype not in widths:
-            raise ValueError("Transfer parameters require nonnegative element counts and floating dtypes")
+            raise ValueError("Transfer parameters require nonnegative element counts and supported storage dtypes")
         layout = members.get(key)
         if layout is not None and key != layout.first_key:
             continue

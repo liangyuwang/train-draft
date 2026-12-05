@@ -34,7 +34,11 @@ For weight loading, start with `load_weights(adapter, source, device="cpu")` in
 Torch file initialize a caller-owned `WeightStore`. `InferenceEngine(weight_values=...)`
 owns its new store; `weights=store` borrows an existing one. Model recipes own
 format/configuration interpretation and tied-source normalization; buffers remain
-adapter-owned. See the [loading contract](../../docs/inference_design.md#loading-compute-weights)
+adapter-owned. Each physical parameter has its own dtype: dense floating sources
+may be converted, while raw FP8/int8/uint8 payloads must match exactly. Checkpoint
+scales are ordinary declared parameter slots and share weight leases and versions.
+Logits and KV storage use independent adapter dtype declarations. See the
+[loading contract](../../docs/inference_design.md#loading-compute-weights)
 for exact source validation, dtype, ownership and version rules. Loading reuses
 runtime storage without depending on training checkpointing, and does not provide
 online updates or cross-layout resharding.

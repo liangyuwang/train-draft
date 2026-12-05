@@ -8,8 +8,10 @@ Symbol index (private helpers, not registered components):
     _check_te_tensor         Local hidden/parameter and DualChunkSwap shape checks.
     _check_te_qkv            Projected QKV dtype/device and CP stream checks.
     _parameter_check_values  Current logical or certified physical weight views.
-    bind_component_kernels Call-scoped external component implementations.
+    bind_component_kernels  Call-scoped external component implementations.
     _prepared_linear        Ordinary Linear slots with an adapted projection.
+    _quantized_linear       Physical payload/scale slots and explicit input scales.
+    _quantized_contracts    Independent activation, weight/scale and output ports.
 
 Backend-specific computation stays in its component file. TE asynchronous
 completion belongs to training/adapters/transformer_engine.py.
@@ -56,9 +58,16 @@ def _prepared_linear_type():
     from torch import nn
 
     class Projection(nn.Linear):
-        def forward(self, hidden):
+        def forward(self, hidden, *, input_scale=None, input_global_scale=None):
             if self.training or torch.is_grad_enabled() or torch.is_autocast_enabled(hidden.device.type):
                 raise RuntimeError("Prepared projections require eval, disabled gradients and explicit precision")
+            if getattr(self, "projection_quantized", False):
+                return _get_component_kernel(self)(
+                    hidden, self.weight, self.bias, weight_scale=self.weight_scale,
+                    weight_global_scale=getattr(self, "weight_global_scale", None),
+                    input_scale=input_scale, input_global_scale=input_global_scale)
+            if input_scale is not None or input_global_scale is not None:
+                raise ValueError("This projection does not declare encoded activation inputs")
             return _get_component_kernel(self)(hidden, self.weight, self.bias)
 
     return Projection
@@ -68,6 +77,74 @@ def _prepared_linear(in_features: int, out_features: int, *, bias: bool, backend
     module = _prepared_linear_type()(in_features, out_features, bias=bias)
     module.projection_backend = backend
     return module
+
+
+def _quantized_linear(in_features: int, out_features: int, *, bias: bool, backend: str,
+                      output_dtype: str = "bfloat16", input_dtype: str | None = None) -> Any:
+    """Declare ordinary physical tensor slots; native preparation is external.
+
+    FP8 stores a scalar FP32 dequant scale. NVFP4 stores linear E4M3 group-16
+    scales plus a scalar FP32 global dequant scale. Output rows are padded to
+    128 in storage and cropped by the implementation to ``out_features``.
+    """
+    import torch
+    from torch import nn
+
+    input_dtype = output_dtype if input_dtype is None else input_dtype
+    encoded_dtype = "float8_e4m3fn" if backend == "flashinfer_fp8" else "uint8"
+    if output_dtype not in ("float16", "bfloat16") or input_dtype not in ("float16", "bfloat16", encoded_dtype):
+        raise ValueError("Unsupported quantized projection input/output dtype")
+    if in_features % 128:
+        raise ValueError("Prequantized projection input width must be a multiple of 128")
+    module = _prepared_linear_type()(in_features, out_features, bias=bias, device="meta")
+    padded_outputs = ((out_features + 127) // 128) * 128
+    fp8 = backend == "flashinfer_fp8"
+    module.weight = nn.Parameter(torch.zeros(padded_outputs, in_features if fp8 else in_features // 2,
+                                             dtype=torch.float8_e4m3fn if fp8 else torch.uint8), requires_grad=False)
+    module.weight_scale = nn.Parameter(torch.ones((1,) if fp8 else (padded_outputs, in_features // 16),
+                                                  dtype=torch.float32 if fp8 else torch.float8_e4m3fn),
+                                       requires_grad=False)
+    if not fp8:
+        module.weight_global_scale = nn.Parameter(torch.ones(1, dtype=torch.float32), requires_grad=False)
+    if bias:
+        module.bias = nn.Parameter(torch.zeros(out_features, dtype=getattr(torch, output_dtype)), requires_grad=False)
+    module.projection_backend = backend
+    module.projection_quantized = True
+    module.projection_input_dtype, module.projection_output_dtype = input_dtype, output_dtype
+    module.parameter_storage_dtypes = tuple((name, str(value.dtype).removeprefix("torch."))
+                                            for name, value in module.named_parameters(recurse=False))
+    return module
+
+
+def _quantized_contracts(recipe: str, backend: str, *, encoded_inputs: bool = True, bias: bool = True):
+    """Describe physical weight/scale ports independently of activation dtypes."""
+    from ....core.precision import AdapterComputePrecision
+    from .contracts import ComponentContract
+
+    fp8 = backend == "flashinfer_fp8"
+    weight_dtype = "float8_e4m3fn" if fp8 else "uint8"
+    result = []
+    inputs = ("float16", "bfloat16", weight_dtype) if encoded_inputs else ("float16", "bfloat16")
+    for input_dtype in inputs:
+        for output_dtype in ("float16", "bfloat16"):
+            ports = {"activation": input_dtype, "weight": weight_dtype,
+                     "weight_scale": "float32" if fp8 else "float8_e4m3fn"}
+            if bias:
+                ports["bias"] = output_dtype
+            if not fp8:
+                ports["weight_global_scale"] = "float32"
+            if input_dtype == weight_dtype:
+                ports["input_scale"] = "float32" if fp8 else "float8_e4m3fn"
+                if not fp8:
+                    ports["input_global_scale"] = "float32"
+            result.append(ComponentContract(
+                f"{input_dtype}-{output_dtype}", ("prefill", "decode"),
+                AdapterComputePrecision(f"{recipe}.forward.v1", inputs=ports,
+                                        outputs={"activation": output_dtype}, guarantees={}),
+                constraints=("FP8 uses scalar dequantization; NVFP4 uses linear group-16 block scales and global dequantization.",
+                             "Physical output rows are padded to 128; input width is a multiple of 128.",
+                             "Encoded activation scale tensors are explicit call arguments; outputs are floating tensors.")))
+    return tuple(result)
 
 
 def _parameter_check_values(module: Any) -> tuple[Any, ...]:

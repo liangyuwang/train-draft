@@ -58,6 +58,16 @@ mathematics, gradient accumulation, phase selection and training schedules.
 See [package boundaries](../../docs/package_structure.md) before adding a
 dependency or moving an implementation.
 
+`WeightStore` manages physical tensor slots, including separately declared
+encoded weights and scales. The supported raw dtypes are listed by
+`core.weights.WEIGHT_STORAGE_DTYPES`: FP8 and byte storage requires an exact
+source dtype; runtime never interprets or quantizes those values. Existing
+FP16/BF16/FP32 targets retain floating conversion. Adapters own logical shapes,
+scale meanings and native layouts, and acquire all payload/scale slots together
+at one version. Registration and restore validate physical tensor geometry;
+restore remains a drained boundary requiring prepared consumers to be rebuilt.
+Typed staging pools account for the actual bytes of each slot.
+
 Task actions execute on their declared lane. CUDA actions register asynchronous
 work with `TaskContext.track_work` and retain transfer inputs through completion;
 CPU consumers wait for actual completion. Leases and resource reservations retire

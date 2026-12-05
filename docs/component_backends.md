@@ -224,6 +224,58 @@ kernel calls still contribute per-call cost. CPU/mock tests do not establish
 native accuracy or throughput; consult [validation](validation.md) for actual
 hardware evidence.
 
+Prequantized selections use real parameter slots instead of retaining the
+floating weights above. This follows the physical weight/scale registration in
+[SGLang](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/layers/quantization/modelopt_quant.py)
+and [vLLM](https://github.com/vllm-project/vllm/blob/main/vllm/model_executor/layers/quantization/fp8.py).
+Checkpoint scale conventions and kernel layouts still require explicit format
+adaptation to the schemas below.
+
+| Slot | Selection |
+| --- | --- |
+| `attention`, `head` | `flashinfer_fp8_quantized`, `flashinfer_nvfp4_quantized` |
+| `mlp` | `flashinfer_fp8_quantized_gelu`, `flashinfer_nvfp4_quantized_gelu`, `flashinfer_fp8_quantized_swiglu`, `flashinfer_nvfp4_quantized_swiglu` |
+
+These factories take `output_dtype="bfloat16"` and optional `input_dtype` strings
+through `partial`; omitted input dtype equals the output dtype. FP16 and BF16
+inputs/outputs are independently selectable. FFN/head also admit encoded inputs;
+attention accepts only floating inputs and keeps its existing SDPA/FlashInfer
+attention-core selection. Composition must connect compatible ports; no implicit
+graph-wide cast or quantization is inserted.
+
+For logical weight `[N,K]`, K must be a multiple of 128 and `Np=ceil(N/128)*128`.
+Each projection declares the following physical parameter schema:
+
+| Slot | FP8 | NVFP4 |
+| --- | --- | --- |
+| `weight` | E4M3 `[Np,K]` | uint8 `[Np,K/2]`, E2M1 codes packed low nibble first |
+| `weight_scale` | FP32 `[1]` dequantization multiplier | E4M3 `[Np,K/16]` linear block dequantization scales |
+| `weight_global_scale` | absent | FP32 `[1]` global dequantization multiplier |
+| `bias`, when enabled | output dtype `[N]` | output dtype `[N]` |
+
+Logical output size stays N; the backend crops padded rows. NVFP4 values decode
+as E2M1 value times block scale times global scale. `prepare_weight()` on a
+prepared quantized projection backend converts a floating logical matrix into
+these named tensors for an offline format adapter; generic weight loading never
+does this conversion. The format adapter must supply padding and this declared
+encoding, not just a checkpoint's arbitrary FP8/FP4 tensor. Avoid `model.to(dtype)`
+on mixed encoded slots: `gpt_adapter(dtype=...)` casts ordinary parameters while
+preserving the component's declared physical payload/scale types.
+
+An encoded FP8 input has shape `[...,K]` plus `input_scale` FP32 `[1]`; NVFP4
+has uint8 `[...,K/2]`, `input_scale` E4M3 `[M,K/16]` in linear order and
+`input_global_scale` FP32 `[1]`, where M is the flattened row count. These are
+explicit call kwargs owned by the component/kernel contract. They do not persist
+as module request state. Outputs remain ordinary FP16/BF16 tensors. Floating
+inputs are dynamically quantized per call; encoded inputs are used directly.
+
+Prequantized FP8 weight/scales are borrowed from the current lease. NVFP4 retains
+only an interleaved scale copy for the kernel; payload and global scale stay in
+`WeightStore`. Extra retained bytes enter `adapter.nbytes`; weight-store bytes
+are not counted again. Native workspaces remain the external overhead described
+above. An encoded head cannot alias an ordinary floating embedding table;
+floating-source head selections still support their original shared parameter.
+
 ## FlashInfer low-precision MoE
 
 `use_components(mlp="flashinfer_fp8_moe")` or `flashinfer_nvfp4_moe` selects
@@ -261,6 +313,25 @@ backend rejects an enabled setting at construction and execution and passes
 explicit `nvfp4_4over6=None` to the kernel; it does not mutate the environment.
 CPU/mock coverage does not establish GPU accuracy or throughput.
 
+`flashinfer_fp8_quantized_moe` and `flashinfer_nvfp4_quantized_moe` keep the same
+local BF16 routing/input/output contract and aligned H/I requirements, but declare
+one physical expert group. With E experts, hidden width H and intermediate width
+I, `w13_weight` stores `[up, gate]` rows and `w2_weight` stores down weights:
+
+| Slot | FP8 | NVFP4 |
+| --- | --- | --- |
+| `w13_weight`, `w2_weight` | E4M3 `[E,2I,H]`, `[E,H,I]` | uint8 `[E,2I,H/2]`, `[E,H,I/2]` |
+| `w13_scale`, `w2_scale` | FP32 `[E,2I/128,H/128]`, `[E,H/128,I/128]` | E4M3 `[E,2I,H/16]`, `[E,H,I/16]` |
+| `w13_global_scale`, `w2_global_scale` | absent | FP32 `[E,2]` in `[up,gate]` order, `[E]` |
+
+FP8 scales are 128x128 block dequantization multipliers. NVFP4 uses the same
+linear group-16 scale/global multiplier semantics and nibble order as the dense
+representation. FP8 groups are passed directly from the lease; NVFP4 groups are
+reordered/shuffled once through public FlashInfer layout helpers, without
+re-quantizing the checkpoint. Only those derived allocations are backend-owned.
+Routing and activation preparation remain per-call; this does not add inference
+EP or an encoded-input MoE interface.
+
 FlashInfer provides the complete local fused path needed here. Other libraries
 remain distinct implementations: [DeepGEMM](https://github.com/deepseek-ai/DeepGEMM#interfaces)
 offers FP8 grouped kernels and a separate Mega MoE interface with communication
@@ -294,15 +365,18 @@ The explicit training bridge is
 | `autocast` | Declared autocast policy. All builtin records currently use `disabled`. |
 
 Forward's standard ports are `inputs["activation"]`, `inputs["weight"]` and
-`outputs["activation"]`. The weight port covers all trainable parameters in
-the builtin's canonical combination. Backward declares `output_gradient`, the
+`outputs["activation"]`. The weight port identifies the payload representation;
+mixed encoded components additionally declare scale, global-scale, bias or router
+ports. Physical names/shapes remain in the component's parameter schema.
+Backward declares `output_gradient`, the
 saved `activation` and `weight` inputs, and `input_gradient`/`weight_gradient`
 outputs. Learned embeddings take integer token IDs at the activation input,
 produce floating activations and have no input-gradient port. Their eight
 combinations pair int32/int64 IDs with four floating table dtypes.
 
-All other current records describe matching activation/parameter/output dtypes
-with autocast disabled. This is an explicit supported subset, not an exhaustive
+Ordinary floating records describe matching activation/parameter/output dtypes
+with autocast disabled; quantized inference records select these ports
+independently. These are explicit supported subsets, not an exhaustive
 enumeration of every direct-call or autocast combination accepted by PyTorch or
 an optional backend. In particular, the FlashAttention wrappers can still accept
 autocast projections outside these bound contracts. Registering the subset does
@@ -394,15 +468,19 @@ The catalogue contains:
 | Embedding | `learned` | training, prefill |
 | Attention | `sdpa`, `eager`, `flash_attn`, `flash_attn4`, `context_parallel`, `tensor_parallel`, `torch_tensor_parallel` | training, prefill |
 | Cached/low-precision Attention | `flashinfer`, `flashinfer_fp8`, `flashinfer_nvfp4` | prefill, decode |
+| Prequantized Attention | `flashinfer_fp8_quantized`, `flashinfer_nvfp4_quantized` | prefill, decode |
 | TE CP Attention | `te_context_parallel` | training |
 | Gated DeltaNet | `gated_delta`, `fla_gated_delta` | training, prefill |
 | Dense FFN (`mlp` slot) | `gelu`, `swiglu`, `liger_swiglu` | training, prefill, decode |
 | Low-precision dense FFN (`mlp` slot) | `flashinfer_fp8_gelu`, `flashinfer_fp8_swiglu`, `flashinfer_nvfp4_gelu`, `flashinfer_nvfp4_swiglu` | prefill, decode |
+| Prequantized dense FFN (`mlp` slot) | `flashinfer_fp8_quantized_gelu`, `flashinfer_fp8_quantized_swiglu`, `flashinfer_nvfp4_quantized_gelu`, `flashinfer_nvfp4_quantized_swiglu` | prefill, decode |
 | MoE (`mlp` slot) | `expert_parallel`, `scattermoe`, `sonicmoe`, `deep_ep_deepgemm`, `flash_comm` | training, prefill, decode |
 | Low-precision MoE (`mlp` slot) | `flashinfer_fp8_moe`, `flashinfer_nvfp4_moe` | prefill, decode |
+| Prequantized MoE (`mlp` slot) | `flashinfer_fp8_quantized_moe`, `flashinfer_nvfp4_quantized_moe` | prefill, decode |
 | Norm | `rms_norm`, `torch_rms_norm`, `liger_rms_norm` | training, prefill, decode |
 | Head | `linear` | training, prefill, decode |
 | Low-precision Head | `flashinfer_fp8`, `flashinfer_nvfp4` | prefill, decode |
+| Prequantized Head | `flashinfer_fp8_quantized`, `flashinfer_nvfp4_quantized` | prefill, decode |
 
 `context_parallel` needs explicit `group` (`GroupSpec`) and `process_group`
 (native handle); `expert_parallel` additionally needs `num_experts`.

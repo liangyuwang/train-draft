@@ -13,7 +13,7 @@ The main shared exports are listed in [__init__.py](__init__.py).
 | [collectives.py](collectives.py) | Shared CPU collective routes and payload/source descriptions |
 | [fused.py](fused.py) | `FusedOpContract`, resource scheduling policy and completion-order requirements |
 | [topology.py](topology.py), [pipeline_layout.py](pipeline_layout.py) | Physical memory/transfer topology and placement of logical pipeline chunks |
-| [storage.py](storage.py), [weights.py](weights.py) | Storage arena geometry and the read-only `WeightView` lease protocol |
+| [storage.py](storage.py), [weights.py](weights.py) | Storage arena geometry, physical weight dtype declarations and the read-only `WeightView` lease protocol |
 | [tensors.py](tensors.py) | `TensorSpec` boundary shape/dtype checks and allocation through a supplied backend |
 | [parameter_layout.py](parameter_layout.py) | Direct/packed parameter contracts, transfer spans and call-scoped physical views |
 | [parameter_sharding.py](parameter_sharding.py) | Global-to-local parameter coordinates, explicit shard declarations and collection from composed modules |

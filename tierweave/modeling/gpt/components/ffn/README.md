@@ -6,7 +6,7 @@ contracts; each file's opening index identifies its implementations.
 
 | File | Main entries and responsibility |
 | --- | --- |
-| [dense.py](dense.py) | `gelu_mlp`, `swiglu_mlp`, `liger_swiglu_mlp` and `flashinfer_{fp8,nvfp4}_{gelu,swiglu}_mlp`; dense projections with activation or gating |
+| [dense.py](dense.py) | `gelu_mlp`, `swiglu_mlp`, `liger_swiglu_mlp`, `flashinfer_{fp8,nvfp4}_{gelu,swiglu}_mlp` and corresponding `_quantized_` factories; dense projections with activation or gating |
 | [moe.py](moe.py) | `build_expert_parallel_moe`, `build_scattermoe`, `build_sonicmoe`, `build_deep_ep_deepgemm_moe`, `build_flash_comm_moe`, `flashinfer_fp8_moe`, `flashinfer_nvfp4_moe`; routing, expert computation and combine |
 | [__init__.py](__init__.py) | Dense and MoE factory exports |
 
@@ -24,6 +24,17 @@ requirement; the inference adapter binds the optional backend and owns derived
 weight resources. Internal quantization does not become a framework precision
 control. Exact dependency, device and width limits are in the registrations and
 [backend guide](../../../../../docs/component_backends.md#flashinfer-low-precision-projections).
+
+`flashinfer_{fp8,nvfp4}_quantized_{gelu,swiglu}` use separate physical payload/scale
+schemas, with ordinary non-trainable tensor parameters. See the
+[shared component guide](../README.md) for scale layouts and dtype declarations.
+Hidden and intermediate widths must be divisible by 128. Factories accept
+independent `input_dtype` and `output_dtype` choices; floating output defaults to
+BF16. For explicit FP8 input, call `mlp(payload, input_scale=scale)`; for packed
+NVFP4 also pass `input_global_scale`. Those scales reach the gate/up projections,
+while activation, gating and the down-projection input stay in output dtype.
+The component performs no input encoding; custom Block/Model composition must
+provide the declared payload and scales.
 
 `flashinfer_fp8_moe` and `flashinfer_nvfp4_moe` select fused local SwiGLU expert
 computation for prefill/decode, with BF16 boundaries, no bias and aligned expert

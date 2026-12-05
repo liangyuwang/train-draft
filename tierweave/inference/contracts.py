@@ -22,11 +22,15 @@ class InferenceAdapter(Protocol):
     adapter. Invocation tensors and weight views are borrowed for one forward.
     Backend resources created by prepare are bounded and retired by close only
     after the engine has observed completion.
+    Parameter dtypes describe individual physical slots, including quantized
+    payloads and scales. Logits and KV storage have independent dtype contracts.
     """
 
     limits: ModelLimits
-    dtype: Any
+    output_dtype: Any
+    cache_dtype: Any
     parameters: Mapping[str, Any]
+    parameter_dtypes: Mapping[str, Any]
     parameter_names: Mapping[str, str]
     parameter_keys: tuple[str, ...]
     cache_specs: tuple[Any, ...]

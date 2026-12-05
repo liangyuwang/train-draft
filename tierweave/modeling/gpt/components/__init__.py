@@ -36,15 +36,20 @@ from .attention import (
     build_torch_tensor_parallel_attention,
     flash_attention, flash_attention4, flashinfer_attention, sdpa_attention,
     flashinfer_fp8_attention, flashinfer_nvfp4_attention,
+    flashinfer_fp8_quantized_attention, flashinfer_nvfp4_quantized_attention,
     gated_delta_attention, fla_gated_delta_attention,
 )
 from .embedding import learned_embedding
-from .head import linear_head, flashinfer_fp8_head, flashinfer_nvfp4_head
+from .head import (linear_head, flashinfer_fp8_head, flashinfer_nvfp4_head,
+                   flashinfer_fp8_quantized_head, flashinfer_nvfp4_quantized_head)
 from .ffn import (
     build_expert_parallel_moe, build_scattermoe, build_sonicmoe,
     build_deep_ep_deepgemm_moe, build_flash_comm_moe, gelu_mlp, liger_swiglu_mlp, swiglu_mlp,
     flashinfer_fp8_moe, flashinfer_nvfp4_moe,
+    flashinfer_fp8_quantized_moe, flashinfer_nvfp4_quantized_moe,
     flashinfer_fp8_gelu_mlp, flashinfer_fp8_swiglu_mlp, flashinfer_nvfp4_gelu_mlp, flashinfer_nvfp4_swiglu_mlp,
+    flashinfer_fp8_quantized_gelu_mlp, flashinfer_fp8_quantized_swiglu_mlp,
+    flashinfer_nvfp4_quantized_gelu_mlp, flashinfer_nvfp4_quantized_swiglu_mlp,
 )
 from .norm import liger_rms_norm, rms_norm, torch_rms_norm
 
@@ -57,8 +62,13 @@ __all__ = ("ComponentFactory", "COMPONENT_MODES", "ComponentInfo", "register_com
            "liger_swiglu_mlp", "rms_norm", "torch_rms_norm",
            "flashinfer_fp8_attention", "flashinfer_nvfp4_attention", "flashinfer_fp8_head", "flashinfer_nvfp4_head",
            "flashinfer_fp8_gelu_mlp", "flashinfer_fp8_swiglu_mlp", "flashinfer_nvfp4_gelu_mlp", "flashinfer_nvfp4_swiglu_mlp",
+           "flashinfer_fp8_quantized_attention", "flashinfer_nvfp4_quantized_attention",
+           "flashinfer_fp8_quantized_head", "flashinfer_nvfp4_quantized_head",
+           "flashinfer_fp8_quantized_gelu_mlp", "flashinfer_fp8_quantized_swiglu_mlp",
+           "flashinfer_nvfp4_quantized_gelu_mlp", "flashinfer_nvfp4_quantized_swiglu_mlp",
            "liger_rms_norm", "linear_head", "build_context_parallel_attention", "build_tensor_parallel_attention",
            "build_torch_tensor_parallel_attention",
            "build_expert_parallel_moe", "build_scattermoe", "build_transformer_engine_attention",
            "build_sonicmoe", "build_deep_ep_deepgemm_moe", "build_flash_comm_moe", "flashinfer_fp8_moe", "flashinfer_nvfp4_moe",
+           "flashinfer_fp8_quantized_moe", "flashinfer_nvfp4_quantized_moe",
            "gated_delta_attention", "fla_gated_delta_attention")

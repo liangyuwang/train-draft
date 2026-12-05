@@ -371,9 +371,9 @@ class LowPrecisionAdapterTests(_LowPrecisionCase):
         actual = torch.cat((first, second, third), dim=1).float()
         self.assertLess(((actual - expected).norm() / expected.norm()).item(), 0.1)
         for identity, backend in engine.adapter._compute._backends.items():
-            source = engine.weights.entries[identity[0]].gpu_weight
+            source = engine.weights.entries[identity[0][0]].gpu_weight
             self.assertIs(backend._source(), source)
-            self.assertIsNot(backend._source(), engine.adapter.parameters[identity[0]])
+            self.assertIsNot(backend._source(), engine.adapter.parameters[identity[0][0]])
             self.assertEqual(counts[identity].count(id(source)), 1)
             self.assertEqual(len(counts[identity]), 4)
         self.assertTrue(all(parameter.count_nonzero().item() == 0 for parameter in model.parameters()))
@@ -426,7 +426,7 @@ class LowPrecisionAdapterTests(_LowPrecisionCase):
             engine = self.engine()
             engine.create("one")
             engine.prefill(("one",), torch.tensor([[1]]))
-            key = next(iter(engine.adapter._compute._backends))[0]
+            key = next(iter(engine.adapter._compute._backends))[0][0]
             entry = engine.weights.entries[key]
             if replace:
                 entry.gpu_weight = entry.gpu_weight.clone()

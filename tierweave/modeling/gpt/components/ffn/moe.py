@@ -26,9 +26,13 @@ Implementation index (slot: mlp; existing implementations support training/prefi
     flashinfer_fp8_moe / flashinfer_nvfp4_moe
         Inference-only local SwiGLU experts; explicit selected-top-k routing,
         with prepared external fused/grouped low-precision computation.
+    flashinfer_fp8_quantized_moe / flashinfer_nvfp4_quantized_moe
+        Prequantized complete expert groups with explicit physical weight/scale
+        parameters, canonical [up, gate] rows and BF16 routing/input/output.
 
-All use selected-top-k softmax, with no auxiliary loss or token dropping;
-top_k=1 gives zero router gradient. Parameters remain complete optimizer units.
+All use selected-top-k softmax, with no auxiliary loss or token dropping.
+Training implementations preserve complete optimizer units; top_k=1 gives zero
+router gradient. Prequantized inference groups declare separate physical schemas.
 Callers own group setup and parameter replicas. Training communication binding
 uses training/adapters/parallel.py (native), deep_ep.py or flash_comm.py;
 no training engine is imported here. External buffers remain caller-owned.
@@ -45,16 +49,18 @@ from typing import Any, Callable, Mapping
 
 from ...config import GPTConfig
 from .dense import gelu_mlp, swiglu_mlp
-from ..contracts import ComponentCommunication
+from ..contracts import ComponentCommunication, ComponentContract
 from ..precision_recipes import _channel, _matching_contracts
 from ..registry import register_component
 from .....communication.binding import bind_communication
 from ..utils import _get_component_kernel, _named_parameter_checks, _parameter_check_values, _validate_process_group
 from .....core.communication import GroupSpec
 from .....core.parameter_layout import ParameterPack, declare_parameter_layout, get_parameter_view
+from .....core.precision import AdapterComputePrecision
 
 
-def _flashinfer_moe(config: GPTConfig, implementation: str, num_experts: int, top_k: int) -> Any:
+def _flashinfer_moe(config: GPTConfig, implementation: str, num_experts: int, top_k: int,
+                   *, quantized: bool = False) -> Any:
     """Declare ordinary expert parameters; a bound implementation owns fusion."""
     if type(num_experts) is not int or num_experts < 1:
         raise ValueError("num_experts must be a positive integer")
@@ -62,6 +68,8 @@ def _flashinfer_moe(config: GPTConfig, implementation: str, num_experts: int, to
         raise ValueError("top_k must be between one and num_experts")
     if config.bias:
         raise ValueError("FlashInfer low-precision MoE requires bias=False")
+    if quantized and (config.hidden_size % 128 or config.intermediate_size % 128):
+        raise ValueError("Prequantized MoE hidden and intermediate widths must be multiples of 128")
     import torch
     from torch import nn
 
@@ -71,8 +79,37 @@ def _flashinfer_moe(config: GPTConfig, implementation: str, num_experts: int, to
             self.hidden_size, self.intermediate_size = config.hidden_size, config.intermediate_size
             self.num_experts, self.top_k = num_experts, top_k
             self.moe_backend = implementation
-            self.router = nn.Linear(config.hidden_size, num_experts, bias=False)
-            self.experts = nn.ModuleDict({str(index): swiglu_mlp(config) for index in range(num_experts)})
+            self.router = nn.Linear(config.hidden_size, num_experts, bias=False,
+                                    **({"dtype": torch.bfloat16} if quantized else {}))
+            if not quantized:
+                self.experts = nn.ModuleDict({str(index): swiglu_mlp(config) for index in range(num_experts)})
+                return
+            hidden, intermediate = config.hidden_size, config.intermediate_size
+            fp8 = implementation == "flashinfer_fp8_moe"
+            data_dtype = torch.float8_e4m3fn if fp8 else torch.uint8
+            scale_dtype = torch.float32 if fp8 else torch.float8_e4m3fn
+            shapes = ((num_experts, 2 * intermediate, hidden if fp8 else hidden // 2),
+                      (num_experts, hidden, intermediate if fp8 else intermediate // 2),
+                      (num_experts, 2 * intermediate // 128, hidden // 128) if fp8 else
+                      (num_experts, 2 * intermediate, hidden // 16),
+                      (num_experts, hidden // 128, intermediate // 128) if fp8 else
+                      (num_experts, hidden, intermediate // 16))
+            names = ("w13_weight", "w2_weight", "w13_scale", "w2_scale")
+            for index, (name, shape) in enumerate(zip(names, shapes)):
+                value = (torch.zeros(shape, dtype=data_dtype) if index < 2 else
+                         torch.ones(shape, dtype=scale_dtype))
+                self.register_parameter(name, nn.Parameter(value, requires_grad=False))
+            if not fp8:
+                self.w13_global_scale = nn.Parameter(torch.ones(num_experts, 2, dtype=torch.float32),
+                                                      requires_grad=False)
+                self.w2_global_scale = nn.Parameter(torch.ones(num_experts, dtype=torch.float32), requires_grad=False)
+                names += ("w13_global_scale", "w2_global_scale")
+            self.moe_quantized, self.moe_weight_names = True, names
+            self.parameter_storage_dtypes = tuple((name, str(getattr(self, name).dtype).removeprefix("torch."))
+                                                 for name in names)
+            self.component_input_dtype = self.component_output_dtype = "bfloat16"
+            self.component_weight_dtype = "float8_e4m3fn" if fp8 else "uint8"
+            self.requires_grad_(False)
 
         def forward(self, hidden):
             if self.training or torch.is_grad_enabled() or torch.is_autocast_enabled(hidden.device.type):
@@ -82,11 +119,13 @@ def _flashinfer_moe(config: GPTConfig, implementation: str, num_experts: int, to
             flat = hidden.reshape(-1, self.hidden_size)
             selected, expert_ids = self.router(flat).float().topk(self.top_k, dim=-1)
             gates = selected.softmax(dim=-1)
-            weights = tuple(getattr(expert, name).weight for expert in self.experts.values()
-                            for name in ("gate", "up", "down"))
+            weights = (tuple(getattr(self, name) for name in self.moe_weight_names) if quantized else
+                       tuple(getattr(expert, name).weight for expert in self.experts.values()
+                             for name in ("gate", "up", "down")))
             return _get_component_kernel(self)(flat, expert_ids, gates, weights).reshape(hidden.shape)
 
-    return declare_parameter_layout(FlashInferMoE(), "moe.swiglu_experts.direct.v1")
+    layout = (f"moe.{implementation}.quantized.direct.v1" if quantized else "moe.swiglu_experts.direct.v1")
+    return declare_parameter_layout(FlashInferMoE(), layout)
 
 
 @register_component(
@@ -117,6 +156,44 @@ def flashinfer_fp8_moe(config: GPTConfig, *, num_experts: int = 8, top_k: int = 
 )
 def flashinfer_nvfp4_moe(config: GPTConfig, *, num_experts: int = 8, top_k: int = 2) -> Any:
     return _flashinfer_moe(config, "flashinfer_nvfp4_moe", num_experts, top_k)
+
+
+def _quantized_moe_contract(fp8: bool) -> tuple[ComponentContract, ...]:
+    family = "fp8" if fp8 else "nvfp4"
+    inputs = {"activation": "bfloat16", "weight": "float8_e4m3fn" if fp8 else "uint8",
+              "weight_scale": "float32" if fp8 else "float8_e4m3fn", "router_weight": "bfloat16"}
+    if not fp8:
+        inputs["weight_global_scale"] = "float32"
+    return (ComponentContract(f"{family}-bf16", ("prefill", "decode"),
+                              AdapterComputePrecision(f"tierweave.ffn.{family}_quantized_moe.forward.v1",
+                                                      inputs=inputs, outputs={"activation": "bfloat16"})),)
+
+
+@register_component(
+    "mlp", "flashinfer_fp8_quantized_moe", modes=("prefill", "decode"), backend="flashinfer",
+    dependencies=("torch", "flashinfer-python>=0.7.6,<0.7.7"), devices=("cuda",), dtypes=("bfloat16",),
+    contracts=_quantized_moe_contract(True), parameter_schema="moe.fp8_grouped_swiglu.v1",
+    parameter_layout_kind="direct", parameter_layout_recipe="moe.flashinfer_fp8_moe.quantized.direct.v1",
+    constraints=("Local inference only; BF16 input/output/router, no EP, backward or bias.",
+                 "Canonical row-major [up, gate] weights; E4M3 with FP32 128x128 block dequant scales.",
+                 "SM100; hidden and intermediate widths must be multiples of 128; prepared kernels required."),
+)
+def flashinfer_fp8_quantized_moe(config: GPTConfig, *, num_experts: int = 8, top_k: int = 2) -> Any:
+    return _flashinfer_moe(config, "flashinfer_fp8_moe", num_experts, top_k, quantized=True)
+
+
+@register_component(
+    "mlp", "flashinfer_nvfp4_quantized_moe", modes=("prefill", "decode"), backend="flashinfer",
+    dependencies=("torch", "flashinfer-python>=0.7.6,<0.7.7"), devices=("cuda",), dtypes=("bfloat16",),
+    contracts=_quantized_moe_contract(False), parameter_schema="moe.nvfp4_grouped_swiglu.v1",
+    parameter_layout_kind="direct", parameter_layout_recipe="moe.flashinfer_nvfp4_moe.quantized.direct.v1",
+    constraints=("Local inference only; BF16 input/output/router, no EP, backward or bias.",
+                 "Canonical [up, gate] E2M1 codes packed low nibble first, linear E4M3 group-16 scales.",
+                 "FP32 global dequant scales are [experts, 2] in [up, gate] order and [experts] for down.",
+                 "SM100; hidden and intermediate widths must be multiples of 128; prepared kernels required."),
+)
+def flashinfer_nvfp4_quantized_moe(config: GPTConfig, *, num_experts: int = 8, top_k: int = 2) -> Any:
+    return _flashinfer_moe(config, "flashinfer_nvfp4_moe", num_experts, top_k, quantized=True)
 
 
 def _swiglu_parameter_layouts(
@@ -604,7 +681,8 @@ def build_sonicmoe(config: GPTConfig, *, num_experts: int = 4, top_k: int = 2) -
 
 
 __all__ = ("build_expert_parallel_moe", "build_scattermoe", "build_sonicmoe",
-           "build_deep_ep_deepgemm_moe", "build_flash_comm_moe", "flashinfer_fp8_moe", "flashinfer_nvfp4_moe")
+           "build_deep_ep_deepgemm_moe", "build_flash_comm_moe", "flashinfer_fp8_moe", "flashinfer_nvfp4_moe",
+           "flashinfer_fp8_quantized_moe", "flashinfer_nvfp4_quantized_moe")
 
 
 @register_component(

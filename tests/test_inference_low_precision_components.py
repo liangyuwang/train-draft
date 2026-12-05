@@ -145,7 +145,7 @@ class LowPrecisionCompositionTests(unittest.TestCase):
                         for backend in resources))
                     for identity, backend in adapter._compute._backends.items():
                         self.assertEqual(counts[identity], {"weight": 1, "activation": 3})
-                        source = engine.weights.entries[identity[0]].gpu_weight
+                        source = engine.weights.entries[identity[0][0]].gpu_weight
                         self.assertIs(backend._source(), source)
                         self.assertEqual(source.shape, (backend.out_features, backend.in_features))
                     self.assertTrue(all(before is backend._weight for before, backend in zip(cached, resources)))
@@ -228,7 +228,7 @@ class LowPrecisionCompositionTests(unittest.TestCase):
             self.assert_relative_error(torch.cat((first, last), dim=1), expected)
             self.assertEqual(set(engine.weights.entries), set(names.values()))
             head = next(backend for identity, backend in adapter._compute._backends.items()
-                        if identity[0] == names["embedding.token.weight"])
+                        if identity[0][0] == names["embedding.token.weight"])
             self.assertIs(head._source(), engine.weights.entries[names["embedding.token.weight"]].gpu_weight)
             self.assertIs(selected.head.projection.weight, selected.embedding.token.weight)
             self.assertEqual(tuple(head._source().shape), (137, 80))

@@ -35,7 +35,8 @@ class LowPrecisionMetadataTests(unittest.TestCase):
                         raise AssertionError(fullname)
             sys.meta_path.insert(0, Guard())
             from tierweave.modeling.gpt import list_components
-            entries = [entry for entry in list_components() if entry.name.startswith('flashinfer_')]
+            entries = [entry for entry in list_components()
+                       if entry.name.startswith('flashinfer_') and '_quantized' not in entry.name]
             assert len(entries) == 10
             assert not any(name.startswith(('tierweave.inference', 'tierweave.runtime')) for name in sys.modules)
         """

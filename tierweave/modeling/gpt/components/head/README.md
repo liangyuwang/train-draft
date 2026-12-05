@@ -5,11 +5,11 @@ This directory implements the `head` slot in the
 
 | File | Entry and responsibility |
 | --- | --- |
-| [linear.py](linear.py) | `linear_head`, `flashinfer_fp8_head`, `flashinfer_nvfp4_head`: bias-free projections from hidden states to vocabulary logits |
+| [linear.py](linear.py) | `linear_head`, `flashinfer_{fp8,nvfp4}_head` and corresponding `_quantized_head` factories: bias-free projections from hidden states to vocabulary logits |
 | [__init__.py](__init__.py) | Factory export |
 
-Factories create an independent complete direct weight; model composition may
-explicitly tie it to the token embedding table. Forward returns logits; the caller
+Floating-weight factories create an independent complete direct weight; model
+composition may explicitly tie it to the token embedding table. Forward returns logits; the caller
 owns loss and
 sampling. A fused projection/loss implementation needs an explicit computation
 and training boundary rather than silently changing this factory's output.
@@ -22,6 +22,16 @@ shape unchanged. A tied embedding table remains in the original dtype; only the
 head GEMM uses the derived low-precision copy. See the
 [backend guide](../../../../../docs/component_backends.md#flashinfer-low-precision-projections)
 for native requirements and resource ownership.
+
+`flashinfer_fp8_quantized` and `flashinfer_nvfp4_quantized` instead declare
+physical payload/scale parameter slots with the
+[shared encoding conventions](../README.md). Hidden width must be divisible by
+128; physical vocabulary rows are padded to 128 and returned logits retain the
+logical vocabulary width. `output_dtype` selects FP16/BF16 logits (default BF16).
+`input_dtype` independently selects FP16/BF16 or the encoded payload dtype. An
+encoded call supplies `input_scale`, plus `input_global_scale` for packed NVFP4.
+These physical weight slots cannot be tied to the ordinary floating embedding
+table, and the default GPT does not automatically encode activations.
 
 Read the registration for supported modes and precision combinations. See
 [GPT composition](../../../../../docs/gpt.md) for model wiring and

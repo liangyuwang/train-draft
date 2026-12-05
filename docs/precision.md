@@ -252,15 +252,24 @@ registration examples. These contracts support inspection and validation;
 automatic precision alignment is not implemented.
 
 The [FlashInfer inference projections](component_backends.md#flashinfer-low-precision-projections)
-keep matching FP16/BF16 input, weight and output ports while their prepared
-backend owns FP8/NVFP4 conversions and GEMMs in attention projections, dense FFNs
-and vocabulary heads. Attention-core arithmetic and KV precision are unchanged.
-[Fused MoE selections](component_backends.md#flashinfer-low-precision-moe) use
-BF16 boundaries and internal FP8/NVFP4 expert computation; the router retains
-BF16 logits with FP32 selected-top-k softmax. Both groups declare prefill/decode only;
-selecting them does not extend training precision or the `WeightStore` loading
-format. Derived weights are version-bound backend resources, as described in the
-[inference lifecycle](inference_design.md#internal-low-precision-computation).
+offer floating-weight selections with derived FP8/NVFP4 copies, and explicit
+`_quantized` selections with raw payload/scale parameters. Each physical tensor
+has its own `parameter_dtypes` entry; scale types are not inferred from payload
+types. Input/output contracts are independent. Encoded activation inputs use
+explicit `input_scale` and, for NVFP4, `input_global_scale`; composition must
+supply those tensors and valid connections. No graph-wide cast or encoding is
+inserted. The generic loader validates the declared physical tensors; it does
+not interpret a checkpoint's quantization scheme.
+
+[Fused MoE selections](component_backends.md#flashinfer-low-precision-moe) retain
+BF16 input/output and router logits with FP32 selected-top-k softmax, and support
+floating or prequantized expert weights. These paths declare prefill/decode only
+and do not extend training precision. `output_dtype` and floating `cache_dtype`
+are separate inference contracts; SDPA/eager support differing floating KV
+storage, while FlashInfer paged attention requires query/KV dtype equality.
+FP8/FP4 KV is not implemented. Norm and embedding receive no new quantized
+implementation. Version-bound derived copies and native layout conversions
+follow the [inference lifecycle](inference_design.md#internal-low-precision-computation).
 
 ## FP32 norm and clipping
 

@@ -298,10 +298,12 @@ physical communicator topology or parameter store.
 
 ## Actual weight and training-state composition
 
-`runtime.WeightStore` owns compute-dtype CPU backing, optional resident device
+`runtime.WeightStore` owns physical computation-weight CPU backing, optional resident device
 copies, streamed weight leases, staging buffers and publication versions. It
 does not allocate gradient buffers, FP32 master weights or optimizer moments.
-`WeightSpec` identifies the publication source, residency and compute dtype.
+`WeightSpec` identifies the publication source, residency and physical storage
+dtype. Encoded payloads and scales occupy ordinary separate tensor entries;
+their mathematical interpretation belongs to the component/kernel owner.
 
 `training.ParameterStore` owns a `weights: WeightStore` instance and a separate
 mapping of training entries. Each `ParameterEntry` references its `WeightEntry`

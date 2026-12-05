@@ -230,6 +230,16 @@ Derived weight copies still need an explicit owner, version/invalidation rule,
 bounded storage accounting and completion-safe retirement. Document external
 library caches separately when their public API does not expose ownership.
 
+Encoded weights and their scales are real named parameter tensor slots, not a
+framework tensor bundle. The component/kernel owner declares their physical
+shapes, dtypes, scale meaning and logical input/output geometry. Runtime stores
+and leases those slots without interpreting the encoding. Inference declares
+each parameter dtype separately from output and KV dtypes; registered buffers
+keep their dtype unless explicitly overridden. Encoded activation payloads and
+scales use the selected component's explicit call arguments. Do not infer a
+quantization recipe, add automatic graph-wide casts or extend training precision
+from the presence of raw storage types.
+
 Document optional libraries, supported interfaces and setup in the
 [component backend guide](../component_backends.md). Keep those libraries
 external to the repository and load them only on selected execution paths.

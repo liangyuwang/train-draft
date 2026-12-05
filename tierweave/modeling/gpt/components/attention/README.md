@@ -7,7 +7,7 @@ matching configurations, weights and logical input layouts.
 
 | File | Main entries and responsibility |
 | --- | --- |
-| [softmax.py](softmax.py) | `eager_attention`, `sdpa_attention`, adapted `flashinfer_attention`, `flashinfer_fp8_attention` / `flashinfer_nvfp4_attention`, FlashAttention factories, native CP/TP, official PyTorch TP/SP and Transformer Engine CP |
+| [softmax.py](softmax.py) | `eager_attention`, `sdpa_attention`, adapted `flashinfer_attention`, `flashinfer_{fp8,nvfp4}_attention` and corresponding `_quantized_attention` factories, FlashAttention factories, native CP/TP, official PyTorch TP/SP and Transformer Engine CP |
 | [gated_delta.py](gated_delta.py) | `gated_delta_attention` reference recurrence and `fla_gated_delta_attention` chunk-kernel implementation |
 | [__init__.py](__init__.py) | Public attention factories |
 
@@ -37,9 +37,20 @@ use the shared prepared-linear helper and inference-owned projection backend.
 Their attention-core choice defaults to `attention_backend="sdpa"`; bind
 `flashinfer_fp8_attention` or `flashinfer_nvfp4_attention` with
 `functools.partial(..., attention_backend="flashinfer")` to select
-the existing paged kernel. Both core paths and KV storage keep their original
-precision. These variants support prefill/decode, not training or CP; see the
+the existing paged kernel. Projection precision does not select KV storage dtype.
+SDPA/eager convert floating cache reads to query dtype; the FlashInfer core
+currently requires query and KV dtype to match. These variants support
+prefill/decode, not training or CP; see the
 [projection backend guide](../../../../../docs/component_backends.md#flashinfer-low-precision-projections).
+
+`flashinfer_fp8_quantized` and `flashinfer_nvfp4_quantized` select projections
+whose ordinary parameter slots hold encoded payloads and explicit scales,
+as described in the [shared component guide](../README.md). Their factory
+arguments `input_dtype` and `output_dtype` independently choose FP16 or BF16;
+attention does not accept encoded activations. Hidden width must be divisible
+by 128. The QKV/output projection scales belong to the physical checkpoint schema,
+and native preparation stays in the inference backend. This does not add
+quantized KV storage or quantize the softmax core.
 
 FA2/FA4, CP/TP and TE wrappers still have no historical cache argument. Gated
 DeltaNet uses its own recurrence, gates and per-head normalization; the reference

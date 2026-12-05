@@ -17,6 +17,10 @@ class Storage:
 
 
 class Tensor:
+    layout = "torch.strided"
+    is_nested = False
+    is_quantized = False
+
     def __init__(self, shape, dtype, device="cpu", storage=None):
         self.shape = (shape,) if isinstance(shape, int) else tuple(shape)
         self.dtype = dtype
@@ -48,6 +52,7 @@ class Tensor:
 class TrackedTorch:
     float32 = "torch.float32"
     bfloat16 = "torch.bfloat16"
+    strided = "torch.strided"
 
     def __init__(self):
         self.device_allocations = []
