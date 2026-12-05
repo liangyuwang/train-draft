@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Launch nanoGPT from any working directory using an existing Python environment.
-# Navigation: launcher environment below; all arguments go to nanogpt.train.
+# Navigation: launcher environment below; all arguments go to nanogpt.training.train.
 set -euo pipefail
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-cd -- "${script_dir}/../.."
+cd -- "${script_dir}/../../.."
 
 python_bin="${PYTHON:-python}"
 nodes="${NNODES:-1}"
@@ -28,4 +28,4 @@ else
     : "${MASTER_ADDR:?Set MASTER_ADDR for multi-node training}"
     launch+=(--node-rank "$node_rank" --master-addr "$MASTER_ADDR" --master-port "${MASTER_PORT:-29500}")
 fi
-exec "$python_bin" "${launch[@]}" -m examples.nanogpt.train "$@"
+exec "$python_bin" "${launch[@]}" -m examples.nanogpt.training.train "$@"

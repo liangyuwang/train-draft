@@ -12,11 +12,11 @@ from time import perf_counter
 from typing import Any
 
 from .checkpoint import read_checkpoint
-from ..model import build_model
+from ..model import NanoGPTConfig, build_model
 
 
 class CharacterTokenizer:
-    """Read the exact vocabulary emitted by examples.nanogpt.prepare."""
+    """Read the exact vocabulary emitted by examples.nanogpt.training.prepare."""
 
     def __init__(self, metadata: dict) -> None:
         chars = metadata.get("chars")
@@ -81,6 +81,7 @@ def make_engine(model: Any, *, device: str = "cpu", dtype: str = "float32",
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, required=True)
+    parser.add_argument("--model-config", type=Path, help="Model JSON to validate against checkpoint configuration")
     parser.add_argument("--prompt", default="Once upon a time, a little fox")
     parser.add_argument("--append", action="append", default=[], help="New text for each retained-session continuation")
     parser.add_argument("--tokenizer", choices=("gpt2", "character"), default="gpt2")
@@ -102,7 +103,8 @@ def main() -> None:
     if args.threads < 1:
         parser.error("threads must be positive")
     torch.set_num_threads(args.threads)
-    config, weight_values = read_checkpoint(args.checkpoint)
+    model_config = NanoGPTConfig.from_json(args.model_config) if args.model_config is not None else None
+    config, weight_values = read_checkpoint(args.checkpoint, model_config=model_config)
     with torch.device("meta"):
         model = build_model(config).eval()
     tokenizer = load_tokenizer(args.tokenizer, args.meta)

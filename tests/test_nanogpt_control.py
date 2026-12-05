@@ -18,11 +18,11 @@ from unittest.mock import patch
 def _worker(rank, rendezvous, root):
     import torch
     import torch.distributed as dist
-    from examples.nanogpt.config import TrainConfig
-    from examples.nanogpt.data import SyntheticTokens
+    from examples.nanogpt.training.config import TrainConfig
+    from examples.nanogpt.training.data import SyntheticTokens
     from examples.nanogpt.model import NanoGPTConfig
-    from examples.nanogpt.train import agree_run
-    from examples.nanogpt.training import evaluate, make_session, propagate_error
+    from examples.nanogpt.training.train import agree_run
+    from examples.nanogpt.training.session import evaluate, make_session, propagate_error
 
     torch.set_num_threads(1)
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2,

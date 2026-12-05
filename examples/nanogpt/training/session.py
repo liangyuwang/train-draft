@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 
 from .config import TrainConfig
-from .model import build_model
+from ..model import build_model
 
 
 def causal_loss_sum(logits, targets):

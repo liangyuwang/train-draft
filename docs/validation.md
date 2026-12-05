@@ -1,5 +1,25 @@
 # Validation boundaries
 
+## nanoGPT workflow organization and shared model configuration (2026-12-04)
+
+After grouping training entry points under `training/` and separating shared
+model JSON from training settings, all **45 nanoGPT tests passed with no skips**
+in 15.760 seconds on Python 3.11.10/PyTorch 2.5.1 CPU. Coverage includes AdamW/Muon
+updates and resume, distributed agreement, launcher paths, cached inference and
+the HTTP bridge. New checks exercise independent configuration selection,
+CLI overrides before validation, strict field ownership, and shared JSON versus
+checkpoint configuration. Both inference entry points reject configuration
+conflicts before model construction, including differences that do not affect
+parameter shapes.
+
+The retained smoke and GPT-2 model/training configurations resolve to the same
+values as before the split. Model JSON lives alongside `model.py`; training
+settings live under `training/configs/`. Model mathematics, framework code and
+checkpoint contracts are unchanged. No old entry-point aliases or combined
+configuration format were retained. Static checks validated 416 Python files
+and 195 project modules; all 837 relative Markdown links and `git diff --check`
+passed. CLI help remains available without Torch.
+
 ## nanoGPT inference example organization (2026-12-04)
 
 After grouping checkpoint adaptation, generation and HTTP entry points under the

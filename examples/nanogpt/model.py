@@ -13,7 +13,9 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass
+import json
 import math
+from pathlib import Path
 from typing import Any
 
 from tierweave.core.module_effects import declare_composed_forward_rng
@@ -36,6 +38,14 @@ class NanoGPTConfig:
         if type(self.tie_weights) is not bool:
             raise TypeError("tie_weights must be a bool")
         self.to_gpt_config()
+
+    @classmethod
+    def from_json(cls, path: str | Path, **overrides: Any) -> NanoGPTConfig:
+        """Read model fields and validate after applying explicit overrides."""
+        values = json.loads(Path(path).read_text(encoding="utf-8"))
+        if not isinstance(values, dict):
+            raise ValueError("Model configuration must be a JSON object")
+        return cls(**{**values, **overrides})
 
     def to_gpt_config(self) -> GPTConfig:
         """Map model vocabulary to shared component dimensions and validation."""

@@ -1,13 +1,16 @@
 """Synthetic RMSNorm checkpoint import and independent GPT equations."""
 from copy import deepcopy
+from dataclasses import asdict, replace
 import importlib.util
+import json
 from pathlib import Path
 import pickle
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from examples.nanogpt.inference.checkpoint import read_checkpoint
-from examples.nanogpt.model import build_model
+from examples.nanogpt.model import NanoGPTConfig, build_model
 
 
 def reference_logits(checkpoint, tokens):
@@ -85,9 +88,50 @@ class NanoGPTInferenceCheckpointTests(unittest.TestCase):
             torch.manual_seed(91)
             self.checkpoint = _checkpoint(torch)
 
-    def read(self, checkpoint):
+    def read(self, checkpoint, **kwargs):
         self.torch.save(checkpoint, self.path)
-        return read_checkpoint(self.path)
+        return read_checkpoint(self.path, **kwargs)
+
+    def test_shared_json_model_configuration_matches_embedded_metadata(self):
+        expected = NanoGPTConfig(**self.checkpoint["model_args"])
+        path = Path(self.directory.name) / "model.json"
+        path.write_text(json.dumps(asdict(expected)))
+        loaded = NanoGPTConfig.from_json(path)
+        config, values = self.read(self.checkpoint, model_config=loaded)
+        embedded_config, embedded_values = read_checkpoint(self.path)
+        self.assertEqual(config, expected)
+        self.assertEqual(config, embedded_config)
+        self.assertEqual(values.keys(), embedded_values.keys())
+        for name in values:
+            self.torch.testing.assert_close(values[name], embedded_values[name], rtol=0, atol=0)
+
+    def test_explicit_configuration_mismatch_precedes_parameter_conversion(self):
+        expected = NanoGPTConfig(**self.checkpoint["model_args"])
+        # All of these can leave tensor shapes unchanged while changing the
+        # computation or alias contract. Config validation must precede mapping.
+        for name, value in (("n_head", 1), ("norm_eps", 1e-6), ("tie_weights", False), ("dropout", 0.0)):
+            with self.subTest(field=name):
+                checkpoint = {**self.checkpoint, "model": {}}
+                with self.assertRaisesRegex(ValueError, f"configuration differs.*{name}"):
+                    self.read(checkpoint, model_config=replace(expected, **{name: value}))
+
+    def test_inference_clis_reject_config_conflicts_before_constructing_model(self):
+        from examples.nanogpt.inference import generate, serve
+
+        self.torch.save(self.checkpoint, self.path)
+        config_path = Path(self.directory.name) / "model.json"
+        config = NanoGPTConfig(**self.checkpoint["model_args"], norm_eps=1e-6)
+        config_path.write_text(json.dumps(asdict(config)))
+        for entry in (generate, serve):
+            with self.subTest(entry=entry.__name__), \
+                    patch("sys.argv", [entry.__name__, "--checkpoint", str(self.path),
+                                       "--model-config", str(config_path)]), \
+                    patch("examples.nanogpt.inference.generate.build_model") as generate_model, \
+                    patch("examples.nanogpt.model.build_model") as shared_model:
+                with self.assertRaisesRegex(ValueError, "configuration differs.*norm_eps"):
+                    entry.main()
+                generate_model.assert_not_called()
+                shared_model.assert_not_called()
 
     def test_logits_match_original_key_equations_with_optional_bias_and_compile_prefix(self):
         from examples.nanogpt.inference.generate import make_engine

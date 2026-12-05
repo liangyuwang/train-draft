@@ -219,6 +219,7 @@ def make_server(service: InferenceServing, tokenizer: Any, *, host: str = "127.0
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", required=True)
+    parser.add_argument("--model-config", help="Model JSON to validate against checkpoint configuration")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--model-id", default="nanogpt")
@@ -236,10 +237,11 @@ def main(argv=None):
     import torch
     from .checkpoint import read_checkpoint
     from .generate import load_tokenizer, make_engine
-    from ..model import build_model
+    from ..model import NanoGPTConfig, build_model
 
     torch.set_num_threads(args.threads)
-    config, weight_values = read_checkpoint(args.checkpoint)
+    model_config = NanoGPTConfig.from_json(args.model_config) if args.model_config is not None else None
+    config, weight_values = read_checkpoint(args.checkpoint, model_config=model_config)
     with torch.device("meta"):
         model = build_model(config).eval()
     tokenizer = load_tokenizer()

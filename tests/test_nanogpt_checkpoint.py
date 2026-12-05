@@ -11,10 +11,10 @@ import time
 import unittest
 from unittest.mock import patch
 
-from examples.nanogpt.config import TrainConfig, learning_rate, resume_contract
-from examples.nanogpt.data import SyntheticTokens
+from examples.nanogpt.training.config import TrainConfig, learning_rate, resume_contract
+from examples.nanogpt.training.data import SyntheticTokens
 from examples.nanogpt.model import NanoGPTConfig
-from examples.nanogpt.training import causal_loss_sum, make_session, progress_state
+from examples.nanogpt.training.session import causal_loss_sum, make_session, progress_state
 
 
 def _equal_state(left, right):

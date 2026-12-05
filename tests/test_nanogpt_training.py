@@ -13,10 +13,10 @@ import tempfile
 import time
 import unittest
 
-from examples.nanogpt.config import TrainConfig
-from examples.nanogpt.data import SyntheticTokens
+from examples.nanogpt.training.config import TrainConfig
+from examples.nanogpt.training.data import SyntheticTokens
 from examples.nanogpt.model import NanoGPTConfig, build_model
-from examples.nanogpt.training import causal_loss_sum, evaluate, make_session, optimizer_configs
+from examples.nanogpt.training.session import causal_loss_sum, evaluate, make_session, optimizer_configs
 
 
 def _batches(model, training, *, rank=0, step=0):
