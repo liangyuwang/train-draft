@@ -38,5 +38,22 @@ constructing a selected module loads its implementation dependencies.
 | Supply TP/SP, CP or EP groups and inputs | [Module parallelism](../../../docs/module_parallelism.md) |
 | Declare packed weights or optimizer-visible logical parameters | [Parameter layouts](../../../docs/parameter_layouts.md) |
 
-Component mode declarations describe supported computations. They do not add
-an inference engine, persistent attention cache or automatic precision alignment.
+The default model accepts `forward(tokens, *, positions=None, cache=None)` and
+declares state with `cache_specs()`. Its default blocks use keys such as
+`blocks.0.attention`; custom composition owns its keys and sharing relationships.
+Cached calls require eval plus no-grad execution and explicit positions matching
+the supplied computation state. An Attention without `cache_spec()` is rejected before
+cached execution. Ordinary calls retain the original Tensor-only training path,
+including custom factories; execution parts remain training declarations.
+
+The default components declare static state geometry. Blocks/models prepare those
+specifications once and guard their known module/provider references; ordinary
+cached forward calls do not rediscover declarations. Custom dynamic providers
+retain validation unless they explicitly promise `cache_spec_static` (Attention)
+or `cache_specs_static` (Block) metadata. Changing a static declaration requires
+rebuilding the model and its execution adapter.
+
+See the [shared state protocol](../../core/model_state.py) for model-facing
+computation access. A user implementation can supply dense or other compatible
+storage without inheriting an inference class. Mode tags alone do not promise
+an implemented cache interface or automatic precision alignment.

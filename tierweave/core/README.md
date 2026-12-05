@@ -18,6 +18,7 @@ The main shared exports are listed in [__init__.py](__init__.py).
 | [parameter_layout.py](parameter_layout.py) | Direct/packed parameter contracts, transfer spans and call-scoped physical views |
 | [parameter_sharding.py](parameter_sharding.py) | Global-to-local parameter coordinates, explicit shard declarations and collection from composed modules |
 | [parameter_execution.py](parameter_execution.py) | Prepared coverage checks for parameters injected into one execution call |
+| [model_state.py](model_state.py) | Immutable state geometry and the model-facing attention state protocol; no paging, allocation or request policy |
 | [precision.py](precision.py) | Immutable adapter compute/communication precision declarations |
 | [module_effects.py](module_effects.py), [step_context.py](step_context.py) | Explicit forward RNG effects and invocation-scoped scalar controls |
 | [cache.py](cache.py), [execution_bindings.py](execution_bindings.py) | Versioned metadata mappings and action bindings over reusable graph metadata |

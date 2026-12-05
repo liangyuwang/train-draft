@@ -26,7 +26,8 @@ from .contracts import GradientSink
 from ..policy.contracts import AdapterPrecisionProfile
 from .component import ComponentBindings
 from .layouts import LayoutGuard, module_layout_state, same_layout_snapshot
-from .schema import ModuleSchema, ParameterInjection
+from .schema import ModuleSchema
+from ...runtime.backends.module import ParameterInjection
 
 
 @dataclass

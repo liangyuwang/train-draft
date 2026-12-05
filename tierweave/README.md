@@ -13,6 +13,7 @@ For project scope, see the [repository overview](../README.md).
 | Describe options, configuration schemas or capability evidence | [configuration](configuration/README.md) | Inert registration, parsing and validation contracts |
 | Build a model or implement a mathematical component | [modeling](modeling/README.md) | GPT composition, component families and optional kernel integration |
 | Run training or change its state, planning and policies | [training](training/README.md) | Engine lifecycle, parameter/optimizer state, schedules and checkpointing |
+| Run cached generation or schedule concurrent requests | [inference](inference/README.md) | Sequence state, KV page policy, cached execution and in-process serving |
 | Store measured costs or simulate graph timing | [profiling](profiling/README.md) | Cost lookup, graph estimates and lane/resource simulation |
 
 [__init__.py](__init__.py) exports only `Lane`, `Task`, `TaskContext` and

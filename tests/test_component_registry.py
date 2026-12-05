@@ -27,7 +27,7 @@ class ComponentRegistryTests(unittest.TestCase):
                 def find_spec(self, fullname, path=None, target=None):
                     if fullname.split('.')[0] in ('torch', 'flash_attn', 'liger_kernel',
                                                    'scattermoe', 'triton', 'sonicmoe', 'deep_ep',
-                                                   'deep_gemm', 'flash_comm', 'fla'):
+                                                   'deep_gemm', 'flash_comm', 'fla', 'flashinfer'):
                         raise AssertionError('Dependency was probed: ' + fullname)
             sys.meta_path.insert(0, ForbiddenImports())
             from tierweave.modeling.gpt import get_component_info, list_components
@@ -44,7 +44,9 @@ class ComponentRegistryTests(unittest.TestCase):
         rows = json.loads(result.stdout)
         self.assertTrue(rows)
         self.assertTrue(all("decode" in row["modes"] for row in rows))
-        self.assertFalse(any(row["kind"] in ("attention", "embedding") for row in rows))
+        self.assertEqual({row["name"] for row in rows if row["kind"] == "attention"},
+                         {"sdpa", "eager", "flashinfer"})
+        self.assertEqual({row["name"] for row in rows if row["kind"] == "embedding"}, {"learned"})
         self.assertEqual({row["name"] for row in rows if row["kind"] == "norm"},
                          {"rms_norm", "torch_rms_norm", "liger_rms_norm"})
 
@@ -63,11 +65,14 @@ class ComponentRegistryTests(unittest.TestCase):
             info = get_component_info(kind, name)
             self.assertEqual(info.modes, ("training", "prefill", "decode"))
             self.assertIn(info, list_components(kind, mode="decode"))
-        for name in ("sdpa", "eager", "flash_attn", "context_parallel"):
+        for name in ("sdpa", "eager"):
+            self.assertEqual(get_component_info("attention", name).modes, ("training", "prefill", "decode"))
+        self.assertEqual(get_component_info("attention", "flashinfer").modes, ("prefill", "decode"))
+        for name in ("flash_attn", "context_parallel"):
             info = get_component_info("attention", name)
             self.assertEqual(info.modes, ("training", "prefill"))
             self.assertFalse(info.supports("decode"))
-        self.assertFalse(get_component_info("embedding", "learned").supports("decode"))
+        self.assertTrue(get_component_info("embedding", "learned").supports("decode"))
         with self.assertRaises(ValueError):
             list_components(mode="train")
         with self.assertRaises(ValueError):

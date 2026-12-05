@@ -1,14 +1,15 @@
 # TierWeave
 
 TierWeave combines a shared heterogeneous execution runtime with a PyTorch
-training engine. It provides explicit parameter ownership, bounded offload and
+training and inference engines. It provides explicit parameter ownership, bounded offload and
 dependency-driven execution, with replaceable model components.
 
 The current implementation supports resident/streamed weights, configurable
 optimizer sharding, CPU/GPU state placement, recompute/retain, ordinary and
 virtual pipeline schedules, and declared fused compute/communication backends.
 The reference GPT organizes attention, FFN, RMSNorm, embeddings and output heads
-by mathematical family. Inference engines and RL are not implemented.
+by mathematical family. Initial inference supports paged KV state, chunked
+prefill, incremental decode and in-process concurrent serving. RL is not implemented.
 
 ## Read by task
 
@@ -19,6 +20,7 @@ by mathematical family. Inference engines and RL are not implemented.
 | Build a model, choose a kernel or add a component | [Modeling README](tierweave/modeling/README.md) |
 | Work on graph execution, memory, streams or communication | [Runtime README](tierweave/runtime/README.md) |
 | Run or change training, placement, optimizer state or scheduling | [Training README](tierweave/training/README.md) |
+| Run cached generation or concurrent in-process serving | [Inference guide](docs/inference_design.md) |
 | Run a complete model recipe | [Model examples](examples/README.md) |
 | Make a change and understand development requirements | [Development guide](docs/development/README.md) |
 

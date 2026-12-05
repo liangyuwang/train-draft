@@ -192,7 +192,7 @@ _CAPABILITIES = CapabilityCatalog((
                      "No automatic profiling or runtime repartitioning is performed."),
         evidence=_tests("tests/test_virtual_pipeline_planning.py"),
     ),
-    CapabilitySpec("inference", "unsupported", "Inference request scheduling and prefill/decode orchestration are not implemented."),
+    CapabilitySpec("inference", "unsupported", "TrainingEngine does not orchestrate inference; use the separate tierweave.inference engine."),
     CapabilitySpec("distillation", "unsupported", "Teacher/student distillation workflows are not implemented."),
     CapabilitySpec("parallel.cp", "unsupported", "Context-parallel attention algorithms are not implemented."),
     CapabilitySpec("parallel.sp", "implemented", "Native attention TP defaults to equal contiguous sequence shards.",

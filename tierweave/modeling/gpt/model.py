@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Mapping
 from typing import Any, Sequence
 
 from .config import GPTComponents, GPTConfig
 from .composition import BlockFactory, ExecutionPart, GPTBuilder, ModelFactory
 from ...core.module_effects import declare_composed_forward_rng
+from ...core.model_state import KVCacheSpec
 
 
 def build_transformer_block(builder: GPTBuilder, layer_index: int) -> Any:
@@ -41,9 +43,45 @@ def build_transformer_block(builder: GPTBuilder, layer_index: int) -> Any:
             self.mlp_norm = make("norm")
             self.mlp = make("mlp")
             self.residual_dropout = nn.Dropout(config.dropout)
+            self.cache_key = f"blocks.{layer_index}.attention"
+            self.cache_specs_static = getattr(self.attention, "cache_spec_static", False) is True
+            # A tuple avoids registering a second module alias and preserves
+            # the reference through deepcopy's existing module memo.
+            self._cache_source = (self.attention,)
+            declaration = getattr(self.attention, "cache_spec", None)
+            self._cache_declaration = getattr(declaration, "__func__", declaration)
+            self._cache_identity = self.cache_key
+            self._cache_specs = (declaration(self.cache_key),) if self.cache_specs_static else None
 
-        def forward(self, hidden):
-            hidden = hidden + self.residual_dropout(self.attention(self.attention_norm(hidden)))
+        def _check_cache_declaration(self):
+            declaration = getattr(self.attention, "cache_spec", None)
+            if (self.attention is not self._cache_source[0] or self.cache_key != self._cache_identity
+                    or getattr(declaration, "__func__", declaration) is not self._cache_declaration):
+                raise RuntimeError("Static block cache declaration changed; rebuild the model")
+
+        def cache_specs(self):
+            if self.cache_specs_static:
+                self._check_cache_declaration()
+                return self._cache_specs
+            declaration = getattr(self.attention, "cache_spec", None)
+            if not callable(declaration):
+                raise ValueError("This Attention does not declare an explicit KV cache interface")
+            return (declaration(self.cache_key),)
+
+        def forward(self, hidden, *, positions=None, cache=None):
+            if cache is None:
+                attended = self.attention(self.attention_norm(hidden))
+            else:
+                if self.cache_specs_static:
+                    self._check_cache_declaration()
+                    expected, = self._cache_specs
+                else:
+                    expected, = self.cache_specs()
+                view = cache[self.cache_key]
+                if view.spec != expected:
+                    raise ValueError("Attention computation state differs from the block declaration")
+                attended = self.attention(self.attention_norm(hidden), positions=positions, cache=view)
+            hidden = hidden + self.residual_dropout(attended)
             return hidden + self.residual_dropout(self.mlp(self.mlp_norm(hidden)))
 
         def execution_parts(self):
@@ -106,11 +144,77 @@ def build_sequential_gpt(builder: GPTBuilder, *, split_blocks: bool = False) -> 
                 ("norm", builder.component("norm")), ("projection", builder.component("head")),
             )))
             declare_composed_forward_rng(self.head, (self.head.norm, self.head.projection))
+            self._cache_blocks = tuple(self.blocks)
+            self._cache_block_declarations = tuple(getattr(getattr(block, "cache_specs", None), "__func__",
+                                                           getattr(block, "cache_specs", None))
+                                                   for block in self._cache_blocks)
+            self.cache_specs_static = all(getattr(block, "cache_specs_static", False) is True
+                                          for block in self._cache_blocks)
+            self._cache_specs = self._collect_cache_specs() if self.cache_specs_static else None
+            self._cache_keys = (frozenset(spec.key for spec in self._cache_specs)
+                                if self.cache_specs_static else None)
 
-        def forward(self, tokens):
-            hidden = self.embedding(tokens)
+        def _check_cache_blocks(self):
+            if len(self.blocks) != len(self._cache_blocks) or any(
+                    current is not saved for current, saved in zip(self.blocks, self._cache_blocks)):
+                raise RuntimeError("Static model cache composition changed; rebuild the model")
+            for block, expected in zip(self._cache_blocks, self._cache_block_declarations):
+                declaration = getattr(block, "cache_specs", None)
+                if getattr(declaration, "__func__", declaration) is not expected:
+                    raise RuntimeError("Static block cache provider changed; rebuild the model")
+
+        def cache_specs(self):
+            if self.cache_specs_static:
+                self._check_cache_blocks()
+                for block in self._cache_blocks:
+                    guard = getattr(block, "_check_cache_declaration", None)
+                    if callable(guard):
+                        guard()
+                return self._cache_specs
+            return self._collect_cache_specs()
+
+        def _collect_cache_specs(self):
+            specs = {}
             for block in self.blocks:
-                hidden = block(hidden)
+                declaration = getattr(block, "cache_specs", None)
+                if not callable(declaration):
+                    raise ValueError("Cached GPT execution requires an explicit cache_specs declaration on each block")
+                for spec in declaration():
+                    if not isinstance(spec, KVCacheSpec):
+                        raise TypeError("Block cache_specs must contain KVCacheSpec values")
+                    if spec.key in specs and specs[spec.key] != spec:
+                        raise ValueError("Shared cache keys require identical state specifications")
+                    specs[spec.key] = spec
+            return tuple(specs.values())
+
+        def forward(self, tokens, *, positions=None, cache=None):
+            if cache is not None:
+                import torch
+
+                if self.training or torch.is_grad_enabled():
+                    raise RuntimeError("Cached GPT execution requires eval and no_grad or inference_mode")
+                if self.cache_specs_static:
+                    self._check_cache_blocks()
+                    specs, keys = self._cache_specs, self._cache_keys
+                else:
+                    specs = self.cache_specs()
+                    keys = frozenset(spec.key for spec in specs)
+                if not isinstance(cache, Mapping) or cache.keys() != keys:
+                    raise ValueError("Cache mapping must cover exactly the model's declared states")
+                if positions is None:
+                    raise ValueError("Cached GPT execution requires explicit positions")
+                for spec in specs:
+                    view = cache[spec.key]
+                    if view.spec != spec:
+                        raise ValueError("Computation state differs from the model declaration")
+                    state_positions = view.positions
+                    if (not isinstance(positions, torch.Tensor) or positions.shape != tokens.shape
+                            or positions.dtype != state_positions.dtype or positions.device != state_positions.device
+                            or positions is not state_positions and not torch.equal(positions, state_positions)):
+                        raise ValueError("Model positions must match the explicit state positions")
+            hidden = self.embedding(tokens) if positions is None else self.embedding(tokens, position_ids=positions)
+            for block in self.blocks:
+                hidden = block(hidden) if cache is None else block(hidden, positions=positions, cache=cache)
             return self.head(hidden)
 
         def execution_blocks(self):

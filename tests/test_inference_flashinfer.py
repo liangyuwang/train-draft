@@ -1,0 +1,296 @@
+"""Optional paged-kernel adaptation, fixed workspace lifetime and lazy imports."""
+from contextlib import nullcontext
+import importlib.util
+from pathlib import Path
+import subprocess
+import sys
+from types import ModuleType, SimpleNamespace
+import unittest
+from unittest import mock
+import weakref
+
+
+class FlashInferImportTests(unittest.TestCase):
+    def test_backend_metadata_import_does_not_load_torch_or_flashinfer(self):
+        script = """
+import sys
+class Guard:
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.split('.')[0] in ('torch', 'flashinfer'):
+            raise AssertionError(fullname)
+sys.meta_path.insert(0, Guard())
+from tierweave.inference.backends.flashinfer import FlashInferBackend
+"""
+        result = subprocess.run([sys.executable, "-B", "-c", script], capture_output=True,
+                                text=True, cwd=Path(__file__).resolve().parents[1], timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+@unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch is unavailable")
+class FlashInferBackendTests(unittest.TestCase):
+    def setUp(self):
+        import torch
+        from tierweave.core.model_state import KVCacheSpec
+        from tierweave.runtime.backends.device import prepare_device_operations
+
+        self.torch = torch
+        self.spec = KVCacheSpec("attention", 2, 4)
+        self.operations = prepare_device_operations("cpu")
+        self.constructed, self.plans, self.appends = [], [], []
+        test = self
+
+        class Wrapper:
+            def __init__(self, workspace, *, kv_layout):
+                test.constructed.append((weakref.ref(workspace), kv_layout, workspace.numel(),
+                                         workspace.dtype, torch.count_nonzero(workspace).item()))
+                self.workspace = workspace
+
+            def plan(self, *args, **kwargs):
+                test.assertFalse(torch.is_inference_mode_enabled())
+                test.plans.append((len(args), kwargs.copy(), [value.tolist() for value in args if isinstance(value, torch.Tensor)]))
+                self.metadata = args  # Simulate FlashInfer's retained device views.
+
+            def run(self, query, pages):
+                test.assertFalse(torch.is_inference_mode_enabled())
+                if len(self.metadata) == 8:
+                    qo_indptr, indptr, indices, last, _, _, _, page_size = self.metadata
+                else:
+                    indptr, indices, last, _, _, _, page_size = self.metadata
+                    qo_indptr = torch.arange(len(last) + 1)
+                outputs = []
+                for row in range(len(last)):
+                    start, end = indptr[row].item(), indptr[row + 1].item()
+                    total = (end - start - 1) * page_size + last[row].item()
+                    q = query[qo_indptr[row]:qo_indptr[row + 1]].transpose(0, 1).float()
+                    k, v = (page[indices[start:end].long()].flatten(0, 1)[:total].transpose(0, 1).float()
+                            for page in pages)
+                    mask = torch.arange(total)[None, :] <= (total - q.shape[1] + torch.arange(q.shape[1]))[:, None]
+                    output = torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+                    outputs.append(output.transpose(0, 1).to(query.dtype))
+                return torch.cat(outputs)
+
+        def append(key, value, rows, positions, pages, indices, indptr, last, *, kv_layout):
+            test.appends.append((tuple(key.shape), rows.tolist(), positions.tolist(),
+                                 indices.tolist(), indptr.tolist(), last.tolist(), kv_layout))
+            page_size = pages[0].shape[1]
+            slots = indices[indptr[rows.long()].long() + positions.long() // page_size].long() * page_size + positions % page_size
+            for target, source in zip(pages, (key, value)):
+                target.view(-1, *source.shape[1:])[slots] = source
+
+        self.library = ModuleType("flashinfer")
+        self.library.BatchPrefillWithPagedKVCacheWrapper = Wrapper
+        self.library.BatchDecodeWithPagedKVCacheWrapper = Wrapper
+        self.page = ModuleType("flashinfer.page")
+        self.page.append_paged_kv_cache = append
+
+    def fake_backend(self, num_pages=5, page_size=2):
+        from tierweave.inference.backends.flashinfer import FlashInferBackend
+
+        with mock.patch.dict(sys.modules, {"flashinfer": self.library, "flashinfer.page": self.page}), \
+                mock.patch("tierweave.inference.backends.flashinfer._check_device"), \
+                mock.patch("torch.cuda.device", return_value=nullcontext()):
+            backend = FlashInferBackend(self.spec, self.torch.float16, self.operations, workspace_bytes=256)
+        backend.prepare_cache(num_pages, page_size)
+        self.addCleanup(backend.close)
+        return backend
+
+    def state(self, *, phase="prefill"):
+        torch = self.torch
+        length = 2 if phase == "prefill" else 1
+        positions = torch.tensor([1, 3])[:, None] + torch.arange(length)
+        batch = SimpleNamespace(lengths=(1, 3), query_length=length, positions=positions,
+                                block_table=torch.tensor([[0, 1, -1], [2, 3, 4]], dtype=torch.int32),
+                                phase=phase, prepared={})
+        return SimpleNamespace(spec=self.spec, dtype=torch.float16, device=torch.device("cpu"),
+                               validate=mock.Mock(), page_size=2, batch=batch,
+                               key=torch.zeros(5, 2, 2, 4, dtype=torch.float16),
+                               value=torch.ones(5, 2, 2, 4, dtype=torch.float16))
+
+    def test_workspaces_are_zeroed_once_bounded_and_released(self):
+        backend = self.fake_backend()
+        self.assertEqual(backend.nbytes, 512 + 168)
+        self.assertEqual(backend._pool.active_leases, 1)
+        self.assertEqual([(layout, size, dtype, count) for _, layout, size, dtype, count in self.constructed],
+                         [("NHD", 256, self.torch.uint8, 0)] * 2)
+        backend.close()
+        self.assertEqual(backend.nbytes, 0)
+        self.assertEqual(backend._pool.active_leases, 0)
+        self.assertTrue(all(reference() is None for reference, *_ in self.constructed))
+        backend.close()
+
+    def test_persistent_buffers_created_in_inference_mode_work_in_no_grad(self):
+        with self.torch.inference_mode():
+            backend = self.fake_backend()
+        self.assertTrue(all(not value.is_inference() for value in backend._storage.tensors.values()))
+        self.assertTrue(all(not value.is_inference() for value in backend._metadata.tensors.values()))
+        state = self.state()
+        query = self.torch.ones(2, 2, 2, 4, dtype=self.torch.float16)
+        with self.torch.inference_mode():
+            self.torch.testing.assert_close(backend.run(state, query, query, query), query)
+        with self.torch.no_grad():
+            self.torch.testing.assert_close(backend.run(state, query, query, query), query)
+
+    def test_plan_is_shared_only_within_one_batch_and_geometry(self):
+        backend = self.fake_backend()
+        state = self.state()
+        query = self.torch.ones(2, 2, 2, 4, dtype=self.torch.float16)
+        with self.torch.no_grad():
+            self.torch.testing.assert_close(backend.run(state, query, query, query), query)
+            # Another layer has separate page payload but the same batch plan.
+            other = SimpleNamespace(**vars(state))
+            other.key, other.value = state.key.clone(), state.value.clone()
+            backend.run(other, query, query, query)
+            self.assertEqual(len(self.plans), 1)
+            backend.run(self.state(), query, query, query)
+            self.assertEqual(len(self.plans), 2)
+            decode = self.state(phase="decode")
+            backend.run(decode, query[:, :1], query[:, :1], query[:, :1])
+        self.assertEqual(len(self.constructed), 2)
+        self.assertEqual(len(self.plans), 3)
+        self.assertTrue(self.plans[0][1]["causal"])
+        self.assertNotIn("causal", self.plans[-1][1])
+        self.assertEqual(self.appends[0], ((4, 2, 4), [0, 0, 1, 1], [1, 2, 3, 4],
+                                          [0, 1, 2, 3, 4], [0, 2, 5], [1, 1], "NHD"))
+
+    def test_wrapper_retains_only_backend_owned_metadata_after_reservation(self):
+        from tierweave.inference.cache import PagedKVCache
+
+        backend = self.fake_backend()
+        cache = PagedKVCache((self.spec,), num_pages=5, page_size=2, max_seq_len=10,
+                            dtype=self.torch.float16, device="cpu", backends={self.spec.key: backend})
+        self.addCleanup(cache.close)
+        cache.create("a")
+        reservation = cache.reserve(("a",), 2)
+        state = reservation.views("prefill")[self.spec.key]
+        positions, table = weakref.ref(state.positions), weakref.ref(state.batch.block_table)
+        query = self.torch.rand(1, 2, 2, 4, dtype=self.torch.float16)
+        with self.torch.no_grad():
+            backend.run(state, query, query, query)
+            self.assertTrue(all(isinstance(value, int) for dimensions in state.batch.prepared.values()
+                                for value in dimensions))
+        reservation.commit()
+        self.assertIsNone(positions())
+        self.assertIsNone(table())
+        self.assertGreater(backend.nbytes, 0)
+        backend.close()
+        self.assertEqual(backend.nbytes, 0)
+
+    def test_interleaved_live_reservations_replan_overwritten_metadata(self):
+        from tierweave.inference.cache import PagedKVCache
+
+        backend = self.fake_backend(num_pages=8)
+        cache = PagedKVCache((self.spec,), num_pages=8, page_size=2, max_seq_len=10,
+                            dtype=self.torch.float16, device="cpu", backends={self.spec.key: backend})
+        self.addCleanup(cache.close)
+        cache.create("a")
+        cache.create("b")
+        first, second = cache.reserve(("a",), 2), cache.reserve(("b",), 1)
+        a, b = first.views("prefill")[self.spec.key], second.views("decode")[self.spec.key]
+        query = self.torch.rand(1, 2, 2, 4, dtype=self.torch.float16)
+        with self.torch.no_grad():
+            expected = backend.run(a, query, query, query)
+            backend.run(b, query[:, :1], query[:, :1], query[:, :1])
+            actual = backend.run(a, query, query, query)
+        self.assertEqual(len(self.plans), 3)
+        self.torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        first.commit()
+        second.commit()
+
+    def test_fake_library_runs_prepared_gpt_engine_without_retaining_model_state(self):
+        from tierweave.inference import InferenceEngine, gpt_adapter
+        from tierweave.modeling.gpt import GPTComponents, GPTConfig, build_gpt
+
+        torch = self.torch
+        config = GPTConfig(vocab_size=19, max_seq_len=12, num_layers=2, num_heads=2, hidden_size=8)
+        reference = build_gpt(config).half().eval()
+        model = build_gpt(config, GPTComponents(attention="flashinfer")).half().eval()
+        model.load_state_dict(reference.state_dict())
+        tokens = torch.tensor([[1, 2, 3, 4, 5, 6]])
+        with torch.no_grad():
+            expected = reference(tokens)
+        with mock.patch.dict(sys.modules, {"flashinfer": self.library, "flashinfer.page": self.page}), \
+                mock.patch("tierweave.inference.backends.flashinfer._check_device"), \
+                mock.patch("torch.cuda.device", return_value=nullcontext()), \
+                InferenceEngine(gpt_adapter(model), num_pages=8, page_size=2) as engine:
+            engine.create("a")
+            outputs = [engine.prefill(("a",), tokens[:, :3]), engine.prefill(("a",), tokens[:, 3:5]),
+                       engine.decode(("a",), tokens[:, 5:])]
+            torch.testing.assert_close(torch.cat(outputs, dim=1), expected, rtol=1e-2, atol=3e-3)
+            self.assertEqual(len(self.constructed), 2)
+            self.assertEqual(len(self.plans), 3)
+            self.assertEqual(engine.cached_length("a"), 6)
+
+    def test_dynamic_input_liveness_and_closed_guards_are_preserved(self):
+        backend = self.fake_backend()
+        state = self.state()
+        query = self.torch.rand(2, 2, 2, 4, dtype=self.torch.float16)
+        with self.assertRaisesRegex(RuntimeError, "gradients"):
+            backend.run(state, query, query, query)
+        with self.torch.no_grad():
+            with self.assertRaisesRegex(ValueError, "geometry"):
+                backend.run(state, query.float(), query, query)
+            state.validate.side_effect = RuntimeError("retired reservation")
+            with self.assertRaisesRegex(RuntimeError, "retired reservation"):
+                backend.run(state, query, query, query)
+            backend.close()
+            with self.assertRaisesRegex(RuntimeError, "closed"):
+                backend.run(state, query, query, query)
+
+    def test_native_device_requirements_stay_in_backend(self):
+        from tierweave.inference.backends.flashinfer import FlashInferBackend
+
+        with self.assertRaisesRegex(ValueError, "NVIDIA CUDA"):
+            FlashInferBackend(self.spec, self.torch.float16, self.operations)
+
+    def test_partial_preparation_failure_retires_workspace_after_completion(self):
+        from tierweave.inference.backends.flashinfer import FlashInferBackend
+        from tierweave.runtime.memory import PinnedPool
+
+        pool = PinnedPool(512, pin=False, device="cpu")
+        self.library.BatchDecodeWithPagedKVCacheWrapper = mock.Mock(side_effect=RuntimeError("wrapper setup failed"))
+        def synchronize(device):
+            self.assertEqual(pool.active_leases, 1)
+        with mock.patch.dict(sys.modules, {"flashinfer": self.library, "flashinfer.page": self.page}), \
+                mock.patch("tierweave.inference.backends.flashinfer._check_device"), \
+                mock.patch("tierweave.inference.backends.flashinfer.PinnedPool", return_value=pool), \
+                mock.patch("torch.cuda.device", return_value=nullcontext()), \
+                mock.patch("torch.cuda.synchronize", side_effect=synchronize) as completion:
+            with self.assertRaisesRegex(RuntimeError, "wrapper setup failed"):
+                FlashInferBackend(self.spec, self.torch.float16, self.operations, workspace_bytes=256)
+        completion.assert_called_once()
+        self.assertEqual(pool.active_leases, 0)
+        self.assertEqual(pool.allocated_bytes, 0)
+
+    def test_cuda_cached_execution_matches_full_reference(self):
+        torch = self.torch
+        if not torch.cuda.is_available() or torch.version.hip is not None:
+            self.skipTest("NVIDIA CUDA is required")
+        if importlib.util.find_spec("flashinfer") is None:
+            self.skipTest("flashinfer-python is required")
+        from tierweave.modeling.gpt import GPTComponents, GPTConfig, build_gpt
+        from tierweave.inference import InferenceEngine, gpt_adapter
+
+        config = GPTConfig(vocab_size=37, max_seq_len=48, num_layers=2, num_heads=2,
+                           hidden_size=128, intermediate_size=256)
+        reference = build_gpt(config).to(device="cuda", dtype=torch.float16).eval()
+        model = build_gpt(config, GPTComponents(attention="flashinfer")).to(dtype=torch.float16).eval()
+        model.load_state_dict(reference.state_dict())
+        tokens = torch.randint(config.vocab_size, (1, 24))
+        with torch.no_grad():
+            expected = reference(tokens.to("cuda")).cpu()
+        adapter = gpt_adapter(model)
+        with InferenceEngine(adapter, device="cuda", num_pages=8, page_size=16) as engine:
+            engine.create("cuda")
+            outputs = [engine.prefill(("cuda",), tokens[:, :17]),
+                       engine.prefill(("cuda",), tokens[:, 17:20])]
+            for index in range(20, 24):
+                outputs.append(engine.decode(("cuda",), tokens[:, index:index + 1]))
+            torch.testing.assert_close(torch.cat(outputs, dim=1), expected, rtol=1e-2, atol=5e-3)
+            backends = tuple(adapter.cache_backends.values())
+            self.assertEqual(len({id(backend) for backend in backends}), 1)
+            self.assertEqual(backends[0].nbytes, (64 << 20) + 4 * (4 * 8 + 2 + 2 * 8 * 16))
+        self.assertEqual(backends[0].nbytes, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

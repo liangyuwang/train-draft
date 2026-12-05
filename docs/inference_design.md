@@ -1,97 +1,254 @@
-# Future inference and KV cache ownership
+# Inference and explicit cache state
 
-This document records design agreements for future implementation. There is no
-inference engine, KV cache manager or incremental decoding implementation in the
-current reference GPT. The names `PrefillEngine` and `DecodeEngine` describe
-planned roles, not existing APIs. This agreement adds no runtime interfaces or
-dependencies and leaves training behavior unchanged.
+The first stage implements cached GPT execution and in-process concurrent
+serving. It reuses model computation, `WeightStore`, `PinnedPool`, `TorchBackend`
+and `Executor`. Training and inference remain independent sibling consumers.
 
-## Reuse modeling
-
-Training, prefill and decode reuse `modeling` for model structure and mathematical
-components. Component, Block and Model factories remain the composition points;
-existing libraries may supply different kernels or adapters for each workload.
-Inference should not require a second copy of the GPT architecture. A change of
-implementation must make any parameter or cache-format compatibility explicit.
-
-Modeling must not import a concrete inference engine or runtime allocator.
-Model-facing cache access is expressed through small abstract protocols and
-explicit invocation data. Request scheduling belongs to inference; generic
-storage and execution mechanisms belong to runtime. Any future shared contracts
-must preserve these dependency directions. Their concrete types and package
-locations are not prescribed here.
-
-## Responsibilities
+## Ownership
 
 | Layer | Responsibility |
 | --- | --- |
-| **Modeling: Attention, Block and Model** | Define the state contents, representation, position/mask semantics, valid read/write operations and producer/consumer relationships. Attention performs cache-aware computation; Model composition decides where cross-layer state is produced and consumed. |
-| **Inference engine** | Own request/sequence lifecycles, prefill/decode scheduling, sequence positions and logical valid lengths. Bind explicit cache handles/views to each call; request capacity, arrange handoff, and decide reuse or release within the model's declared semantics. |
-| **Runtime** | Provide physical allocation, views, transfers, capacity accounting and completion tracking. Keep storage alive through its actual readers/writers and recycle it only after they complete. Runtime does not infer token meaning or decide semantic cache reuse. |
+| Modeling | Declare cache contents/schema and state identities; implement position, mask and cache read/write semantics; compose producers and consumers across layers. |
+| Inference | Own requests, sequence identities, valid lengths, page assignments, admission and batching; pass explicit views; commit or roll back after completion. |
+| Runtime | Own compute-weight backing, readers and publication, physical buffers, streams, transfers and actual completion. It does not interpret tokens or decide prefix reuse. |
 
-“Attention manages KV cache” refers to its representation and computational
-semantics. It does not make Attention a global request scheduler or allocator.
-For example, a sliding-window implementation defines which history is needed;
-the engine may reclaim history only when that declaration permits it. An engine
-release decision does not authorize immediate reuse of storage still in flight.
+`WeightStore` manages computation weights. Master weights, gradients and optimizer
+state remain training-owned. Inference can borrow an existing resident/retained
+store; its default store snapshots the supplied model at version zero. The
+caller's parameters, gradients, device and training flag are not changed.
 
-The runtime's existing `WeightStore` and training's retained weight cache manage
-model weights. They are not KV caches or an already implemented KV allocation
-service. Future cache storage may reuse generic runtime mechanisms without
-putting request policy into the shared layer.
+## Execute cached GPT
 
-## Explicit per-call cache access
+```python
+import torch
+from tierweave.modeling.gpt import GPTConfig, build_gpt
+from tierweave.inference import InferenceEngine, gpt_adapter
 
-Each prefill/decode call receives the appropriate cache handle or view explicitly,
-together with sequence mapping, positions and relevant read/write ranges. This
-may use a model-facing context argument; no argument name, context class, tensor
-layout or paging scheme is fixed by this agreement.
+# Random weights for an executable correctness example.
+model = build_gpt(GPTConfig(vocab_size=128, max_seq_len=128)).eval()
+with InferenceEngine(gpt_adapter(model), device="cpu", num_pages=64, page_size=16) as engine:
+    engine.create("conversation")
+    engine.prefill(("conversation",), torch.tensor([[1, 2, 3]], dtype=torch.long))
+    logits = engine.prefill(("conversation",), torch.tensor([[4, 5]], dtype=torch.long))
+    token = logits[:, -1].argmax(-1, keepdim=True)
+    logits = engine.decode(("conversation",), token)
+    engine.release("conversation")
+```
 
-Request-owned cache state must not be hidden in mutable model attributes, module
-globals or a construction factory's closure. One model instance may serve many
-requests. Construction settings and group handles can remain bound to a module;
-the active request and its cache are invocation data.
+Prefill and decode are two entries of one `InferenceEngine`, sharing state and
+execution. It consumes an `InferenceAdapter`, not a GPT or Torch module.
+`gpt_adapter` performs model/component admission; `TorchModelAdapter` can adapt
+other modules with explicit limits and state declarations. Both take CPU int64 `[batch, query_length]` tokens and sequence IDs,
+and return CPU `[batch, query_length, vocab]` logits after completion. Decode
+requires query length one. Rows share a query length but may have different
+committed history lengths. There is no inferred padding or sequence splitting.
 
-Explicit access does not require immutable cache contents: an Attention module
-may append or update declared regions through its handle. Per-call metadata and
-ownership must make those writes unambiguous, and overlapping accesses must have
-declared dependencies. Compatible prefill and decode calls continue the same
-logical cache history; they need not duplicate it or use the same physical
-kernel layout.
+The model must already be in eval mode, with fixed structure and computation
+settings throughout the engine lifetime. Cached execution enters
+`torch.inference_mode` on the runtime worker. Direct engine calls require a serial
+owner. CPU downloads and Python scheduling are deliberate first-stage limits.
+Configuration guards target explicitly declared computation, layout and prepared
+state; diagnostic counters and unrelated records are allowed to change. Custom
+settings can be named with `guard_attributes`; see the
+[adapter contract](../tierweave/inference/adapters/README.md).
 
-Reuse requires compatible model weights/version, cache schema, token history,
-positions and masking semantics. The engine checks that compatibility using
-model-provided requirements. A matching pointer or request identifier alone is
-not sufficient. Switching weight versions requires an explicit compatibility
-decision or invalidation rather than silently continuing with old cached values.
+For an existing store, pass `weights=store` and `model_version=version` to the
+engine. Pass optional `parameter_names={unique_model_parameter_name: store_key}`
+and compute `dtype` to `gpt_adapter`. Tied aliases retain
+their identity. Shapes, dtype, version and resident/retained availability are
+checked; a live lease covers every computation and is released after completion.
+The model template can be on meta when externally supplied weights and its
+buffers permit it. Default compute weights support float32, float16 and bfloat16;
+component/backend restrictions also apply.
 
-## Cross-layer sharing and other state forms
+## In-process concurrent serving
 
-Do not require one independent cache per Attention layer. Model composition may
-declare one producer and several consumers, including shared K/V across layers.
-It decides when a value is computed and which consumers use it; a consumer read
-must not implicitly append a second copy merely because another layer runs.
-The engine manages the logical shared lifetime, and runtime tracks actual access
-completion before releasing the backing storage.
+```python
+from tierweave.inference import InferenceServing, SamplingParams
 
-Cache identity is independent of layer index. The access contract must leave room
-for per-layer state, cross-layer shared state, compressed representations and
-recurrent state that is not a pair of K/V tensors. Sharing between layers also
-does not automatically permit sharing between requests; that requires a separate
-compatible reuse decision. This keeps room for YOCO-style composition without
-implementing YOCO or fixing its protocol now.
+with InferenceEngine(gpt_adapter(model), num_pages=64, page_size=16, max_batch_size=8) as engine:
+    with InferenceServing(engine, prefill_chunk_size=16, token_budget=64) as service:
+        first = service.submit([1, 2, 3], SamplingParams(max_new_tokens=8))
+        second = service.submit([4, 5], SamplingParams(max_new_tokens=4, temperature=0.8, seed=7))
+        for event in first:
+            print(event.token_id)
+        print(first.result().finish_reason, second.result().token_ids)
+```
 
-## Training and current limits
+Many threads may submit requests. One worker owns the engine and batches ready
+requests. Each round gives decode an opportunity before another prefill chunk;
+prefill groups have matching query lengths. `max_pending` bounds waiting requests,
+`max_batch_size` bounds admitted requests, and `token_budget` bounds each model
+call. Admission reserves worst-case pages for
+`prompt_length + max_new_tokens - 1`, preventing mutually blocked requests when
+the pool fills. This conservative policy sacrifices utilization for predictable
+completion; it does not evict another request.
 
-Ordinary training keeps the current pure full-sequence path without persistent
-inference-cache mutation. Replay must not append to a request's cache a second
-time. A future training algorithm that needs state must define its own explicit
-autograd/replay contract; inference-cache reuse does not imply that contract.
+Handles expose `result(timeout)`, `stream(timeout)`, `cancel()` and
+`result_async()`. `generate` waits synchronously; `generate_async` integrates with
+asyncio. Streams have one consumer and bounded per-request queues; slow readers
+do not block other requests. Greedy is the default; temperature, top-k, top-p,
+stop-token IDs and per-request seeds are supported. Results carry token IDs and
+the complete model version. Tokenization belongs to the caller. Stop tokens are
+included; log probabilities are not yet produced.
 
-The current `execution_blocks()` declaration and single-Tensor `FunctionalBlock`
-are training adaptation boundaries. They neither define an inference partition
-nor provide fine-grained handling of structured cross-layer state. A future
-inference adapter will bind the model's cache-aware calls to runtime scheduling.
-Cache-aware Attention, request batching, allocation/paging policy and prefill/
-decode execution remain unimplemented. See [GPT composition](gpt.md),
-[runtime architecture](architecture.md) and [package dependencies](package_structure.md).
+Cancellation and close wait for submitted model calls before freeing pages.
+Cancellation surfaces as a cancelled future/stream. Model failure drains runtime,
+rolls back uncommitted appends, fails live requests and requires a new engine.
+If runtime drain itself fails, resources remain retained because completion
+cannot be assumed; there is no force-free path that could recycle in-flight pages.
+Serving exclusively borrows its engine/cache until closed; `own_engine=True`
+also closes the engine. HTTP is deferred.
+
+## Explicit state and bounded storage
+
+The default model accepts `forward(tokens, *, positions=None, cache=None)`.
+No-cache calls preserve full-sequence training. Cached calls pass both absolute
+`[batch, query]` positions and a mapping of state identities to the tensor-free
+`core.AttentionState` computation protocol. Modeling accepts custom dense or
+other state implementations; it does not require an inference paged-view class.
+Request data never hides in a module attribute or global context. Training replay
+passes no persistent inference cache.
+
+`model.cache_specs()` declares immutable `core.KVCacheSpec` geometry. Default
+identities are block paths, but the schema does not require a layer number.
+The adapter resolves static declarations and parameter aliases before execution;
+warm calls guard prepared owners rather than rediscovering module trees or
+rebuilding descriptors. Training and inference share the runtime backend's
+prepared parameter injection, preserving hooks, ties and exception restoration.
+Unknown dynamic modules retain a strict validated fallback.
+
+Concrete page tables, append slots, valid lengths and phases belong to
+`inference/backends/torch.py`. It prepares indexing geometry once per batch and
+supplies `PagedAttentionState` through the computation protocol. Views resolve
+payload through a live reservation; retaining a retired view does not retain the
+entire KV allocation. Mutable tensor metadata has version guards. Attention owns
+lower-right causal masking; SDPA/eager read dense masked history for correctness.
+
+`PagedKVCache` owns one fixed-capacity runtime allocation. A page ID identifies
+the same logical token interval in every declared state's separate K/V buffer.
+Reservations check the whole batch atomically. Only successful completed calls
+publish lengths. Rollback returns new pages and preserves old history; invalid
+tails are not readable history. Retired views reject further access. Close
+retires the runtime allocation. `nbytes` counts physical K/V bytes, excluding
+invocation metadata and backend workspace.
+
+Cache lifetime is bound to a complete model version. Changed weights or pending
+publication reject continuation. Reuse additionally requires matching schema,
+history, positions and mask semantics; a matching pointer or request name is
+insufficient.
+
+## Reuse existing kernels
+
+`attention="sdpa"` and `"eager"` support cached reference execution.
+`attention="flashinfer"` selects optional CUDA FP16/BF16 paged kernels through
+`GPTComponents` or `@use_components`. FlashInfer owns paged append and batched
+prefill/decode kernels; TierWeave owns page/request policy. Dependencies load
+only when the selected adapter backend is prepared, with no silent fallback. See
+[backend requirements](component_backends.md#flashinfer-cached-attention).
+
+The component declares its kernel requirement; the inference adapter binds
+`inference/backends/flashinfer.py`. Modeling performs projections and calls the
+explicit state kernel without importing CUDA or FlashInfer. The backend prepares
+wrappers and workspace once and accounts supplied workspace through a runtime
+pool (`backend.nbytes`); cache-bounded planning metadata uses the same accounting.
+Wrappers only retain backend-owned scratch views, not retired invocation tensors.
+Upstream wrapper-private scratch is additional library overhead.
+Compatible layers reuse one plan per invocation, while new calls plan current
+metadata. Workspaces are separate from K/V capacity and retired after completion
+at adapter close. CUDA graph capture is not implemented.
+Mode tags alone still do not establish incremental cache support: FlashAttention-2/4,
+TE CP, parallel attention and recurrent attention need explicit compatible cache
+interfaces before they can use this engine.
+
+## Agent-oriented continuation: learning from SGLang
+
+The target is efficient multi-turn agent inference: generate, wait for a tool,
+append its result and continue with reusable history. Applications own dialogue
+construction, tool execution and agent control flow. Inference owns sequence
+state, reusable cache references and scheduling. Modeling defines state contents
+and computation; runtime/backends provide storage, movement and completion.
+
+SGLang's [programming model and RadixAttention paper](https://arxiv.org/html/2312.07104v2)
+are references for generation/append/branch composition and prefix reuse. The
+useful distinction for TierWeave is that completing a generation job need not
+end the lifetime of reusable sequence state. The direct engine already permits
+repeated prefill/decode on a live sequence, but serving currently releases it
+after one generation job. Concurrent serving therefore does not yet provide
+tool-wait/resume, automatic prefix reuse or shared branches.
+
+Future work should proceed in this order, without introducing placeholder APIs:
+
+1. Separate generation-job completion from retained sequence lifetime. Track the
+   exact committed token prefix, append tool-result tokens, and resume under the
+   same complete model version. Retaining or reconstructing history must have
+   explicit capacity and cancellation rules. Generated tokens not yet submitted
+   to the model are not already cached tokens.
+2. Add prefix indexing and shared branch references with copy-on-write for changed
+   tails. Reuse requires identical token, position, mask, schema and weight-version
+   semantics. Releasing a request drops its reference; physical reclamation also
+   requires completion of submitted work and absence of other live references.
+3. Add eviction, offload and reload, followed by more efficient packed batching,
+   device sampling and overlap. Keep logical policies in inference and native
+   device operations in backends. HTTP can wrap the same in-process lifecycle.
+
+The [SGLang session-cache contract](https://docs.sglang.io/docs/advanced_features/session_radix_cache)
+is a useful reference, not an automatic conversation manager: callers still
+supply the complete intended prompt. Session references are soft eviction
+protection, and closing a session removes references rather than immediately
+freeing every associated page. TierWeave should likewise distinguish retained
+reuse preferences from references protecting in-flight computation; a tool wait
+must not imply unlimited pinned GPU capacity.
+
+[HiCache](https://docs.sglang.io/docs/advanced_features/hicache_design) provides a
+reference for GPU/host/external-storage caching and prefetch/writeback policies.
+We can reuse compatible kernels and transport/storage libraries behind adapters,
+while implementing the small amount of sequence ownership and policy needed by
+TierWeave. This does not require embedding a second serving runtime or copying
+SGLang's complete stack. Mini-SGLang/nano-vLLM remain learning references for
+scheduler and block policies. Mature batching, overlap, distributed execution
+and hardware tuning are separate performance work; shared TierWeave mechanisms
+do not by themselves establish throughput parity or an advantage.
+
+## Current limits and future coordination
+
+The fixed engine version, fixed-capacity KV allocation, one prepared adapter per
+engine, serial engine owner, single rank and CPU sampling are current
+implementation choices. They are not universal restrictions on future inference
+or RL. Correctness boundaries remain: explicit complete model versions, live
+weight leases, no overwrite of live readers, qualified cache reuse, accounted
+resources and actual completion before reuse or retirement.
+
+Keep the single `tierweave` namespace. Training, inference and modeling remain
+peers, sharing computation and execution mechanisms while owning their respective
+state and policies. A future upper-layer coordinator may arrange training and
+inference, but no joint engine, version-switch API or placeholder lifecycle API
+is introduced now. Leaving room means preserving explicit ownership and
+replaceable contracts, not adding unused methods.
+
+The current `WeightStore` publication mechanism holds one published version, not
+multiple concurrently addressable snapshots. Future alternation must use safe
+publication points; simultaneous old-policy rollout and new-policy training
+would need additional snapshot or buffering support. Shared Torch parameter
+injection temporarily replaces module tensor references: the same mutable
+`nn.Module` cannot concurrently train and infer. Separate model templates and
+adapters may share the appropriate compute-weight mechanisms. Master weights,
+optimizer state and gradients remain training-owned.
+
+Future RL can coordinate resource budgets, policy versions and trajectory
+tokens/masks/log-probabilities above these owners. None of those concerns belongs
+in generic weight storage, model math or the present cache allocator.
+
+Cross-layer sharing remains model composition's responsibility: one producer
+writes and consumers read the same identity. The view separates append from read;
+default GPT still gives each attention block its own state. Shared producer/
+consumer models, compressed/recurrent state, YOCO and shared prefixes are not
+implemented. New state formats need explicit model contracts and compatible
+allocators, rather than an assumption of an independent K/V pair for every layer.
+The current allocator supports `attention.kv.nhd.v1`; accepting another model
+through `TorchModelAdapter` does not by itself add compressed or recurrent state
+storage support.
+
+Distributed inference, overlap scheduling, automatic model loading and production
+performance are separate work. See [package boundaries](package_structure.md),
+[GPT composition](gpt.md) and [validation evidence](validation.md).
