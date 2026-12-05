@@ -1,5 +1,18 @@
 # Validation boundaries
 
+## nanoGPT inference example organization (2026-12-04)
+
+After grouping checkpoint adaptation, generation and HTTP entry points under the
+example's inference directory, all **39 nanoGPT tests passed with no skips** in
+16.047 seconds on Python 3.11.10/PyTorch 2.5.1 CPU. Coverage includes existing
+training/checkpoint behavior and the inference adapter, tokenizer and HTTP bridge.
+Synthetic checkpoint tests compare cached logits with independent equations and
+cover strict format validation, tied parameters, source isolation and vocabulary
+limits. Both CLI help entry points work without loading Torch. Static checks
+validated 415 Python files and 195 project modules; relative documentation links
+and `git diff --check` passed. Model and framework implementations were unchanged
+by this organization. No old module-path aliases were retained.
+
 ## Canonical inference compute-weight loading (2026-12-04)
 
 The framework-only tree ran **1,756 tests with 24 skips and no failures** in
