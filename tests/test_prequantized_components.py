@@ -12,7 +12,7 @@ from unittest import mock
 import weakref
 
 
-BACKEND = "tierweave.inference.backends.low_precision"
+BACKEND = "tierweave.modeling.backends.flashinfer_linear"
 
 
 class QuantizedMetadataTests(unittest.TestCase):
@@ -74,11 +74,11 @@ class PrequantizedComponentTests(unittest.TestCase):
             yield
 
     def backend(self, outputs=137, *, input_dtype=None, output_dtype=None):
-        from tierweave.inference.backends.low_precision import FlashInferLinearBackend
+        from tierweave.modeling.backends.flashinfer_linear import FlashInferLinearBackend
 
         with self.fp8_library():
             backend = FlashInferLinearBackend("flashinfer_fp8", 128, outputs,
-                                             output_dtype or self.torch.bfloat16, self.operations,
+                                             output_dtype or self.torch.bfloat16, self.operations.device,
                                              quantized=True, input_dtype=input_dtype)
         self.addCleanup(backend.close)
         return backend
@@ -168,7 +168,7 @@ class PrequantizedComponentTests(unittest.TestCase):
                         backend.run(hidden, **slots)
 
     def test_nvfp4_encoded_slots_use_native_layout_and_dequant_scale_direction(self):
-        from tierweave.inference.backends.low_precision import FlashInferLinearBackend
+        from tierweave.modeling.backends.flashinfer_linear import FlashInferLinearBackend
 
         torch = self.torch
         interleaves = []
@@ -190,7 +190,7 @@ class PrequantizedComponentTests(unittest.TestCase):
         with mock.patch(BACKEND + "._check_device"), \
                 mock.patch(BACKEND + "._load_kernels", return_value=(gemm, None, None)), \
                 mock.patch(BACKEND + "._load_quantized_helpers", return_value=(interleave, None)):
-            backend = FlashInferLinearBackend("flashinfer_nvfp4", 128, 137, torch.bfloat16, self.operations,
+            backend = FlashInferLinearBackend("flashinfer_nvfp4", 128, 137, torch.bfloat16, self.operations.device,
                                              quantized=True, input_dtype=torch.uint8)
         self.addCleanup(backend.close)
         slots = {"weight": torch.zeros(256, 64, dtype=torch.uint8),
@@ -215,7 +215,7 @@ class PrequantizedComponentTests(unittest.TestCase):
     def test_ffn_explicit_input_scales_reach_gate_up_and_float_intermediate(self):
         from tierweave.modeling.gpt.components import flashinfer_fp8_quantized_gelu_mlp, flashinfer_fp8_quantized_swiglu_mlp
         from tierweave.modeling.gpt.components.utils import bind_component_kernels
-        from tierweave.inference.backends.low_precision import FlashInferLinearBackend
+        from tierweave.modeling.backends.flashinfer_linear import FlashInferLinearBackend
 
         torch = self.torch
         for factory in (flashinfer_fp8_quantized_gelu_mlp, flashinfer_fp8_quantized_swiglu_mlp):
@@ -226,7 +226,7 @@ class PrequantizedComponentTests(unittest.TestCase):
                     continue
                 with self.fp8_library():
                     backend = FlashInferLinearBackend("flashinfer_fp8", projection.in_features, projection.out_features,
-                                                     torch.bfloat16, self.operations, quantized=True,
+                                                     torch.bfloat16, self.operations.device, quantized=True,
                                                      input_dtype=projection.projection_input_dtype)
                 self.addCleanup(backend.close)
                 slots = backend.prepare_weight(torch.randn(projection.out_features, projection.in_features,
@@ -282,8 +282,8 @@ class PrequantizedComponentTests(unittest.TestCase):
     def engine_with_loaded_quantized_model(self, *, encoded_edges=False, cache_dtype=None):
         from types import MethodType
         from tierweave.inference.adapters.gpt import gpt_adapter
-        from tierweave.inference.backends.low_precision import FlashInferLinearBackend
-        from tierweave.inference.engine import InferenceEngine
+        from tierweave.modeling.backends.flashinfer_linear import FlashInferLinearBackend
+        from tierweave.inference.engine.execution import InferenceEngine
         from tierweave.modeling.gpt import (GPTComponents, build_gpt, build_sequential_gpt,
                                            build_transformer_block)
         from tierweave.modeling.gpt.components import (flashinfer_fp8_quantized_gelu_mlp,
@@ -338,7 +338,7 @@ class PrequantizedComponentTests(unittest.TestCase):
             if getattr(module, "projection_quantized", False):
                 with self.fp8_library():
                     preparer = FlashInferLinearBackend("flashinfer_fp8", module.in_features, module.out_features,
-                                                       torch.bfloat16, self.operations, quantized=True)
+                                                       torch.bfloat16, self.operations.device, quantized=True)
                 try:
                     slots = preparer.prepare_weight(reference_values[path + ".weight"])
                 finally:
@@ -415,13 +415,13 @@ class PrequantizedComponentTests(unittest.TestCase):
         if installed.split("+")[0].split(".")[:3] != ["0", "7", "6"]:
             self.skipTest("Requires FlashInfer 0.7.6.x")
         from flashinfer.quantization import fp4_quantize
-        from tierweave.inference.backends.low_precision import FlashInferLinearBackend
+        from tierweave.modeling.backends.flashinfer_linear import FlashInferLinearBackend
 
         operations = SimpleNamespace(device=torch.device("cuda", torch.cuda.current_device()))
         for implementation, dtype, tolerance in (("flashinfer_fp8", torch.float8_e4m3fn, 0.1),
                                                  ("flashinfer_nvfp4", torch.uint8, 0.4)):
             for output_dtype in (torch.float16, torch.bfloat16):
-                backend = FlashInferLinearBackend(implementation, 128, 137, output_dtype, operations,
+                backend = FlashInferLinearBackend(implementation, 128, 137, output_dtype, operations.device,
                                                  quantized=True, input_dtype=dtype)
                 try:
                     weight = torch.randn(137, 128, device=operations.device, dtype=output_dtype) * 0.03

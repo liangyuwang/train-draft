@@ -16,7 +16,7 @@ class InferenceAdapterTests(unittest.TestCase):
 
     def engine(self, adapter=None):
         from tierweave.inference.adapters import gpt_adapter
-        from tierweave.inference.engine import InferenceEngine
+        from tierweave.inference.engine.execution import InferenceEngine
         value = InferenceEngine(gpt_adapter(self.model) if adapter is None else adapter,
                                 num_pages=16, page_size=2)
         self.addCleanup(value.close)
@@ -325,7 +325,7 @@ class InferenceAdapterTests(unittest.TestCase):
 
     def test_adapter_ownership_rejects_two_engines_without_closing_the_first(self):
         from tierweave.inference.adapters import gpt_adapter
-        from tierweave.inference.engine import InferenceEngine
+        from tierweave.inference.engine.execution import InferenceEngine
         adapter = gpt_adapter(self.model)
         engine = self.engine(adapter)
         with self.assertRaisesRegex(RuntimeError, "only one engine"):

@@ -13,7 +13,8 @@ Symbol index (private helpers, not registered components):
     _quantized_linear       Physical payload/scale slots and explicit input scales.
     _quantized_contracts    Independent activation, weight/scale and output ports.
 
-Backend-specific computation stays in its component file. TE asynchronous
+Component mathematics and selection stay with their family; reusable native
+computation implementations live in modeling/backends. TE asynchronous
 completion belongs to training/adapters/transformer_engine.py.
 """
 from __future__ import annotations

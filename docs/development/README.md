@@ -40,11 +40,14 @@ with implementations of the same mathematical family together; see the
 | Generic graph certification and inert execution descriptions | `compiler` |
 | Configuration schemas and declared capability metadata | `configuration` |
 | Model computation and kernel input/layout requirements | `modeling` |
+| Reusable native computation, quantization and operand-layout implementations | `modeling/backends` |
 | Tensor-free model-state geometry and computation-view protocols | `core/model_state` |
-| Sequence/cache policy, admission and request scheduling | `inference` |
+| Cached-call execution, weight readers, completion and rollback | `inference/engine` |
+| Logical sequence lengths, page assignments and append reservations | `inference/state` |
+| Generation jobs, retained sessions, request scheduling and replica routing | `inference/serving` |
 | Canonical compute-weight loading and inference target validation | `inference/weights` |
 | Model-to-inference admission, schema guards and prepared calls | `inference/adapters` |
-| Paged tensor access and optional inference kernel/workspace integration | `inference/backends` |
+| Paged tensor access, cache-specific kernel/workspace integration and transports | `inference/backends` |
 | Prepared Torch parameter/buffer injection mechanism | `runtime/backends/module` |
 | Registered communication implementations and external transport adapters | `communication` |
 | Precision resolution and training admission | `training/policy`, `training/engine` |
@@ -66,6 +69,39 @@ not require an inference allocator, concrete paged view, request phase or kernel
 workspace. Backend preparation owns native-device interpretation and optional
 kernel resources. Sharing parameter injection does not move training policies
 or inference cache policy into the shared runtime.
+
+Separate implementation ownership from prepared-instance ownership. Reusable
+Linear/MoE kernel calls, quantization and native operand layouts belong to
+`modeling/backends`; their CUDA checks and optional imports stay in those backend
+files. They consume an explicit device and tensors, without requiring runtime
+device-operation objects, an engine, a weight lease or request state. Inference
+adapters create and hold selected instances, bind their weight version, count
+derived storage and release resources only after completion. A kernel's
+prefill/decode mode declaration does not by itself make its implementation
+inference-owned or imply training backward support.
+
+Keep cache-specific adaptation in inference: the paged FlashInfer attention
+backend translates page tables, lengths and phase into native plans and bounded
+workspace. Modeling consumes its explicit computation-state interface. Existing
+kernel precision declarations, capability guards and supported modes remain
+authoritative when source files move between these owners.
+
+Within inference, keep execution transactions in `engine.execution` and graph
+construction/certification in `engine.graph`. Logical cache ownership belongs
+to `state.cache`; its append reservation remains part of the same atomic state
+transition. Serving's scheduler owns requests and retained sessions together.
+Generation parameters, events, results and handles live in `serving.generation`
+for direct reuse by routing and connection transport. Moving code into feature
+packages must preserve one owner for each mutable state machine, including
+completion, cancellation and retirement ordering.
+
+Prepared model snapshots and attribute-access plans belong to
+`inference/adapters/guards.py`. Construct them once, reuse prepared layout
+records for parameter binding, and keep live checks against their original
+expectations. The adapter continues to own parameter injection and frozen
+buffer/kernel lifecycles; a guard object does not own invocation tensors or
+weight leases. Public inference exports come from the package initializer,
+while internal imports name the owning leaf directly.
 
 Distributed inference adapts model-declared communication and parameter
 sharding; it does not import training adapters or infer a partition from a

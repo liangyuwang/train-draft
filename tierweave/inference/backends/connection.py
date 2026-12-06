@@ -16,7 +16,7 @@ from typing import Any
 from uuid import uuid4
 
 from ..contracts import ModelLimits
-from ..serving import GenerationHandle, GenerationResult, SamplingParams, TokenEvent, _END
+from ..serving.generation import GenerationHandle, GenerationResult, SamplingParams, TokenEvent, _END
 
 
 _VERSION = 1

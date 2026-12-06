@@ -9,8 +9,8 @@ import unittest
 from weakref import ref
 
 from tierweave.inference.contracts import ModelLimits
-from tierweave.inference.routing import InferenceRouter
-from tierweave.inference.serving import GenerationHandle, GenerationResult, SamplingParams, TokenEvent, _END
+from tierweave.inference.serving.routing import InferenceRouter
+from tierweave.inference.serving.generation import GenerationHandle, GenerationResult, SamplingParams, TokenEvent, _END
 
 
 class _Replica:
@@ -449,7 +449,7 @@ class InferenceRouterTests(unittest.TestCase):
 class RealServingRoutingTests(unittest.TestCase):
     def test_two_serving_replicas_keep_multiturn_kv_and_independent_workers(self):
         from test_inference_serving import _Engine
-        from tierweave.inference.serving import InferenceServing
+        from tierweave.inference.serving.scheduler import InferenceServing
 
         engines = (_Engine(), _Engine())
         services = tuple(InferenceServing(engine, prefill_chunk_size=2) for engine in engines)

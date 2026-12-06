@@ -153,7 +153,7 @@ class FlashInferBackendTests(unittest.TestCase):
                                           [0, 1, 2, 3, 4], [0, 2, 5], [1, 1], "NHD"))
 
     def test_wrapper_retains_only_backend_owned_metadata_after_reservation(self):
-        from tierweave.inference.cache import PagedKVCache
+        from tierweave.inference.state.cache import PagedKVCache
 
         backend = self.fake_backend()
         cache = PagedKVCache((self.spec,), num_pages=5, page_size=2, max_seq_len=10,
@@ -176,7 +176,7 @@ class FlashInferBackendTests(unittest.TestCase):
         self.assertEqual(backend.nbytes, 0)
 
     def test_interleaved_live_reservations_replan_overwritten_metadata(self):
-        from tierweave.inference.cache import PagedKVCache
+        from tierweave.inference.state.cache import PagedKVCache
 
         backend = self.fake_backend(num_pages=8)
         cache = PagedKVCache((self.spec,), num_pages=8, page_size=2, max_seq_len=10,

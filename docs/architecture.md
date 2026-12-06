@@ -35,10 +35,13 @@ service close retire cache only after submitted computation completes.
 Its engine consumes an explicit inference adapter, using the same `WeightStore`,
 `PinnedPool` and `Executor` mechanisms as training. Adapters bind model schemas,
 precision and compute calls; shared prepared Torch injection preserves parameter
-aliases and hooks. Concrete paged views and optional native kernels live in
-inference backends. Modeling consumes a small shared computation-state protocol,
-without depending on an engine or its storage representation. Shared producers/consumers
-and distributed inference remain extensions. See
+aliases and hooks. Concrete paged views and cache-specific native planning live
+in inference backends. Reusable Linear/MoE kernels, quantization and operand
+layouts live in modeling backends; inference adapters own their prepared
+instances and completion-safe resource lifetime. Modeling consumes a small
+shared computation-state protocol, without depending on an engine or its storage
+representation. Shared-prefix state and additional distributed layouts remain
+extensions. See
 [inference and KV cache ownership](inference_design.md).
 
 ## Identity, execution and placement

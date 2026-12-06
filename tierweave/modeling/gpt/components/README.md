@@ -41,7 +41,8 @@ full-sequence training computation. State availability is checked through concre
 Attention QKV/output, dense FFN and vocabulary-head implementations also declare
 FP8/NVFP4 projection requirements for inference. Their input, weight and output
 contracts remain FP16/BF16; internal conversions and
-arithmetic belong to the selected backend. The inference adapter supplies scoped
+arithmetic belong to the selected [modeling backend](../../backends/README.md).
+The inference adapter owns prepared instances and supplies scoped
 kernel bindings to the shared prepared-linear helper, without a modeling dependency
 on inference. See the [backend guide](../../../../docs/component_backends.md#flashinfer-low-precision-projections)
 for selections and scope; projection selection does not set attention-core or KV precision.
@@ -53,7 +54,7 @@ declare physical tensor parameters instead: `weight`, `weight_scale`, and NVFP4'
 NVFP4 payload is packed `uint8` with linear E4M3 group-16 scales and a scalar FP32
 global dequantization scale. `parameter_storage_dtypes` declares each slot's dtype;
 the adapter preserves and validates it when loading weights. The native backend's
-`prepare_weight()` can produce those tensors outside modeling.
+`prepare_weight()` can produce those tensors outside model construction and forward.
 
 These factories independently select `input_dtype` and `output_dtype`; output
 defaults to BF16. Attention keeps floating inputs. FFN and head also accept their

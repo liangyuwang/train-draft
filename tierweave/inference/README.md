@@ -9,14 +9,27 @@ There is no dependency on training.
 | --- | --- |
 | [contracts.py](contracts.py) | Model-independent `InferenceAdapter`, `ModelLimits` and `TensorParallelExecution` |
 | [adapters](adapters/README.md) | Prepared model admission, parameter injection and GPT adaptation |
-| [backends](backends/README.md) | Paged tensor access, optional kernels/workspaces and native distributed control adaptation |
-| [backends/serving.py](backends/serving.py) | `ServingClient` / `serve_connection`: serving endpoints over a caller-established trusted connection |
+| [backends](backends/README.md) | Paged tensor access, cache-specific kernels/workspaces and native distributed control adaptation |
+| [backends/connection.py](backends/connection.py) | `ServingClient` / `serve_connection`: serving endpoints over a caller-established trusted connection |
 | [weights.py](weights.py) | Canonical compute-weight validation and loading into a fresh runtime `WeightStore` |
-| [engine.py](engine.py) | `InferenceEngine`: adapter calls, `WeightStore` readers and `Executor` completion |
-| [cache.py](cache.py) | `PagedKVCache`: bounded pages, sequence lengths and transactional append reservations |
-| [serving.py](serving.py) | `InferenceServing` and `run_serving_worker`: leader-owned generation scheduling, retained sessions, batching, streaming and safe cancellation/release |
-| [routing.py](routing.py) | `InferenceRouter`: bounded DP request routing with session affinity and retirement tracking |
+| [engine](engine/README.md) | `InferenceEngine`: cached execution transactions and lifecycle; graph construction and communication certification |
+| [state](state/README.md) | `PagedKVCache`: bounded pages, sequence lengths and transactional append reservations |
+| [serving](serving/README.md) | Generation handles, leader-owned scheduling, retained sessions, TP workers and DP replica routing |
 | [__init__.py](__init__.py) | Public exports; importing them does not load Torch or kernels |
+
+Public entry points remain under `tierweave.inference`. Internal code imports
+the owning leaf module: `engine.execution`, `state.cache`,
+`serving.generation`, `serving.scheduler`, `serving.worker` or `serving.routing`.
+Generation records and handles do not import the scheduler; the router and
+connection backend reuse them directly. These feature packages keep resource
+ownership intact: the engine owns one execution transaction, the scheduler
+owns request/session state, and backends own their prepared native resources.
+
+Reusable Linear/MoE kernel implementations live in
+[modeling/backends](../modeling/backends/README.md). Inference adapters create and
+hold their prepared instances, bind current weights/model versions and retire
+their resources after completion. Paged Attention adaptation stays in inference
+because its planning depends on current cache pages, lengths and phase.
 
 Start with the [inference guide](../../docs/inference_design.md) for usage,
 ownership and first-stage limitations. The engine accepts an explicit adapter

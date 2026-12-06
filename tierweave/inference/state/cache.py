@@ -13,9 +13,9 @@ from threading import RLock
 from types import MappingProxyType
 from typing import Any, Mapping
 
-from ..core.model_state import AttentionState, KVCacheSpec
-from ..runtime.backends.device import prepare_device_operations
-from .backends.torch import PagedAttentionState, PreparedKVBatch, allocate_kv_storage, prepare_kv_batch
+from ...core.model_state import AttentionState, KVCacheSpec
+from ...runtime.backends.device import prepare_device_operations
+from ..backends.torch import PagedAttentionState, PreparedKVBatch, allocate_kv_storage, prepare_kv_batch
 
 
 def _positive(value: Any, name: str) -> int:

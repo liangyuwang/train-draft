@@ -1,11 +1,11 @@
 """FP8/NVFP4 projections with floating or explicit prequantized tensor slots.
 
-The inference adapter owns one backend per distinct weight/implementation. A
-live execution supplies the real weight. Floating weights are quantized once;
+The caller owns one prepared backend per distinct weight/implementation. Each
+execution supplies the real weight. Floating weights are quantized once;
 prequantized weights retain their payload and only NVFP4 scale layout is prepared.
 Encoded activations carry explicit scales; outputs are FP16/BF16. Derived storage
-is bounded by the matrix geometry and released after runtime completion. No model
-parameter, activation or weight lease is retained. FlashInfer owns its separate
+is bounded by the matrix geometry; the caller closes it after execution completes.
+No model parameter or activation is retained. FlashInfer owns its separate
 per-stream GEMM workspace and JIT caches.
 """
 from __future__ import annotations
@@ -53,8 +53,8 @@ def _load_kernels(implementation: str):
 
 
 def _tensor_version(value: Any) -> int | None:
-    # Inference tensors have no counter. Their contents still obey the lease's
-    # immutable-version contract; restore is an adapter-rebuild boundary.
+    # Torch inference tensors have no counter. Their caller must keep contents
+    # immutable throughout this prepared backend's lifetime.
     return None if value.is_inference() else value._version
 
 
@@ -65,9 +65,9 @@ def _load_quantized_helpers():
 
 
 class FlashInferLinearBackend:
-    """A fixed projection with adapter-owned derived weight storage.
+    """A fixed projection with caller-owned derived weight storage.
 
-    The adapter pins the model version. Warm calls additionally reject changed
+    The caller fixes the weight version. Warm calls additionally reject changed
     source identity, schema or observable tensor version. A mismatch requires
     rebuilding, rather than retiring potentially in-flight buffers mid-call.
     ``nbytes`` counts our payload/scales; upstream stream workspaces are external
@@ -75,7 +75,7 @@ class FlashInferLinearBackend:
     """
 
     def __init__(self, implementation: str, in_features: int, out_features: int,
-                 dtype: Any, device_operations: Any, *, quantized: bool = False,
+                 dtype: Any, device: Any, *, quantized: bool = False,
                  input_dtype: Any = None) -> None:
         import torch
 
@@ -97,8 +97,10 @@ class FlashInferLinearBackend:
             raise ValueError("Projection input dtype is unsupported by the selected implementation")
         if input_dtype == encoded_dtype and in_features % 128:
             raise ValueError("Encoded projection input width must be a multiple of 128")
-        self.device, self.dtype = device_operations.device, dtype
+        self.device, self.dtype = torch.device(device), dtype
         _check_device(torch, self.device)
+        if self.device.type == "cuda" and self.device.index is None:
+            self.device = torch.device("cuda", torch.cuda.current_device())
         self._gemm, self._quantize, self._scale_layout = _load_kernels(implementation)
         self.implementation = implementation
         self.quantized, self.input_dtype = quantized, input_dtype
@@ -204,14 +206,14 @@ class FlashInferLinearBackend:
             if self._quantized_sources is not None and any(
                     source() is not value or version != _tensor_version(value)
                     for (source, version), value in zip(self._quantized_sources, sources)):
-                raise RuntimeError("Prepared projection weight changed; rebuild the inference adapter")
+                raise RuntimeError("Prepared projection weight changed; rebuild the prepared backend")
         else:
             if (weight.dtype != self.dtype or tuple(weight.shape) != (self.out_features, self.in_features)
                     or weight_scale is not None or weight_global_scale is not None):
                 raise ValueError("Dense projection weight differs from the prepared dtype or geometry")
             source_version = _tensor_version(weight)
             if self._source is not None and (self._source() is not weight or source_version != self._source_version):
-                raise RuntimeError("Prepared projection weight changed; rebuild the inference adapter")
+                raise RuntimeError("Prepared projection weight changed; rebuild the prepared backend")
         if encoded_input:
             rows = hidden.numel() // input_width
             if (input_scale is None or not input_scale.is_contiguous()
@@ -277,7 +279,7 @@ class FlashInferLinearBackend:
             return result.reshape(*hidden.shape[:-1], self.out_features)
 
     def close(self) -> None:
-        # The engine drains its runtime before the adapter retires resources.
+        # The caller waits for execution completion before retiring resources.
         self._weight = self._scale = self._global_scale = self._source = None
         self._quantized_sources = None
         self._closed = True

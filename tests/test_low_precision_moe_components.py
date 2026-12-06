@@ -280,9 +280,10 @@ class LowPrecisionMoEComponentTests(unittest.TestCase):
                 test = self
 
                 class ReferenceBackend:
-                    def __init__(self, implementation, hidden, intermediate, experts, top_k, dtype, operations):
+                    def __init__(self, implementation, hidden, intermediate, experts, top_k, dtype, device):
                         test.assertEqual((implementation, hidden, intermediate, experts, top_k, dtype),
                                          (name, 128, 256, 4, 2, torch.bfloat16))
+                        test.assertEqual(device, torch.device("cpu"))
                         self.storage = None
                         self.calls, self.sources = 0, ()
                         created.append(self)
@@ -306,7 +307,7 @@ class LowPrecisionMoEComponentTests(unittest.TestCase):
                         closed.append("component")
 
                 adapter = gpt_adapter(selected, parameter_names=canonical)
-                with mock.patch("tierweave.inference.backends.moe.FlashInferMoEBackend", ReferenceBackend), \
+                with mock.patch("tierweave.modeling.backends.flashinfer_moe.FlashInferMoEBackend", ReferenceBackend), \
                         InferenceEngine(adapter, weight_values=values, num_pages=8, page_size=2) as engine:
                     runtime_close = engine.backend.close
 

@@ -161,7 +161,8 @@ class StructureCheckerTests(unittest.TestCase):
     def test_inference_and_training_are_independent_consumers_of_shared_layers(self):
         files = {
             "tierweave/inference/__init__.py": "",
-            "tierweave/inference/engine.py": "from ..runtime.weights import Weights\nfrom ..core.state import State\n",
+            "tierweave/inference/engine/__init__.py": "",
+            "tierweave/inference/engine/execution.py": "from ...runtime.weights import Weights\nfrom ...core.state import State\n",
             "tierweave/runtime/__init__.py": "",
             "tierweave/runtime/weights.py": "class Weights: pass\n",
             "tierweave/modeling/__init__.py": "",
@@ -170,11 +171,11 @@ class StructureCheckerTests(unittest.TestCase):
             "tierweave/training/state/__init__.py": "class Optimizer: pass\n",
         }
         self.assertTrue(self.check(files).ok)
-        files["tierweave/inference/engine.py"] += "from ..training.state import Optimizer\n"
-        files["tierweave/training/state/__init__.py"] += "from ...inference.engine import Weights\n"
-        files["tierweave/runtime/weights.py"] += "from ..inference.engine import State\n"
+        files["tierweave/inference/engine/execution.py"] += "from ...training.state import Optimizer\n"
+        files["tierweave/training/state/__init__.py"] += "from ...inference.engine.execution import Weights\n"
+        files["tierweave/runtime/weights.py"] += "from ..inference.engine.execution import State\n"
         forbidden = {item.path for item in self.check(files).diagnostics if item.code == "layer"}
-        self.assertEqual(forbidden, {"tierweave/inference/engine.py", "tierweave/training/state/__init__.py",
+        self.assertEqual(forbidden, {"tierweave/inference/engine/execution.py", "tierweave/training/state/__init__.py",
                                      "tierweave/runtime/weights.py"})
 
     def test_only_inference_adapters_discover_modeling_components(self):
@@ -186,12 +187,14 @@ class StructureCheckerTests(unittest.TestCase):
             "tierweave/modeling/component.py": "class Component: pass\n",
         }
         self.assertTrue(self.check(files).ok)
-        files["tierweave/inference/engine.py"] = "from ..modeling.component import Component\n"
-        files["tierweave/inference/cache.py"] = "from ..modeling.component import Component\n"
+        files["tierweave/inference/engine/__init__.py"] = ""
+        files["tierweave/inference/engine/execution.py"] = "from ...modeling.component import Component\n"
+        files["tierweave/inference/state/__init__.py"] = ""
+        files["tierweave/inference/state/cache.py"] = "from ...modeling.component import Component\n"
         files["tierweave/inference/backends/__init__.py"] = ""
         files["tierweave/inference/backends/torch.py"] = "from ...modeling.component import Component\n"
         paths = {item.path for item in self.check(files).diagnostics if item.code == "inference-layer"}
-        self.assertEqual(paths, {"tierweave/inference/engine.py", "tierweave/inference/cache.py",
+        self.assertEqual(paths, {"tierweave/inference/engine/execution.py", "tierweave/inference/state/cache.py",
                                 "tierweave/inference/backends/torch.py"})
 
     def test_relative_import_cannot_escape_package(self):

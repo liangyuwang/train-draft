@@ -12,7 +12,7 @@ import unittest
 from unittest import mock
 
 
-BACKEND = "tierweave.inference.backends.low_precision"
+BACKEND = "tierweave.modeling.backends.flashinfer_linear"
 
 
 def _components_model(config, precision="fp8", *, attention_backend="sdpa"):

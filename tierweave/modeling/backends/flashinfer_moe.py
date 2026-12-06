@@ -3,15 +3,15 @@
 Public preparation helpers own quantization and native weight layouts. This
 backend owns just one version-bound prepared view. The flat execution APIs use
 invocation-local runners/workspaces, unlike MoELayer's routing-input cache; JIT
-and tactic caches remain external library overhead. No request tensor, original
-weight, or weight lease is retained across calls.
+and tactic caches remain external library overhead. Original weights and
+activation tensors are borrowed only for the current call.
 """
 from __future__ import annotations
 
 from typing import Any
 from weakref import ref
 
-from .low_precision import _check_device, _require_flashinfer, _tensor_version
+from .flashinfer_linear import _check_device, _require_flashinfer, _tensor_version
 
 
 def _load_moe_api(implementation: str):
@@ -52,15 +52,15 @@ class FlashInferMoEBackend:
     or the declared prequantized group slots when ``quantized=True``. FP8 groups
     borrow their native view only for the current call; NVFP4 groups retain only
     a lossless layout conversion and copied global scales, never the sources.
-    The adapter pins the model version; identity and observable tensor-version
+    The caller fixes the weight version; identity and observable tensor-version
     checks reject changes to those sources. Prepared storage is bounded by the
     expert geometry. ``nbytes`` counts unique prepared allocations, not native
-    per-call workspace or process-wide JIT/tactic caches. Close follows runtime
-    completion and releases this backend's entire prepared view.
+    per-call workspace or process-wide JIT/tactic caches. The caller closes this
+    backend after execution completes, releasing its entire prepared view.
     """
 
     def __init__(self, implementation: str, hidden_size: int, intermediate_size: int,
-                 num_experts: int, top_k: int, dtype: Any, device_operations: Any, *, quantized: bool = False) -> None:
+                 num_experts: int, top_k: int, dtype: Any, device: Any, *, quantized: bool = False) -> None:
         import torch
 
         if implementation not in ("flashinfer_fp8_moe", "flashinfer_nvfp4_moe"):
@@ -74,8 +74,10 @@ class FlashInferMoEBackend:
             raise ValueError("Low-precision MoE requires BF16 input and output")
         if type(quantized) is not bool:
             raise TypeError("quantized must be a bool")
-        self.device, self.dtype = device_operations.device, dtype
+        self.device, self.dtype = torch.device(device), dtype
         _check_device(torch, self.device)
+        if self.device.type == "cuda" and self.device.index is None:
+            self.device = torch.device("cuda", torch.cuda.current_device())
         self._prepare, self._quant, self._kernel, self._recipe = _load_moe_api(implementation)
         self._check_recipe()
         self.implementation = implementation
@@ -128,7 +130,7 @@ class FlashInferMoEBackend:
                     raise ValueError("Prequantized MoE scales must be finite and nonnegative")
             if self.implementation == "flashinfer_fp8_moe":
                 self._sources = tuple((ref(weight), _tensor_version(weight)) for weight in expert_weights)
-                return  # Native canonical FP8 tensors remain owned by this call's lease.
+                return  # Native canonical FP8 tensors remain borrowed for this call.
             if any(not bool((scale > 0).all()) for scale in expert_weights[4:]):
                 raise ValueError("NVFP4 global dequant scales must be positive")
             prepared = self._repack_nvfp4(expert_weights)
@@ -203,7 +205,7 @@ class FlashInferMoEBackend:
         if self._sources is not None and any(
                 source() is not weight or version != _tensor_version(weight)
                 for (source, version), weight in zip(self._sources, expert_weights)):
-            raise RuntimeError("Prepared MoE weight changed; rebuild the inference adapter")
+            raise RuntimeError("Prepared MoE weight changed; rebuild the prepared backend")
         with torch.inference_mode(False), torch.no_grad():
             if self._sources is None:
                 self._prepare_weights(expert_weights)

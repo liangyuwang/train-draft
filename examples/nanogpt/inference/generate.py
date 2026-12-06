@@ -61,7 +61,7 @@ def make_engine(model: Any, *, device: str = "cpu", dtype: str = "float32",
     import torch
     from tierweave.inference.adapters.functional import TorchModelAdapter
     from tierweave.inference.contracts import ModelLimits
-    from tierweave.inference.engine import InferenceEngine
+    from tierweave.inference.engine.execution import InferenceEngine
 
     if dtype not in ("float32", "float16", "bfloat16"):
         raise ValueError("dtype must be float32, float16 or bfloat16")
@@ -98,7 +98,8 @@ def main() -> None:
     parser.add_argument("--prefill-chunk-size", type=int, default=32)
     args = parser.parse_args()
     import torch
-    from tierweave.inference.serving import InferenceServing, SamplingParams
+    from tierweave.inference.serving.scheduler import InferenceServing
+    from tierweave.inference.serving.generation import SamplingParams
 
     if args.threads < 1:
         parser.error("threads must be positive")

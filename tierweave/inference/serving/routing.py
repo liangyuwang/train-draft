@@ -14,7 +14,7 @@ from typing import Any, Sequence
 from uuid import uuid4
 from weakref import ref
 
-from .serving import GenerationHandle, GenerationResult, SamplingParams
+from .generation import GenerationHandle, GenerationResult, SamplingParams
 
 
 @dataclass

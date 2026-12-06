@@ -152,7 +152,7 @@ class MixedInferencePrecisionTests(unittest.TestCase):
                         load_weights(adapter, values, device="cpu")
 
     def test_execution_uses_independent_logits_kv_and_parameter_precisions_on_warm_calls(self):
-        from tierweave.inference.engine import InferenceEngine
+        from tierweave.inference.engine.execution import InferenceEngine
 
         torch = self.torch
         originals = dict(self.model.named_parameters(remove_duplicate=False))
@@ -186,7 +186,7 @@ class MixedInferencePrecisionTests(unittest.TestCase):
         self.assertEqual(engine.cached_length("sequence"), 3)
 
     def test_borrowed_store_is_validated_against_each_physical_parameter_dtype(self):
-        from tierweave.inference.engine import InferenceEngine
+        from tierweave.inference.engine.execution import InferenceEngine
         from tierweave.inference.weights import load_weights
 
         torch = self.torch
@@ -198,7 +198,7 @@ class MixedInferencePrecisionTests(unittest.TestCase):
         self.assertTrue(store.entries)
 
     def test_output_dtype_mismatch_is_rejected_before_cache_publication(self):
-        from tierweave.inference.engine import InferenceEngine
+        from tierweave.inference.engine.execution import InferenceEngine
 
         engine = InferenceEngine(self.adapter(output_dtype=self.torch.bfloat16), device="cpu", num_pages=4, page_size=2)
         self.addCleanup(engine.close)
@@ -209,7 +209,7 @@ class MixedInferencePrecisionTests(unittest.TestCase):
 
     def test_gpt_chunked_prefill_and_decode_accept_independent_floating_kv_storage(self):
         from tierweave.inference.adapters import gpt_adapter
-        from tierweave.inference.engine import InferenceEngine
+        from tierweave.inference.engine.execution import InferenceEngine
         from tierweave.modeling.gpt import GPTComponents, GPTConfig, build_gpt
 
         torch = self.torch
@@ -238,7 +238,7 @@ class MixedInferencePrecisionTests(unittest.TestCase):
 
     def test_gpt_custom_head_output_is_independent_from_weights_and_cache(self):
         from tierweave.inference.adapters import gpt_adapter
-        from tierweave.inference.engine import InferenceEngine
+        from tierweave.inference.engine.execution import InferenceEngine
         from tierweave.modeling.gpt import GPTConfig, build_gpt
 
         torch = self.torch

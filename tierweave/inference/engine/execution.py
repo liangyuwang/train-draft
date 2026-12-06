@@ -9,15 +9,14 @@ from contextlib import contextmanager
 from threading import Lock
 from typing import Any, Mapping, Sequence
 
-from ..core.graph import Lane, Task, TaskGraph
-from ..core.fused import FusedOpContract, SchedulingPolicy
-from ..runtime.backends.device import prepare_device_operations
-from ..runtime.backends.torch import TorchBackend
-from ..runtime.executor import Executor
-from ..runtime.weights import WeightStore
-from .cache import PagedKVCache
-from .contracts import InferenceAdapter
-from .weights import load_weights
+from ...runtime.backends.device import prepare_device_operations
+from ...runtime.backends.torch import TorchBackend
+from ...runtime.executor import Executor
+from ...runtime.weights import WeightStore
+from ..state.cache import PagedKVCache
+from ..contracts import InferenceAdapter
+from ..weights import load_weights
+from .graph import build_execution_graph
 
 
 class InferenceEngine:
@@ -56,7 +55,7 @@ class InferenceEngine:
         self._distributed = None
         implementations = ()
         if self.parallel is not None:
-            from .backends.distributed import DistributedInferenceBackend, native_tp_fused_implementations
+            from ..backends.distributed import DistributedInferenceBackend, native_tp_fused_implementations
 
             self._distributed = DistributedInferenceBackend(
                 self.parallel.group, self.parallel.process_group, operations)
@@ -98,11 +97,10 @@ class InferenceEngine:
                                          backends=adapter.cache_backends)
                 record = operations.record_external_event
                 self._ready = record() if record is not None else None
-                self._graph = self._make_graph()
+                self._graph = build_execution_graph(self._compute, self._download, self.parallel)
                 if self.parallel is not None:
-                    from ..compiler import describe_rank_graph
+                    from ...compiler import describe_rank_graph
 
-                    self._certify_graph()
                     descriptor = (repr(describe_rank_graph(self._graph)),
                         (self.parallel.group.name, self.parallel.group.kind, self.parallel.group.ranks), self.device.type,
                         num_pages, page_size, max_batch_size, model_version,
@@ -131,34 +129,6 @@ class InferenceEngine:
             if self._distributed is not None:
                 self._distributed.close()
             raise
-
-    def _make_graph(self) -> TaskGraph:
-        fused = None
-        if self.parallel is not None:
-            from .backends.distributed import NATIVE_TP_FORWARD
-
-            fused = FusedOpContract(NATIVE_TP_FORWARD, self.parallel.group.name, self.parallel.signature)
-        graph = TaskGraph(scheduling=SchedulingPolicy() if fused is not None else None)
-        graph.add(Task("compute", Lane.COMPUTE, self._compute,
-                       communication_order=0 if fused is not None else None, fused=fused))
-        graph.add(Task("logits", Lane.D2H, self._download, dependencies=("compute",)))
-        return graph
-
-    def _certify_graph(self) -> None:
-        from ..compiler import certify_rank_graph, describe_rank_graph
-        from ..core.communication import CommunicationCall, GroupRegistry, GroupSpec, ParallelTopology
-
-        # Certify the candidate in group-local coordinates; unrelated WORLD
-        # ranks have no tasks. Setup agreement must verify identical descriptions
-        # before this engine becomes usable.
-        group = self.parallel.group
-        ranks = tuple(range(group.size))
-        topology = ParallelTopology(GroupRegistry(group.size, (GroupSpec(group.name, group.kind, ranks),)))
-        description = describe_rank_graph(self._graph)
-        manifest = (CommunicationCall(0, group.name, "fused", (), "fused",
-                                      fused=self._graph.tasks["compute"].fused),)
-        self._graph = certify_rank_graph(topology, self.parallel.rank, self._graph,
-            dict.fromkeys(ranks, description), dict.fromkeys(ranks, manifest))
 
     def _agree(self, stage: str, descriptor: Any = (), *, tokens: Any = None,
                error: BaseException | None = None) -> None:

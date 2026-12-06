@@ -7,16 +7,19 @@ allocator. Start with [gpt.py](gpt.py) for the reference GPT or
 
 | File | Responsibility |
 | --- | --- |
-| [functional.py](functional.py) | `TorchModelAdapter`: prepared parameter/buffer injection, layout/schema guards, explicit cached calls and optional computation-resource ownership |
+| [functional.py](functional.py) | `TorchModelAdapter`: prepared parameter/buffer injection, explicit cached calls and optional computation-resource ownership |
+| [guards.py](guards.py) | Internal `PreparedModelGuards`: model structure/configuration/layout snapshots, attribute-access plans and warm checks |
 | [gpt.py](gpt.py) | `gpt_adapter`: GPT limits, component precision admission and cache/computation backend selection |
 | [__init__.py](__init__.py) | Public adapter factories without eager tensor or optional-kernel imports |
 
 The [shared injection mechanism](../../runtime/backends/module.py) preserves
 ordinary module hooks and restores tensor slots after failures. Training uses
 the same mechanism with its own gradient, replay and mode policies. Inference
-adapters accept fixed eval models and frozen computation buffers. Resources owned
-by [inference backends](../backends/README.md) enter adapter `nbytes` and close
-only after engine completion. External-library caches are documented separately.
+adapters accept fixed eval models and frozen computation buffers. Instances of
+[inference cache backends](../backends/README.md) and
+[modeling computation backends](../../modeling/backends/README.md) enter adapter
+`nbytes` and close only after engine completion. External-library caches are
+documented separately.
 
 `parameter_dtypes` maps canonical model parameter names to their individual
 physical dtypes, including packed weights and scales. The optional constructor
@@ -38,7 +41,9 @@ remain component/kernel contracts, not a generic tensor-bundle protocol.
 lease during the call and owns cleanup, without discovering model-family kernels.
 GPT uses `_ComputeKernels` to bind selected attention, FFN and vocabulary-head
 projections and complete fused MoE computation through `bind_component_kernels`.
-Modeling declares requirements but does not import inference. Derived weight
+Their native implementations live in `modeling/backends`; the adapter passes
+the prepared device value to their constructors and retains ownership of each
+instance. Modeling declares requirements but does not import inference. Derived weight
 preparation, sharing and invalidation follow the
 [low-precision lifecycle](../../../docs/inference_design.md#internal-low-precision-computation).
 
@@ -66,6 +71,14 @@ completion implementation lives in the inference backend and covers only the
 admitted synchronous/current-stream collective behavior. Other communication
 libraries need their own completion adaptation. Inference does not reuse
 training's autograd/replay adapter or import training code.
+
+The guard owner in [guards.py](guards.py) captures the module snapshots,
+explicit configuration requirements, hooks and layout declarations used by warm
+checks. The adapter reuses those prepared layout records when binding physical
+parameter packs. Parameter injection, frozen computation buffers and native
+kernel resources keep their existing adapter/runtime owners. Guard preparation
+and checking stay together; extracting the owner does not rediscover the model
+on warm calls or cache a successful check indefinitely.
 
 Adaptation discovers module declarations once. Warm guards still check binding
 and process-group lifetime, while each engine call agrees current inputs and

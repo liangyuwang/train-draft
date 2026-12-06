@@ -7,8 +7,9 @@ from threading import Event, Thread
 import unittest
 from unittest.mock import patch
 
-from tierweave.inference.backends.serving import ServingClient, serve_connection, _MAX_MESSAGE_BYTES
-from tierweave.inference.serving import InferenceServing, SamplingParams
+from tierweave.inference.backends.connection import ServingClient, serve_connection, _MAX_MESSAGE_BYTES
+from tierweave.inference.serving.scheduler import InferenceServing
+from tierweave.inference.serving.generation import SamplingParams
 from test_inference_serving import _Engine
 
 
@@ -227,7 +228,7 @@ class ServingConnectionTests(unittest.TestCase):
     def test_forwarding_thread_start_failure_closes_connection_after_cleanup(self):
         gate = Event()
         client, _, engine, worker, _, errors = self.pair(_Engine(gate=gate))
-        with patch("tierweave.inference.backends.serving.Thread.start",
+        with patch("tierweave.inference.backends.connection.Thread.start",
                    side_effect=RuntimeError("forwarder start failed")):
             handle = client.submit([1], SamplingParams(max_new_tokens=1))
             # Closing the service cancels either the pending job or the paused

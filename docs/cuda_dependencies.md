@@ -51,10 +51,18 @@ These are TierWeave's current selected routes, not a claim that all upstream
 Gloo/NCCL capabilities are represented. See the
 [communication catalogue](communication_operations.md) for operation conditions.
 
-The [serving connection backend](../tierweave/inference/backends/serving.py)
+The [serving connection backend](../tierweave/inference/backends/connection.py)
 uses bounded JSON bytes over caller-established trusted CPU connections. It has
 no CUDA dependency; the server's engine and TP backend own device work and its
 completion. DP routing also remains independent of native-device APIs.
+
+Inference [execution](../tierweave/inference/engine/execution.py),
+[graph construction](../tierweave/inference/engine/graph.py),
+[logical cache state](../tierweave/inference/state/cache.py) and
+[serving policy](../tierweave/inference/serving/README.md) consume these prepared
+mechanisms. Moving them into feature packages does not move native-device work
+out of backends or make model guards in
+[adapters/guards.py](../tierweave/inference/adapters/guards.py) a CUDA backend.
 
 ## Modeling and fused adapters
 
@@ -64,12 +72,19 @@ registration, rather than to a global promise that every component works on
 every Torch device. External kernel libraries are dependencies, not vendored
 implementations.
 
+Reusable Linear/MoE quantization and kernel adaptation lives in
+`modeling/backends`; native-device checks and optional imports remain confined to
+those implementations. Inference adapters own their prepared instances and pass
+an explicit device, then bind model versions and release storage after runtime
+completion. Paged Attention planning remains inference-owned because it consumes
+current cache page tables, lengths and phase.
+
 | Implementation | Source | Current integration dependency |
 | --- | --- | --- |
 | FlashAttention / FlashAttention 4 | [attention/softmax.py](../tierweave/modeling/gpt/components/attention/softmax.py) | External kernels, NVIDIA CUDA tensor and architecture guards; FA4 also binds the current CUDA device. |
 | FlashInfer paged attention | [inference/backend](../tierweave/inference/backends/flashinfer.py), [GPT adapter](../tierweave/inference/adapters/gpt.py) | Backend-owned NVIDIA CUDA guards, paged kernels, wrapper preparation and runtime-pool workspace. The model component only declares the kernel requirement and consumes explicit computation state. CPU SDPA/eager remain the reference paths. |
-| FlashInfer FP8/NVFP4 projections | [low-precision backend](../tierweave/inference/backends/low_precision.py), [GPT adapter](../tierweave/inference/adapters/gpt.py), [projection helper](../tierweave/modeling/gpt/components/utils.py) | Attention QKV/output, FFN and head share backend-owned NVIDIA GPU checks and lazy FlashInfer 0.7.6.x imports. Floating-weight variants derive quantized copies; `_quantized` variants lease declared payload/scale slots and only cache native layout conversions. FFN/head encoded activations take explicit scale kwargs; outputs are FP16/BF16. Native GEMM workspaces remain external caches. |
-| FlashInfer FP8/NVFP4 MoE | [MoE backend](../tierweave/inference/backends/moe.py), [GPT adapter](../tierweave/inference/adapters/gpt.py), [MoE family](../tierweave/modeling/gpt/components/ffn/moe.py) | Local BF16 input/output/router; NVIDIA GPU, FlashInfer 0.7.6.x and widths divisible by 128. Floating or prequantized expert slots use the same fused-kernel backend; prequantized FP8 is borrowed, NVFP4 layout conversion is prepared once. Native temporary workspace and JIT resources remain library-managed. No inference EP support is implied. |
+| FlashInfer FP8/NVFP4 projections | [low-precision backend](../tierweave/modeling/backends/flashinfer_linear.py), [GPT adapter](../tierweave/inference/adapters/gpt.py), [projection helper](../tierweave/modeling/gpt/components/utils.py) | Attention QKV/output, FFN and head share backend-owned NVIDIA GPU checks and lazy FlashInfer 0.7.6.x imports. Floating-weight variants derive quantized copies; `_quantized` variants lease declared payload/scale slots and only cache native layout conversions. FFN/head encoded activations take explicit scale kwargs; outputs are FP16/BF16. Native GEMM workspaces remain external caches. |
+| FlashInfer FP8/NVFP4 MoE | [MoE backend](../tierweave/modeling/backends/flashinfer_moe.py), [GPT adapter](../tierweave/inference/adapters/gpt.py), [MoE family](../tierweave/modeling/gpt/components/ffn/moe.py) | Local BF16 input/output/router; NVIDIA GPU, FlashInfer 0.7.6.x and widths divisible by 128. Floating or prequantized expert slots use the same fused-kernel backend; prequantized FP8 is borrowed, NVFP4 layout conversion is prepared once. Native temporary workspace and JIT resources remain library-managed. No inference EP support is implied. |
 | Transformer Engine context-parallel attention | [attention/softmax.py](../tierweave/modeling/gpt/components/attention/softmax.py), [utils.py](../tierweave/modeling/gpt/components/utils.py), [TE adapter](../tierweave/training/adapters/transformer_engine.py) | NCCL groups, explicit CUDA streams, capability/device checks, stream joins and failure synchronization. |
 | FLA Gated DeltaNet | [attention/gated_delta.py](../tierweave/modeling/gpt/components/attention/gated_delta.py) | FLA/Triton integration with NVIDIA CUDA, architecture and current-device guards. The reference implementation has its own CPU/CUDA support checks. |
 | Liger SwiGLU / RMSNorm | [ffn/dense.py](../tierweave/modeling/gpt/components/ffn/dense.py), [norm/rms.py](../tierweave/modeling/gpt/components/norm/rms.py), [utils.py](../tierweave/modeling/gpt/components/utils.py) | External Liger/Triton kernels and local CUDA tensor validation. |

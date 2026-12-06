@@ -16,7 +16,7 @@ from unittest import mock
 import weakref
 
 
-BACKEND = "tierweave.inference.backends.low_precision"
+BACKEND = "tierweave.modeling.backends.flashinfer_linear"
 
 
 class LowPrecisionImportTests(unittest.TestCase):
@@ -24,11 +24,18 @@ class LowPrecisionImportTests(unittest.TestCase):
         script = """
 import sys
 class Guard:
+    independent = True
     def find_spec(self, fullname, path=None, target=None):
         if fullname.split('.')[0] in ('torch', 'flashinfer', 'triton'):
             raise AssertionError(fullname)
-sys.meta_path.insert(0, Guard())
-from tierweave.inference.backends.low_precision import FlashInferLinearBackend
+        if self.independent and fullname.startswith(('tierweave.inference', 'tierweave.runtime', 'tierweave.training')):
+            raise AssertionError(fullname)
+guard = Guard()
+sys.meta_path.insert(0, guard)
+from tierweave.modeling.backends.flashinfer_linear import FlashInferLinearBackend
+assert not any(name.startswith(('tierweave.inference', 'tierweave.runtime', 'tierweave.training')) for name in sys.modules)
+# The same kernel may be adapted by inference, whose public preparation stays lazy.
+guard.independent = False
 from tierweave.inference.adapters.gpt import gpt_adapter
 """
         result = subprocess.run([sys.executable, "-B", "-c", script], capture_output=True,
@@ -70,11 +77,11 @@ class _LowPrecisionCase(unittest.TestCase):
             yield
 
     def backend(self, *, dtype=None):
-        from tierweave.inference.backends.low_precision import FlashInferLinearBackend
+        from tierweave.modeling.backends.flashinfer_linear import FlashInferLinearBackend
 
         with self.fp8_library():
             backend = FlashInferLinearBackend("flashinfer_fp8", 128, 256,
-                                             self.torch.bfloat16 if dtype is None else dtype, self.operations)
+                                             self.torch.bfloat16 if dtype is None else dtype, self.operations.device)
         self.addCleanup(backend.close)
         return backend
 
@@ -123,13 +130,13 @@ class LowPrecisionBackendTests(_LowPrecisionCase):
         self.assertEqual(backend.nbytes, 256 * 128 + 4)
 
     def test_kernel_padding_preserves_logical_parameters_and_output(self):
-        from tierweave.inference.backends.low_precision import FlashInferLinearBackend
+        from tierweave.modeling.backends.flashinfer_linear import FlashInferLinearBackend
 
         torch = self.torch
         for inputs, outputs in ((80, 137), (128, 31), (129, 256)):
             with self.subTest(inputs=inputs, outputs=outputs), self.fp8_library():
                 backend = FlashInferLinearBackend("flashinfer_fp8", inputs, outputs,
-                                                 torch.bfloat16, self.operations)
+                                                 torch.bfloat16, self.operations.device)
                 self.addCleanup(backend.close)
                 weight = torch.randn(outputs, inputs, dtype=torch.bfloat16) * 0.04
                 hidden = torch.randn(2, 3, inputs, dtype=torch.bfloat16)
@@ -208,7 +215,7 @@ class LowPrecisionBackendTests(_LowPrecisionCase):
 
     def test_nvfp4_opaque_scale_orientation_and_global_scale_direction(self):
         torch = self.torch
-        from tierweave.inference.backends.low_precision import FlashInferLinearBackend
+        from tierweave.modeling.backends.flashinfer_linear import FlashInferLinearBackend
 
         for flat_scales in (False, True):
             with self.subTest(flat_scales=flat_scales):
@@ -248,7 +255,7 @@ class LowPrecisionBackendTests(_LowPrecisionCase):
                 with mock.patch(BACKEND + "._check_device"), \
                         mock.patch(BACKEND + "._load_kernels", return_value=(gemm, quantize, marker)):
                     backend = FlashInferLinearBackend("flashinfer_nvfp4", inputs, outputs,
-                                                     torch.bfloat16, self.operations)
+                                                     torch.bfloat16, self.operations.device)
                 with torch.no_grad():
                     weight = torch.full((outputs, inputs), 4.0, dtype=torch.bfloat16)
                     hidden = torch.full((2, 3, inputs), 2.0, dtype=torch.bfloat16)
@@ -264,7 +271,7 @@ class LowPrecisionBackendTests(_LowPrecisionCase):
 
     def test_invalid_constructor_inputs_fail_before_importing_library(self):
         torch = self.torch
-        from tierweave.inference.backends.low_precision import FlashInferLinearBackend
+        from tierweave.modeling.backends.flashinfer_linear import FlashInferLinearBackend
 
         with mock.patch(BACKEND + "._load_kernels", side_effect=AssertionError("imported")):
             for implementation, inputs, outputs, dtype in (
@@ -275,12 +282,12 @@ class LowPrecisionBackendTests(_LowPrecisionCase):
                     ("flashinfer_fp8", 128, 128, torch.float32)):
                 with self.subTest(implementation=implementation, inputs=inputs, outputs=outputs, dtype=dtype), \
                         self.assertRaises(ValueError):
-                    FlashInferLinearBackend(implementation, inputs, outputs, dtype, self.operations)
+                    FlashInferLinearBackend(implementation, inputs, outputs, dtype, self.operations.device)
             with self.assertRaisesRegex(ValueError, "NVIDIA GPU"):
-                FlashInferLinearBackend("flashinfer_fp8", 128, 128, torch.bfloat16, self.operations)
+                FlashInferLinearBackend("flashinfer_fp8", 128, 128, torch.bfloat16, self.operations.device)
 
     def test_library_version_and_missing_dependency_fail_explicitly(self):
-        from tierweave.inference.backends.low_precision import _load_kernels
+        from tierweave.modeling.backends.flashinfer_linear import _load_kernels
 
         for installed in ("0.6.3", "0.7.5", "0.7.7", "1.0.0"):
             with mock.patch(BACKEND + ".version", return_value=installed), \
@@ -324,7 +331,7 @@ class LowPrecisionAdapterTests(_LowPrecisionCase):
         return model.to(dtype=torch.bfloat16).eval()
 
     def engine(self, model=None, **options):
-        from tierweave.inference.engine import InferenceEngine
+        from tierweave.inference.engine.execution import InferenceEngine
         from tierweave.inference.adapters.gpt import gpt_adapter
 
         adapter = gpt_adapter(self.model() if model is None else model)
@@ -479,7 +486,7 @@ class LowPrecisionAdapterTests(_LowPrecisionCase):
 
     def test_preparation_failure_closes_already_constructed_projection_backends(self):
         from tierweave.inference.adapters.gpt import gpt_adapter
-        from tierweave.inference.backends.low_precision import FlashInferLinearBackend
+        from tierweave.modeling.backends.flashinfer_linear import FlashInferLinearBackend
 
         adapter = gpt_adapter(self.model())
         created = []
@@ -556,14 +563,14 @@ class FlashInferLowPrecisionCUDA(unittest.TestCase):
         cls.torch = torch
 
     def test_fp8_and_nvfp4_decode_prefill_against_dense_reference(self):
-        from tierweave.inference.backends.low_precision import FlashInferLinearBackend
+        from tierweave.modeling.backends.flashinfer_linear import FlashInferLinearBackend
         from tierweave.runtime.backends.device import prepare_device_operations
 
         torch = self.torch
         operations = prepare_device_operations("cuda")
         for implementation in ("flashinfer_fp8", "flashinfer_nvfp4"):
             for dtype in (torch.float16, torch.bfloat16):
-                backend = FlashInferLinearBackend(implementation, 256, 256, dtype, operations)
+                backend = FlashInferLinearBackend(implementation, 256, 256, dtype, operations.device)
                 try:
                     with torch.inference_mode():
                         weight = torch.randn(256, 256, device=operations.device, dtype=dtype) * 0.04
@@ -582,14 +589,14 @@ class FlashInferLowPrecisionCUDA(unittest.TestCase):
                     backend.close()
 
     def test_ragged_widths_and_zero_blocks(self):
-        from tierweave.inference.backends.low_precision import FlashInferLinearBackend
+        from tierweave.modeling.backends.flashinfer_linear import FlashInferLinearBackend
         from tierweave.runtime.backends.device import prepare_device_operations
 
         torch = self.torch
         operations = prepare_device_operations("cuda")
         for implementation in ("flashinfer_fp8", "flashinfer_nvfp4"):
             for zero in (False, True):
-                backend = FlashInferLinearBackend(implementation, 80, 137, torch.bfloat16, operations)
+                backend = FlashInferLinearBackend(implementation, 80, 137, torch.bfloat16, operations.device)
                 try:
                     with torch.inference_mode():
                         weight = torch.randn(137, 80, device=operations.device, dtype=torch.bfloat16) * 0.04

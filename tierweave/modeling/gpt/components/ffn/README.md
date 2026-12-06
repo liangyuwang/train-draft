@@ -30,7 +30,8 @@ prefill and decode. The intermediate width must divide evenly across the group.
 `flashinfer_fp8_swiglu`, `flashinfer_nvfp4_gelu` and `flashinfer_nvfp4_swiglu` use
 the same selection path. These preserve the matching reference's parameter
 schema and FP16/BF16 boundary dtypes. The component declares its projection
-requirement; the inference adapter binds the optional backend and owns derived
+requirement; the inference adapter binds the optional
+[modeling backend](../../../backends/flashinfer_linear.py) and owns derived
 weight resources. Internal quantization does not become a framework precision
 control. Exact dependency, device and width limits are in the registrations and
 [backend guide](../../../../../docs/component_backends.md#flashinfer-low-precision-projections).
@@ -49,8 +50,9 @@ provide the declared payload and scales.
 `flashinfer_fp8_moe` and `flashinfer_nvfp4_moe` select fused local SwiGLU expert
 computation for prefill/decode, with BF16 boundaries, no bias and aligned expert
 widths. The component computes the router and selected-top-k softmax; the prepared
-backend performs expert computation and combine. Defaults are eight experts and
-top-k two, configurable through a bound factory. Expert quantization is prepared
+[modeling backend](../../../backends/flashinfer_moe.py) performs expert computation
+and combine. Defaults are eight experts and top-k two, configurable through a
+bound factory. Expert quantization is prepared
 once per leased model version; routing and activation preparation remain per-call.
 The [MoE backend guide](../../../../../docs/component_backends.md#flashinfer-low-precision-moe)
 records the supported subset and library-managed workspace. These implementations

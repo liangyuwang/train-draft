@@ -37,7 +37,7 @@ def _parallel_execution(adapter, modules):
             raise ValueError("Cached TP inference requires replicated tokens (SP disabled, CP=1)")
         if getattr(module, "parallel_adapter", "native") != "native":
             raise ValueError("TP inference supports native current-stream communication only")
-        adapter._guard_attributes(module, ("parallel_token_layout",))
+        adapter._guards.add_attributes(module, ("parallel_token_layout",))
         cache_geometry = None
         if hasattr(module, "parallel_cache_head_range"):
             start, stop = module.parallel_cache_head_range
@@ -51,7 +51,7 @@ def _parallel_execution(adapter, modules):
             if spec.num_heads != local:
                 raise ValueError("TP cache specification differs from the local head partition")
             cache_geometry = (heads, local, spec.head_dim, spec.schema)
-            adapter._guard_attributes(module, ("parallel_cache_head_range", "parallel_cache_global_heads"))
+            adapter._guards.add_attributes(module, ("parallel_cache_head_range", "parallel_cache_global_heads"))
         signatures.append((path, module.parallel_signature, cache_geometry))
     shards = []
     for name, (contract, shard) in declarations.items():
@@ -74,7 +74,7 @@ def _parallel_execution(adapter, modules):
     # Includes nonparallel component choices as well as the ordered TP calls.
     components = tuple((path, type(module).__module__, type(module).__qualname__,
                         getattr(getattr(module, "_tierweave_component_info", None), "name", None))
-                       for path, module in adapter._nodes)
+                       for path, module in adapter._guards.nodes)
     signature = repr(("tokens=replicated;context=replicated;kv=component_declared", adapter.module.config,
                       components, tuple(signatures), tuple(shards)))
     return TensorParallelExecution(group, handle, rank, signature)
@@ -89,7 +89,7 @@ class _ComputeKernels:
     """
 
     def __init__(self, requests, moe_requests, operations):
-        from ..backends.low_precision import FlashInferLinearBackend
+        from ...modeling.backends.flashinfer_linear import FlashInferLinearBackend
 
         self._backends = {}
         self._version = None
@@ -100,17 +100,17 @@ class _ComputeKernels:
                 if identity not in self._backends:
                     options = {"quantized": True, "input_dtype": input_dtype} if quantized else {}
                     self._backends[identity] = FlashInferLinearBackend(
-                        implementation, inputs, outputs, dtype, operations, **options)
+                        implementation, inputs, outputs, dtype, operations.device, **options)
                 kernels[identifier] = self._backends[identity].run
             if moe_requests:
-                from ..backends.moe import FlashInferMoEBackend
+                from ...modeling.backends.flashinfer_moe import FlashInferMoEBackend
 
                 for identifier, keys, implementation, hidden, intermediate, experts, top_k, dtype, quantized in moe_requests:
                     identity = (keys, implementation, hidden, intermediate, experts, top_k, dtype, quantized)
                     if identity not in self._backends:
                         options = {"quantized": True} if quantized else {}
                         self._backends[identity] = FlashInferMoEBackend(
-                            implementation, hidden, intermediate, experts, top_k, dtype, operations, **options)
+                            implementation, hidden, intermediate, experts, top_k, dtype, operations.device, **options)
                     kernels[identifier] = self._backends[identity].run
             self._kernels = MappingProxyType(kernels)
         except BaseException:
@@ -201,21 +201,21 @@ def gpt_adapter(model: Any, *, dtype: Any = None,
     dtype_name = str(default_dtype).removeprefix("torch.")
     aliases = {name: canonical[id(value)] for name, value in model.named_parameters(remove_duplicate=False)}
     projections, mixtures, parallel_modules = [], [], []
-    for path, module in adapter._nodes:
+    for path, module in adapter._guards.nodes:
         declared = tuple(name for name in ("parameter_storage_dtypes", "component_input_dtype",
                                           "component_output_dtype", "component_weight_dtype")
                          if hasattr(module, name))
-        adapter._guard_attributes(module, declared)
+        adapter._guards.add_attributes(module, declared)
         projection = getattr(module, "projection_backend", None)
         if projection is not None:
             if projection not in ("flashinfer_fp8", "flashinfer_nvfp4"):
                 raise ValueError("GPT projection backend declaration is unsupported by this adapter")
-            adapter._guard_attributes(module, ("in_features", "out_features"))
+            adapter._guards.add_attributes(module, ("in_features", "out_features"))
             prefix = path + "." if path else ""
             quantized = getattr(module, "projection_quantized", False)
             fields = tuple(name for name in ("projection_quantized", "projection_input_dtype", "projection_output_dtype")
                            if hasattr(module, name))
-            adapter._guard_attributes(module, fields)
+            adapter._guards.add_attributes(module, fields)
             names = tuple(name for name, _ in module.parameter_storage_dtypes if name != "bias") if quantized else ("weight",)
             keys = tuple(adapter._aliases[prefix + name] for name in names)
             compute_dtype = (getattr(torch, module.projection_output_dtype) if quantized else
@@ -227,11 +227,11 @@ def gpt_adapter(model: Any, *, dtype: Any = None,
         if mixture is not None:
             if mixture not in ("flashinfer_fp8_moe", "flashinfer_nvfp4_moe"):
                 raise ValueError("GPT MoE backend declaration is unsupported by this adapter")
-            adapter._guard_attributes(module, ("hidden_size", "intermediate_size", "num_experts", "top_k"))
+            adapter._guards.add_attributes(module, ("hidden_size", "intermediate_size", "num_experts", "top_k"))
             prefix = path + "." if path else ""
             quantized = getattr(module, "moe_quantized", False)
             if quantized:
-                adapter._guard_attributes(module, ("moe_quantized", "moe_weight_names"))
+                adapter._guards.add_attributes(module, ("moe_quantized", "moe_weight_names"))
                 keys = tuple(adapter._aliases[prefix + name] for name in module.moe_weight_names)
             else:
                 keys = tuple(adapter._aliases[f"{prefix}experts.{index}.{name}.weight"]
@@ -256,9 +256,9 @@ def gpt_adapter(model: Any, *, dtype: Any = None,
         if info is None:
             continue  # Unregistered custom computations retain their author's contract.
         if (info.kind, info.name) == ("norm", "liger_rms_norm"):
-            adapter._guard_attributes(module, ("variance_epsilon", "offset", "casting_mode"))
+            adapter._guards.add_attributes(module, ("variance_epsilon", "offset", "casting_mode"))
             if hasattr(module, "row_mode"):
-                adapter._guard_attributes(module, ("row_mode",))
+                adapter._guards.add_attributes(module, ("row_mode",))
         local_types = {adapter.parameter_dtypes[aliases[(path + "." if path else "") + name]]
                        for name, _ in module.named_parameters()}
         weight_dtype = getattr(module, "component_weight_dtype", None)

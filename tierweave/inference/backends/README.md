@@ -1,6 +1,6 @@
 # Inference backends
 
-These adapters prepare tensor cache views and external kernel resources for
+These adapters prepare tensor cache views, cache-specific kernels and transports for
 [inference](../README.md). Request admission, page assignments and valid lengths
 remain in the cache owner; model computation consumes the small
 [shared state protocol](../../core/model_state.py). Device selection, memory
@@ -10,10 +10,8 @@ pools and completion reuse [runtime backends](../../runtime/backends/README.md).
 | --- | --- |
 | [torch.py](torch.py) | Runtime-backed KV storage, per-call tensor geometry, mutation guards and paged computation views |
 | [flashinfer.py](flashinfer.py) | Prepared optional FlashInfer workspace, wrappers and paged attention execution |
-| [low_precision.py](low_precision.py) | `FlashInferLinearBackend`: internal FP8/NVFP4 projections, version-bound derived weights and native capability checks |
-| [moe.py](moe.py) | `FlashInferMoEBackend`: local FP8/NVFP4 fused SwiGLU expert computation, prepared expert weights/scales and native capability checks |
 | [distributed.py](distributed.py) | Borrowed Gloo/NCCL control binding, bounded leader command broadcast, all-rank call agreement and native TP completion adaptation |
-| [serving.py](serving.py) | `ServingClient` / `serve_connection`: bounded streaming and control messages over a caller-established trusted connection |
+| [connection.py](connection.py) | `ServingClient` / `serve_connection`: bounded streaming and control messages over a caller-established trusted connection |
 | [__init__.py](__init__.py) | Inert package entry |
 
 Backend constructors own resource options, defaults and validation. The
@@ -22,22 +20,17 @@ directly to the selected constructor; attention components carry no workspace
 budget. FlashInfer's `workspace_bytes` defaults to 32 MiB for each of its prefill
 and decode workspaces, shared by compatible layers in one prepared adapter.
 
-Attention, FFN and head low-precision projections keep FP16/BF16 input, original
-weight and output boundaries. Their shared backend owns internal alignment,
-conversion/GEMMs and one derived weight copy per prepared projection, including
-padding in `nbytes` after first use. FlashInfer's
-per-stream GEMM workspaces remain library-owned overhead and are not released by
-adapter close. See the [capability guide](../../../docs/component_backends.md#flashinfer-low-precision-projections)
-for the exact admitted release/hardware and the
-[inference lifecycle](../../../docs/inference_design.md#internal-low-precision-computation)
-for cache identity, invalidation, bounds and retained references.
+Reusable Linear and fused MoE computation lives in
+[modeling/backends](../../modeling/backends/README.md). Those implementations
+consume tensors and an explicit device, without interpreting requests or cache
+pages. The GPT adapter owns their instances, weight-version binding, byte
+accounting and completion-safe release. See the
+[computation lifecycle](../../../docs/inference_design.md#internal-low-precision-computation).
 
-The [fused MoE backend](../../../docs/component_backends.md#flashinfer-low-precision-moe)
-uses BF16 boundaries and prepares one quantized expert group per weight version.
-Its `nbytes` deduplicates retained weight/scale storage. Routing and activation
-preparation remain per-call; native temporary workspace and JIT resources belong
-to the library. No persistent runner retains current router IDs or gates. This
-local backend does not provide distributed inference communication.
+Paged Attention remains here because `FlashInferBackend` interprets the current
+cache's page tables, lengths and execution phase, prepares their native plans
+and manages bounded metadata/workspace. Its model-facing component still owns
+QKV/output projections and consumes explicit computation state.
 
 `DistributedInferenceBackend` borrows the model's native group and binds the
 shared communication registry once. It checks the fixed WORLD generation and
@@ -101,7 +94,9 @@ CUDA operations joined to the current compute stream. Runtime owns the task's
 completion event and retained tensor lifetime. External kernels/background
 streams need their own completion adapter and are not covered by this protocol.
 
-`ServingClient` adapts a caller-established trusted multiprocessing `Connection`
+The [connection backend](connection.py) imports public generation records and
+handles from [serving/generation.py](../serving/generation.py), without importing
+the concrete scheduler or DP router. `ServingClient` adapts a caller-established trusted multiprocessing `Connection`
 to the serving interface consumed by the DP router. `serve_connection` owns that
 endpoint's admission and closes its service on exit; the service's engine
 ownership option still determines whether the engine closes. Neither endpoint

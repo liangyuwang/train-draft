@@ -17,6 +17,17 @@ state remain training-owned. Inference can borrow an existing resident/retained
 store; its default store snapshots the supplied model at version zero. The
 caller's parameters, gradients, device and training flag are not changed.
 
+The [inference source map](../tierweave/inference/README.md) organizes these
+owners by function. `engine.execution` coordinates one cached call and its
+completion/rollback; `engine.graph` constructs and certifies the shared runtime
+graph. `state.cache` owns logical sequence/page state and append reservations.
+`serving.scheduler` owns request/session scheduling, `serving.worker` executes
+TP leader commands, and `serving.routing` chooses DP replicas. Shared generation
+records and handles live in `serving.generation`. Model admission and prepared
+guards remain in `adapters`; native execution resources remain in `backends`.
+Public imports use `tierweave.inference`; internal code imports these owning
+leaf modules directly.
+
 ## Execute cached GPT
 
 ```python
@@ -531,11 +542,28 @@ router and selected-top-k softmax; FlashInfer performs fused expert computation
 and combine. Attention-core arithmetic remains floating, and KV storage uses
 supported ordinary floating dtypes independently of parameter storage; norm and
 embedding have no new low-precision implementation.
-Modeling declares computation requirements and consumes scoped kernel bindings;
-the GPT adapter supplies implementations from
-[`backends/low_precision.py`](../tierweave/inference/backends/low_precision.py)
-and [`backends/moe.py`](../tierweave/inference/backends/moe.py). Native-device checks
-and optional imports stay in these backends.
+Modeling declares computation requirements and implements the reusable native
+computation in
+[`modeling/backends/flashinfer_linear.py`](../tierweave/modeling/backends/flashinfer_linear.py)
+and [`modeling/backends/flashinfer_moe.py`](../tierweave/modeling/backends/flashinfer_moe.py).
+Native-device checks, optional imports, quantization and operand layouts stay
+in these backends. Their constructors consume an explicit device, not runtime
+device-operation objects. The GPT adapter creates the selected instances and
+supplies their call-scoped kernel bindings, while owning weight-version binding,
+byte accounting and completion-safe release. Source ownership does not change
+the components' supported modes or precision contracts.
+
+The separate MoE backend adapts a complete fused expert group, whose packed
+weights, scales and layout preparation differ from individual linear projections.
+It consumes the model's current expert IDs and gates; it does not define a second
+router, select a request or provide EP communication. Native temporary MoE
+workspaces belong to FlashInfer; TierWeave accounts for and retires the derived
+expert-weight storage it actually owns.
+
+This differs from paged Attention adaptation, which consumes current page
+tables, lengths and execution phase. Its native planning, metadata and workspace
+remain in `inference/backends/flashinfer.py`. Modeling's kernel implementations
+do not depend on requests, paged KV, engines or weight leases.
 
 The generic `TorchModelAdapter.prepare_compute` callback creates an owned resource
 with `bind(lease)`, `nbytes` and `close()`. The adapter binds it for each computation,
@@ -664,6 +692,6 @@ The current allocator supports `attention.kv.nhd.v1`; accepting another model
 through `TorchModelAdapter` does not by itself add compressed or recurrent state
 storage support.
 
-Distributed inference, overlap scheduling, automatic model loading and production
+Further distributed layouts, overlap scheduling, automatic model loading and production
 performance are separate work. See [package boundaries](package_structure.md),
 [GPT composition](gpt.md) and [validation evidence](validation.md).

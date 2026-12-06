@@ -7,7 +7,8 @@ from threading import Event, Thread, get_ident
 from types import SimpleNamespace
 import unittest
 
-from tierweave.inference.serving import InferenceServing, SamplingParams
+from tierweave.inference.serving.scheduler import InferenceServing
+from tierweave.inference.serving.generation import SamplingParams
 
 
 class _Engine:

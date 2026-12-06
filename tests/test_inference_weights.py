@@ -61,7 +61,7 @@ class InferenceWeightTests(unittest.TestCase):
         return store
 
     def engine(self, adapter=None, **options):
-        from tierweave.inference.engine import InferenceEngine
+        from tierweave.inference.engine.execution import InferenceEngine
         engine = InferenceEngine(self.adapter() if adapter is None else adapter,
             num_pages=16, page_size=2, max_batch_size=2, **options)
         self.addCleanup(engine.close)
@@ -266,8 +266,8 @@ class InferenceWeightTests(unittest.TestCase):
             allocated.append(store)
             return store
 
-        with patch("tierweave.inference.engine.load_weights", side_effect=capture), \
-                patch("tierweave.inference.engine.PagedKVCache", side_effect=RuntimeError("cache setup failed")):
+        with patch("tierweave.inference.engine.execution.load_weights", side_effect=capture), \
+                patch("tierweave.inference.engine.execution.PagedKVCache", side_effect=RuntimeError("cache setup failed")):
             with self.assertRaisesRegex(RuntimeError, "cache setup failed"):
                 self.engine(weight_values=self.values())
         self.assertEqual(len(allocated), 1)

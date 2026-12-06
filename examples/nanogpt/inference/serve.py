@@ -15,7 +15,8 @@ import time
 from typing import Any
 from uuid import uuid4
 
-from tierweave.inference.serving import InferenceServing, SamplingParams
+from tierweave.inference.serving.scheduler import InferenceServing
+from tierweave.inference.serving.generation import SamplingParams
 
 
 def _prompt(messages: Any) -> str:

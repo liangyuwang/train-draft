@@ -182,7 +182,7 @@ If model composition ties a head to its embedding table, only the head's GEMM
 uses a derived quantized copy; the shared original weight and embedding lookup
 remain FP16/BF16. These selections do not add training support.
 
-The [inference backend](../tierweave/inference/backends/low_precision.py) admits
+The [modeling projection backend](../tierweave/modeling/backends/flashinfer_linear.py) admits
 `flashinfer-python>=0.7.6,<0.7.7` on a supported NVIDIA GPU. Positive projection widths
 need not be aligned: the backend pads N/K to multiples of 128 before quantization
 and crops the output to logical N. Parameter shapes, checkpoint layouts and
@@ -290,7 +290,7 @@ or auxiliary loss.
 The component retains the ordinary router and complete per-expert gate/up/down
 parameters. It computes router logits in BF16, selects top-k in FP32 and applies
 softmax over those selected logits. Expert IDs and FP32 routing weights go to
-the [inference MoE backend](../tierweave/inference/backends/moe.py), which adapts
+the [modeling MoE backend](../tierweave/modeling/backends/flashinfer_moe.py), which adapts
 FlashInfer's public weight/activation preparation and fused expert/combine APIs.
 FP8 uses `TrtllmFp8BlockConfig` with DeepSeek-style block scaling; NVFP4 uses
 `TrtllmFp4Config`. The public
@@ -299,6 +299,13 @@ and
 [`trtllm_fp4_block_scale_routed_moe`](https://docs.flashinfer.ai/generated/flashinfer.fused_moe.trtllm_fp4_block_scale_routed_moe.html)
 perform the fused computation. This replaces the complete expert computation,
 not individual expert linears. The router remains at the model boundary precision.
+
+This complete expert-group adaptation lives in its own modeling backend because
+its physical weight/scale layout and preparation differ from a single dense
+projection. It consumes tensors and an explicit device, independently of request
+or cache state. Inference adapters own prepared instances, weight-version
+binding and completion-safe retirement. The model component owns the router and
+expert definitions; no inference EP or training backward is introduced.
 
 Preparation builds one packed expert group from the live leased weights and
 retains only the quantized payload/scales. The shared

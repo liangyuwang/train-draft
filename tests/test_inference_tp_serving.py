@@ -19,7 +19,7 @@ def _worker(rank, world_size, path, fd, borrowed=False):
     from tierweave.core.communication import GroupRegistry, GroupSpec, ParallelTopology
     from tierweave.runtime.distributed import ProcessGroups
     from tierweave.inference import InferenceEngine, InferenceServing, gpt_adapter, run_serving_worker
-    from tierweave.inference.backends.serving import serve_connection
+    from tierweave.inference.backends.connection import serve_connection
     from tests.test_inference_tp import _models
 
     torch.set_num_threads(1)
@@ -53,7 +53,7 @@ def _worker(rank, world_size, path, fd, borrowed=False):
                 run_serving_worker(engine, control_store=store)
             else:
                 from unittest.mock import patch
-                with patch("tierweave.inference.serving.Thread.start",
+                with patch("tierweave.inference.serving.scheduler.Thread.start",
                            side_effect=RuntimeError("worker start failed")):
                     try:
                         InferenceServing(engine, token_budget=6, control_store=store)
@@ -88,7 +88,7 @@ def _worker(rank, world_size, path, fd, borrowed=False):
 @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch is not installed")
 class DistributedServingTests(unittest.TestCase):
     def _launch(self, world_size, exercise, *, borrowed=False):
-        from tierweave.inference.backends.serving import ServingClient
+        from tierweave.inference.backends.connection import ServingClient
 
         with tempfile.TemporaryDirectory(prefix="tierweave-tp-serving-") as directory:
             path = str(Path(directory) / "rendezvous")

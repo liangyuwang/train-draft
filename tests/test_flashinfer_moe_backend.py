@@ -14,7 +14,7 @@ from unittest import mock
 import weakref
 
 
-BACKEND = "tierweave.inference.backends.moe"
+BACKEND = "tierweave.modeling.backends.flashinfer_moe"
 
 
 class MoEBackendImportTests(unittest.TestCase):
@@ -23,10 +23,12 @@ class MoEBackendImportTests(unittest.TestCase):
 import sys
 class Guard:
     def find_spec(self, fullname, path=None, target=None):
-        if fullname.split('.')[0] in ('torch', 'flashinfer', 'triton'):
+        if (fullname.split('.')[0] in ('torch', 'flashinfer', 'triton')
+                or fullname.startswith(('tierweave.inference', 'tierweave.runtime', 'tierweave.training'))):
             raise AssertionError(fullname)
 sys.meta_path.insert(0, Guard())
-from tierweave.inference.backends.moe import FlashInferMoEBackend
+from tierweave.modeling.backends.flashinfer_moe import FlashInferMoEBackend
+assert not any(name.startswith(('tierweave.inference', 'tierweave.runtime', 'tierweave.training')) for name in sys.modules)
 """
         result = subprocess.run([sys.executable, "-B", "-c", script], capture_output=True,
                                 text=True, cwd=Path(__file__).resolve().parents[1], timeout=30)
@@ -45,7 +47,7 @@ class MoEBackendTests(unittest.TestCase):
         torch.set_num_threads(1)
 
     def setUp(self):
-        self.operations = SimpleNamespace(device=self.torch.device("cpu"))
+        self.device = self.torch.device("cpu")
         self.num_experts, self.hidden, self.intermediate, self.top_k = 4, 128, 256, 2
         self.prepared_count = self.activation_count = self.call_count = 0
         self.prepared_refs = []
@@ -161,11 +163,11 @@ class MoEBackendTests(unittest.TestCase):
         return prepare, quant, kernel, None if fp8 else lambda: self.recipe
 
     def backend(self, implementation="flashinfer_fp8_moe"):
-        from tierweave.inference.backends.moe import FlashInferMoEBackend
+        from tierweave.modeling.backends.flashinfer_moe import FlashInferMoEBackend
 
         with mock.patch(BACKEND + "._check_device"), mock.patch(BACKEND + "._load_moe_api", side_effect=self.api):
             backend = FlashInferMoEBackend(implementation, self.hidden, self.intermediate,
-                                          self.num_experts, self.top_k, self.torch.bfloat16, self.operations)
+                                          self.num_experts, self.top_k, self.torch.bfloat16, self.device)
         self.addCleanup(backend.close)
         return backend
 
@@ -287,7 +289,7 @@ class MoEBackendTests(unittest.TestCase):
 
     def test_dtype_geometry_routing_and_execution_guards(self):
         torch = self.torch
-        from tierweave.inference.backends.moe import FlashInferMoEBackend
+        from tierweave.modeling.backends.flashinfer_moe import FlashInferMoEBackend
 
         invalid = [("other", 128, 256, 4, 2, torch.bfloat16),
                    ("flashinfer_fp8_moe", 127, 256, 4, 2, torch.bfloat16),
@@ -296,10 +298,10 @@ class MoEBackendTests(unittest.TestCase):
                    ("flashinfer_fp8_moe", 128, 256, 4, 2, torch.float16)]
         for args in invalid:
             with self.subTest(args=args), self.assertRaises(ValueError), mock.patch(BACKEND + "._load_moe_api") as load:
-                FlashInferMoEBackend(*args, self.operations)
+                FlashInferMoEBackend(*args, self.device)
             load.assert_not_called()
         with self.assertRaisesRegex(ValueError, "NVIDIA GPU"):
-            FlashInferMoEBackend("flashinfer_fp8_moe", 128, 256, 4, 2, torch.bfloat16, self.operations)
+            FlashInferMoEBackend("flashinfer_fp8_moe", 128, 256, 4, 2, torch.bfloat16, self.device)
         backend, weights = self.backend(), self.weights()
         hidden, ids, gates = self.inputs()
         with self.assertRaisesRegex(RuntimeError, "gradients"):
@@ -315,9 +317,9 @@ class MoEBackendTests(unittest.TestCase):
                 backend.run(hidden, ids, gates, weights)
 
     def test_dependency_failure_is_lazy_and_explicit(self):
-        from tierweave.inference.backends.moe import _load_moe_api
+        from tierweave.modeling.backends.flashinfer_moe import _load_moe_api
 
-        with mock.patch("tierweave.inference.backends.low_precision.version", side_effect=PackageNotFoundError):
+        with mock.patch("tierweave.modeling.backends.flashinfer_linear.version", side_effect=PackageNotFoundError):
             with self.assertRaisesRegex(ImportError, "0.7.6"):
                 _load_moe_api("flashinfer_fp8_moe")
 
@@ -331,17 +333,17 @@ class MoEBackendTests(unittest.TestCase):
             self.skipTest("FlashInfer is unavailable")
         if installed.split("+")[0].split(".")[:3] != ["0", "7", "6"]:
             self.skipTest("Requires FlashInfer 0.7.6.x")
-        from tierweave.inference.backends.moe import FlashInferMoEBackend
+        from tierweave.modeling.backends.flashinfer_moe import FlashInferMoEBackend
 
-        operations = SimpleNamespace(device=torch.device("cuda", torch.cuda.current_device()))
-        weights = tuple(value.to(operations.device) for value in self.weights())
+        device = torch.device("cuda", torch.cuda.current_device())
+        weights = tuple(value.to(device) for value in self.weights())
         for implementation, tolerance in (("flashinfer_fp8_moe", 0.15), ("flashinfer_nvfp4_moe", 0.5)):
             backend = FlashInferMoEBackend(implementation, self.hidden, self.intermediate,
-                                          self.num_experts, self.top_k, torch.bfloat16, operations)
+                                          self.num_experts, self.top_k, torch.bfloat16, device)
             try:
                 for rows in (1, 48):
                     with self.subTest(implementation=implementation, rows=rows), torch.no_grad():
-                        hidden, ids, gates = (value.to(operations.device) for value in self.inputs(rows))
+                        hidden, ids, gates = (value.to(device) for value in self.inputs(rows))
                         actual = backend.run(hidden, ids, gates, weights)
                         expected = self.reference(hidden, ids, gates, weights)
                         torch.cuda.synchronize()

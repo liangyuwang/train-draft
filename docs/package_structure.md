@@ -66,6 +66,9 @@ tierweave/
     registry.py            Registration, freeze, schema, CLI and JSON parsing
     capabilities.py        Declared support and separate validation evidence
   modeling/
+    backends/
+      flashinfer_linear.py FP8/NVFP4 projection kernels, quantization and native operand layouts
+      flashinfer_moe.py    Fused expert-group kernels and quantized weight layouts
     gpt/                   GPT config, component/block/model factories and reference math
       components/
         __init__.py        Unified component exports; no optional library imports
@@ -101,12 +104,26 @@ tierweave/
     adapters/              Block protocols, model mapping and external-backend completion
   inference/
     contracts.py           Model-independent execution adapter and token/sequence limits
-    adapters/              Prepared model schema, GPT admission and kernel binding
-    backends/              Paged tensor views and optional kernel/workspace integration
     weights.py             Canonical compute-weight loading into a fresh WeightStore
-    engine.py              WeightStore/Executor binding for explicit cached model calls
-    cache.py               Sequence lengths, bounded pages and append transactions
-    serving.py             Generation jobs, retained sessions, batching and cancellation
+    engine/
+      execution.py         InferenceEngine, weight readers and cache execution transactions
+      graph.py             Cached execution graph construction and communication certification
+    state/
+      cache.py             Sequence lengths, bounded pages and append reservations
+    serving/
+      generation.py        Sampling parameters, token events, results and generation handles
+      scheduler.py         Request admission, batching, retained sessions and retirement
+      worker.py            TP follower command execution
+      routing.py           DP replica selection and session ownership
+    adapters/
+      functional.py        Torch parameter/buffer injection and computation-resource lifecycle
+      guards.py            Prepared model snapshots, configuration guards and warm checks
+      gpt.py               GPT component admission, layout adaptation and kernel binding
+    backends/
+      torch.py             Physical KV allocation, tensor metadata and paged views
+      flashinfer.py        Optional paged-attention wrappers and workspace
+      distributed.py       Native control transport and TP completion adaptation
+      connection.py        Serving endpoints over caller-established CPU connections
   profiling/
     database.py            Measured cost database and graph estimates
     simulation.py          Lane/resource timing simulation
@@ -142,10 +159,26 @@ the feature-level rules below. Standard-library imports are omitted.
 | `training` | `core`, `communication`, `runtime`, `compiler`, `modeling`, `configuration` | Own training contracts, adapters, planning, state and execution policy |
 | `inference` | `core`, `communication`, `runtime`, `compiler`, `modeling`, `configuration` | Own compute-weight loading, sequence/cache state, request scheduling and cached execution policy |
 
-Within inference, only `adapters` may import modeling. The engine and cache
-consume explicit contracts; backends consume shared state geometry and runtime
+Within inference, only `adapters` may import modeling. The `engine` and `state`
+packages consume explicit contracts; backends consume shared state geometry and runtime
 mechanisms. Modeling never imports inference or depends on its concrete page
 views. The structure checker enforces this adapter boundary.
+
+Inference feature boundaries follow state ownership. `engine.execution` owns a
+single cached execution transaction and its completion/rollback; `engine.graph`
+builds and certifies its task graph without owning live requests or resources.
+`state.cache` owns sequence lengths, page assignments and append reservations.
+`serving.scheduler` remains the sole owner of its request/session state machine;
+`serving.worker` executes the TP leader's commands and `serving.routing` chooses
+independent replicas. Shared generation records and handles live in
+`serving.generation`, so routing and connection transport do not import the
+concrete scheduler. Inference backends adapt native transport and paged cache
+execution. Reusable native Linear/MoE computation belongs to `modeling/backends`;
+inference adapters own the selected instances, weight-version binding, byte
+accounting and completion-safe release. Modeling backends accept an explicit
+device and tensors, without runtime services or inference state. See the
+[inference source map](../tierweave/inference/README.md) and
+[modeling backend guide](../tierweave/modeling/backends/README.md).
 
 The root `tierweave` initializer exports only `Lane`, `Task`, `TaskContext`
 and `TaskGraph`. Public APIs for the other components are explicit exports of

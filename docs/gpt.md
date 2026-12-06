@@ -319,7 +319,9 @@ the model configuration and registering factories also does not load PyTorch.
 Training, prefill and decode share the same modeling layer. Default GPT accepts
 `positions` and a state-keyed `cache` mapping of shared `AttentionState` protocols;
 `cache_specs()` declares its KV requirements. `gpt_adapter` resolves these before
-execution and binds concrete state/kernel backends outside modeling. SDPA/eager
+execution and binds concrete state views and prepared computation instances.
+Reusable Linear/MoE kernels live in modeling backends; the adapter owns their
+instances and weight-version lifetime. Paged cache adaptation stays in inference. SDPA/eager
 preserve their original no-cache training path and add
 cached execution. FlashInfer supplies optional paged prefill/decode kernels.
 Custom Block/Model factories can define their own producer/consumer composition;

@@ -135,15 +135,15 @@ class PrequantizedMoETests(unittest.TestCase):
 
     @contextmanager
     def backend(self, module, *, api=None, layout=None):
-        from tierweave.inference.backends.moe import FlashInferMoEBackend
+        from tierweave.modeling.backends.flashinfer_moe import FlashInferMoEBackend
 
         if api is None:
             api, _ = self.fake_api()
-        with mock.patch("tierweave.inference.backends.moe._check_device"), \
-                mock.patch("tierweave.inference.backends.moe._load_moe_api", return_value=api), \
-                mock.patch("tierweave.inference.backends.moe._load_nvfp4_layout", return_value=layout):
+        with mock.patch("tierweave.modeling.backends.flashinfer_moe._check_device"), \
+                mock.patch("tierweave.modeling.backends.flashinfer_moe._load_moe_api", return_value=api), \
+                mock.patch("tierweave.modeling.backends.flashinfer_moe._load_nvfp4_layout", return_value=layout):
             value = FlashInferMoEBackend(module.moe_backend, 128, 256, 2, 2, self.torch.bfloat16,
-                                        SimpleNamespace(device=self.torch.device("cpu")), quantized=True)
+                                        self.torch.device("cpu"), quantized=True)
         try:
             yield value
         finally:
@@ -358,8 +358,8 @@ class PrequantizedMoETests(unittest.TestCase):
             expected = reference(tokens)
         api, observed = self.fake_api()
         adapter = gpt_adapter(model, dtype=torch.bfloat16)
-        with mock.patch("tierweave.inference.backends.moe._check_device"), \
-                mock.patch("tierweave.inference.backends.moe._load_moe_api", return_value=api), \
+        with mock.patch("tierweave.modeling.backends.flashinfer_moe._check_device"), \
+                mock.patch("tierweave.modeling.backends.flashinfer_moe._load_moe_api", return_value=api), \
                 InferenceEngine(adapter, weight_values=values, num_pages=8, page_size=2) as engine:
             engine.create("agent")
             outputs = [engine.prefill(("agent",), tokens[:, :3]),

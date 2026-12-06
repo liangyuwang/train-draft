@@ -1,5 +1,61 @@
 # Validation boundaries
 
+## Modeling-owned prepared computation backends (2026-12-06)
+
+The complete suite ran **1,946 tests with 29 skips and no failures** in
+93.633 seconds on Python 3.11.10/PyTorch 2.5.1, macOS ARM64 CPU. A targeted
+run covered 138 tests with five skips, including FP8 numerical substitutes,
+NVFP4 operand/scale layouts, prequantized projections and MoE, component
+selection, adapter binding, weak source references and resource retirement.
+Training, checkpoint and actual Gloo distributed inference regressions passed.
+
+The prepared Linear and MoE implementations now live in
+`modeling/backends/flashinfer_linear.py` and `flashinfer_moe.py`. Constructors
+consume an explicit device instead of a runtime device-operations object.
+Inference adapters still own instances, weight-version binding, byte accounting
+and completion-safe release. Paged Attention retains its inference-specific
+page/length planning and workspace adaptation. Component precision and mode
+declarations, quantization mathematics and kernel arguments are unchanged.
+
+Two existing cold-import subprocess tests now reject any inference, training
+or runtime import from these modeling backends, as well as eager Torch,
+FlashInfer or Triton loading. Old inference kernel paths have no compatibility
+aliases. Existing tests and mocks use the new leaf modules and explicit-device
+interface; the standalone MoE kernel tests are in `test_flashinfer_moe_backend.py`.
+
+Static validation checked 446 Python files and 208 project modules; 930 relative
+Markdown file links, 110 anchors and `git diff --check` passed. Native GPU
+kernels, CUDA/NCCL execution and NVIDIA GPU performance remain unmeasured in this
+environment. This ownership change adds no training backward or parallel mode.
+
+## Inference feature packages (2026-12-06)
+
+The complete suite ran **1,946 tests with 29 skips and no failures** in
+97.616 seconds on Python 3.11.10/PyTorch 2.5.1, macOS ARM64 CPU. A preceding
+targeted run covered 177 tests with one skip, including inference adapters,
+warm guards, cache transactions, weight loading, sessions and actual two/four
+process TP/DP serving. Existing training, optimizer and checkpoint regressions
+passed; training, modeling and shared runtime source files were unchanged.
+
+Execution and graph preparation now live in `inference/engine`; logical cache
+state lives in `inference/state`; generation handles, scheduling, TP followers
+and DP routing live in `inference/serving`. Prepared model guards have one owner
+in `adapters/guards.py`, and the connection backend is named `connection.py`.
+Tests and examples use the owning implementation modules. Removed module paths
+have no compatibility aliases, and public inference imports remain Torch-free.
+
+AST comparisons confirmed that moved cache, routing and connection definitions
+and retained engine execution/lifecycle methods are unchanged. Existing guard
+tests continue to reject stale model declarations and preserve dynamic lookup
+fallbacks without rediscovering modules or rebuilding attribute/layout plans on
+warm calls. Real Gloo tests preserve leader scheduling, session affinity, safe
+retirement, startup rejection and borrowed-engine reuse after serving stops.
+
+Static validation checked 445 Python files and 207 project modules; 917 relative
+Markdown file links, 111 anchors and `git diff --check` passed. No additional
+parallel strategy or kernel was introduced. Native CUDA/NCCL execution and NVIDIA GPU
+performance were not measured by this CPU refactor validation.
+
 ## TP serving and DP replica routing (2026-12-06)
 
 The final complete suite ran **1,946 tests with 29 skips and no failures** in

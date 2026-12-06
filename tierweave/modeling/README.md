@@ -2,7 +2,7 @@
 
 This package owns model computation, component factories and their mathematical
 contracts. The reference GPT is composed from replaceable Component, Block and
-Model factories. Training adapts those modules from outside this package.
+Model factories. Training and inference adapt those modules from outside this package.
 
 Start with the source map below, then read the relevant family's opening index
 and locate its factory symbol. Detailed configuration, backend requirements and
@@ -16,6 +16,7 @@ The [GPT directory guide](gpt/README.md) covers model construction; the
 | Source | Responsibility |
 | --- | --- |
 | [Shared model-state contract](../core/model_state.py) | `KVCacheSpec` geometry and `AttentionState` computation protocol; concrete cache implementations stay outside modeling |
+| [backends](backends/README.md) | Prepared native computation implementations for low-precision projections and fused expert groups |
 | [gpt/config.py](gpt/config.py) | Architecture settings and component selections |
 | [gpt/composition.py](gpt/composition.py) | `GPTBuilder`, fresh factory construction, scoped overrides and explicit execution parts |
 | [gpt/model.py](gpt/model.py) | Default residual blocks, model composition and explicit execution boundaries |
@@ -98,6 +99,15 @@ context variables automatically.
 Backend details stay with that backend; shared declarations and guards belong in their
 common owning layer, following the development standards above.
 
+Reusable native computation belongs to [modeling backends](backends/README.md),
+including kernel imports, CUDA capability checks, quantization and operand-layout
+conversion. Their constructors consume an explicit device, not runtime services.
+The caller owns each prepared instance and its safe lifetime. Inference adapters
+currently create the selected Linear/MoE instances, bind weight leases and model
+versions, account derived storage and release it after execution completes.
+Kernel mode declarations still determine whether training, prefill or decode
+is supported; source placement does not add backward capability.
+
 Communicating components receive explicit existing groups and input layouts.
 Their [training adapters](../training/adapters/README.md) translate declarations
 into invocation protocols and completion requirements. Group creation and model
@@ -112,5 +122,5 @@ explicit positions, append/read semantics, or a prepared attention capability.
 It does not depend on a concrete paged view, request lifecycle or workspace.
 The [inference adapters](../inference/adapters/README.md) prepare model schemas
 and parameter injection; [inference backends](../inference/backends/README.md)
-provide concrete state views and kernel resources. Page assignment and committed
+provide concrete paged views and cache-specific kernel resources. Page assignment and committed
 lengths stay in inference, while physical storage and completion reuse runtime.

@@ -33,7 +33,9 @@ validation on the installed FlashInfer/CUDA pair.
 
 `use_components(attention="flashinfer_fp8")` or `"flashinfer_nvfp4"` selects
 low-precision QKV/output projections with FP16/BF16 external contracts. These
-use the shared prepared-linear helper and inference-owned projection backend.
+use the shared prepared-linear helper and
+[modeling projection backend](../../../backends/flashinfer_linear.py), whose
+prepared instances are owned by the inference adapter.
 Their attention-core choice defaults to `attention_backend="sdpa"`; bind
 `flashinfer_fp8_attention` or `flashinfer_nvfp4_attention` with
 `functools.partial(..., attention_backend="flashinfer")` to select
@@ -49,7 +51,7 @@ as described in the [shared component guide](../README.md). Their factory
 arguments `input_dtype` and `output_dtype` independently choose FP16 or BF16;
 attention does not accept encoded activations. Hidden width must be divisible
 by 128. The QKV/output projection scales belong to the physical checkpoint schema,
-and native preparation stays in the inference backend. This does not add
+and native projection preparation stays in that modeling backend. This does not add
 quantized KV storage or quantize the softmax core.
 
 Native and official PyTorch TP accept the same explicit cache protocol with

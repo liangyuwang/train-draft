@@ -7,7 +7,8 @@ from threading import Event, Thread
 import unittest
 from unittest.mock import patch
 
-from tierweave.inference.serving import InferenceServing, SamplingParams
+from tierweave.inference.serving.scheduler import InferenceServing
+from tierweave.inference.serving.generation import SamplingParams
 from test_inference_serving import _Engine
 
 
@@ -36,7 +37,7 @@ class _PausingEngine(_Engine):
 class InferenceSessionTests(unittest.TestCase):
     def test_real_gpt_tool_turns_and_empty_continuation_match_full_history(self):
         import torch
-        from tierweave.inference.engine import InferenceEngine
+        from tierweave.inference.engine.execution import InferenceEngine
         from tierweave.inference.adapters.gpt import gpt_adapter
         from tierweave.modeling.gpt import GPTConfig, build_gpt
 

@@ -5,7 +5,7 @@ import gc
 import weakref
 from unittest.mock import patch
 
-from tierweave.inference.cache import PagedKVCache
+from tierweave.inference.state.cache import PagedKVCache
 from tierweave.core.model_state import KVCacheSpec
 
 

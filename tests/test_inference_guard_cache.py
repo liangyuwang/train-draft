@@ -27,11 +27,11 @@ class InferenceGuardCacheTests(unittest.TestCase):
         return adapter
 
     def test_warm_checks_reuse_attribute_and_static_layout_plans(self):
-        from tierweave.inference.adapters import functional
+        from tierweave.inference.adapters import guards
 
         adapter = self.adapter(guard_attributes=(("", "config"),))
         adapter.check()
-        metadata = set(functional._METADATA) | {
+        metadata = set(guards._METADATA) | {
             "parameter_layout_contract", "_tierweave_parameter_layout_contract"}
         negative_lookups = []
         code = self.torch.nn.Module.__getattr__.__code__
@@ -47,8 +47,8 @@ class InferenceGuardCacheTests(unittest.TestCase):
         try:
             with patch.object(self.model, "named_modules", side_effect=AssertionError("module discovery")), \
                     patch.object(self.model, "named_parameters", side_effect=AssertionError("parameter discovery")), \
-                    patch.object(functional, "is_dataclass", side_effect=AssertionError("configuration discovery")), \
-                    patch.object(functional, "get_parameter_layout_contract", side_effect=AssertionError("layout discovery")):
+                    patch.object(guards, "is_dataclass", side_effect=AssertionError("configuration discovery")), \
+                    patch.object(guards, "get_parameter_layout_contract", side_effect=AssertionError("layout discovery")):
                 sys.setprofile(observe)
                 adapter.check()
                 adapter.check()
