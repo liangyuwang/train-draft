@@ -1,5 +1,50 @@
 # Validation boundaries
 
+## Inference resource preparation and capacity admission (2026-12-06)
+
+The complete suite ran **1,989 tests with 29 skips and no failures** in
+104.368 seconds on Python 3.11.10/PyTorch 2.5.1, macOS ARM64 CPU. Existing
+training, checkpoint, cached inference and distributed serving regressions
+passed. Local Gloo/OpenMP tests required execution outside the restricted IPC
+sandbox; no dependencies were installed.
+
+[Resource tests](../tests/test_inference_resources.py) verify meta-model previews
+without tensor allocation, transfers, CUDA queries or native group binding;
+unique target-weight/buffer accounting; snapshots that retain no model or
+adapter; and budget/schema rejection before backend, weight or KV allocation.
+Actual local persistent payloads match their declarations. Oversized calls
+reject before staging/reservation and remain retryable; serving batches respect
+the prepared token capacity. Warm calls reject any attempt to rebuild a plan,
+walk model structure or aggregate resource reports. Real two-rank Gloo tests
+cover collective rejection of a local budget failure or mismatched token limits,
+and successful setup with unequal sufficient local budgets.
+
+[Graph tests](../tests/test_inference_plan_graph.py) compare preview and execution
+topology, including PP task order and communication certificates.
+[Memory declaration tests](../tests/test_inference_memory_declarations.py) cover
+buffer target dtypes/aliases, deduplicated cache and compute instances, lazy
+imports, borrowed prequantized FP8 payloads and explicit unknown native costs.
+Training and shared runtime/compiler implementation are unchanged. Resource
+preparation adds a setup agreement, not a per-call collective or task split.
+
+A temporary warmed CPU probe compared HEAD `89a887b` with this working change
+in baseline/current/current/baseline order: **0.676M** FP32 parameters, batch one,
+one thread, 64-token prefill followed by 64 token decodes, with 192 measured
+decode calls per process after warmup. Setup and prefill were excluded. Pooled
+p50 was 1.062 ms before and 1.056 ms after; pooled p95 was 1.207 ms before and
+1.857 ms after, with substantial jitter in the first current run. Final logits
+checksums matched. This short probe found no obvious median regression but
+cannot establish unchanged tail latency. Benchmark scripts/results were kept
+outside the repository.
+
+Static validation checked 459 Python files and 214 project modules with zero
+errors; changed documentation links and `git diff --check` passed. CUDA/NCCL,
+native FlashInfer allocation and NVIDIA GPU performance remain unmeasured. The plan
+accounts declared payload capacities plus a caller reserve, not total allocator
+usage or a proven peak. Unknown activations, native workspace and padding, and
+explicitly excluded caller/source storage and serving transport still need
+separate allowance or measurement. Budget admission is not an OOM guarantee.
+
 ## Native EP and basic PP cached inference (2026-12-06)
 
 The final complete suite ran **1,966 tests with 29 skips and no failures** in

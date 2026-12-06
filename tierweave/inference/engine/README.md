@@ -7,6 +7,7 @@ It does not discover model components or schedule generation requests.
 | Source | Responsibility |
 | --- | --- |
 | [execution.py](execution.py) | `InferenceEngine`: preparation, collective admission, execution, commit/rollback and completion-safe close |
+| [resources.py](resources.py) | `InferencePlan` and `plan_inference`: allocation-free local capacity accounting, budget checks and shared compiler execution preview |
 | [graph.py](graph.py) | Compute/download graph construction and declared communication certification |
 | [pipeline.py](pipeline.py) | Forward stage ordering, collective preparation and pipeline task-graph construction |
 | [__init__.py](__init__.py) | Public engine export |
@@ -16,6 +17,21 @@ bound to current tokens, cache reservation and weight lease for each call.
 Admission and outcome agreement remain with the engine; the native transport
 lives in [backends/distributed.py](../backends/distributed.py). Model discovery
 belongs to [adapters](../adapters/README.md).
+
+`plan_inference(adapter, device_type="cpu", ...)` previews the same capacity
+calculation that setup stores in `engine.plan`. It reports local weight/KV,
+adapter and control payloads, bounded call payloads, host backing/transfers and
+explicit unknown costs. `memory_budget_bytes` admits known capacity plus the
+caller-supplied `reserve_bytes`; it does not prove the full device peak. The
+plan retains no model, tensor, process group or task action. Distributed setup
+uses its small control buffer to agree plan errors before larger allocations.
+
+`max_batch_tokens` bounds `batch * query_length` before staging or KV reservation.
+Its default is the existing `max_batch_size * max_seq_len` limit. Serving clamps
+its token budget to this bound. Preparation does not add per-token accounting,
+model discovery, synchronization or task nodes. See the
+[resource contract](../../../docs/inference_design.md#resource-preparation-and-admission)
+for budget scope, excluded storage and a preview example.
 
 Prefill and decode use the same execution path. Successful completion commits
 the entire append batch. Rollback and weight-reader release require confirmed

@@ -70,6 +70,25 @@ workspace. Backend preparation owns native-device interpretation and optional
 kernel resources. Sharing parameter injection does not move training policies
 or inference cache policy into the shared runtime.
 
+Inference resource preparation runs at setup or explicit inspection, not per
+token. `engine.resources` combines adapter declarations with weight/KV geometry
+and bounded call payloads, and reuses the production graph builders plus shared
+compiler preview. The engine enforces the same local capacity calculation
+before allocation; distributed setup first creates a small control allocation
+to agree planning failures. No new per-call vote or task split follows from
+adding a resource report. Online admission only checks current page availability
+and the prepared batch/token limits. Keep request/cache policy in inference;
+training's gradient, optimizer and forward/backward cost model remains separate.
+
+Report known persistent payloads, call capacities, host bytes, caller reserves
+and unknown backend costs separately. A successful declared-budget check is not
+a proof of total peak memory. Borrowed-storage padding, external model/source
+tensors and later serving transport need explicit scope and allowance. Adapter
+memory descriptions use shapes/dtypes and native backend sizing helpers without
+allocating tensors or loading optional libraries. Unknown lazy prepared storage
+must not inherit a zero from an unprepared backend's current `nbytes`. Keep
+preview metadata independent of model, tensor, group and action lifetimes.
+
 Separate implementation ownership from prepared-instance ownership. Reusable
 Linear/MoE kernel calls, quantization and native operand layouts belong to
 `modeling/backends`; their CUDA checks and optional imports stay in those backend

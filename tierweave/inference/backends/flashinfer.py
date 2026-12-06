@@ -14,6 +14,37 @@ from ...core.model_state import KVCacheSpec
 from ...runtime.memory import PinnedPool
 
 
+_DEFAULT_WORKSPACE_BYTES = 32 << 20
+
+
+def _workspace_counts(workspace_bytes: int) -> dict[str, int]:
+    if type(workspace_bytes) is not int or workspace_bytes < 1:
+        raise ValueError("workspace_bytes must be a positive integer")
+    return {phase: workspace_bytes for phase in ("prefill", "decode")}
+
+
+def _metadata_counts(num_pages: int, page_size: int) -> dict[str, int]:
+    if any(type(value) is not int or value < 1 for value in (num_pages, page_size)):
+        raise ValueError("FlashInfer cache capacity must have positive pages and page_size")
+    if num_pages * page_size > (1 << 31) - 1:
+        raise ValueError("FlashInfer cache addresses must fit int32")
+    return {"indptr": num_pages + 1, "indices": num_pages, "last": num_pages,
+            "qo_indptr": num_pages + 1, "rows": num_pages * page_size,
+            "positions": num_pages * page_size}
+
+
+def describe_memory(*, num_pages: int, page_size: int,
+                    workspace_bytes: int = _DEFAULT_WORKSPACE_BYTES) -> dict[str, int | None]:
+    """The same explicit allocation geometry used by native preparation.
+
+    Native wrapper-private allocations are not specified by the public kernel
+    API and remain unknown. This function imports no tensor or kernel library.
+    """
+    return {"workspace": sum(_workspace_counts(workspace_bytes).values()),
+            "metadata": 4 * sum(_metadata_counts(num_pages, page_size).values()),
+            "native_workspace": None}
+
+
 def _check_device(torch: Any, device: Any, dtype: Any) -> None:
     if device.type != "cuda" or torch.version.hip is not None or not torch.cuda.is_available():
         raise ValueError("FlashInfer requires an available NVIDIA CUDA device")
@@ -32,13 +63,12 @@ class FlashInferBackend:
     """
 
     def __init__(self, spec: KVCacheSpec, dtype: Any, device_operations: Any, *,
-                 workspace_bytes: int = 32 << 20) -> None:
+                 workspace_bytes: int = _DEFAULT_WORKSPACE_BYTES) -> None:
         import torch
 
         if not isinstance(spec, KVCacheSpec) or spec.schema != "attention.kv.nhd.v1":
             raise ValueError("FlashInfer requires the attention.kv.nhd.v1 state schema")
-        if type(workspace_bytes) is not int or workspace_bytes < 1:
-            raise ValueError("workspace_bytes must be a positive integer")
+        workspace_counts = _workspace_counts(workspace_bytes)
         self.device, self.dtype = device_operations.device, dtype
         self.num_heads, self.head_dim = spec.num_heads, spec.head_dim
         _check_device(torch, self.device, self.dtype)
@@ -53,9 +83,9 @@ class FlashInferBackend:
         self._geometry: tuple[int, int] | None = None
         self._metadata = None
         self._plan_generation = 0
-        self._pool = PinnedPool(2 * workspace_bytes, pin=False, device=self.device)
-        templates = {phase: torch.empty(workspace_bytes, dtype=torch.uint8, device="meta")
-                     for phase in ("prefill", "decode")}
+        self._pool = PinnedPool(sum(workspace_counts.values()), pin=False, device=self.device)
+        templates = {phase: torch.empty(count, dtype=torch.uint8, device="meta")
+                     for phase, count in workspace_counts.items()}
         # These buffers outlive this Python context and may later be written
         # from no_grad, even if construction itself runs in inference_mode.
         with torch.inference_mode(False), torch.no_grad():
@@ -91,18 +121,12 @@ class FlashInferBackend:
 
         if self._closed:
             raise RuntimeError("FlashInfer backend is closed")
-        if any(type(value) is not int or value < 1 for value in (num_pages, page_size)):
-            raise ValueError("FlashInfer cache capacity must have positive pages and page_size")
-        if num_pages * page_size > torch.iinfo(torch.int32).max:
-            raise ValueError("FlashInfer cache addresses must fit int32")
+        counts = _metadata_counts(num_pages, page_size)
         geometry = (num_pages, page_size)
         if self._geometry is not None:
             if geometry != self._geometry:
                 raise ValueError("FlashInfer cache geometry changed; rebuild the backend")
             return
-        counts = {"indptr": num_pages + 1, "indices": num_pages, "last": num_pages,
-                  "qo_indptr": num_pages + 1, "rows": num_pages * page_size,
-                  "positions": num_pages * page_size}
         templates = {name: torch.empty(count, dtype=torch.int32, device="meta") for name, count in counts.items()}
         pool = PinnedPool(sum(counts.values()) * 4, pin=False, device=self.device)
         with torch.inference_mode(False), torch.no_grad():
@@ -195,4 +219,4 @@ class FlashInferBackend:
         self._closed = True
 
 
-__all__ = ("FlashInferBackend",)
+__all__ = ("FlashInferBackend", "describe_memory")

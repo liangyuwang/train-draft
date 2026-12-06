@@ -21,6 +21,8 @@ The [inference source map](../tierweave/inference/README.md) organizes these
 owners by function. `engine.execution` coordinates one cached call and its
 completion/rollback; `engine.graph` constructs and certifies the shared runtime
 graph. `state.cache` owns logical sequence/page state and append reservations.
+`engine.resources` prepares local capacity accounting and an allocation-free
+execution preview from the same graph builders.
 `serving.scheduler` owns request/session scheduling, `serving.worker` executes
 distributed leader commands, and `serving.routing` chooses DP replicas. Shared generation
 records and handles live in `serving.generation`. Model admission and prepared
@@ -76,6 +78,69 @@ floating KV storage independently. SDPA/eager can cast KV on append/read;
 FlashInfer paged attention currently requires matching query/KV dtype. FP8/FP4
 KV storage is not implemented. Buffers preserve their source dtype unless
 `buffer_dtypes` explicitly overrides a canonical buffer name.
+
+## Resource preparation and admission
+
+`plan_inference` describes a local engine before it allocates computation weights,
+KV storage or prepared kernel resources. It reads declared shapes and dtypes,
+including meta model templates, and reuses the production task-graph builders
+and `compiler.describe_execution_plan`. It does not construct an engine, inspect
+free GPU memory, initialize a process group or import an optional kernel library.
+The returned `InferencePlan` contains immutable metadata and no model, tensor,
+native handle or action references.
+
+```python
+from tierweave.inference import plan_inference
+
+adapter = gpt_adapter(model)
+capacity = dict(
+    num_pages=64, page_size=16, max_batch_size=8, max_batch_tokens=256,
+    memory_budget_bytes=512 << 20, reserve_bytes=64 << 20,
+)
+plan = plan_inference(adapter, device_type="cpu", **capacity)
+print(plan.to_dict())
+plan.require_budget()
+with InferenceEngine(adapter, device="cpu", **capacity) as engine:
+    assert engine.plan.accounted_bytes == plan.accounted_bytes
+```
+
+The example budget and reserve are illustrative; they are not measured bounds
+for an arbitrary model. `plan_inference` returns an over-budget report with
+`fits_budget=False`; `require_budget` raises `MemoryError`. Engine construction
+runs the same calculation once and enforces it before model/cache/backend
+allocation. Distributed engines first create their small control allocation so
+local planning failures can join an all-rank setup vote before those allocations.
+Local budgets and memory totals may differ across PP stages; common execution
+limits, including `max_batch_tokens`, must agree.
+
+The report distinguishes persistent payloads, bounded named per-call payloads,
+host backing/transfers, and unknown costs. It includes computation weights, KV
+pool storage, adapter-declared buffers/workspaces, distributed agreement storage,
+input/logit payload capacity and PP boundary payloads. A CUDA budget excludes
+the separately reported host bytes; a CPU budget includes them. An owned CPU
+`WeightStore` has separate backing and computation copies, so both count.
+Canonical parameters and buffer identities follow their existing allocation
+owners; compatible kernel instances are counted once.
+
+`accounted_bytes` includes known payload capacities plus the caller's
+`reserve_bytes`. This is neither observed allocator usage nor a proof of total
+peak memory. Model activations, dense history/index temporaries, native scratch,
+layout padding and allocator overhead remain explicit unknowns where no bound
+is declared. Lazy derived quantized weights are not reported as zero merely
+because preparation has not happened. The caller's model/source tensors, extra
+entries or spare capacity in a borrowed store, and serving command transport
+are outside the engine plan. Allow for these separately; `fits_budget=True`
+does not guarantee that a later kernel cannot exhaust device memory.
+
+The report's execution preview describes the actual local task topology; its
+plan ID identifies that graph description, not the surrounding memory budget.
+Changing capacity requires rebuilding the engine. Resource preparation adds no
+per-token report, model walk, byte aggregation or synchronization. The engine checks
+`batch * query_length <= max_batch_tokens` before staging inputs or reserving KV.
+The default is `max_batch_size * max_seq_len`, preserving previous direct-call
+limits. Serving uses the smaller of its `token_budget` and this engine limit,
+and keeps existing page admission and session ownership. Task granularity,
+serial execution, weight residency and completion/rollback ordering are unchanged.
 
 ## Tensor-parallel cached execution
 

@@ -369,6 +369,32 @@ def gpt_adapter(model: Any, *, dtype: Any = None,
         moe_requests = tuple(mixtures)
         adapter._prepare_compute = lambda operations: _ComputeKernels(
             projection_requests, moe_requests, operations)
+    if requests or projections or mixtures:
+        # Match prepared-instance ownership rather than counting every call
+        # site. Compatible attention layers and tied projections share storage.
+        cache_geometries = tuple(dict.fromkeys((known[key].schema, known[key].num_heads, known[key].head_dim)
+                                              for key in requests))
+        compute_instances = tuple(dict.fromkeys(tuple(request[1:]) for request in (*projections, *mixtures)))
+
+        def describe_memory(*, num_pages, page_size):
+            result = {}
+            if cache_geometries:
+                from ..backends.flashinfer import describe_memory as describe_cache_memory
+
+                declared = describe_cache_memory(num_pages=num_pages, page_size=page_size,
+                                                 **options.get("flashinfer", {}))
+                for index, _ in enumerate(cache_geometries):
+                    result.update((f"cache.{index}.{name}", value) for name, value in declared.items())
+            for index, request in enumerate(compute_instances):
+                # Prequantized FP8 kernels borrow canonical payloads/scales.
+                # Other recipes can prepare padded/swizzled derived storage;
+                # its native size is not specified by this adapter contract.
+                borrowed = request[-1] and request[1] in ("flashinfer_fp8", "flashinfer_fp8_moe")
+                result[f"compute.{index}.derived_weights"] = 0 if borrowed else None
+                result[f"compute.{index}.native_workspace"] = None
+            return result
+
+        adapter._describe_memory = describe_memory
     return adapter
 
 

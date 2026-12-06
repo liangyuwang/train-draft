@@ -20,6 +20,11 @@ Backend constructors own resource options, defaults and validation. The
 directly to the selected constructor; attention components carry no workspace
 budget. FlashInfer's `workspace_bytes` defaults to 32 MiB for each of its prefill
 and decode workspaces, shared by compatible layers in one prepared adapter.
+FlashInfer's allocation-free `describe_memory` uses the same workspace default
+and metadata geometry functions as its allocator. It reports native-private
+scratch separately as unknown. The distributed control storage size likewise
+uses one shared sizing function. These helpers do not load native kernels or
+probe free device memory; inference adapters and engine preparation consume them.
 
 Reusable Linear and fused MoE computation lives in
 [modeling/backends](../../modeling/backends/README.md). Those implementations
@@ -86,6 +91,9 @@ Followers receive the token budget during setup. It retains
 in backend `nbytes`; a long maximum context does not allocate a batch of maximum
 context token payloads. Only the used portions are broadcast. Returned CPU tokens
 are private copies, so later broadcasts cannot overwrite invocation inputs.
+This later serving allocation is outside `InferencePlan`'s engine-only budget;
+applications must allow for it separately. The scheduler clamps its token budget
+to the engine's prepared `max_batch_tokens` before command preparation.
 The scratch buffers remain owned until engine close and can be reused by later
 serving sessions with the same bounds. Changing bounds requires rebuilding the
 engine; command order must remain serialized with the model collectives.

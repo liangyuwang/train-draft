@@ -109,6 +109,7 @@ tierweave/
     weights.py             Canonical compute-weight loading into a fresh WeightStore
     engine/
       execution.py         InferenceEngine, weight readers and cache execution transactions
+      resources.py         Allocation-free local resource plans, budget admission and execution preview
       graph.py             Cached execution graph construction and communication certification
       pipeline.py          Forward stage ordering, transfers and pipeline graph construction
     state/
@@ -172,6 +173,11 @@ views. The structure checker enforces this adapter boundary.
 Inference feature boundaries follow state ownership. `engine.execution` owns a
 single cached execution transaction and its completion/rollback; `engine.graph`
 builds and certifies its task graph without owning live requests or resources.
+`engine.resources` prepares immutable local capacity reports using adapter
+memory declarations and those same graph builders. It reuses compiler preview
+and runtime capability metadata without importing training planners or owning
+an allocator. Byte accounting and optional budget validation run during setup;
+online batch/page admission remains inference policy.
 `state.cache` owns sequence lengths, page assignments and append reservations.
 `serving.scheduler` remains the sole owner of its request/session state machine;
 `serving.worker` executes the distributed leader's commands and `serving.routing` chooses

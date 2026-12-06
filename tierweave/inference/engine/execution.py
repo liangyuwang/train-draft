@@ -6,6 +6,7 @@ inspect model families, component registries, module trees or native devices.
 from __future__ import annotations
 
 from contextlib import contextmanager
+from functools import partial
 from threading import Lock
 from typing import Any, Mapping, Sequence
 
@@ -17,6 +18,7 @@ from ..state.cache import PagedKVCache
 from ..contracts import InferenceAdapter
 from ..weights import load_weights
 from .graph import build_execution_graph
+from .resources import plan_inference
 
 
 class InferenceEngine:
@@ -34,6 +36,8 @@ class InferenceEngine:
 
     def __init__(self, adapter: InferenceAdapter, *, device: Any = "cpu",
                  num_pages: int = 256, page_size: int = 16, max_batch_size: int = 16,
+                 max_batch_tokens: int | None = None, memory_budget_bytes: int | None = None,
+                 reserve_bytes: int = 0,
                  weights: WeightStore | None = None, weight_values: Mapping[str, Any] | None = None,
                  model_version: int = 0) -> None:
         operations = prepare_device_operations(device)
@@ -67,8 +71,6 @@ class InferenceEngine:
         try:
             error, descriptor = None, ()
             try:
-                self.backend = TorchBackend(self.device, fused_implementations=implementations)
-                self.executor = Executor(self.backend, trace=False)
                 if weights is not None and weight_values is not None:
                     raise ValueError("weights and weight_values are mutually exclusive")
                 if weight_values is not None and not isinstance(weight_values, Mapping):
@@ -83,6 +85,24 @@ class InferenceEngine:
                     raise ValueError("WeightStore and inference execution devices must match")
                 if self.parallel is not None and self.parallel.rank != self._distributed.rank:
                     raise ValueError("Declared execution rank differs from the native process group")
+                self._plan = plan_inference(adapter, device_type=self.device.type,
+                    num_pages=num_pages, page_size=page_size, max_batch_size=max_batch_size,
+                    max_batch_tokens=max_batch_tokens, memory_budget_bytes=memory_budget_bytes,
+                    reserve_bytes=reserve_bytes)
+                self.plan.require_budget()
+                descriptor = (self.device.type, num_pages, page_size, max_batch_size,
+                              self.max_batch_tokens, model_version,
+                              self.limits.vocab_size, self.limits.max_seq_len,
+                              str(adapter.output_dtype), str(adapter.cache_dtype))
+            except BaseException as cause:
+                error = cause
+            # Only the small control binding exists at this point. All ranks
+            # reject an infeasible local plan before allocating model/KV state.
+            self._agree("resource configuration", descriptor, error=error)
+            error, descriptor = None, ()
+            try:
+                self.backend = TorchBackend(self.device, fused_implementations=implementations)
+                self.executor = Executor(self.backend, trace=False)
                 if self.parallel is not None and self.parallel.pipeline is not None:
                     from ..backends.pipeline import PipelineTransport
 
@@ -96,7 +116,8 @@ class InferenceEngine:
                 self._validate_weights()
                 probe = self.weights.acquire_weights(self._keys, model_version)
                 self.weights.release_weights(probe)
-                self.cache = PagedKVCache(adapter.cache_specs, num_pages=num_pages, page_size=page_size,
+                self.cache = PagedKVCache(adapter.cache_specs, num_pages=self.plan.num_pages,
+                                         page_size=self.plan.page_size,
                                          max_seq_len=self.limits.max_seq_len, dtype=adapter.cache_dtype,
                                          device=self.device, model_version=model_version,
                                          backends=adapter.cache_backends)
@@ -105,9 +126,10 @@ class InferenceEngine:
                 if self._pipeline is None:
                     self._graph = build_execution_graph(self._compute, self._download, self.parallel)
                 else:
-                    from .pipeline import build_pipeline_graph
+                    from .pipeline import build_pipeline_graph, _compute_stage, _transfer
 
-                    self._graph = build_pipeline_graph(self)
+                    self._graph = build_pipeline_graph(self.parallel, self._prepare_compute,
+                        partial(_compute_stage, self), partial(_transfer, self), self._download)
                 if self.parallel is not None:
                     from ...compiler import describe_rank_graph
 
@@ -118,7 +140,7 @@ class InferenceEngine:
                         schema = self.parallel.schema
                     descriptor = (repr(describe_rank_graph(self._graph)),
                         (self.parallel.group.name, self.parallel.group.kind, self.parallel.group.ranks), self.device.type,
-                        num_pages, page_size, max_batch_size, model_version,
+                        num_pages, page_size, max_batch_size, self.max_batch_tokens, model_version,
                         self.limits.vocab_size, self.limits.max_seq_len,
                         str(adapter.output_dtype), str(adapter.cache_dtype), schema)
             except BaseException as cause:
@@ -166,6 +188,14 @@ class InferenceEngine:
                     or entry.spec.dtype != dtype_name
                     or entry.backing.dtype != self.adapter.parameter_dtypes[name]):
                 raise ValueError(f"Incompatible compute weight for {name!r}")
+
+    @property
+    def plan(self):
+        return self._plan
+
+    @property
+    def max_batch_tokens(self) -> int:
+        return self._plan.max_batch_tokens
 
     @property
     def model_version(self) -> int:
@@ -241,6 +271,8 @@ class InferenceEngine:
                         raise ValueError("tokens must be a nonempty CPU int64 [batch, query] tensor within max_batch_size")
                     if phase == "decode" and tokens.shape[1] != 1:
                         raise ValueError("decode requires exactly one token per sequence")
+                    if tokens.shape[0] * tokens.shape[1] > self.max_batch_tokens:
+                        raise ValueError("Batch tokens exceed the prepared max_batch_tokens capacity")
                     if tokens.min().item() < 0 or tokens.max().item() >= self.limits.vocab_size:
                         raise ValueError("Token identity is outside the model vocabulary")
                     staged = self._operations.stage_input(tokens.clone())

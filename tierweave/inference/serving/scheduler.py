@@ -83,6 +83,7 @@ class InferenceServing:
                     raise ValueError(f"{name} must be a positive integer")
             if batch > maximum:
                 raise ValueError("max_batch_size exceeds the engine's batch capacity")
+            token_budget = min(token_budget, engine.max_batch_tokens)
             if type(own_engine) is not bool:
                 raise TypeError("own_engine must be a bool")
         except (ValueError, TypeError) as error:

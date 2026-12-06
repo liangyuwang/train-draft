@@ -12,7 +12,7 @@ There is no dependency on training.
 | [backends](backends/README.md) | Paged tensor access, cache-specific kernels/workspaces and native distributed control adaptation |
 | [backends/connection.py](backends/connection.py) | `ServingClient` / `serve_connection`: serving endpoints over a caller-established trusted connection |
 | [weights.py](weights.py) | Canonical compute-weight validation and loading into a fresh runtime `WeightStore` |
-| [engine](engine/README.md) | `InferenceEngine`: cached execution transactions and lifecycle; graph construction and communication certification |
+| [engine](engine/README.md) | `InferenceEngine`: resource preparation, cached execution transactions and lifecycle; graph construction and communication certification |
 | [state](state/README.md) | `PagedKVCache`: bounded pages, sequence lengths and transactional append reservations |
 | [serving](serving/README.md) | Generation handles, leader-owned scheduling, retained sessions, distributed workers and DP replica routing |
 | [__init__.py](__init__.py) | Public exports; importing them does not load Torch or kernels |
@@ -44,6 +44,17 @@ the [session contract](../../docs/inference_design.md#retained-sessions-for-agen
 for pending-token handling, capacity and cancellation. Distributed serving and DP replica
 routing compose these same interfaces. HTTP, prefix sharing and session migration
 are not implemented.
+
+`plan_inference(adapter, ...)` previews local engine resource capacities and the
+execution graph before allocating engine weights, KV or native workspaces. The
+same setup calculation is available as `engine.plan`. An explicit memory budget
+admits known payloads plus a caller reserve; unknown native/model costs remain
+visible, so admission does not guarantee a whole-device memory peak. CPU backing
+and transfer copies are counted separately from device payloads. The prepared
+`max_batch_tokens` bounds each call's batch size times query length, and serving
+clamps its token budget to that limit without adding per-token resource scans.
+See [resource preparation](../../docs/inference_design.md#resource-preparation-and-admission)
+for the preview example, distributed setup and accounting scope.
 
 ## Distributed execution
 

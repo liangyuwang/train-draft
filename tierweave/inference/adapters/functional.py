@@ -32,6 +32,9 @@ class TorchModelAdapter:
     adapter belongs to one engine. ``prepare_compute`` may create an owned
     resource exposing bind(lease), nbytes and close; it is bound only during
     forward and retired after runtime completion, independently of KV backends.
+    ``describe_memory`` supplies allocation-free extra memory requirements for
+    those resources at a declared cache capacity. Values are byte counts or
+    ``None`` for unknown allocations; frozen buffers are counted by this adapter.
 
     ``parameter_dtypes`` overrides individual canonical parameter names. The
     optional ``dtype`` only supplies the default for ordinary floating weights;
@@ -57,6 +60,7 @@ class TorchModelAdapter:
                  call_kwargs: Callable[[Any, Mapping[str, Any]], Mapping[str, Any]] = _cached_kwargs,
                  prepare_backends: Callable[[Any], Mapping[str, Any]] | None = None,
                  prepare_compute: Callable[[Any], Any] | None = None,
+                 describe_memory: Callable[..., Mapping[str, int | None]] | None = None,
                  parallel: DistributedExecution | None = None,
                  guard_attributes: Sequence[tuple[str, str]] = ()) -> None:
         import torch
@@ -76,7 +80,8 @@ class TorchModelAdapter:
         if len({spec.key for spec in specs}) != len(specs):
             raise ValueError("Cache state identities must be unique")
         if (not callable(call_kwargs) or prepare_backends is not None and not callable(prepare_backends)
-                or prepare_compute is not None and not callable(prepare_compute)):
+                or prepare_compute is not None and not callable(prepare_compute)
+                or describe_memory is not None and not callable(describe_memory)):
             raise TypeError("Call mapping and backend preparation must be callable")
         self.module, self.limits, self.cache_specs = module, limits, specs
         nodes = tuple(module.named_modules())
@@ -137,6 +142,7 @@ class TorchModelAdapter:
         self._call_kwargs = call_kwargs
         self._prepare_backends = prepare_backends
         self._prepare_compute = prepare_compute
+        self._describe_memory = describe_memory
         self._compute = None
         self._buffers: dict[str, Any] = {}
         self._buffer_versions: tuple[Any, ...] = ()
@@ -158,6 +164,37 @@ class TorchModelAdapter:
                 occupied.update(binding.values())
                 self._packs.append((id(child), pack.name, pack.bind(binding, name=prefix + pack.name)))
         self._parameter_checks = MappingProxyType(checks)
+
+    def memory_requirements(self, *, num_pages: int, page_size: int) -> Mapping[str, int | None]:
+        """Describe owned storage before preparation, without allocating tensors.
+
+        Unknown backend storage stays explicit, including lazy allocations that
+        have not yet appeared in ``nbytes``. This setup/inspection method never
+        runs from a cached forward or introduces device synchronization.
+        """
+        if any(type(value) is not int or value < 1 for value in (num_pages, page_size)):
+            raise ValueError("Memory requirements need positive cache capacity")
+        self.check()
+        buffers = {id(value): value for value in self._original_buffers.values()}
+        requirements = {"frozen_buffers": sum(value.numel() * self._buffer_dtypes[identifier].itemsize
+                                               for identifier, value in buffers.items())}
+        if self._describe_memory is None:
+            extra = {}
+            if self._prepare_backends is not None:
+                extra["cache_backends"] = None
+            if self._prepare_compute is not None:
+                extra["compute_backends"] = None
+        else:
+            extra = self._describe_memory(num_pages=num_pages, page_size=page_size)
+            if not isinstance(extra, Mapping):
+                raise TypeError("Memory requirements must be a mapping of names to byte counts or None")
+        for name, value in extra.items():
+            if not isinstance(name, str) or not name or name.strip() != name or name in requirements:
+                raise ValueError("Memory requirements need distinct nonempty names, excluding frozen_buffers")
+            if value is not None and (type(value) is not int or value < 0):
+                raise ValueError("Memory requirement bytes must be nonnegative integers or None")
+            requirements[name] = value
+        return MappingProxyType(requirements)
 
     @property
     def nbytes(self) -> int:
@@ -242,6 +279,7 @@ class TorchModelAdapter:
         self._buffer_versions = ()
         self._prepare_backends = None
         self._prepare_compute = None
+        self._describe_memory = None
         self._closed = True
 
 

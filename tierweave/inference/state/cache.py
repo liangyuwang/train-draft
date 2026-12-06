@@ -30,6 +30,21 @@ def _sequence_id(value: Any) -> str:
     return value
 
 
+def validate_cache_geometry(specs: tuple[KVCacheSpec, ...], num_pages: int,
+                            page_size: int, max_seq_len: int) -> None:
+    """The same tensor-free admission for preparation and actual allocation."""
+    if not isinstance(specs, tuple) or not specs or any(not isinstance(spec, KVCacheSpec) for spec in specs):
+        raise TypeError("KV specs must be a nonempty tuple of KVCacheSpec values")
+    if len({spec.key for spec in specs}) != len(specs):
+        raise ValueError("KV specs must have unique state keys")
+    if any(spec.schema != "attention.kv.nhd.v1" for spec in specs):
+        raise ValueError("PagedKVCache supports attention.kv.nhd.v1 only")
+    for name, value in (("num_pages", num_pages), ("page_size", page_size), ("max_seq_len", max_seq_len)):
+        _positive(value, name)
+    if num_pages > (1 << 31) - 1 or num_pages * page_size > (1 << 63) - 1:
+        raise ValueError("KV page addresses exceed the supported integer range")
+
+
 @dataclass
 class _Sequence:
     pages: tuple[int, ...] = ()
@@ -50,17 +65,8 @@ class PagedKVCache:
     def __init__(self, specs: tuple[KVCacheSpec, ...], *, num_pages: int, page_size: int,
                  max_seq_len: int, dtype: Any, device: Any, model_version: int = 0,
                  backends: Mapping[str, Any] | None = None) -> None:
-        if not isinstance(specs, tuple) or not specs or any(not isinstance(spec, KVCacheSpec) for spec in specs):
-            raise TypeError("KV specs must be a nonempty tuple of KVCacheSpec values")
-        if len({spec.key for spec in specs}) != len(specs):
-            raise ValueError("KV specs must have unique state keys")
-        if any(spec.schema != "attention.kv.nhd.v1" for spec in specs):
-            raise ValueError("PagedKVCache supports attention.kv.nhd.v1 only")
-        self.num_pages = _positive(num_pages, "num_pages")
-        self.page_size = _positive(page_size, "page_size")
-        self.max_seq_len = _positive(max_seq_len, "max_seq_len")
-        if num_pages > (1 << 31) - 1 or num_pages * page_size > (1 << 63) - 1:
-            raise ValueError("KV page addresses exceed the supported integer range")
+        validate_cache_geometry(specs, num_pages, page_size, max_seq_len)
+        self.num_pages, self.page_size, self.max_seq_len = num_pages, page_size, max_seq_len
         if type(model_version) is not int or model_version < 0:
             raise ValueError("model_version must be a nonnegative integer")
         self.device_operations = prepare_device_operations(device)

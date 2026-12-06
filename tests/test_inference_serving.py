@@ -19,6 +19,7 @@ class _Engine:
         self.limits = SimpleNamespace(max_seq_len=64, vocab_size=8)
         self.cache = SimpleNamespace(num_free_pages=pages, page_size=page_size, max_seq_len=64)
         self.max_batch_size = batch
+        self.max_batch_tokens = batch * self.limits.max_seq_len
         self.model_version = 7
         self.pages, self.gate, self.uniform, self.fail_call = pages, gate, uniform, fail_call
         self.started = Event()

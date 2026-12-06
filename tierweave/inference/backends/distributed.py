@@ -28,6 +28,13 @@ _COMMANDS = ("create", "release", "prefill", "decode", "stop")
 _COMMAND_HEADER_SIZE = 7  # ordinal, opcode, bytes, rows, columns, close, failure
 
 
+def control_storage_bytes(group_size: int) -> int:
+    """Persistent agreement payload, independent of native initialization."""
+    if type(group_size) is not int or group_size < 1:
+        raise ValueError("Control group size must be a positive integer")
+    return _PACKET_SIZE * (group_size + 1) * 8
+
+
 class CommandRejected(RuntimeError):
     """A command failed its completed all-rank vote; transport remains usable."""
 
@@ -81,7 +88,7 @@ class DistributedInferenceBackend:
         templates = {"input": torch.empty(_PACKET_SIZE, dtype=torch.int64, device="meta"),
                      "output": torch.empty((group.size, _PACKET_SIZE),
                                            dtype=torch.int64, device="meta")}
-        capacity = (group.size + 1) * _PACKET_SIZE * 8
+        capacity = control_storage_bytes(group.size)
         with torch.inference_mode(False), torch.no_grad():
             self._storage = PinnedPool(capacity, pin=False, device=self.device).allocate(templates)
         self._input = self._storage.tensors["input"]
@@ -406,4 +413,4 @@ class DistributedInferenceBackend:
 
 
 __all__ = ("CommandRejected", "DistributedInferenceBackend", "NATIVE_DISTRIBUTED_FORWARD",
-           "NATIVE_PIPELINE_TRANSFER", "native_distributed_fused_implementations")
+           "NATIVE_PIPELINE_TRANSFER", "native_distributed_fused_implementations", "control_storage_bytes")

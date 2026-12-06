@@ -8,10 +8,12 @@ one all-rank transaction. No training schedule or backward state is involved.
 from __future__ import annotations
 
 from functools import partial
+from typing import Any, Callable
 
 from ...core.fused import FusedOpContract, SchedulingPolicy
 from ...core.graph import Lane, Task, TaskGraph
 from ..backends.distributed import NATIVE_DISTRIBUTED_FORWARD, NATIVE_PIPELINE_TRANSFER
+from ..contracts import DistributedExecution
 from .graph import certify_execution_graph
 
 
@@ -51,26 +53,33 @@ def _transfer(engine, stage, source, context, *, logits=False):
     return None
 
 
-def build_pipeline_graph(engine):
-    """Compile stage-local forwards and explicit matched P2P tasks once."""
-    parallel = engine.parallel
+def build_pipeline_graph(parallel: DistributedExecution, prepare: Callable[..., Any],
+                         compute_stage: Callable[..., Any], transfer_stage: Callable[..., Any],
+                         download: Callable[..., Any]) -> TaskGraph:
+    """Describe forward stages without acquiring engine or invocation resources.
+
+    Execution binds the callbacks to its engine; allocation-free previews use
+    the same topology and discard actions through the shared compiler preview.
+    """
+    if not isinstance(parallel, DistributedExecution) or parallel.pipeline is None:
+        raise ValueError("Pipeline graph requires an explicit pipeline execution")
     graph = TaskGraph(scheduling=SchedulingPolicy())
     compute = FusedOpContract(NATIVE_DISTRIBUTED_FORWARD, parallel.group.name, parallel.signature)
     transfer = FusedOpContract(NATIVE_PIPELINE_TRANSFER, parallel.group.name, parallel.signature)
-    graph.add(Task("pipeline.prepare", Lane.COMPUTE, engine._prepare_compute,
+    graph.add(Task("pipeline.prepare", Lane.COMPUTE, prepare,
                    communication_order=0, fused=compute))
     previous, ordinal = "pipeline.prepare", 1
     for stage in range(parallel.group.size):
         name = f"pipeline.stage{stage}"
         source = None if stage == 0 else previous
-        graph.add(Task(name, Lane.COMPUTE, partial(_compute_stage, engine, stage, source),
+        graph.add(Task(name, Lane.COMPUTE, partial(compute_stage, stage, source),
                        tuple(dict.fromkeys((previous, "pipeline.prepare"))),
                        communication_order=ordinal, fused=compute))
         ordinal += 1
         last = stage == parallel.group.size - 1
         previous = "pipeline.logits" if last else f"pipeline.transfer{stage}"
-        graph.add(Task(previous, Lane.COMM, partial(_transfer, engine, stage, name, logits=last),
+        graph.add(Task(previous, Lane.COMM, partial(transfer_stage, stage, name, logits=last),
                        (name,), communication_order=ordinal, fused=transfer))
         ordinal += 1
-    graph.add(Task("logits", Lane.D2H, engine._download, dependencies=(previous,)))
+    graph.add(Task("logits", Lane.D2H, download, dependencies=(previous,)))
     return certify_execution_graph(graph, parallel)

@@ -22,6 +22,23 @@ adapters accept fixed eval models and frozen computation buffers. Instances of
 `nbytes` and close only after engine completion. External-library caches are
 documented separately.
 
+`memory_requirements(num_pages=..., page_size=...)` supplies byte counts or
+`None` before resource preparation. Frozen buffers use their target dtype and
+are counted once per identity. A custom `describe_memory` callback can declare
+additional prepared backend storage; absent declarations for custom preparation
+hooks remain unknown. Names must be distinct and nonempty, and counts must be
+nonnegative integers. The callback performs no tensor allocation, native-device
+query or optional-kernel loading. It runs only for setup/inspection, never in
+forward or warm guards.
+
+GPT declarations deduplicate compatible cache geometries and prepared compute
+instances. FlashInfer Attention uses the backend's own workspace/metadata sizing
+functions for both preview and allocation. Native scratch and derived layouts
+with no declared size stay unknown; prequantized FP8 computation borrowing its
+canonical weight slots does not add a derived copy. These declarations feed
+the [engine resource plan](../engine/README.md); runtime `nbytes` continues to
+describe resources actually prepared by this adapter.
+
 `parameter_dtypes` maps canonical model parameter names to their individual
 physical dtypes, including packed weights and scales. The optional constructor
 `dtype` supplies a default cast for ordinary FP16/BF16/FP32 parameters; explicit
