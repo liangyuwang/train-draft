@@ -31,6 +31,12 @@ are loaded only when their execution path is selected. Declare all distributed
 work and its true completion so the training graph can retain inputs and state
 until every consumer has finished.
 
+TE native Attention and DeepGEMM grouped-GEMM autograd live in
+[modeling backends](../../modeling/backends/README.md). The adapters here retain
+training invocation, recompute and completion responsibilities, including
+failure cleanup; they do not own native model math. DeepEP dispatch/combine
+remain shared [communication operations](../../communication/collectives/moe_routing.py).
+
 Follow [hot-path development](../../../docs/development/README.md): prepare
 module discovery, aliases, precision and resource bindings at construction;
 warm execution checks cached owners, live handles and current tensor metadata.

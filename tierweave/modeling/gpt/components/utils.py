@@ -3,10 +3,6 @@
 Symbol index (private helpers, not registered components):
     _validate_liger_tensors   Local CUDA shape/layout/dtype checks for norm/ffn.
     _validate_process_group  Explicit group membership/order for attention/ffn.
-    _load_transformer_engine Lazy TE import and supported-version check.
-    _check_te_precision      Reject FP8/quantized initialization and calibration.
-    _check_te_tensor         Local hidden/parameter and DualChunkSwap shape checks.
-    _check_te_qkv            Projected QKV dtype/device and CP stream checks.
     _parameter_check_values  Current logical or certified physical weight views.
     bind_component_kernels  Call-scoped external component implementations.
     _prepared_linear        Ordinary Linear slots with an adapted projection.
@@ -27,7 +23,6 @@ from typing import Any, Callable, Iterator, Mapping
 from ....core.communication import GroupSpec
 from ....core.parameter_execution import get_parameter_checks
 from ....communication.backends.torch_distributed import describe_group_backend
-from ..config import GPTConfig
 
 
 _component_kernels: ContextVar[Mapping[int, Callable[..., Any]] | None] = ContextVar(
@@ -200,50 +195,3 @@ def _validate_process_group(group: GroupSpec, process_group: Any) -> Any:
         raise ValueError("Native process-group membership/order must match the declared GroupSpec")
     describe_group_backend(dist.get_backend(handle))
     return handle
-
-
-def _load_transformer_engine() -> tuple[Any, Any, str]:
-    from importlib.metadata import version
-
-    try:
-        installed = version("transformer-engine")
-        if installed.split(".")[:2] != ["2", "21"]:
-            raise ImportError(f"Expected Transformer Engine 2.21.x, found {installed}")
-        from transformer_engine.pytorch import DotProductAttention
-        from transformer_engine.pytorch.quantization import FP8GlobalStateManager
-    except (ImportError, OSError) as error:
-        raise ImportError(
-            "te_context_parallel requires a compatible transformer-engine[pytorch]>=2.21,<2.22 CUDA installation"
-        ) from error
-    return DotProductAttention, FP8GlobalStateManager, installed
-
-
-def _check_te_precision(manager: Any) -> None:
-    if (manager.is_fp8_enabled() or manager.is_fp8_calibration()
-            or manager.with_fp8_parameters()):
-        raise ValueError("te_context_parallel requires FP8/quantized model initialization and calibration disabled")
-
-
-def _check_te_tensor(hidden: Any, config: GPTConfig, module: Any) -> None:
-    import torch
-
-    local_types = (torch.Tensor, torch.nn.Parameter)
-    if type(hidden) not in local_types or any(type(value) not in local_types for value in _parameter_check_values(module)):
-        raise TypeError("te_context_parallel requires local tensors and parameters; implicit DTensor communication is unsupported")
-    if (hidden.ndim != 3 or hidden.shape[-1] != config.hidden_size
-            or min(hidden.shape[:2]) < 1 or hidden.shape[1] % 2
-            or not hidden.is_floating_point() or hidden.layout != torch.strided):
-        raise ValueError("te_context_parallel requires nonempty [batch, even_local_sequence, hidden_size] DualChunkSwap shards")
-
-
-def _check_te_qkv(qkv: Any, cp_stream: Any) -> None:
-    import torch
-
-    if qkv.device.type != "cuda" or torch.version.hip is not None:
-        raise ValueError("te_context_parallel requires NVIDIA CUDA tensors")
-    if qkv.dtype not in (torch.float16, torch.bfloat16):
-        raise ValueError("te_context_parallel requires FP16/BF16 QKV")
-    if torch.cuda.get_device_capability(qkv.device)[0] < 8:
-        raise ValueError("te_context_parallel requires a supported NVIDIA GPU supported by Transformer Engine")
-    if qkv.device.index != torch.cuda.current_device() or qkv.device != cp_stream.device:
-        raise ValueError("te_context_parallel input, current CUDA device and CP stream must use the same device")

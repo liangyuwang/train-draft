@@ -276,7 +276,10 @@ The bundled EP MoE, CP Attention and TP/SP Attention factories are exposed by
 [`components/ffn/moe.py`](../tierweave/modeling/gpt/components/ffn/moe.py) and
 [`components/attention/softmax.py`](../tierweave/modeling/gpt/components/attention/softmax.py).
 The functional directories `attention`, `ffn`, `norm`, `embedding` and `head`
-contain one file per mathematical family, including all its backend variants.
+contain one file per mathematical family, including its implementation factories.
+TE Attention and DeepGEMM grouped computation delegate native adaptation to
+[modeling backends](../tierweave/modeling/backends/README.md), keeping parameters,
+mathematical composition and registration in the component family.
 Dense MLP and MoE share the `ffn` directory while preserving `GPTComponents.mlp`
 and catalogue `kind="mlp"`. Configuration and block/model composition stay at
 the `gpt/` level. Existing `from tierweave.modeling.gpt.components import ...`

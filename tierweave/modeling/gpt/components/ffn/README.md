@@ -64,6 +64,16 @@ Caller-owned groups and external buffers remain explicit. Expert packs describe
 physical weight views while preserving logical optimizer parameters; planned
 training binds those views, while standalone paths may pack weights.
 
+`deep_ep_deepgemm` composes router/expert parameters and EP routing here. Its
+[DeepGEMM backend](../../../backends/deep_gemm.py) owns BF16 grouped computation,
+native alignment/contiguity and forward/input-gradient GEMMs with explicit FP32
+reference weight gradients. This component translates DeepEP receive metadata
+into the current padded row-to-expert layout. DeepEP dispatch/combine and their adjoints remain in
+[communication](../../../../communication/collectives/moe_routing.py), while its
+[training adapter](../../../../training/adapters/deep_ep.py) retains buffers and
+adapts completion. Moving native computation does not change registered modes,
+buffer ownership or the inference engine's admitted parallel implementations.
+
 Compute/communication fusion stays inside the complete MoE implementation.
 See [component backends](../../../../../docs/component_backends.md),
 [parameter layouts](../../../../../docs/parameter_layouts.md), and

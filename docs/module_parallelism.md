@@ -267,6 +267,14 @@ divisible by 8 up to 256. `cp_comm_type` selects `p2p` (default), `all_gather` o
 TE chooses an available compatible FlashAttention/cuDNN backend according to
 its own policy. The wrapper does not change process-global backend settings.
 
+The component retains QKV/output parameters, the `core_attention` child and CP
+layout declarations. Native preparation and calls live in the
+[modeling TE backend](../tierweave/modeling/backends/transformer_engine.py),
+including precision/device checks and stream ordering before output projection.
+The [training adapter](../tierweave/training/adapters/transformer_engine.py)
+continues to own invocation completion, retained resources and failure cleanup.
+TE's internal fused compute/communication is one complete operation.
+
 Inputs must follow TE's **DualChunkSwap** layout. For two ranks and global tokens
 `0..7`, rank 0 supplies `[0,1,6,7]` and rank 1 supplies `[2,3,4,5]`. Outputs have
 that same local order. Positions, targets and masks in the surrounding model

@@ -18,7 +18,7 @@ its opening implementation index. Components are selected through the slots in
 | [contracts.py](contracts.py) | Valid mode/input/compute/output precision combinations and logical communication-group requirements |
 | [precision_recipes.py](precision_recipes.py) | Shared precision declarations explicitly selected by factory registrations |
 | [parallel_linear.py](parallel_linear.py) | Native replicated-token TP reduction adjoints and official PyTorch TP projection hooks over local parameter storage |
-| [utils.py](utils.py) | Shared optional-library loading, tensor/group guards, floating/prequantized linear construction and scoped component-kernel bindings |
+| [utils.py](utils.py) | Shared tensor/group guards, floating/prequantized linear construction and scoped component-kernel bindings |
 | [__init__.py](__init__.py) | Component factory and registration exports |
 
 Each family file groups one configurable mathematical definition. Compare
@@ -72,8 +72,10 @@ supplies fused expert computation and combine. See the
 for alignment and dependency requirements. This does not add inference EP.
 
 Factories declare concrete parameter layouts, including ordinary direct
-parameters. Model-specific fused compute/communication remains together in its
-family implementation; shared native communication uses
+parameters. TE Attention and DeepGEMM grouped computation use native helpers in
+[modeling backends](../../backends/README.md), while their component parameters,
+mathematical composition and capability registrations stay in the family file.
+Fused compute/communication protocols remain complete; shared native communication uses
 [communication operations](../../../communication/README.md). Training lifecycle
 and completion binding belong to [adapters](../../../training/adapters/README.md).
 

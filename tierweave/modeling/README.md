@@ -16,7 +16,7 @@ The [GPT directory guide](gpt/README.md) covers model construction; the
 | Source | Responsibility |
 | --- | --- |
 | [Shared model-state contract](../core/model_state.py) | `KVCacheSpec` geometry and `AttentionState` computation protocol; concrete cache implementations stay outside modeling |
-| [backends](backends/README.md) | Prepared native computation implementations for low-precision projections and fused expert groups |
+| [backends](backends/README.md) | Native TE Attention, DeepGEMM grouped computation and prepared FlashInfer projection/expert kernels |
 | [gpt/config.py](gpt/config.py) | Architecture settings and component selections |
 | [gpt/composition.py](gpt/composition.py) | `GPTBuilder`, fresh factory construction, scoped overrides and explicit execution parts |
 | [gpt/model.py](gpt/model.py) | Default residual blocks, model composition and explicit execution boundaries |
@@ -24,7 +24,7 @@ The [GPT directory guide](gpt/README.md) covers model construction; the
 | [components/registry.py](gpt/components/registry.py) | Registration, selection, capability queries and explicit contract binding |
 | [components/contracts.py](gpt/components/contracts.py) | Correlated mode, precision and communication requirements |
 | [components/precision_recipes.py](gpt/components/precision_recipes.py) | Shared declarations selected explicitly by factories |
-| [components/utils.py](gpt/components/utils.py) | Shared backend loading and input/group validation helpers |
+| [components/utils.py](gpt/components/utils.py) | Shared tensor/group guards, prepared projections and scoped kernel bindings |
 | [components/parallel_linear.py](gpt/components/parallel_linear.py) | Official PyTorch TP projection hooks and temporary DTensor views of local weights |
 | [attention/softmax.py](gpt/components/attention/softmax.py) | Causal softmax attention, including local, CP and native/PyTorch DTensor TP/SP implementations |
 | [attention/gated_delta.py](gpt/components/attention/gated_delta.py) | Gated DeltaNet reference recurrence and optional FLA implementation |
@@ -101,12 +101,18 @@ common owning layer, following the development standards above.
 
 Reusable native computation belongs to [modeling backends](backends/README.md),
 including kernel imports, CUDA capability checks, quantization and operand-layout
-conversion. Their constructors consume an explicit device, not runtime services.
-The caller owns each prepared instance and its safe lifetime. Inference adapters
+conversion. They consume explicit computation inputs and bindings, not runtime
+services or GPT configuration. The caller owns each prepared resource and its
+safe lifetime. Inference adapters
 currently create the selected Linear/MoE instances, bind weight leases and model
 versions, account derived storage and release it after execution completes.
 Kernel mode declarations still determine whether training, prefill or decode
 is supported; source placement does not add backward capability.
+
+TE's native core and DeepGEMM's grouped GEMM/autograd adaptation live in those
+backends. Components retain parameter identity, mathematical composition and
+layout declarations. DeepEP routing remains a shared communication operation;
+training completion and failure cleanup stay in the corresponding adapters.
 
 Communicating components receive explicit existing groups and input layouts.
 Their [training adapters](../training/adapters/README.md) translate declarations

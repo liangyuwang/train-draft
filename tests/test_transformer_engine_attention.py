@@ -15,6 +15,7 @@ import unittest
 from unittest.mock import patch
 
 from tierweave.core import GroupSpec
+from tierweave.modeling.backends import transformer_engine as te_backend
 from tierweave.modeling.gpt import GPTConfig
 from tierweave.modeling.gpt.components.attention import softmax as attention
 
@@ -93,7 +94,7 @@ def _cpu_te_spy():
     try:
         with ExitStack() as stack:
             stack.enter_context(patch("importlib.metadata.version", return_value="2.21.0"))
-            stack.enter_context(patch.object(attention, "_check_te_qkv"))
+            stack.enter_context(patch.object(te_backend, "_check_qkv"))
             stack.enter_context(patch.object(torch.cuda, "current_stream", return_value=SimpleNamespace(
                 wait_stream=lambda value: joins.append(value))))
             yield SimpleNamespace(calls=calls, joins=joins, state=state, stream=stream)
@@ -113,9 +114,11 @@ class TransformerEngineImportTests(unittest.TestCase):
             import sys
             class ForbiddenImports:
                 def find_spec(self, fullname, path=None, target=None):
-                    if fullname.split('.')[0] in ('torch', 'transformer_engine'):
+                    if (fullname.split('.')[0] in ('torch', 'transformer_engine')
+                            or fullname.startswith(('tierweave.inference', 'tierweave.runtime', 'tierweave.training'))):
                         raise AssertionError('Eager dependency import: ' + fullname)
             sys.meta_path.insert(0, ForbiddenImports())
+            from tierweave.modeling.backends.transformer_engine import TransformerEngineCPBackend
             from tierweave.core import GroupSpec
             from tierweave.modeling.gpt import GPTConfig, GPTComponents
             from tierweave.modeling.gpt.components import resolve_components
@@ -238,10 +241,14 @@ class TransformerEngineWrapperTests(unittest.TestCase):
     def test_forward_failure_still_joins_the_declared_cp_stream(self):
         model = self.build()
         error = RuntimeError("TE kernel failed")
+        seen = []
+        hook = model.core_attention.register_forward_pre_hook(lambda child, args: seen.append(child))
+        self.addCleanup(hook.remove)
         with patch.object(model.core_attention, "forward", side_effect=error):
             with self.assertRaises(RuntimeError) as raised:
                 model(self.torch.randn(2, 4, 16))
         self.assertIs(raised.exception, error)
+        self.assertEqual(seen, [model.core_attention])
         self.assertEqual(self.spy.joins, [self.spy.stream])
 
 

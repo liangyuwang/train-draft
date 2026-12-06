@@ -17,7 +17,7 @@ Model factory through that same configuration and resolution path; see
 [construction scopes and precedence](gpt.md#compose-blocks-and-models).
 No additional component dispatcher or base class is required.
 Functional directories group the components; each mathematical family keeps its
-reference and optional backend implementations in one file:
+reference and optional implementation factories in one file:
 
 | Functional directory | Mathematical family and source | Implementations |
 | --- | --- | --- |
@@ -30,8 +30,11 @@ reference and optional backend implementations in one file:
 | `head/` | [linear projection](../tierweave/modeling/gpt/components/head/linear.py) | Reference and FlashInfer FP8/NVFP4 vocabulary projections |
 
 `GPTComponents.mlp` and catalogue `kind="mlp"` remain the selection interface for
-both dense FFN and MoE. Backend loading and validation helpers stay in
-`components/utils.py`; training completion adapters remain in `training/adapters`.
+both dense FFN and MoE. Shared component guards and prepared-projection helpers
+stay in `components/utils.py`. Native FlashInfer computation, TE Attention and
+DeepGEMM grouped-GEMM integration live in
+[modeling backends](../tierweave/modeling/backends/README.md); training completion
+adapters remain in `training/adapters`.
 Future mathematical families can add files within the appropriate functional
 directory. Head counts, activation choices and backend names do not create
 further directory levels.
@@ -627,8 +630,15 @@ complete Muon matrix units. ScatterMoE supports the same layout mechanism for
 its GELU expert weights and optional biases.
 Casting/gate placement and reduction orders differ across implementations.
 
-The DeepEP wrapper implements the dispatch/combine adjoints explicitly; raw
-DeepGEMM out-parameter GEMMs do not provide autograd. It does not use FP8/FP4
+DeepEP's [shared routing implementation](../tierweave/communication/collectives/moe_routing.py)
+provides the dispatch/combine adjoints. The
+[DeepGEMM backend](../tierweave/modeling/backends/deep_gemm.py) supplies grouped
+forward/input-gradient GEMMs, native alignment/contiguity and the explicit FP32 reference
+weight-gradient formula; raw DeepGEMM out-parameter GEMMs do not provide autograd.
+The component retains router/expert parameters and dispatch/compute/combine
+composition, including conversion of DeepEP receive metadata into the per-call
+row-to-expert layout; its training adapter retains buffer lifetime and completion.
+This path does not use FP8/FP4
 or claim a quantized recipe is numerically interchangeable with BF16. FlashComm
 does not provide autograd for `EPOverlapKernels`; the wrapper's native backward
 is deliberate and has extra compute/communication cost. It is not the older
@@ -768,6 +778,15 @@ retains upstream dispatch metadata and an empty `core_attention._extra_state`
 checkpoint entry. QKV/projection parameter compatibility does not imply identical
 full `state_dict` keys. ParameterStore still owns only the complete parameters;
 the wrapper neither caches weights nor introduces KV state.
+
+The [native TE backend](../tierweave/modeling/backends/transformer_engine.py)
+owns optional loading, native core construction, precision/device checks and
+the complete TE call with auxiliary-stream ordering. The component retains the
+`core_attention` child, QKV/output parameters, model shape checks and CP layout
+declarations. Training invocation/recompute, resource retention and completion
+remain in the [TE adapter](../tierweave/training/adapters/transformer_engine.py).
+The source separation leaves the registered capability and fused CP protocol
+unchanged.
 
 All external backends reject unsupported local/distributed tensor inputs instead
 of invoking implicit DTensor communication. They use the ordinary functional

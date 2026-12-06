@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 import importlib.util
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 from types import ModuleType, SimpleNamespace
@@ -13,6 +14,7 @@ import unittest
 from unittest.mock import patch
 
 from tierweave.core.communication import GroupSpec
+from tierweave.modeling.backends.deep_gemm import DeepGEMMGroupedLinear
 from tierweave.modeling.gpt import GPTConfig
 from tierweave.modeling.gpt.components.ffn import moe
 
@@ -125,7 +127,7 @@ def _substitutes(buffer, distributed=False):
             rows = layout == expert
             out[rows] = a[rows] @ b[expert].T
 
-    def cpu_validate(x, parameters, device, width):
+    def cpu_validate(x, parameters, width):
         if not isinstance(x, torch.Tensor) or x.ndim not in (2, 3) or x.shape[-1] != width:
             raise ValueError('invalid CPU substitute input')
         if any(p.device != x.device or p.dtype != x.dtype for p in parameters):
@@ -134,7 +136,7 @@ def _substitutes(buffer, distributed=False):
     dg.m_grouped_bf16_gemm_nt_contiguous = gemm
     with patch.dict(sys.modules, {'deep_ep': ep, 'deep_gemm': dg}), \
             patch.object(moe, '_validate_process_group', side_effect=lambda group, handle: handle), \
-            patch.object(moe, '_validate_deep_ep_tensors', side_effect=cpu_validate), \
+            patch.object(DeepGEMMGroupedLinear, 'validate_inputs', side_effect=cpu_validate), \
             patch.object(moe, 'bind_communication', side_effect=cpu_collectives), \
             patch('tierweave.communication.collectives.moe_routing.bind_deep_ep', side_effect=cpu_deep_ep), \
             patch('torch.distributed.get_backend', return_value='nccl'), \
@@ -218,6 +220,24 @@ def _two_rank_worker(rank, init_file):
             assert buffer.calls == ['dispatch', 'combine', 'dispatch', 'combine']
     finally:
         dist.destroy_process_group()
+
+
+class DeepGEMMImportTests(unittest.TestCase):
+    def test_backend_import_is_inert_and_independent_of_engine_packages(self):
+        script = """
+import sys
+class Guard:
+    def find_spec(self, fullname, path=None, target=None):
+        if (fullname.split('.')[0] in ('torch', 'deep_gemm', 'deep_ep', 'triton')
+                or fullname.startswith(('tierweave.inference', 'tierweave.runtime', 'tierweave.training'))):
+            raise AssertionError(fullname)
+sys.meta_path.insert(0, Guard())
+from tierweave.modeling.backends.deep_gemm import DeepGEMMGroupedLinear
+assert not any(name.startswith(('tierweave.inference', 'tierweave.runtime', 'tierweave.training')) for name in sys.modules)
+"""
+        result = subprocess.run([sys.executable, '-B', '-c', script], capture_output=True,
+                                text=True, cwd=Path(__file__).resolve().parents[1], timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 @unittest.skipUnless(importlib.util.find_spec('torch'), 'PyTorch is not installed')
@@ -338,14 +358,25 @@ class DeepEPMoETests(unittest.TestCase):
 
     def test_cpu_and_invalid_configuration_are_rejected(self):
         import torch
+        with _substitutes(_Buffer()):
+            backend = DeepGEMMGroupedLinear(device='cuda')
         with self.assertRaisesRegex(ValueError, 'BF16'):
-            moe._validate_deep_ep_tensors(torch.randn(1, 128), (), torch.device('cuda', 0), 128)
+            backend.validate_inputs(torch.randn(1, 128), (), 128)
         for config, kwargs in ((replace(_config(), bias=True), {}),
                                (_config(), {'top_k': True}), (_config(), {'max_tokens_per_rank': 0})):
             arguments = dict(buffer=None, num_experts=4, max_tokens_per_rank=8)
             arguments.update(kwargs)
             with self.assertRaises(ValueError):
                 moe.build_deep_ep_deepgemm_moe(config, GroupSpec('ep', 'ep', (0,)), None, **arguments)
+
+    def test_backend_preparation_rejects_unsupported_device_and_alignment(self):
+        with _substitutes(_Buffer()) as (calls, dg):
+            with self.assertRaisesRegex(ValueError, 'CUDA'):
+                DeepGEMMGroupedLinear(device='cpu')
+            dg.get_mk_alignment_for_contiguous_layout = lambda: 0
+            with self.assertRaisesRegex(ValueError, 'alignment'):
+                DeepGEMMGroupedLinear(device='cuda')
+            self.assertEqual(calls, [])
 
     def test_bad_router_device_does_not_move_control_metadata(self):
         import torch

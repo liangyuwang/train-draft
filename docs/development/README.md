@@ -80,6 +80,16 @@ derived storage and release resources only after completion. A kernel's
 prefill/decode mode declaration does not by itself make its implementation
 inference-owned or imply training backward support.
 
+Apply the same boundary to TE Attention and DeepGEMM grouped computation.
+Components retain logical parameters, mathematical composition, layout and
+capability declarations. Native helpers own library loading, device/precision
+guards, operand conversion and mathematical forward/backward. TE's fused CP
+call remains complete; DeepEP dispatch/combine remain in `communication`.
+Training adapters own invocation/recompute, resource retention and completion,
+including failure cleanup. Helpers need only their concrete computation inputs;
+they do not need GPT configuration, a universal backend base class or the
+FlashInfer weight-cache lifecycle when no derived weight cache exists.
+
 Keep cache-specific adaptation in inference: the paged FlashInfer attention
 backend translates page tables, lengths and phase into native plans and bounded
 workspace. Modeling consumes its explicit computation-state interface. Existing

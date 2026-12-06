@@ -43,7 +43,8 @@ Implementation index (slot: attention; names are registry selections):
 
 Helpers: _attention shares SDPA/eager construction; _check_flash_attention_input
 and _check_flash_attention_tensor guard FA inputs; _check_flash_attention4_tensor
-adds FA4 checks. Shared TE/group helpers live in ../utils.py. Training communication
+adds FA4 checks. Group helpers live in ../utils.py; native TE preparation and
+execution live in modeling/backends/transformer_engine.py. Training communication
 binding lives in training/adapters/parallel.py and transformer_engine.py.
 
 TP shards QKV/projection weights and declares their global coordinates; other
@@ -62,6 +63,7 @@ from functools import partial
 from typing import Any, Callable, Mapping
 
 from ...config import GPTConfig
+from ....backends.transformer_engine import TransformerEngineCPBackend
 from .....core.model_state import AttentionState, KVCacheSpec
 from .....core.parameter_layout import declare_parameter_layout
 from .....core.module_effects import declare_forward_rng
@@ -73,7 +75,7 @@ from ..contracts import ComponentCommunication
 from ..precision_recipes import _channel, _matching_contracts
 from ..registry import register_component
 from ..utils import (
-    _check_te_precision, _check_te_qkv, _check_te_tensor, _load_transformer_engine, _validate_process_group,
+    _validate_process_group,
     _parameter_check_values, _prepared_linear, _quantized_contracts, _quantized_linear,
 )
 
@@ -987,6 +989,18 @@ def flash_attention4(config: GPTConfig) -> Any:
     return declare_parameter_layout(FlashAttention4(), "attention.qkv_projection.direct.v1")
 
 
+def _check_te_tensor(hidden: Any, config: GPTConfig, module: Any) -> None:
+    import torch
+
+    local_types = (torch.Tensor, torch.nn.Parameter)
+    if type(hidden) not in local_types or any(type(value) not in local_types for value in _parameter_check_values(module)):
+        raise TypeError("te_context_parallel requires local tensors and parameters; implicit DTensor communication is unsupported")
+    if (hidden.ndim != 3 or hidden.shape[-1] != config.hidden_size
+            or min(hidden.shape[:2]) < 1 or hidden.shape[1] % 2
+            or not hidden.is_floating_point() or hidden.layout != torch.strided):
+        raise ValueError("te_context_parallel requires nonempty [batch, even_local_sequence, hidden_size] DualChunkSwap shards")
+
+
 @register_component(
     "attention", "te_context_parallel", modes=("training",), backend="transformer_engine",
     contracts=_matching_contracts(
@@ -1041,35 +1055,24 @@ def build_transformer_engine_attention(
         raise ValueError("te_context_parallel requires at least two ranks; a2a requires heads divisible by CP size")
     process_group = _validate_process_group(group, process_group)
 
-    import torch
-    import torch.distributed as dist
     from torch import nn
 
-    if dist.get_backend(process_group) != "nccl":
-        raise ValueError("te_context_parallel requires an NCCL process group")
-    DotProductAttention, FP8GlobalStateManager, installed = _load_transformer_engine()
-    _check_te_precision(FP8GlobalStateManager)
-    stream = torch.cuda.Stream() if cp_stream is None else cp_stream
+    backend = TransformerEngineCPBackend(
+        process_group, group.ranks, cp_comm_type=cp_comm_type, cp_stream=cp_stream,
+    )
 
     class TransformerEngineAttention(nn.Module):
         def __init__(self):
             super().__init__()
             self.qkv = nn.Linear(config.hidden_size, 3 * config.hidden_size, bias=config.bias)
             self.projection = nn.Linear(config.hidden_size, config.hidden_size, bias=config.bias)
-            self.core_attention = DotProductAttention(
-                num_attention_heads=config.num_heads, kv_channels=head_size,
-                attention_dropout=0.0, qkv_format="bshd", attn_mask_type="causal",
-                tp_size=1, sequence_parallel=False, cp_group=process_group,
-                cp_global_ranks=list(group.ranks), cp_stream=stream, cp_comm_type=cp_comm_type,
-            )
-            if list(self.core_attention.parameters()) or list(self.core_attention.buffers()):
-                raise ValueError("TE CP core must have no parameters or registered buffers in this precision mode")
+            self.core_attention = backend.build_attention(num_heads=config.num_heads, head_size=head_size)
             self.parallel_group = group
             self.parallel_process_group = process_group
-            self.parallel_stream = stream
+            self.parallel_stream = backend.stream
             self.parallel_adapter = "transformer_engine"
             self.parallel_signature = (
-                f"te_cp_attention.v1;te={installed};hidden={config.hidden_size};heads={config.num_heads};"
+                f"te_cp_attention.v1;te={backend.version};hidden={config.hidden_size};heads={config.num_heads};"
                 f"bias={config.bias};dropout=0;layout=dual-chunk-swap-bshd;comm={cp_comm_type};"
                 "backend=te-policy;precision=fp16-bf16;parameters=replicated;"
                 "parameter-gradients=local-contributions;completion=te-adapter.v1"
@@ -1077,19 +1080,11 @@ def build_transformer_engine_attention(
 
         def forward(self, hidden):
             _validate_process_group(group, process_group)
-            _check_te_precision(FP8GlobalStateManager)
+            backend.check_precision()
             _check_te_tensor(hidden, config, self)
             batch, length, width = hidden.shape
             qkv = self.qkv(hidden).reshape(batch, length, 3, config.num_heads, head_size)
-            _check_te_qkv(qkv, stream)
-            q, k, v = (value.contiguous() for value in qkv.unbind(2))
-            # TE's supported forward/backward paths join their internal work.
-            # Order the projection explicitly after the known auxiliary stream;
-            # the training adapter additionally owns failure cleanup/completion.
-            try:
-                attended = self.core_attention(q, k, v, attn_mask_type="causal")
-            finally:
-                torch.cuda.current_stream(qkv.device).wait_stream(stream)
+            attended = backend.run(self.core_attention, qkv)
             return self.projection(attended.reshape(batch, length, width))
 
     return declare_parameter_layout(TransformerEngineAttention(), "attention.qkv_projection.direct.v1")

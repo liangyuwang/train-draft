@@ -66,6 +66,15 @@ FA2/FA4, CP and TE wrappers still have no historical cache argument. Gated
 DeltaNet uses its own recurrence, gates and per-head normalization; the reference
 and FLA paths start each call at zero state and do not yet expose persistent state.
 
+TE CP keeps its QKV/output parameters, `core_attention` child and DualChunkSwap
+layout declaration in the component. The
+[native TE backend](../../../backends/transformer_engine.py) owns optional loading,
+native core construction, CUDA/precision checks and the complete call with
+auxiliary-stream ordering. Its
+[training adapter](../../../../training/adapters/transformer_engine.py) owns
+invocation completion and failure cleanup. Selection and supported modes are
+unchanged; TE's internal fused CP protocol remains intact.
+
 See [module parallelism](../../../../../docs/module_parallelism.md) for layout
 and group ownership, [component backends](../../../../../docs/component_backends.md)
 for implementation requirements, and [fused operations](../../../../../docs/fused_operations.md)

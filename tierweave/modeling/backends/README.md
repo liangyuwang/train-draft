@@ -1,18 +1,21 @@
-# Prepared computation backends
+# Native computation backends
 
 These files adapt external kernels for model computation. They own native
 device checks, quantization and physical operand layouts, without depending on
 requests, KV pages, an inference engine or runtime device-operation objects.
-Constructors take an explicit device; optional libraries load only when a
-selected backend is constructed.
+Calls receive explicit tensor, dimension, device and communication bindings as
+needed; optional libraries load only when the selected implementation is prepared.
+These implementations do not depend on GPT configuration or own execution policy.
 
 | Source | Responsibility |
 | --- | --- |
 | [flashinfer_linear.py](flashinfer_linear.py) | `FlashInferLinearBackend`: FP8/NVFP4 projections, encoded tensor/scale layouts and prepared weight copies |
 | [flashinfer_moe.py](flashinfer_moe.py) | `FlashInferMoEBackend`: complete routed SwiGLU expert groups, native weight preparation and fused expert/combine calls |
+| [transformer_engine.py](transformer_engine.py) | `TransformerEngineCPBackend`: TE CP core construction, precision/device guards and complete Attention calls with auxiliary-stream ordering |
+| [deep_gemm.py](deep_gemm.py) | `DeepGEMMGroupedLinear`: BF16 grouped GEMMs, native alignment/contiguity and mathematical backward with FP32 reference weight gradients |
 | [__init__.py](__init__.py) | Inert backend package entry |
 
-Code ownership and instance ownership are separate. The
+Code ownership and instance ownership are separate. For FlashInfer, the
 [inference GPT adapter](../../inference/adapters/gpt.py) currently constructs
 these backends, shares compatible instances, binds the current weight lease and
 model version, counts `nbytes` and calls `close()` after runtime completion.
@@ -33,6 +36,27 @@ backend because complete expert groups have different packed weight/scale
 layouts and preparation. Neither backend schedules requests or implements EP.
 Their existing prefill/decode and precision declarations remain unchanged;
 placing their source in modeling does not add training backward support.
+
+The [TE Attention component](../gpt/components/attention/softmax.py) keeps QKV and
+output parameters, the `core_attention` child, model composition and declared CP
+layout. Its backend prepares and calls the native TE core without splitting TE's
+internal compute/communication protocol. The
+[training adapter](../../training/adapters/transformer_engine.py) still owns
+invocation completion, retained resources and failure cleanup.
+
+The [DeepEP/DeepGEMM MoE component](../gpt/components/ffn/moe.py) keeps routing,
+expert parameters and dispatch/compute/combine composition. DeepGEMM's grouped
+forward and input-gradient GEMMs and explicit per-expert FP32 weight-gradient
+formula live here. The component interprets DeepEP's receive metadata and passes
+the current padded row-to-expert layout explicitly; the backend does not retain
+it. DeepEP's dispatch/combine adjoints remain in
+[communication](../../communication/collectives/moe_routing.py); buffer retention
+and training completion remain in its
+[training adapter](../../training/adapters/deep_ep.py). Native mathematical
+autograd is model computation; retain/recompute scheduling is training policy.
+These helpers do not require FlashInfer's weight-cache lifecycle or a common
+backend base class. Their existing component modes and precision limits remain
+authoritative; this separation does not add cached inference support.
 
 Paged Attention differs: the
 [inference FlashInfer backend](../../inference/backends/flashinfer.py) translates

@@ -754,27 +754,23 @@ def build_deep_ep_deepgemm_moe(
     from torch import nn
     import torch.distributed as dist
     from torch.nn import functional as F
-    from torch.autograd.function import once_differentiable
     from .dense import swiglu_mlp
+    from ....backends.deep_gemm import DeepGEMMGroupedLinear
 
     process_group = _validate_process_group(group, process_group)
     if dist.get_backend(process_group) != "nccl":
         raise ValueError("deep_ep_deepgemm requires NCCL")
     try:
         import deep_ep
-        import deep_gemm
     except ImportError as error:
-        raise ImportError("Install the reviewed external DeepEP V2.6 and DeepGEMM BF16 builds; "
+        raise ImportError("Install the reviewed external DeepEP V2.6 build; "
                           "see docs/component_backends.md") from error
     if not hasattr(deep_ep, "EPBuffer") or not isinstance(buffer, deep_ep.EPBuffer):
         raise TypeError("buffer must be a caller-owned DeepEP V2.6 EPBuffer")
     if buffer.group is not process_group or getattr(buffer, "runtime", None) is None:
         raise ValueError("EPBuffer must be live and bound to the supplied process group")
-    if not callable(getattr(deep_gemm, "m_grouped_bf16_gemm_nt_contiguous", None)):
-        raise ImportError("DeepGEMM must provide m_grouped_bf16_gemm_nt_contiguous")
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] not in (9, 10):
-        raise ValueError("deep_ep_deepgemm requires a supported CUDA-capable NVIDIA GPU")
-    device = torch.device("cuda", torch.cuda.current_device())
+    grouped_linear = DeepGEMMGroupedLinear(device="cuda")
+    device, alignment = grouped_linear.device, grouped_linear.alignment
     minimum = buffer.get_buffer_size_hint(
         process_group, max_tokens_per_rank, config.hidden_size, num_topk=top_k,
         use_fp8_dispatch=False, allow_hybrid_mode=buffer.allow_hybrid_mode,
@@ -782,9 +778,6 @@ def build_deep_ep_deepgemm_moe(
     )
     if buffer.num_bytes < minimum:
         raise ValueError("EPBuffer capacity is smaller than the configured BF16 routing requirement")
-    alignment = deep_gemm.get_mk_alignment_for_contiguous_layout()
-    if type(alignment) is not int or alignment < 1:
-        raise ValueError("DeepGEMM returned an invalid expert alignment")
     local_count = num_experts // group.size
     first_expert = dist.get_rank(process_group) * local_count
     runtime = buffer.runtime
@@ -794,33 +787,6 @@ def build_deep_ep_deepgemm_moe(
         max_tokens_per_rank=max_tokens_per_rank, expert_alignment=alignment,
         implementations=routing_implementations)
     communication = bind_communication(process_group, group_spec=group, operations=("all_gather",))
-
-    class GroupedLinear(torch.autograd.Function):
-        @staticmethod
-        def forward(ctx, x, weight, layout):
-            ctx.save_for_backward(x, weight, layout)
-            output = x.new_zeros((x.shape[0], weight.shape[1]))
-            deep_gemm.m_grouped_bf16_gemm_nt_contiguous(
-                x.contiguous(), weight.contiguous(), output, layout, ensure_zero_padding=True,
-            )
-            return output
-
-        @staticmethod
-        @once_differentiable
-        def backward(ctx, dy):
-            x, weight, layout = ctx.saved_tensors
-            dx = x.new_zeros(x.shape)
-            deep_gemm.m_grouped_bf16_gemm_nt_contiguous(
-                dy.contiguous(), weight.transpose(1, 2).contiguous(), dx, layout,
-                ensure_zero_padding=True,
-            )
-            # Per-expert FP32 accumulation is an explicit reference wgrad path.
-            # Even unused experts return an ordinary complete zero gradient.
-            dw = torch.stack([
-                (dy[layout == index].float().T @ x[layout == index].float()).to(weight.dtype)
-                for index in range(local_count)
-            ])
-            return dx, dw, None
 
     class DeepEPDeepGEMMMoE(nn.Module):
         def __init__(self):
@@ -853,11 +819,10 @@ def build_deep_ep_deepgemm_moe(
             if (self.parallel_buffer is not buffer or buffer.runtime is not runtime
                     or buffer.group is not process_group):
                 raise RuntimeError("DeepEP buffer binding changed or was destroyed")
-            if deep_gemm.get_mk_alignment_for_contiguous_layout() != alignment:
-                raise RuntimeError("DeepGEMM global alignment changed after component construction")
+            grouped_linear.check_alignment()
             valid = True
             try:
-                _validate_deep_ep_tensors(hidden, _parameter_check_values(self), device, config.hidden_size)
+                grouped_linear.validate_inputs(hidden, _parameter_check_values(self), config.hidden_size)
                 valid = hidden.numel() // config.hidden_size <= max_tokens_per_rank
             except (TypeError, ValueError):
                 valid = False
@@ -887,31 +852,14 @@ def build_deep_ep_deepgemm_moe(
             down = get_parameter_view(self, "down.weight")
             if down is None:
                 down = torch.stack([e.down.weight for e in self.experts.values()])
-            projected = GroupedLinear.apply(received, gate_up, layout)
+            projected = grouped_linear(received, gate_up, layout)
             gate, up = projected.chunk(2, dim=-1)
             activated = F.silu(gate) * up
-            computed = GroupedLinear.apply(activated, down, layout)
+            computed = grouped_linear(activated, down, layout)
             return routing.combine((computed * weights[:, None]).contiguous(), handle).reshape(hidden.shape)
 
     module = DeepEPDeepGEMMMoE()
     return declare_parameter_layout(module, "moe.swiglu_expert_major.v1", packs=module.parameter_layouts())
-
-
-def _validate_deep_ep_tensors(hidden: Any, parameters: Any, device: Any, width: int) -> None:
-    """Validate the supported local tensor/precision recipe before EP launches."""
-    import torch
-    from torch import nn
-
-    if (type(hidden) is not torch.Tensor or hidden.layout != torch.strided
-            or hidden.ndim not in (2, 3) or hidden.shape[-1] != width):
-        raise ValueError("deep_ep_deepgemm requires plain strided [tokens, hidden] or [B,S,H]")
-    if (hidden.device != device or hidden.dtype != torch.bfloat16
-            or torch.cuda.current_device() != device.index or torch.is_autocast_enabled()
-            or torch.compiler.is_compiling()):
-        raise ValueError("deep_ep_deepgemm needs BF16 on its current CUDA device, without autocast/torch.compile")
-    if any(type(p) not in (torch.Tensor, nn.Parameter) or p.device != hidden.device
-           or p.dtype != hidden.dtype or p.layout != torch.strided for p in parameters):
-        raise ValueError("deep_ep_deepgemm parameters must be plain matching BF16 CUDA tensors")
 
 
 def _flash_comm_reference_replay(

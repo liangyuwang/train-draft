@@ -1,5 +1,41 @@
 # Validation boundaries
 
+## TE and DeepGEMM computation backends (2026-12-06)
+
+The complete suite ran **1,948 tests with 29 skips and no failures** in
+94.153 seconds on Python 3.11.10/PyTorch 2.5.1, macOS ARM64 CPU. Existing
+training, checkpoint, cached inference and distributed serving regressions passed.
+Local Gloo/OpenMP tests required execution outside the restricted IPC sandbox;
+no dependencies were installed.
+
+Native TE preparation, precision/device checks, core construction and complete
+CP calls now live in `modeling/backends/transformer_engine.py`. Tests preserve
+projection initialization/RNG, the `core_attention` child and its extra state,
+hooks, exception stream joins, two-rank DualChunkSwap output/gradient math,
+meta parameter rebinding and both retain/recompute policies.
+
+`modeling/backends/deep_gemm.py` owns native loading, CUDA/alignment guards and
+grouped linear autograd. Existing tests cover padding, unused experts, empty
+tokens, an empty origin in two-rank backward, fresh parameter injection,
+retain/recompute and collective input rejection before dispatch. Added checks
+cover unsupported device/alignment preparation and cold-import independence.
+TE's cold-import test also rejects training, inference and runtime dependencies.
+
+Source comparison confirmed unchanged component registration declarations and
+DeepGEMM forward/backward formulas, apart from deriving the expert count from
+the explicit weight tensor instead of the component closure. Native setup now
+checks DeepGEMM alignment before EP buffer capacity; when both are invalid,
+the reported validation error can differ. Successful computation and warm-call
+collective admission order are unchanged. Shared communication and training
+completion implementations were not modified; removed private helpers have
+no compatibility aliases.
+
+Static validation checked 448 Python files and 210 project modules; 954 relative
+Markdown file links, 110 anchors and `git diff --check` passed. Native TE,
+DeepEP/DeepGEMM CUDA/NCCL execution and performance remain unmeasured on this
+CPU-only host. This extraction adds no new precision, inference-cache or
+parallel capability.
+
 ## Modeling-owned prepared computation backends (2026-12-06)
 
 The complete suite ran **1,946 tests with 29 skips and no failures** in

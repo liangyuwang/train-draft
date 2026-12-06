@@ -69,13 +69,15 @@ tierweave/
     backends/
       flashinfer_linear.py FP8/NVFP4 projection kernels, quantization and native operand layouts
       flashinfer_moe.py    Fused expert-group kernels and quantized weight layouts
+      transformer_engine.py Native TE CP Attention preparation, checks and calls
+      deep_gemm.py        BF16 grouped GEMMs, alignment guards and mathematical backward
     gpt/                   GPT config, component/block/model factories and reference math
       components/
         __init__.py        Unified component exports; no optional library imports
         registry.py        Factory registration, scoped selection and inert capability queries
         contracts.py       Correlated mode/precision recipes and logical communication groups
         precision_recipes.py Shared declarations explicitly selected by component factories
-        utils.py           Lazy optional-backend loading and validation helpers
+        utils.py           Tensor/group guards, prepared projections and kernel bindings
         attention/
           softmax.py       Softmax attention: SDPA, eager, FlashAttention and CP
           gated_delta.py   Gated DeltaNet reference recurrence and optional FLA kernel
@@ -173,10 +175,16 @@ builds and certifies its task graph without owning live requests or resources.
 independent replicas. Shared generation records and handles live in
 `serving.generation`, so routing and connection transport do not import the
 concrete scheduler. Inference backends adapt native transport and paged cache
-execution. Reusable native Linear/MoE computation belongs to `modeling/backends`;
-inference adapters own the selected instances, weight-version binding, byte
-accounting and completion-safe release. Modeling backends accept an explicit
-device and tensors, without runtime services or inference state. See the
+execution. Reusable native computation belongs to `modeling/backends`.
+For FlashInfer Linear/MoE, inference adapters own the selected instances,
+weight-version binding, byte accounting and completion-safe release. These
+backends accept an explicit device and tensors, without runtime services or
+inference state. TE Attention
+and DeepGEMM grouped computation use native helpers in the same backend package;
+their component factories retain parameters, mathematical composition and
+capability declarations. DeepEP routing remains in `communication`, and
+training adapters retain completion and failure cleanup. These helpers need no
+shared backend base class or inference weight-cache lifecycle. See the
 [inference source map](../tierweave/inference/README.md) and
 [modeling backend guide](../tierweave/modeling/backends/README.md).
 
