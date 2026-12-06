@@ -1,5 +1,77 @@
 # Validation boundaries
 
+## TP serving and DP replica routing (2026-12-06)
+
+The final complete suite ran **1,946 tests with 29 skips and no failures** in
+93.043 seconds on Python 3.11.10/PyTorch 2.5.1, macOS ARM64 CPU. Existing
+training, TP/SP/EP gradients, optimizer and checkpoint regressions passed.
+Static validation checked 438 Python files and 200 project modules; 886 relative
+Markdown file links, 110 anchors and `git diff --check` passed. Public inference
+imports remain usable without importing Torch.
+
+[Real distributed serving tests](../tests/test_inference_tp_serving.py) run a
+two-rank TP replica and two independent TP replicas across four Gloo processes.
+The parent routes requests through actual standard-library Pipe connections.
+Streaming, seeded sampling, chunked prefill, decode and tool-result continuation
+match a complete dense reference. Two retained sessions choose different
+replicas and keep their original owners across turns. Cancellation waits for
+actual worker retirement before returning routing capacity.
+
+A three-second tool wait exceeds the test TP group's two-second native timeout;
+the next turn succeeds because idle followers wait on the CPU Store. Collective
+setup rejects a leader-only invalid serving policy, and a scheduling-thread
+startup failure stops followers without closing a borrowed engine. Subsequent
+serving reuses prepared command storage, and direct collective engine calls
+still work after borrowed-service shutdown. Owned shutdown closes all engines
+and caches before caller-owned groups are retired.
+
+Transport and endpoint tests cover bounded command storage, input rejection,
+group lifecycle, injected transport failure, remote admission errors, stream
+cancellation races, lost connections, cleanup failures and forwarding-thread
+startup failure. Routing tests cover capacity, session affinity, concurrent
+admission/close, nonblocking retirement bookkeeping, weak completed-handle
+references and reporting a failed retirement even after its handle has left
+the routing table. Healthy replicas can continue accepting work independently.
+
+These results establish CPU/Gloo correctness. CUDA/NCCL execution, NVIDIA GPU decode
+overhead and distributed serving throughput remain unmeasured. Sampling and
+logits downloads remain on CPU, command and engine control votes remain present,
+and the implementation provides no communicator recovery or replica migration.
+Cached SP/CP, PP, distributed inference EP and train/inference coordination are
+outside this stage.
+
+## Tensor-parallel cached inference (2026-12-05)
+
+The complete suite ran **1,902 tests with 29 skips and no failures** in
+90.082 seconds on Python 3.11.10/PyTorch 2.5.1, macOS ARM64 CPU. Existing
+training, TP/SP/EP gradients, checkpointing and single-rank serving regressions
+passed. Static validation checked 432 Python files and 198 project modules;
+`git diff --check` passed.
+
+Real two-process Gloo checks compare native and official PyTorch DTensor TP
+attention, TP GELU/SwiGLU FFNs and complete cached GPT execution against dense
+references. They cover explicit local checkpoint tensors, local KV head storage,
+chunked prefill, token decode, unequal history lengths, multi-sequence batches,
+tool-result continuation and page reuse. Component tests also compare parameter
+and input gradients and functional weight injection. Warm calls reject model
+and layout mutations without rediscovering the model or native group membership.
+
+Collective admission tests reject divergent tokens, phases, sequence identities,
+history lengths, configuration and close/call order. Rank-local reservation,
+adapter and weight-reader failures roll back before successful retries. Backend
+tests cover bounded control storage, group lifetime and transport failure.
+Four native-event substitutes verify that an observed action error cannot hide
+a later drain failure or prematurely release retained resources.
+
+The opt-in two-GPU NCCL test was skipped because this environment has no CUDA.
+No NVIDIA GPU throughput, native NCCL overlap or distributed-serving performance was
+measured. The admitted layout is replicated current tokens and complete context,
+with TP-sharded attention heads and dense FFN intermediates. Cached SP/CP,
+distributed request scheduling and full-checkpoint resharding remain outside
+this implementation. Per-component dynamic shape collectives and per-call
+control votes are still present; these results establish correctness, not a
+low-overhead decode path.
+
 ## Physical quantized weights and independent inference precision (2026-12-05)
 
 The complete suite ran **1,884 tests with 28 skips and no failures** in

@@ -10,6 +10,7 @@ from threading import Lock
 from typing import Any, Mapping, Sequence
 
 from ..core.graph import Lane, Task, TaskGraph
+from ..core.fused import FusedOpContract, SchedulingPolicy
 from ..runtime.backends.device import prepare_device_operations
 from ..runtime.backends.torch import TorchBackend
 from ..runtime.executor import Executor
@@ -20,7 +21,10 @@ from .weights import load_weights
 
 
 class InferenceEngine:
-    """Serial cached execution; use InferenceServing for concurrent clients.
+    """Serial cached execution for a local model or a collective TP model.
+
+    Single-rank clients may share an InferenceServing instance. With a parallel
+    adapter, every group rank supplies identical calls in the same order.
 
     The adapter defines model limits, state requirements and weight injection.
     A supplied WeightStore is borrowed at one fixed version, with resident or
@@ -33,20 +37,9 @@ class InferenceEngine:
                  num_pages: int = 256, page_size: int = 16, max_batch_size: int = 16,
                  weights: WeightStore | None = None, weight_values: Mapping[str, Any] | None = None,
                  model_version: int = 0) -> None:
-        if weights is not None and weight_values is not None:
-            raise ValueError("weights and weight_values are mutually exclusive")
-        if weight_values is not None and not isinstance(weight_values, Mapping):
-            raise TypeError("weight_values must be a canonical parameter mapping")
-        if type(max_batch_size) is not int or max_batch_size < 1:
-            raise ValueError("max_batch_size must be a positive integer")
-        if type(model_version) is not int or model_version < 0:
-            raise ValueError("model_version must be a nonnegative integer")
-        if weights is None and model_version != 0:
-            raise ValueError("A newly initialized WeightStore starts at model_version=0")
         operations = prepare_device_operations(device)
-        if weights is not None and weights.device != operations.device:
-            raise ValueError("WeightStore and inference execution devices must match")
         self.adapter, self.limits = adapter, adapter.limits
+        self.parallel = adapter.parallel
         # Device interpretation is prepared once by the runtime backend.
         self.device = operations.device
         self._owns_weights = weights is None
@@ -60,37 +53,125 @@ class InferenceEngine:
         self._failed = False
         self._drain_error: BaseException | None = None
         self._quarantined: Any = None
-        self.backend = TorchBackend(self.device)
-        self.executor = Executor(self.backend, trace=False)
+        self._distributed = None
+        implementations = ()
+        if self.parallel is not None:
+            from .backends.distributed import DistributedInferenceBackend, native_tp_fused_implementations
+
+            self._distributed = DistributedInferenceBackend(
+                self.parallel.group, self.parallel.process_group, operations)
+            implementations = native_tp_fused_implementations()
+        self.backend: TorchBackend | None = None
         self.cache: PagedKVCache | None = None
         prepared = False
         try:
-            adapter.prepare(operations)
-            prepared = True
-            if self._owns_weights:
-                values = (weight_values if weight_values is not None else
-                          {name: value.detach().cpu() for name, value in adapter.parameters.items()})
-                self.weights = load_weights(adapter, values, device=self.device)
-            self._validate_weights()
-            probe = self.weights.acquire_weights(self._keys, model_version)
-            self.weights.release_weights(probe)
-            self.cache = PagedKVCache(adapter.cache_specs, num_pages=num_pages, page_size=page_size,
-                                     max_seq_len=self.limits.max_seq_len, dtype=adapter.cache_dtype,
-                                     device=self.device, model_version=model_version,
-                                     backends=adapter.cache_backends)
-            record = operations.record_external_event
-            self._ready = record() if record is not None else None
-            self._graph = TaskGraph()
-            self._graph.add(Task("compute", Lane.COMPUTE, self._compute))
-            self._graph.add(Task("logits", Lane.D2H, self._download, dependencies=("compute",)))
+            error, descriptor = None, ()
+            try:
+                self.backend = TorchBackend(self.device, fused_implementations=implementations)
+                self.executor = Executor(self.backend, trace=False)
+                if weights is not None and weight_values is not None:
+                    raise ValueError("weights and weight_values are mutually exclusive")
+                if weight_values is not None and not isinstance(weight_values, Mapping):
+                    raise TypeError("weight_values must be a canonical parameter mapping")
+                if type(max_batch_size) is not int or max_batch_size < 1:
+                    raise ValueError("max_batch_size must be a positive integer")
+                if type(model_version) is not int or model_version < 0:
+                    raise ValueError("model_version must be a nonnegative integer")
+                if weights is None and model_version != 0:
+                    raise ValueError("A newly initialized WeightStore starts at model_version=0")
+                if weights is not None and weights.device != operations.device:
+                    raise ValueError("WeightStore and inference execution devices must match")
+                if self.parallel is not None and self.parallel.rank != self._distributed.rank:
+                    raise ValueError("Declared TP rank differs from the native process group")
+                adapter.prepare(operations)
+                prepared = True
+                if self._owns_weights:
+                    values = (weight_values if weight_values is not None else
+                              {name: value.detach().cpu() for name, value in adapter.parameters.items()})
+                    self.weights = load_weights(adapter, values, device=self.device)
+                self._validate_weights()
+                probe = self.weights.acquire_weights(self._keys, model_version)
+                self.weights.release_weights(probe)
+                self.cache = PagedKVCache(adapter.cache_specs, num_pages=num_pages, page_size=page_size,
+                                         max_seq_len=self.limits.max_seq_len, dtype=adapter.cache_dtype,
+                                         device=self.device, model_version=model_version,
+                                         backends=adapter.cache_backends)
+                record = operations.record_external_event
+                self._ready = record() if record is not None else None
+                self._graph = self._make_graph()
+                if self.parallel is not None:
+                    from ..compiler import describe_rank_graph
+
+                    self._certify_graph()
+                    descriptor = (repr(describe_rank_graph(self._graph)),
+                        (self.parallel.group.name, self.parallel.group.kind, self.parallel.group.ranks), self.device.type,
+                        num_pages, page_size, max_batch_size, model_version,
+                        self.limits.vocab_size, self.limits.max_seq_len,
+                        str(adapter.output_dtype), str(adapter.cache_dtype),
+                        tuple((spec.key, spec.num_heads, spec.head_dim, spec.schema) for spec in adapter.cache_specs),
+                        tuple((name, adapter.parameter_names[name], tuple(value.shape), str(adapter.parameter_dtypes[name]))
+                              for name, value in adapter.parameters.items()))
+            except BaseException as cause:
+                error = cause
+            self._agree("configuration", descriptor, error=error)
         except BaseException:
-            self.backend.close()
+            if self._drain_error is not None:
+                # A failed control transport has unconfirmed work. Keep its
+                # owner and propagate the original exception without retiring
+                # resources or replacing it with a cleanup error.
+                raise
+            if self.backend is not None:
+                self.backend.close()
             if self.cache is not None:
                 self.cache.close()
             if prepared:
                 adapter.close()
             if self._owns_weights and self.weights is not None:
                 self.weights.entries.clear()
+            if self._distributed is not None:
+                self._distributed.close()
+            raise
+
+    def _make_graph(self) -> TaskGraph:
+        fused = None
+        if self.parallel is not None:
+            from .backends.distributed import NATIVE_TP_FORWARD
+
+            fused = FusedOpContract(NATIVE_TP_FORWARD, self.parallel.group.name, self.parallel.signature)
+        graph = TaskGraph(scheduling=SchedulingPolicy() if fused is not None else None)
+        graph.add(Task("compute", Lane.COMPUTE, self._compute,
+                       communication_order=0 if fused is not None else None, fused=fused))
+        graph.add(Task("logits", Lane.D2H, self._download, dependencies=("compute",)))
+        return graph
+
+    def _certify_graph(self) -> None:
+        from ..compiler import certify_rank_graph, describe_rank_graph
+        from ..core.communication import CommunicationCall, GroupRegistry, GroupSpec, ParallelTopology
+
+        # Certify the candidate in group-local coordinates; unrelated WORLD
+        # ranks have no tasks. Setup agreement must verify identical descriptions
+        # before this engine becomes usable.
+        group = self.parallel.group
+        ranks = tuple(range(group.size))
+        topology = ParallelTopology(GroupRegistry(group.size, (GroupSpec(group.name, group.kind, ranks),)))
+        description = describe_rank_graph(self._graph)
+        manifest = (CommunicationCall(0, group.name, "fused", (), "fused",
+                                      fused=self._graph.tasks["compute"].fused),)
+        self._graph = certify_rank_graph(topology, self.parallel.rank, self._graph,
+            dict.fromkeys(ranks, description), dict.fromkeys(ranks, manifest))
+
+    def _agree(self, stage: str, descriptor: Any = (), *, tokens: Any = None,
+               error: BaseException | None = None) -> None:
+        if self._distributed is None:
+            if error is not None:
+                raise error
+            return
+        try:
+            self._distributed.agree(stage, descriptor, tokens=tokens, error=error)
+        except BaseException as cause:
+            if self._distributed.failed:
+                self._failed = True
+                self._drain_error = cause
             raise
 
     def _validate_weights(self) -> None:
@@ -109,7 +190,7 @@ class InferenceEngine:
     @contextmanager
     def _exclusive(self):
         if not self._lock.acquire(blocking=False):
-            raise RuntimeError("InferenceEngine is already in use; use InferenceServing for concurrency")
+            raise RuntimeError("InferenceEngine is already in use; serialize engine calls")
         try:
             if self._closed or self._failed:
                 raise RuntimeError("InferenceEngine is closed or failed")
@@ -119,13 +200,30 @@ class InferenceEngine:
 
     def create(self, sequence_id: str) -> None:
         with self._exclusive():
-            self.cache.create(sequence_id)
+            created, error = False, None
+            try:
+                self.cache.create(sequence_id)
+                created = True
+            except BaseException as cause:
+                error = cause
+            try:
+                self._agree("create", (sequence_id, self.model_version), error=error)
+            except BaseException:
+                if created:
+                    self.cache.release(sequence_id)
+                raise
 
     def release(self, sequence_id: str) -> None:
         with self._lock:
             if self._drain_error is not None:
                 raise RuntimeError("Runtime drain was not confirmed; inference resources remain retained") from self._drain_error
             if not self._closed:
+                error, length = None, None
+                try:
+                    length = self.cache.length(sequence_id)
+                except BaseException as cause:
+                    error = cause
+                self._agree("release", (sequence_id, length, self.model_version), error=error)
                 self.cache.release(sequence_id)
 
     def cached_length(self, sequence_id: str) -> int:
@@ -142,39 +240,61 @@ class InferenceEngine:
         import torch
 
         with self._exclusive():
-            self.adapter.check()
-            if isinstance(sequence_ids, (str, bytes)):
-                raise TypeError("sequence_ids must be a sequence of identities")
-            ids = tuple(sequence_ids)
-            if (not isinstance(tokens, torch.Tensor) or tokens.device.type != "cpu"
-                    or tokens.dtype != torch.long or tokens.ndim != 2
-                    or tokens.shape[0] != len(ids) or not 0 < len(ids) <= self.max_batch_size
-                    or tokens.shape[1] < 1):
-                raise ValueError("tokens must be a nonempty CPU int64 [batch, query] tensor within max_batch_size")
-            if phase == "decode" and tokens.shape[1] != 1:
-                raise ValueError("decode requires exactly one token per sequence")
-            if tokens.min().item() < 0 or tokens.max().item() >= self.limits.vocab_size:
-                raise ValueError("Token identity is outside the model vocabulary")
-            staged = self._operations.stage_input(tokens.clone())
-            reservation = self.cache.reserve(ids, tokens.shape[1])
-            lease = None
+            reservation = lease = None
             try:
-                lease = self.weights.acquire_weights(self._keys, self.model_version)
+                error, descriptor = None, ()
+                try:
+                    if self.adapter.parallel is not self.parallel:
+                        raise RuntimeError("Parallel execution binding changed; rebuild the inference engine")
+                    self.adapter.check()
+                    if isinstance(sequence_ids, (str, bytes)):
+                        raise TypeError("sequence_ids must be a sequence of identities")
+                    ids = tuple(sequence_ids)
+                    if (not isinstance(tokens, torch.Tensor) or tokens.device.type != "cpu"
+                            or tokens.dtype != torch.long or tokens.ndim != 2
+                            or tokens.shape[0] != len(ids) or not 0 < len(ids) <= self.max_batch_size
+                            or tokens.shape[1] < 1):
+                        raise ValueError("tokens must be a nonempty CPU int64 [batch, query] tensor within max_batch_size")
+                    if phase == "decode" and tokens.shape[1] != 1:
+                        raise ValueError("decode requires exactly one token per sequence")
+                    if tokens.min().item() < 0 or tokens.max().item() >= self.limits.vocab_size:
+                        raise ValueError("Token identity is outside the model vocabulary")
+                    staged = self._operations.stage_input(tokens.clone())
+                    lengths = tuple(self.cache.length(identifier) for identifier in ids)
+                    reservation = self.cache.reserve(ids, tokens.shape[1])
+                    lease = self.weights.acquire_weights(self._keys, self.model_version)
+                    descriptor = (phase, ids, lengths, self.model_version)
+                except BaseException as cause:
+                    error = cause
+                # Compare the actual private input copy; caller tensors may be
+                # changed after staging without changing this invocation.
+                self._agree("admission", descriptor, tokens=None if error else staged, error=error)
                 graph = self._graph.bind((staged, reservation, lease, phase))
+                error = None
                 try:
                     result = self.executor.run(graph, outputs=("logits",))
-                except BaseException:
+                except BaseException as cause:
+                    error = cause
                     self._failed = True
                     try:
                         self.backend.close()
-                    except BaseException as error:
-                        self._drain_error = error
+                    except BaseException as drain_error:
+                        self._drain_error = drain_error
                         self._quarantined = (reservation, lease)
+                        # The model group may still have outstanding work. Do
+                        # not launch another collective without confirmed drain.
+                        raise error
+                try:
+                    self._agree("completion", error=error)
+                except BaseException:
+                    self._failed = True
                     raise
                 reservation.commit()
                 return result.outputs["logits"]
             except BaseException:
-                if self._quarantined is None:
+                if self._drain_error is not None:
+                    self._quarantined = (reservation, lease)
+                if reservation is not None and self._quarantined is None:
                     reservation.rollback()
                 raise
             finally:
@@ -183,12 +303,21 @@ class InferenceEngine:
 
     def _compute(self, context: Any) -> Any:
         tokens, reservation, lease, phase = context.bindings
-        if self._ready is not None:
-            self._operations.wait_external_event(self._ready, context)
         context.retain(tokens, reservation, lease, self.adapter)
-        # The adapter owns the tensor library's inference context and model call.
-        views = reservation.views(phase)
-        return self.adapter.forward(self._operations.copy_input(tokens), lease,
+        error = None
+        try:
+            if self._ready is not None:
+                self._operations.wait_external_event(self._ready, context)
+            if self._distributed is not None:
+                self._distributed.validate_context(context, signature=self.parallel.signature)
+            views = reservation.views(phase)
+            inputs = self._operations.copy_input(tokens)
+        except BaseException as cause:
+            error = cause
+        # Device metadata is prepared on the execution lane. All peers must
+        # finish this local preparation before entering model collectives.
+        self._agree("prepared", error=error)
+        return self.adapter.forward(inputs, lease,
                                     positions=reservation.positions, cache=views)
 
     def _download(self, context: Any) -> Any:
@@ -200,6 +329,8 @@ class InferenceEngine:
                 return
             if self._drain_error is not None:
                 raise RuntimeError("Runtime drain was not confirmed; inference resources remain retained") from self._drain_error
+            if not self._failed:
+                self._agree("close", (self.model_version,))
             try:
                 self.backend.close()
             except BaseException as error:
@@ -207,6 +338,8 @@ class InferenceEngine:
                 raise
             self.cache.close()
             self.adapter.close()
+            if self._distributed is not None:
+                self._distributed.close()
             if self._owns_weights:
                 self.weights.entries.clear()
             self._closed = True

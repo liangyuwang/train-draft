@@ -22,6 +22,9 @@ submission and completion: CUDA dependencies use stream/event waits, while CPU
 consumers wait for actual completion. Tracked work and fused finalizers finish
 before resources are released, including failure cleanup. External implementations
 integrate through the [fused operation contract](../../../docs/fused_operations.md).
+An observed action exception does not establish native event completion. If
+draining a CUDA event fails, close retains unfinished completions and the device
+claim and continues reporting the drain error on later close calls.
 
 Device capabilities are inert setup/compilation metadata. Native stores and
 backends bind device callbacks once; repeated execution reuses them without

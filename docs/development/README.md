@@ -67,6 +67,59 @@ workspace. Backend preparation owns native-device interpretation and optional
 kernel resources. Sharing parameter injection does not move training policies
 or inference cache policy into the shared runtime.
 
+Distributed inference adapts model-declared communication and parameter
+sharding; it does not import training adapters or infer a partition from a
+parallelism degree. Describe parameter, activation-token and cache-head layouts
+together. Reuse `core/parameter_sharding` for computation-weight coordinates and
+`core/model_state` for the local cache geometry. Model components implement their
+collectives through `communication`; inference adapters admit the supported
+combination and bind a whole-call completion contract to the shared runtime.
+Native process-group operations, device-dependent control buffers and completion
+registration belong in `inference/backends`.
+
+The first distributed inference path uses TP-sharded computation weights,
+replicated input tokens and output logits, and a local KV-head shard with the
+complete sequence history on each rank. CP has degree one and SP is disabled.
+Do not expose configurable SP/CP execution until token redistribution, positions,
+history ownership and the corresponding collectives are implemented together.
+The engine API is collective over its declared group: callers provide the same
+operation order, sequence identities and tokens on every member. TP serving
+has one scheduler and sampling owner on group-local rank zero; other members
+execute its create/release/prefill/decode/stop commands. The serving worker loop
+owns this policy, while the backend reuses shared communication for bounded
+typed command transport. A caller-owned public distributed Store notifies idle
+workers before they enter tensor collectives. Tool waits must not occupy a GPU
+or consume the model process group's timeout. Do not discover a Store through
+Torch's private process-group helpers or create a second group implicitly.
+
+DP serving routes requests to independent replicas, each of which may own a TP
+group. This is inference request policy, not training data partitioning or a
+model-level collective. Session identity remains attached to the replica that
+owns its KV until explicit release. Accepted requests and retained sessions do
+not silently migrate or replay after failure. The router borrows endpoints
+exclusively so its bounded pending/active counts reflect actual admitted work.
+A remote endpoint adapts a caller-established trusted connection; it does not
+spawn processes, create groups, move KV or choose a replica.
+
+Public result cancellation does not prove that execution or release completed.
+Serving handles expose a separate retirement acknowledgement; routing keeps
+request identities and capacity until that acknowledgement completes. A failed
+acknowledgement reports unconfirmed cleanup, not reusable cache storage. Session
+continuations retain their existing cache after successful job retirement.
+Borrowed engine/group/Store ownership remains explicit at shutdown. Training and
+inference may reuse these distributed mechanisms without sharing state policy;
+online weight synchronization and rollout coordination are separate future work.
+
+Agree admission and current call inputs before entering model collectives, and
+publish cache lengths only after completed execution and group agreement. Local
+admission failures must undo reservations and weight readers on all participants.
+After execution starts, failures invalidate the engine; safe rollback and release
+still require confirmed runtime completion. A collective timeout or a rank that
+never participates is not an ordinary recoverable request error. Preserve
+quarantined resources when completion cannot be confirmed. Graph certification
+and runtime fused completion describe execution order; they do not recover a
+failed native communicator.
+
 Inference loads compute weights against an already declared adapter. Model
 recipes own configuration decoding, source-name conversion and validation of
 duplicated tied weights; buffers must be initialized before adapter construction
@@ -74,7 +127,10 @@ and remain part of its frozen execution state. The weight loader consumes the
 adapter's canonical unique parameter names, not an arbitrary model `state_dict`
 containing aliases or buffers. Training checkpoint resume separately owns master
 weights, optimizer state, RNG and progress. Neither side imports the other's
-state-management code.
+state-management code. Distributed loading consumes each rank's exact local
+parameter shapes, including replicated parameters. Full-checkpoint partitioning,
+cross-layout resharding and online weight synchronization require separate
+explicit mechanisms; loading must not guess a global layout from tensor shapes.
 
 Reuse existing `core` contracts and `runtime` storage, transfer and completion
 mechanisms. Shared implementation does not require training and inference to

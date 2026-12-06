@@ -1,4 +1,4 @@
-"""Bounded, in-process generation with one thread owning engine execution.
+"""Bounded generation with one thread owning local or TP engine execution.
 
 The service borrows its engine exclusively until close. Sessions retain cache
 between generation jobs; HTTP and shared prefixes remain outside this interface.
@@ -77,6 +77,10 @@ class GenerationHandle:
     def __init__(self, request_id: str, max_new_tokens: int, cancel: Any) -> None:
         self.request_id = request_id
         self.future: Future[GenerationResult] = Future()
+        # Public result cancellation can precede worker cleanup. This separate
+        # boundary records actual retirement, including a cleanup failure.
+        self.retired: Future[None] = Future()
+        self.retired.set_running_or_notify_cancel()
         self._events: Queue[Any] = Queue(maxsize=max_new_tokens + 1)
         self._cancel = cancel
 
@@ -158,18 +162,30 @@ class InferenceServing:
     def __init__(self, engine: Any, *, max_pending: int = 128,
                  max_batch_size: int | None = None, prefill_chunk_size: int = 128,
                  token_budget: int = 1024, max_sessions: int = 128,
-                 own_engine: bool = False) -> None:
+                 own_engine: bool = False, control_store: Any = None) -> None:
+        if engine.parallel is not None and engine.parallel.rank != 0:
+            raise ValueError("Only the TP group leader schedules requests; other ranks call run_serving_worker")
+        if engine.parallel is not None and control_store is None:
+            raise ValueError("TP serving requires an explicit CPU control_store")
+        if engine.parallel is None and control_store is not None:
+            raise ValueError("A control store is only used by a TP serving group")
         maximum = engine.max_batch_size
         batch = maximum if max_batch_size is None else max_batch_size
-        for name, value in (("max_pending", max_pending), ("max_batch_size", batch),
-                            ("prefill_chunk_size", prefill_chunk_size), ("token_budget", token_budget),
-                            ("max_sessions", max_sessions)):
-            if type(value) is not int or value < 1:
-                raise ValueError(f"{name} must be a positive integer")
-        if batch > maximum:
-            raise ValueError("max_batch_size exceeds the engine's batch capacity")
-        if type(own_engine) is not bool:
-            raise TypeError("own_engine must be a bool")
+        configuration_error = None
+        try:
+            for name, value in (("max_pending", max_pending), ("max_batch_size", batch),
+                                ("prefill_chunk_size", prefill_chunk_size), ("token_budget", token_budget),
+                                ("max_sessions", max_sessions)):
+                if type(value) is not int or value < 1:
+                    raise ValueError(f"{name} must be a positive integer")
+            if batch > maximum:
+                raise ValueError("max_batch_size exceeds the engine's batch capacity")
+            if type(own_engine) is not bool:
+                raise TypeError("own_engine must be a bool")
+        except (ValueError, TypeError) as error:
+            if engine.parallel is None:
+                raise
+            configuration_error = error
         self.engine = engine
         self.max_pending, self.max_batch_size = max_pending, batch
         self.prefill_chunk_size, self.token_budget = prefill_chunk_size, token_budget
@@ -190,8 +206,44 @@ class InferenceServing:
         self._closing = False
         self._failure: BaseException | None = None
         self._close_error: BaseException | None = None
+        self._commands = None if engine.parallel is None else engine._distributed
+        if self._commands is not None:
+            self._commands.prepare_commands(engine.max_batch_size, engine.limits.max_seq_len,
+                                            control_store=control_store, max_tokens=token_budget,
+                                            admission_error=configuration_error)
         self._worker = Thread(target=self._run, name="tierweave-inference", daemon=True)
-        self._worker.start()
+        try:
+            self._worker.start()
+        except BaseException:
+            # Followers already finished setup and are waiting for a command.
+            # Match the normal stop/ownership path even if no thread can start.
+            if self._commands is not None:
+                self._commands.exchange_command("stop", close_engine=own_engine)
+            if own_engine:
+                engine.close()
+            raise
+
+    @property
+    def limits(self):
+        return self.engine.limits
+
+    @property
+    def model_version(self):
+        return self.engine.model_version
+
+    @property
+    def available(self) -> bool:
+        with self._condition:
+            return not self._closing and self._failure is None
+
+    def _engine_call(self, operation: str, sequence_ids: Sequence[str], tokens: Any = None) -> Any:
+        if self._commands is not None:
+            if self.engine._drain_error is not None:
+                raise RuntimeError("Unconfirmed engine completion; serving resources remain retained") from self.engine._drain_error
+            operation, sequence_ids, tokens, _ = self._commands.exchange_command(operation, sequence_ids, tokens)
+        if operation in ("create", "release"):
+            return getattr(self.engine, operation)(sequence_ids[0])
+        return getattr(self.engine, operation)(sequence_ids, tokens)
 
     def create_session(self, session_id: str | None = None) -> str:
         """Create an empty retained sequence; KV pages are allocated on execution."""
@@ -339,6 +391,8 @@ class InferenceServing:
                 self._release_session(session)
         except BaseException as failure:
             cleanup_error = error = failure
+            with self._condition:
+                self._failure = self._close_error = failure
             if not session.released.done():
                 session.released.set_exception(failure)
         self._prefill_ready = deque(identifier for identifier in self._prefill_ready if identifier != request.id)
@@ -346,6 +400,10 @@ class InferenceServing:
         with self._condition:
             self._live.pop(request.id, None)
             session.busy = None
+        if cleanup_error is None:
+            request.handle.retired.set_result(None)
+        else:
+            request.handle.retired.set_exception(cleanup_error)
         if future.running():
             if error is not None:
                 future.set_exception(error)
@@ -360,7 +418,7 @@ class InferenceServing:
 
     def _release_session(self, session: _Session) -> None:
         if session.created:
-            self.engine.release(session.sequence_id)
+            self._engine_call("release", (session.sequence_id,))
             session.created = False
         self._reserved -= session.pages
         session.pages = 0
@@ -409,7 +467,7 @@ class InferenceServing:
             self._reserved += request.pages - session.pages
             session.pages = request.pages
             if not session.created:
-                self.engine.create(session.sequence_id)
+                self._engine_call("create", (session.sequence_id,))
                 session.created = True
             request.generator = torch.Generator(device="cpu")
             if request.sampling.seed is None:
@@ -445,8 +503,8 @@ class InferenceServing:
         tokens = [request.inputs[request.prefilled:request.prefilled + length] if prefill else
                   (request.generated[-1],) for request in batch]
         inputs = torch.tensor(tokens, dtype=torch.int64)
-        method = self.engine.prefill if prefill else self.engine.decode
-        logits = method([request.session.sequence_id for request in batch], inputs)
+        logits = self._engine_call("prefill" if prefill else "decode",
+                                   [request.session.sequence_id for request in batch], inputs)
         if (not isinstance(logits, torch.Tensor) or logits.device.type != "cpu"
                 or tuple(logits.shape) != (len(batch), length, self._vocab_size)):
             raise ValueError("Engine must return CPU logits with shape [batch, query_length, vocabulary]")
@@ -545,11 +603,60 @@ class InferenceServing:
         except BaseException as error:
             self._abort(error)
         finally:
-            if self._own_engine:
-                try:
+            try:
+                if self._commands is not None:
+                    if self.engine._drain_error is not None:
+                        raise RuntimeError("Unconfirmed engine completion; serving resources remain retained") from self.engine._drain_error
+                    # Only this worker sends commands. Every follower has
+                    # completed the preceding call before observing stop.
+                    self._commands.exchange_command("stop", close_engine=self._own_engine)
+                if self._own_engine:
                     self.engine.close()
-                except BaseException as error:
-                    self._close_error = error
+            except BaseException as error:
+                self._close_error = error
 
 
-__all__ = ("SamplingParams", "TokenEvent", "GenerationResult", "GenerationHandle", "InferenceServing")
+def run_serving_worker(engine: Any, *, control_store: Any) -> None:
+    """Follow one TP leader until its serving worker stops.
+
+    The caller creates the model, engine, native group and CPU control store.
+    Followers neither schedule requests nor sample logits. Idle notification
+    waits on the CPU store before entering a native command collective.
+    Borrowed engines remain open after stop; own_engine on the leader closes
+    every member's engine. All group members may then retire the borrowed group.
+    """
+    from .backends.distributed import CommandRejected
+
+    if engine.parallel is None or engine.parallel.rank == 0:
+        raise ValueError("run_serving_worker requires a nonleader TP engine")
+    if control_store is None:
+        raise ValueError("TP serving requires an explicit CPU control_store")
+    commands = engine._distributed
+    commands.prepare_commands(engine.max_batch_size, engine.limits.max_seq_len,
+                              control_store=control_store)
+    while True:
+        try:
+            operation, ids, tokens, close_engine = commands.exchange_command()
+        except CommandRejected:
+            # Invalid leader inputs have already been rejected collectively.
+            # Stay available for the leader's cleanup and stop commands.
+            continue
+        if operation == "stop":
+            if close_engine:
+                engine.close()
+            return
+        try:
+            if operation in ("create", "release"):
+                getattr(engine, operation)(ids[0])
+            else:
+                getattr(engine, operation)(ids, tokens)
+        except Exception:
+            if commands.failed or engine._drain_error is not None:
+                raise
+            # Engine admission/outcomes are already collective. The leader
+            # reports the request failure and drives release/stop on all ranks.
+            continue
+
+
+__all__ = ("SamplingParams", "TokenEvent", "GenerationResult", "GenerationHandle", "InferenceServing",
+           "run_serving_worker")

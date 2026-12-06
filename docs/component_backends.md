@@ -465,13 +465,15 @@ The catalogue contains:
 
 | Slot | Names | Modes |
 | --- | --- | --- |
-| Embedding | `learned` | training, prefill |
-| Attention | `sdpa`, `eager`, `flash_attn`, `flash_attn4`, `context_parallel`, `tensor_parallel`, `torch_tensor_parallel` | training, prefill |
+| Embedding | `learned` | training, prefill, decode |
+| Reference Attention | `sdpa`, `eager` | training, prefill, decode |
+| Full-sequence Attention | `flash_attn`, `flash_attn4`, `context_parallel` | training, prefill |
+| TP Attention | `tensor_parallel`, `torch_tensor_parallel` | training, prefill, decode (cached calls require SP disabled) |
 | Cached/low-precision Attention | `flashinfer`, `flashinfer_fp8`, `flashinfer_nvfp4` | prefill, decode |
 | Prequantized Attention | `flashinfer_fp8_quantized`, `flashinfer_nvfp4_quantized` | prefill, decode |
 | TE CP Attention | `te_context_parallel` | training |
 | Gated DeltaNet | `gated_delta`, `fla_gated_delta` | training, prefill |
-| Dense FFN (`mlp` slot) | `gelu`, `swiglu`, `liger_swiglu` | training, prefill, decode |
+| Dense FFN (`mlp` slot) | `gelu`, `swiglu`, `liger_swiglu`, `tensor_parallel_gelu`, `tensor_parallel_swiglu` | training, prefill, decode |
 | Low-precision dense FFN (`mlp` slot) | `flashinfer_fp8_gelu`, `flashinfer_fp8_swiglu`, `flashinfer_nvfp4_gelu`, `flashinfer_nvfp4_swiglu` | prefill, decode |
 | Prequantized dense FFN (`mlp` slot) | `flashinfer_fp8_quantized_gelu`, `flashinfer_fp8_quantized_swiglu`, `flashinfer_nvfp4_quantized_gelu`, `flashinfer_nvfp4_quantized_swiglu` | prefill, decode |
 | MoE (`mlp` slot) | `expert_parallel`, `scattermoe`, `sonicmoe`, `deep_ep_deepgemm`, `flash_comm` | training, prefill, decode |
@@ -496,8 +498,9 @@ Select the registered `torch_tensor_parallel` implementation with a bound
 factory. Its interface and canonical parameter schema match the native
 `tensor_parallel` implementation. Both default to SP and support causal MHA
 training/prefill with `dropout=0`, complete heads per rank, and a head count
-divisible by TP size. GQA, CP composition and incremental decode are outside
-this wrapper's contract.
+divisible by TP size. With `sequence_parallel=False`, both also accept explicit
+positions and local-head KV state for chunked prefill and incremental decode.
+GQA and cached SP/CP composition are outside this wrapper's contract.
 
 The backend requires `torch>=2.5` and uses its public DTensor, DeviceMesh,
 `parallelize_module`, `ColwiseParallel` and `RowwiseParallel` interfaces.
@@ -512,9 +515,17 @@ after output reduction, with the same replica-gradient rules as the native path.
 Inputs and injected parameters must be ordinary local tensors on the execution
 device. Mismatched devices and meta placeholder weights are rejected before
 weight wrapping, preventing DTensor's implicit device transfer behavior.
-When called under `inference_mode`, this backend executes inside an ordinary
+When called under `inference_mode`, both TP backends execute inside an ordinary
 `no_grad` scope so older PyTorch process-group workers can write collective
-outputs. This preserves prefill's no-gradient semantics without tensor copies.
+outputs. This preserves cached inference's no-gradient semantics without tensor copies.
+
+`tensor_parallel_gelu` and `tensor_parallel_swiglu` shard the dense FFN's
+intermediate dimension: up/gate rows and down columns, with output bias added
+after SUM. They use replicated token boundaries and the same bound native
+communication/autograd reductions as attention. All parameter regions are
+explicit `ParameterShardingContract` declarations. The existing training adapter
+and [inference adapter](inference_design.md#tensor-parallel-cached-execution)
+consume those facts independently; neither component imports engine policy.
 
 The existing native communication adapter binds either implementation as a
 whole forward/backward protocol. No additional package is installed or vendored.

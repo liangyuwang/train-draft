@@ -1,9 +1,12 @@
-"""Official PyTorch TP styles over TierWeave-owned local parameter storage.
+"""TP projection execution over TierWeave-owned local parameter storage.
 
-Entry point: make_torch_parallel_linears prepares QKV and output projections.
+Entry points:
+    make_tensor_parallel_reductions prepares replicated-token native adjoints.
+    make_torch_parallel_linears prepares official QKV and output projections.
 ColwiseParallel/RowwiseParallel own distributed linear semantics; public
 PrepareModuleInput/Output provide synchronous layout redistribution and its
-autograd. No collective or backward formula is implemented here.
+autograd. Native replicated-token projections reuse bound communication for the
+input-gradient SUM and output SUM, preserving independent parameter shards.
 
 Registered parameters remain ordinary local tensors. Each invocation creates
 differentiable DTensor views over the currently injected weights, without
@@ -21,6 +24,45 @@ from __future__ import annotations
 from typing import Any
 
 from ....core.communication import GroupSpec
+
+
+def make_tensor_parallel_reductions(communication: Any, size: int) -> tuple[Any, Any]:
+    """Prepare input-copy/output-SUM adjoints for replicated TP token tensors.
+
+    Callers supply the same output cotangent on every rank. Input gradients sum
+    disjoint projection contributions; output gradients pass through unchanged.
+    The supplied binding owns collective selection and completion.
+    """
+    import torch
+    from torch.autograd.function import once_differentiable
+
+    class CopyToTensorParallel(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, value):
+            return value.view_as(value)
+
+        @staticmethod
+        @once_differentiable
+        def backward(ctx, gradient):
+            output = gradient.clone()
+            if size > 1:
+                communication.all_reduce(output)
+            return output
+
+    class ReduceTensorParallel(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, value):
+            output = value.clone()
+            if size > 1:
+                communication.all_reduce(output)
+            return output
+
+        @staticmethod
+        @once_differentiable
+        def backward(ctx, gradient):
+            return gradient
+
+    return CopyToTensorParallel.apply, ReduceTensorParallel.apply
 
 
 def make_torch_parallel_linears(
@@ -130,4 +172,4 @@ def make_torch_parallel_linears(
             prepare(1, hidden_size, hidden_size, local_width, hidden_size))
 
 
-__all__ = ("make_torch_parallel_linears",)
+__all__ = ("make_tensor_parallel_reductions", "make_torch_parallel_linears")

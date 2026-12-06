@@ -4,6 +4,7 @@ from .config import GPTComponents, GPTConfig
 from .components import (
     COMPONENT_MODES, ComponentFactory, ComponentInfo, build_context_parallel_attention,
     build_expert_parallel_moe, build_transformer_engine_attention, flash_attention4,
+    tensor_parallel_gelu_mlp, tensor_parallel_swiglu_mlp,
     build_sonicmoe, build_deep_ep_deepgemm_moe, build_flash_comm_moe,
     gated_delta_attention, fla_gated_delta_attention,
     get_component_info, list_components, register_component, use_components,
@@ -16,6 +17,7 @@ from .components.attention import build_tensor_parallel_attention, build_torch_t
 
 __all__ = ("GPTConfig", "GPTComponents", "ComponentFactory", "register_component", "use_components", "build_gpt",
            "build_tensor_parallel_attention", "build_torch_tensor_parallel_attention",
+           "tensor_parallel_gelu_mlp", "tensor_parallel_swiglu_mlp",
            "ComponentContract", "ComponentCommunication", "BoundComponentContract",
            "bind_component_contract", "get_component_binding",
            "GPTBuilder", "BlockFactory", "ModelFactory", "ExecutionPart", "build_transformer_block", "build_sequential_gpt",

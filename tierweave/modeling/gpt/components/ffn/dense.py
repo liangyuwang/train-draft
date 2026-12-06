@@ -10,6 +10,9 @@ Implementation index (slot: mlp):
         PyTorch up -> GELU -> down; CPU/CUDA.
     swiglu -> swiglu_mlp
         PyTorch gate/up/down projections with SiLU gating; CPU/CUDA.
+    tensor_parallel_gelu / tensor_parallel_swiglu
+        Up/gate rows and down columns sharded; replicated token inputs/outputs;
+        CPU/Gloo or CUDA/NCCL; caller-owned TP group; training/prefill/decode.
     liger_swiglu -> liger_swiglu_mlp
         Liger/Triton SiLU-and-multiply kernel; local CUDA tensors;
         surrounding GEMMs remain separate; first-order, one backward per forward.
@@ -22,7 +25,7 @@ Implementation index (slot: mlp):
         Physical payload/scale parameters; floating or encoded input with explicit
         input_scale/input_global_scale; activation, gating and output are floating.
 
-These implementations perform no communication. Whole MoE implementations use
+Only the tensor_parallel variants communicate. Whole MoE implementations use
 the same mlp slot but live in moe.py. Liger input validation is in ../utils.py;
 exact dependencies and dtype constraints are in each register_component record.
 Factories declare all projection weights, biases and quantized scale slots as
@@ -32,14 +35,20 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from functools import partial
-from typing import Any
+from typing import Any, Mapping
 
 from ...config import GPTConfig
 from .....core.parameter_layout import declare_parameter_layout
 from .....core.module_effects import declare_forward_rng
-from ..precision_recipes import _matching_contracts
+from .....core.communication import GroupSpec
+from .....communication.binding import bind_communication
+from ..contracts import ComponentCommunication
+from ..precision_recipes import _channel, _matching_contracts
 from ..registry import register_component
-from ..utils import _parameter_check_values, _prepared_linear, _quantized_contracts, _quantized_linear, _validate_liger_tensors
+from ..utils import (
+    _parameter_check_values, _prepared_linear, _quantized_contracts, _quantized_linear,
+    _validate_liger_tensors, _validate_process_group,
+)
 
 
 @register_component("mlp", "gelu", backend="torch", dependencies=("torch",),
@@ -82,6 +91,186 @@ def swiglu_mlp(config: GPTConfig) -> Any:
             return self.down(F.silu(self.gate(hidden)) * self.up(hidden))
 
     return declare_forward_rng(declare_parameter_layout(SwiGLU(), "ffn.swiglu.direct.v1"), False)
+
+
+def _tensor_parallel_mlp_contracts(recipe):
+    return _matching_contracts(
+        recipe,
+        forward_guarantees={"arithmetic": "backend_defined"},
+        backward_guarantees={"arithmetic": "backend_defined"},
+        communication=lambda dtype: (ComponentCommunication(
+            implementation="tierweave.communication", operations=("all_gather", "all_reduce"),
+            group="tp", adapter="native", forward_protocol="tierweave.parallel.forward.v1",
+            backward_protocol="tierweave.parallel.backward.v1", backends=("gloo", "nccl"),
+            forward=(_channel("shape_metadata", "int64"),
+                     _channel("projection_partials", dtype, reduction="sum")),
+            backward=(_channel("input_gradients", dtype, reduction="sum"),),
+            constraints=("Replicated tokens: output SUM and input-gradient SUM; no SP or CP.",
+                         "Up/gate rows and down columns are disjoint parameter shards.",
+                         "Down bias is replicated and added after output SUM; no replica gradient reduction."),
+        ),),
+    )
+
+
+@register_component(
+    "mlp", "tensor_parallel_gelu", backend="torch", dependencies=("torch",),
+    modes=("training", "prefill", "decode"), devices=("cpu", "cuda"),
+    contracts=_tensor_parallel_mlp_contracts("tierweave.ffn.tensor_parallel_gelu"),
+    parameter_schema="gelu.up_down.v1", parameter_layout_kind="direct",
+    parameter_layout_recipe="ffn.gelu.direct.v1",
+    constraints=("Explicit TP GroupSpec/process_group; intermediate_size divisible by TP size.",
+                 "Replicated [batch, sequence, hidden] tokens; SP disabled; CP=1.",
+                 "First-order autograd; same output cotangent on each TP rank."),
+)
+def tensor_parallel_gelu_mlp(
+    config: GPTConfig, group: GroupSpec, process_group: Any, *,
+    sequence_parallel: bool = False,
+    communication_implementations: Mapping[str, str] | None = None,
+    communication_topology: str = "unknown",
+) -> Any:
+    """GELU with local up rows/down columns and replicated token boundaries."""
+    return _tensor_parallel_mlp(
+        config, group, process_group, gated=False, sequence_parallel=sequence_parallel,
+        communication_implementations=communication_implementations,
+        communication_topology=communication_topology,
+    )
+
+
+@register_component(
+    "mlp", "tensor_parallel_swiglu", backend="torch", dependencies=("torch",),
+    modes=("training", "prefill", "decode"), devices=("cpu", "cuda"),
+    contracts=_tensor_parallel_mlp_contracts("tierweave.ffn.tensor_parallel_swiglu"),
+    parameter_schema="swiglu.gate_up_down.v1", parameter_layout_kind="direct",
+    parameter_layout_recipe="ffn.swiglu.direct.v1",
+    constraints=("Explicit TP GroupSpec/process_group; intermediate_size divisible by TP size.",
+                 "Replicated [batch, sequence, hidden] tokens; SP disabled; CP=1.",
+                 "First-order autograd; same output cotangent on each TP rank."),
+)
+def tensor_parallel_swiglu_mlp(
+    config: GPTConfig, group: GroupSpec, process_group: Any, *,
+    sequence_parallel: bool = False,
+    communication_implementations: Mapping[str, str] | None = None,
+    communication_topology: str = "unknown",
+) -> Any:
+    """SwiGLU with matching gate/up shards and replicated token boundaries."""
+    return _tensor_parallel_mlp(
+        config, group, process_group, gated=True, sequence_parallel=sequence_parallel,
+        communication_implementations=communication_implementations,
+        communication_topology=communication_topology,
+    )
+
+
+def _tensor_parallel_mlp(
+    config: GPTConfig, group: GroupSpec, process_group: Any, *, gated: bool,
+    sequence_parallel: bool, communication_implementations: Mapping[str, str] | None,
+    communication_topology: str,
+) -> Any:
+    if not isinstance(config, GPTConfig):
+        raise TypeError("config must be a GPTConfig")
+    if not isinstance(group, GroupSpec):
+        raise TypeError("group must be a GroupSpec")
+    if type(sequence_parallel) is not bool:
+        raise TypeError("sequence_parallel must be a bool")
+    if sequence_parallel:
+        raise ValueError("Tensor-parallel dense MLP currently requires sequence_parallel=False")
+    if config.intermediate_size % group.size:
+        raise ValueError("Tensor-parallel dense MLP requires intermediate_size divisible by TP group size")
+    process_group = _validate_process_group(group, process_group)
+
+    import torch
+    import torch.distributed as dist
+    from torch import nn
+    from torch.nn import functional as F
+    from .....core.parameter_sharding import (
+        ParameterShard, ParameterShardingContract, declare_parameter_sharding,
+    )
+    from ..parallel_linear import make_tensor_parallel_reductions
+
+    rank = dist.get_rank(process_group)
+    native_group = isinstance(process_group, dist.ProcessGroup)
+    prepared_world = dist.group.WORLD if native_group else None
+    local_width = config.intermediate_size // group.size
+    communication = bind_communication(
+        process_group, group_spec=group, operations=("all_gather", "all_reduce"),
+        implementations=communication_implementations, topology=communication_topology,
+    )
+    copy_to_parallel, reduce_from_parallel = make_tensor_parallel_reductions(communication, group.size)
+    dtypes = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+    layout = f"ffn.{'swiglu' if gated else 'gelu'}.direct.v1"
+
+    class TensorParallelMLP(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.up = nn.Linear(config.hidden_size, local_width, bias=config.bias)
+            if gated:
+                self.gate = nn.Linear(config.hidden_size, local_width, bias=config.bias)
+            self.activation = nn.SiLU() if gated else nn.GELU()
+            self.down = nn.Linear(local_width, config.hidden_size, bias=config.bias)
+            self.parallel_group = group
+            self.parallel_process_group = process_group
+            self.parallel_communication = communication
+            self.parallel_token_layout = "replicated"
+            self.parallel_signature = (
+                f"tp_mlp.v1;hidden={config.hidden_size};intermediate={config.intermediate_size};"
+                f"bias={config.bias};gated={gated};tokens=replicated;"
+                "up-gate=row-sharded;down=column-sharded;down-bias=replicated;"
+                f"communication={communication.signature!r}"
+            )
+
+        def forward(self, hidden):
+            if torch.is_inference_mode_enabled():
+                # Native process-group workers may update collective outputs
+                # outside InferenceMode; use ordinary no-grad allocations.
+                with torch.inference_mode(False), torch.no_grad():
+                    return self._forward(hidden)
+            return self._forward(hidden)
+
+        def _forward(self, hidden):
+            if self.parallel_communication is not communication:
+                raise RuntimeError("TP communication binding changed; rebuild the component")
+            if not isinstance(hidden, torch.Tensor):
+                raise TypeError("TP dense MLP expects a Tensor")
+            if native_group:
+                if not dist.is_initialized() or dist.group.WORLD is not prepared_world:
+                    raise RuntimeError("Prepared TP process-group lifecycle changed; rebuild the component")
+                if dist.get_rank(process_group) != rank:
+                    raise ValueError("This rank is no longer a member of the prepared TP process group")
+            else:
+                _validate_process_group(group, process_group)
+            shape = tuple(hidden.shape) if hidden.ndim == 3 else (-1, -1, -1)
+            dtype = dtypes.index(hidden.dtype) if hidden.dtype in dtypes else -1
+            packet = torch.tensor(
+                (*shape, dtype, int(hidden.layout == torch.strided), config.hidden_size,
+                 config.intermediate_size, int(config.bias), int(gated)),
+                dtype=torch.int64, device=hidden.device,
+            )
+            packets = [torch.empty_like(packet) for _ in range(group.size)]
+            communication.all_gather(packets, packet)
+            metadata = [tuple(value.tolist()) for value in packets]
+            if any(item != metadata[0] for item in metadata[1:]):
+                raise ValueError("TP dense MLP requires equal input shapes, dtypes and configuration across ranks")
+            batch, length, width, dtype, strided = metadata[0][:5]
+            if batch < 1 or length < 1 or width != config.hidden_size or dtype < 0 or not strided:
+                raise ValueError("TP dense MLP requires nonempty floating-point [batch, sequence, hidden_size] inputs")
+            projected_input = copy_to_parallel(hidden)
+            up = self.up(projected_input)
+            value = self.activation(self.gate(projected_input)) * up if gated else self.activation(up)
+            output = reduce_from_parallel(F.linear(value, self.down.weight))
+            return output if self.down.bias is None else output + self.down.bias
+
+    start, stop = rank * local_width, (rank + 1) * local_width
+    shards = [ParameterShard("down.weight", (config.hidden_size, config.intermediate_size),
+                             1, ((start, stop),))]
+    if config.bias:
+        shards.append(ParameterShard("down.bias", (config.hidden_size,)))
+    for name in ("up", "gate") if gated else ("up",):
+        shards.append(ParameterShard(f"{name}.weight", (config.intermediate_size, config.hidden_size),
+                                     0, ((start, stop),)))
+        if config.bias:
+            shards.append(ParameterShard(f"{name}.bias", (config.intermediate_size,), 0, ((start, stop),)))
+    module = declare_parameter_layout(TensorParallelMLP(), layout)
+    module = declare_parameter_sharding(module, ParameterShardingContract(group, rank, tuple(shards)))
+    return declare_forward_rng(module, False)
 
 
 @register_component(

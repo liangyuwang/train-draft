@@ -12,6 +12,7 @@ matching those choices, routing semantics and parameters; see each file's index.
 
 from .dense import (
     gelu_mlp, liger_swiglu_mlp, swiglu_mlp,
+    tensor_parallel_gelu_mlp, tensor_parallel_swiglu_mlp,
     flashinfer_fp8_gelu_mlp, flashinfer_fp8_swiglu_mlp, flashinfer_nvfp4_gelu_mlp, flashinfer_nvfp4_swiglu_mlp,
     flashinfer_fp8_quantized_gelu_mlp, flashinfer_fp8_quantized_swiglu_mlp,
     flashinfer_nvfp4_quantized_gelu_mlp, flashinfer_nvfp4_quantized_swiglu_mlp,
@@ -24,6 +25,7 @@ from .moe import (
 )
 
 __all__ = ("gelu_mlp", "swiglu_mlp", "liger_swiglu_mlp",
+           "tensor_parallel_gelu_mlp", "tensor_parallel_swiglu_mlp",
            "flashinfer_fp8_gelu_mlp", "flashinfer_fp8_swiglu_mlp", "flashinfer_nvfp4_gelu_mlp", "flashinfer_nvfp4_swiglu_mlp",
            "flashinfer_fp8_quantized_gelu_mlp", "flashinfer_fp8_quantized_swiglu_mlp",
            "flashinfer_nvfp4_quantized_gelu_mlp", "flashinfer_nvfp4_quantized_swiglu_mlp",

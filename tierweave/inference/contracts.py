@@ -4,6 +4,34 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Mapping, Protocol
 
+from ..core.communication import GroupSpec
+
+
+@dataclass(frozen=True)
+class TensorParallelExecution:
+    """Prepared native TP call with replicated tokens/logits and full context.
+
+    Parameters follow the model's explicit shard declarations; cache specs
+    describe each component's local heads (TP or replicated). SP and CP require
+    different execution contracts, not independent switches on this one.
+    The caller owns the native group. The
+    signature describes the agreed model computation and global/local layouts,
+    excluding this rank's shard offset and native handle identity.
+    """
+
+    group: GroupSpec
+    process_group: Any
+    rank: int
+    signature: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.group, GroupSpec):
+            raise TypeError("TP execution requires an explicit GroupSpec")
+        if type(self.rank) is not int or not 0 <= self.rank < self.group.size:
+            raise ValueError("TP execution rank must be group-local")
+        if not isinstance(self.signature, str) or not self.signature.strip():
+            raise ValueError("TP execution requires a nonempty computation/layout signature")
+
 
 @dataclass(frozen=True)
 class ModelLimits:
@@ -35,6 +63,7 @@ class InferenceAdapter(Protocol):
     parameter_keys: tuple[str, ...]
     cache_specs: tuple[Any, ...]
     cache_backends: Mapping[str, Any]
+    parallel: TensorParallelExecution | None
 
     def prepare(self, device_operations: Any) -> None: ...
     def check(self) -> None: ...
@@ -42,4 +71,4 @@ class InferenceAdapter(Protocol):
     def close(self) -> None: ...
 
 
-__all__ = ("InferenceAdapter", "ModelLimits")
+__all__ = ("InferenceAdapter", "ModelLimits", "TensorParallelExecution")

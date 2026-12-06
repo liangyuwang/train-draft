@@ -6,7 +6,7 @@ contracts; each file's opening index identifies its implementations.
 
 | File | Main entries and responsibility |
 | --- | --- |
-| [dense.py](dense.py) | `gelu_mlp`, `swiglu_mlp`, `liger_swiglu_mlp`, `flashinfer_{fp8,nvfp4}_{gelu,swiglu}_mlp` and corresponding `_quantized_` factories; dense projections with activation or gating |
+| [dense.py](dense.py) | `gelu_mlp`, `swiglu_mlp`, `tensor_parallel_{gelu,swiglu}_mlp`, `liger_swiglu_mlp`, `flashinfer_{fp8,nvfp4}_{gelu,swiglu}_mlp` and corresponding `_quantized_` factories; dense projections with activation or gating |
 | [moe.py](moe.py) | `build_expert_parallel_moe`, `build_scattermoe`, `build_sonicmoe`, `build_deep_ep_deepgemm_moe`, `build_flash_comm_moe`, `flashinfer_fp8_moe`, `flashinfer_nvfp4_moe`; routing, expert computation and combine |
 | [__init__.py](__init__.py) | Dense and MoE factory exports |
 
@@ -15,6 +15,16 @@ parameters. MoE additionally requires matching top-k routing, expert definitions
 and global expert identities. The routing family applies softmax to selected
 top-k logits and sums weighted expert outputs; it does not add an auxiliary
 loss or drop tokens.
+
+`tensor_parallel_gelu` and `tensor_parallel_swiglu` shard up/gate rows and down
+columns over an explicit native TP group. Tokens and output activations remain
+replicated (`parallel_token_layout="replicated"`); SP and CP are unsupported.
+The down bias is added once after output SUM. Backward sums input-gradient
+contributions while preserving independent parameter shard gradients, with the
+same output cotangent supplied on every rank. Existing communication bindings
+own collective implementations and completion; canonical parameter declarations
+describe checkpoint coordinates. These variants support training, chunked
+prefill and decode. The intermediate width must divide evenly across the group.
 
 `use_components(mlp="flashinfer_fp8_gelu")` selects an inference-only variant;
 `flashinfer_fp8_swiglu`, `flashinfer_nvfp4_gelu` and `flashinfer_nvfp4_swiglu` use

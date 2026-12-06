@@ -12,6 +12,8 @@ pools and completion reuse [runtime backends](../../runtime/backends/README.md).
 | [flashinfer.py](flashinfer.py) | Prepared optional FlashInfer workspace, wrappers and paged attention execution |
 | [low_precision.py](low_precision.py) | `FlashInferLinearBackend`: internal FP8/NVFP4 projections, version-bound derived weights and native capability checks |
 | [moe.py](moe.py) | `FlashInferMoEBackend`: local FP8/NVFP4 fused SwiGLU expert computation, prepared expert weights/scales and native capability checks |
+| [distributed.py](distributed.py) | Borrowed Gloo/NCCL control binding, bounded leader command broadcast, all-rank call agreement and native TP completion adaptation |
+| [serving.py](serving.py) | `ServingClient` / `serve_connection`: bounded streaming and control messages over a caller-established trusted connection |
 | [__init__.py](__init__.py) | Inert package entry |
 
 Backend constructors own resource options, defaults and validation. The
@@ -36,6 +38,82 @@ Its `nbytes` deduplicates retained weight/scale storage. Routing and activation
 preparation remain per-call; native temporary workspace and JIT resources belong
 to the library. No persistent runner retains current router IDs or gates. This
 local backend does not provide distributed inference communication.
+
+`DistributedInferenceBackend` borrows the model's native group and binds the
+shared communication registry once. It checks the fixed WORLD generation and
+group-local rank on warm calls, without rediscovering membership. The caller
+owns group initialization, timeout and destruction. All participating ranks call
+the engine in the same order. The serving scheduler may supply these calls from
+one leader; the backend owns command transport, while the worker loop remains
+in inference serving. Construction agrees on the frozen execution descriptor once. Each call
+agrees on its current phase, sequence identities, lengths, model version and CPU
+token contents before model collectives; execution success is agreed after
+runtime completion and before committing cache lengths. Local preflight failures
+are reported by every rank, and differing nonleader input is rejected.
+
+The agreement buffer has one runtime `PinnedPool` lease, keyed by the fixed
+group/device, with `(group.size + 1) * 48` retained bytes. Its rank views remain
+owned until close; it retains no call inputs or model tensors. Calls hash only
+current metadata and tokens into a fixed int64 packet and use ordinary
+`all_gather`, without pickle or object collectives. Reading the gathered packet
+on CPU confirms completion before buffer reuse. A failed native collective is
+fail-stop: buffers remain retained because completion is unconfirmed. A destroyed
+or replaced group requires rebuilding the engine; the backend never destroys a
+borrowed group.
+
+Serving prepares an additional fixed command allocation on every TP rank.
+Group-local rank zero broadcasts create, release, prefill, decode and stop
+commands through the shared `broadcast` implementation. Other ranks receive
+the same sequence identities and current token inputs; they do not schedule or
+sample independently. Metadata uses bounded UTF-8 JSON and tokens use int64
+tensors, with no pickle/object collectives. Invalid leader commands still enter
+the exchange and produce `CommandRejected` after the all-rank vote completes,
+so a healthy transport can receive cleanup and stop commands. Lifecycle errors
+and interrupts are not recoverable command rejections. Native collective
+failure remains fail-stop. Serving admission errors join the initial setup vote
+before any worker waits for commands.
+
+The caller supplies a public shared Torch `Store` (for example `TCPStore`,
+`FileStore` or `PrefixStore`) for command-arrival notifications. All ranks must
+use the same Store namespace and keep it alive through serving shutdown. Idle followers
+wait on this CPU control channel before entering tensor broadcast, so long tool
+waits neither occupy the GPU nor consume the model process group's timeout.
+The explicit idle wait is one day; failure of the Store or native transport
+invalidates the backend. Each serving session broadcasts a fresh nonce at setup;
+its keys are retired by the leader after collective acknowledgement. At most
+one command-arrival key is live, including during rejected commands. The Store
+and process group remain caller-owned; neither is obtained through Torch's
+private default-group helpers.
+
+The command allocation is keyed by the fixed engine batch/query bounds, the
+leader's scheduler token budget and metadata capacity (64 KiB by default).
+Followers receive the token budget during setup. It retains
+`56 + metadata_bytes + 8 * max_tokens` bytes and is included
+in backend `nbytes`; a long maximum context does not allocate a batch of maximum
+context token payloads. Only the used portions are broadcast. Returned CPU tokens
+are private copies, so later broadcasts cannot overwrite invocation inputs.
+The scratch buffers remain owned until engine close and can be reused by later
+serving sessions with the same bounds. Changing bounds requires rebuilding the
+engine; command order must remain serialized with the model collectives.
+
+The native TP fused completion adapter certifies synchronous CPU operations and
+CUDA operations joined to the current compute stream. Runtime owns the task's
+completion event and retained tensor lifetime. External kernels/background
+streams need their own completion adapter and are not covered by this protocol.
+
+`ServingClient` adapts a caller-established trusted multiprocessing `Connection`
+to the serving interface consumed by the DP router. `serve_connection` owns that
+endpoint's admission and closes its service on exit; the service's engine
+ownership option still determines whether the engine closes. Neither endpoint
+creates processes or groups, routes requests, or moves cached state. Bounded
+JSON byte messages carry tokens, results, cancellation and session operations;
+there are no pickled objects. Per-request forwarding and session-release workers
+are bounded by the service capacities. Client cancellation may complete the
+public future early, but retirement waits for the server's cleanup acknowledgement.
+Connection loss fails outstanding work without replay or a claim that remote
+resources were reclaimed. RPC timeouts stop waiting without cancelling the
+remote operation; callers retain its ownership until completion or endpoint
+shutdown.
 
 Prepare metadata once per invocation on its execution lane. Persistent backend
 resources have explicit ownership and byte accounting; retired views do not

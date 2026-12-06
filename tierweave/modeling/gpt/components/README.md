@@ -17,7 +17,7 @@ its opening implementation index. Components are selected through the slots in
 | [registry.py](registry.py) | `register_component`, `get_component_info`, `list_components`, selection and explicit contract binding |
 | [contracts.py](contracts.py) | Valid mode/input/compute/output precision combinations and logical communication-group requirements |
 | [precision_recipes.py](precision_recipes.py) | Shared precision declarations explicitly selected by factory registrations |
-| [parallel_linear.py](parallel_linear.py) | Official PyTorch TP projection hooks over local parameter storage |
+| [parallel_linear.py](parallel_linear.py) | Native replicated-token TP reduction adjoints and official PyTorch TP projection hooks over local parameter storage |
 | [utils.py](utils.py) | Shared optional-library loading, tensor/group guards, floating/prequantized linear construction and scoped component-kernel bindings |
 | [__init__.py](__init__.py) | Component factory and registration exports |
 

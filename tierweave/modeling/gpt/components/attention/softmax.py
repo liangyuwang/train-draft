@@ -27,11 +27,12 @@ Implementation index (slot: attention; names are registry selections):
         CPU/Gloo or CUDA/NCCL; explicit CP group/handle; training/prefill; dropout=0.
     tensor_parallel -> build_tensor_parallel_attention
         PyTorch SDPA; QKV heads/O columns sharded; SP on by default;
-        CPU/Gloo or CUDA/NCCL; explicit TP group/handle; training/prefill; dropout=0.
+        CPU/Gloo or CUDA/NCCL; explicit TP group/handle; training/prefill/decode;
+        explicit head-sharded attention state without SP; dropout=0.
     torch_tensor_parallel -> build_torch_tensor_parallel_attention
         Official PyTorch DTensor Colwise/RowwiseParallel and SDPA; same local
         parameters and canonical shards; CPU/Gloo or CUDA/NCCL; explicit TP
-        group/handle; SP on by default; training/prefill.
+        group/handle; SP on by default; training/prefill/decode; cached calls without SP.
     flash_attn4 -> flash_attention4
         FlashAttention-4 CuTe; local CUDA kernel; training/prefill;
         NVIDIA GPU; dropout=0; no CP.
@@ -47,8 +48,8 @@ binding lives in training/adapters/parallel.py and transformer_engine.py.
 
 TP shards QKV/projection weights and declares their global coordinates; other
 implementations keep complete parameters. Callers partition CP/SP inputs;
-local FA wrappers do not provide CP. SDPA/eager and FlashInfer accept explicit
-historical KV; the other wrappers remain full-sequence. Dependencies load only at construction;
+local FA wrappers do not provide CP. SDPA/eager, TP without SP and FlashInfer accept
+explicit historical KV; the other wrappers remain full-sequence. Dependencies load only at construction;
 exact versions, dtypes and shape limits are in each register_component record.
 Factories declare QKV/projection weights, optional biases and quantized scale
 slots as direct contiguous parameters; the TE core remains parameter-free.
@@ -77,7 +78,8 @@ from ..utils import (
 )
 
 
-def _check_cache_call(module: Any, hidden: Any, positions: Any, cache: AttentionState, config: GPTConfig) -> None:
+def _check_cache_call(module: Any, hidden: Any, positions: Any, cache: AttentionState,
+                      config: GPTConfig, *, num_heads: int | None = None) -> None:
     import torch
 
     if module.training or torch.is_grad_enabled():
@@ -88,7 +90,7 @@ def _check_cache_call(module: Any, hidden: Any, positions: Any, cache: Attention
     if (not isinstance(hidden, torch.Tensor) or hidden.ndim != 3
             or tuple(hidden.shape[:2]) != tuple(state_positions.shape)
             or hidden.shape[-1] != config.hidden_size
-            or cache.spec.num_heads != config.num_heads
+            or cache.spec.num_heads != (config.num_heads if num_heads is None else num_heads)
             or cache.spec.head_dim != config.hidden_size // config.num_heads
             or hidden.device != cache.device):
         raise ValueError("Attention input and state geometry and device must match")
@@ -535,9 +537,9 @@ def build_context_parallel_attention(
 
 
 @register_component(
-    "attention", "tensor_parallel", modes=("training", "prefill"), backend="torch",
+    "attention", "tensor_parallel", modes=("training", "prefill", "decode"), backend="torch",
     contracts=_matching_contracts(
-        "tierweave.attention.tensor_parallel", modes=("training", "prefill"),
+        "tierweave.attention.tensor_parallel", modes=("training", "prefill", "decode"),
         forward_guarantees={"attention_arithmetic": "backend_defined", "projection_arithmetic": "backend_defined"},
         backward_guarantees={"arithmetic": "backend_defined"},
         communication=lambda dtype: (ComponentCommunication(
@@ -557,7 +559,7 @@ def build_context_parallel_attention(
         ),)),
     dependencies=("torch",), devices=("cpu", "cuda"),
     constraints=("Explicit GroupSpec and native process_group; num_heads divisible by TP size; dropout=0",
-                 "Causal MHA with complete heads per rank; SDPA; no CP, KV cache or incremental decode",
+                 "Causal MHA with complete heads per rank; SDPA; CP=1; cached prefill/decode requires SP disabled",
                  "SP inputs/outputs are equal contiguous [batch, local_sequence, hidden] shards",
                  "First-order autograd; parameter synchronization and loss normalization are caller-declared"),
     parameter_schema="attention.qkv_projection.v1",
@@ -595,6 +597,10 @@ def build_tensor_parallel_attention(
     Prepared Gloo inputs reside on CPU; NCCL inputs use the current CUDA device
     captured at construction. With ``input_spec=None``, standalone dynamic
     execution retains collective metadata validation on every forward.
+
+    Cached eval/no-grad calls take explicit positions and AttentionState. Tokens
+    are replicated and each rank stores only its local head interval. Sequence
+    parallel cached calls are rejected before communication or cache writes.
     """
     return _build_tensor_parallel_attention(
         config, group, process_group, sequence_parallel=sequence_parallel, input_spec=input_spec,
@@ -604,9 +610,9 @@ def build_tensor_parallel_attention(
 
 
 @register_component(
-    "attention", "torch_tensor_parallel", modes=("training", "prefill"), backend="torch",
+    "attention", "torch_tensor_parallel", modes=("training", "prefill", "decode"), backend="torch",
     contracts=_matching_contracts(
-        "tierweave.attention.torch_tensor_parallel", modes=("training", "prefill"),
+        "tierweave.attention.torch_tensor_parallel", modes=("training", "prefill", "decode"),
         forward_guarantees={"attention_arithmetic": "backend_defined", "projection_arithmetic": "backend_defined"},
         backward_guarantees={"arithmetic": "backend_defined"},
         communication=lambda dtype: (ComponentCommunication(
@@ -625,7 +631,7 @@ def build_tensor_parallel_attention(
         ),)),
     dependencies=("torch>=2.5",), devices=("cpu", "cuda"),
     constraints=("Explicit GroupSpec and native process_group; num_heads divisible by TP size; dropout=0",
-                 "Causal MHA with complete heads per rank; SDPA; no CP, KV cache or incremental decode",
+                 "Causal MHA with complete heads per rank; SDPA; CP=1; cached prefill/decode requires SP disabled",
                  "SP inputs/outputs are equal contiguous [batch, local_sequence, hidden] shards",
                  "Local ordinary parameters support functional injection; DTensor execution views are call-scoped",
                  "Parameter synchronization and loss normalization are caller-declared"),
@@ -707,7 +713,8 @@ def _build_tensor_parallel_attention(
         execution_device = group_device(backend, torch_module=torch)
     dtypes = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
     prepared_device = None
-    prepared_world = None
+    native_group = isinstance(process_group, dist.ProcessGroup)
+    prepared_world = dist.group.WORLD if native_group else None
 
     def check_metadata(shape, dtype, strided, device):
         packet = torch.tensor((*shape, dtype, int(strided), int(sequence_parallel),
@@ -731,7 +738,6 @@ def _build_tensor_parallel_attention(
         if not isinstance(process_group, dist.ProcessGroup):
             raise TypeError("Prepared TP attention requires a native process group")
         prepared_device = execution_device if execution_device is not None else group_device(backend, torch_module=torch)
-        prepared_world = dist.group.WORLD
         shape = input_spec.shape if len(input_spec.shape) == 3 else (-1, -1, -1)
         check_metadata(shape, dtypes.index(getattr(torch, input_spec.dtype)), True, prepared_device)
 
@@ -771,33 +777,13 @@ def _build_tensor_parallel_attention(
         def backward(ctx, gradient):
             return gather_sequence(gradient)
 
-    class CopyToTensorParallel(torch.autograd.Function):
-        @staticmethod
-        def forward(ctx, value):
-            return value.view_as(value)
+    from ..parallel_linear import make_tensor_parallel_reductions
 
-        @staticmethod
-        @once_differentiable
-        def backward(ctx, gradient):
-            output = gradient.clone()
-            if group.size > 1:
-                communication.all_reduce(output)
-            return output
-
-    class ReduceTensorParallel(torch.autograd.Function):
-        @staticmethod
-        def forward(ctx, value):
-            output = value.clone()
-            if group.size > 1:
-                communication.all_reduce(output)
-            return output
-
-        @staticmethod
-        @once_differentiable
-        def backward(ctx, gradient):
-            return gradient
+    copy_to_parallel, reduce_from_parallel = make_tensor_parallel_reductions(communication, group.size)
 
     class TensorParallelAttention(nn.Module):
+        cache_spec_static = True
+
         def __init__(self):
             super().__init__()
             if torch_parallel:
@@ -812,6 +798,9 @@ def _build_tensor_parallel_attention(
             self.parallel_group = group
             self.parallel_process_group = process_group
             self.parallel_communication = communication
+            self.parallel_token_layout = "sequence_sharded" if sequence_parallel else "replicated"
+            self.parallel_cache_global_heads = config.num_heads
+            self.parallel_cache_head_range = (rank * local_heads, (rank + 1) * local_heads)
             self.parallel_signature = (
                 f"tp_attention.v1;hidden={config.hidden_size};heads={config.num_heads};"
                 f"bias={config.bias};dropout=0;sp={sequence_parallel};backend={backend};"
@@ -821,6 +810,11 @@ def _build_tensor_parallel_attention(
             if torch_parallel:
                 self.parallel_signature += f";implementation=torch_dtensor;torch={torch.__version__}"
 
+        def cache_spec(self, key):
+            # Geometry discovery also runs while composing training-only SP
+            # models. Cached-call admission separately rejects that layout.
+            return KVCacheSpec(key, local_heads, head_size)
+
         def _check_input(self, hidden):
             if self.parallel_communication is not communication:
                 raise RuntimeError("TP communication binding changed; rebuild the component")
@@ -828,18 +822,20 @@ def _build_tensor_parallel_attention(
                 raise TypeError("TP attention expects a Tensor")
             if torch_parallel and isinstance(hidden, DTensor):
                 raise TypeError("Official TP attention expects an ordinary local Tensor, not a DTensor")
-            if input_spec is not None:
-                # Native membership is immutable. Guard its registration and
-                # WORLD generation instead of rediscovering members each call.
+            # Native membership is immutable even for dynamic input shapes.
+            # Only custom group bindings need membership rediscovery.
+            if native_group:
                 if not dist.is_initialized() or dist.group.WORLD is not prepared_world:
                     raise RuntimeError("Prepared TP process-group lifecycle changed; rebuild the component")
-                if dist.get_rank(process_group) < 0:
+                if dist.get_rank(process_group) != rank:
                     raise ValueError("This rank is no longer a member of the prepared TP process group")
+            else:
+                _validate_process_group(group, process_group)
+            if input_spec is not None:
                 input_spec.check(hidden)
                 if hidden.layout != torch.strided or hidden.device != prepared_device:
                     raise ValueError("Prepared TP attention requires strided inputs on its prepared device")
                 return input_spec.shape[:2]
-            _validate_process_group(group, process_group)
             shape = tuple(hidden.shape) if hidden.ndim == 3 else (-1, -1, -1)
             dtype = dtypes.index(hidden.dtype) if hidden.dtype in dtypes else -1
             strided = hidden.layout == torch.strided
@@ -849,34 +845,47 @@ def _build_tensor_parallel_attention(
                 return check_metadata(shape, dtype, strided and hidden.device == execution_device, execution_device)
             return check_metadata(shape, dtype, strided, hidden.device)
 
-        def forward(self, hidden):
-            if torch_parallel and torch.is_inference_mode_enabled():
+        def forward(self, hidden, *, positions=None, cache=None):
+            if cache is not None:
+                if sequence_parallel:
+                    raise ValueError("Cached TP attention requires sequence_parallel=False")
+                _check_cache_call(self, hidden, positions, cache, config, num_heads=local_heads)
+            if torch.is_inference_mode_enabled():
                 # Older PyTorch process-group workers write collective outputs
                 # outside InferenceMode. Allocate ordinary no-grad tensors so
-                # prefill remains valid without copying weights or activations.
+                # native and DTensor calls remain valid without copying weights
+                # or activations.
                 with torch.inference_mode(False), torch.no_grad():
-                    return self._forward(hidden)
-            return self._forward(hidden)
+                    return self._forward(hidden, positions=positions, cache=cache)
+            return self._forward(hidden, positions=positions, cache=cache)
 
-        def _forward(self, hidden):
+        def _forward(self, hidden, *, positions, cache):
             batch, length = self._check_input(hidden)
             if torch_parallel:
                 projected_input = hidden
             else:
                 projected_input = (GatherSequence.apply(hidden) if sequence_parallel
-                                   else CopyToTensorParallel.apply(hidden))
+                                   else copy_to_parallel(hidden))
             full_length = length * group.size if sequence_parallel else length
             q, k, v = self.qkv(projected_input).reshape(
                 batch, full_length, 3, local_heads, head_size,
             ).permute(2, 0, 3, 1, 4).unbind(0)
-            attended = F.scaled_dot_product_attention(q, k, v, is_causal=True, dropout_p=0.0)
+            if cache is None:
+                attended = F.scaled_dot_product_attention(q, k, v, is_causal=True, dropout_p=0.0)
+            else:
+                cache.append(k.transpose(1, 2), v.transpose(1, 2))
+                keys, values, valid = cache.read()
+                k, v = keys.transpose(1, 2).to(q.dtype), values.transpose(1, 2).to(q.dtype)
+                key_positions = torch.arange(keys.shape[1], device=hidden.device)
+                allowed = valid[:, None, None, :] & (key_positions[None, None, None, :] <= positions[:, None, :, None])
+                attended = F.scaled_dot_product_attention(q, k, v, attn_mask=allowed, dropout_p=0.0)
             attended = attended.transpose(1, 2).reshape(batch, full_length, local_width)
             if torch_parallel:
                 output = self.projection(attended)
             else:
                 partial = F.linear(attended, self.projection.weight)
                 output = (ReduceScatterSequence.apply(partial) if sequence_parallel
-                          else ReduceTensorParallel.apply(partial))
+                          else reduce_from_parallel(partial))
             return output if self.projection.bias is None else output + self.projection.bias
 
     module = declare_parameter_layout(TensorParallelAttention(), "attention.qkv_projection.direct.v1")

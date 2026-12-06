@@ -13,7 +13,7 @@ from ...core.parameter_execution import ParameterCheckPlan, bind_parameter_check
 from ...core.parameter_layout import bind_parameter_views, get_parameter_layout_contract, validate_parameter_layout_contract
 from ...runtime.backends.module import ParameterInjection
 from ...runtime.parameter_layout import packed_view
-from ..contracts import ModelLimits
+from ..contracts import ModelLimits, TensorParallelExecution
 
 
 _ABSENT = object()
@@ -84,12 +84,16 @@ class TorchModelAdapter:
                  call_kwargs: Callable[[Any, Mapping[str, Any]], Mapping[str, Any]] = _cached_kwargs,
                  prepare_backends: Callable[[Any], Mapping[str, Any]] | None = None,
                  prepare_compute: Callable[[Any], Any] | None = None,
+                 parallel: TensorParallelExecution | None = None,
                  guard_attributes: Sequence[tuple[str, str]] = ()) -> None:
         import torch
         import torch.nn.modules.module as module_runtime
 
         if not isinstance(limits, ModelLimits):
             raise TypeError("limits must be explicit ModelLimits")
+        if parallel is not None and not isinstance(parallel, TensorParallelExecution):
+            raise TypeError("parallel must be a prepared TensorParallelExecution")
+        self.parallel = parallel
         specs = tuple(cache_specs)
         if not specs or any(not isinstance(spec, KVCacheSpec) for spec in specs):
             raise TypeError("cache_specs must explicitly declare KVCacheSpec values")

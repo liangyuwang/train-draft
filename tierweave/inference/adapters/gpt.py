@@ -5,10 +5,79 @@ from contextlib import contextmanager
 from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
+from ...core.communication import GroupSpec
+from ...core.parameter_sharding import collect_parameter_sharding
 from ...modeling.gpt.components.registry import get_component_binding
 from ...modeling.gpt.components.utils import bind_component_kernels
-from ..contracts import ModelLimits
+from ..contracts import ModelLimits, TensorParallelExecution
 from .functional import TorchModelAdapter
+
+
+def _parallel_execution(adapter, modules):
+    """Admit actual weight/token/KV layouts together, once at adaptation.
+
+    The current native components use uniform TP ranges, replicated boundary
+    tokens and full context with local KV heads. Normalize only those declared
+    ranges for rank agreement; never infer shards from tensor shapes.
+    """
+    if not modules:
+        return None
+    group = modules[0][1].parallel_group
+    handle = modules[0][1].parallel_process_group
+    declarations = collect_parameter_sharding(adapter.module)
+    ranks = {contract.rank for contract, _ in declarations.values()}
+    if len(ranks) != 1:
+        raise ValueError("TP inference requires one declared group-local parameter rank")
+    rank = ranks.pop()
+    signatures = []
+    for path, module in modules:
+        if module.parallel_group != group or module.parallel_process_group is not handle:
+            raise ValueError("One inference forward requires one TP group and native handle")
+        if getattr(module, "parallel_token_layout", None) != "replicated":
+            raise ValueError("Cached TP inference requires replicated tokens (SP disabled, CP=1)")
+        if getattr(module, "parallel_adapter", "native") != "native":
+            raise ValueError("TP inference supports native current-stream communication only")
+        adapter._guard_attributes(module, ("parallel_token_layout",))
+        cache_geometry = None
+        if hasattr(module, "parallel_cache_head_range"):
+            start, stop = module.parallel_cache_head_range
+            heads = module.parallel_cache_global_heads
+            if type(heads) is not int or heads < 1 or type(start) is not int or type(stop) is not int:
+                raise ValueError("TP cache head declarations require positive integer geometry")
+            local = heads // group.size
+            if heads % group.size or (start, stop) != (rank * local, (rank + 1) * local):
+                raise ValueError("TP cache heads must match the declared parameter rank")
+            spec = module.cache_spec("tp-layout")
+            if spec.num_heads != local:
+                raise ValueError("TP cache specification differs from the local head partition")
+            cache_geometry = (heads, local, spec.head_dim, spec.schema)
+            adapter._guard_attributes(module, ("parallel_cache_head_range", "parallel_cache_global_heads"))
+        signatures.append((path, module.parallel_signature, cache_geometry))
+    shards = []
+    for name, (contract, shard) in declarations.items():
+        if contract.group != group or contract.rank != rank:
+            raise ValueError("Inference parameter declarations must use the same TP binding")
+        global_ranges = []
+        for start, stop in shard.ranges:
+            width = stop - start
+            base = start - rank * width
+            global_ranges.append((base, base + width * group.size))
+        if shard.axis is not None:
+            cursor = 0
+            for start, stop in global_ranges:
+                if start != cursor or stop <= start:
+                    raise ValueError("Native TP inference requires complete uniform parameter partitions")
+                cursor = stop
+            if cursor != shard.global_shape[shard.axis]:
+                raise ValueError("Native TP inference parameter ranges do not cover the global axis")
+        shards.append((name, shard.global_shape, shard.axis, tuple(global_ranges)))
+    # Includes nonparallel component choices as well as the ordered TP calls.
+    components = tuple((path, type(module).__module__, type(module).__qualname__,
+                        getattr(getattr(module, "_tierweave_component_info", None), "name", None))
+                       for path, module in adapter._nodes)
+    signature = repr(("tokens=replicated;context=replicated;kv=component_declared", adapter.module.config,
+                      components, tuple(signatures), tuple(shards)))
+    return TensorParallelExecution(group, handle, rank, signature)
 
 
 class _ComputeKernels:
@@ -131,7 +200,7 @@ def gpt_adapter(model: Any, *, dtype: Any = None,
         guard_attributes=(("", "config"), *guard_attributes))
     dtype_name = str(default_dtype).removeprefix("torch.")
     aliases = {name: canonical[id(value)] for name, value in model.named_parameters(remove_duplicate=False)}
-    projections, mixtures = [], []
+    projections, mixtures, parallel_modules = [], [], []
     for path, module in adapter._nodes:
         declared = tuple(name for name in ("parameter_storage_dtypes", "component_input_dtype",
                                           "component_output_dtype", "component_weight_dtype")
@@ -174,7 +243,12 @@ def gpt_adapter(model: Any, *, dtype: Any = None,
                              module.num_experts, module.top_k, compute_dtype, quantized))
         if any(hasattr(module, field) for field in
                ("parallel_group", "parallel_process_group", "parallel_signature", "parallel_adapter")):
-            raise ValueError("Distributed components need an inference communication adapter")
+            if (not isinstance(getattr(module, "parallel_group", None), GroupSpec)
+                    or not hasattr(module, "parallel_process_group")
+                    or not isinstance(getattr(module, "parallel_signature", None), str)
+                    or not module.parallel_signature):
+                raise ValueError("Distributed components need explicit group, process-group and signature declarations")
+            parallel_modules.append((path, module))
         if getattr(module, "_tierweave_contracts_unknown", False):
             raise ValueError("GPT inference requires explicit contracts for customized components")
         info = getattr(module, "_tierweave_component_info", None)
@@ -203,8 +277,12 @@ def gpt_adapter(model: Any, *, dtype: Any = None,
                 choices = (contract,) if (phase in contract.modes
                     and all(contract.forward.inputs.get(port) == value for port, value in inputs.items())
                     and all(contract.forward.outputs.get(port) == value for port, value in outputs.items())) else ()
-            if not choices or any(contract.communication or contract.autocast != "disabled" for contract in choices):
-                raise ValueError(f"Component {info.name!r} selected contract does not support local {phase} with {dtype_name}")
+            if not choices or any(contract.autocast != "disabled" or any(
+                    call.group != "tp" or call.adapter != "native" or not hasattr(module, "parallel_group")
+                    for call in contract.communication) for contract in choices):
+                raise ValueError(f"Component {info.name!r} selected contract does not support cached {phase} with {dtype_name}")
+
+    adapter.parallel = _parallel_execution(adapter, parallel_modules)
 
     requests = {}
     known = {spec.key: spec for spec in specs}

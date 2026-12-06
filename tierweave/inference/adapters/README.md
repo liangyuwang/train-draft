@@ -50,10 +50,44 @@ and shares compatible layers' backend instances. Option validation and defaults
 remain in the backend; FlashInfer attention defaults to 32 MiB per prefill/decode workspace.
 Model components declare implementation and computation requirements only.
 
+Distributed admission binds the model's explicit group, native process-group
+handle, component communication signatures and
+[`ParameterShardingContract`](../../core/parameter_sharding.py) declarations.
+It keeps weight shards, input/output token layout and local KV-head geometry in
+one prepared description. The supported cached path uses TP weights, replicated
+tokens and logits, and complete sequence history for each local KV-head shard.
+SP and CP execution are rejected rather than converted implicitly. A local
+`KVCacheSpec.num_heads` always describes the storage actually allocated on that
+rank; a global head count must not be substituted for it.
+
+One model call becomes an explicit completion-ordered fused runtime operation;
+the engine executes its certified graph and owns cache publication. The native
+completion implementation lives in the inference backend and covers only the
+admitted synchronous/current-stream collective behavior. Other communication
+libraries need their own completion adaptation. Inference does not reuse
+training's autograd/replay adapter or import training code.
+
+Adaptation discovers module declarations once. Warm guards still check binding
+and process-group lifetime, while each engine call agrees current inputs and
+admission with its peers. Group ownership remains with the caller; rebuilding an
+adapter is required when its group, layout or computation contract changes.
+Canonical weight loading uses local parameter shapes and never infers checkpoint
+resharding. See the [engine's collective-call contract](../README.md#tensor-parallel-execution)
+for ordering, cache rollback and failure limits.
+
 One prepared adapter belongs to one engine. Rebuild it after topology, parameter
 schema, binding, layout, hook or guarded configuration changes. Ordinary module
 calls use prepared slots; custom attribute implementations retain Torch's full
 functional-call fallback.
+
+`parallel=None` selects local execution. A model-specific adapter can supply
+the immutable `TensorParallelExecution(group, process_group, rank, signature)`
+to `TorchModelAdapter`; `gpt_adapter` prepares it from the model's explicit
+component and parameter-sharding declarations. This native protocol admits
+replicated token/logit boundaries and complete context, with each cache spec
+describing the component's local head storage. The signature is rank-independent
+computation/layout metadata, not a checkpoint content hash. Callers must load
+shards and replicas of the same complete model version.
 
 Configuration guards cover explicit computation and preparation requirements:
 known Torch implementations' mathematical fields (for example RMSNorm epsilon,

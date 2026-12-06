@@ -1,6 +1,6 @@
 # Inference and explicit cache state
 
-Cached GPT execution and in-process concurrent serving support retained sessions
+Cached GPT execution, TP serving and DP replica routing support retained sessions
 for multi-turn agent inference. They reuse model computation, `WeightStore`, `PinnedPool`, `TorchBackend`
 and `Executor`. Training and inference remain independent sibling consumers.
 
@@ -66,6 +66,102 @@ FlashInfer paged attention currently requires matching query/KV dtype. FP8/FP4
 KV storage is not implemented. Buffers preserve their source dtype unless
 `buffer_dtypes` explicitly overrides a canonical buffer name.
 
+## Tensor-parallel cached execution
+
+`gpt_adapter` admits the native `tensor_parallel` and PyTorch DTensor
+`torch_tensor_parallel` attention implementations with `sequence_parallel=False`.
+They can be combined with `tensor_parallel_gelu` or `tensor_parallel_swiglu`
+FFNs through `GPTComponents` or `use_components`. Supply the same explicit
+`GroupSpec` and caller-owned native process group to the selected factories.
+The adapter binds these declarations; the engine does not discover model
+structure or decide which projection axes to shard.
+
+The layout is considered as one computation contract: QKV rows/output-projection
+columns and FFN intermediate dimensions are TP-sharded; input tokens and output
+logits are replicated. Each attention state stores only its rank's local KV
+heads, with complete token history for its sequences. Its `KVCacheSpec` describes
+this local storage. SP is disabled and CP has degree one. Sequence-sharded token
+inputs, context-sharded caches and vocabulary-parallel sampling are not
+implemented by this path. Serving can coordinate this collective engine through
+one TP leader, and route requests across independent replicas.
+
+Every process-group member calls `create`, `prefill`, `decode`, `release` and
+`close` in the same order. Prefill/decode require identical sequence identities,
+token values, phase, committed history lengths and model version across members.
+Chunk boundaries can vary between invocations, and batch rows can have different
+history lengths as long as all ranks agree. Each rank receives complete CPU
+logits. Direct engine callers coordinate generation choices themselves.
+`InferenceServing` on group-local rank zero can instead own request scheduling
+and sampling for the group, with the other ranks in `run_serving_worker`.
+
+The adapter freezes communication and layout descriptions during preparation.
+Native control operations live in the inference backend, and model collectives
+reuse `communication`. The whole model call is a completion-ordered
+`FusedOpContract` in the certified runtime graph; no training adapter or state
+manager is imported. Binding/lifetime guards remain active on subsequent calls.
+
+Admission is collective before model execution. An input disagreement or a
+rank-local reservation/weight-reader failure rejects the call on all members,
+undoes acquired resources and leaves committed histories unchanged. Successful
+execution is agreed before publishing appended lengths. A failure after
+execution starts invalidates the engine, and rollback/release still wait for
+confirmed runtime completion. Native group timeouts cover missing participants
+and failures during a collective; there is no communicator recovery. Unconfirmed
+completion keeps affected resources retained rather than returning their pages
+or weights to reuse. The caller initializes and retires its process groups.
+
+For a two-process CPU/Gloo example, save the following as `tp_inference.py` and
+run `torchrun --standalone --nproc-per-node=2 tp_inference.py` from an environment
+where TierWeave and Torch are available:
+
+```python
+from functools import partial
+import torch
+import torch.distributed as dist
+from tierweave.core import GroupSpec
+from tierweave.inference import InferenceEngine, gpt_adapter
+from tierweave.modeling.gpt import (
+    GPTConfig, build_gpt, build_sequential_gpt, use_components,
+)
+from tierweave.modeling.gpt.components import (
+    build_tensor_parallel_attention, tensor_parallel_gelu_mlp,
+)
+
+dist.init_process_group("gloo")
+try:
+    group = GroupSpec("tp", "tensor", tuple(range(dist.get_world_size())))
+
+    @use_components(
+        attention=partial(build_tensor_parallel_attention, group=group,
+                          process_group=dist.group.WORLD, sequence_parallel=False),
+        mlp=partial(tensor_parallel_gelu_mlp, group=group, process_group=dist.group.WORLD),
+    )
+    def tp_model(builder):
+        return build_sequential_gpt(builder)
+
+    # Demonstration initialization: identical seeds keep replicated weights equal.
+    torch.manual_seed(7)
+    config = GPTConfig(vocab_size=32, max_seq_len=32, hidden_size=16,
+                       num_heads=4, num_layers=2, intermediate_size=32)
+    model = build_gpt(config, model_factory=tp_model).eval()
+    with InferenceEngine(gpt_adapter(model), device="cpu", num_pages=16, page_size=2) as engine:
+        engine.create("agent")
+        engine.prefill(("agent",), torch.tensor([[1, 2]]))
+        logits = engine.prefill(("agent",), torch.tensor([[3, 4]]))
+        # Replicated logits and deterministic argmax choose the same next token.
+        token = logits[:, -1].argmax(-1, keepdim=True)
+        logits = engine.decode(("agent",), token)
+        engine.release("agent")
+        if dist.get_rank() == 0:
+            print(logits.shape)
+finally:
+    dist.destroy_process_group()
+```
+
+This example initializes a random TP model. Loading a real checkpoint requires
+the rank-local tensors described below; equal seeds do not partition an existing
+full-model checkpoint.
+
 ## Loading compute weights
 
 `inference.load_weights(adapter, source, device="cpu")` validates canonical
@@ -120,6 +216,14 @@ or envelope keys are rejected, not silently discarded. Explicit values can load
 a meta parameter template when its computation buffers permit preparation. The
 template's parameters, gradients, mode and storage are unchanged by loading.
 
+For distributed inference, canonical values are the rank's local computation
+weights, including complete replicas. The loader does not slice a full model
+checkpoint. Model recipes may use the explicit
+[`ParameterShardingContract`](../tierweave/core/parameter_sharding.py) coordinates
+to construct those local tensors, including QKV's disjoint row ranges. This is
+separate from online training-to-inference transfer or general cross-layout
+checkpoint resharding.
+
 Shared mechanisms already live in sibling `core` and `runtime` packages. Training
 and inference each consume `WeightStore`; they may own different instances in
 different processes or device groups. Reuse does not require shared physical
@@ -154,7 +258,7 @@ call. Admission reserves worst-case pages for
 the pool fills. This conservative policy sacrifices utilization for predictable
 completion; it does not evict another request.
 
-Handles expose `result(timeout)`, `stream(timeout)`, `cancel()` and
+Handles expose `result(timeout)`, `stream(timeout)`, `cancel()`, `retired` and
 `result_async()`. `generate` waits synchronously; `generate_async` integrates with
 asyncio. Streams have one consumer and bounded per-request queues; slow readers
 do not block other requests. Greedy is the default; temperature, top-k, top-p,
@@ -169,6 +273,118 @@ If runtime drain itself fails, resources remain retained because completion
 cannot be assumed; there is no force-free path that could recycle in-flight pages.
 Serving exclusively borrows its engine/cache until closed; `own_engine=True`
 also closes the engine. HTTP is deferred.
+
+`handle.retired` is a non-cancellable future for the worker's actual retirement
+decision. It completes after a temporary sequence is released or a successful
+session is safely retained for continuation; it fails if cleanup cannot be
+confirmed. Cancelling the public result future can finish much earlier and does
+not complete `retired`. Request routing uses this boundary to retain identities
+and load accounting until the underlying work has stopped.
+
+## TP serving and DP replica routing
+
+There is one `InferenceServing` per TP group, on group-local rank zero. It owns
+batch selection, chunk boundaries, sampling, cancellation and session lifecycle.
+Followers execute the resulting create/release/prefill/decode/stop commands in
+order. They keep their local weight/KV shards and use the existing collective
+engine; they do not independently schedule or sample. Output logits remain
+replicated and downloaded to CPU on every rank in this first implementation.
+
+The caller creates the engine and groups on every rank. Use the same shared
+`core.communication` topology and `runtime.distributed.ProcessGroups` machinery
+as other TierWeave computations; inference neither creates a second topology
+manager nor imports training adapters. Also supply a public Torch distributed
+Store, such as a caller-created `TCPStore`, `FileStore` or shared `PrefixStore`.
+All group members must reach setup and use the same Store namespace. The Store
+can be the one explicitly supplied to `dist.init_process_group(store=...)`; no
+private Torch rendezvous access is used.
+
+```python
+from tierweave.inference import InferenceServing, SamplingParams, run_serving_worker
+
+# Every rank already owns its engine and a reference to control_store.
+if engine.parallel.rank == 0:
+    with InferenceServing(engine, control_store=control_store,
+                          prefill_chunk_size=16, token_budget=64) as service:
+        session = service.create_session()
+        first = service.generate([1, 2, 3], SamplingParams(max_new_tokens=8), session_id=session)
+        # Tool execution may leave the entire TP group idle.
+        second = service.generate([4, 5], SamplingParams(max_new_tokens=8), session_id=session)
+        service.release_session(session)
+else:
+    run_serving_worker(engine, control_store=control_store)
+# Borrowed engines remain usable collectively after serving stops.
+engine.close()
+```
+
+The leader wakes followers through the CPU Store before entering the native
+command broadcast. An idle worker therefore holds no GPU collective and does
+not consume the model group's collective timeout. Store notification has a
+one-day timeout; this path does not provide heartbeats, restart or failover.
+Once execution starts, normal group timeouts and fail-stop completion rules
+apply. The caller keeps the Store and group alive until every worker exits.
+
+Command transport reuses the declared communication group and a runtime-owned
+allocation: a fixed header, 64 KiB of identity metadata and `8 * token_budget`
+bytes for int64 tokens on each rank. It never allocates batch times maximum
+context scratch. Buffers are included in backend accounting, remain owned until
+engine close and can be reused for another service with the same bounds.
+Changes to prepared bounds require a new engine. Setup agrees leader policy
+errors before followers enter the command loop; later invalid commands are
+rejected collectively. Native failures keep uncertain resources retained.
+
+`InferenceRouter` implements DP as independent serving replicas. Each endpoint
+may be a local `InferenceServing` or a `ServingClient` connected to a TP leader.
+Endpoints must have matching model limits and complete model version; callers
+also ensure they actually serve the same model. New requests choose the least
+loaded available replica, with retained-session count and rotation breaking
+ties. Creating a session chooses its owner once. Later turns, release and
+cancellation always go to that owner; KV is never copied to another replica.
+
+```python
+from tierweave.inference import InferenceRouter, ServingClient
+
+# The launcher supplies already connected, trusted multiprocessing Connections.
+# Each remote TP leader runs serve_connection(service, its_connection).
+clients = [ServingClient(connection) for connection in replica_connections]
+with InferenceRouter(clients, max_requests=256, max_sessions=128,
+                     own_replicas=True) as router:
+    session = router.create_session()
+    result = router.generate([1, 2, 3], SamplingParams(max_new_tokens=8), session_id=session)
+    continuation = router.generate([4, 5], SamplingParams(max_new_tokens=8), session_id=session)
+    router.release_session(session)
+```
+
+The router exclusively borrows its endpoints and bounds global request/session
+tables. In-flight load includes queued work until retirement, including cancelled
+results awaiting cleanup. Session owners do not change after failure, and
+accepted work is not silently retried. A synchronous capacity rejection may
+try another replica only for a new request without a session. Remote admission
+errors arrive through the returned handle and do not trigger replay.
+
+`serve_connection` and `ServingClient` adapt caller-established standard-library
+`multiprocessing.Connection` endpoints, including Pipe or Listener/Client. They
+send bounded JSON byte messages (8 MiB per frame), forward streams/cancellation
+and acknowledge actual retirement. There is no pickle transport, process
+launcher, HTTP server or Torch RPC manager. Request-forwarding threads and
+session-release waits are bounded by serving capacities. A lost connection fails
+outstanding retirement acknowledgements; it does not certify remote reclamation.
+Close waits for service cleanup and follows its existing engine-ownership option.
+
+Call blocking serving/client/router methods from application threads. Future
+callbacks run on completion threads and must not synchronously wait for other
+requests or close the router; hand such work to the application's executor or
+event loop. Router close cancels outstanding jobs, waits for retirement and
+releases sessions. It closes endpoints only with `own_replicas=True`.
+Close also reports earlier failed retirement acknowledgements, even after their
+completed handles have left the routing table. Healthy replicas can continue
+serving new work independently of a failed replica before router shutdown.
+
+This DP layer performs request routing across independent replicas. Attention-DP
+coupled to EP, pipeline execution, cached SP/CP and distributed inference MoE
+still need their own computation and scheduling contracts. Training and inference
+share group/transport/execution mechanisms while keeping their state and policies
+separate. No online weight synchronization or rollout coordination is added.
 
 ## Retained sessions for agent turns
 
@@ -222,8 +438,8 @@ partially appended turns are not rolled back to their starting history.
 `release_session` cancels a live job and waits for safe cache release on the
 serving worker. Its optional timeout stops waiting, not the release request.
 Unknown or already released session IDs raise `KeyError`. A cancelled asyncio
-wait can finish before worker cleanup; explicit release/service close provides
-the completion boundary. Service close also releases idle sessions, including
+wait can finish before worker cleanup; `handle.retired`, explicit release or
+service close provides the completion boundary. Service close also releases idle sessions, including
 when the engine is borrowed. If completion cannot be confirmed, resources stay
 retained and cleanup reports the failure.
 
@@ -294,8 +510,9 @@ Compatible layers reuse one plan per invocation, while new calls plan current
 metadata. Workspaces are separate from K/V capacity and retired after completion
 at adapter close. CUDA graph capture is not implemented.
 Mode tags alone still do not establish incremental cache support: FlashAttention-2/4,
-TE CP, parallel attention and recurrent attention need explicit compatible cache
-interfaces before they can use this engine.
+TE CP and recurrent attention need explicit compatible cache interfaces before
+they can use this engine. Native and PyTorch DTensor TP attention have an explicit
+local-head cache path with replicated tokens; this does not enable cached CP or SP.
 
 ## Internal low-precision computation
 
@@ -410,8 +627,9 @@ do not by themselves establish throughput parity or an advantage.
 ## Current limits and future coordination
 
 The fixed engine version, fixed-capacity KV allocation, one prepared adapter per
-engine, serial engine owner, single rank and CPU sampling are current
-implementation choices. They are not universal restrictions on future inference
+engine, serial engine owner, collective TP execution with replicated tokens,
+one serving leader per TP group and CPU sampling are current implementation choices.
+They are not universal restrictions on future inference
 or RL. Correctness boundaries remain: explicit complete model versions, live
 weight leases, no overwrite of live readers, qualified cache reuse, accounted
 resources and actual completion before reuse or retirement.

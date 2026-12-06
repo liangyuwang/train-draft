@@ -94,6 +94,7 @@ def backend_fixture(implementations=(), *, device="cuda", delays=()):
     backend._pending = []
     backend._last_cpu_communication = {}
     backend._closed = False
+    backend._drain_error = None
     backend._execution_lease = _ExecutionLease()
     backend._fused_implementations = MappingProxyType({item.protocol: item for item in implementations})
     return backend, cuda, log

@@ -52,7 +52,15 @@ by 128. The QKV/output projection scales belong to the physical checkpoint schem
 and native preparation stays in the inference backend. This does not add
 quantized KV storage or quantize the softmax core.
 
-FA2/FA4, CP/TP and TE wrappers still have no historical cache argument. Gated
+Native and official PyTorch TP accept the same explicit cache protocol with
+`sequence_parallel=False`. Tokens and output activations remain replicated;
+QKV heads and output-projection columns are sharded. `cache_spec()` describes
+rank-local heads, and `parallel_cache_head_range`/`parallel_cache_global_heads`
+identify their global interval. `parallel_token_layout` declares the activation
+layout. Cached calls reject SP before communication or cache writes; CP remains
+unsupported. Complete-sequence TP/SP training retains its original behavior.
+
+FA2/FA4, CP and TE wrappers still have no historical cache argument. Gated
 DeltaNet uses its own recurrence, gates and per-head normalization; the reference
 and FLA paths start each call at zero state and do not yet expose persistent state.
 

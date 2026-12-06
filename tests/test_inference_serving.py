@@ -14,6 +14,7 @@ class _Engine:
     """CPU logits with observable page allocation and an optional in-flight gate."""
 
     def __init__(self, *, pages=32, page_size=4, batch=4, gate=None, uniform=False, fail_call=None):
+        self.parallel = None
         self.limits = SimpleNamespace(max_seq_len=64, vocab_size=8)
         self.cache = SimpleNamespace(num_free_pages=pages, page_size=page_size, max_seq_len=64)
         self.max_batch_size = batch

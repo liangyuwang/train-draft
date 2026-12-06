@@ -2,9 +2,11 @@
 from concurrent.futures import Future
 import importlib.util
 import unittest
+from unittest import mock
 
 from tierweave.core import Lane, Task
-from tierweave.runtime.backends.torch import _CudaCompletion, _FutureCompletion
+from tierweave.runtime.backends.torch import TorchBackend, _CudaCompletion, _FutureCompletion
+from tierweave.runtime.fused import _ExecutionLease
 
 
 class _Event:
@@ -54,6 +56,82 @@ class CompletionTests(unittest.TestCase):
         self.assertIsNone(completion.wait())
         self.assertEqual(retained, [])
         self.assertTrue(event.waited)
+
+
+class CloseDrainTests(unittest.TestCase):
+    """Native event substitutes exercise cleanup without importing Torch."""
+
+    def backend(self, *completions):
+        backend = object.__new__(TorchBackend)
+        backend._closed = False
+        backend._drain_error = None
+        backend._execution_lease = _ExecutionLease()
+        backend._pending = list(completions)
+        backend._pool = mock.Mock()
+        backend._communication_pools = {"cpu": mock.Mock(), "device": mock.Mock()}
+        backend._release_device = mock.Mock()
+        return backend
+
+    def test_observed_action_failure_cannot_hide_new_event_drain_failure(self):
+        action_error = ValueError("action failed")
+        drain_error = RuntimeError("event synchronization failed")
+        event = mock.Mock()
+        event.synchronize.side_effect = drain_error
+        retained = [object()]
+        completion = _CudaCompletion(event, "cuda:0", None, retained, error=action_error)
+        with self.assertRaisesRegex(ValueError, "action failed"):
+            completion.done()
+        backend = self.backend(completion)
+
+        for _ in range(2):
+            with self.assertRaisesRegex(RuntimeError, "event synchronization failed") as caught:
+                backend.close()
+            self.assertIs(caught.exception, drain_error)
+            self.assertEqual(backend._pending, [completion])
+            self.assertEqual(len(retained), 1)
+            backend._release_device.assert_not_called()
+        event.synchronize.assert_called_once()
+        backend._pool.shutdown.assert_called_once_with(wait=True, cancel_futures=False)
+
+    def test_observed_action_failure_is_suppressed_only_after_successful_drain(self):
+        retained = [object()]
+        completion = _CudaCompletion(_Event(), "cuda:0", None, retained, error=ValueError("action failed"))
+        with self.assertRaisesRegex(ValueError, "action failed"):
+            completion.done()
+        backend = self.backend(completion)
+        backend.close()
+        backend.close()
+        self.assertTrue(completion._completed)
+        self.assertEqual(retained, [])
+        self.assertEqual(backend._pending, [])
+        backend._release_device.assert_called_once()
+
+    def test_unobserved_action_error_still_propagates_after_successful_drain(self):
+        retained = [object()]
+        completion = _CudaCompletion(_Event(), "cuda:0", None, retained, error=ValueError("action failed"))
+        backend = self.backend(completion)
+        with self.assertRaisesRegex(ValueError, "action failed"):
+            backend.close()
+        self.assertEqual(retained, [])
+        self.assertEqual(backend._pending, [])
+        backend._release_device.assert_called_once()
+        backend.close()
+
+    def test_drain_failure_takes_precedence_and_keeps_only_unfinished_resources(self):
+        future = Future()
+        future.set_exception(ValueError("unobserved CPU action failed"))
+        cpu = _FutureCompletion(future)
+        safe = _CudaCompletion(_Event(), "cuda:0", None, [object()])
+        event = mock.Mock()
+        event.synchronize.side_effect = RuntimeError("event not drained")
+        unsafe = _CudaCompletion(event, "cuda:0", None, [object()])
+        backend = self.backend(cpu, safe, unsafe)
+        with self.assertRaisesRegex(RuntimeError, "event not drained"):
+            backend.close()
+        self.assertEqual(backend._pending, [unsafe])
+        self.assertEqual(safe._retained, [])
+        self.assertEqual(len(unsafe._retained), 1)
+        backend._release_device.assert_not_called()
 
 
 @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch is not installed (no installation attempted)")

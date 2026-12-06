@@ -46,7 +46,8 @@ class ComponentRegistryTests(unittest.TestCase):
         self.assertTrue(all("decode" in row["modes"] for row in rows))
         self.assertEqual({row["name"] for row in rows if row["kind"] == "attention"},
                          {"sdpa", "eager", "flashinfer", "flashinfer_fp8", "flashinfer_nvfp4",
-                          "flashinfer_fp8_quantized", "flashinfer_nvfp4_quantized"})
+                          "flashinfer_fp8_quantized", "flashinfer_nvfp4_quantized",
+                          "tensor_parallel", "torch_tensor_parallel"})
         self.assertEqual({row["name"] for row in rows if row["kind"] == "embedding"}, {"learned"})
         self.assertEqual({row["name"] for row in rows if row["kind"] == "norm"},
                          {"rms_norm", "torch_rms_norm", "liger_rms_norm"})
@@ -66,7 +67,7 @@ class ComponentRegistryTests(unittest.TestCase):
             info = get_component_info(kind, name)
             self.assertEqual(info.modes, ("training", "prefill", "decode"))
             self.assertIn(info, list_components(kind, mode="decode"))
-        for name in ("sdpa", "eager"):
+        for name in ("sdpa", "eager", "tensor_parallel", "torch_tensor_parallel"):
             self.assertEqual(get_component_info("attention", name).modes, ("training", "prefill", "decode"))
         self.assertEqual(get_component_info("attention", "flashinfer").modes, ("prefill", "decode"))
         for name in ("flash_attn", "context_parallel"):

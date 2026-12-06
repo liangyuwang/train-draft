@@ -232,6 +232,7 @@ class TorchBackend:
         self._pending: list[Completion] = []
         self._last_cpu_communication: dict[str, Completion] = {}
         self._closed = False
+        self._drain_error: BaseException | None = None
         self._execution_lease = _ExecutionLease()
         self.profiler = RuntimeProfiler() if profile else None
         self._communication_groups: Any = None
@@ -548,21 +549,34 @@ class TorchBackend:
     def close(self) -> None:
         """Drain this backend's work before releasing buffers and worker threads."""
         if self._closed:
+            if self._drain_error is not None:
+                raise self._drain_error
             return
         self._execution_lease.close()
         self._closed = True
         first_error: BaseException | None = None
+        drain_error: BaseException | None = None
+        unfinished: list[Completion] = []
         for completion in self._pending:
             observed = getattr(completion, "_error_observed", False)
             try:
                 completion.wait()
             except BaseException as exc:
-                if not observed and first_error is None:
+                if isinstance(completion, _CudaCompletion) and not completion._completed:
+                    # An observed action error does not certify later native
+                    # event completion. Keep its storage and device claim alive.
+                    unfinished.append(completion)
+                    if drain_error is None:
+                        drain_error = exc
+                elif not observed and first_error is None:
                     first_error = exc
         self._pool.shutdown(wait=True, cancel_futures=False)
         for pool in self._communication_pools.values():
             pool.shutdown(wait=True, cancel_futures=False)
-        self._pending.clear()
+        self._pending = unfinished
+        if drain_error is not None:
+            self._drain_error = drain_error
+            raise drain_error
         self._release_device()
         if first_error is not None:
             raise first_error
