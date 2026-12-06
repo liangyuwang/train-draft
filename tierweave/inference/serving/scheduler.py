@@ -1,4 +1,4 @@
-"""Bounded generation with one thread owning local or TP engine execution.
+"""Bounded generation with one thread owning local or distributed engine execution.
 
 The service borrows its engine exclusively until close. Sessions retain cache
 between generation jobs; HTTP and shared prefixes remain outside this interface.
@@ -67,11 +67,11 @@ class InferenceServing:
                  token_budget: int = 1024, max_sessions: int = 128,
                  own_engine: bool = False, control_store: Any = None) -> None:
         if engine.parallel is not None and engine.parallel.rank != 0:
-            raise ValueError("Only the TP group leader schedules requests; other ranks call run_serving_worker")
+            raise ValueError("Only the replica group leader schedules requests; other ranks call run_serving_worker")
         if engine.parallel is not None and control_store is None:
-            raise ValueError("TP serving requires an explicit CPU control_store")
+            raise ValueError("Distributed serving requires an explicit CPU control_store")
         if engine.parallel is None and control_store is not None:
-            raise ValueError("A control store is only used by a TP serving group")
+            raise ValueError("A control store is only used by a distributed serving group")
         maximum = engine.max_batch_size
         batch = maximum if max_batch_size is None else max_batch_size
         configuration_error = None

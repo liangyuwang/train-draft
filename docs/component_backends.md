@@ -417,7 +417,7 @@ No tensor value, native handle or dynamic quantization scale is serialized.
 | --- | --- | --- | --- |
 | `context_parallel` | `cp` | `native` | Gloo, NCCL |
 | `tensor_parallel`, `torch_tensor_parallel` | `tp` | `native` | Gloo, NCCL |
-| `expert_parallel` | `ep` | `native` | Gloo, NCCL |
+| `expert_parallel`, `replicated_expert_parallel` | `ep` | `native` | Gloo, NCCL |
 | `te_context_parallel` | `cp` | `transformer_engine` | NCCL |
 | `deep_ep_deepgemm` | `ep` | `deep_ep` | NCCL |
 | `flash_comm` | `ep` | `flash_comm` | NCCL |
@@ -487,6 +487,7 @@ The catalogue contains:
 | Low-precision dense FFN (`mlp` slot) | `flashinfer_fp8_gelu`, `flashinfer_fp8_swiglu`, `flashinfer_nvfp4_gelu`, `flashinfer_nvfp4_swiglu` | prefill, decode |
 | Prequantized dense FFN (`mlp` slot) | `flashinfer_fp8_quantized_gelu`, `flashinfer_fp8_quantized_swiglu`, `flashinfer_nvfp4_quantized_gelu`, `flashinfer_nvfp4_quantized_swiglu` | prefill, decode |
 | MoE (`mlp` slot) | `expert_parallel`, `scattermoe`, `sonicmoe`, `deep_ep_deepgemm`, `flash_comm` | training, prefill, decode |
+| Replicated EP MoE (`mlp` slot) | `replicated_expert_parallel` | prefill, decode |
 | Low-precision MoE (`mlp` slot) | `flashinfer_fp8_moe`, `flashinfer_nvfp4_moe` | prefill, decode |
 | Prequantized MoE (`mlp` slot) | `flashinfer_fp8_quantized_moe`, `flashinfer_nvfp4_quantized_moe` | prefill, decode |
 | Norm | `rms_norm`, `torch_rms_norm`, `liger_rms_norm` | training, prefill, decode |
@@ -495,11 +496,22 @@ The catalogue contains:
 | Prequantized Head | `flashinfer_fp8_quantized`, `flashinfer_nvfp4_quantized` | prefill, decode |
 
 `context_parallel` needs explicit `group` (`GroupSpec`) and `process_group`
-(native handle); `expert_parallel` additionally needs `num_experts`.
+(native handle); `expert_parallel` and `replicated_expert_parallel` additionally
+need `num_experts`.
 Bind them with `partial` as in [module parallelism](module_parallelism.md).
 `te_context_parallel` uses the same pair and requires the TE training adapter.
 Catalogue membership does not imply every factory can be invoked with config
 alone or with arbitrary combinations of arguments.
+
+`build_replicated_expert_parallel_moe` retains native GELU expert computation
+and complete expert parameter ownership. It partitions replicated token rows
+before dispatch and gathers outputs back to the replicated boundary, including
+empty local token owners during decode. Its contracts declare forward-only
+communication, eval and disabled gradients. The inference adapter admits this
+recipe alone or with TP on the same group with SP disabled. Independent-token
+`expert_parallel`, DeepEP and FlashComm remain outside cached inference's
+admitted EP layouts. See [expert routing](module_parallelism.md#expert-routing)
+for ownership declarations and the unchanged independent-token training path.
 
 ## Official PyTorch TP/SP Attention
 

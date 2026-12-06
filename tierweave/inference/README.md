@@ -7,14 +7,14 @@ There is no dependency on training.
 
 | Source | Responsibility |
 | --- | --- |
-| [contracts.py](contracts.py) | Model-independent `InferenceAdapter`, `ModelLimits` and `TensorParallelExecution` |
+| [contracts.py](contracts.py) | Model-independent `InferenceAdapter`, `ModelLimits`, `DistributedExecution` and `PipelineExecution` |
 | [adapters](adapters/README.md) | Prepared model admission, parameter injection and GPT adaptation |
 | [backends](backends/README.md) | Paged tensor access, cache-specific kernels/workspaces and native distributed control adaptation |
 | [backends/connection.py](backends/connection.py) | `ServingClient` / `serve_connection`: serving endpoints over a caller-established trusted connection |
 | [weights.py](weights.py) | Canonical compute-weight validation and loading into a fresh runtime `WeightStore` |
 | [engine](engine/README.md) | `InferenceEngine`: cached execution transactions and lifecycle; graph construction and communication certification |
 | [state](state/README.md) | `PagedKVCache`: bounded pages, sequence lengths and transactional append reservations |
-| [serving](serving/README.md) | Generation handles, leader-owned scheduling, retained sessions, TP workers and DP replica routing |
+| [serving](serving/README.md) | Generation handles, leader-owned scheduling, retained sessions, distributed workers and DP replica routing |
 | [__init__.py](__init__.py) | Public exports; importing them does not load Torch or kernels |
 
 Public entry points remain under `tierweave.inference`. Internal code imports
@@ -41,11 +41,11 @@ turns; submit only each turn's new tokens. `release_session()` waits for safe
 release, and service close releases all its sessions. One session permits one
 live job, while idle sessions retain pages without occupying a batch slot. See
 the [session contract](../../docs/inference_design.md#retained-sessions-for-agent-turns)
-for pending-token handling, capacity and cancellation. TP serving and DP replica
+for pending-token handling, capacity and cancellation. Distributed serving and DP replica
 routing compose these same interfaces. HTTP, prefix sharing and session migration
 are not implemented.
 
-## Tensor-parallel execution
+## Distributed execution
 
 The distributed engine path admits TP computation with replicated tokens and
 logits. Attention stores only its local KV heads, while each rank retains the
@@ -54,6 +54,22 @@ declared TP parameter shards. SP is disabled and CP has degree one; neither
 sequence-sharded input nor distributed context-cache execution is implemented.
 Weight, token and KV layouts are checked together by the adapter rather than
 inferred independently by the engine or allocator.
+
+`build_replicated_expert_parallel_moe` adds complete-expert EP with replicated
+token boundaries: each token is routed once, and outputs are restored on every
+rank. Native TP and EP can share the same group and handle; separate nested groups
+are not admitted. `gpt_adapter` binds their declarations through one
+`DistributedExecution` contract.
+
+For PP, `build_pipeline_gpt` constructs only the chunk declared for its rank by
+the shared `PipelineLayout`; `gpt_pipeline_adapter` admits that local computation.
+Each stage owns its weights and KV and receives explicit positions. Ordered
+stage-boundary transfers and the final-logit broadcast reuse shared communication
+and runtime completion. The initial path requires one chunk per rank and at
+least one whole block per stage, with registered components and default GPT
+blocks. Custom block/model composition, cross-stage shared state, virtual stages,
+TP/EP inside a stage and overlapped microbatches are not implemented. See the
+[EP and PP examples](../../docs/inference_design.md#expert-parallel-cached-execution).
 
 The low-level engine API is collective: every member of the declared process
 group calls it in the same order. Create and release the same sequence identities,
@@ -86,7 +102,7 @@ this path does not implement communicator recovery or fault-tolerant serving.
 
 `InferenceRouter(replicas)` accepts local `InferenceServing` instances or
 `ServingClient(connection)` endpoints. Each replica may be a single-rank service
-or the leader of a TP group. A remote leader runs
+or the leader of a TP, EP or PP execution group. A remote leader runs
 `serve_connection(service, connection)` on the other end of a caller-established
 trusted connection; this adapter creates neither processes nor process groups.
 Replicas must have matching model limits and model versions, with independently
@@ -114,8 +130,9 @@ Router close cancels and joins its jobs and releases its retained sessions.
 `own_replicas=True` also closes the endpoints; otherwise they remain caller-owned.
 Closing a remote endpoint closes its service, while the service's `own_engine`
 option controls engine ownership. These mechanisms implement independent DP
-replicas over local or connected endpoints; PP, distributed EP, SP/CP execution,
-cross-replica KV sharing and train/inference coordination remain future work.
+replicas over local or connected endpoints. Attention-DP coupled to EP, cached
+SP/CP execution, cross-replica KV sharing and train/inference coordination remain
+future work.
 
 ## Computation weights
 
@@ -132,8 +149,9 @@ Logits and KV storage use independent adapter dtype declarations. See the
 for exact source validation, dtype, ownership and version rules. Loading reuses
 runtime storage without depending on training checkpointing, and does not provide
 online updates or cross-layout resharding.
-For TP, sources must contain each rank's exact local parameter tensors and its
-replicated parameters. The loader does not partition a full checkpoint or infer
+For TP, EP and PP, sources must contain each rank's exact local parameter tensors
+and its replicated parameters. EP expert paths retain global expert IDs; PP
+paths retain global block IDs. The loader does not partition a full checkpoint or infer
 a shard layout from source shapes. Model recipes can construct these local
 inputs from the explicit shared parameter-sharding declarations.
 

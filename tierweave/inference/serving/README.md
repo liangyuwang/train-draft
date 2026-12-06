@@ -8,7 +8,7 @@ physical KV storage or native communication implementations.
 | --- | --- |
 | [generation.py](generation.py) | `SamplingParams`, `TokenEvent`, `GenerationResult` and `GenerationHandle` |
 | [scheduler.py](scheduler.py) | `InferenceServing`: bounded admission, batching, sampling, retained sessions and safe retirement |
-| [worker.py](worker.py) | `run_serving_worker`: ordered TP follower execution and stop/engine ownership |
+| [worker.py](worker.py) | `run_serving_worker`: ordered distributed follower execution and stop/engine ownership |
 | [routing.py](routing.py) | `InferenceRouter`: DP replica selection, session affinity and retirement accounting |
 | [__init__.py](__init__.py) | Public serving exports without eager tensor imports |
 
@@ -18,6 +18,8 @@ session ownership and request retirement together. Splitting source files does
 not create extra state owners or alter execution order. Followers execute the
 leader's commands; only the leader admits requests and samples tokens. Native
 command transport remains in the [distributed backend](../backends/distributed.py).
+The same leader/worker protocol serves TP, native EP, same-group TP+EP and basic
+PP; stage zero remains the scheduling owner when the last stage produces logits.
 
 Generation types are independent of the scheduler. The router and the
 [connection backend](../backends/connection.py) consume them directly. A handle's
@@ -34,5 +36,5 @@ completion callbacks. The connection backend adapts caller-established trusted
 connections and follows the service's existing engine-ownership option; it does
 not launch processes or choose replicas.
 
-See the [inference guide](../../../docs/inference_design.md#tp-serving-and-dp-replica-routing)
-for TP setup, DP routing and retained-session examples.
+See the [inference guide](../../../docs/inference_design.md#distributed-serving-and-dp-replica-routing)
+for distributed setup, DP routing and retained-session examples.

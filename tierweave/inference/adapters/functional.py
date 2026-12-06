@@ -11,7 +11,7 @@ from ...core.parameter_execution import ParameterCheckPlan, bind_parameter_check
 from ...core.parameter_layout import bind_parameter_views
 from ...runtime.backends.module import ParameterInjection
 from ...runtime.parameter_layout import packed_view
-from ..contracts import ModelLimits, TensorParallelExecution
+from ..contracts import ModelLimits, DistributedExecution
 from .guards import PreparedModelGuards
 
 
@@ -40,6 +40,8 @@ class TorchModelAdapter:
     their defaults. Floating scales require explicit overrides when using a
     dense default. Buffers preserve their source dtype unless ``buffer_dtypes``
     explicitly names a canonical buffer. Tied aliases share one declaration.
+    ``output_width`` defaults to the vocabulary size; a pipeline stage declares
+    its hidden boundary width while retaining the full model's limits.
 
     Prepared descriptions retain module references, names, layouts and guards.
     They never retain invocation tensors or leases. Kernel backends and copied
@@ -50,19 +52,23 @@ class TorchModelAdapter:
     def __init__(self, module: Any, *, limits: ModelLimits, cache_specs: Sequence[KVCacheSpec],
                  dtype: Any = None, parameter_names: Mapping[str, str] | None = None,
                  parameter_dtypes: Mapping[str, Any] | None = None,
-                 output_dtype: Any = None, cache_dtype: Any = None,
+                 output_dtype: Any = None, cache_dtype: Any = None, output_width: int | None = None,
                  buffer_dtypes: Mapping[str, Any] | None = None,
                  call_kwargs: Callable[[Any, Mapping[str, Any]], Mapping[str, Any]] = _cached_kwargs,
                  prepare_backends: Callable[[Any], Mapping[str, Any]] | None = None,
                  prepare_compute: Callable[[Any], Any] | None = None,
-                 parallel: TensorParallelExecution | None = None,
+                 parallel: DistributedExecution | None = None,
                  guard_attributes: Sequence[tuple[str, str]] = ()) -> None:
         import torch
 
         if not isinstance(limits, ModelLimits):
             raise TypeError("limits must be explicit ModelLimits")
-        if parallel is not None and not isinstance(parallel, TensorParallelExecution):
-            raise TypeError("parallel must be a prepared TensorParallelExecution")
+        if parallel is not None and not isinstance(parallel, DistributedExecution):
+            raise TypeError("parallel must be a prepared DistributedExecution")
+        output_width = limits.vocab_size if output_width is None else output_width
+        if type(output_width) is not int or output_width < 1:
+            raise ValueError("output_width must be a positive integer")
+        self.output_width = output_width
         self.parallel = parallel
         specs = tuple(cache_specs)
         if not specs or any(not isinstance(spec, KVCacheSpec) for spec in specs):
@@ -192,6 +198,11 @@ class TorchModelAdapter:
     def check(self) -> None:
         if self._closed:
             raise RuntimeError("Inference adapter is closed")
+        pipeline = None if self.parallel is None else self.parallel.pipeline
+        width = (pipeline.hidden_size if pipeline is not None
+                 and pipeline.stage < pipeline.layout.physical_stages - 1 else self.limits.vocab_size)
+        if self.output_width != width:
+            raise ValueError("Adapter output width differs from its declared execution boundary")
         self._guards.check(dynamic_topology=self._injection.slots is None)
         self._injection.check_schema()
 
@@ -212,9 +223,10 @@ class TorchModelAdapter:
                                      kwargs=self._call_kwargs(positions, cache))
         if any(value._version != version for value, version in self._buffer_versions):
             raise RuntimeError("Inference model mutated a frozen computation buffer")
-        if (not isinstance(result, torch.Tensor) or result.shape != (*tokens.shape, self.limits.vocab_size)
+        if (not isinstance(result, torch.Tensor) or result.shape != (*positions.shape, self.output_width)
                 or result.dtype != self.output_dtype or result.device != self._device):
-            raise ValueError("Adapted model must return logits matching batch/query, vocabulary, dtype and device")
+            raise ValueError("Adapted model logits or pipeline hidden states must match batch/query, "
+                             "declared width, dtype and device")
         return result
 
     def close(self) -> None:

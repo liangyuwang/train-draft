@@ -10,6 +10,7 @@ allocator. Start with [gpt.py](gpt.py) for the reference GPT or
 | [functional.py](functional.py) | `TorchModelAdapter`: prepared parameter/buffer injection, explicit cached calls and optional computation-resource ownership |
 | [guards.py](guards.py) | Internal `PreparedModelGuards`: model structure/configuration/layout snapshots, attribute-access plans and warm checks |
 | [gpt.py](gpt.py) | `gpt_adapter`: GPT limits, component precision admission and cache/computation backend selection |
+| [pipeline.py](pipeline.py) | `gpt_pipeline_adapter`: explicit local GPT stage admission, global pipeline schema and hidden-boundary width |
 | [__init__.py](__init__.py) | Public adapter factories without eager tensor or optional-kernel imports |
 
 The [shared injection mechanism](../../runtime/backends/module.py) preserves
@@ -25,7 +26,7 @@ documented separately.
 physical dtypes, including packed weights and scales. The optional constructor
 `dtype` supplies a default cast for ordinary FP16/BF16/FP32 parameters; explicit
 per-parameter entries override it, and raw FP8/integer slots retain their dtype.
-There is no global adapter dtype. `output_dtype` validates logits and
+There is no global adapter dtype. `output_dtype` validates computation outputs and
 `cache_dtype` selects KV storage independently. A single ordinary parameter dtype
 can supply their defaults; multiple ordinary dtypes or no ordinary floating
 parameters require explicit values. Frozen
@@ -59,8 +60,9 @@ Distributed admission binds the model's explicit group, native process-group
 handle, component communication signatures and
 [`ParameterShardingContract`](../../core/parameter_sharding.py) declarations.
 It keeps weight shards, input/output token layout and local KV-head geometry in
-one prepared description. The supported cached path uses TP weights, replicated
-tokens and logits, and complete sequence history for each local KV-head shard.
+one prepared description. Native TP uses local weight/KV-head shards; EP uses
+declared complete-expert ownership. Both preserve replicated tokens and logits
+with complete sequence history, and can share one native group and handle.
 SP and CP execution are rejected rather than converted implicitly. A local
 `KVCacheSpec.num_heads` always describes the storage actually allocated on that
 rank; a global head count must not be substituted for it.
@@ -85,7 +87,7 @@ and process-group lifetime, while each engine call agrees current inputs and
 admission with its peers. Group ownership remains with the caller; rebuilding an
 adapter is required when its group, layout or computation contract changes.
 Canonical weight loading uses local parameter shapes and never infers checkpoint
-resharding. See the [engine's collective-call contract](../README.md#tensor-parallel-execution)
+resharding. See the [engine's collective-call contract](../README.md#distributed-execution)
 for ordering, cache rollback and failure limits.
 
 One prepared adapter belongs to one engine. Rebuild it after topology, parameter
@@ -94,13 +96,24 @@ calls use prepared slots; custom attribute implementations retain Torch's full
 functional-call fallback.
 
 `parallel=None` selects local execution. A model-specific adapter can supply
-the immutable `TensorParallelExecution(group, process_group, rank, signature)`
+the immutable `DistributedExecution(group, process_group, rank, signature)`
 to `TorchModelAdapter`; `gpt_adapter` prepares it from the model's explicit
 component and parameter-sharding declarations. This native protocol admits
 replicated token/logit boundaries and complete context, with each cache spec
 describing the component's local head storage. The signature is rank-independent
 computation/layout metadata, not a checkpoint content hash. Callers must load
-shards and replicas of the same complete model version.
+shards and replicas of the same complete model version. EP additionally supplies
+a rank-independent `schema` normalized from explicit expert ownership.
+
+`gpt_pipeline_adapter` reuses GPT precision admission, kernel preparation and
+parameter injection for the module returned by `build_pipeline_gpt`. Its
+`PipelineExecution(layout, stage, hidden_size)` names the shared placement
+contract; global schema agreement permits different local parameter/cache keys.
+`TorchModelAdapter.output_width` defaults to the vocabulary size; PP uses the
+hidden width on intermediate stages while preserving full-model token limits.
+Output shape follows the explicit `[batch, query]` positions, so later stages
+can consume hidden tensors. Guarded stage metadata and layout identity cannot
+change after adaptation. There is no separate pipeline injection mechanism.
 
 Configuration guards cover explicit computation and preparation requirements:
 known Torch implementations' mathematical fields (for example RMSNorm epsilon,

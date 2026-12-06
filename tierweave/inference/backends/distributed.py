@@ -21,7 +21,8 @@ from ...runtime.fused import FusedImplementation
 from ...runtime.memory import PinnedPool
 
 
-NATIVE_TP_FORWARD = "tierweave.inference.native_tp.forward.v1"
+NATIVE_DISTRIBUTED_FORWARD = "tierweave.inference.native_distributed.forward.v1"
+NATIVE_PIPELINE_TRANSFER = "tierweave.inference.pipeline_transfer.v1"
 _PACKET_SIZE = 6  # call ordinal, local failure, four signed SHA-256 words
 _COMMANDS = ("create", "release", "prefill", "decode", "stop")
 _COMMAND_HEADER_SIZE = 7  # ordinal, opcode, bytes, rows, columns, close, failure
@@ -32,16 +33,18 @@ class CommandRejected(RuntimeError):
 
 
 def _finish_current_stream(context: TaskContext) -> None:
-    """Bundled native TP operations finish on CPU or join the calling stream.
+    """Bundled native operations finish on CPU or join the calling stream.
 
     Runtime records task completion after this point. This certifies neither
     arbitrary external kernels nor background streams or launch overlap.
     """
 
 
-def native_tp_fused_implementations() -> tuple[FusedImplementation, ...]:
-    return (FusedImplementation(NATIVE_TP_FORWARD, _finish_current_stream,
-                                lanes=(Lane.COMPUTE,)),)
+def native_distributed_fused_implementations() -> tuple[FusedImplementation, ...]:
+    return (FusedImplementation(NATIVE_DISTRIBUTED_FORWARD, _finish_current_stream,
+                                lanes=(Lane.COMPUTE,)),
+            FusedImplementation(NATIVE_PIPELINE_TRANSFER, _finish_current_stream,
+                                lanes=(Lane.COMM,)))
 
 
 class DistributedInferenceBackend:
@@ -120,10 +123,10 @@ class DistributedInferenceBackend:
     def validate_context(self, context: TaskContext, *, signature: str) -> None:
         contract = context.fused
         if (context.lane is not Lane.COMPUTE or context.communication_order is None
-                or contract is None or contract.protocol != NATIVE_TP_FORWARD
+                or contract is None or contract.protocol != NATIVE_DISTRIBUTED_FORWARD
                 or contract.group != self.group.name or contract.signature != signature
                 or contract.ordering != "completion"):
-            raise ValueError("Native TP inference requires its prepared compute communication contract")
+            raise ValueError("Native distributed inference requires its prepared compute communication contract")
         self.check()
         context.retain(self, self.process_group)
 
@@ -402,4 +405,5 @@ class DistributedInferenceBackend:
         self._closed = True
 
 
-__all__ = ("CommandRejected", "DistributedInferenceBackend", "NATIVE_TP_FORWARD", "native_tp_fused_implementations")
+__all__ = ("CommandRejected", "DistributedInferenceBackend", "NATIVE_DISTRIBUTED_FORWARD",
+           "NATIVE_PIPELINE_TRANSFER", "native_distributed_fused_implementations")

@@ -10,7 +10,8 @@ pools and completion reuse [runtime backends](../../runtime/backends/README.md).
 | --- | --- |
 | [torch.py](torch.py) | Runtime-backed KV storage, per-call tensor geometry, mutation guards and paged computation views |
 | [flashinfer.py](flashinfer.py) | Prepared optional FlashInfer workspace, wrappers and paged attention execution |
-| [distributed.py](distributed.py) | Borrowed Gloo/NCCL control binding, bounded leader command broadcast, all-rank call agreement and native TP completion adaptation |
+| [distributed.py](distributed.py) | Borrowed Gloo/NCCL control binding, bounded leader command broadcast, all-rank call agreement and native TP/EP completion adaptation |
+| [pipeline.py](pipeline.py) | `PipelineTransport`: prepared stage-boundary payloads, shared P2P/broadcast operations and tracked runtime completion |
 | [connection.py](connection.py) | `ServingClient` / `serve_connection`: bounded streaming and control messages over a caller-established trusted connection |
 | [__init__.py](__init__.py) | Inert package entry |
 
@@ -54,7 +55,7 @@ fail-stop: buffers remain retained because completion is unconfirmed. A destroye
 or replaced group requires rebuilding the engine; the backend never destroys a
 borrowed group.
 
-Serving prepares an additional fixed command allocation on every TP rank.
+Serving prepares an additional fixed command allocation on every execution-group rank.
 Group-local rank zero broadcasts create, release, prefill, decode and stop
 commands through the shared `broadcast` implementation. Other ranks receive
 the same sequence identities and current token inputs; they do not schedule or
@@ -89,10 +90,18 @@ The scratch buffers remain owned until engine close and can be reused by later
 serving sessions with the same bounds. Changing bounds requires rebuilding the
 engine; command order must remain serialized with the model collectives.
 
-The native TP fused completion adapter certifies synchronous CPU operations and
+The native distributed fused completion adapter certifies synchronous CPU operations and
 CUDA operations joined to the current compute stream. Runtime owns the task's
 completion event and retained tensor lifetime. External kernels/background
 streams need their own completion adapter and are not covered by this protocol.
+
+PP uses the same control backend and public Store. `PipelineTransport` owns the
+native P2P/broadcast adaptation, while the execution graph owns stage order and
+all-rank preparation votes. Payloads are allocated or validated before posting a
+matched transfer. Every native Work is tracked by its COMM task; runtime retains
+payloads through actual completion. The transport has no persistent tensor
+allocation and borrows its group. This sequential pipeline has no microbatch or
+communication/computation overlap policy.
 
 The [connection backend](connection.py) imports public generation records and
 handles from [serving/generation.py](../serving/generation.py), without importing

@@ -7,7 +7,7 @@ contracts; each file's opening index identifies its implementations.
 | File | Main entries and responsibility |
 | --- | --- |
 | [dense.py](dense.py) | `gelu_mlp`, `swiglu_mlp`, `tensor_parallel_{gelu,swiglu}_mlp`, `liger_swiglu_mlp`, `flashinfer_{fp8,nvfp4}_{gelu,swiglu}_mlp` and corresponding `_quantized_` factories; dense projections with activation or gating |
-| [moe.py](moe.py) | `build_expert_parallel_moe`, `build_scattermoe`, `build_sonicmoe`, `build_deep_ep_deepgemm_moe`, `build_flash_comm_moe`, `flashinfer_fp8_moe`, `flashinfer_nvfp4_moe`; routing, expert computation and combine |
+| [moe.py](moe.py) | `build_expert_parallel_moe`, `build_replicated_expert_parallel_moe`, `build_scattermoe`, `build_sonicmoe`, `build_deep_ep_deepgemm_moe`, `build_flash_comm_moe`, `flashinfer_fp8_moe`, `flashinfer_nvfp4_moe`; routing, expert computation and combine |
 | [__init__.py](__init__.py) | Dense and MoE factory exports |
 
 Dense backend comparisons require matching activation, gating, widths, bias and
@@ -63,6 +63,15 @@ communication requirements. Consult their registrations before comparing them.
 Caller-owned groups and external buffers remain explicit. Expert packs describe
 physical weight views while preserving logical optimizer parameters; planned
 training binds those views, while standalone paths may pack weights.
+
+`replicated_expert_parallel` is the native forward-only EP choice for cached
+prefill/decode. It partitions replicated token rows, dispatches each token once
+to selected experts, and gathers outputs back into replicated order. Empty token
+owners still participate. Global expert parameter names and explicit ownership
+declarations preserve complete matrices; the inference adapter admits standalone
+EP or same-group TP/EP with SP disabled. The existing `expert_parallel` retains
+its independent-token training behavior. See
+[expert routing](../../../../../docs/module_parallelism.md#expert-routing).
 
 `deep_ep_deepgemm` composes router/expert parameters and EP routing here. Its
 [DeepGEMM backend](../../../backends/deep_gemm.py) owns BF16 grouped computation,

@@ -9,6 +9,7 @@ from .config import GPTComponents, GPTConfig
 from .composition import BlockFactory, ExecutionPart, GPTBuilder, ModelFactory
 from ...core.module_effects import declare_composed_forward_rng
 from ...core.model_state import KVCacheSpec
+from ...core.pipeline_layout import PipelineLayout
 
 
 def build_transformer_block(builder: GPTBuilder, layer_index: int) -> Any:
@@ -127,10 +128,55 @@ def build_sequential_gpt(builder: GPTBuilder, *, split_blocks: bool = False) -> 
     The default block declares attention and FFN residual stages. Custom blocks
     must supply their own mathematically equivalent declaration.
     """
+    return _build_gpt_sequence(builder, split_blocks=split_blocks)
+
+
+def build_pipeline_gpt(builder: GPTBuilder, *, layout: PipelineLayout, rank: int) -> Any:
+    """Build only the declared local chunk of the sequential GPT computation.
+
+    ``layout.chunks`` uses canonical ``embedding``, ``blocks.N`` and ``head``
+    identifiers in execution order. Every pipeline path must cover that complete
+    sequence exactly once. This factory supplies model computation and local
+    cache geometry only; callers own stage scheduling, communication and state.
+    The initial stage form has one chunk and at least one complete block per rank.
+    """
+    if not isinstance(layout, PipelineLayout):
+        raise TypeError("Pipeline GPT requires an explicit PipelineLayout")
+    if layout.virtual_chunks != 1 or not layout.chunks:
+        raise ValueError("Pipeline GPT requires one explicit chunk per rank")
+    if builder._block_factory is not build_transformer_block:
+        raise ValueError("Pipeline GPT currently requires the default transformer block factory")
+    if any(not isinstance(getattr(choices, kind), str)
+           for choices in (builder.components, *builder.layer_components)
+           for kind in ("embedding", "attention", "mlp", "norm", "head")):
+        raise ValueError("Pipeline GPT currently requires registered component names, not custom factories")
+    expected = ("embedding", *(f"blocks.{index}" for index in range(builder.config.num_layers)), "head")
+    for path in layout.topology.pipeline_paths:
+        declared = tuple(name for member in path.ranks for name in layout.chunks[member][0])
+        if declared != expected:
+            raise ValueError("Pipeline chunks must cover embedding, all blocks and head exactly in order")
+        if any(not any(name.startswith("blocks.") for name in layout.chunks[member][0]) for member in path.ranks):
+            raise ValueError("Every pipeline stage must own at least one GPT block")
+    stage = layout.topology.stage_of(rank)
+    return _build_gpt_sequence(builder, split_blocks=False, pipeline=(layout, rank, stage))
+
+
+def _build_gpt_sequence(builder: GPTBuilder, *, split_blocks: bool, pipeline=None) -> Any:
     from torch import nn
 
     if type(split_blocks) is not bool:
         raise TypeError("split_blocks must be a bool")
+    if pipeline is None:
+        indices = tuple(range(builder.config.num_layers))
+        first = last = True
+    else:
+        layout, rank, stage = pipeline
+        ids = layout.chunks[rank][0]
+        indices = tuple(int(name.removeprefix("blocks.")) for name in ids if name.startswith("blocks."))
+        first, last = stage == 0, stage == layout.physical_stages - 1
+
+    def local_blocks(module):
+        return module.blocks if pipeline is None else module.blocks.values()
 
     class GPT(nn.Module):
         def __init__(self):
@@ -138,13 +184,19 @@ def build_sequential_gpt(builder: GPTBuilder, *, split_blocks: bool = False) -> 
             self.config = builder.config
             self.components = builder.components
             self.layer_components = builder.layer_components
-            self.embedding = builder.component("embedding")
-            self.blocks = nn.ModuleList(builder.block(index) for index in range(self.config.num_layers))
-            self.head = nn.Sequential(OrderedDict((
-                ("norm", builder.component("norm")), ("projection", builder.component("head")),
-            )))
-            declare_composed_forward_rng(self.head, (self.head.norm, self.head.projection))
-            self._cache_blocks = tuple(self.blocks)
+            if pipeline is not None:
+                self.pipeline_layout, self.pipeline_rank, self.pipeline_stage = pipeline
+                self.pipeline_default_blocks = builder._block_factory is build_transformer_block
+            if first:
+                self.embedding = builder.component("embedding")
+            self.blocks = (nn.ModuleList(builder.block(index) for index in indices) if pipeline is None else
+                           nn.ModuleDict({str(index): builder.block(index) for index in indices}))
+            if last:
+                self.head = nn.Sequential(OrderedDict((
+                    ("norm", builder.component("norm")), ("projection", builder.component("head")),
+                )))
+                declare_composed_forward_rng(self.head, (self.head.norm, self.head.projection))
+            self._cache_blocks = tuple(local_blocks(self))
             self._cache_block_declarations = tuple(getattr(getattr(block, "cache_specs", None), "__func__",
                                                            getattr(block, "cache_specs", None))
                                                    for block in self._cache_blocks)
@@ -156,7 +208,7 @@ def build_sequential_gpt(builder: GPTBuilder, *, split_blocks: bool = False) -> 
 
         def _check_cache_blocks(self):
             if len(self.blocks) != len(self._cache_blocks) or any(
-                    current is not saved for current, saved in zip(self.blocks, self._cache_blocks)):
+                    current is not saved for current, saved in zip(local_blocks(self), self._cache_blocks)):
                 raise RuntimeError("Static model cache composition changed; rebuild the model")
             for block, expected in zip(self._cache_blocks, self._cache_block_declarations):
                 declaration = getattr(block, "cache_specs", None)
@@ -175,7 +227,7 @@ def build_sequential_gpt(builder: GPTBuilder, *, split_blocks: bool = False) -> 
 
         def _collect_cache_specs(self):
             specs = {}
-            for block in self.blocks:
+            for block in local_blocks(self):
                 declaration = getattr(block, "cache_specs", None)
                 if not callable(declaration):
                     raise ValueError("Cached GPT execution requires an explicit cache_specs declaration on each block")
@@ -188,6 +240,10 @@ def build_sequential_gpt(builder: GPTBuilder, *, split_blocks: bool = False) -> 
             return tuple(specs.values())
 
         def forward(self, tokens, *, positions=None, cache=None):
+            if pipeline is not None:
+                if (tokens.ndim != (2 if first else 3)
+                        or not first and tokens.shape[-1] != self.config.hidden_size):
+                    raise ValueError("Pipeline GPT input must match its declared token or hidden-state boundary")
             if cache is not None:
                 import torch
 
@@ -208,14 +264,15 @@ def build_sequential_gpt(builder: GPTBuilder, *, split_blocks: bool = False) -> 
                     if view.spec != spec:
                         raise ValueError("Computation state differs from the model declaration")
                     state_positions = view.positions
-                    if (not isinstance(positions, torch.Tensor) or positions.shape != tokens.shape
+                    if (not isinstance(positions, torch.Tensor) or positions.shape != tokens.shape[:2]
                             or positions.dtype != state_positions.dtype or positions.device != state_positions.device
                             or positions is not state_positions and not torch.equal(positions, state_positions)):
                         raise ValueError("Model positions must match the explicit state positions")
-            hidden = self.embedding(tokens) if positions is None else self.embedding(tokens, position_ids=positions)
-            for block in self.blocks:
+            hidden = ((self.embedding(tokens) if positions is None else self.embedding(tokens, position_ids=positions))
+                      if first else tokens)
+            for block in local_blocks(self):
                 hidden = block(hidden) if cache is None else block(hidden, positions=positions, cache=cache)
-            return self.head(hidden)
+            return self.head(hidden) if last else hidden
 
         def execution_blocks(self):
             if split_blocks:
@@ -234,12 +291,14 @@ def build_sequential_gpt(builder: GPTBuilder, *, split_blocks: bool = False) -> 
                                  for part in declared)
                 parts.append(("head", self.head))
                 return tuple(parts)
-            return (("embedding", self.embedding),
-                    *((f"blocks.{index}", block) for index, block in enumerate(self.blocks)),
-                    ("head", self.head))
+            blocks = enumerate(self.blocks) if pipeline is None else self.blocks.items()
+            return (*((("embedding", self.embedding),) if first else ()),
+                    *((f"blocks.{index}", block) for index, block in blocks),
+                    *((("head", self.head),) if last else ()))
 
     module = GPT()
-    return declare_composed_forward_rng(module, (module.embedding, *module.blocks, module.head))
+    return declare_composed_forward_rng(
+        module, (*((module.embedding,) if first else ()), *local_blocks(module), *((module.head,) if last else ())))
 
 
 def build_gpt(
@@ -266,4 +325,4 @@ def build_gpt(
     return model
 
 
-__all__ = ("build_gpt", "build_transformer_block", "build_sequential_gpt")
+__all__ = ("build_gpt", "build_transformer_block", "build_sequential_gpt", "build_pipeline_gpt")

@@ -20,7 +20,7 @@ from .graph import build_execution_graph
 
 
 class InferenceEngine:
-    """Serial cached execution for a local model or a collective TP model.
+    """Serial cached execution for a local model or a collective model replica.
 
     Single-rank clients may share an InferenceServing instance. With a parallel
     adapter, every group rank supplies identical calls in the same order.
@@ -53,13 +53,14 @@ class InferenceEngine:
         self._drain_error: BaseException | None = None
         self._quarantined: Any = None
         self._distributed = None
+        self._pipeline = None
         implementations = ()
         if self.parallel is not None:
-            from ..backends.distributed import DistributedInferenceBackend, native_tp_fused_implementations
+            from ..backends.distributed import DistributedInferenceBackend, native_distributed_fused_implementations
 
             self._distributed = DistributedInferenceBackend(
                 self.parallel.group, self.parallel.process_group, operations)
-            implementations = native_tp_fused_implementations()
+            implementations = native_distributed_fused_implementations()
         self.backend: TorchBackend | None = None
         self.cache: PagedKVCache | None = None
         prepared = False
@@ -81,7 +82,11 @@ class InferenceEngine:
                 if weights is not None and weights.device != operations.device:
                     raise ValueError("WeightStore and inference execution devices must match")
                 if self.parallel is not None and self.parallel.rank != self._distributed.rank:
-                    raise ValueError("Declared TP rank differs from the native process group")
+                    raise ValueError("Declared execution rank differs from the native process group")
+                if self.parallel is not None and self.parallel.pipeline is not None:
+                    from ..backends.pipeline import PipelineTransport
+
+                    self._pipeline = PipelineTransport(self.parallel.group, self.parallel.process_group, self.device)
                 adapter.prepare(operations)
                 prepared = True
                 if self._owns_weights:
@@ -97,18 +102,25 @@ class InferenceEngine:
                                          backends=adapter.cache_backends)
                 record = operations.record_external_event
                 self._ready = record() if record is not None else None
-                self._graph = build_execution_graph(self._compute, self._download, self.parallel)
+                if self._pipeline is None:
+                    self._graph = build_execution_graph(self._compute, self._download, self.parallel)
+                else:
+                    from .pipeline import build_pipeline_graph
+
+                    self._graph = build_pipeline_graph(self)
                 if self.parallel is not None:
                     from ...compiler import describe_rank_graph
 
+                    schema = (tuple((spec.key, spec.num_heads, spec.head_dim, spec.schema) for spec in adapter.cache_specs),
+                              tuple((name, adapter.parameter_names[name], tuple(value.shape), str(adapter.parameter_dtypes[name]))
+                                    for name, value in adapter.parameters.items()))
+                    if self.parallel.schema is not None:
+                        schema = self.parallel.schema
                     descriptor = (repr(describe_rank_graph(self._graph)),
                         (self.parallel.group.name, self.parallel.group.kind, self.parallel.group.ranks), self.device.type,
                         num_pages, page_size, max_batch_size, model_version,
                         self.limits.vocab_size, self.limits.max_seq_len,
-                        str(adapter.output_dtype), str(adapter.cache_dtype),
-                        tuple((spec.key, spec.num_heads, spec.head_dim, spec.schema) for spec in adapter.cache_specs),
-                        tuple((name, adapter.parameter_names[name], tuple(value.shape), str(adapter.parameter_dtypes[name]))
-                              for name, value in adapter.parameters.items()))
+                        str(adapter.output_dtype), str(adapter.cache_dtype), schema)
             except BaseException as cause:
                 error = cause
             self._agree("configuration", descriptor, error=error)
@@ -128,6 +140,8 @@ class InferenceEngine:
                 self.weights.entries.clear()
             if self._distributed is not None:
                 self._distributed.close()
+            if self._pipeline is not None:
+                self._pipeline.close()
             raise
 
     def _agree(self, stage: str, descriptor: Any = (), *, tokens: Any = None,
@@ -271,7 +285,7 @@ class InferenceEngine:
                 if lease is not None and self._quarantined is None:
                     self.weights.release_weights(lease)
 
-    def _compute(self, context: Any) -> Any:
+    def _prepare_compute(self, context: Any) -> Any:
         tokens, reservation, lease, phase = context.bindings
         context.retain(tokens, reservation, lease, self.adapter)
         error = None
@@ -287,11 +301,17 @@ class InferenceEngine:
         # Device metadata is prepared on the execution lane. All peers must
         # finish this local preparation before entering model collectives.
         self._agree("prepared", error=error)
+        return inputs, views
+
+    def _compute(self, context: Any) -> Any:
+        inputs, views = self._prepare_compute(context)
+        _, reservation, lease, _ = context.bindings
         return self.adapter.forward(inputs, lease,
                                     positions=reservation.positions, cache=views)
 
     def _download(self, context: Any) -> Any:
-        return self._operations.copy_to_host(context.get("compute"), context)
+        source = "compute" if self._pipeline is None else "pipeline.logits"
+        return self._operations.copy_to_host(context.get(source), context)
 
     def close(self) -> None:
         with self._lock:
@@ -310,6 +330,8 @@ class InferenceEngine:
             self.adapter.close()
             if self._distributed is not None:
                 self._distributed.close()
+            if self._pipeline is not None:
+                self._pipeline.close()
             if self._owns_weights:
                 self.weights.entries.clear()
             self._closed = True

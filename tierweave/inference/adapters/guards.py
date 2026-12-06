@@ -22,7 +22,8 @@ _IDENTITY_TYPES = (*_PLAIN_TYPES, FunctionType, MethodType)
 _METADATA = ("_tierweave_component_info", "_tierweave_component_binding", "_tierweave_contracts_unknown",
              "_tierweave_parameter_sharding_contract", "parallel_group", "parallel_process_group",
              "parallel_signature", "parallel_adapter", "parallel_communication", "parallel_routing",
-             "_tierweave_forward_rng", "cache_backend", "cache_specs", "cache_spec", "projection_backend", "moe_backend")
+             "_tierweave_forward_rng", "cache_backend", "cache_specs", "cache_spec", "projection_backend", "moe_backend",
+             "pipeline_layout")
 _HOOKS = ("_forward_pre_hooks", "_forward_hooks", "_forward_hooks_with_kwargs",
           "_forward_pre_hooks_with_kwargs", "_forward_hooks_always_called",
           "_backward_pre_hooks", "_backward_hooks")

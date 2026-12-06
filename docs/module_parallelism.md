@@ -14,14 +14,15 @@ complete-matrix or explicit independent-unit optimizer tasks across TP shards ar
 The [component backend catalogue](component_backends.md) lists registered
 training/prefill/decode capabilities and optional local kernels. Its ScatterMoE
 wrapper optimizes local expert computation; it does not add DeepEP or another EP
-communication implementation. The CP and EP reference algorithms here remain
-unchanged.
+communication implementation. Native EP has separate independent-token and
+replicated-token recipes; their boundaries are explicit below.
 
 ## Inputs and parameter ownership
 
 | Module | Local input/output | Parameter replicas |
 | --- | --- | --- |
 | EP MoE | Independent local tokens, `[N,H]` or `[B,S,H]`; output has the same shape. Token counts may differ or be zero. | Router copies share one replica group. Each expert is a complete parameter set present only on its owner lane and any actual expert-DP replicas. |
+| Replicated EP MoE | Identical `[N,H]` or `[B,S,H]` on all ranks; partition rows before dispatch, restore replicated output. Forward-only prefill/decode. | Same complete-expert ownership; replicated router. No expert matrix sharding. |
 | CP Attention | Already-sharded `[B,S_local,H]`; equal-length, contiguous sequence intervals in group-rank order. Output contains the same local query positions. | Complete QKV and output-projection parameters are replicated over the sequence partitions and any actual DP replicas. |
 | TE CP Attention | Already-sharded `[B,S_local,H]` using DualChunkSwap: rank `r` owns global chunks `r` and `2P-1-r` out of `2P` chunks. Local length must be even. | Same complete replicated QKV/projection parameters; local gradient contributions are SUM-reduced once. |
 | TP Attention with SP, native or PyTorch DTensor | Equal contiguous `[B,S_local,H]` sequence shards; gather before QKV, reduce-scatter after O. | QKV rows and O columns are complementary shards. O bias is replicated and its local token gradients need SUM. |
@@ -350,8 +351,38 @@ own asynchronous streams require a dedicated completion adapter.
 Replica initialization remains explicit: copies of a router or Attention must
 start from the same weights. Expert keys contain global IDs, such as
 `moe.experts.3.up.weight`; separate expert IDs represent separate parameters.
-The example initializes by full parameter name to synchronize replicas while
-giving distinct experts independent values.
+Initializing by full parameter name synchronizes replicas while giving distinct
+experts independent values.
+
+### Replicated-token EP for cached inference
+
+`build_replicated_expert_parallel_moe` is registered as
+`mlp/replicated_expert_parallel` for prefill and decode. Bind its explicit `group`,
+`process_group` and `num_experts` through `partial`, then select that factory in
+`GPTComponents` or `use_components`. It retains native GELU experts and the same
+global parameter names. The ordinary `expert_parallel` recipe continues to
+accept independent local batches and retains its original training gradients.
+
+The replicated recipe assigns each flattened input row to exactly one EP rank
+before router computation and variable-split dispatch. Token owners can be empty,
+including single-token decode with multiple ranks; they still compute their
+resident experts and participate in communication. A padded all-gather restores
+the original replicated order. Calls require eval and disabled gradients; no
+training backward is declared or implied.
+
+The module explicitly declares `parallel_token_layout`, `parallel_expert_rank`,
+`parallel_num_experts` and `parallel_expert_paths`. Complete experts remain local
+parameter sets, not TP matrix shards. The inference adapter validates those
+declarations once, normalizes only the declared expert paths for rank schema
+agreement, and guards them during prepared execution. Runtime weight loading
+continues to use the global expert parameter names.
+
+Cached inference supports native EP alone and TP plus EP on one common group,
+with TP's `sequence_parallel=False`. Its existing engine, local KV store and
+leader-driven serving path handle chunked prefill, decode and session continuation;
+EP itself owns no request or cache state. Independent-token EP, different TP/EP
+groups, cached SP/CP, and external DeepEP/FlashComm inference bindings are outside
+this admitted subset. See the [inference contract](inference_design.md).
 
 ## Existing training interfaces
 
@@ -427,4 +458,6 @@ exchanges include host synchronization. Neither implementation promises ring
 attention memory savings, communication overlap or production throughput.
 The synchronous/current-stream protocols use completion ordering; they do not
 register launch-overlap support. CPU Gloo numerical validation is distinct from
-CUDA/NCCL validation. No inference or KV cache implementation is introduced.
+CUDA/NCCL validation. The cached TP/EP paths reuse the inference cache and
+execution mechanisms; component registration alone does not certify a cached
+distributed execution layout.

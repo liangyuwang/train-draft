@@ -5,15 +5,36 @@ from dataclasses import dataclass
 from typing import Any, Mapping, Protocol
 
 from ..core.communication import GroupSpec
+from ..core.pipeline_layout import PipelineLayout
 
 
 @dataclass(frozen=True)
-class TensorParallelExecution:
-    """Prepared native TP call with replicated tokens/logits and full context.
+class PipelineExecution:
+    """One forward-only stage per rank on an explicitly declared PP path."""
 
-    Parameters follow the model's explicit shard declarations; cache specs
-    describe each component's local heads (TP or replicated). SP and CP require
-    different execution contracts, not independent switches on this one.
+    layout: PipelineLayout
+    stage: int
+    hidden_size: int
+
+    def __post_init__(self) -> None:
+        if (not isinstance(self.layout, PipelineLayout) or self.layout.virtual_chunks != 1
+                or self.layout.topology.pipeline_width != 1):
+            raise ValueError("Inference PP requires one path and one chunk per rank")
+        if type(self.stage) is not int or not 0 <= self.stage < self.layout.logical_stages:
+            raise ValueError("Pipeline stage is outside its layout")
+        if type(self.hidden_size) is not int or self.hidden_size < 1:
+            raise ValueError("Pipeline hidden size must be a positive integer")
+
+
+@dataclass(frozen=True)
+class DistributedExecution:
+    """Prepared native replica call with replicated input tokens and logits.
+
+    Parameters and KV follow the adapter's admitted TP, EP or stage placement.
+    SP and CP require different execution contracts. ``schema`` optionally
+    supplies rank-independent cache/parameter geometry normalized by an adapter
+    against explicit ownership declarations; otherwise local schemas must match.
+    A pipeline uses its complete declared stage layout, with local weights/KV.
     The caller owns the native group. The
     signature describes the agreed model computation and global/local layouts,
     excluding this rank's shard offset and native handle identity.
@@ -23,14 +44,24 @@ class TensorParallelExecution:
     process_group: Any
     rank: int
     signature: str
+    schema: tuple[Any, ...] | None = None
+    pipeline: PipelineExecution | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.group, GroupSpec):
-            raise TypeError("TP execution requires an explicit GroupSpec")
+            raise TypeError("Distributed execution requires an explicit GroupSpec")
         if type(self.rank) is not int or not 0 <= self.rank < self.group.size:
-            raise ValueError("TP execution rank must be group-local")
+            raise ValueError("Distributed execution rank must be group-local")
         if not isinstance(self.signature, str) or not self.signature.strip():
-            raise ValueError("TP execution requires a nonempty computation/layout signature")
+            raise ValueError("Distributed execution requires a nonempty computation/layout signature")
+        if self.schema is not None and not isinstance(self.schema, tuple):
+            raise TypeError("Distributed schema must be an immutable tuple")
+        if self.pipeline is not None:
+            if not isinstance(self.pipeline, PipelineExecution):
+                raise TypeError("pipeline must be a PipelineExecution")
+            path, = self.pipeline.layout.topology.pipeline_paths
+            if path.ranks != self.group.ranks or self.pipeline.stage != self.rank:
+                raise ValueError("Pipeline stages must follow the complete execution group in order")
 
 
 @dataclass(frozen=True)
@@ -63,7 +94,7 @@ class InferenceAdapter(Protocol):
     parameter_keys: tuple[str, ...]
     cache_specs: tuple[Any, ...]
     cache_backends: Mapping[str, Any]
-    parallel: TensorParallelExecution | None
+    parallel: DistributedExecution | None
 
     def prepare(self, device_operations: Any) -> None: ...
     def check(self) -> None: ...
@@ -71,4 +102,4 @@ class InferenceAdapter(Protocol):
     def close(self) -> None: ...
 
 
-__all__ = ("InferenceAdapter", "ModelLimits", "TensorParallelExecution")
+__all__ = ("InferenceAdapter", "ModelLimits", "DistributedExecution", "PipelineExecution")

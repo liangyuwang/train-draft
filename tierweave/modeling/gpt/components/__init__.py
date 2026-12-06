@@ -43,7 +43,7 @@ from .embedding import learned_embedding
 from .head import (linear_head, flashinfer_fp8_head, flashinfer_nvfp4_head,
                    flashinfer_fp8_quantized_head, flashinfer_nvfp4_quantized_head)
 from .ffn import (
-    build_expert_parallel_moe, build_scattermoe, build_sonicmoe,
+    build_expert_parallel_moe, build_replicated_expert_parallel_moe, build_scattermoe, build_sonicmoe,
     build_deep_ep_deepgemm_moe, build_flash_comm_moe, gelu_mlp, liger_swiglu_mlp, swiglu_mlp,
     tensor_parallel_gelu_mlp, tensor_parallel_swiglu_mlp,
     flashinfer_fp8_moe, flashinfer_nvfp4_moe,
@@ -70,7 +70,7 @@ __all__ = ("ComponentFactory", "COMPONENT_MODES", "ComponentInfo", "register_com
            "liger_rms_norm", "linear_head", "build_context_parallel_attention", "build_tensor_parallel_attention",
            "build_torch_tensor_parallel_attention",
            "tensor_parallel_gelu_mlp", "tensor_parallel_swiglu_mlp",
-           "build_expert_parallel_moe", "build_scattermoe", "build_transformer_engine_attention",
+           "build_expert_parallel_moe", "build_replicated_expert_parallel_moe", "build_scattermoe", "build_transformer_engine_attention",
            "build_sonicmoe", "build_deep_ep_deepgemm_moe", "build_flash_comm_moe", "flashinfer_fp8_moe", "flashinfer_nvfp4_moe",
            "flashinfer_fp8_quantized_moe", "flashinfer_nvfp4_quantized_moe",
            "gated_delta_attention", "fla_gated_delta_attention")

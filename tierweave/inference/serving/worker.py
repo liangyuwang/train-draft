@@ -1,11 +1,11 @@
-"""Execute a TP leader's ordered serving commands on follower ranks."""
+"""Execute a replica leader's ordered serving commands on follower ranks."""
 from __future__ import annotations
 
 from typing import Any
 
 
 def run_serving_worker(engine: Any, *, control_store: Any) -> None:
-    """Follow one TP leader until its serving worker stops.
+    """Follow one replica leader until its serving worker stops.
 
     The caller creates the model, engine, native group and CPU control store.
     Followers neither schedule requests nor sample logits. Idle notification
@@ -16,9 +16,9 @@ def run_serving_worker(engine: Any, *, control_store: Any) -> None:
     from ..backends.distributed import CommandRejected
 
     if engine.parallel is None or engine.parallel.rank == 0:
-        raise ValueError("run_serving_worker requires a nonleader TP engine")
+        raise ValueError("run_serving_worker requires a nonleader distributed engine")
     if control_store is None:
-        raise ValueError("TP serving requires an explicit CPU control_store")
+        raise ValueError("Distributed serving requires an explicit CPU control_store")
     commands = engine._distributed
     commands.prepare_commands(engine.max_batch_size, engine.limits.max_seq_len,
                               control_store=control_store)

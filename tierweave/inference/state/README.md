@@ -20,3 +20,9 @@ lifecycle is managed here; those policies belong to
 Compute weights remain in runtime `WeightStore`; inference's
 [weight loader](../weights.py) prepares its canonical values. Master weights,
 optimizer state and gradients remain owned by training.
+
+Distributed execution preserves the same sequence identities and committed
+lengths across its group. Allocated contents remain local: TP stores local KV
+heads, EP with local Attention stores full KV, and PP stores only its stage's
+declared layer states. Placement is supplied by the adapter; the page ledger
+does not discover or implement a parallel strategy.

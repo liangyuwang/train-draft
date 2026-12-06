@@ -1,6 +1,6 @@
 # Inference and explicit cache state
 
-Cached GPT execution, TP serving and DP replica routing support retained sessions
+Cached GPT execution, TP/EP/PP serving and DP replica routing support retained sessions
 for multi-turn agent inference. They reuse model computation, `WeightStore`, `PinnedPool`, `TorchBackend`
 and `Executor`. Training and inference remain independent sibling consumers.
 
@@ -22,7 +22,7 @@ owners by function. `engine.execution` coordinates one cached call and its
 completion/rollback; `engine.graph` constructs and certifies the shared runtime
 graph. `state.cache` owns logical sequence/page state and append reservations.
 `serving.scheduler` owns request/session scheduling, `serving.worker` executes
-TP leader commands, and `serving.routing` chooses DP replicas. Shared generation
+distributed leader commands, and `serving.routing` chooses DP replicas. Shared generation
 records and handles live in `serving.generation`. Model admission and prepared
 guards remain in `adapters`; native execution resources remain in `backends`.
 Public imports use `tierweave.inference`; internal code imports these owning
@@ -173,6 +173,106 @@ This example initializes a random TP model. Loading a real checkpoint requires
 the rank-local tensors described below; equal seeds do not partition an existing
 full-model checkpoint.
 
+## Expert-parallel cached execution
+
+`build_replicated_expert_parallel_moe` supplies the `replicated_expert_parallel`
+FFN selection for prefill/decode. Each rank owns an equal contiguous range of
+complete GELU experts, while router weights and token boundaries are replicated.
+Flattened token rows are assigned to one rank before native all-to-all dispatch;
+the matching combine and output all-gather restore their original order on every
+rank. A rank with no assigned input rows still participates and executes its
+selected experts, including single-token decode with more ranks than tokens.
+
+This differs from the training `expert_parallel` component's independent input
+token batches. Its forward/backward and gradient-reduction semantics are
+unchanged. The inference variant requires eval and disabled gradients. It reuses
+the shared expert computation and dispatch/combine implementation rather than
+calling a training adapter.
+
+In the initialized two-process example above, replace model construction with:
+
+```python
+from tierweave.core import GroupRegistry
+from tierweave.modeling.gpt import (
+    GPTComponents, build_replicated_expert_parallel_moe,
+)
+
+registry = GroupRegistry(dist.get_world_size(), (
+    GroupSpec("experts", "ep", tuple(range(dist.get_world_size()))),
+))
+ep_group = registry.resolve("experts")
+torch.manual_seed(7)
+model = build_gpt(config, GPTComponents(mlp=partial(
+    build_replicated_expert_parallel_moe, group=ep_group,
+    process_group=dist.group.WORLD, num_experts=4, top_k=2,
+))).eval()
+# The same gpt_adapter(model), InferenceEngine and collective calls apply.
+```
+
+Native TP Attention may use this same `GroupSpec` and native handle with
+`sequence_parallel=False`. Admission normalizes explicit expert ownership while
+retaining local global-ID parameter names. All communicating components must
+share that one execution group; separate TP and EP group grids, attention-DP
+coupled to EP and inference DeepEP/DeepGEMM completion adaptation are not provided.
+The current native path establishes correctness, not an optimized MoE serving
+performance claim.
+
+## Basic pipeline cached execution
+
+PP reuses the shared `PipelineLayout`, group registry, P2P operations and runtime
+execution/completion. Modeling constructs the explicitly placed computation;
+inference owns forward stage order and cache transactions. Training's schedule,
+backward and optimizer policy remain independent.
+
+For the initialized two-process example, construct the stage and adapter as:
+
+```python
+from tierweave.core import GroupRegistry, ParallelTopology, PipelineLayout, PipelinePath
+from tierweave.inference import gpt_pipeline_adapter
+from tierweave.modeling.gpt import build_pipeline_gpt
+
+pp_group = GroupSpec("pipeline", "pp", (0, 1))
+topology = ParallelTopology(GroupRegistry(2, (pp_group,)),
+                            (PipelinePath(pp_group.ranks, pp_group.name),))
+layout = PipelineLayout(topology, chunks=(
+    (("embedding", "blocks.0"),),
+    (("blocks.1", "head"),),
+))
+stage = build_gpt(config, model_factory=partial(
+    build_pipeline_gpt, layout=layout, rank=dist.get_rank(),
+)).eval()
+adapter = gpt_pipeline_adapter(stage, process_group=dist.group.WORLD)
+with InferenceEngine(adapter, device="cpu", num_pages=16, page_size=2) as engine:
+    engine.create("agent")
+    engine.prefill(("agent",), torch.tensor([[1, 2]]))
+    logits = engine.prefill(("agent",), torch.tensor([[3, 4]]))
+    logits = engine.decode(("agent",), logits[:, -1].argmax(-1, keepdim=True))
+    engine.release("agent")
+```
+
+Every rank holds only its declared stage weights and layer KV. The first stage
+embeds token IDs, intermediate boundaries carry `[batch, query, hidden]` tensors,
+and the last stage projects logits. Positions and local cache views remain
+explicit. Last-stage logits are broadcast and returned on every rank, preserving
+the existing collective engine and serving interfaces. Weight loading retains
+canonical `blocks.N` keys; a checkpoint recipe supplies only those local keys.
+
+The initial adapter accepts one complete ordered path with one chunk per rank,
+at least one GPT block per stage, the default block composition and registered
+component names, including per-layer choices. Chunk IDs must cover `embedding`,
+every `blocks.N`, then `head` exactly once. It rejects arbitrary custom factories,
+cross-stage cache sharing and stage-local TP/EP. Cross-stage parameter tying,
+virtual chunks, overlapped microbatch scheduling and distributed CP/SP history
+are not implemented. A complete canonical model supplies local weight values;
+stage construction does not automatically repartition a checkpoint.
+
+The graph votes on stage preparation and payload allocation before matched
+transfers. Native Work and payload lifetimes remain tracked by runtime. All
+stages commit their local cache append only after the whole call succeeds;
+confirmed failures roll back reservations. Native communication failure still
+uses the existing fail-stop rules. This basic sequential schedule does not yet
+hide pipeline bubbles or overlap stage compute with other requests.
+
 ## Loading compute weights
 
 `inference.load_weights(adapter, source, device="cpu")` validates canonical
@@ -292,14 +392,17 @@ confirmed. Cancelling the public result future can finish much earlier and does
 not complete `retired`. Request routing uses this boundary to retain identities
 and load accounting until the underlying work has stopped.
 
-## TP serving and DP replica routing
+## Distributed serving and DP replica routing
 
-There is one `InferenceServing` per TP group, on group-local rank zero. It owns
+There is one `InferenceServing` per execution group, on group-local rank zero. It owns
 batch selection, chunk boundaries, sampling, cancellation and session lifecycle.
 Followers execute the resulting create/release/prefill/decode/stop commands in
 order. They keep their local weight/KV shards and use the existing collective
 engine; they do not independently schedule or sample. Output logits remain
 replicated and downloaded to CPU on every rank in this first implementation.
+The same worker protocol and public control Store cover native TP, EP,
+same-group TP+EP and basic PP. PP stage zero schedules and samples the logits
+received from the last stage; no second stage scheduler is introduced.
 
 The caller creates the engine and groups on every rank. Use the same shared
 `core.communication` topology and `runtime.distributed.ProcessGroups` machinery
@@ -319,7 +422,7 @@ if engine.parallel.rank == 0:
                           prefill_chunk_size=16, token_budget=64) as service:
         session = service.create_session()
         first = service.generate([1, 2, 3], SamplingParams(max_new_tokens=8), session_id=session)
-        # Tool execution may leave the entire TP group idle.
+        # Tool execution may leave the entire execution group idle.
         second = service.generate([4, 5], SamplingParams(max_new_tokens=8), session_id=session)
         service.release_session(session)
 else:
@@ -345,7 +448,7 @@ errors before followers enter the command loop; later invalid commands are
 rejected collectively. Native failures keep uncertain resources retained.
 
 `InferenceRouter` implements DP as independent serving replicas. Each endpoint
-may be a local `InferenceServing` or a `ServingClient` connected to a TP leader.
+may be a local `InferenceServing` or a `ServingClient` connected to a distributed leader.
 Endpoints must have matching model limits and complete model version; callers
 also ensure they actually serve the same model. New requests choose the least
 loaded available replica, with retained-session count and rotation breaking
@@ -356,7 +459,7 @@ cancellation always go to that owner; KV is never copied to another replica.
 from tierweave.inference import InferenceRouter, ServingClient
 
 # The launcher supplies already connected, trusted multiprocessing Connections.
-# Each remote TP leader runs serve_connection(service, its_connection).
+# Each remote leader runs serve_connection(service, its_connection).
 clients = [ServingClient(connection) for connection in replica_connections]
 with InferenceRouter(clients, max_requests=256, max_sessions=128,
                      own_replicas=True) as router:
@@ -391,9 +494,10 @@ Close also reports earlier failed retirement acknowledgements, even after their
 completed handles have left the routing table. Healthy replicas can continue
 serving new work independently of a failed replica before router shutdown.
 
-This DP layer performs request routing across independent replicas. Attention-DP
-coupled to EP, pipeline execution, cached SP/CP and distributed inference MoE
-still need their own computation and scheduling contracts. Training and inference
+This DP layer performs request routing across independent replicas, including
+replicas backed by TP, EP or PP. Attention-DP coupled to EP, nested parallel
+groups and cached SP/CP still need their own computation and scheduling
+contracts. Training and inference
 share group/transport/execution mechanisms while keeping their state and policies
 separate. No online weight synchronization or rollout coordination is added.
 
@@ -655,8 +759,8 @@ do not by themselves establish throughput parity or an advantage.
 ## Current limits and future coordination
 
 The fixed engine version, fixed-capacity KV allocation, one prepared adapter per
-engine, serial engine owner, collective TP execution with replicated tokens,
-one serving leader per TP group and CPU sampling are current implementation choices.
+engine, serial engine owner, collective execution with replicated token boundaries,
+one serving leader per execution group, sequential PP and CPU sampling are current implementation choices.
 They are not universal restrictions on future inference
 or RL. Correctness boundaries remain: explicit complete model versions, live
 weight leases, no overwrite of live readers, qualified cache reuse, accounted

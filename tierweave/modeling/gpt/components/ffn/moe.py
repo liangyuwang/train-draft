@@ -5,11 +5,14 @@ then sum their weighted expert outputs. Compare backends with matching routing,
 top-k, expert definitions and parameters, mapping EP shards by global expert ID.
 Dispatch and grouped computation change execution, not that global function.
 
-Implementation index (slot: mlp; existing implementations support training/prefill/decode):
+Implementation index (slot: mlp; training/prefill/decode unless noted):
     expert_parallel -> build_expert_parallel_moe
         PyTorch reference; all-to-all dispatch/combine and per-expert compute;
         CPU/Gloo or CUDA/NCCL; explicit EP group/handle and num_experts;
         equal expert partitions.
+    replicated_expert_parallel -> build_replicated_expert_parallel_moe
+        Prefill/decode only; replicated boundary tokens are partitioned once
+        before native EP routing and gathered back after expert computation.
     scattermoe -> build_scattermoe
         ScatterMoE grouped GELU experts; local CUDA compute, no EP communication;
         planned expert views or standalone packing; no CUDA autocast.
@@ -295,6 +298,64 @@ def build_expert_parallel_moe(
     Input Tensor shape/dtype validation is exchanged before dispatch. Supplying a
     non-Tensor or a device incompatible with the process group is a caller error.
     """
+    return _build_expert_parallel_moe(
+        config, group, process_group, num_experts=num_experts, top_k=top_k,
+        expert_factory=expert_factory, expert_signature=expert_signature,
+        communication_implementations=communication_implementations,
+        communication_topology=communication_topology, token_layout="independent")
+
+
+@register_component(
+    "mlp", "replicated_expert_parallel", modes=("prefill", "decode"), backend="torch",
+    dependencies=("torch",), devices=("cpu", "cuda"),
+    dtypes=("float16", "bfloat16", "float32", "float64"),
+    contracts=_matching_contracts(
+        "tierweave.ffn.replicated_expert_parallel_gelu", modes=("prefill", "decode"),
+        forward_guarantees=lambda dtype: {"router_logits": "float32", "selected_softmax": "float32",
+                                          "gates": dtype, "expert_arithmetic": "backend_defined",
+                                          "router_matmul_arithmetic": "backend_defined"},
+        backward_guarantees={},
+        communication=lambda dtype: (ComponentCommunication(
+            implementation="tierweave.communication", operations=("all_gather", "all_to_all"),
+            group="ep", adapter="native", backends=("gloo", "nccl"),
+            forward_protocol="tierweave.parallel.forward.v1",
+            forward=(_channel("shape_metadata", "int64"), _channel("token_counts", "int64"),
+                     _channel("expert_indices", "int64"), _channel("dispatched_tokens", dtype),
+                     _channel("expert_outputs", dtype), _channel("replicated_outputs", dtype)),
+            constraints=("Replicated token rows are assigned exactly once before dispatch; padded all-gather restores order.",
+                         "Eval and disabled gradients; all ranks participate, including empty token owners."),
+        ),)),
+    constraints=("Explicit EP group and handle; equal contiguous complete-expert partitions.",
+                 "Replicated inputs and router weights; eval and no_grad/inference_mode only.",
+                 "Selected-top-k softmax, GELU experts, no token dropping."),
+    parameter_schema="moe.router_global_experts.v1",
+    parameter_layout_kind="direct", parameter_layout_recipe="moe.gelu_experts.direct.v1",
+)
+def build_replicated_expert_parallel_moe(
+    config: GPTConfig, group: GroupSpec, process_group: Any, *, num_experts: int, top_k: int = 2,
+    communication_implementations: Mapping[str, str] | None = None,
+    communication_topology: str = "unknown",
+) -> Any:
+    """Preserve replicated token boundaries while routing each token only once.
+
+    Flattened rows are partitioned in contiguous rank order. Ranks with no local
+    rows still serve their experts and participate in all communications. The
+    final all-gather restores the complete input shape on every rank. This
+    forward-only recipe composes with replicated-token TP on the same group.
+    """
+    return _build_expert_parallel_moe(
+        config, group, process_group, num_experts=num_experts, top_k=top_k,
+        expert_factory=None, expert_signature=None,
+        communication_implementations=communication_implementations,
+        communication_topology=communication_topology, token_layout="replicated")
+
+
+def _build_expert_parallel_moe(
+    config: GPTConfig, group: GroupSpec, process_group: Any, *, num_experts: int, top_k: int,
+    expert_factory: Callable[[GPTConfig], Any] | None, expert_signature: str | None,
+    communication_implementations: Mapping[str, str] | None, communication_topology: str,
+    token_layout: str,
+) -> Any:
     if not isinstance(config, GPTConfig) or not isinstance(group, GroupSpec):
         raise TypeError("Expected GPTConfig and GroupSpec")
     if type(num_experts) is not int or num_experts < 1 or num_experts % group.size:
@@ -316,13 +377,16 @@ def build_expert_parallel_moe(
     from torch import nn
     import torch.distributed as dist
 
+    replicated = token_layout == "replicated"
     communication = bind_communication(process_group, group_spec=group,
-        operations=("all_gather", "all_to_all", "differentiable_all_to_all"),
+        operations=(("all_gather", "all_to_all") if replicated else
+                    ("all_gather", "all_to_all", "differentiable_all_to_all")),
         implementations=communication_implementations, topology=communication_topology)
 
     factory = gelu_mlp if expert_factory is None else expert_factory
     local_count = num_experts // group.size
-    first_expert = dist.get_rank(process_group) * local_count
+    rank = dist.get_rank(process_group)
+    first_expert = rank * local_count
 
     class ExpertParallelMoE(nn.Module):
         def __init__(self):
@@ -343,33 +407,59 @@ def build_expert_parallel_moe(
             self.parallel_group = group
             self.parallel_process_group = process_group
             self.parallel_communication = communication
+            if replicated:
+                self.parallel_token_layout = "replicated"
+                self.parallel_expert_rank = rank
+                self.parallel_num_experts = num_experts
+                self.parallel_expert_paths = tuple((index, f"experts.{index}")
+                    for index in range(first_expert, first_expert + local_count))
             self.parallel_signature = (
                 f"ep-moe.v1;hidden={config.hidden_size};intermediate={config.intermediate_size};"
                 f"experts={num_experts};top_k={top_k};bias={config.bias};ranks={group.size};"
                 f"expert={expert_signature!r};"
-                "input=local-independent-tokens;gates=selected-softmax;"
+                f"input={'replicated-partitioned' if replicated else 'local-independent-tokens'};gates=selected-softmax;"
                 "control=shape-dtype-all_gather;dispatch=all_to_all_single;"
                 f"communication={communication.signature!r}"
             )
 
         def forward(self, hidden):
+            if replicated and torch.is_inference_mode_enabled():
+                # Process-group workers may update output tensors outside
+                # InferenceMode, so collective buffers use normal allocations.
+                with torch.inference_mode(False), torch.no_grad():
+                    return self._forward(hidden)
+            return self._forward(hidden)
+
+        def _forward(self, hidden):
             if self.parallel_communication is not communication:
                 raise RuntimeError("EP communication binding changed; rebuild the component")
             if not isinstance(hidden, torch.Tensor):
                 raise TypeError("EP MoE input must be a Tensor")
             dtype_ids = {torch.float16: 1, torch.bfloat16: 2, torch.float32: 3, torch.float64: 4}
-            metadata = torch.tensor((
+            fields = (
                 int(hidden.ndim in (2, 3)), hidden.shape[-1] if hidden.ndim else -1,
                 config.hidden_size, dtype_ids.get(hidden.dtype, 0), int(hidden.layout == torch.strided),
-            ), device=hidden.device, dtype=torch.long)
+            )
+            if replicated:
+                fields += (int(not self.training and not torch.is_grad_enabled()), hidden.ndim,
+                           hidden.shape[0] if hidden.ndim else -1,
+                           hidden.shape[1] if hidden.ndim == 3 else -1)
+            metadata = torch.tensor(fields, device=hidden.device, dtype=torch.long)
             gathered = [torch.empty_like(metadata) for _ in range(group.size)]
             communication.all_gather(gathered, metadata)
             layouts = [value.tolist() for value in gathered]
             if (any(not valid or width != configured or not dtype or not strided
-                    for valid, width, configured, dtype, strided in layouts)
-                    or len({(width, configured, dtype) for _, width, configured, dtype, _ in layouts}) != 1):
+                    for valid, width, configured, dtype, strided in (row[:5] for row in layouts))
+                    or len({(row[1], row[2], row[3]) for row in layouts}) != 1):
                 raise ValueError("EP MoE ranks need strided 2D/3D inputs with common hidden width and floating dtype")
+            if replicated and (any(not row[5] for row in layouts)
+                               or len({tuple(row[6:]) for row in layouts}) != 1):
+                raise ValueError("Replicated EP requires matching input shapes, eval and disabled gradients on every rank")
             flat = hidden.reshape(-1, config.hidden_size)
+            if replicated:
+                total = flat.shape[0]
+                capacity = max(1, (total + group.size - 1) // group.size)
+                flat = flat[rank * capacity:min((rank + 1) * capacity, total)]
             selected, expert_ids = self.router(flat).float().topk(top_k, dim=-1)
             gates = selected.softmax(dim=-1).to(flat.dtype)
             token_ids = torch.arange(flat.shape[0], device=flat.device).repeat_interleave(top_k)
@@ -395,10 +485,14 @@ def build_expert_parallel_moe(
             dispatched = flat[token_ids[order]]
             if torch.is_grad_enabled() and not dispatched.requires_grad:
                 dispatched.requires_grad_()
-            received = communication.functional_all_to_all_single(
-                flat.new_empty((sum(receive_splits), config.hidden_size)), dispatched,
+            exchange = communication.all_to_all_single if replicated else communication.functional_all_to_all_single
+            receive_buffer = flat.new_empty((sum(receive_splits), config.hidden_size))
+            received = exchange(
+                receive_buffer, dispatched,
                 output_split_sizes=receive_splits, input_split_sizes=send_splits,
             )
+            if replicated:
+                received = receive_buffer
             computed = received * 0.0
             for index, expert in self.experts.items():
                 rows = (received_ids == int(index)).nonzero(as_tuple=False).flatten()
@@ -407,12 +501,21 @@ def build_expert_parallel_moe(
                     if result.shape != (rows.numel(), config.hidden_size):
                         raise ValueError("An EP expert must preserve [tokens, hidden] shape")
                     computed = computed.index_copy(0, rows, result)
-            returned = communication.functional_all_to_all_single(
-                flat.new_empty((sum(send_splits), config.hidden_size)), computed,
+            return_buffer = flat.new_empty((sum(send_splits), config.hidden_size))
+            returned = exchange(
+                return_buffer, computed,
                 output_split_sizes=send_splits, input_split_sizes=receive_splits,
             )
+            if replicated:
+                returned = return_buffer
             weighted = returned * gates.reshape(-1)[order, None]
             result = flat.new_zeros(flat.shape).index_add(0, token_ids[order], weighted)
+            if replicated:
+                padded = result.new_zeros((capacity, config.hidden_size))
+                padded[:result.shape[0]].copy_(result)
+                outputs = [torch.empty_like(padded) for _ in range(group.size)]
+                communication.all_gather(outputs, padded)
+                result = torch.cat(outputs, dim=0)[:total]
             return result.reshape(hidden.shape)
 
     module = ExpertParallelMoE()

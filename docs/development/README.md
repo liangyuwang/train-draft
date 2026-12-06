@@ -122,14 +122,27 @@ collectives through `communication`; inference adapters admit the supported
 combination and bind a whole-call completion contract to the shared runtime.
 Native process-group operations, device-dependent control buffers and completion
 registration belong in `inference/backends`.
+GPT communication admission requires registered, nonempty native TP/EP
+communication contracts for both prefill and decode. Group attributes and a
+signature alone cannot establish current-stream completion. Custom local
+computation remains extensible without acquiring a distributed completion claim.
 
-The first distributed inference path uses TP-sharded computation weights,
-replicated input tokens and output logits, and a local KV-head shard with the
-complete sequence history on each rank. CP has degree one and SP is disabled.
+Distributed inference uses explicit `DistributedExecution` metadata. TP has
+local weight/KV-head shards; native EP has declared complete-expert ownership
+and assigns replicated token rows once before dispatch/combine. Their public
+token and logit boundaries are replicated, and both may share one native group.
+Basic PP adds `PipelineExecution` over the shared `PipelineLayout`: modeling
+constructs only each declared stage, adapters admit its local weights/cache and
+global schema, and inference graphs own forward stage order. P2P/broadcast
+adaptation stays in backends and every native Work remains runtime-tracked.
+It currently requires one path, one chunk and at least one block per rank;
+custom composition, cross-stage shared state, stage-local TP/EP, virtual stages
+and overlap need their own contracts. Training's pipeline schedules are unchanged.
+CP has degree one and SP is disabled for cached execution.
 Do not expose configurable SP/CP execution until token redistribution, positions,
 history ownership and the corresponding collectives are implemented together.
 The engine API is collective over its declared group: callers provide the same
-operation order, sequence identities and tokens on every member. TP serving
+operation order, sequence identities and tokens on every member. Distributed serving
 has one scheduler and sampling owner on group-local rank zero; other members
 execute its create/release/prefill/decode/stop commands. The serving worker loop
 owns this policy, while the backend reuses shared communication for bounded
@@ -138,8 +151,8 @@ workers before they enter tensor collectives. Tool waits must not occupy a GPU
 or consume the model process group's timeout. Do not discover a Store through
 Torch's private process-group helpers or create a second group implicitly.
 
-DP serving routes requests to independent replicas, each of which may own a TP
-group. This is inference request policy, not training data partitioning or a
+DP serving routes requests to independent replicas, each of which may own a
+TP, EP or PP execution group. This is inference request policy, not training data partitioning or a
 model-level collective. Session identity remains attached to the replica that
 owns its KV until explicit release. Accepted requests and retained sessions do
 not silently migrate or replay after failure. The router borrows endpoints

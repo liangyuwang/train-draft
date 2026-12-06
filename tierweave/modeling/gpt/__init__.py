@@ -3,7 +3,7 @@
 from .config import GPTComponents, GPTConfig
 from .components import (
     COMPONENT_MODES, ComponentFactory, ComponentInfo, build_context_parallel_attention,
-    build_expert_parallel_moe, build_transformer_engine_attention, flash_attention4,
+    build_expert_parallel_moe, build_replicated_expert_parallel_moe, build_transformer_engine_attention, flash_attention4,
     tensor_parallel_gelu_mlp, tensor_parallel_swiglu_mlp,
     build_sonicmoe, build_deep_ep_deepgemm_moe, build_flash_comm_moe,
     gated_delta_attention, fla_gated_delta_attention,
@@ -12,7 +12,7 @@ from .components import (
     bind_component_contract, get_component_binding,
 )
 from .composition import BlockFactory, ExecutionPart, GPTBuilder, ModelFactory
-from .model import build_gpt, build_sequential_gpt, build_transformer_block
+from .model import build_gpt, build_sequential_gpt, build_transformer_block, build_pipeline_gpt
 from .components.attention import build_tensor_parallel_attention, build_torch_tensor_parallel_attention
 
 __all__ = ("GPTConfig", "GPTComponents", "ComponentFactory", "register_component", "use_components", "build_gpt",
@@ -20,8 +20,8 @@ __all__ = ("GPTConfig", "GPTComponents", "ComponentFactory", "register_component
            "tensor_parallel_gelu_mlp", "tensor_parallel_swiglu_mlp",
            "ComponentContract", "ComponentCommunication", "BoundComponentContract",
            "bind_component_contract", "get_component_binding",
-           "GPTBuilder", "BlockFactory", "ModelFactory", "ExecutionPart", "build_transformer_block", "build_sequential_gpt",
-           "build_context_parallel_attention", "build_expert_parallel_moe",
+           "GPTBuilder", "BlockFactory", "ModelFactory", "ExecutionPart", "build_transformer_block", "build_sequential_gpt", "build_pipeline_gpt",
+           "build_context_parallel_attention", "build_expert_parallel_moe", "build_replicated_expert_parallel_moe",
            "build_transformer_engine_attention", "flash_attention4",
            "build_sonicmoe", "build_deep_ep_deepgemm_moe", "build_flash_comm_moe",
            "gated_delta_attention", "fla_gated_delta_attention",

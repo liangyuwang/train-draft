@@ -1,5 +1,48 @@
 # Validation boundaries
 
+## Native EP and basic PP cached inference (2026-12-06)
+
+The final complete suite ran **1,966 tests with 29 skips and no failures** in
+102.787 seconds on Python 3.11.10/PyTorch 2.5.1, macOS ARM64 CPU. Existing
+training, distributed gradients, optimizer, checkpoint and cached-inference
+regressions passed. Local Gloo/OpenMP tests required execution outside the
+restricted IPC sandbox; no dependencies were installed.
+
+[EP tests](../tests/test_inference_ep.py) compare independent EP and same-group
+TP+EP against complete reference models across chunked prefill, token decode,
+mixed history lengths and tool-result continuation. Single-token decode covers
+an empty token owner that still participates in expert execution. Serving tests
+cover multiple requests, sessions and cancellation. Adapter admission rejects
+independent-token EP, changed expert ownership and parallel modules without
+registered native communication contracts for both cached phases. Registered
+extensions and unregistered local computation remain supported.
+
+[PP integration tests](../tests/test_inference_pipeline.py) run two and three
+Gloo ranks, including unequal local weight/cache schemas. They compare complete
+reference logits for chunked prefill and decode, verify local checkpoint names,
+exercise concurrent serving and retained sessions, and check collective
+reservation rejection and rollback after a stage fails following its KV append.
+[Model tests](../tests/test_pipeline_gpt.py) cover stage-local construction,
+manual stage-chain output/gradient equivalence, explicit layout guards, output
+boundaries, meta weight injection and cache backend selection.
+[Transport tests](../tests/test_inference_pipeline_transport.py) check global
+peer mapping, payload validation before posting, runtime Work retention,
+group lifetime and actual P2P/logit broadcast.
+
+The shared runtime, communication and training schedules are reused unchanged.
+The old TP-only execution descriptor has no compatibility alias. Static
+validation checked 455 Python files and 213 project modules with zero errors;
+319 links in the changed feature/source-map Markdown files, including 52 heading
+anchors, and `git diff --check` passed.
+
+These results establish CPU/Gloo correctness only. CUDA/NCCL execution and GPU
+performance remain unmeasured. EP uses the native path, with one common group
+for optional TP+EP; external DeepEP completion and orthogonal groups are not
+implemented. PP has one path and one nonempty chunk per rank, no overlapping
+microbatches or stage-local TP/EP. CP/SP cached history and online train/inference
+coordination remain outside this change. Native communication failure remains
+fail-stop; confirmed local rollback does not imply communicator recovery.
+
 ## TE and DeepGEMM computation backends (2026-12-06)
 
 The complete suite ran **1,948 tests with 29 skips and no failures** in

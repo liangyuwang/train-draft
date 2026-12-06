@@ -9,7 +9,7 @@ The broader ownership boundary is in [modeling](../README.md).
 | --- | --- |
 | [config.py](config.py) | `GPTConfig` architecture dimensions and `GPTComponents` factory selections |
 | [composition.py](composition.py) | `GPTBuilder`, scoped component choices, fresh construction and `ExecutionPart` declarations |
-| [model.py](model.py) | `build_gpt`, default pre-norm residual blocks and sequential model construction |
+| [model.py](model.py) | `build_gpt`, default pre-norm residual blocks, sequential construction and explicit stage-local `build_pipeline_gpt` |
 | [components/](components/README.md) | Functional families, implementation registration and capability contracts |
 | [__init__.py](__init__.py) | Public construction and capability-query exports |
 
@@ -30,6 +30,16 @@ This package does not create training engines or process groups. Parallel
 components receive caller-created groups and the input layout required by their
 factory. Importing the package leaves PyTorch and optional kernels unloaded;
 constructing a selected module loads its implementation dependencies.
+
+`build_pipeline_gpt(builder, layout=..., rank=...)` uses the shared
+`PipelineLayout` chunk registry to construct only that rank's embedding, global-ID
+blocks and/or head. The initial form has one chunk and at least one block per
+stage, default block composition and registered component selections. It keeps
+canonical parameter/cache names and explicit hidden/position/cache boundaries;
+it does not schedule stages, transfer tensors or manage cache pages.
+[`gpt_pipeline_adapter`](../../inference/adapters/pipeline.py) admits this
+computation from outside modeling. See the
+[PP example](../../../docs/inference_design.md#basic-pipeline-cached-execution).
 
 | Task | Guide |
 | --- | --- |

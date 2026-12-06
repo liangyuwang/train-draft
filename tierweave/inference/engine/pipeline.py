@@ -1,0 +1,76 @@
+"""Forward-only PP graph policy over shared graph, transport and completion.
+
+One bounded batch crosses the stages in order. This first schedule has no
+overlapping microbatches. Each stage's outcome and every destination allocation
+are agreed before posting the next transfer; KV publication remains the engine's
+one all-rank transaction. No training schedule or backward state is involved.
+"""
+from __future__ import annotations
+
+from functools import partial
+
+from ...core.fused import FusedOpContract, SchedulingPolicy
+from ...core.graph import Lane, Task, TaskGraph
+from ..backends.distributed import NATIVE_DISTRIBUTED_FORWARD, NATIVE_PIPELINE_TRANSFER
+from .graph import certify_execution_graph
+
+
+def _compute_stage(engine, stage, source, context):
+    result, error = None, None
+    try:
+        inputs, views = context.get("pipeline.prepare")
+        if engine.parallel.rank == stage:
+            if source is not None:
+                inputs = context.get(source)
+            _, reservation, lease, _ = context.bindings
+            result = engine.adapter.forward(inputs, lease, positions=reservation.positions, cache=views)
+    except BaseException as cause:
+        error = cause
+    engine._agree("pipeline.compute", (stage,), error=error)
+    return result
+
+
+def _transfer(engine, stage, source, context, *, logits=False):
+    tokens, _, _, _ = context.bindings
+    rank = engine.parallel.rank
+    width = engine.limits.vocab_size if logits else engine.parallel.pipeline.hidden_size
+    tensor, error = None, None
+    try:
+        if logits or rank in (stage, stage + 1):
+            value = context.get(source) if rank == stage else None
+            tensor = engine._pipeline.prepare(context, value, (*tokens.shape, width), engine.adapter.output_dtype)
+    except BaseException as cause:
+        error = cause
+    engine._agree("pipeline.transfer", (stage, logits), error=error)
+    if logits:
+        return engine._pipeline.broadcast(context, tensor, stage)
+    if rank == stage:
+        engine._pipeline.send(context, tensor, stage + 1)
+    elif rank == stage + 1:
+        return engine._pipeline.receive(context, tensor, stage)
+    return None
+
+
+def build_pipeline_graph(engine):
+    """Compile stage-local forwards and explicit matched P2P tasks once."""
+    parallel = engine.parallel
+    graph = TaskGraph(scheduling=SchedulingPolicy())
+    compute = FusedOpContract(NATIVE_DISTRIBUTED_FORWARD, parallel.group.name, parallel.signature)
+    transfer = FusedOpContract(NATIVE_PIPELINE_TRANSFER, parallel.group.name, parallel.signature)
+    graph.add(Task("pipeline.prepare", Lane.COMPUTE, engine._prepare_compute,
+                   communication_order=0, fused=compute))
+    previous, ordinal = "pipeline.prepare", 1
+    for stage in range(parallel.group.size):
+        name = f"pipeline.stage{stage}"
+        source = None if stage == 0 else previous
+        graph.add(Task(name, Lane.COMPUTE, partial(_compute_stage, engine, stage, source),
+                       tuple(dict.fromkeys((previous, "pipeline.prepare"))),
+                       communication_order=ordinal, fused=compute))
+        ordinal += 1
+        last = stage == parallel.group.size - 1
+        previous = "pipeline.logits" if last else f"pipeline.transfer{stage}"
+        graph.add(Task(previous, Lane.COMM, partial(_transfer, engine, stage, name, logits=last),
+                       (name,), communication_order=ordinal, fused=transfer))
+        ordinal += 1
+    graph.add(Task("logits", Lane.D2H, engine._download, dependencies=(previous,)))
+    return certify_execution_graph(graph, parallel)

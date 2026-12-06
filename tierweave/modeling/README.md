@@ -19,7 +19,7 @@ The [GPT directory guide](gpt/README.md) covers model construction; the
 | [backends](backends/README.md) | Native TE Attention, DeepGEMM grouped computation and prepared FlashInfer projection/expert kernels |
 | [gpt/config.py](gpt/config.py) | Architecture settings and component selections |
 | [gpt/composition.py](gpt/composition.py) | `GPTBuilder`, fresh factory construction, scoped overrides and explicit execution parts |
-| [gpt/model.py](gpt/model.py) | Default residual blocks, model composition and explicit execution boundaries |
+| [gpt/model.py](gpt/model.py) | Default residual blocks, full/stage-local GPT composition and explicit execution boundaries |
 | [components/__init__.py](gpt/components/__init__.py) | Component exports and functional package index |
 | [components/registry.py](gpt/components/registry.py) | Registration, selection, capability queries and explicit contract binding |
 | [components/contracts.py](gpt/components/contracts.py) | Correlated mode, precision and communication requirements |
@@ -55,6 +55,7 @@ future work; sharing a file does not establish bitwise equality.
 | Bind compute/communication recipes to training precision policies | [Precision contracts](../../docs/precision.md) |
 | Consume per-step controls and preserve them for backward | [Step-dependent behavior](../../docs/step_behavior.md) |
 | Integrate TP/SP, EP or CP modules with explicit input shards and groups | [Module parallelism](../../docs/module_parallelism.md) |
+| Construct stage-local GPT for cached PP execution | [Pipeline inference](../../docs/inference_design.md#basic-pipeline-cached-execution) |
 | Integrate kernel communication and full completion semantics | [Fused operations](../../docs/fused_operations.md) |
 | Select shared communication implementations without splitting fused kernels | [Communication operations](../../docs/communication_operations.md) |
 | Understand planned inference/cache ownership | [Inference design](../../docs/inference_design.md) |
@@ -118,6 +119,13 @@ Communicating components receive explicit existing groups and input layouts.
 Their [training adapters](../training/adapters/README.md) translate declarations
 into invocation protocols and completion requirements. Group creation and model
 input sharding remain explicit caller responsibilities.
+
+Stage-local GPT construction consumes the shared `PipelineLayout`; the model
+contains only its declared local computation and cache geometry. Inference
+admission, pipeline stage order and completion stay outside modeling. Native
+replicated-token EP is another component recipe over the shared expert routing
+implementation; it preserves inference token boundaries without changing the
+training recipe's independent-token semantics.
 
 Component `prefill`/`decode` tags describe supported calculations. Default GPT
 now accepts explicit positions and cache views; SDPA/eager and optional

@@ -165,25 +165,27 @@ class DistributedBackendTests(unittest.TestCase):
             backend.agree("next")
         self.dist.destroy_process_group.assert_not_called()
 
-    def test_native_tp_context_checks_protocol_and_retains_owner(self):
+    def test_native_context_checks_protocol_and_retains_owner(self):
         from tierweave.core.fused import FusedOpContract
         from tierweave.core.graph import Lane
         from tierweave.inference.backends.distributed import (
-            NATIVE_TP_FORWARD, native_tp_fused_implementations)
+            NATIVE_DISTRIBUTED_FORWARD, NATIVE_PIPELINE_TRANSFER, native_distributed_fused_implementations)
 
         backend = self.backend()
         context = SimpleNamespace(lane=Lane.COMPUTE, communication_order=0,
-            fused=FusedOpContract(NATIVE_TP_FORWARD, self.group.name, "model-signature"),
+            fused=FusedOpContract(NATIVE_DISTRIBUTED_FORWARD, self.group.name, "model-signature"),
             retain=mock.Mock())
         backend.validate_context(context, signature="model-signature")
         context.retain.assert_called_once_with(backend, self.handle)
         with self.assertRaisesRegex(ValueError, "prepared compute communication contract"):
             backend.validate_context(context, signature="changed")
-        implementation, = native_tp_fused_implementations()
-        self.assertEqual(implementation.protocol, NATIVE_TP_FORWARD)
+        implementation, transfer = native_distributed_fused_implementations()
+        self.assertEqual(implementation.protocol, NATIVE_DISTRIBUTED_FORWARD)
         self.assertEqual(implementation.lanes, (Lane.COMPUTE,))
         self.assertIsNone(implementation.launch_domain)
         self.assertIsNone(implementation.finalize(context))
+        self.assertEqual(transfer.protocol, NATIVE_PIPELINE_TRANSFER)
+        self.assertEqual(transfer.lanes, (Lane.COMM,))
 
 
 if __name__ == "__main__":
