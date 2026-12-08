@@ -60,14 +60,16 @@ def _setup_store(rank, world_size, mode):
     from tierweave.training.planning import plan_bucket_layout
     from tierweave.training.state.layout import ParameterLayoutSpec
 
-    if mode == "dense":
+    if mode in {"dense", "replicated"}:
         config = OptimizerConfig(kind="adamw")
         group = GroupSpec("replica", "replica", tuple(range(world_size)))
         declarations = [ParameterLayoutSpec("weight", (4, 4), 0, group.name,
             dtype="float32", owner_rank=world_size - 1,
             state_names=get_optimizer(config).plan((4, 4), config).state_names)]
+        partitions = ({group.name: tuple(GroupSpec(f"optimizer/{member}", "optimizer_shard", (member,))
+                        for member in group.ranks)} if mode == "replicated" else None)
         layout = plan_bucket_layout(declarations, (group,), rank_stages=dict.fromkeys(range(world_size), 0),
-                                    bucket_target_bytes=1 << 20)
+                                    bucket_target_bytes=1 << 20, optimizer_shard_groups=partitions)
         initial = {"weight": torch.arange(16, dtype=torch.float32).reshape(4, 4)}
         configs = {"weight": config}
         declared = {"weight": ParameterShard("model.weight", (4, 4))}
@@ -140,7 +142,89 @@ def _save_changed_payload(manager, step, states, compatibility, victim, change):
         return manager.save(step=step, states=states, compatibility=compatibility)
 
 
+def _replica_policy_worker(rank, world_size, rendezvous, directory, mode):
+    import torch
+    import torch.distributed as dist
+    from tierweave.training.checkpointing import CheckpointManager, ParameterStoreState
+
+    torch.set_num_threads(1)
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=world_size,
+                            timeout=timedelta(seconds=50))
+    store, groups = None, None
+    try:
+        store, groups, declarations = _setup_store(rank, world_size, mode.removesuffix("_policy"))
+        _install_epoch(store, 3)
+        store.check_replicas()
+        if store.optimizer_plan is None:
+            victim = world_size - 1
+            tensor = store.entries["weight"].optimizer_state["first_moment"] if rank == victim else None
+        else:
+            task = next(task for task in store.optimizer_plan.tasks if task.copy_index == 1)
+            victim = task.host_rank
+            tensor = next(iter(store.optimizer_unit_states[task.id].states.values())) if rank == victim else None
+        if tensor is not None:
+            # One actual FP32 representable step, with unchanged compute weights.
+            tensor.flatten()[0] = torch.nextafter(tensor.flatten()[0], torch.tensor(float("inf")))
+        saved = store.state_dict()
+
+        def reject_value(callback, fragment):
+            try:
+                callback()
+            except ValueError as error:
+                assert fragment in str(error), str(error)
+            else:
+                raise AssertionError("Invalid replica state was accepted")
+
+        reject_value(store.check_replicas, "replicas disagree")
+        _equal(store.state_dict(), saved)
+        exact = ParameterStoreState(store, parameter_shards=declarations)
+        relaxed = ParameterStoreState(store, parameter_shards=declarations, replica_validation="off")
+        with CheckpointManager(directory, rank=rank, world_size=world_size,
+                               control_group=dist.group.WORLD) as manager:
+            _rejected(lambda: manager.save(step=3, states={"store": exact}, compatibility={}),
+                      "replicas disagree")
+            assert not (Path(directory) / "latest.json").exists()
+            manager.save(step=3, states={"store": relaxed}, compatibility={})
+            # Same-layout restore keeps each independent replica's saved values.
+            if tensor is not None:
+                tensor.add_(17)
+            before = store.state_dict()
+            _rejected(lambda: manager.load(states={"store": exact}, expected_compatibility={}),
+                      "replicas disagree")
+            _equal(store.state_dict(), before)
+            manager.load(states={"store": relaxed}, expected_compatibility={})
+            _equal(store.state_dict(), saved)
+            # Resharding still requires equal source replicas before choosing
+            # backing/master/task sources that may live on different ranks.
+            _rejected(lambda: manager.load(states={"store": relaxed}, expected_compatibility={}, reshard=True),
+                      "source replicas disagree")
+            _equal(store.state_dict(), saved)
+
+        with patch("tierweave.training.state.snapshots._tensor_fingerprint",
+                   side_effect=AssertionError("off must not hash tensor payloads")):
+            relaxed.validate_distributed_state_dict(saved)
+        # Snapshot capture failures must reach peers before any value audit.
+        entry = next(iter(store.entries.values()))
+        if rank == victim:
+            entry.weight.pending_version = 4
+        try:
+            reject_value(store.check_replicas, "snapshot capture failed")
+        finally:
+            entry.weight.pending_version = None
+        _equal(store.state_dict(), saved)
+        print(f"rank={rank} mode={mode} replica policy verification passed", flush=True)
+        dist.barrier()
+    finally:
+        if store is not None:
+            store.close()
+        if groups is not None:
+            groups.close()
+        dist.destroy_process_group()
+
+
 def _worker(rank, world_size, rendezvous, directory, mode):
+    if mode.endswith("_policy"):
+        return _replica_policy_worker(rank, world_size, rendezvous, directory, mode)
     import faulthandler
     import torch
     import torch.distributed as dist
@@ -336,6 +420,12 @@ class DistributedCheckpointTests(unittest.TestCase):
 
     def test_four_rank_hsdp_tp_copy_validation_precedes_every_provider_write(self):
         self.run_world("hsdp", 4)
+
+    def test_four_rank_replicated_policy_preserves_rank_states_through_dcp(self):
+        self.run_world("replicated_policy", 4)
+
+    def test_four_rank_hsdp_policy_preserves_task_replicas_and_strict_reshard_audit(self):
+        self.run_world("hsdp_policy", 4)
 
 
 if __name__ == "__main__":

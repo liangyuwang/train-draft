@@ -48,8 +48,12 @@ class ParameterStoreState:
     TP identity nor changes the store's state ownership or tensor allocations.
     """
 
-    def __init__(self, store: Any, *, parameter_shards: Mapping[str, ParameterShard] | None = None) -> None:
+    def __init__(self, store: Any, *, parameter_shards: Mapping[str, ParameterShard] | None = None,
+                 replica_validation: str = "exact") -> None:
+        if type(replica_validation) is not str or replica_validation not in {"exact", "off"}:
+            raise ValueError("replica_validation must be 'exact' or 'off'")
         self.store = store
+        self.replica_validation = replica_validation
         self.parameter_shards = dict(parameter_shards or {})
         if any(type(key) is not str or not isinstance(value, ParameterShard)
                for key, value in self.parameter_shards.items()):
@@ -161,13 +165,13 @@ class ParameterStoreState:
             return size
 
     def validate_state_dict(self, state: Any) -> None:
-        self.store.validate_state_dict(state, collective=False)
+        self.store.validate_state_dict(state, collective=False, replica_validation=self.replica_validation)
 
     def validate_distributed_state_dict(self, state: Any) -> None:
-        self.store.validate_state_dict(state, collective=True)
+        self.store.validate_state_dict(state, collective=True, replica_validation=self.replica_validation)
 
     def load_state_dict(self, state: Any) -> None:
-        self.store.load_state_dict(state)
+        self.store.load_state_dict(state, replica_validation=self.replica_validation)
 
     def validate_checkpoint_step(self, step: int, state: Any) -> None:
         if type(step) is not int or step < 0:

@@ -16,7 +16,7 @@ from ..optimizers import get_optimizer
 
 
 def _tensor_fingerprint(tensor: Any) -> tuple[Any, ...]:
-    """Bounded host reads at setup/checkpoint boundaries; never a step operation."""
+    """Bounded host reads at setup, checkpoint or explicit diagnostic boundaries."""
     value = tensor.detach().to(device="cpu").contiguous()
     digest = hashlib.sha256()
     size = value.numel() * value.element_size()
@@ -142,39 +142,71 @@ class _StateSnapshots:
         return (self._communicator is not None and self.layout_plan is not None
                 and (bool(self.layout_plan.hierarchies) or replicated or self.optimizer_plan is not None))
 
-    def validate_state_dict(self, checkpoint: Mapping[str, Any], *, collective: bool = False) -> None:
+    def check_replicas(self) -> None:
+        """Check live replica values at an explicit drained boundary on all ranks.
+
+        This diagnostic captures CPU snapshots and exchanges fingerprints. It
+        neither synchronizes numerical state nor changes checkpoint policy.
+        """
+        with self.lock:
+            snapshot, failure = None, None
+            try:
+                snapshot = self.state_dict()
+            except Exception as error:
+                failure = error
+            if self._checkpoint_uses_collectives():
+                failures = self._communicator.groups.exchange_cpu_metadata(
+                    None if failure is None else f"{type(failure).__name__}: {failure}")
+                if any(value is not None for value in failures):
+                    raise ValueError("Replica snapshot capture failed: " + "; ".join(
+                        value for value in failures if value is not None)) from failure
+            elif failure is not None:
+                raise failure
+            self._validated_snapshot(snapshot, collective=True)
+
+    def validate_state_dict(self, checkpoint: Mapping[str, Any], *, collective: bool = False,
+                            replica_validation: str = "exact") -> None:
         """Check a drained snapshot without changing tensors, counters or RNG.
 
         The default is rank-local and performs no communication. A checkpoint
         coordinator can first agree that every provider passed local validation,
         then call with ``collective=True`` on all ranks to validate replicated
         optimizer copies and task epochs before restoring any provider.
+        ``replica_validation="off"`` skips only cross-replica tensor-value
+        comparisons; structure and integer epochs still require agreement.
         """
         if type(collective) is not bool:
             raise TypeError("collective must be a bool")
         with self.lock:
-            self._validated_checkpoint_restore(checkpoint, collective=collective)
+            self._validated_snapshot(checkpoint, collective=collective,
+                                     replica_validation=replica_validation)
 
-    def _validated_checkpoint_restore(
-        self, checkpoint: Mapping[str, Any], *, collective: bool,
+    def _validated_snapshot(
+        self, snapshot: Mapping[str, Any], *, collective: bool,
+        replica_validation: str = "exact",
     ) -> Mapping[str, Any]:
-        parameters, failure, fingerprints, task_records = {}, None, {}, {}
+        """Validate snapshot schema and replica agreement without restoring it."""
+        parameters, failure, fingerprints, task_records, policy = {}, None, {}, {}, None
         replicated = (self.layout_plan is not None and
                       any(len(bucket.owner_ranks) > 1 for bucket in self.layout_plan.buckets))
         collective = collective and self._checkpoint_uses_collectives()
         try:
-            parameters = self._validate_checkpoint(checkpoint)
-            for task_id, saved in (checkpoint.get("optimizer_tasks", {}).items() if collective else ()):
+            if type(replica_validation) is not str or replica_validation not in {"exact", "off"}:
+                raise ValueError("replica_validation must be 'exact' or 'off'")
+            policy = replica_validation
+            parameters = self._validate_checkpoint(snapshot)
+            for task_id, saved in (snapshot.get("optimizer_tasks", {}).items() if collective else ()):
                 task_records[task_id] = (saved["version"], saved["optimizer_step"], tuple(
-                    (name, _tensor_fingerprint(value)) for name, value in sorted(saved["states"].items())))
-            if collective and replicated:
+                    (name, _tensor_fingerprint(value)) for name, value in sorted(saved["states"].items()))
+                    if replica_validation == "exact" else None)
+            if collective and replicated and replica_validation == "exact":
                 for bucket in self.buckets.values():
                     if not bucket.optimizer_owners:
                         continue
                     for key in bucket.keys:
                         saved = parameters[key]
                         owner_state = None if saved["master"] is None else (
-                            saved["optimizer_step"], _tensor_fingerprint(saved["master"]),
+                            _tensor_fingerprint(saved["master"]),
                             tuple((name, _tensor_fingerprint(value))
                                   for name, value in sorted(saved["optimizer_state"].items())),
                         )
@@ -185,50 +217,58 @@ class _StateSnapshots:
             packet = (None if failure is None else f"{type(failure).__name__}: {failure}",
                       {key: saved["version"] for key, saved in parameters.items()}, fingerprints,
                       task_records, {key: saved["optimizer_step"] for key, saved in parameters.items()},
-                      checkpoint.get("optimizer_task_plan") if isinstance(checkpoint, Mapping) else None)
-            # Explicit checkpoint boundary: propagate local validation
-            # failures and retire every rank before changing shared bytes.
+                      snapshot.get("optimizer_task_plan") if isinstance(snapshot, Mapping) else None,
+                      policy)
+            # Coordinated snapshot validation: propagate local failures before
+            # comparing replicas or allowing a caller to restore shared bytes.
             packets = self._communicator.groups.exchange_cpu_metadata(packet)
             failures = [packet[0] for packet in packets if packet[0] is not None]
             if failures:
-                raise ValueError("Distributed checkpoint validation failed: " + "; ".join(failures)) from failure
+                raise ValueError("Distributed snapshot validation failed: " + "; ".join(failures)) from failure
+            if any(packet[6] != packets[0][6] for packet in packets[1:]):
+                raise ValueError("Snapshot replica validation policies disagree across ranks")
             if any(packet[5] != packets[0][5] for packet in packets[1:]):
-                raise ValueError("Checkpoint optimizer task plans disagree across ranks")
+                raise ValueError("Snapshot optimizer task plans disagree across ranks")
             versions = {}
-            for _, saved_versions, _, _, _, _ in packets:
+            for _, saved_versions, _, _, _, _, _ in packets:
                 for key, version in saved_versions.items():
                     if versions.setdefault(key, version) != version:
-                        raise ValueError("Checkpoint replicas disagree on parameter versions")
+                        raise ValueError("Snapshot replicas disagree on parameter versions")
             if replicated:
                 groups = {group.name: group for group in self.layout_plan.groups}
                 for bucket in self.layout_plan.buckets:
                     if not bucket.optimizer_owners:
                         continue
                     for key in bucket.keys:
+                        steps = [packets[rank][4][key] for rank in bucket.owner_ranks]
+                        if any(value != steps[0] for value in steps[1:]):
+                            raise ValueError(f"Snapshot optimizer steps disagree for {key}")
+                        if replica_validation == "off":
+                            continue
                         backings = [packets[rank][2][key][0] for rank in groups[bucket.group].ranks]
                         states = [packets[rank][2][key][1] for rank in bucket.owner_ranks]
                         if any(value != backings[0] for value in backings[1:]):
-                            raise ValueError(f"Checkpoint replicas disagree on parameter backing for {key}")
+                            raise ValueError(f"Snapshot replicas disagree on parameter backing for {key}")
                         if any(value != states[0] for value in states[1:]):
-                            raise ValueError(f"Checkpoint optimizer state replicas disagree for {key}")
+                            raise ValueError(f"Snapshot optimizer state replicas disagree for {key}")
             if self.optimizer_plan is not None:
                 copies = {}
                 for task in self.optimizer_plan.tasks:
                     record = packets[task.host_rank][3].get(task.id)
                     if record is None:
-                        raise ValueError("Checkpoint is missing an optimizer task host state")
+                        raise ValueError("Snapshot is missing an optimizer task host state")
                     for shard in task.shards:
                         if (packets[shard.owner_rank][1][shard.key] != record[0]
                                 or packets[shard.owner_rank][4][shard.key] != record[1]):
-                            raise ValueError("Checkpoint optimizer task and shard epochs disagree")
+                            raise ValueError("Snapshot optimizer task and shard epochs disagree")
                     previous = copies.setdefault(task.replica_key, record)
                     if previous != record:
-                        raise ValueError("Checkpoint optimizer task replicas disagree")
+                        raise ValueError("Snapshot optimizer task replicas disagree")
         elif failure is not None:
             raise failure
         return parameters
 
-    def load_state_dict(self, checkpoint: Mapping[str, Any]) -> None:
+    def load_state_dict(self, checkpoint: Mapping[str, Any], *, replica_validation: str = "exact") -> None:
         """Restore on a drained runtime; sharding topology must match.
 
         This explicit initialization/checkpoint boundary may perform blocking
@@ -240,11 +280,14 @@ class _StateSnapshots:
         they use schema v2 with explicit shard memberships and owner identities.
         Distributed optimizer tasks use v3, including full host states and the
         exact task/transport plan. Legacy layouts retain the v1 schema.
+        ``replica_validation="off"`` permits different replica tensor values
+        while retaining all structure, version and optimizer-step checks.
         """
         import torch
 
         with self.lock, torch.no_grad():
-            parameters = self._validated_checkpoint_restore(checkpoint, collective=True)
+            parameters = self._validated_snapshot(checkpoint, collective=True,
+                                                  replica_validation=replica_validation)
             self.weights.restore_many({
                 key: (saved["backing"], saved["version"]) for key, saved in parameters.items()
                 if key not in self._gradient_arenas

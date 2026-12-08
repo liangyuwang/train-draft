@@ -29,6 +29,26 @@ class CheckpointStoreTests(unittest.TestCase):
                        torch.arange(6, dtype=torch.float32).reshape(2, 3))
         return store
 
+    def test_replica_policy_is_explicit_and_never_disables_local_schema_checks(self):
+        import torch
+
+        store = self.simple_store()
+        snapshot = store.state_dict()
+        for invalid in (None, False, "tolerant", []):
+            with self.subTest(invalid=invalid):
+                with self.assertRaisesRegex(ValueError, "replica_validation"):
+                    ParameterStoreState(store, replica_validation=invalid)
+                with self.assertRaisesRegex(ValueError, "replica_validation"):
+                    store.validate_state_dict(snapshot, replica_validation=invalid)
+                with self.assertRaisesRegex(ValueError, "replica_validation"):
+                    store.load_state_dict(snapshot, replica_validation=invalid)
+        provider = ParameterStoreState(store, replica_validation="off")
+        malformed = deepcopy(snapshot)
+        malformed["parameters"]["w"]["master"] = torch.zeros(99)
+        with self.assertRaisesRegex(ValueError, "tensor shape"):
+            provider.load_state_dict(malformed)
+        torch.testing.assert_close(store.entries["w"].master, snapshot["parameters"]["w"]["master"], rtol=0, atol=0)
+
     def test_validation_does_not_change_tensor_state_counters_or_rng(self):
         import torch
         store = self.simple_store()
@@ -272,7 +292,7 @@ class CheckpointStoreTests(unittest.TestCase):
                     (name, _tensor_fingerprint(tensor)) for name, tensor in sorted(value["states"].items())))
                  for key, value in snapshot["optimizer_tasks"].items()},
                 {key: value["optimizer_step"] for key, value in snapshot["parameters"].items()},
-                snapshot["optimizer_task_plan"]))
+                snapshot["optimizer_task_plan"], "exact"))
         for store, snapshot in zip(stores, checkpoints):
             with self.subTest(rank=store.rank):
                 exchange, barrier = Mock(return_value=packets), Mock()

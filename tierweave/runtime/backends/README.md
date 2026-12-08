@@ -9,7 +9,8 @@ ownership and completion, then follow the relevant entry below.
 | [torch.py](torch.py) | `TorchBackend`, CPU workers, CUDA lane streams/events, tracked Work, fused finalization and completion cleanup |
 | [device.py](device.py) | `get_device_capabilities`, `prepare_device_operations` and `device_operations_for`: CPU/CUDA metadata, staging, copies and external-event callbacks |
 | [rng.py](rng.py) | `prepare_rng`, selected CUDA RNG device normalization and scratch-generator state validation |
-| [module.py](module.py) | Prepared Torch calculation compilation and parameter/buffer injection; callers own admission, state and mode policies |
+| [compilation.py](compilation.py) | Native Torch compilation options, environment metadata, executable artifacts and preparation completion |
+| [module.py](module.py) | Prepared parameter/buffer injection, module calls and exception-safe restoration |
 
 Use `TorchBackend` with an explicit CPU or CUDA device in an existing PyTorch
 environment. The standard-library `ThreadBackend` lives in
@@ -55,13 +56,41 @@ when recomputation needs capture/replay; checkpointing owns its RNG schema and
 restore ordering. The helpers operate on CPU and explicitly selected CUDA
 streams and validate native state formats without changing live generators.
 
-`compile_callable` prepares an isolated Torch calculation region, with copied
-options validated by `prepare_compile_options`. Callers select the region and
-own its input/output lifetimes. Training optimizer phases reuse this mechanism
+`compilation.compile_callable` prepares an isolated Torch calculation region,
+with copied options validated by `prepare_compile_options`. Callers select the
+region and own its input/output lifetimes. Training optimizer phases reuse this mechanism
 without moving optimizer policy or mathematics into runtime.
 
-`ParameterInjection.compile` uses it for an optional model calculation callable;
-parameter installation and exception-safe restoration remain outside it. Callers
+`prepare_compile_options(..., fixed_choices=True)` fixes supported compiler
+choices for one full, static-shape calculation region. Inductor uses explicit
+non-benchmarking selection and arithmetic settings; conflicting choices or
+unverifiable custom compiler backends are rejected. Named `eager` and `aot_eager`
+backends remain available for capture diagnostics. Training explicitly selects
+this profile for replicated optimizer calculations; the backend translates it
+into native options. The profile does not mutate Torch's global determinism
+policy or apply to other compiled regions.
+`compile_environment(device)` describes native precision, target and CPU-thread
+settings for caller-owned setup agreement. It contains no tensors or device
+model names. Matching these declarations is not a proof that external kernels
+are deterministic; callers own replica identity, input/layout agreement and
+optional numerical verification.
+
+`compile_artifact` and `load_compile_artifact` use native executable-function
+serialization. Export consumes the caller's compilation options without selecting
+the fixed-choice profile. Owner compilation converts examples
+to fake tensors with their alias/stride/offset metadata and uses native
+`compile_on_one_rank` device operands. Loaded calls keep native guards and never
+fall back to `torch.compile`. Unsupported native capabilities fail admission.
+Callers choose source ranks, transport trusted bytes, validate independent
+samples and retain only the installed calls. Temporary export files are removed;
+native compiler caches remain externally owned.
+`run_compile_validation` binds the target device and waits for the sample's
+current stream before returning or propagating an error, so callers can release
+scratch storage safely. It runs only at preparation boundaries.
+
+`module.ParameterInjection.compile` calls `compilation.compile_callable` for an
+optional model calculation callable; parameter installation and exception-safe
+restoration remain outside it. Callers
 own schema/hook admission and state policy. The default Inductor path keeps
 weights dynamic and ordinary RNG operations, and disables CUDA graphs because
 this callable does not own runtime slots or output lifetimes. Unsupported

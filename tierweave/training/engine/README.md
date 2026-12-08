@@ -33,6 +33,11 @@ agree on effective values and the schema before execution. The phase's fixed
 `update_parameters` policy selects the optimizer or no-update lowering.
 See [step-dependent behavior](../../../docs/step_behavior.md).
 
+Before executing an updating graph, the engine calls the state's
+`prepare_optimizer_artifacts(step_context)` operation. State owns source
+selection, independent samples and atomic installation; native compilation stays
+in the runtime backend. Unchanged static controls reuse the prepared calls.
+
 The engine consumes state, policy, pipeline and compilation interfaces. It does
 not import inspection tools. Generic execution belongs to `runtime.Executor`.
 Public entry points remain `tierweave.training.TrainingEngine` and

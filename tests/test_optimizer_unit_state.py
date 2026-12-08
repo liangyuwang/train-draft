@@ -179,7 +179,7 @@ class OptimizerUnitStateTests(unittest.TestCase):
                 (name, _tensor_fingerprint(value)) for name, value in sorted(saved["states"].items())))
              for task_id, saved in checkpoint["optimizer_tasks"].items()},
             {key: saved["optimizer_step"] for key, saved in checkpoint["parameters"].items()},
-            checkpoint["optimizer_task_plan"]) for checkpoint in checkpoints]
+            checkpoint["optimizer_task_plan"], "exact") for checkpoint in checkpoints]
         for store, checkpoint in zip(stores, checkpoints):
             with self.subTest(rank=store.rank):
                 store._communicator = SimpleNamespace(groups=SimpleNamespace(

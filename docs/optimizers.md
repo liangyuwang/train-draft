@@ -167,6 +167,85 @@ does not promise one kernel, a batched GEMM across parameters, or a particular
 speedup; matrix products and reductions may remain separate launches. Numerical
 and compilation tests are recorded in the [validation log](validation.md).
 
+### Replicated optimizer calculations
+
+`ParameterStore.from_plan` admits fixed compilation choices for optimizer regions
+that update duplicate state: complete DDP copies and corresponding HSDP shards.
+Managed optimizer tasks use their declared `replica_key`, so different TP
+regions or independent matrix batches are not mistaken for replicas. Regions
+with a single owner keep their ordinary compilation configuration.
+
+Replicated regions require full-graph, static-shape capture through `inductor`,
+`eager` or `aot_eager`; custom compiler backends and conflicting native options
+are rejected during coordinated setup. The Inductor profile disables measured
+autotuning, benchmark-based fusion and padding choices, and fixes the supported
+floating-point contraction settings. This is local to the optimizer calculation:
+it does not change global Torch settings or model compilation. Sources use this
+same profile, so this path compiles and validates without timing-based tuning.
+Training selects the profile; [runtime's native compilation backend](../tierweave/runtime/backends/compilation.py)
+implements its options and exports the selected calculation without imposing a
+profile on other callers.
+
+Compilation sources come from one nonduplicated copy of the optimizer layout.
+For ordinary buckets, select the first subgroup by its ordered rank membership,
+then use that subgroup's declared owner for the bucket. With HSDP subgroups
+`(0, 3)` and `(1, 2)`, sources belong to `(0, 3)`; selecting the minimum rank of
+each corresponding-owner set independently would incorrectly mix source copies.
+Managed tasks select by copy index and group membership within each `replica_key`.
+
+Before the first updating step executes its task graph, the engine calls
+`store.prepare_optimizer_artifacts(step_context)` to coordinate preparation.
+Each source compiles the declared pure calculation through
+native [`torch.compile(...).aot_compile`](https://docs.pytorch.org/docs/stable/user_guide/torch_compiler/torch.compiler_aot_compile.html),
+serializes it, and distributes bytes over
+the existing CPU setup communicator. All corresponding owners load the same
+artifact, including the source. Independent deterministic scratch inputs verify
+the loaded guards, output schema, finiteness and replica equality before any
+prepared entry is installed. This is not a proof for every possible input or
+external kernel. Persistent gradients, masters, optimizer states, counters and
+publication versions are not used as writable warmup storage.
+
+Native `torch.compiler.load_compiled_function` and
+`torch.compiler.config.compile_on_one_rank` are required. The latter keeps local
+accelerator ordinals out of the shared calculation identity. Unsupported
+installations fail coordinated admission; shared cache dumps or independent
+follower compilation are not substitutes for an executable owner artifact.
+
+Existing setup exchanges compare normalized compilation options, native compute
+environment and persistent tensor geometry between corresponding state owners.
+Mixing compiled and uncompiled updates for the same replica is rejected. Separate
+HSDP shards can use different implementations. Treat native precision settings
+and compiler configuration as fixed after setup; rebuild the store to change
+them. Normal updates do not exchange compilation metadata or scan replica groups.
+Bound static controls such as Muon iteration count trigger coordinated preparation
+before executing a changed calculation; floating controls and optimizer steps
+remain fresh inputs to an installed artifact. A guard miss during execution is
+an error, never permission for a follower to retrace or retune on its own.
+
+Preparation uses at most one bucket/task's independent sample buffers at a time,
+reusing runtime typed allocation recipes to preserve packed storage relationships.
+Compiler workspaces and native code caches remain external allocations. Received
+bytes and samples are released after installation; the store retains one prepared
+call per boundary/mode. No extra per-step state synchronization is introduced.
+
+Fixed compiler choices do not certify every external kernel as deterministic,
+and compiled results need not match eager results bit for bit. An explicit
+diagnostic verifies actual committed values:
+
+```python
+# All participating ranks call after train_step has completed.
+store.check_replicas()
+```
+
+The diagnostic requires drained execution, captures independent CPU snapshots
+and compares computation weights, masters, optimizer state and epochs. It may
+perform device-to-host copies and control communication, so callers choose its
+cadence; it is absent from the default training step. It neither overwrites
+replicas nor inherits the checkpoint adapter's independent
+[`replica_validation` policy](checkpointing.md). There is no periodic state
+synchronization. A detected divergence remains a computation/state issue even
+when checkpoint numerical validation is explicitly disabled.
+
 ## TP task execution
 
 The common task path follows the host-task abstraction in

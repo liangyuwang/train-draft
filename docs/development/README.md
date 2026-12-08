@@ -48,7 +48,8 @@ with implementations of the same mathematical family together; see the
 | Canonical compute-weight loading and inference target validation | `inference/weights` |
 | Model-to-inference admission, schema guards and prepared calls | `inference/adapters` |
 | Paged tensor access, cache-specific kernel/workspace integration and transports | `inference/backends` |
-| Prepared Torch calculation compilation and parameter/buffer injection | `runtime/backends/module` |
+| Native Torch compilation, artifacts and preparation completion | `runtime/backends/compilation` |
+| Prepared Torch parameter/buffer injection and module calls | `runtime/backends/module` |
 | Registered communication implementations and external transport adapters | `communication` |
 | Precision resolution and training admission | `training/policy`, `training/engine` |
 | Parameter/gradient/optimizer storage and publication epochs | `training/state` |
@@ -429,6 +430,27 @@ master updates, communication and publication retain their existing boundaries.
 The [training block compile contract](../gpt.md#optional-block-computation-compilation)
 records the initial scope without making one model block the permanent maximum
 compilation region.
+
+For replicated optimizer state, agree calculation choices within each logical
+replica group, including corresponding HSDP shards; unrelated shards may differ.
+Training selects fixed compiler choices from replica ownership; the native
+backend implements their translation into compiler options. Artifact export
+consumes those options without selecting a profile itself. Admit these choices
+during setup, not with a new collective inside each optimizer call. Compile
+corresponding replicas from one nonduplicated
+source copy of the layout: each source rank compiles its own buckets/tasks and
+the replicated ranks load those native artifacts. Keep artifact serialization,
+device relocation and guarded loading in `runtime/backends/compilation`; training
+owns source selection and coordinated preparation through the state's
+`prepare_optimizer_artifacts()` entry. A cache dump does not establish executable
+identity, and a follower must not silently recompile on a guard/cache miss.
+Preparation uses independent bounded scratch with the production input layouts;
+it must neither warm up on authoritative state nor retain invocation tensors.
+An explicit drained replica audit may stage state
+and communicate, but must not modify numerical state. Checkpoint replica-value
+validation is a separate persistence policy; disabling it must retain structural,
+version and step checks. State reconciliation belongs to an explicit training
+recovery policy, never an implicit checkpoint or diagnostic side effect.
 
 ## Documentation maintenance
 

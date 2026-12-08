@@ -332,6 +332,23 @@ class ProcessGroups:
         dist.all_gather_object(gathered, value, group=handle)
         return gathered
 
+    def broadcast_cpu_bytes(self, value: bytes | None, *, source: int) -> bytes:
+        """Broadcast one trusted payload at a coordinated setup boundary.
+
+        All world ranks participate; the caller admits the source and payload
+        before transport. The runtime does not interpret or retain these bytes.
+        """
+        import torch.distributed as dist
+
+        spec, handle = self.resolve("world", cpu=True)
+        if source not in spec.ranks:
+            raise ValueError("Byte broadcast source must belong to the world group")
+        packet = [value if self.rank == source else None]
+        dist.broadcast_object_list(packet, src=source, group=handle)
+        if not isinstance(packet[0], bytes) or not packet[0]:
+            raise ValueError("Setup byte broadcast requires a nonempty payload")
+        return packet[0]
+
     def cpu_world_barrier(self) -> None:
         """Fence shared-storage restore before ranks resume graph execution."""
         import torch.distributed as dist

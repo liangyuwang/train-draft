@@ -6,13 +6,12 @@ states, controls and update counts are explicit inputs, never captured values.
 """
 from __future__ import annotations
 
-from collections import namedtuple
 from dataclasses import fields
-from functools import lru_cache
+from functools import lru_cache, partial
 import math
 from typing import Any, Mapping, Sequence
 
-from ...runtime.backends.module import compile_callable
+from ...runtime.backends.compilation import compile_callable, prepare_compile_options
 from .base import Optimizer
 from .contracts import OptimizerPlan
 
@@ -25,7 +24,7 @@ def _config_schema(config_type: type, dynamic: tuple[str, ...]) -> tuple[Any, ..
     names = tuple(field.name for field in fields(config_type))
     if len(set(dynamic)) != len(dynamic) or any(name not in names for name in dynamic):
         raise ValueError("Compiled optimizer scalar fields differ from its configuration schema")
-    return names, tuple(name for name in names if name not in dynamic), namedtuple("OptimizerMathConfig", names)
+    return names, tuple(name for name in names if name not in dynamic)
 
 
 def _implementation(method: Any) -> Any:
@@ -53,7 +52,7 @@ def optimizer_math_signature(specifications: Sequence[tuple[Any, OptimizerPlan, 
         for name in ("prepare", "finish", "update_direction", "_run"):
             if _implementation(getattr(algorithm, name)) is not getattr(Optimizer, name):
                 raise ValueError(f"Compiled optimizer phases do not replace custom {name}()")
-        _, static, _ = _config_schema(type(config), dynamic)
+        _, static = _config_schema(type(config), dynamic)
         values = tuple(getattr(config, name) for name in static)
         if any(not _static_metadata(value) for value in values):
             raise TypeError("Compiled optimizer static settings must be immutable metadata")
@@ -73,6 +72,60 @@ def optimizer_math_signature(specifications: Sequence[tuple[Any, OptimizerPlan, 
     return mode, tuple(result)
 
 
+class _MathConfig:
+    """Attribute access over a portable dictionary of current scalar inputs."""
+
+    def __init__(self, values: Mapping[str, Any]) -> None:
+        self._values = values
+
+    def __getattr__(self, name: str) -> Any:
+        return self._values[name]
+
+
+def _calculate(algorithms, plans, phases, mode, gradients, states, configs, steps, coefficient, destinations):
+    """Serializable pure math; captured arguments contain no invocation tensors."""
+    results = []
+    for index, algorithm in enumerate(algorithms):
+        value = gradients[index]
+        if mode != "finish":
+            value = algorithm.scale_gradient(value, coefficient)
+        current = dict(states[index])
+        shape, plan, config = tuple(value.shape), plans[index], _MathConfig(configs[index])
+        for phase in phases[index]:
+            algorithm._check_payload(value, shape, phase.input_dtype, phase.name)
+            device = algorithm._device_key(value)
+            if device[0] not in phase.supported_devices:
+                raise ValueError("Optimizer phase does not support its calculation device")
+            inputs = current if phase.reads_state else {}
+            if any(algorithm._device_key(tensor) != device for tensor in inputs.values()):
+                raise ValueError("Optimizer phase state is on another device")
+            value, changes = algorithm.execute_phase(phase.name, value, inputs, config, steps[index])
+            algorithm._check_payload(value, shape, phase.output_dtype, phase.name)
+            if algorithm._device_key(value) != device:
+                raise ValueError("Optimizer phase changed its payload device")
+            if changes and not phase.writes_state:
+                raise ValueError("Optimizer phase changed undeclared state")
+            if any(name not in plan.state_name_set for name in changes):
+                raise ValueError("Optimizer phase returned undeclared state")
+            for name, tensor in changes.items():
+                spec = plan.state_spec(name)
+                algorithm._check_payload(tensor, spec.shape, spec.dtype, f"state {name}")
+                if algorithm._device_key(tensor) != device:
+                    raise ValueError("Optimizer phase changed its state device")
+            current.update(changes)
+        replacements = tuple(current[name] for name in plan.state_names) if mode != "finish" else ()
+        if destinations is not None:
+            output, state_outputs = destinations[index]
+            output.copy_(value)
+            for target, replacement in zip(state_outputs, replacements):
+                target.copy_(replacement)
+            value, replacements = output, state_outputs
+        # Tensor tuples avoid reconstructing a returned dictionary as an alias
+        # of its input after successive phase replacements.
+        results.append((value, replacements))
+    return tuple(results)
+
+
 class CompiledOptimizerMath:
     """One prepared calculation, without store, master or publication ownership.
 
@@ -82,7 +135,9 @@ class CompiledOptimizerMath:
     """
 
     def __init__(self, specifications: Sequence[tuple[Any, OptimizerPlan, Any]], *,
-                 mode: str, compile_options: Mapping[str, Any]) -> None:
+                 mode: str, compile_options: Mapping[str, Any], shared_artifact: bool = False) -> None:
+        if type(shared_artifact) is not bool:
+            raise TypeError("shared_artifact must be a bool")
         specifications = tuple(specifications)
         self.signature = optimizer_math_signature(specifications, mode=mode)
         self.mode = mode
@@ -94,61 +149,78 @@ class CompiledOptimizerMath:
                               for kind, dynamic in zip(self._config_types, self._dynamic))
         self._static = tuple(dict(zip(schema[1], item[10]))
                              for schema, item in zip(self._schemas, self.signature[1]))
+        self.artifact_signature = (mode, tuple(
+            ((type(algorithm).__module__, type(algorithm).__qualname__), algorithm.kind, algorithm.recipe,
+             algorithm.plan_generation, plan.signature, (type(config).__module__, type(config).__qualname__),
+             dynamic, tuple(static.items()))
+            for (algorithm, plan, config), dynamic, static in zip(specifications, self._dynamic, self._static)))
         self._phases = tuple(
             plan.phases[plan.cpu_offload_boundary:] if mode == "finish" else
             plan.phases[:plan.cpu_offload_boundary] if mode == "prepare" and plan.has_cpu_transform else plan.phases
             for plan in self.plans
         )
-        algorithms, plans, phases = self.algorithms, self.plans, self._phases
         self._intervals: tuple[Any, ...] | None = None
+        self.shared_artifact = shared_artifact
+        self._compile_options = prepare_compile_options(compile_options)
+        self._calculation = partial(_calculate, self.algorithms, self.plans, self._phases, mode)
+        self._call = None if shared_artifact else compile_callable(self._calculation, self._compile_options)
 
-        def calculate(gradients, states, configs, steps, coefficient, destinations):
-            results = []
-            for index, algorithm in enumerate(algorithms):
-                value = gradients[index]
-                if mode != "finish":
-                    value = algorithm.scale_gradient(value, coefficient)
-                current = dict(states[index])
-                shape, plan = tuple(value.shape), plans[index]
-                for phase in phases[index]:
-                    algorithm._check_payload(value, shape, phase.input_dtype, phase.name)
-                    device = algorithm._device_key(value)
-                    if device[0] not in phase.supported_devices:
-                        raise ValueError("Optimizer phase does not support its calculation device")
-                    inputs = current if phase.reads_state else {}
-                    if any(algorithm._device_key(tensor) != device for tensor in inputs.values()):
-                        raise ValueError("Optimizer phase state is on another device")
-                    value, changes = algorithm.execute_phase(phase.name, value, inputs, configs[index], steps[index])
-                    algorithm._check_payload(value, shape, phase.output_dtype, phase.name)
-                    if algorithm._device_key(value) != device:
-                        raise ValueError("Optimizer phase changed its payload device")
-                    if changes and not phase.writes_state:
-                        raise ValueError("Optimizer phase changed undeclared state")
-                    if any(name not in plan.state_name_set for name in changes):
-                        raise ValueError("Optimizer phase returned undeclared state")
-                    for name, tensor in changes.items():
-                        spec = plan.state_spec(name)
-                        algorithm._check_payload(tensor, spec.shape, spec.dtype, f"state {name}")
-                        if algorithm._device_key(tensor) != device:
-                            raise ValueError("Optimizer phase changed its state device")
-                    current.update(changes)
-                replacements = tuple(current[name] for name in plan.state_names) if mode != "finish" else ()
-                if destinations is not None:
-                    output, state_outputs = destinations[index]
-                    output.copy_(value)
-                    for target, replacement in zip(state_outputs, replacements):
-                        target.copy_(replacement)
-                    value, replacements = output, state_outputs
-                # Tensor tuples avoid Dynamo reconstructing a returned dictionary
-                # as an alias of its input after successive phase replacements.
-                results.append((value, replacements))
-            return tuple(results)
+    def export_artifact(self, gradients: Sequence[Any], states: Sequence[Mapping[str, Any]],
+                        configs: Sequence[Any], steps: Sequence[int], coefficient: Any = 1.0,
+                        destinations: Sequence[tuple[Any, Mapping[str, Any]]] | None = None) -> bytes:
+        """Compile one declared input variant without retaining or writing inputs.
 
-        self._call = compile_callable(calculate, compile_options)
+        The native backend traces fake inputs preserving the sample's alias and
+        layout metadata. Actual warmup/validation uses caller-owned setup scratch,
+        after loading, outside the ordinary optimizer update path.
+        """
+        import torch
+        from ...runtime.backends.compilation import compile_artifact
+
+        if not self.shared_artifact:
+            raise RuntimeError("Artifact export requires a shared optimizer calculation")
+        arguments = self._arguments(gradients, states, configs, steps, coefficient, destinations)
+        with torch.no_grad():
+            return compile_artifact(self._calculation, arguments, self._compile_options)
+
+    def load_artifact(self, artifact: bytes) -> None:
+        """Install the owner's executable; a native guard miss must not recompile."""
+        from ...runtime.backends.compilation import load_compile_artifact
+
+        if not self.shared_artifact:
+            raise RuntimeError("Artifact loading requires a shared optimizer calculation")
+        self._call = load_compile_artifact(artifact)
 
     def __call__(self, gradients: Sequence[Any], states: Sequence[Mapping[str, Any]],
                  configs: Sequence[Any], steps: Sequence[int], coefficient: Any = 1.0,
                  destinations: Sequence[tuple[Any, Mapping[str, Any]]] | None = None) -> tuple[Any, ...]:
+        import torch
+
+        if self._call is None:
+            raise RuntimeError("Shared optimizer calculation has no loaded owner artifact")
+        arguments = self._arguments(gradients, states, configs, steps, coefficient, destinations)
+        with torch.no_grad():
+            calculated = self._call(*arguments)
+        if not isinstance(calculated, tuple) or len(calculated) != len(self.algorithms):
+            raise ValueError("Compiled optimizer returned an invalid group result")
+        result = tuple((direction, dict(zip(plan.state_names, values)))
+                       for plan, (direction, values) in zip(self.plans, calculated))
+        device = gradients[0].device
+        for algorithm, plan, phases, (direction, replacements) in zip(self.algorithms, self.plans, self._phases, result):
+            output_dtype = phases[-1].output_dtype if phases else "float32"
+            algorithm._check_payload(direction, plan.parameter_shape, output_dtype, "direction")
+            if direction.device != device or any(value.device != device for value in replacements.values()):
+                raise ValueError("Compiled optimizer output changed its calculation device")
+            if self.mode == "finish":
+                if replacements:
+                    raise ValueError("Optimizer continuation returned state")
+            else:
+                algorithm._validate_state(replacements, plan)
+        return result if destinations is None else tuple(destinations)
+
+    def _arguments(self, gradients: Sequence[Any], states: Sequence[Mapping[str, Any]],
+                   configs: Sequence[Any], steps: Sequence[int], coefficient: Any,
+                   destinations: Sequence[tuple[Any, Mapping[str, Any]]] | None) -> tuple[Any, ...]:
         import torch
 
         count = len(self.algorithms)
@@ -205,27 +277,11 @@ class CompiledOptimizerMath:
             self._check_destinations(gradients, states, destinations, coefficient_input)
             outputs = tuple(outputs)
         math_configs = []
-        for config, schema, dynamic, static in zip(configs, self._schemas, self._dynamic, self._static):
+        for config, dynamic, static in zip(configs, self._dynamic, self._static):
             values = {name: torch.tensor(getattr(config, name), dtype=torch.float64, device="cpu") for name in dynamic}
-            math_configs.append(schema[2](**static, **values))
-        with torch.no_grad():
-            calculated = self._call(tuple(gradients), tuple(dict(state) for state in states), tuple(math_configs),
-                                    tuple(torch.tensor(step, dtype=torch.int64, device="cpu") for step in steps), coefficient, outputs)
-        if not isinstance(calculated, tuple) or len(calculated) != count:
-            raise ValueError("Compiled optimizer returned an invalid group result")
-        result = tuple((direction, dict(zip(plan.state_names, values)))
-                       for plan, (direction, values) in zip(self.plans, calculated))
-        for algorithm, plan, phases, (direction, replacements) in zip(self.algorithms, self.plans, self._phases, result):
-            output_dtype = phases[-1].output_dtype if phases else "float32"
-            algorithm._check_payload(direction, plan.parameter_shape, output_dtype, "direction")
-            if direction.device != device or any(value.device != device for value in replacements.values()):
-                raise ValueError("Compiled optimizer output changed its calculation device")
-            if self.mode == "finish":
-                if replacements:
-                    raise ValueError("Optimizer continuation returned state")
-            else:
-                algorithm._validate_state(replacements, plan)
-        return result if destinations is None else tuple(destinations)
+            math_configs.append(dict(static, **values))
+        return (tuple(gradients), tuple(dict(state) for state in states), tuple(math_configs),
+                tuple(torch.tensor(step, dtype=torch.int64, device="cpu") for step in steps), coefficient, outputs)
 
     def _check_destinations(self, gradients: Sequence[Any], states: Sequence[Mapping[str, Any]],
                             destinations: Sequence[tuple[Any, Mapping[str, Any]]], coefficient: Any) -> None:

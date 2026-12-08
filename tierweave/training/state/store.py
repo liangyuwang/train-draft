@@ -22,7 +22,7 @@ from ..optimizers.contracts import OptimizerPlan
 from .layout import BucketLayout, BucketLayoutPlan, ParameterRegion, PersistentBufferSpec
 from ...runtime.memory import HostBatch, PinnedPool
 from ...runtime.profiling import profile_lock
-from ...runtime.backends.module import prepare_compile_options
+from ...runtime.backends.compilation import prepare_compile_options
 from ...runtime.parameter_layout import complete_layouts, packed_view
 from ...runtime.host_memory import PosixSharedMemoryBackend, SharedArena, SharedMemoryBackend
 from ...runtime.weights import (
@@ -39,12 +39,14 @@ from .records import (
 )
 from .gradients import _GradientLifecycle
 from .optimizer_updates import _OptimizerUpdates
+from .optimizer_compilation import _OptimizerCompilation
 from .optimizer_tasks import _OptimizerTasks
 from .publication import _PublicationLifecycle
 from .snapshots import _StateSnapshots, _tensor_fingerprint
 
 
-class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerTasks, _PublicationLifecycle, _StateSnapshots):
+class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilation, _OptimizerTasks,
+                     _PublicationLifecycle, _StateSnapshots):
     """One rank's training state, with weights delegated to WeightStore.
 
     Owner ranks are global ranks. Every replica must register the same initial
@@ -61,6 +63,13 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerTasks, _Pu
                  *, optimizer_compile_options: Mapping[str, Any] | None = None) -> None:
         self._optimizer_compile_options = (None if optimizer_compile_options is None else
                                            prepare_compile_options(optimizer_compile_options))
+        self._replicated_optimizer_boundaries: frozenset[Any] = frozenset()
+        self._replicated_optimizer_compile_options: dict[str, Any] | None = None
+        self._optimizer_compile_environment: Any = None
+        self._optimizer_artifact_groups: tuple[Any, ...] = ()
+        self._optimizer_artifact_controls: tuple[str, ...] = ()
+        self._optimizer_artifact_key: Any = None
+        self._optimizer_artifact_buckets: dict[str, Any] = {}
         self._compiled_optimizer_math: dict[Any, Any] = {}
         self.weights = WeightStore(device=device, rank=rank, max_pinned_bytes=max_pinned_bytes)
         self.entries: dict[str, ParameterEntry] = VersionedDict()
@@ -157,8 +166,9 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerTasks, _Pu
 
         if not isinstance(plan, BucketLayoutPlan):
             raise TypeError("plan must be a BucketLayoutPlan")
-        store = cls(device=device, rank=rank, max_pinned_bytes=max_pinned_bytes,
-                    optimizer_compile_options=optimizer_compile_options)
+        # Validate compilation inside coordinated setup, so one rank's invalid
+        # declaration cannot strand its peers in a later storage collective.
+        store = cls(device=device, rank=rank, max_pinned_bytes=max_pinned_bytes)
         store._communicator = communicator
         optimizer_plan = getattr(plan, "optimizer_plan", None)
         store.optimizer_plan = optimizer_plan
@@ -166,6 +176,8 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerTasks, _Pu
         store.optimizer_task_keys = frozenset(
             shard.key for task in store.optimizer_tasks.values() for shard in task.shards)
         replicated_optimizers = any(len(bucket.owner_ranks) > 1 for bucket in plan.buckets)
+        task_copies = [task.replica_key for task in store.optimizer_tasks.values()]
+        replicated_optimizers |= len(set(task_copies)) != len(task_copies)
         if replicated_optimizers and communicator is None:
             raise ValueError("Replicated optimizer state requires communicator= on every world rank")
         cpu_buckets = tuple(bucket for bucket in plan.buckets if bucket.gradient_residency == "cpu")
@@ -208,6 +220,7 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerTasks, _Pu
 
         failure = None
         try:
+            store._prepare_optimizer_compilation(plan, optimizer_compile_options)
             providers: dict[str, SharedMemoryBackend] = {"posix": PosixSharedMemoryBackend()}
             if shared_memory_backends is not None:
                 if not isinstance(shared_memory_backends, Mapping):
@@ -431,37 +444,46 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerTasks, _Pu
                 # writes before any rank refreshes resident device weights.
                 finish_setup(failure, phase)
                 if phase == "initialization" and replicated_optimizers:
-                    records, task_records, failure = {}, {}, None
+                    records, task_records, controls, failure = {}, {}, (), None
                     try:
                         records = {
                             key: (_tensor_fingerprint(entry.master), tuple(
                                 (name, _tensor_fingerprint(value))
-                                for name, value in sorted(entry.optimizer_state.items())))
+                                for name, value in sorted(entry.optimizer_state.items())),
+                                store._optimizer_compile_record(("parameter", key),
+                                    (entry.gradient, entry.master, *entry.optimizer_state.values())))
                             for key, entry in store.entries.items()
                             if entry.master is not None and plan.bucket_for_parameter(key).optimizer_owners
                         }
-                        task_records = {task_id: tuple((name, _tensor_fingerprint(value))
-                            for name, value in sorted(state.states.items()))
+                        task_records = {task_id: (tuple((name, _tensor_fingerprint(value))
+                            for name, value in sorted(state.states.items())),
+                            store._optimizer_compile_record(("task", task_id), tuple(state.states.values())))
                             for task_id, state in store.optimizer_unit_states.items()}
+                        controls = store._optimizer_static_controls()
                     except Exception as error:
                         failure = error
                     finish_setup(failure, "initialized optimizer state")
-                    packets = communicator.groups.exchange_cpu_metadata((records, task_records))
+                    packets = communicator.groups.exchange_cpu_metadata((records, task_records, controls))
                     try:
                         for bucket in plan.buckets:
                             if not bucket.optimizer_owners:
                                 continue
                             for key in bucket.keys:
                                 states = [packets[owner][0][key] for owner in bucket.owner_ranks]
-                                if any(value != states[0] for value in states[1:]):
+                                if any(value[:2] != states[0][:2] for value in states[1:]):
                                     raise ValueError(f"Initialized optimizer state replicas disagree for {key}")
+                                if any(value[2] != states[0][2] for value in states[1:]):
+                                    raise ValueError(f"Replicated optimizer computation choices disagree for {key}")
                         if optimizer_plan is not None:
                             copies = {}
                             for task in optimizer_plan.tasks:
                                 states = packets[task.host_rank][1][task.id]
                                 previous = copies.setdefault(task.replica_key, states)
-                                if previous != states:
+                                if previous[0] != states[0]:
                                     raise ValueError(f"Initialized optimizer task replicas disagree for {task.unit_key}")
+                                if previous[1] != states[1]:
+                                    raise ValueError(f"Replicated optimizer computation choices disagree for {task.unit_key}")
+                        store._admit_optimizer_artifact_groups(packets)
                     except BaseException:
                         store.close()
                         raise
@@ -583,6 +605,7 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerTasks, _Pu
             getattr(self, "_gradient_recipes", {}).clear()
             getattr(self, "_optimizer_recipes", {}).clear()
             getattr(self, "_compiled_optimizer_math", {}).clear()
+            self._optimizer_artifact_key = None
             self.arenas.clear()
             for arena in self._host_arenas.values():
                 arena.close()

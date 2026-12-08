@@ -36,7 +36,9 @@ class _OptimizerUpdates:
         """
         if not requests:
             return ()
-        options = getattr(self, "_optimizer_compile_options", None)
+        options = (self._replicated_optimizer_compile_options
+                   if boundary in self._replicated_optimizer_boundaries
+                   else self._optimizer_compile_options)
         if options is None:
             def eager_results():
                 # Keep eager temporary outputs scoped to one parameter, as before.
@@ -59,6 +61,9 @@ class _OptimizerUpdates:
         cache = self._compiled_optimizer_math
         prepared = cache.get(key)
         if prepared is None or prepared[0] != signature:
+            if boundary in self._replicated_optimizer_boundaries:
+                raise RuntimeError("Replicated optimizer artifact is not prepared for this calculation; "
+                                   "prepare at a coordinated drained boundary")
             prepared = signature, CompiledOptimizerMath(specifications, mode=mode, compile_options=options)
             # Keys come from this store's declared buckets/parameters/tasks;
             # keep one specialization per boundary instead of cycling a small

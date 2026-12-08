@@ -16,7 +16,7 @@ import unittest
 from unittest.mock import patch
 
 
-def _store_worker(rank, world_size, rendezvous, mode):
+def _store_worker(rank, world_size, rendezvous, mode, compile_optimizer):
     """Exercise DP ownership, transaction gates and cross-TP unit assembly."""
     import math
     import torch
@@ -25,6 +25,7 @@ def _store_worker(rank, world_size, rendezvous, mode):
     from tierweave.core import GroupRegistry, GroupSpec, MemoryDomain, ParallelTopology, ResourceTopology
     from tierweave.core.parameter_sharding import ParameterShard, ParameterShardingContract, declare_parameter_sharding
     from tierweave.runtime import Communicator, Executor, ProcessGroups, Residency, TorchBackend
+    from tierweave.runtime.backends import compilation as native_compilation
     from tierweave.training import EngineConfig, Microbatch, OptimizerConfig, ParameterSpec, ParameterStore, TrainingEngine
     from tierweave.training.adapters.contracts import Invocation
     from tierweave.training.adapters.functional import FunctionalBlock
@@ -47,6 +48,7 @@ def _store_worker(rank, world_size, rendezvous, mode):
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=world_size,
                             timeout=timedelta(seconds=60))
     groups = store = None
+    artifact_spies = ExitStack()
     try:
         tp_degree = min(world_size, 2)
         tp_rank, dp_rank, dp_size = rank % tp_degree, rank // tp_degree, world_size // tp_degree
@@ -135,8 +137,32 @@ def _store_worker(rank, world_size, rendezvous, mode):
                  for key in initial}
         module.to("meta")
         block = FunctionalBlock(module, names, activation_policy="recompute")
-        store = ParameterStore.from_plan(layout, specs, initial, device="cpu", rank=rank,
-                                         communicator=communicator, max_pinned_bytes=1 << 20)
+        def create(options):
+            return ParameterStore.from_plan(layout, specs, initial, device="cpu", rank=rank,
+                communicator=communicator, max_pinned_bytes=1 << 20, optimizer_compile_options=options)
+
+        exported = artifact_spies.enter_context(patch.object(native_compilation, "compile_artifact",
+            wraps=native_compilation.compile_artifact))
+        loaded = artifact_spies.enter_context(patch.object(native_compilation, "load_compile_artifact",
+            wraps=native_compilation.load_compile_artifact))
+        if compile_optimizer:
+            assert hsdp
+            # These parameters have managed optimizer tasks: setup must compare
+            # task hosts, rather than relying only on local entry state copies.
+            victim = plan.tasks[-1].host_rank
+            try:
+                create(None if rank == victim else {"backend": "aot_eager"})
+            except ValueError as error:
+                assert "computation choices" in str(error), str(error)
+            else:
+                raise AssertionError("Replicated optimizer tasks accepted different compilation choices")
+        store = create({"backend": "aot_eager"} if compile_optimizer else None)
+        source_tasks = {}
+        for task in plan.tasks:
+            previous = source_tasks.get(task.replica_key)
+            if previous is None or (task.copy_index, task.group.ranks) < (previous.copy_index, previous.group.ranks):
+                source_tasks[task.replica_key] = task
+        source_ranks = {task.host_rank for task in source_tasks.values()}
         expected = {name: initial_value(name) for name in shapes}
         states = {name: [algorithm.initial_state(unit, config) for unit in value.split(head_dim, dim=axes[name])]
                   for name, value in expected.items()}
@@ -178,7 +204,8 @@ def _store_worker(rank, world_size, rendezvous, mode):
                      patch.object(communicator, "all_to_all",
                                   side_effect=AssertionError("Complete head tasks only require DP communication")))
             with guard as assembly:
-                for step in range(2):
+                compiled_math = artifact_counts = None
+                for step in range(3 if compile_optimizer else 2):
                     coefficients = torch.cat([local_shard(gradient(name, dp_rank, step),
                         shard_for(name, tp_rank)).flatten() for name in shapes])
                     batch = Microbatch(coefficients, torch.zeros(()))
@@ -248,20 +275,56 @@ def _store_worker(rank, world_size, rendezvous, mode):
                     # HSDP copies agree only with the same canonical head range;
                     # different TP shards must remain distinct checkpoint units.
                     store.load_state_dict(store.state_dict())
+                    if hsdp:
+                        store.check_replicas()
+                    if compile_optimizer:
+                        prepared = {key: id(value[1]) for key, value in store._compiled_optimizer_math.items()}
+                        assert set(prepared) == {(("task", task_id), "update")
+                                                 for task_id in store.optimizer_unit_states}
+                        assert all(key[0] in store._replicated_optimizer_boundaries for key in prepared)
+                        if compiled_math is not None:
+                            assert prepared == compiled_math
+                        counts = exported.call_count, loaded.call_count
+                        assert (counts[0] > 0) == (rank in source_ranks)
+                        assert counts[1] > 0
+                        if artifact_counts is not None:
+                            assert counts == artifact_counts
+                        compiled_math = prepared
+                        artifact_counts = counts
+                    else:
+                        assert exported.call_count == loaded.call_count == 0
                 if fallback:
                     assert assembly.call_count == 2 * len(collective_schedule(plan, 1))
+                if hsdp:
+                    task = plan.tasks[-1]
+                    previous = None
+                    if rank == task.host_rank:
+                        momentum = store.optimizer_unit_states[task.id].states["momentum"]
+                        previous = momentum.clone()
+                        value = momentum.flatten()
+                        value[0] = torch.nextafter(value[0], value.new_tensor(float("inf")))
+                    try:
+                        store.check_replicas()
+                    except ValueError as error:
+                        assert "optimizer task replicas disagree" in str(error), str(error)
+                    else:
+                        raise AssertionError("Replica audit missed divergent managed optimizer state")
+                    if previous is not None:
+                        momentum.copy_(previous)
+                    store.check_replicas()
     finally:
         if store is not None:
             store.close()
         if groups is not None:
             groups.close()
+        artifact_spies.close()
         dist.destroy_process_group()
 
 
 @unittest.skipUnless(importlib.util.find_spec("torch") and importlib.util.find_spec("numpy"),
                      "PyTorch and NumPy are required for distributed object certification")
 class HeadwiseOptimizerTrainingTests(unittest.TestCase):
-    def run_worker(self, world_size, mode):
+    def run_worker(self, world_size, mode, *, compile_optimizer=False):
         environment = dict(os.environ, OMP_NUM_THREADS="1", MKL_NUM_THREADS="1")
         with tempfile.TemporaryDirectory(prefix="tierweave-headwise-training-") as directory, ExitStack() as stack:
             rendezvous = (Path(directory) / "rendezvous").as_uri()
@@ -269,7 +332,7 @@ class HeadwiseOptimizerTrainingTests(unittest.TestCase):
             logs = [stack.enter_context(path.open("w")) for path in paths]
             workers = [subprocess.Popen(
                 [sys.executable, "-B", "-m", "tests.test_headwise_optimizer_training", "worker",
-                 str(rank), str(world_size), rendezvous, mode],
+                 str(rank), str(world_size), rendezvous, mode, str(int(compile_optimizer))],
                 cwd=Path(__file__).resolve().parents[1], env=environment,
                 stdout=logs[rank], stderr=subprocess.STDOUT, text=True,
             ) for rank in range(world_size)]
@@ -296,6 +359,15 @@ class HeadwiseOptimizerTrainingTests(unittest.TestCase):
     def test_headwise_muon_tp_two_dp_two_hsdp_copies_match(self):
         self.run_worker(4, "hsdp")
 
+    def test_compiled_hsdp_muon_checks_only_corresponding_head_replicas(self):
+        from tierweave.runtime.backends.compilation import require_compile_artifact_support
+
+        try:
+            require_compile_artifact_support()
+        except RuntimeError as error:
+            self.skipTest(str(error))
+        self.run_worker(4, "hsdp", compile_optimizer=True)
+
     def test_local_heads_skip_updates_reject_nonfinite_and_recover(self):
         self.run_worker(1, "protocol")
 
@@ -305,6 +377,6 @@ class HeadwiseOptimizerTrainingTests(unittest.TestCase):
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "worker":
-        _store_worker(int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], sys.argv[5])
+        _store_worker(int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], sys.argv[5], bool(int(sys.argv[6])))
     else:
         unittest.main()

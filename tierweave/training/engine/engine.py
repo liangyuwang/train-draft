@@ -415,6 +415,8 @@ class TrainingEngine(_PhaseOperations, _PlanOperations, _CommunicationOperations
                                               behavior_signature=behavior_signature)
             if error is not None:
                 raise error
+            if self.layout_plan is not None and self._phases[phase].behavior.update_parameters:
+                self.store.prepare_optimizer_artifacts(step_context)
             # Capability agreement may have replaced the optimistic template
             # with a serial plan. Bind only the certified, resolved structure.
             plan = replace(cached.template, graph=bind_step_graph(cached.template.graph, bindings))

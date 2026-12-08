@@ -87,6 +87,7 @@ class EngineConfigurationTests(unittest.TestCase):
         engine._mesh = None
         engine._record_external_event = None
         engine.optimizer_plan = None
+        engine.layout_plan = None
         engine._optimizer_runtime = OptimizerRuntimeAdmission()
         engine.version = 0
         engine._phases = {"default": SimpleNamespace(behavior=StepBehavior())}

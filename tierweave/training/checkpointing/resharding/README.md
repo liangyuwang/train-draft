@@ -23,6 +23,12 @@ replicas, reads selected tensors, materializes the planned state and validates
 each provider. The manager performs distributed state validation before applying
 any provider.
 
+Source-replica audits remain exact even when a target `ParameterStoreState` uses
+`replica_validation="off"` for ordinary save/same-layout restore. Independently
+selected source backing, master and optimizer-task tensors are safe to combine
+only after this audit. Selecting a coherent source replica when saved copies
+differ requires an explicit future planning policy.
+
 The dependency direction is manager → restore → planner → metadata/contracts.
 [ParameterStoreState](../store.py) describes state semantics;
 [tensor_references.py](../tensor_references.py) describes saved storage locations

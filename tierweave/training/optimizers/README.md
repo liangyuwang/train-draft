@@ -79,3 +79,12 @@ prevents overwriting inputs or overlapping candidate outputs. The prepared call
 retains only the latest address intervals to reuse that proof, never their
 tensors or allocations. Candidate writes may compile together with the phase
 math; acceptance and authoritative state changes remain outside the region.
+For replicated optimizer state, the state owner selects a fixed native compiler
+profile and agrees its calculation metadata with corresponding owners during
+setup. One nonduplicated source copy exports native calculation artifacts;
+corresponding replicas load the same artifacts before graph execution. Native
+compiler knobs and serialization remain in
+[runtime/backends/compilation.py](../../runtime/backends/compilation.py), which
+consumes the caller's selected options. Actual state audits
+are explicit and do not synchronize values; see
+[replicated calculations](../../../docs/optimizers.md#replicated-optimizer-calculations).

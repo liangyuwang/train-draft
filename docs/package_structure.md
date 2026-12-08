@@ -51,6 +51,7 @@ tierweave/
     backends/torch.py      PyTorch stream/event backend
     backends/device.py     Prepared CPU/CUDA transfers and external-event mechanics
     backends/rng.py        Random-stream capture/replay and device-state validation
+    backends/compilation.py Native Torch compilation, artifacts and preparation completion
     backends/module.py     Prepared Torch parameter/buffer injection shared by adapters
     distributed.py         ProcessGroups and Communicator execution
     coalescing.py          NCCL batch capability checks, submission and aggregate work

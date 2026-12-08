@@ -42,6 +42,14 @@ Checkpointing calls its public snapshot/validation/restore APIs; state does not
 import this package. Applications own data cursors, scheduler policies, model
 compatibility and save cadence. Rebuild the engine after restoring its store.
 
+`ParameterStoreState(..., replica_validation="exact")` selects replicated tensor
+comparison for save and same-layout restore. Explicit `"off"` preserves per-rank
+snapshot values while keeping layout, schema, ownership, step/version and file
+integrity checks. Ranks must select the same policy; no state synchronization is
+performed. Resharded restore retains its exact source-replica audit independently.
+See [replica validation](../../../docs/checkpointing.md#replica-value-validation)
+for the diagnostic API and restoration limits.
+
 Logical descriptions name parameters and optimizer units. Physical descriptions
 map those identities to shard regions, store keys, owners, task hosts, device
 types, packs and buffers. Undeclared parameter identity is explicitly local.

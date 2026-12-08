@@ -86,6 +86,39 @@ pure `validator(state)` and `step_validator(step, state)` callbacks. Use the
 latter for relationships such as step versus consumed tokens. Its restore
 preserves the dictionary identity and replaces its values with CPU copies.
 
+### Replica value validation
+
+`ParameterStoreState(store, replica_validation="exact")` retains the default
+bitwise comparison of replicated compute weights, master weights and optimizer
+state. Set `replica_validation="off"` explicitly to omit those tensor-value
+comparisons during save and same-layout restore. Every participating rank must
+select the same policy. Layout, ownership, tensor schema, integer optimizer
+steps, task epochs, training versions, drained-state admission and file integrity
+checks remain mandatory. The policy is a current operation setting, not a saved
+state-layout or optimizer-recipe change; an `off` checkpoint can later be loaded
+with `exact`, which rejects differing replicas before any provider is applied.
+
+Same-layout persistence keeps each rank's existing namespace and restores its
+own saved values. Shared physical CPU storage still has one declared writer.
+The switch does not average, broadcast or otherwise reconcile independent
+replicas. In DDP the compared owners are whole optimizer copies; in HSDP they
+are copies of the same logical shard or optimizer unit, not different partitions.
+
+Resharded restore still requires exact **source** replica agreement, even with
+`replica_validation="off"`: its planner may select backing, master and optimizer
+task tensors from different source ranks. Skipping that source audit would need
+an explicit, coherent source-replica selection policy, which is not implemented.
+
+`store.check_replicas()` separately checks live values with exact comparison at
+an explicit drained boundary. All ranks call it together; snapshot capture
+failures are coordinated before value validation. This optional diagnostic makes
+CPU snapshots and exchanges hashes, so it is not a lightweight per-step guard.
+It leaves authoritative weights, optimizer state, counters and RNG unchanged,
+and may refresh stale CPU compute-weight mirrors through the existing snapshot
+path. Its behavior is independent of the checkpoint adapter's policy. Neither
+API introduces periodic state synchronization or establishes that numerical
+differences are harmless for long training runs.
+
 `StatefulState` adapts an object with `state_dict` and `load_state_dict`; it
 requires an explicit pure validator and supports caller-provided logical/layout
 descriptions. The framework cannot infer compatibility for an arbitrary object.

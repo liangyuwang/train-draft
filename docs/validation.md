@@ -1,5 +1,47 @@
 # Validation boundaries
 
+## Replicated optimizer choices and checkpoint audits (2026-12-08)
+
+The complete suite ran **2,077 tests with 33 skips and no failures** in
+125.382 seconds on Python 3.11.10/PyTorch 2.5.1, macOS ARM64 CPU. Final compiler
+environment and managed-task refinements were followed by 32 targeted tests
+with one GPU skip and no failures. Tests used the existing environment with
+`OMP_NUM_THREADS=1` and `MKL_NUM_THREADS=1`; local Gloo IPC required execution
+outside the restricted sandbox. No dependencies were installed.
+
+[`test_compile_choices.py`](../tests/test_compile_choices.py) checks local
+fixed compiler choices, rejection of conflicting or unsupported settings,
+effective native configuration, ambient option types and unchanged global
+settings. [`test_optimizer_replica_distributed.py`](../tests/test_optimizer_replica_distributed.py)
+runs four Gloo ranks through DDP and HSDP: corresponding owners reject different
+compilation choices or compute environments during setup, while different HSDP
+shards may use different implementations. Three compiled updates pass explicit
+replica checks; a deliberate one-ULP moment change is detected without modifying
+the numerical state. This injected divergence tests validation, not a claim that
+native compiled updates naturally diverged.
+
+[`test_headwise_optimizer_training.py`](../tests/test_headwise_optimizer_training.py)
+also covers compiled managed Muon tasks with TP2 and DP2/HSDP, checking task
+`replica_key` admission, three updates against an independent reference, cache
+reuse and detection of a one-ULP task-state change. Checkpoint tests cover exact
+and disabled value audits, preservation of per-rank values across same-layout
+save/restore, mandatory schema/version/step checks, coordinated capture failure
+and strict source-replica validation during resharded restore.
+
+Separate temporary four-rank probes executed actual CPU Inductor AdamW and
+managed Muon kernels for three steps. Because this environment lacks `Python.h`,
+the probes used a temporary ctypes host binding for the generated C++ kernels;
+the calculation, compiler options and repository dependencies were unchanged.
+These probes supplement the committed `aot_eager` tests; they do not establish
+NVIDIA GPU determinism or reproduce the reported GPU failure. Fixed optimizer
+choices do not certify arbitrary external kernels, and checkpoint validation
+does not reconcile state. No periodic synchronization or default step audit was
+introduced. See [optimizer calculations](optimizers.md#replicated-optimizer-calculations)
+and [checkpoint policy](checkpointing.md#replica-value-validation).
+
+Static validation checked 473 Python files and 215 project modules with zero
+errors. `git diff --check` passed.
+
 ## Optional grouped optimizer compilation (2026-12-07)
 
 The complete suite ran **2,066 tests with 33 skips and no failures** in

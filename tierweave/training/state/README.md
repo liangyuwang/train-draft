@@ -12,6 +12,7 @@ This package owns training state over the runtime weight store. Start with
 | [store.py](store.py) | `ParameterStore` construction, allocation, registration and weight leases |
 | [gradients.py](gradients.py) | Accumulation epochs and device/CPU gradient transfers |
 | [optimizer_updates.py](optimizer_updates.py) | Optimizer staging, candidate computation and accepted commits |
+| [optimizer_compilation.py](optimizer_compilation.py) | Replica source selection and the coordinated `prepare_optimizer_artifacts()` state operation |
 | [optimizer_tasks.py](optimizer_tasks.py) | Complete matrix-batch state, tentative results and canonical TP master updates |
 | [publication.py](publication.py) | Weight publication, version transitions and retirement |
 | [snapshots.py](snapshots.py) | Drained snapshots, public nonmutating validation, same-layout restore and fingerprints |
@@ -33,6 +34,30 @@ entry instead of accumulating versions. The cache retains metadata and callables
 never invocation tensors or leases.
 Offload, acceptance, reader/version checks and commits remain unchanged. See the
 [optimizer compilation contract](../../../docs/optimizers.md#optional-optimizer-computation-compilation).
+Planned DDP/HSDP duplicate-state boundaries select fixed native compilation
+choices and compare options, environment and tensor geometry during setup.
+The first nonduplicated optimizer subgroup supplies each bucket's compiler;
+managed tasks use the first declared copy of each `replica_key`. Before graph
+execution, the engine calls `store.prepare_optimizer_artifacts(step_context)`
+to coordinate source compilation, byte distribution and loading. The store
+selects the fixed-choice profile; native compilation and serialization live in
+[runtime/backends/compilation.py](../../runtime/backends/compilation.py).
+Every corresponding owner, including the source, validates the same
+artifact on independent scratch. Scratch follows the runtime allocation recipes,
+is bounded to one bucket/task and is released after validation. Artifact bytes
+are not retained after installation.
+
+The prepared-call cache remains bounded by local boundaries/modes. Changing a
+bound static math control prepares a replacement at the next coordinated step
+boundary; floating controls and update counts remain runtime inputs. Ordinary
+steps reuse installed calls without artifact communication. Native guard misses
+or changed math implementations fail instead of compiling inside optimizer tasks.
+Nonreplicated calculations retain ordinary local compilation. Native function
+serialization and rank-independent device support are required; there is no
+cache-dump or independent-compilation fallback for replicas.
+
+Explicit `check_replicas()` audits committed values independently of checkpoint
+policy. See [replicated optimizer calculations](../../../docs/optimizers.md#replicated-optimizer-calculations).
 
 `BucketLayout.device_publication` selects resident device-master publication for
 device-gradient buckets, independently of optimizer-state placement. Both update
@@ -48,7 +73,16 @@ ownership topology. Public `ParameterStore` and `ParameterSpec` imports remain
 available from both `tierweave.training` and `tierweave.training.state`.
 `validate_state_dict(..., collective=False)` checks locally without writes or
 communication; an external coordinator can call with `collective=True` after
-all ranks pass local validation. Durable publication and application/RNG state
+all ranks pass local validation. Validation and same-layout loading accept
+`replica_validation="exact"` (default) or `"off"`; the latter omits only replicated
+tensor-value comparisons, retaining version/step/task-epoch and schema checks.
+All participating ranks agree on the policy before checking replica values.
+Validation, restore and the explicit replica audit share `_validated_snapshot()`;
+only restore applies the validated state.
+`check_replicas()` is an independent explicit diagnostic: at a drained boundary,
+all ranks capture CPU snapshots and perform exact comparisons without changing
+authoritative numerical state. It may materialize stale CPU weight mirrors;
+it is not part of ordinary step execution. Durable publication and application/RNG state
 coordination live in [checkpointing](../checkpointing/README.md).
 
 Distributed optimizer plans keep complete state in `optimizer_unit_states`,

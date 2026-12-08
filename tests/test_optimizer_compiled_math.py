@@ -1,7 +1,11 @@
 """Prepared numerical groups preserve live controls, state and matrix units."""
 from dataclasses import replace
+from contextlib import ExitStack
 import gc
+import pickle
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 import weakref
 
 try:
@@ -269,6 +273,156 @@ class CompiledOptimizerMathTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "test compile failure"):
             call((gradient,), (state,), (config,), (1,), destinations=(targets,))
         self.assert_result(((gradient, state),), (before,))
+
+    def test_owner_artifact_is_portable_and_followers_keep_current_controls(self):
+        # This transport double validates our pure callable and input contract;
+        # native AOT serialization/guards are covered by the backend tests.
+        exported = []
+
+        def compile_artifact(call, arguments, options):
+            exported.append((tuple(arguments[0][0].stride()), arguments[0][0].storage_offset()))
+            self.assertIsInstance(arguments[2][0], dict)
+            self.assertIsInstance(arguments[2][0]["momentum"], torch.Tensor)
+            self.assertIsInstance(arguments[3][0], torch.Tensor)
+            return pickle.dumps(call)
+
+        for mode in ("update", "prepare", "finish"):
+            with self.subTest(mode=mode):
+                algorithm = MuonOptimizer()
+                config = RuntimeOptimizerConfig(kind="muon", bindings={"momentum": "momentum"})
+                gradient = torch.arange(24, dtype=torch.float32)[6:18].view(3, 4).div_(24)
+                state = algorithm.initial_state(gradient, config)
+                plan = algorithm.plan(gradient.shape, config)
+                inputs = gradient if mode != "finish" else algorithm.prepare(gradient, state, config, 1)[0]
+                states = state if mode != "finish" else {}
+                destinations = (torch.full_like(gradient, -3),
+                                {name: torch.full_like(value, -4) for name, value in states.items()})
+                before = (inputs.clone(), {name: value.clone() for name, value in states.items()})
+                targets_before = (destinations[0].clone(),
+                                  {name: value.clone() for name, value in destinations[1].items()})
+                with patch("tierweave.training.optimizers.compiled.compile_callable",
+                           side_effect=AssertionError("follower must not compile")), \
+                        patch("tierweave.runtime.backends.compilation.compile_artifact", side_effect=compile_artifact), \
+                        patch("tierweave.runtime.backends.compilation.load_compile_artifact", side_effect=pickle.loads):
+                    owner = CompiledOptimizerMath(((algorithm, plan, config),), mode=mode,
+                                                   compile_options={}, shared_artifact=True)
+                    peer_algorithm = MuonOptimizer()
+                    follower = CompiledOptimizerMath(((peer_algorithm, peer_algorithm.plan(gradient.shape, config), config),), mode=mode,
+                                                      compile_options={}, shared_artifact=True)
+                    self.assertNotEqual(owner.signature, follower.signature)
+                    self.assertEqual(owner.artifact_signature, follower.artifact_signature)
+                    self.assertEqual(pickle.loads(pickle.dumps(owner.artifact_signature)), owner.artifact_signature)
+                    with self.assertRaisesRegex(RuntimeError, "no loaded owner artifact"):
+                        follower((inputs,), (states,), (config,), (1,), destinations=(destinations,))
+                    payload = owner.export_artifact((inputs,), (states,), (config,), (1,),
+                                                    coefficient=.7, destinations=(destinations,))
+                    self.assertEqual(exported[-1], (tuple(inputs.stride()), inputs.storage_offset()))
+                    self.assert_result(((inputs, states),), (before,))
+                    self.assert_result((destinations,), (targets_before,))
+                    follower.load_artifact(payload)
+                    for step in (2, 4):
+                        current = replace(config, momentum=.8 - .03 * step, lr=.002 * step)
+                        coefficient = .8 / step
+                        actual = follower((inputs,), (states,), (current,), (step,),
+                                          coefficient=coefficient, destinations=(destinations,))
+                        if mode == "finish":
+                            expected = algorithm.finish(inputs, current, step), {}
+                        else:
+                            calculate = algorithm.prepare if mode == "prepare" else algorithm.update_direction
+                            expected = calculate(inputs * coefficient, states, current, step)
+                        self.assert_result(actual, (expected,))
+                        self.assert_result(((inputs, states),), (before,))
+        self.assertEqual(len(exported), 3)
+
+    def test_owner_export_does_not_retain_invocation_tensors(self):
+        from torch.utils._pytree import tree_leaves
+
+        references = []
+
+        def compile_artifact(call, arguments, options):
+            references.extend(weakref.ref(value) for value in tree_leaves(arguments) if isinstance(value, torch.Tensor))
+            return pickle.dumps(call)
+
+        algorithm, config = AdamWOptimizer(), OptimizerConfig(kind="adamw")
+        gradient = torch.randn(3, 4)
+        state = algorithm.initial_state(gradient, config)
+        destinations = (torch.empty_like(gradient), {name: torch.empty_like(value) for name, value in state.items()})
+        call = CompiledOptimizerMath(((algorithm, algorithm.plan(gradient.shape, config), config),),
+                                    mode="update", compile_options={}, shared_artifact=True)
+        with patch("tierweave.runtime.backends.compilation.compile_artifact", new=compile_artifact):
+            call.export_artifact((gradient,), (state,), (config,), (1,), destinations=(destinations,))
+        del gradient, state, destinations
+        gc.collect()
+        self.assertTrue(references)
+        self.assertTrue(all(reference() is None for reference in references))
+
+    def test_shared_artifact_guard_or_load_failure_never_compiles_locally(self):
+        algorithm, config = AdamWOptimizer(), OptimizerConfig(kind="adamw")
+        gradient = torch.randn(3, 4)
+        state = algorithm.initial_state(gradient, config)
+        before = (gradient.clone(), {name: value.clone() for name, value in state.items()})
+
+        def guard_failure(*arguments):
+            raise RuntimeError("native artifact guard mismatch")
+
+        with patch("tierweave.training.optimizers.compiled.compile_callable",
+                   side_effect=AssertionError("local compile is forbidden")):
+            call = CompiledOptimizerMath(((algorithm, algorithm.plan(gradient.shape, config), config),),
+                                        mode="update", compile_options={}, shared_artifact=True)
+            with patch("tierweave.runtime.backends.compilation.load_compile_artifact",
+                       side_effect=RuntimeError("artifact load failed")):
+                with self.assertRaisesRegex(RuntimeError, "artifact load failed"):
+                    call.load_artifact(b"bad")
+            with self.assertRaisesRegex(RuntimeError, "no loaded owner artifact"):
+                call((gradient,), (state,), (config,), (1,))
+            with patch("tierweave.runtime.backends.compilation.load_compile_artifact", return_value=guard_failure):
+                call.load_artifact(b"guarded")
+            with self.assertRaisesRegex(RuntimeError, "native artifact guard mismatch"):
+                call((gradient,), (state,), (config,), (1,))
+        self.assert_result(((gradient, state),), (before,))
+
+    def test_managed_task_sample_preserves_strided_aliases_without_reading_state(self):
+        from tierweave.training.optimizers.registry import get_optimizer
+        from tierweave.training.state.optimizer_compilation import _OptimizerCompilation
+
+        config = OptimizerConfig(kind="adamw")
+        algorithm = get_optimizer(config)
+        task = SimpleNamespace(optimizer=config, shape=(3, 4), unit_layout=None,
+                               math_plan=algorithm.plan((3, 4), config))
+        for duplicate in (False, True):
+            with self.subTest(duplicate=duplicate):
+                backing = torch.arange(64, dtype=torch.float32)
+                first = backing.as_strided((3, 4), (1, 6), 5)
+                second = first if duplicate else backing.as_strided((3, 4), (1, 6), 35)
+                authoritative = {"first_moment": first, "second_moment": second}
+                owner = SimpleNamespace(device=torch.device("cpu"), optimizer_tasks={"task": task},
+                    optimizer_unit_states={"task": SimpleNamespace(states=authoritative)},
+                    _replicated_optimizer_compile_options={"backend": "aot_eager"})
+                before, rng = backing.clone(), torch.get_rng_state().clone()
+                with ExitStack() as scratch, patch.object(algorithm, "initial_state_for_shape",
+                        side_effect=AssertionError("preparation must not rerun the initializer")):
+                    prepared, arguments, kwargs = _OptimizerCompilation._optimizer_sample(
+                        owner, ("task", "task"), "update", None, scratch)
+                    samples = arguments[1][0]
+                    for name, actual in samples.items():
+                        expected = authoritative[name]
+                        self.assertEqual((actual.shape, actual.dtype, actual.stride()),
+                                         (expected.shape, expected.dtype, expected.stride()))
+                        self.assertNotEqual(actual.untyped_storage()._cdata, backing.untyped_storage()._cdata)
+                        torch.testing.assert_close(actual, torch.full_like(actual, .25))
+                    left, right = samples.values()
+                    self.assertEqual(left.untyped_storage()._cdata, right.untyped_storage()._cdata)
+                    self.assertEqual(right.storage_offset() - left.storage_offset(),
+                                     second.storage_offset() - first.storage_offset())
+                    self.assertEqual(left is right, duplicate)
+                    left.fill_(.75)
+                    torch.testing.assert_close(backing, before, rtol=0, atol=0)
+                    torch.testing.assert_close(torch.get_rng_state(), rng, rtol=0, atol=0)
+                    references = tuple(weakref.ref(value) for value in (arguments[0][0], *samples.values()))
+                del arguments, kwargs, samples, actual, left, right
+                gc.collect()
+                self.assertTrue(all(reference() is None for reference in references))
+                self.assertIsNone(prepared._call)
 
     @unittest.skipUnless(torch is not None and torch.cuda.is_available(), "requires NVIDIA GPU")
     def test_native_inductor_cuda_group_with_current_scalar_inputs(self):

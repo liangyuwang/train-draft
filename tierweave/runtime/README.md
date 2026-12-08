@@ -7,7 +7,7 @@ by [__init__.py](__init__.py); internal code imports the owning leaf module.
 Importing the package does not import PyTorch or initialize distributed state.
 
 The [backend source map](backends/README.md) separates task execution, prepared
-device operations and RNG mechanics.
+device/RNG operations, native compilation and parameter injection.
 
 ## Source map
 
@@ -17,6 +17,8 @@ device operations and RNG mechanics.
 | [backends/torch.py](backends/torch.py) | `TorchBackend`, CUDA streams/events, CPU workers and completion cleanup |
 | [backends/device.py](backends/device.py) | Inert CPU/CUDA capabilities, prepared input staging/transfers/events and lazy metadata fallback |
 | [backends/rng.py](backends/rng.py) | Prepared random-stream capture/replay, selected-device normalization and checkpoint format validation |
+| [backends/compilation.py](backends/compilation.py) | Native Torch compilation, configuration metadata, artifact export/loading and preparation completion |
+| [backends/module.py](backends/module.py) | Prepared parameter/buffer injection and exception-safe module calls |
 | [fused.py](fused.py) | `FusedImplementation` finalizers and backend submission ownership |
 | [distributed.py](distributed.py) | `ProcessGroups`, prepared communication bindings, task completion and shared-CPU routes |
 | [communication_policy.py](communication_policy.py) | NCCL initialization evidence and process-local device ownership |

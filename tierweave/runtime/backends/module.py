@@ -1,61 +1,12 @@
-"""Prepared Torch calculation calls and parameter/buffer injection.
+"""Prepared Torch parameter/buffer injection shared by model adapters.
 
-Native compilation and registered tensor substitution live here. Callers own mode,
-state mutation, precision, effect and completion policies. Warm ordinary modules
-use resolved slots; custom attribute semantics retain strict functional_call.
+Callers own admission, mode and state policy. This mechanism installs current
+tensors and restores the module on exit; native compilation lives separately.
 """
 from __future__ import annotations
 
 from contextlib import contextmanager
 from typing import Any, Iterator, Mapping, Sequence
-
-
-def prepare_compile_options(options: Mapping[str, Any]) -> dict[str, Any]:
-    """Copy native options without capturing runtime-owned storage or RNG."""
-    if not isinstance(options, Mapping):
-        raise TypeError("compile_options must be a mapping or None")
-    settings = dict(options)
-    unknown = settings.keys() - {"backend", "fullgraph", "dynamic", "options"}
-    if unknown:
-        raise ValueError(f"Unsupported compile_options: {sorted(unknown)}")
-    settings.setdefault("fullgraph", True)
-    if type(settings["fullgraph"]) is not bool:
-        raise TypeError("compile fullgraph must be bool")
-    if settings.get("dynamic") is not None and type(settings["dynamic"]) is not bool:
-        raise TypeError("compile dynamic must be bool or None")
-    backend = settings.get("backend", "inductor")
-    if not isinstance(backend, str) and not callable(backend):
-        raise TypeError("compile backend must be a name or callable")
-    if backend == "cudagraphs":
-        raise ValueError("Compiled calls do not own CUDA graph storage lifetimes")
-    if settings.get("options") is not None:
-        if not isinstance(settings["options"], Mapping):
-            raise TypeError("compile backend options must be a mapping")
-        settings["options"] = dict(settings["options"])
-    if backend == "inductor":
-        native = dict(settings.get("options") or {})
-        required = {"triton.cudagraphs": False, "freezing": False, "fallback_random": True}
-        for name, value in required.items():
-            if name in native and native[name] is not value:
-                raise ValueError(f"Compiled calls require {name}={value}")
-            native[name] = value
-        settings["options"] = native
-    return settings
-
-
-def compile_callable(call: Any, options: Mapping[str, Any]) -> Any:
-    """Prepare one isolated computation region; callers own admission/lifetimes."""
-    import torch
-
-    settings = prepare_compile_options(options)
-
-    def calculate(*args: Any, **kwargs: Any) -> Any:
-        return call(*args, **kwargs)
-
-    # Dynamo caches per code object. Separate prepared regions must not exhaust
-    # one another's specialization limit or change global compiler limits.
-    calculate.__code__ = calculate.__code__.replace()
-    return torch.compile(calculate, **settings)
 
 
 class ParameterInjection:
@@ -113,6 +64,8 @@ class ParameterInjection:
         They must not freeze weights or capture lease storage in CUDA graphs.
         The adapter owns when this preparation is selected and its schema guards.
         """
+        from .compilation import compile_callable
+
         if self.slots is None:
             raise ValueError("Compiled injection requires ordinary registered tensor slots")
         self._call = compile_callable(self.module, options)
@@ -170,4 +123,4 @@ class ParameterInjection:
                 registry[attribute] = original
 
 
-__all__ = ("ParameterInjection", "compile_callable", "prepare_compile_options")
+__all__ = ("ParameterInjection",)
