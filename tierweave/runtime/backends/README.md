@@ -26,6 +26,22 @@ An observed action exception does not establish native event completion. If
 draining a CUDA event fails, close retains unfinished completions and the device
 claim and continues reporting the drain error on later close calls.
 
+Native completions retain the stream on which their final event was recorded.
+CUDA dependencies on that same native stream omit a redundant event wait;
+stream equality includes the device and handle, not the logical lane. Other
+streams, unknown completions and completion subclasses keep their explicit
+waits. Internal kernel streams and tracked Work still join before the final
+event, and CPU consumers still require actual completion.
+
+The executor supplies a submission-ordered snapshot to `_poll_completed`.
+Within one sweep, the first incomplete event on a stream suppresses queries
+for later events on that stream; other streams and CPU futures remain eligible.
+The next sweep queries again. No negative result is cached between sweeps and
+no earlier completion waits for a later event. Overridden submission paths and
+unknown completion types retain per-handle polling. Every completed task keeps
+its own event, timing, error and resource retirement; this adds neither host
+blocking nor event pooling or task merging.
+
 Device capabilities are inert setup/compilation metadata. Native stores and
 backends bind device callbacks once; repeated execution reuses them without
 registry lookup. Callers retain staged inputs; host-download callbacks retain

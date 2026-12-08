@@ -75,6 +75,13 @@ after their consumers finish. Backend ownership also covers failure cleanup:
 `close()` drains recorded work before releasing its resources. External kernels
 integrate through the [fused operation contract](../../docs/fused_operations.md).
 
+The executor can delegate completion polling to the backend using a snapshot
+in submission order. Torch's native path omits redundant same-stream waits and
+queries each stream only through its first unfinished event in a sweep. Each
+task retains its own completion and resource-release boundary. Other backends
+keep individual `done()` checks; stream identity and CUDA ordering stay in
+[the backend](backends/README.md).
+
 Prepared geometry belongs to its storage owner; tensor views also need a live
 allocation/lease identity. Graph metadata is shared across runs while bindings,
 inputs and completions belong to one execution. Follow the

@@ -174,6 +174,7 @@ class Executor:
         )
         tasks = graph.execution_tasks if bound_natively else graph.tasks
         submit = getattr(self.backend, "_submit_ready", self.backend.submit)
+        poll_completed = getattr(self.backend, "_poll_completed", None)
         dependencies = plan.dependencies
         consumers = dict(plan.consumer_counts)
         in_degree = dict(plan.in_degree)
@@ -225,33 +226,37 @@ class Executor:
                 for key in backend_waiters:
                     enqueue(key)
                 backend_waiters.clear()
-                for key in tuple(active):
-                    if handles[key].done():
-                        # done() must surface exceptions, value() is also checked
-                        # by the backend before dependency consumers launch.
-                        del active[key]
-                        task = tasks[key]
-                        if task.lane is Lane.CPU_COMM:
-                            cpu_communication_active = False
-                        else:
-                            ordinary_active -= 1
-                        for name, amount in task.resources.items():
-                            used[name] -= amount
-                            for waiter in resource_waiters.pop(name, ()):
-                                enqueue(waiter)
-                        for waiter in completion_waiters.pop(key, ()):
-                            for dependency in waiting_dependencies.pop(waiter):
-                                others = completion_waiters.get(dependency)
-                                if others is not None:
-                                    others.discard(waiter)
-                                    if not others:
-                                        del completion_waiters[dependency]
+                # Preserve submission order for backends with ordered native
+                # completion domains. Other backends keep per-handle polling.
+                pending = ((key, handles[key]) for key in tuple(active))
+                completed = (poll_completed(pending) if poll_completed is not None else
+                             (key for key, handle in pending if handle.done()))
+                for key in completed:
+                    # Polling must surface exceptions; backend admission also
+                    # checks values before dependency consumers launch.
+                    del active[key]
+                    task = tasks[key]
+                    if task.lane is Lane.CPU_COMM:
+                        cpu_communication_active = False
+                    else:
+                        ordinary_active -= 1
+                    for name, amount in task.resources.items():
+                        used[name] -= amount
+                        for waiter in resource_waiters.pop(name, ()):
                             enqueue(waiter)
-                        if self.trace:
-                            spans.append(TraceSpan(key, task.lane.value,
-                                                   start_times.pop(key), time.monotonic() - started))
-                        discard(key)
-                        progress = True
+                    for waiter in completion_waiters.pop(key, ()):
+                        for dependency in waiting_dependencies.pop(waiter):
+                            others = completion_waiters.get(dependency)
+                            if others is not None:
+                                others.discard(waiter)
+                                if not others:
+                                    del completion_waiters[dependency]
+                        enqueue(waiter)
+                    if self.trace:
+                        spans.append(TraceSpan(key, task.lane.value,
+                                               start_times.pop(key), time.monotonic() - started))
+                    discard(key)
+                    progress = True
                 while True:
                     eligible = []
                     if ready[False] and ordinary_active < self.max_in_flight:

@@ -6,6 +6,7 @@ backend does not initialize distributed state, select ranks, or install torch.
 """
 from __future__ import annotations
 
+from collections.abc import Iterable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from threading import get_ident
 from types import MappingProxyType
@@ -113,9 +114,13 @@ class _CudaCompletion:
         self, event: Any, device: Any, result: Any, retained: list[Any],
         error: BaseException | None = None,
         timing: tuple[RuntimeProfiler, str, str, Any] | None = None,
+        *, stream: Any = None,
     ) -> None:
         self.event = event
         self.device = device
+        # Keep the native stream alive as long as consumers can use this event.
+        # Torch stream equality/hash include both device and native handle.
+        self._stream = stream
         self._result = result
         self._retained = retained
         self._error = error
@@ -448,6 +453,29 @@ class TorchBackend:
                 return False
         return True
 
+    def _poll_completed(self, pending: Iterable[tuple[str, Completion]]) -> Iterator[str]:
+        """Poll a submission-ordered snapshot without waiting on the host.
+
+        A stream cannot pass an earlier unfinished event. Skip its later native
+        queries for this sweep only; independent streams and CPU work progress.
+        Unknown completions retain their own done() semantics. Each completed
+        event still retires its own resources and timing through done().
+        """
+        ordered = (type(self).submit is TorchBackend.submit and "submit" not in self.__dict__
+                   and type(self)._submit is TorchBackend._submit and "_submit" not in self.__dict__
+                   and type(self)._submit_ready is TorchBackend._submit_ready
+                   and "_submit_ready" not in self.__dict__)
+        blocked = set()
+        for key, completion in pending:
+            native = ordered and type(completion) is _CudaCompletion and completion._stream is not None
+            if (native and completion._error is None and not completion._completed
+                    and completion._stream in blocked):
+                continue
+            if completion.done():
+                yield key
+            elif native:
+                blocked.add(completion._stream)
+
     def _prune(self) -> None:
         self._pending = [completion for completion in self._pending if not completion.done()]
 
@@ -519,7 +547,9 @@ class TorchBackend:
         with torch.cuda.device(self.device), torch.cuda.stream(stream):
             for dependency in dependencies.values():
                 if isinstance(dependency, _CudaCompletion):
-                    stream.wait_event(dependency.event)
+                    if (type(dependency) is not _CudaCompletion or dependency._stream is None
+                            or dependency._stream != stream):
+                        stream.wait_event(dependency.event)
             # Start after dependency waits. These are lane intervals, not a
             # fabricated GPU timeline aligned to host submission timestamps.
             if profiler is not None and task.lane in {Lane.H2D, Lane.D2H}:
@@ -537,7 +567,7 @@ class TorchBackend:
             event.record(stream)
         # Pinned CPU output storage also needs protection until a D2H copy ends.
         retained.append(result)
-        completion = _CudaCompletion(event, self.device, result, retained, error, timing)
+        completion = _CudaCompletion(event, self.device, result, retained, error, timing, stream=stream)
         self._pending.append(completion)
         if error is not None:
             # Keep pending references alive for close(), even after an action

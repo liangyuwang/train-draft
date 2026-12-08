@@ -1,5 +1,41 @@
 # Validation boundaries
 
+## Native stream waits and completion polling (2026-12-07)
+
+The complete suite ran **2,008 tests with 30 skips and no failures** in
+101.563 seconds on Python 3.11.10/PyTorch 2.5.1, macOS ARM64 CPU. Existing
+training, checkpoint, cached inference and distributed serving regressions
+passed. Local Gloo/OpenMP tests required execution outside the restricted IPC
+sandbox; no dependencies were installed.
+
+[Stream tests](../tests/test_cuda_stream_waits.py) verify that known completions
+on the same native stream omit redundant waits, including distinct wrappers
+and lane aliases. Different communication queues and identical handles on
+different devices retain waits. Unknown stream identity and custom completions
+keep the conservative path. CPU consumers still wait for actual completion,
+retained storage survives pending events, and fused action/finalizer failures
+still join tracked work before recording the event and draining on close.
+
+[Polling tests](../tests/test_cuda_completion_polling.py) verify per-sweep
+submission-order polling: 32 pending events on one simulated stream produce one
+native query per sweep, while other streams and CPU futures continue. A newly
+completed prefix releases CPU consumers and resource slots before a pending
+tail. Queries retry next sweep; stored errors are not hidden behind a blocked
+stream. Custom submission methods and completion types preserve individual
+checks. Query/drain failures retain unconfirmed storage, timing records once,
+and stream references remain alive through consumer lifetimes.
+
+Existing queue and fused tests changed only their redundant same-stream wait
+expectations; explicit cross-stream waits, ordering and lifetime assertions
+remain. The task graph, per-task completion events, training/inference policy
+and public APIs are unchanged. No event pooling or block merging was added.
+
+Static validation checked 461 Python files and 214 project modules with zero
+errors; changed documentation links and `git diff --check` passed. The added
+native CUDA correctness test is present but skipped on this host. Simulated
+query/wait counts establish the control-path reduction, not native timing,
+NVIDIA GPU speedups or CUDA/NCCL overlap. Those require deployment measurements.
+
 ## Inference resource preparation and capacity admission (2026-12-06)
 
 The complete suite ran **1,989 tests with 29 skips and no failures** in

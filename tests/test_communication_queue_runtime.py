@@ -79,7 +79,7 @@ class CommunicationQueueRuntimeTests(unittest.TestCase):
             self.assertEqual(len(streams), 2)
             self.assertEqual(len([item for item in log if item[0] == "wait_stream"]), 2)
             waits = [item for item in log if item[0] == "wait_event"]
-            self.assertEqual(len(waits), 1)  # Same-queue c waits for a; b does not.
+            self.assertEqual(waits, [])  # Same-queue c inherits a's native stream order.
             gc.collect()
             self.assertIsNone(payloads[0]())
         finally:
@@ -97,7 +97,7 @@ class CommunicationQueueRuntimeTests(unittest.TestCase):
         with backend:
             Executor(backend, max_in_flight=8).run(graph)
         self.assertEqual(streams, [])
-        self.assertEqual(len([item for item in log if item[0] == "wait_event"]), 2)
+        self.assertFalse(any(item[0] == "wait_event" for item in log))
 
     def test_reused_queues_inherit_each_graph_boundary_readiness_fence(self):
         mesh, graphs, manifests = fixture()
@@ -125,10 +125,11 @@ class CommunicationQueueRuntimeTests(unittest.TestCase):
                 graph.tasks[key] = replace(task, action=lambda ctx: None)
             graph.tasks["b"] = replace(graph.tasks["b"], dependencies=("a",))
         graph = certify_distributed_graphs(mesh, graphs, manifests)[0]
-        backend, _, log, _, _ = prepared_backend(mesh)
+        backend, cuda, log, _, streams = prepared_backend(mesh)
         with backend:
             Executor(backend, max_in_flight=8).run(graph)
-        self.assertEqual(len([item for item in log if item[0] == "wait_event"]), 2)
+        self.assertEqual([item for item in log if item[0] == "wait_event"],
+                         [("wait_event", streams[1].lane, cuda.events[0])])
 
     def test_uncertified_or_unnegotiated_queues_fail_before_actions(self):
         mesh, graphs, manifests = fixture()

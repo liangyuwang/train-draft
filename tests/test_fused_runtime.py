@@ -369,14 +369,16 @@ class FusedRuntimeTests(unittest.TestCase):
         self.assertEqual(result.outputs["second"], 2)
         self.assertFalse(any(item[0] == "wait_event" for item in log))
 
-    def test_same_lane_launches_still_join_the_predecessor_event(self):
+    def test_same_stream_launches_preserve_order_without_redundant_event_wait(self):
         implementation = FusedImplementation("test.fused.v1", lambda ctx: None, launch_domain="test.domain")
         tasks = [Task(name, Lane.COMPUTE, lambda ctx: None, communication_order=index,
                       fused=contract(ordering="launch")) for index, name in enumerate(("first", "second"))]
         backend, cuda, log = backend_fixture((implementation,))
         with backend:
             Executor(backend).run(certified(tasks))
-        self.assertIn(("wait_event", Lane.COMPUTE, cuda.events[0]), log)
+        self.assertEqual([item for item in log if item[0] == "record"],
+                         [("record", Lane.COMPUTE), ("record", Lane.COMPUTE)])
+        self.assertFalse(any(item[0] == "wait_event" for item in log))
 
     def test_resource_reservation_lasts_until_actual_event_completion(self):
         implementation = FusedImplementation("test.fused.v1", lambda ctx: None, launch_domain="test.domain")
