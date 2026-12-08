@@ -46,7 +46,11 @@ and a detached input leaf. Its public output is detached so the training engine
 still connects blocks with explicit backward tasks. Backward uses the original
 graph and the original, still-valid forward weight lease; it does not rerun the
 module. After backward completion the record releases graph references, then
-the weight lease retires. A record can be differentiated only once.
+the weight lease retires. These two ordered operations share one CPU task;
+if record cleanup fails, the weight reader is not released. Publication and
+microbatch/cache retirement depend on that task's completion. Recompute keeps
+record and weight cleanup independently scheduled. A record can be
+differentiated only once.
 
 Both paths preserve parameter versions, accumulate each shared parameter's
 contributions and protect escaping weight aliases. Modules must remain pure and

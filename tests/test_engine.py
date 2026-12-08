@@ -59,7 +59,7 @@ class EngineConfigurationTests(unittest.TestCase):
                         [Microbatch(TensorDescription()), Microbatch(TensorDescription())], lambda *_: None
                     )
                     plan.graph.validate()
-                    self.assertEqual(plan.graph.tasks["step0/reduce/shared"].dependencies, ("step0/mb1/b0",))
+                    self.assertEqual(plan.graph.tasks["step0/reduce/shared"].dependencies, ("step0/mb1/backward",))
                     self.assertEqual(plan.graph.tasks["step0/reduce/middle"].dependencies, ("step0/mb1/b1",))
                     self.assertIn("step0/accept_gradients", plan.graph.tasks["step0/optimizer/shared/apply"].dependencies)
                     if clipping is not None:
@@ -275,7 +275,7 @@ class EngineNumericsTests(unittest.TestCase):
         engine, _ = self.make_engine(torch.nn.Linear(2, 2, bias=False))
         graph = engine.compile_step([self.Microbatch(torch.ones(1, 2), torch.zeros(1, 2))], self.loss).graph
         self.assertEqual(graph.tasks["step0/mb0/f0"].estimated_seconds, 0.01)
-        self.assertEqual(graph.tasks["step0/mb0/b0"].estimated_seconds, 0.02)
+        self.assertEqual(graph.tasks["step0/mb0/backward"].estimated_seconds, 0.02)
         with self.assertRaises(ValueError):
             self.make_engine(torch.nn.Linear(2, 2, bias=False), capacity=1)
 

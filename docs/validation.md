@@ -1,5 +1,43 @@
 # Validation boundaries
 
+## Backward task granularity (2026-12-07)
+
+The final complete suite ran **2,013 tests with 30 skips and no failures** in
+109.184 seconds on Python 3.11.10/PyTorch 2.5.1, macOS ARM64 CPU. Training,
+checkpoint, cached inference and distributed serving regressions passed.
+Local Gloo/OpenMP tests required execution outside the restricted IPC sandbox;
+no dependencies were installed.
+
+The backward boundary now uses the final input-gradient producer directly,
+removing one identity COMPUTE task per microbatch/chunk for both recompute and
+retain. With CPU gradients, the public projection remains separate from the
+backward packet and its D2H/accumulation lifetime. Fused communication contracts,
+resources and cost metadata still bind to actual computation. PP/VPP keep their
+public Tensor boundaries and separate CPU retirement fences.
+
+Retain also combines record cleanup and reader release into one CPU task after
+actual backward completion, removing one CPU task per retained invocation per
+microbatch. Record cleanup still precedes reader release, and failures prevent
+dependent publication. Recompute's independent cleanups remain separate. No
+block computation was merged and no compatibility task aliases were retained.
+
+[Cleanup tests](../tests/test_training_cleanup.py) cover task counts, public
+output identity, simulated CUDA completion gating, release order and errors,
+and independent CPU-gradient packet lifetimes. Existing numerical tests compare
+two AdamW steps across retain/recompute and resident/streamed/mixed storage;
+graph checks cover fused contracts, publication, PP and VPP. The two targeted
+runs passed 44 and 63 tests respectively.
+
+Static validation checked 462 Python files and 214 project modules with zero
+errors; 70 local links in the changed documentation and `git diff --check`
+passed. The implementation changes are confined to training compilation;
+shared runtime and inference implementation are unchanged.
+
+Task-count checks establish less scheduling work, not a measured latency gain.
+The default activation policy remains recompute: it benefits from boundary-task
+removal, not the retain-only cleanup merge. NVIDIA GPU performance and the
+remaining end-to-end scheduling overhead require deployment measurements.
+
 ## Native stream waits and completion polling (2026-12-07)
 
 The complete suite ran **2,008 tests with 30 skips and no failures** in

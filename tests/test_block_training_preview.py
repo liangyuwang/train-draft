@@ -65,8 +65,10 @@ class BlockTrainingPreviewTests(unittest.TestCase):
                         self.assertEqual(sum(task["fused"] is not None for task in tasks.values()),
                                          2 * model.microbatches)
                         for microbatch in range(model.microbatches):
-                            for short, phase in (("f", "forward"), ("b", "backward")):
-                                task = tasks[f"step0/mb{microbatch}/{short}0"]
+                            stage = model.mesh.coordinates(rank["rank"])[1]
+                            for task_id, phase in ((f"step0/mb{microbatch}/f0", "forward"),
+                                    (f"pipeline.stage{stage}.mb{microbatch}.backward", "backward")):
+                                task = tasks[task_id]
                                 self.assertEqual(task["fused"], asdict(plan.contract(phase)))
                                 self.assertEqual(task["resources"], {"nic": 1})
                                 self.assertEqual(calls[task["communication_order"]]["fused"], task["fused"])

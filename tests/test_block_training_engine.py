@@ -85,19 +85,27 @@ class BlockTrainingEngineTests(unittest.TestCase):
     def test_declared_actions_receive_their_bound_runtime_context(self):
         for policy in ("recompute", "retain"):
             store, invocation, executor, kwargs = engine_metadata(policy)
+            invocation = replace(invocation, backward_seconds=0.125)
             engine = TrainingEngine(store, (invocation,), executor, **kwargs)
             plan = compile_metadata(engine)
-            for phase in ("f", "b"):
-                task = plan.graph.tasks[f"step0/mb0/{phase}0"]
+            for phase, name in (("forward", "step0/mb0/f0"),
+                                ("backward", "pipeline.stage0.mb0.backward")):
+                task = plan.graph.tasks[name]
                 context = TaskContext(task.id, {key: object() for key in task.dependencies}, None,
                     lane=task.lane, communication_order=task.communication_order, fused=task.fused)
                 task.action(context)
                 self.assertIs(invocation.block.contexts[-1], context)
                 self.assertEqual(task.resources, {"nic": 1})
+                self.assertEqual(task.fused, invocation.plan.contract(phase))
+                self.assertIsNotNone(task.communication_order)
+            self.assertNotIn("step0/mb0/b0", plan.graph.tasks)
+            self.assertEqual(plan.graph.tasks["pipeline.stage0.mb0.backward"].estimated_seconds, 0.125)
             self.assertIsNone(plan.graph.fused_certificate)
             if policy == "retain":
                 self.assertNotIn("step0/mb0/b0/load", plan.graph.tasks)
-                self.assertIn("step0/mb0/b0/record_release", plan.graph.tasks["step0/mb0/b0/release"].dependencies)
+                self.assertNotIn("step0/mb0/b0/record_release", plan.graph.tasks)
+                self.assertEqual(set(plan.graph.tasks["step0/mb0/b0/release"].dependencies),
+                                 {"step0/mb0/f0", "pipeline.stage0.mb0.backward", "step0/mb0/f0/load"})
 
     def test_setup_rejects_missing_registry_policy_and_context_support(self):
         store, invocation, executor, kwargs = engine_metadata()

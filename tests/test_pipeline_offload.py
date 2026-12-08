@@ -158,7 +158,9 @@ class PipelineOffloadGraphTests(unittest.TestCase):
             for key in engine.store.entries:
                 uses = (0, 2) if key.endswith("shared") else (1,)
                 reduction = plan.graph.tasks[f"step0/reduce/{key}"]
-                self.assertIn(f"step0/mb2/b{min(uses)}", ancestors(plan.graph, reduction.id))
+                final = (plan.pipeline_plan.backward_ids[2] if min(uses) == 0
+                         else f"step0/mb2/b{min(uses)}")
+                self.assertIn(final, ancestors(plan.graph, reduction.id))
                 apply_id = f"step0/optimizer/{key}/apply"
                 dependencies = ancestors(plan.graph, apply_id)
                 for microbatch in range(3):

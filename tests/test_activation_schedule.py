@@ -79,12 +79,14 @@ class ActivationScheduleTests(unittest.TestCase):
                 graph = plan.graph
                 graph.validate()
                 self.assertIn("step0/mb0/f0/input_release", graph.tasks["step0/mb0/f1/stage"].dependencies)
-                self.assertNotIn("step0/mb0/b0", ancestors(graph, "step0/mb0/f1/stage"))
+                self.assertNotIn("step0/mb0/backward", ancestors(graph, "step0/mb0/f1/stage"))
                 self.assertNotIn("step0/mb0/f0/release", graph.tasks)
                 for suffix in ("stage", "load"):
                     self.assertNotIn(f"step0/mb0/b0/{suffix}", graph.tasks)
-                self.assertIn("step0/mb0/f0/load", graph.tasks["step0/mb0/b0"].dependencies)
-                self.assertIn("step0/mb0/b0/record_release", graph.tasks["step0/mb0/b0/release"].dependencies)
+                self.assertIn("step0/mb0/f0/load", graph.tasks["step0/mb0/backward"].dependencies)
+                self.assertNotIn("step0/mb0/b0/record_release", graph.tasks)
+                self.assertEqual(set(graph.tasks["step0/mb0/b0/release"].dependencies),
+                                 {"step0/mb0/f0", "step0/mb0/backward", "step0/mb0/f0/load"})
                 self.assertIn("step0/mb0/b0/release", ancestors(graph, "step0/optimizer/stage0.a/apply"))
                 # Actual CPU retirement, rather than queued backward, bounds
                 # saved state to one local microbatch.

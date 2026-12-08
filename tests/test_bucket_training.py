@@ -102,7 +102,7 @@ class BucketTrainingTests(unittest.TestCase):
         plan = engine.compile_step(batches, lambda *_: None, capture_external_stream=False)
         first, second = engine.buckets
         self.assertEqual(set(plan.graph.tasks[f"step0/reduce/{first.id}"].dependencies),
-                         {"step0/mb2/b0", "step0/mb2/b1"})
+                         {"step0/mb2/backward", "step0/mb2/b1"})
         apply = plan.graph.tasks[f"step0/optimizer/{first.id}/apply"]
         for microbatch in range(model.microbatches):
             for phase in ("f", "b"):

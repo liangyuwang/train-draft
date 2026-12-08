@@ -476,14 +476,20 @@ class _ChunkLowerer:
             deps = (loaded, record, upstream,
                     *((reserved,) if reserved is not None else ()),
                     *(dependencies if index == len(self.invocations) - 1 else ()))
-            computed = self._add(name, Lane.COMPUTE, backward, deps, seconds=call.backward_seconds)
+            # The final producer already returns the stage's input gradient.
+            # Give it the public boundary ID instead of scheduling an identity
+            # task (and a device event) solely to forward that value.
+            boundary = index == 0
+            computed = self._add(task_id if boundary and not cpu_keys else name,
+                Lane.COMPUTE, backward, deps, seconds=call.backward_seconds,
+                public=boundary and not cpu_keys)
             self.rank_context.phase_tasks[microbatch, call.id, "backward"] = computed
             upstream = computed
             for key in keys:
                 self.last_backward[key] = computed
             if cpu_keys:
-                upstream = self._add(f"{name}/input_gradient", Lane.COMPUTE,
-                    lambda ctx, source=computed: ctx.get(source).input_gradient, (computed,))
+                upstream = self._add(task_id if boundary else f"{name}/input_gradient", Lane.COMPUTE,
+                    lambda ctx, source=computed: ctx.get(source).input_gradient, (computed,), public=boundary)
                 def copy_gradients(ctx: TaskContext, source=computed, lease=reserved) -> Any:
                     result = ctx.get(source)
                     packet, result.gradients = result.gradients, {}
@@ -505,22 +511,27 @@ class _ChunkLowerer:
                 for key in cpu_keys:
                     self.last_backward[key] = accumulated
                     self.rank_context.last_cpu_accumulation[key] = accumulated
-            released = self._add(f"{name}/record_release", Lane.CPU,
-                                 lambda ctx, rid=record: ctx.get(rid).release(), (record, computed), priority=20)
-            self.cleanup.append(released)
-            self._microbatch_cleanup.setdefault(microbatch, []).append(released)
             if retained:
+                def release_retained(ctx: TaskContext, rid=record, load=loaded) -> None:
+                    # Both cleanups become ready at backward completion. Keep
+                    # saved-state release before reader release, including on
+                    # failure: publication must not pass a failed record cleanup.
+                    ctx.get(rid).release()
+                    self.store.release_weights(ctx.get(load))
+
                 reader_release = self._add(f"{name}/release", Lane.CPU,
-                    lambda ctx, load=loaded: self.store.release_weights(ctx.get(load)),
-                    (loaded, computed, released), priority=20)
+                    release_retained, (record, computed, loaded), priority=20)
                 self.cleanup.append(reader_release)
-                self._microbatch_cleanup[microbatch].append(reader_release)
+                self._microbatch_cleanup.setdefault(microbatch, []).append(reader_release)
                 self.retained_reader_releases.append(reader_release)
                 for key in call.block.parameter_keys:
                     self.reader_releases[key].append(reader_release)
             else:
+                released = self._add(f"{name}/record_release", Lane.CPU,
+                    lambda ctx, rid=record: ctx.get(rid).release(), (record, computed), priority=20)
+                self.cleanup.append(released)
+                self._microbatch_cleanup.setdefault(microbatch, []).append(released)
                 self._release(name, microbatch, call.block.parameter_keys, staged, loaded, computed)
-        self._add(task_id, Lane.COMPUTE, lambda ctx: ctx.get(upstream), (upstream,), public=True)
         retired = self._add(f"mb{microbatch}/retired", Lane.CPU, lambda ctx: None,
                             (task_id, *self._microbatch_cleanup[microbatch]), priority=20)
         if self._chunk_stage is not None:

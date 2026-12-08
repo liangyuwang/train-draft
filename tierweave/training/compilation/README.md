@@ -20,10 +20,19 @@ owning an engine or its cache. Actions capture only their needed state and
 bindings. Keep the parameter-version, buffer-lifetime and communication-order
 dependencies visible in the graph.
 
+The final backward producer uses the stage's public output task ID directly.
+With CPU gradient offload, the input-gradient projection owns that ID while the
+backward packet retains its separate DMA lifetime. Neither path needs an extra
+identity compute task; the CPU retirement fence still waits for cleanup.
+
 Invocations whose weights are all resident or retained acquire readers directly
 on the H2D lane, preserving device-event dependencies without allocating an empty
 host transfer lease. Retained readers still retire after backward and all readers
-must retire before publication. Offloaded gradient packets use the runtime's
+must retire before publication. Retain lowers record cleanup followed by reader
+release into one CPU task, preserving their failure ordering and retirement
+dependencies; recompute keeps its independent cleanups. See
+[activation lifetimes](../../../docs/activation_policy.md#weight-lifetime-and-prefetch-safety).
+Offloaded gradient packets use the runtime's
 lease storage index to protect escaping weight aliases without scanning all
 weights for each contribution. No per-step tensor belongs in a cached template.
 

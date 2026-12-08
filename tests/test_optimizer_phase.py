@@ -103,7 +103,8 @@ class OptimizerPhaseTests(unittest.TestCase):
         for microbatch in range(2):
             self.assertIn(f"step0/mb{microbatch}/retired", deps)
             for block in range(3):
-                self.assertIn(f"step0/mb{microbatch}/b{block}/record_release", deps)
+                cleanup = "release" if block == 1 else "record_release"
+                self.assertIn(f"step0/mb{microbatch}/b{block}/{cleanup}", deps)
         self.assertIn("step0/retained_weights/release", deps)
         self.assertEqual(sum(name.endswith("/compute") and "/optimizer/" in name for name in graph.tasks), 1)
 

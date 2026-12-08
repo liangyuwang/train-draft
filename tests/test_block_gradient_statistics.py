@@ -127,9 +127,9 @@ class BlockGradientStatisticsTests(unittest.TestCase):
                 early = next(task for task in partials if task.dependencies == ("step0/reduce/early",))
                 deps = ancestors(graph, early.id)
                 self.assertIn("step0/mb2/b1", deps)
-                self.assertNotIn("step0/mb2/b0", deps)
+                self.assertNotIn("step0/mb2/backward", deps)
                 self.assertEqual(early.lane, Lane.AUX_COMPUTE)
-                self.assertEqual(graph.tasks["step0/mb2/b0"].lane, Lane.COMPUTE)
+                self.assertEqual(graph.tasks["step0/mb2/backward"].lane, Lane.COMPUTE)
 
     def test_finite_only_uses_partials_and_single_max_collective(self):
         graph, store, ready, readers = graph_fixture(keys=("first", "second"))

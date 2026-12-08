@@ -83,7 +83,8 @@ class EngineGraphTests(unittest.TestCase):
         deps = ancestors(plan.graph, "step0/optimizer/shared/apply")
         for microbatch in range(3):
             for index in range(2):
-                self.assertIn(f"step0/mb{microbatch}/b{index}", deps)
+                compute = f"b{index}" if index else "backward"
+                self.assertIn(f"step0/mb{microbatch}/{compute}", deps)
                 self.assertIn(f"step0/mb{microbatch}/f{index}/release", deps)
                 self.assertIn(f"step0/mb{microbatch}/b{index}/release", deps)
 
@@ -102,7 +103,7 @@ class EngineGraphTests(unittest.TestCase):
         plan = self.build()
         deps = ancestors(plan.graph, "step0/mb1/input_stage")
         self.assertIn("step0/mb0/f0", deps)
-        self.assertNotIn("step0/mb0/b0", deps)
+        self.assertNotIn("step0/mb0/backward", deps)
 
     def test_nonowner_never_schedules_an_optimizer(self):
         plan = self.build(owner=1)
