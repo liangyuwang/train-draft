@@ -7,6 +7,7 @@ gradient statistics, and versioned publication.
 
 Navigation: [contracts](#contracts-and-common-logic), [TP task execution](#tp-task-execution),
 [runtime hyperparameters](#runtime-hyperparameters),
+[optional compilation](#optional-optimizer-computation-compilation),
 [independent matrix units](#independent-matrix-units-and-per-head-muon),
 [placement](#placement-and-offload), [extensions](#adding-an-algorithm),
 [checkpoint and verification](#algorithm-api-and-verification).
@@ -116,6 +117,55 @@ Checkpoints preserve the baseline configuration, bindings and optimizer state.
 The caller saves scheduler state (or its deterministic recipe and step index)
 and supplies the next step's controls after restoring. The nanoGPT recipe does
 this for warmup/cosine schedules with both AdamW and Muon.
+
+## Optional optimizer computation compilation
+
+AdamW and Muon can compile their mathematical phases with `torch.compile`.
+Enable this when constructing the store; the default `None` keeps eager math:
+
+```python
+store = ParameterStore.from_plan(
+    layout, parameter_specs, initial_values, device=device,
+    optimizer_compile_options={},  # Inductor, fullgraph=True
+)
+# The direct ParameterStore constructor accepts the same keyword.
+```
+
+The nanoGPT training example exposes `--compile-optimizer` and
+`--optimizer-compile-backend`, independently of block computation compilation.
+Preparation is lazy at the first use of each calculation region; warm it up
+before measuring steady-state performance. A requested unsupported capture
+reports an error rather than silently switching the whole region to eager.
+
+State supplies the parameters already ready in one existing bucket segment.
+One compiled call sees that group's candidate calculations and can fuse eligible
+elementwise work across parameters. Managed optimizer tasks retain their complete
+matrix batches. The implementation neither joins independent matrices into a
+larger matrix nor groups unrelated blocks just because their tensors share a
+device. CPU preparation and device continuation are separate compiled regions;
+per-block offload, optimizer windows and task readiness remain unchanged.
+
+Current gradients, optimizer state, clipping coefficient, update count and
+floating hyperparameters are inputs. Numeric host controls use fresh scalar
+tensors, allowing value changes without specializing on each training step.
+Static choices such as Muon's Nesterov branch, Newton–Schulz iteration count and
+orthogonalization dtype select a new specialization. Compiler guards also cover
+tensor layouts. Custom algorithms must explicitly opt in with
+`compile_dynamic_fields`; custom lifecycle overrides are not bypassed.
+
+Compilation writes directions and next-state candidates, using existing candidate
+buffers where available. Acceptance, reader/version checks, authoritative master
+and state commits, transfers and weight publication remain outside the compiled
+calculation. Candidate outputs cannot overlap input gradients or optimizer state.
+Prepared descriptions retain no step tensors or leases. The store keeps one cache
+entry per declared boundary/mode and clears it on close; external compiler caches and
+kernel workspaces remain backend costs rather than a known zero-byte allocation.
+
+The shared runtime helper disables Inductor CUDA graphs and parameter freezing.
+This path does not own persistent graph input/output addresses. Full-graph capture
+does not promise one kernel, a batched GEMM across parameters, or a particular
+speedup; matrix products and reductions may remain separate launches. Numerical
+and compilation tests are recorded in the [validation log](validation.md).
 
 ## TP task execution
 

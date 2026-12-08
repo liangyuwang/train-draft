@@ -48,7 +48,7 @@ with implementations of the same mathematical family together; see the
 | Canonical compute-weight loading and inference target validation | `inference/weights` |
 | Model-to-inference admission, schema guards and prepared calls | `inference/adapters` |
 | Paged tensor access, cache-specific kernel/workspace integration and transports | `inference/backends` |
-| Prepared Torch parameter/buffer injection mechanism | `runtime/backends/module` |
+| Prepared Torch calculation compilation and parameter/buffer injection | `runtime/backends/module` |
 | Registered communication implementations and external transport adapters | `communication` |
 | Precision resolution and training admission | `training/policy`, `training/engine` |
 | Parameter/gradient/optimizer storage and publication epochs | `training/state` |
@@ -418,6 +418,14 @@ exception restoration, plus warm-cache reuse and structural invalidation.
 Report full-graph capture, partial compilation and eager execution separately;
 a communication declaration does not prove compiler compatibility. Preserve
 existing native-backend rejection guards until that backend is validated.
+
+Optimizer compilation follows the same rule: training selects an already-ready
+bucket segment or complete optimizer task, and compiles its pure candidate math.
+One device alone does not establish readiness, ownership or a memory bound.
+Preserve per-block offload and independent matrix units; candidate scratch must
+not alias authoritative inputs. Numerical step controls are current call inputs,
+while phase/layout changes invalidate the prepared calculation. Acceptance,
+master updates, communication and publication retain their existing boundaries.
 The [training block compile contract](../gpt.md#optional-block-computation-compilation)
 records the initial scope without making one model block the permanent maximum
 compilation region.

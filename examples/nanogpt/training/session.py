@@ -116,7 +116,8 @@ def make_session(model_config, config: TrainConfig, *, device="cpu", rank=0, wor
         optimizer_parameter_shards=bindings, optimizer_configs={key: optimizers[key] for key in unit_layouts},
         optimizer_unit_layouts=unit_layouts)
     store = ParameterStore.from_plan(plan, specs, initial, device=device, rank=rank,
-        communicator=communicator, max_pinned_bytes=config.max_pinned_mib << 20)
+        communicator=communicator, max_pinned_bytes=config.max_pinned_mib << 20,
+        optimizer_compile_options={"backend": config.optimizer_compile_backend} if config.compile_optimizer else None)
     try:
         checkpoint_states = {"store": ParameterStoreState(store, parameter_shards={
             key: ParameterShard(key, tuple(value.shape)) for key, value in initial.items()}),

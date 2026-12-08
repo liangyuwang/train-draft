@@ -33,6 +33,8 @@ class TrainConfig:
     attention: str = "sdpa"
     compile_blocks: bool = False
     compile_backend: str = "inductor"
+    compile_optimizer: bool = False
+    optimizer_compile_backend: str = "inductor"
     seed: int = 1337
     eval_interval: int = 5
     eval_batches: int = 2
@@ -42,11 +44,13 @@ class TrainConfig:
     max_pinned_mib: int = 1024
 
     def __post_init__(self):
-        if type(self.compile_blocks) is not bool:
-            raise TypeError("compile_blocks must be a bool")
-        if (not isinstance(self.compile_backend, str) or not self.compile_backend
-                or self.compile_backend.strip() != self.compile_backend):
-            raise ValueError("compile_backend must be a nonempty backend name")
+        for name in ("compile_blocks", "compile_optimizer"):
+            if type(getattr(self, name)) is not bool:
+                raise TypeError(f"{name} must be a bool")
+        for name in ("compile_backend", "optimizer_compile_backend"):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not value or value.strip() != value:
+                raise ValueError(f"{name} must be a nonempty backend name")
         positive = ("steps", "batch_size", "microbatches", "decay_steps", "eval_batches", "max_pinned_mib")
         nonnegative = ("warmup_steps", "seed", "eval_interval", "save_interval", "checkpoint_staging_mib")
         for name in (*positive, *nonnegative):

@@ -22,6 +22,7 @@ from ..optimizers.contracts import OptimizerPlan
 from .layout import BucketLayout, BucketLayoutPlan, ParameterRegion, PersistentBufferSpec
 from ...runtime.memory import HostBatch, PinnedPool
 from ...runtime.profiling import profile_lock
+from ...runtime.backends.module import prepare_compile_options
 from ...runtime.parameter_layout import complete_layouts, packed_view
 from ...runtime.host_memory import PosixSharedMemoryBackend, SharedArena, SharedMemoryBackend
 from ...runtime.weights import (
@@ -56,7 +57,11 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerTasks, _Pu
     Backward gradients are transient inputs to that accumulation buffer.
     """
 
-    def __init__(self, device: Any = "cuda", rank: int = 0, max_pinned_bytes: int = DEFAULT_MAX_PINNED_BYTES) -> None:
+    def __init__(self, device: Any = "cuda", rank: int = 0, max_pinned_bytes: int = DEFAULT_MAX_PINNED_BYTES,
+                 *, optimizer_compile_options: Mapping[str, Any] | None = None) -> None:
+        self._optimizer_compile_options = (None if optimizer_compile_options is None else
+                                           prepare_compile_options(optimizer_compile_options))
+        self._compiled_optimizer_math: dict[Any, Any] = {}
         self.weights = WeightStore(device=device, rank=rank, max_pinned_bytes=max_pinned_bytes)
         self.entries: dict[str, ParameterEntry] = VersionedDict()
         self.layout_plan: BucketLayoutPlan | None = None
@@ -135,6 +140,7 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerTasks, _Pu
         max_pinned_bytes: int = DEFAULT_MAX_PINNED_BYTES,
         communicator: Any = None,
         shared_memory_backends: Mapping[str, SharedMemoryBackend] | None = None,
+        optimizer_compile_options: Mapping[str, Any] | None = None,
     ) -> ParameterStore:
         """Allocate final arenas once; the plan is authoritative for ownership.
 
@@ -151,7 +157,8 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerTasks, _Pu
 
         if not isinstance(plan, BucketLayoutPlan):
             raise TypeError("plan must be a BucketLayoutPlan")
-        store = cls(device=device, rank=rank, max_pinned_bytes=max_pinned_bytes)
+        store = cls(device=device, rank=rank, max_pinned_bytes=max_pinned_bytes,
+                    optimizer_compile_options=optimizer_compile_options)
         store._communicator = communicator
         optimizer_plan = getattr(plan, "optimizer_plan", None)
         store.optimizer_plan = optimizer_plan
@@ -575,6 +582,7 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerTasks, _Pu
             getattr(self, "_gradient_targets", {}).clear()
             getattr(self, "_gradient_recipes", {}).clear()
             getattr(self, "_optimizer_recipes", {}).clear()
+            getattr(self, "_compiled_optimizer_math", {}).clear()
             self.arenas.clear()
             for arena in self._host_arenas.values():
                 arena.close()

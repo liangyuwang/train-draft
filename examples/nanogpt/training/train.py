@@ -171,6 +171,8 @@ def run(args, model_options, config):
                     "world_size": world_size, "tokens_per_step": tokens_per_step,
                     "optimizer": config.optimizer, "muon_unit": config.muon_unit, "start_step": start,
                     "compile_blocks": config.compile_blocks, "compile_backend": config.compile_backend,
+                    "compile_optimizer": config.compile_optimizer,
+                    "optimizer_compile_backend": config.optimizer_compile_backend,
                     "checkpoint_mode": config.checkpoint_mode}), flush=True)
             for step in range(start, config.steps):
                 rate = learning_rate(config, step)

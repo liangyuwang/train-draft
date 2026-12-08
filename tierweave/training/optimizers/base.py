@@ -30,6 +30,17 @@ class Optimizer(ABC):
     # persistent state, phase contracts, workspace or communication layouts.
     runtime_fields: frozenset[str] = frozenset()
 
+    def compile_dynamic_fields(self, config: OptimizerConfig) -> tuple[str, ...] | None:
+        """Opt into grouped phase compilation with explicit scalar inputs.
+
+        Listed floating fields and the update count become scalar tensor inputs.
+        Other configuration fields select a specialization. Phase math must be
+        pure, accept those tensor scalars, and obey its declared payload/state
+        contract. Custom subclasses must opt in explicitly; state and lifecycle
+        overrides are not inferred to be compatible with phase compilation.
+        """
+        return None
+
     def plan_cache_key(self, config: OptimizerConfig) -> Any:
         """Explicit structural-cache declaration; custom algorithms default to uncached.
 
@@ -135,7 +146,11 @@ class Optimizer(ABC):
     def scale_gradient(gradient: Any, coefficient: Any = 1.0) -> Any:
         """Apply clipping in FP32 without writing a rounded BF16 accumulator."""
         gradient = gradient.float()
-        return gradient if isinstance(coefficient, (int, float)) and coefficient == 1.0 else gradient * coefficient
+        if isinstance(coefficient, (int, float)) and coefficient == 1.0:
+            return gradient
+        # Scalar parameters follow the same scalar-control promotion as vectors.
+        return ((gradient.view(1) * coefficient).view(()) if gradient.ndim == 0
+                else gradient * coefficient)
 
     @staticmethod
     def apply_master_(master: Any, direction: Any, config: OptimizerConfig) -> None:

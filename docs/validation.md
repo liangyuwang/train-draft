@@ -1,5 +1,48 @@
 # Validation boundaries
 
+## Optional grouped optimizer compilation (2026-12-07)
+
+The complete suite ran **2,066 tests with 33 skips and no failures** in
+111.853 seconds on Python 3.11.10/PyTorch 2.5.1, macOS ARM64 CPU. Tests used the
+existing environment with `OMP_NUM_THREADS=1`; local Gloo/OpenMP IPC required
+execution outside the restricted sandbox. The final removal of unnecessary
+non-scalar AdamW views was followed by 44 optimizer math/state/example/protocol
+tests in 4.718 seconds, with one GPU skip and no failures. No dependencies were
+installed. Existing training, inference, checkpoint and distributed regressions
+passed.
+
+[`test_optimizer_compiled_math.py`](../tests/test_optimizer_compiled_math.py)
+uses real `aot_eager` and counting compiler callbacks. It verifies grouped
+AdamW/Muon results, FP32/BF16 independent Muon matrices, scalar AdamW parameters,
+CPU prepare/device continuation math without double clipping, and changing
+floating controls/update counts on one captured graph. Structural settings
+invalidate the calculation; custom algorithms explicitly opt in and cannot
+bypass lifecycle wrappers. Candidate writes reject overlapping inputs, outputs
+and tensor clipping coefficients. Weak references verify that prepared calls
+do not retain invocation tensors. Host controls remain on CPU even under a
+different default tensor device.
+
+[`test_optimizer_compile_state.py`](../tests/test_optimizer_compile_state.py)
+checks current reader/version guards, candidate purity, apply/skip/apply,
+resident/streamed and mixed component placement, single/bucket updates, managed
+Muon tasks and checkpoint equality with eager. A 257-bucket test proves that
+all declared boundaries keep their prepared entries on the next sweep, while
+changed structure and store close release old entries.
+[`test_nanogpt_optimizer_compile.py`](../tests/test_nanogpt_optimizer_compile.py)
+checks independent CLI flags and two complete AdamW/Muon training updates,
+including changed LR, dropout, tied weights, state snapshots and drained leases.
+
+The NVIDIA GPU Inductor test is present but skipped on this machine. The native
+CPU Inductor test from block compilation also remains skipped because this
+environment lacks `Python.h`. AOT capture does not establish native kernel
+fusion, GPU speedup or peak memory. Scalar preparation and local metadata guards
+still have host cost; measure warmed end-to-end steps on the target backend.
+Master application, publication and communication remain outside the compiled
+candidate math. See the [optimizer contract](optimizers.md#optional-optimizer-computation-compilation).
+
+Static validation checked 471 Python files and 215 project modules with zero
+errors. Changed documentation links and `git diff --check` passed.
+
 ## Optional training block compilation (2026-12-07)
 
 The complete suite ran **2,047 tests with 32 skips and no failures** in

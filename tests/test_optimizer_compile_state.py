@@ -1,0 +1,352 @@
+"""Compiled optimizer candidates preserve store commits, publication and retirement."""
+from dataclasses import replace
+import importlib.util
+from types import SimpleNamespace
+import unittest
+
+from tierweave.core import GroupSpec, Lane, Task, TaskContext, TaskGraph
+from tierweave.runtime import Executor, Residency, TorchBackend
+from tierweave.training import EngineConfig, ParameterSpec, ParameterStore, UpdateGraphBuilder
+from tierweave.training.optimizers import (
+    OptimizerConfig, OptimizerUnitLayout, RuntimeOptimizerConfig, get_optimizer,
+)
+from tierweave.training.planning import plan_bucket_layout
+from tierweave.training.state.layout import ParameterLayoutSpec
+
+
+@unittest.skipUnless(importlib.util.find_spec("torch"), "Requires existing PyTorch")
+class OptimizerCompileStateTests(unittest.TestCase):
+    def setUp(self):
+        import torch
+
+        self.torch = torch
+        self.ctx = TaskContext("compiled-update", {}, None)
+        self.compiled_calls = []
+
+    def aot_backend(self, graph, inputs):
+        from torch._dynamo.backends.registry import lookup_backend
+
+        compiled = lookup_backend("aot_eager")(graph, inputs)
+        def run(*args):
+            self.compiled_calls.append(1)
+            return compiled(*args)
+        return run
+
+    def make_store(self, configurations, *, options, placements=None, planned=True):
+        torch = self.torch
+        placements = placements or [(Residency.RESIDENT, "device", "device", "device")] * len(configurations)
+        values, specs, declarations = {}, {}, []
+        for index, (config, (residency, gradient, master, state)) in enumerate(zip(configurations, placements)):
+            key = f"weight{index}"
+            values[key] = torch.arange(6, dtype=torch.float32).reshape(3, 2) * .1 + index * .2
+            specs[key] = ParameterSpec(key, dtype="float32", optimizer=config, residency=residency,
+                gradient_residency=gradient, master_weight_residency=master, optimizer_state_residency=state)
+            declarations.append(ParameterLayoutSpec(key, (3, 2), 0, "replicas", dtype="float32",
+                residency=residency.value, state_names=get_optimizer(config).plan((3, 2), config).state_names,
+                gradient_residency=gradient, master_weight_residency=master, optimizer_state_residency=state))
+        if planned:
+            layout = plan_bucket_layout(declarations, (GroupSpec("replicas", "dense_dp", (0,)),),
+                rank_stages={0: 0}, rank_hosts={0: 0}, bucket_target_bytes=65536)
+            store = ParameterStore.from_plan(layout, specs, values, device="cpu", max_pinned_bytes=1 << 20,
+                                              optimizer_compile_options=options)
+        else:
+            store = ParameterStore("cpu", max_pinned_bytes=1 << 20, optimizer_compile_options=options)
+            for key, spec in specs.items():
+                store.register(spec, values[key])
+        self.addCleanup(store.close)
+        store.configure_slots(1, 1, invocation_keys=(tuple(specs),), grad_transfer_window=1)
+        return store
+
+    @staticmethod
+    def config(kind):
+        return OptimizerConfig(kind=kind, lr=.03, weight_decay=.1, beta1=.8, beta2=.95,
+                               momentum=.8, ns_steps=2, orthogonal_dtype="float32")
+
+    def gradients(self, store, version):
+        return {key: self.torch.sin(self.torch.arange(6).reshape(3, 2) * .3 + index + version * .2)
+                for index, key in enumerate(store.entries)}
+
+    def publish(self, store, version, ctx=None):
+        ctx = ctx or self.ctx
+        for bucket in store.bucket_order:
+            if store.buckets[bucket].device_publication:
+                value = store.prepare_device_bucket_publication(bucket, version, ctx)
+                store.commit_device_bucket_publication(bucket, version, value)
+            elif store.buckets[bucket].gradient_residency == "cpu":
+                store.prepare_cpu_publication(bucket, version)
+                staged = store.stage_cpu_publication(bucket, version)
+                store.load_cpu_publication(staged, ctx)
+                staged.release()
+                store.commit_cpu_publication(bucket, version)
+            else:
+                staged = store.publication_stage_bucket(bucket, version)
+                value = store.load_publication_bucket(staged, ctx)
+                staged.release()
+                store.commit_local_bucket_publication(bucket, version, value)
+
+    def assert_drained(self, store):
+        store.weights.require_drained()
+        self.assertEqual(store.pool.used_bytes, 0)
+        self.assertFalse(any(entry.active_leases for entry in store.entries.values()))
+
+    def assert_states_equal(self, left, right):
+        for key, actual in left.entries.items():
+            expected = right.entries[key]
+            self.torch.testing.assert_close(actual.master, expected.master)
+            self.torch.testing.assert_close(dict(actual.optimizer_state), dict(expected.optimizer_state))
+            self.assertEqual((actual.version, actual.master_version, actual.optimizer_step),
+                             (expected.version, expected.master_version, expected.optimizer_step))
+            if actual.gpu_weight is not None:
+                self.torch.testing.assert_close(actual.gpu_weight, expected.gpu_weight)
+            self.assertIsNone(actual.weight.pending_version)
+        self.assert_drained(left)
+        self.assert_drained(right)
+
+    def test_component_bucket_compiles_together_and_reuses_graph_with_live_steps_and_scalars(self):
+        graphs, calls = [], []
+
+        def backend(graph, inputs):
+            graphs.append(graph)
+            def run(*args):
+                calls.append(1)
+                return graph(*args)
+            return run
+
+        base = RuntimeOptimizerConfig(kind="adamw", bindings={name: f"optim.{name}"
+            for name in ("lr", "beta1", "beta2", "eps", "weight_decay")})
+        store = self.make_store([base, base], options={"backend": backend})
+        self.assertEqual(len(store.bucket_order), 1)
+        bucket = store.bucket_order[0]
+        self.assertEqual(len(store.buckets[bucket].keys), 2)
+        expected = {key: entry.master.clone() for key, entry in store.entries.items()}
+        states = {key: {name: value.clone() for name, value in entry.optimizer_state.items()}
+                  for key, entry in store.entries.items()}
+        for version in range(2):
+            config = replace(base, lr=.03 / (version + 1), weight_decay=.1,
+                             beta1=.8 - version * .1, beta2=.95, eps=.001 * (version + 1))
+            ctx = TaskContext("live-controls", {}, None,
+                              bindings=SimpleNamespace(optimizer_configs={id(base): config}))
+            coefficient = .4 / (version + 1)
+            store.begin_step(version)
+            for key, gradient in self.gradients(store, version).items():
+                store.gradient(key).copy_(gradient)
+                direction, states[key] = get_optimizer(config).update_direction(
+                    gradient * coefficient, states[key], config, version + 1)
+                get_optimizer(config).apply_master_(expected[key], direction, config)
+            before = {key: (entry.master.clone(), {name: value.clone()
+                       for name, value in entry.optimizer_state.items()}) for key, entry in store.entries.items()}
+            packet = store.stage_component_update(bucket, coefficient)
+            store.load_component_update(packet, ctx)
+            store.compute_component_update(packet, ctx)
+            for key, (master, state) in before.items():
+                self.torch.testing.assert_close(store.entries[key].master, master, rtol=0, atol=0)
+                self.torch.testing.assert_close(dict(store.entries[key].optimizer_state), state, rtol=0, atol=0)
+            staged = store.stage_weights(tuple(store.entries), version)
+            reader = store.load_weights(staged, ctx)
+            staged.release()
+            with self.assertRaisesRegex(RuntimeError, "readers"):
+                store.commit_component_device(packet, ctx)
+            store.release_weights(reader)
+            store.commit_component_device(packet, ctx)
+            store.copy_component_update(packet, ctx)
+            store.apply_component_update(packet, ctx=ctx)
+            self.publish(store, version + 1, ctx)
+            for key, entry in store.entries.items():
+                self.torch.testing.assert_close(entry.master, expected[key])
+                self.torch.testing.assert_close(dict(entry.optimizer_state), states[key])
+            self.assertEqual(len(graphs), 1)
+            self.assertEqual(len(calls), version + 1)
+            self.assert_drained(store)
+            with self.assertRaises(RuntimeError):
+                store.apply_component_update(packet, ctx=ctx)
+
+    def run_graph_step(self, store, version, *, enabled):
+        keys = tuple(store.entries)
+        gradients = self.gradients(store, version)
+        graph = TaskGraph()
+        graph.add(Task("begin", Lane.COMPUTE, lambda ctx: store.begin_step(version)))
+        def contribute(ctx):
+            for key, gradient in gradients.items():
+                store.gradient(key).copy_(gradient)
+        graph.add(Task("backward", Lane.CPU, contribute, ("begin",)))
+        graph.add(Task("release", Lane.CPU, lambda ctx: None, ("backward",)))
+        result = UpdateGraphBuilder(store, keys, keys, EngineConfig(check_finite=True, optimizer_window=1), None, {}, version,
+            update_parameters=enabled).build(graph, begin_id="begin",
+                last_backward=dict.fromkeys(keys, "backward"),
+                reader_releases=dict.fromkeys(keys, ("release",)), optimizer_dependencies=("release",))
+        with TorchBackend("cpu", cpu_workers=2) as backend:
+            Executor(backend).run(graph, outputs=result.commits)
+
+    def test_apply_skip_apply_matches_eager_for_mixed_component_and_cpu_transform_placements(self):
+        placements = [
+            (Residency.RESIDENT, "device", "device", "device"),
+            (Residency.RESIDENT, "device", "device", "cpu"),
+            (Residency.RESIDENT, "device", "cpu", "device"),
+            (Residency.STREAMED, "device", "cpu", "cpu"),
+            (Residency.STREAMED, "cpu", "cpu", "cpu"),
+        ]
+        configurations = [self.config(kind) for kind in ("adamw", "muon") for _ in placements]
+        eager = self.make_store(configurations, options=None, placements=placements * 2)
+        compiled = self.make_store(configurations, options={"backend": self.aot_backend}, placements=placements * 2)
+        for version, enabled in enumerate((True, False, True)):
+            before = {key: (entry.master.clone(), {name: value.clone()
+                       for name, value in entry.optimizer_state.items()}) for key, entry in compiled.entries.items()}
+            self.run_graph_step(eager, version, enabled=enabled)
+            calls_before = len(self.compiled_calls)
+            if enabled:
+                self.run_graph_step(compiled, version, enabled=True)
+                self.assertGreater(len(self.compiled_calls), calls_before)
+            else:
+                from contextlib import ExitStack
+                from unittest.mock import patch
+                with ExitStack() as guards:
+                    for method in ("prepare_cpu_update", "compute_cpu_transform", "compute_component_update",
+                                   "compute_bucket_update", "compute_update", "compute_task"):
+                        guards.enter_context(patch.object(compiled, method, side_effect=AssertionError(method)))
+                    self.run_graph_step(compiled, version, enabled=False)
+                self.assertEqual(len(self.compiled_calls), calls_before)
+                for key, (master, state) in before.items():
+                    self.torch.testing.assert_close(compiled.entries[key].master, master, rtol=0, atol=0)
+                    self.torch.testing.assert_close(dict(compiled.entries[key].optimizer_state), state, rtol=0, atol=0)
+            self.assert_states_equal(compiled, eager)
+            for entry in compiled.entries.values():
+                self.assertEqual((entry.version, entry.optimizer_step), (version + 1, (1, 1, 2)[version]))
+        actual, expected = compiled.state_dict(), eager.state_dict()
+        for key, saved in actual["parameters"].items():
+            for field, value in saved.items():
+                if field in ("master", "backing", "optimizer_state"):
+                    self.torch.testing.assert_close(value, expected["parameters"][key][field])
+                else:
+                    self.assertEqual(value, expected["parameters"][key][field])
+
+    def test_legacy_single_and_bucket_candidates_match_eager_and_discard_without_mutation(self):
+        for kind in ("adamw", "muon"):
+            for mode in ("single", "bucket"):
+                with self.subTest(kind=kind, mode=mode):
+                    configurations = [self.config(kind)] * (1 if mode == "single" else 2)
+                    placements = [(Residency.STREAMED, "device", "cpu", "cpu")] * len(configurations)
+                    eager = self.make_store(configurations, options=None, placements=placements, planned=mode == "bucket")
+                    compiled = self.make_store(configurations, options={"backend": self.aot_backend},
+                                               placements=placements, planned=mode == "bucket")
+                    for version in range(2):
+                        for store in (eager, compiled):
+                            store.begin_step(version)
+                            for key, gradient in self.gradients(store, version).items():
+                                store.gradient(key).copy_(gradient)
+                            key = "weight0" if mode == "single" else store.bucket_order[0]
+                            stage = store.stage_optimizer if mode == "single" else store.stage_optimizer_bucket
+                            load = store.load_optimizer if mode == "single" else store.load_optimizer_bucket
+                            compute = store.compute_update if mode == "single" else store.compute_bucket_update
+                            copy = store.copy_update_to_cpu if mode == "single" else store.copy_bucket_update_to_cpu
+                            apply = store.apply_update if mode == "single" else store.apply_bucket_update
+                            for accepted in ((False, True) if version == 0 else (True,)):
+                                before = {name: entry.master.clone() for name, entry in store.entries.items()}
+                                staged = stage(key)
+                                loaded = load(staged, self.ctx)
+                                staged.release()
+                                calls_before = len(self.compiled_calls)
+                                candidate = compute(key, loaded, self.ctx)
+                                self.assertEqual(len(self.compiled_calls) - calls_before, int(store is compiled))
+                                packet = copy(candidate, self.ctx)
+                                store.release_bucket_update(candidate, loaded)
+                                apply(packet, commit=accepted, ctx=self.ctx)
+                                if not accepted:
+                                    for name, entry in store.entries.items():
+                                        self.torch.testing.assert_close(entry.master, before[name], rtol=0, atol=0)
+                                        self.assertEqual(entry.optimizer_step, 0)
+                                        self.assertTrue(all(self.torch.count_nonzero(value) == 0
+                                                            for value in entry.optimizer_state.values()))
+                                    self.assert_drained(store)
+                            self.publish(store, version + 1)
+                        self.assert_states_equal(compiled, eager)
+
+    def test_managed_muon_task_preserves_independent_units_and_candidate_lifetime(self):
+        from tests.optimizer_task_fixtures import fixture, plan
+
+        torch = self.torch
+        config = self.config("muon")
+        parameters, groups, bindings = fixture()
+        layout = plan(parameters, groups, bindings, optimizer_configs={"w": config},
+                      optimizer_unit_layouts={"w": OptimizerUnitLayout(0, 2)})
+        task = layout.optimizer_plan.tasks[0]
+        host = ParameterStore("cpu", rank=task.host_rank, optimizer_compile_options={"backend": self.aot_backend})
+        self.addCleanup(host.close)
+        host._configure_optimizer_tasks(layout.optimizer_plan)
+        state = host.optimizer_unit_states[task.id]
+        algorithm = get_optimizer(config)
+        reference = [algorithm.initial_state_for_shape(task.math_shape[1:], config, device="cpu")
+                     for _ in range(task.math_shape[0])]
+        self.assertGreater(len(reference), 1)
+        for version in range(2):
+            gradient = torch.sin(torch.arange(task.numel).reshape(task.shape) * .13 + version)
+            before = {name: value.clone() for name, value in state.states.items()}
+            expected, next_states = [], []
+            for index, unit in enumerate(gradient.split(2, dim=0)):
+                direction, values = algorithm.update_direction(unit * .4, reference[index], config, version + 1)
+                expected.append(direction)
+                next_states.append(values)
+            for accepted in ((False, True) if version == 0 else (True,)):
+                calls_before = len(self.compiled_calls)
+                candidate = host.compute_task(task.id, gradient, .4, version, self.ctx)
+                self.assertEqual(len(self.compiled_calls), calls_before + 1)
+                torch.testing.assert_close(candidate.direction, torch.cat(expected), atol=2e-6, rtol=2e-5)
+                torch.testing.assert_close(state.states, before, rtol=0, atol=0)
+                with self.assertRaisesRegex(RuntimeError, "outstanding candidate"):
+                    host.compute_task(task.id, gradient, .4, version, self.ctx)
+                if accepted:
+                    host.copy_task_candidate(candidate, self.ctx)
+                    host.commit_task(candidate)
+                else:
+                    host.discard_task(candidate)
+                    torch.testing.assert_close(state.states, before, rtol=0, atol=0)
+                self.assertTrue(candidate.consumed)
+                self.assertIsNone(candidate.direction)
+                self.assertFalse(candidate.states)
+                self.assertFalse(candidate.retained)
+                self.assertEqual(host.pool.used_bytes, 0)
+            reference = next_states
+            torch.testing.assert_close(state.states["momentum"], torch.stack([value["momentum"] for value in reference]))
+            self.assertEqual((state.version, state.optimizer_step), (version + 1, version + 1))
+            with self.assertRaisesRegex(RuntimeError, "stale version"):
+                host.compute_task(task.id, gradient, .4, version, self.ctx)
+
+    def test_declared_boundaries_reuse_all_preparations_and_retire_replaced_or_closed_regions(self):
+        import gc
+        import weakref
+        from unittest.mock import patch
+
+        created = []
+        class PreparedMath:
+            def __init__(self, *args, **kwargs):
+                created.append(weakref.ref(self))
+
+            def __call__(self, *args, **kwargs):
+                return ()
+
+        config = self.config("muon")
+        store = self.make_store([config] * 257, options={}, planned=False)
+        self.assertEqual(len(store.bucket_order), 257)
+        with patch("tierweave.training.optimizers.compiled.CompiledOptimizerMath", PreparedMath):
+            for step in (1, 2):
+                for bucket_id in store.bucket_order:
+                    entry = store.entries[store.buckets[bucket_id].keys[0]]
+                    request = ((entry.gradient, entry.optimizer_state, config, step),)
+                    store._optimizer_math(("bucket", bucket_id), request)
+                self.assertEqual(len(created), len(store.bucket_order))
+                self.assertTrue(all(reference() is not None for reference in created))
+            first = store.bucket_order[0]
+            entry = store.entries[store.buckets[first].keys[0]]
+            store._optimizer_math(("bucket", first),
+                ((entry.gradient, entry.optimizer_state, replace(config, ns_steps=3), 3),))
+            gc.collect()
+            self.assertEqual(len(created), 258)
+            self.assertIsNone(created[0]())
+            self.assertEqual(len(store._compiled_optimizer_math), 257)
+            store.close()
+            gc.collect()
+            self.assertFalse(store._compiled_optimizer_math)
+            self.assertTrue(all(reference() is None for reference in created))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -26,6 +26,47 @@ from .records import (
 class _OptimizerUpdates:
     """Private implementation fragment sharing the authoritative store state."""
 
+    def _optimizer_math(self, boundary: Any, requests: tuple[Any, ...], *,
+                        mode: str = "update", coefficient: Any = 1.0,
+                        destinations: tuple[Any, ...] | None = None) -> Any:
+        """Run one already-ready bucket/task segment, without owning its inputs.
+
+        Requests are (gradient or prepared payload, state, effective config,
+        update count). Callers retain owner/version checks and all commits.
+        """
+        if not requests:
+            return ()
+        options = getattr(self, "_optimizer_compile_options", None)
+        if options is None:
+            def eager_results():
+                # Keep eager temporary outputs scoped to one parameter, as before.
+                for value, state, config, step in requests:
+                    algorithm = get_optimizer(config)
+                    if mode == "finish":
+                        yield algorithm.finish(value, config, step), {}
+                    else:
+                        calculate = algorithm.prepare if mode == "prepare" else algorithm.update_direction
+                        yield calculate(algorithm.scale_gradient(value, coefficient), state, config, step)
+            return eager_results()
+
+        from ..optimizers.compiled import CompiledOptimizerMath, optimizer_math_signature
+
+        specifications = tuple((algorithm, algorithm.plan(tuple(value.shape), config), config)
+                               for value, state, config, step in requests
+                               for algorithm in (get_optimizer(config),))
+        signature = optimizer_math_signature(specifications, mode=mode)
+        key = boundary, mode
+        cache = self._compiled_optimizer_math
+        prepared = cache.get(key)
+        if prepared is None or prepared[0] != signature:
+            prepared = signature, CompiledOptimizerMath(specifications, mode=mode, compile_options=options)
+            # Keys come from this store's declared buckets/parameters/tasks;
+            # keep one specialization per boundary instead of cycling a small
+            # global limit and recompiling every step of a large model.
+            cache[key] = prepared
+        values, states, configs, steps = zip(*requests)
+        return prepared[1](values, states, configs, steps, coefficient=coefficient, destinations=destinations)
+
     def _optimizer_bucket_recipe(self, bucket: Any) -> Any:
         """Compile transfer geometry, never values, for one stable state schema.
 
@@ -114,6 +155,7 @@ class _OptimizerUpdates:
         directions, states, inputs = {}, {}, {}
         versions, steps = set(), set()
         with self.lock, torch.no_grad():
+            requests, transforms = [], []
             for key in bucket.keys:
                 entry = self.entries[key]
                 self._require_owner(entry)
@@ -125,10 +167,13 @@ class _OptimizerUpdates:
                 config = resolve_optimizer_config(entry.spec.optimizer, ctx)
                 algorithm = get_optimizer(config)
                 plan = algorithm.plan(tuple(entry.backing.shape), config)
-                gradient = algorithm.scale_gradient(entry.gradient, coefficient)
-                prepared, states[key] = algorithm.prepare(
-                    gradient, entry.optimizer_state, config, entry.optimizer_step + 1)
-                if plan.has_cpu_transform:
+                requests.append((entry.gradient, entry.optimizer_state, config, entry.optimizer_step + 1))
+                transforms.append(plan.has_cpu_transform)
+            results = self._optimizer_math(("bucket", bucket_id), tuple(requests),
+                                           mode="prepare", coefficient=coefficient)
+            for key, transform, (prepared, new_states) in zip(bucket.keys, transforms, results):
+                states[key] = new_states
+                if transform:
                     inputs[key] = prepared
                 else:
                     directions[key] = prepared
@@ -160,10 +205,13 @@ class _OptimizerUpdates:
                 templates = {key: recipe.component_out[f"direction:{key}"] for key in keys}
                 recipe.transform_templates[keys] = templates
             update.device_output = self.weights.device_pool.allocate(templates, group="optimizer_transform_out")
-            for key, value in update.device_input.tensors.items():
-                config = resolve_optimizer_config(self.entries[key].spec.optimizer, ctx)
-                update.device_output.tensors[key].copy_(
-                    get_optimizer(config).finish(value, config, update.step))
+            requests = tuple((value, {}, resolve_optimizer_config(self.entries[key].spec.optimizer, ctx), update.step)
+                             for key, value in update.device_input.tensors.items())
+            targets = tuple((update.device_output.tensors[key], {}) for key in keys)
+            results = self._optimizer_math(("bucket", update.key), requests, mode="finish", destinations=targets)
+            for (target, _), (direction, _) in zip(targets, results):
+                if target is not direction:
+                    target.copy_(direction)
         ctx.retain(update)
         return update
 
@@ -270,6 +318,7 @@ class _OptimizerUpdates:
         recipe = self._optimizer_bucket_recipe(bucket)
         update.device_output, update.outputs = self._component_device_buffers(recipe.component_out, "component_out")
         with torch.no_grad():
+            requests, targets = [], []
             for key in bucket.keys:
                 entry = self.entries[key]
                 if update.version != entry.version or update.step != entry.optimizer_step + 1:
@@ -278,14 +327,19 @@ class _OptimizerUpdates:
                             else entry.gradient)
                 # Apply clipping in FP32; never write it back to BF16 storage.
                 config = resolve_optimizer_config(entry.spec.optimizer, ctx)
-                algorithm = get_optimizer(config)
-                gradient = algorithm.scale_gradient(gradient, update.coefficient)
                 states = (entry.optimizer_state if entry.spec.optimizer_state_residency == "device"
                           else {name: update.inputs[f"state:{key}:{name}"] for name in entry.optimizer_state})
-                direction, new_states = algorithm.update_direction(gradient, states, config, update.step)
-                update.outputs[f"direction:{key}"].copy_(direction)
+                requests.append((gradient, states, config, update.step))
+                targets.append((update.outputs[f"direction:{key}"],
+                                {name: update.outputs[f"state:{key}:{name}"] for name in entry.optimizer_state}))
+            results = self._optimizer_math(("bucket", update.key), tuple(requests),
+                                           coefficient=update.coefficient, destinations=tuple(targets))
+            for (target, state_targets), (direction, new_states) in zip(targets, results):
+                if target is not direction:
+                    target.copy_(direction)
                 for name, value in new_states.items():
-                    update.outputs[f"state:{key}:{name}"].copy_(value)
+                    if state_targets[name] is not value:
+                        state_targets[name].copy_(value)
         update.computed = True
         ctx.retain(update)
         return update
@@ -417,8 +471,12 @@ class _OptimizerUpdates:
         if loaded.key != key or loaded.version != entry.version:
             raise RuntimeError("Optimizer state does not match parameter/version")
         config = resolve_optimizer_config(entry.spec.optimizer, ctx)
-        direction, states = get_optimizer(config).update_direction(
-            entry.gradient, loaded.states, config, loaded.step)
+        if getattr(self, "_optimizer_compile_options", None) is None:
+            direction, states = get_optimizer(config).update_direction(
+                entry.gradient, loaded.states, config, loaded.step)
+        else:
+            (direction, states), = self._optimizer_math(("parameter", key),
+                ((entry.gradient, loaded.states, config, loaded.step),))
         result = DeviceUpdate(key, loaded.version, loaded.step, direction, states)
         ctx.retain(loaded, result, entry.gradient)
         return result
@@ -537,6 +595,7 @@ class _OptimizerUpdates:
         for name, tensor in states.items():
             if name not in complete:
                 tensor.zero_()
+        requests, targets = [], []
         for region in bucket.regions:
             entry = self.entries[region.key]
             self._require_owner(entry)
@@ -546,12 +605,18 @@ class _OptimizerUpdates:
                       for name in entry.optimizer_state}
             # Every optimizer sees the original complete optimization unit.
             config = resolve_optimizer_config(entry.spec.optimizer, ctx)
-            algorithm = get_optimizer(config)
-            gradient = algorithm.scale_gradient(entry.gradient, coefficient)
-            direction, new_states = algorithm.update_direction(gradient, inputs, config, loaded.step)
-            tensors["direction"].narrow(0, region.offset_elements, region.numel).view(region.shape).copy_(direction)
+            requests.append((entry.gradient, inputs, config, loaded.step))
+            targets.append((tensors["direction"].narrow(0, region.offset_elements, region.numel).view(region.shape),
+                            {name: states[name].narrow(0, region.offset_elements, region.numel).view(region.shape)
+                             for name in entry.optimizer_state}))
+        results = self._optimizer_math(("bucket", bucket_id), tuple(requests),
+                                       coefficient=coefficient, destinations=tuple(targets))
+        for (target, state_targets), (direction, new_states) in zip(targets, results):
+            if target is not direction:
+                target.copy_(direction)
             for name, value in new_states.items():
-                states[name].narrow(0, region.offset_elements, region.numel).view(region.shape).copy_(value)
+                if state_targets[name] is not value:
+                    state_targets[name].copy_(value)
         result = DeviceUpdate(bucket_id, loaded.version, loaded.step, tensors["direction"], states, buffers)
         ctx.retain(loaded, result)
         return result

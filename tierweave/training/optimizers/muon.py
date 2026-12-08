@@ -16,6 +16,10 @@ class MuonOptimizer(Optimizer):
     recipe = "tierweave.muon.v1"
     supports_independent_matrix_batches = True
 
+    def compile_dynamic_fields(self, config: OptimizerConfig) -> tuple[str, ...] | None:
+        return (("lr", "weight_decay", "momentum", "eps", "beta1", "beta2")
+                if type(self) is MuonOptimizer else None)
+
     def plan_cache_key(self, config: OptimizerConfig) -> Any:
         return (config.orthogonal_dtype,) if type(self) is MuonOptimizer else None
 

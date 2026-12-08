@@ -27,7 +27,7 @@ class SetupOnlyStore(ParameterStore):
 
     last = None
 
-    def __init__(self, device="cpu", rank=0, max_pinned_bytes=1024):
+    def __init__(self, device="cpu", rank=0, max_pinned_bytes=1024, *, optimizer_compile_options=None):
         type(self).last = self
         self.weights = SimpleNamespace(device=SimpleNamespace(type=device), rank=rank)
         self._host_arenas, self._gradient_arenas, self.arenas = {}, {}, {}

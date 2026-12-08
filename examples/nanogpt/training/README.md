@@ -89,6 +89,31 @@ example keeps evaluation eager. Compiled artifacts are process-local, are not
 checkpoint state, and are rebuilt after resume. Repeat the compile settings when
 resuming a run. No automatic block merging or inference compilation is enabled.
 
+## Optional optimizer compilation
+
+`--compile-optimizer` selects `torch.compile` for optimizer mathematics and is
+independent of `--compile-blocks`. Both default to disabled;
+`--no-compile-optimizer` overrides an enabled JSON setting. The implementation
+groups compatible calculations within each existing bucket or optimizer task.
+It preserves independent Muon matrix units, parameter ownership and per-block
+offload; it does not merge buckets or wait for unrelated blocks to become ready.
+Scheduling, transfers, candidate commit and weight publication remain outside
+the compiled computation. See the [optimizer contract](../../../docs/optimizers.md).
+
+```sh
+TORCH_LOGS=graph_breaks,recompiles python -m examples.nanogpt.training.train \
+  --device cuda --dtype bfloat16 --optimizer muon --compile-optimizer \
+  --out-dir runs/nanogpt-compiled-optimizer
+```
+
+The default `--optimizer-compile-backend inductor` uses full-graph capture and
+requires an existing working compiler toolchain. `aot_eager` is useful for
+correctness checks. Compilation is lazy, and learning rates and update counters
+remain current on subsequent calls. Measure warmed steps on the target device;
+compilation does not promise one fused kernel or a particular speedup. Compiled
+artifacts are process-local and are not checkpoint state. Repeat the compile
+settings on resume; saved parameter and optimizer-state names stay unchanged.
+
 ## CPU smoke run
 
 ```sh

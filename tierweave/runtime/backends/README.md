@@ -9,7 +9,7 @@ ownership and completion, then follow the relevant entry below.
 | [torch.py](torch.py) | `TorchBackend`, CPU workers, CUDA lane streams/events, tracked Work, fused finalization and completion cleanup |
 | [device.py](device.py) | `get_device_capabilities`, `prepare_device_operations` and `device_operations_for`: CPU/CUDA metadata, staging, copies and external-event callbacks |
 | [rng.py](rng.py) | `prepare_rng`, selected CUDA RNG device normalization and scratch-generator state validation |
-| [module.py](module.py) | Prepared Torch parameter/buffer injection; adapters own precision, model state and mode policies |
+| [module.py](module.py) | Prepared Torch calculation compilation and parameter/buffer injection; callers own admission, state and mode policies |
 
 Use `TorchBackend` with an explicit CPU or CUDA device in an existing PyTorch
 environment. The standard-library `ThreadBackend` lives in
@@ -55,7 +55,12 @@ when recomputation needs capture/replay; checkpointing owns its RNG schema and
 restore ordering. The helpers operate on CPU and explicitly selected CUDA
 streams and validate native state formats without changing live generators.
 
-`ParameterInjection.compile` prepares an optional Torch calculation callable;
+`compile_callable` prepares an isolated Torch calculation region, with copied
+options validated by `prepare_compile_options`. Callers select the region and
+own its input/output lifetimes. Training optimizer phases reuse this mechanism
+without moving optimizer policy or mathematics into runtime.
+
+`ParameterInjection.compile` uses it for an optional model calculation callable;
 parameter installation and exception-safe restoration remain outside it. Callers
 own schema/hook admission and state policy. The default Inductor path keeps
 weights dynamic and ordinary RNG operations, and disables CUDA graphs because

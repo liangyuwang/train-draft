@@ -21,6 +21,19 @@ store, entry mapping and lock. Preserve the version and lease checks when
 changing a lifecycle operation. Optimizer formulas live in `optimizers`; task
 ordering lives in `compilation`; runtime owns physical memory and transfers.
 
+`ParameterStore(..., optimizer_compile_options=None)` and `from_plan` keep eager
+optimizer math by default. An explicit mapping opts into grouped phase compilation
+within an already-ready bucket segment or complete optimizer task. State owns
+the prepared-call cache (one entry per declared execution boundary/mode), keyed by
+algorithm implementation, phase plan and static configuration. Changed structure
+replaces the prepared call; close clears it. Calls receive current gradients,
+state, scalar controls and update counts, and write only tentative outputs.
+The fixed store layout bounds its size; changing a specialization replaces that
+entry instead of accumulating versions. The cache retains metadata and callables,
+never invocation tensors or leases.
+Offload, acceptance, reader/version checks and commits remain unchanged. See the
+[optimizer compilation contract](../../../docs/optimizers.md#optional-optimizer-computation-compilation).
+
 `BucketLayout.device_publication` selects resident device-master publication for
 device-gradient buckets, independently of optimizer-state placement. Both update
 paths feed the fixed resident arena without a per-step CPU weight mirror. CPU

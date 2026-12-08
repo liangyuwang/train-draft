@@ -11,6 +11,7 @@ Start at [base.py](base.py) when implementing an optimizer.
 | [base.py](base.py) | Common optimizer lifecycle and execution interface |
 | [config.py](config.py) | Validated algorithm configuration |
 | [runtime.py](runtime.py) | Static hyperparameter bindings, per-step resolution and admission against prepared math contracts |
+| [compiled.py](compiled.py) | Optional grouped phase calculation with dynamic scalar inputs; no state or scheduling ownership |
 | [registry.py](registry.py) | Algorithm registration and lookup |
 | [catalog.py](catalog.py) | Built-in algorithm declarations |
 | [adamw.py](adamw.py), [muon.py](muon.py) | Algorithm-specific phase math |
@@ -63,3 +64,18 @@ transfer-view reuse; algorithms only own their mathematical schema and formulas.
 Follow the [hot-path development rules](../../../docs/development/README.md),
 and test both repeated plan construction and schema mutation before extending
 the cache contract.
+
+`compile_dynamic_fields(config)` explicitly admits an algorithm's pure phases
+to grouped compilation. Built-in AdamW and Muon opt in; custom subclasses must
+provide their own declaration. Custom prepare/finish/update wrappers are not
+silently replaced by phase execution. The state owner selects an already-legal
+same-device group and bounds its prepared calculation cache. Each group keeps
+individual parameter shapes, state schemas and Muon matrix boundaries. Floating
+controls and update counts are fresh scalar tensor inputs; branch/loop settings
+select another specialization. Compilation preserves prepare/finish offload
+boundaries and does not own master writes, version commits or publication.
+Optional destinations are caller-owned candidate buffers; alias validation
+prevents overwriting inputs or overlapping candidate outputs. The prepared call
+retains only the latest address intervals to reuse that proof, never their
+tensors or allocations. Candidate writes may compile together with the phase
+math; acceptance and authoritative state changes remain outside the region.

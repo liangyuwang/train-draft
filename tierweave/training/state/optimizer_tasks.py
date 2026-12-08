@@ -182,9 +182,8 @@ class _OptimizerTasks:
             inputs = {name: value.to(device=self.device, non_blocking=True)
                       for name, value in state.states.items()}
             gradient = _task_math_gradient(full_gradient, task)
-            direction, new_states = algorithm.update_direction(
-                algorithm.scale_gradient(gradient, coefficient), inputs,
-                config, state.optimizer_step + 1)
+            (direction, new_states), = self._optimizer_math(("task", task_id),
+                ((gradient, inputs, config, state.optimizer_step + 1),), coefficient=coefficient)
             direction = _task_raw_direction(direction, task)
             # Phase implementations are pure; cloning also separates an
             # unchanged state returned by identity from persistent storage.
