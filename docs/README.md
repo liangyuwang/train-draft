@@ -39,6 +39,7 @@ READMEs locate code; feature documents explain its contracts; the
 | Periodic algorithm controls and explicit no-update steps | [Step-dependent behavior](step_behavior.md) |
 | Recompute, retain and saved-state budgets | [Activation policy](activation_policy.md) |
 | Gradient, master and optimizer-state placement | [CPU offload](cpu_offload.md) |
+| Proposed SSD tier, cold-state priorities and checkpoint boundary | [SSD offload design](ssd_offload.md) (not implemented) |
 | Whole-parameter buckets and arena allocation | [Bucket layout](bucket_layout.md) |
 | Configurable ZeRO-1 ownership groups | [Optimizer sharding](optimizer_sharding.md) |
 | Optimizer algorithms and extension contracts | [Optimizers](optimizers.md) |

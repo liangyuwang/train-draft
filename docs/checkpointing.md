@@ -19,6 +19,11 @@ backend uses public DCP APIs from the existing PyTorch 2.5+ dependency; it does
 not require FSDP or DTensor in the training execution path. See the
 [official DCP tutorial](https://docs.pytorch.org/tutorials/recipes/distributed_checkpoint_recipe.html).
 
+The proposed [SSD offload tier](ssd_offload.md#temporary-offload-and-checkpointing)
+extends a live working set; temporary files and I/O completion do not establish
+a recoverable checkpoint. Coordinated capture, validation and publication remain
+checkpoint responsibilities. SSD offload is not implemented.
+
 ## CUDA migration boundary
 
 **Migration status: checkpointing is CUDA-coupled.** Its public RNG selection,

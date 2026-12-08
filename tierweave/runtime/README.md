@@ -161,6 +161,7 @@ CUDA-dependent checkpoint interface/schema that remain migration boundaries.
 | Bind shared-memory domains and physical resource limits | [Resource topology](../../docs/resource_topology.md) |
 | Bind physical parameter views and packed transfer layouts | [Parameter layouts](../../docs/parameter_layouts.md) |
 | Understand training placement and bounded CPU/device transfers | [Component offload](../../docs/cpu_offload.md) and [bucket layout](../../docs/bucket_layout.md) |
+| Review future SSD storage and completion boundaries | [SSD offload design](../../docs/ssd_offload.md) (not implemented) |
 | Inspect host work, transfers and observed scheduling waits | [Runtime profiling](../../docs/runtime_profiling.md) |
 
 The distributed setup guide specifies device selection, NCCL preparation before

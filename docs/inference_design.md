@@ -821,6 +821,13 @@ scheduler and block policies. Mature batching, overlap, distributed execution
 and hardware tuning are separate performance work; shared TierWeave mechanisms
 do not by themselves establish throughput parity or an advantage.
 
+The proposed [SSD offload design](ssd_offload.md) refines the offload/reload part
+of this roadmap: establish CPU cache eviction and restoration first, then use
+SSD for cold retained sessions such as long tool waits. Inference retains cache
+policy and model-version checks; runtime provides generic transfer completion.
+Logical cache identities continue to support cross-layer sharing. Neither CPU
+KV offload nor SSD offload is implemented by this design agreement.
+
 ## Current limits and future coordination
 
 The fixed engine version, fixed-capacity KV allocation, one prepared adapter per

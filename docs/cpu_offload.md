@@ -58,6 +58,11 @@ CPU masters, streamed weights and the shared CPU-gradient publication protocol
 keep their required host transfers. Mode strings such as `"none"` and `"both"`
 are not accepted.
 
+The [SSD offload design](ssd_offload.md) records a future capacity tier with
+per-block component placement and bounded host staging. SSD offload is not
+implemented; the existing CPU/device selections and allocated CPU backing remain
+unchanged. Temporary offload is separate from recovery checkpointing.
+
 Omitted block settings inherit the supplied default `BlockConfig`, then existing
 parameter metadata. To apply CPU master/state placement as the default, supply
 `default=BlockConfig(offload=OffloadPolicy())` to `apply_block_config`.
