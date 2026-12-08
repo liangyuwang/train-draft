@@ -85,6 +85,7 @@ def lower_optimizer_tasks(
     begin_id: str, reductions: Mapping[str, str], acceptance_id: str | None,
     reader_releases: Mapping[str, Sequence[str]], commit_dependencies: Sequence[str],
     optimizer_dependencies: Sequence[str], version: Callable[[TaskContext], int],
+    device_publication_keys: frozenset[str],
 ) -> tuple[dict[str, str], tuple[str, ...], tuple[CommunicationCall, ...]]:
     """Return local shard commit prerequisites, retirement tasks and manifest.
 
@@ -265,10 +266,13 @@ def lower_optimizer_tasks(
         device_applied = add(f"{prefix}/device_apply", Lane.AUX_COMPUTE, apply_device,
                              (copied, *readers, *commit_dependencies))
 
-        def mirror_masters(ctx, keys=device_keys):
+        mirror_keys = tuple(key for key in device_keys if key not in device_publication_keys)
+
+        def mirror_masters(ctx, keys=mirror_keys):
             return {key: store.copy_task_shard_master(key, version(ctx) + 1, ctx) for key in keys}
 
-        mirrored = add(f"{prefix}/master_copy", Lane.D2H, mirror_masters, (device_applied,))
+        mirrored = (add(f"{prefix}/master_copy", Lane.D2H, mirror_masters, (device_applied,))
+                    if mirror_keys else None)
 
         def apply_cpu(ctx, source=copied, mirror_source=mirrored, keys=cpu_keys,
                       device_keys=device_keys, states=cpu_states):
@@ -276,16 +280,16 @@ def lower_optimizer_tasks(
             for key in keys:
                 store.apply_task_shard(key, inputs.directions[key], version(ctx), ctx)
                 store.prepare_task_shard_publication(key, version(ctx) + 1, None)
-            mirrors = ctx.get(mirror_source)
+            mirrors = ctx.get(mirror_source) if mirror_source is not None else {}
             for key in device_keys:
-                store.prepare_task_shard_publication(key, version(ctx) + 1, mirrors[key])
+                store.prepare_task_shard_publication(key, version(ctx) + 1, mirrors.get(key))
             for task_id in states:
                 store.commit_task(inputs.candidates[task_id])
             if inputs.host_directions is not None:
                 inputs.host_directions.release()
                 inputs.host_directions = None
 
-        retired = add(f"{prefix}/retire", Lane.CPU, apply_cpu, (copied, mirrored), priority=20)
+        retired = add(f"{prefix}/retire", Lane.CPU, apply_cpu, (copied, mirrored or device_applied), priority=20)
         completed[index] = retired
         applied.update((route.key, retired) for route in incoming)
     return applied, tuple(completed.values()), tuple(calls)

@@ -473,6 +473,8 @@ class UpdateGraphBuilder:
                 begin_id=begin_id, reductions=reductions, acceptance_id=acceptance_id,
                 reader_releases=releases, commit_dependencies=commit_dependencies,
                 optimizer_dependencies=optimizer_dependencies, version=self._version,
+                device_publication_keys=frozenset(key for bucket in self.buckets
+                                                 if bucket.device_publication for key in bucket.keys),
             )
             cleanup.extend(task_cleanup)
             manifest.extend(task_calls)
@@ -530,8 +532,10 @@ class UpdateGraphBuilder:
                     committed = add(f"optimizer/{key}/component_device_commit", Lane.AUX_COMPUTE,
                         lambda ctx, src=computed: self.store.commit_component_device(ctx.get(src), ctx),
                         (computed, *bucket_releases, *commit_dependencies))
-                    copied = add(f"optimizer/{key}/component_copy", Lane.D2H,
-                        lambda ctx, src=committed: self.store.copy_component_update(ctx.get(src), ctx), (committed,))
+                    copied = committed
+                    if not bucket.device_publication or bucket.optimizer_state_residency == "cpu":
+                        copied = add(f"optimizer/{key}/component_copy", Lane.D2H,
+                            lambda ctx, src=committed: self.store.copy_component_update(ctx.get(src), ctx), (committed,))
                     applied = add(f"optimizer/{key}/component_apply", Lane.CPU,
                         lambda ctx, src=copied: self.store.apply_component_update(ctx.get(src), ctx=ctx), (copied,))
                     update_deps = (applied,)
@@ -649,22 +653,31 @@ class UpdateGraphBuilder:
                 commits.append(committed)
                 continue
 
-            staged_pub = add(f"publish/{key}/stage", Lane.CPU,
-                             lambda ctx, key=key: self.store.publication_stage_bucket(key, self._version(ctx) + 1),
-                             publication_deps)
-            loaded_pub = add(f"publish/{key}/load", Lane.H2D,
-                             lambda ctx, source=staged_pub: self.store.load_publication_bucket(ctx.get(source), ctx),
-                             (staged_pub,))
-            pub_release = add(f"publish/{key}/input_release", Lane.CPU,
-                              lambda ctx, source=staged_pub: ctx.get(source).release(),
-                              (staged_pub, loaded_pub), priority=20)
-            cleanup.append(pub_release)
+            if bucket.device_publication:
+                loaded_pub = add(f"publish/{key}/device", Lane.AUX_COMPUTE,
+                    lambda ctx, key=key: self.store.prepare_device_bucket_publication(key, self._version(ctx) + 1, ctx),
+                    publication_deps)
+                publication_ready = (loaded_pub,)
+            else:
+                staged_pub = add(f"publish/{key}/stage", Lane.CPU,
+                                 lambda ctx, key=key: self.store.publication_stage_bucket(key, self._version(ctx) + 1),
+                                 publication_deps)
+                loaded_pub = add(f"publish/{key}/load", Lane.H2D,
+                                 lambda ctx, source=staged_pub: self.store.load_publication_bucket(ctx.get(source), ctx),
+                                 (staged_pub,))
+                pub_release = add(f"publish/{key}/input_release", Lane.CPU,
+                                  lambda ctx, source=staged_pub: ctx.get(source).release(),
+                                  (staged_pub, loaded_pub), priority=20)
+                cleanup.append(pub_release)
+                publication_ready = (loaded_pub, pub_release)
 
             if key in self.local_publications:
                 committed = add(f"publish/{key}/commit", Lane.CPU,
-                                lambda ctx, key=key, source=loaded_pub: self.store.commit_local_bucket_publication(
-                                    key, self._version(ctx) + 1, ctx.get(source)),
-                                (loaded_pub, pub_release))
+                                lambda ctx, key=key, source=loaded_pub, direct=bucket.device_publication:
+                                    (self.store.commit_device_bucket_publication if direct
+                                     else self.store.commit_local_bucket_publication)(
+                                        key, self._version(ctx) + 1, ctx.get(source)),
+                                publication_ready)
                 publications[key] = committed
                 commits.append(committed)
                 continue
@@ -695,6 +708,11 @@ class UpdateGraphBuilder:
             if self.communicator is not None:
                 manifest.append(CommunicationCall(order, group, "broadcast",
                     (bucket.numel,), bucket.dtype, root=owner, communication_queue=group))
+            if bucket.device_publication:
+                commits.append(add(f"publish/{key}/commit", Lane.CPU,
+                    lambda ctx, key=key, source=published: self.store.commit_device_bucket_publication(
+                        key, self._version(ctx) + 1, ctx.get(source)), (published,)))
+                continue
             if owner == self.store.rank:
                 commits.append(add(f"publish/{key}/commit", Lane.CPU,
                     lambda ctx, key=key, source=published: self.store.commit_owner_bucket_publication(

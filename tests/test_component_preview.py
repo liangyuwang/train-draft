@@ -67,7 +67,7 @@ class ComponentPreviewTests(unittest.TestCase):
         self.assertEqual(owner["device_owner_master_bytes"], 16)
         self.assertEqual(owner["device_owner_optimizer_state_bytes"], 32)
         self.assertEqual(owner["known_persistent_compute_bytes"], 72)
-        self.assertEqual(owner["temporary_device_transfer_slot_capacity_bytes"], 112)
+        self.assertEqual(owner["temporary_device_transfer_slot_capacity_bytes"], 96)
         self.assertEqual(owner["transfer_slots"]["device"]["component_out"]["allocation"],
                          "lease_scoped")
 

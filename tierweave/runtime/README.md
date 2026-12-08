@@ -68,6 +68,16 @@ at one version. Registration and restore validate physical tensor geometry;
 restore remains a drained boundary requiring prepared consumers to be rebuilt.
 Typed staging pools account for the actual bytes of each slot.
 
+Resident publication can copy a device source into the existing compute-weight
+allocation or expose that allocation as a communication receive target. Its
+pending version blocks readers until the caller commits after actual completion.
+The published version and resident version then advance together; the CPU mirror
+may remain older. Streamed weights continue to require current CPU backing.
+`materialize_backing()` refreshes stale mirrors synchronously at an explicitly
+drained host-read boundary. Ordinary weight acquisition never refreshes a CPU
+mirror implicitly. Training owns update sources, communication and snapshot
+timing; runtime owns these physical copies and their version checks.
+
 Task actions execute on their declared lane. CUDA actions register asynchronous
 work with `TaskContext.track_work` and retain transfer inputs through completion;
 CPU consumers wait for actual completion. Leases and resource reservations retire

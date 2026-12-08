@@ -1,5 +1,52 @@
 # Validation boundaries
 
+## Resident weight publication without per-step host mirrors (2026-12-07)
+
+The final complete suite ran **2,026 tests with 31 skips and no failures** in
+103.811 seconds on Python 3.11.10/PyTorch 2.5.1, macOS ARM64 CPU. Existing
+training, checkpoint/resharding, inference and distributed serving regressions
+passed. Local Gloo/OpenMP tests required execution outside the restricted IPC
+sandbox; no dependencies were installed.
+
+Publication now follows each bucket's resolved block placement. Resident
+device-master/device-gradient buckets update their fixed compute-weight storage
+on device and use their existing replica broadcast when required. Local/DDP
+publication skips that broadcast. Ordinary component updates and managed
+optimizer task shards both avoid weight D2H mirrors, host publication staging
+and publication H2D on this route. CPU optimizer-state transfers remain separate;
+CPU-master, streamed-weight and shared CPU-gradient publication paths retain
+their required host operations. Slot planning excludes the removed transfers
+while retaining the persistent CPU backing allocation.
+
+[Runtime tests](../tests/test_weight_publication.py) cover repeated publication,
+owner/replica targets, fixed storage, FP8 raw-byte fidelity, valid stale CPU
+mirrors, reader/pending guards, invalid physical targets and invalid mirror
+versions. Copy failures keep versions uncommitted and sources retained. Explicit
+drained materialization refreshes only stale requested mirrors and does not
+advance their version on failure. Compute-weight acquisition never performs a
+host refresh.
+
+[Mixed-placement tests](../tests/test_device_publication.py) compare two AdamW
+steps across retain/recompute, shared parameter uses and four component
+placements, then exercise a no-update epoch, checkpoint materialization and
+exact next-step resume. Component state tests cover FP16/BF16 conversion and
+whole-bucket validation before mutation. Real four-rank Gloo tests cover
+device-resident sharded Muon and DDP AdamW along with existing mixed placements;
+all replicas save consistent CPU snapshots. DDP/ZeRO graph previews retain
+communication certification, completion fences and placement-specific capacity
+accounting. Existing checkpoint fixture epochs now initialize resident versions
+consistently, and manual update tests select the matching publication route.
+
+Static validation checked 464 Python files and 214 project modules with zero
+errors; 157 local links in the changed documentation and `git diff --check`
+passed.
+
+No block merging, checkpoint-format change or compatibility publication path
+was added. A native mixed-placement NVIDIA GPU test is included but skipped on
+this host. CPU/Gloo correctness and removed graph transfers do not establish
+NVIDIA GPU latency, throughput or communication overlap; those remain to be
+measured on the deployment configuration.
+
 ## Backward task granularity (2026-12-07)
 
 The final complete suite ran **2,013 tests with 30 skips and no failures** in

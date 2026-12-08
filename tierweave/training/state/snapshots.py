@@ -95,7 +95,8 @@ class _StateSnapshots:
             self._require_optimizer_tasks_drained()
             if any(
                 entry.weight.pending_version is not None
-                or entry.weight.backing_version != entry.version
+                or (entry.gpu_version if entry.spec.residency is Residency.RESIDENT
+                    else entry.weight.backing_version) != entry.version
                 or (entry.master is not None and entry.master_version != entry.version)
                 for entry in self.entries.values()
             ):
@@ -110,6 +111,9 @@ class _StateSnapshots:
                         if (entry.version != state.version or
                                 (shard.owner_rank == self.rank and entry.optimizer_step != state.optimizer_step)):
                             raise RuntimeError("Checkpoint optimizer task state has an unpublished training version")
+            # Host mirrors are materialized only at this explicit drained
+            # snapshot boundary, never as a side effect of a weight read.
+            self.weights.materialize_backing()
             return {
                 "format_version": 3 if self.optimizer_plan is not None else (2 if ownership else 1),
                 **({"optimizer_ownership": ownership} if ownership else {}),

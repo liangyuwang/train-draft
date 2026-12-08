@@ -136,10 +136,14 @@ class NoUpdateStateTests(unittest.TestCase):
                     else:
                         self.assert_snapshot(entry, before)
                     torch.testing.assert_close(entry.master, reference)
-                    torch.testing.assert_close(entry.backing, reference)
                     self.assertEqual(entry.optimizer_step, (1, 1, 2)[version])
-                    self.assertEqual((entry.version, entry.master_version, entry.weight.backing_version),
-                                     (version + 1,) * 3)
+                    self.assertEqual((entry.version, entry.master_version), (version + 1,) * 2)
+                    if store.buckets[store.bucket_order[0]].device_publication:
+                        torch.testing.assert_close(entry.backing, self.initial)
+                        self.assertEqual(entry.weight.backing_version, 0)
+                    else:
+                        torch.testing.assert_close(entry.backing, reference)
+                        self.assertEqual(entry.weight.backing_version, version + 1)
                     self.assertIsNone(entry.weight.pending_version)
                     if residency is Residency.RESIDENT:
                         self.assertEqual(entry.gpu_version, version + 1)
@@ -149,6 +153,9 @@ class NoUpdateStateTests(unittest.TestCase):
                     store.weights.require_drained()
                 for name, native_name in (('first_moment', 'exp_avg'), ('second_moment', 'exp_avg_sq')):
                     torch.testing.assert_close(entry.optimizer_state[name], optimizer.state[reference][native_name])
+                snapshot = store.state_dict()
+                torch.testing.assert_close(snapshot['parameters']['weight']['backing'], reference)
+                self.assertEqual(entry.weight.backing_version, 3)
 
     def test_shared_cpu_gradient_epoch_advances_after_no_update(self):
         torch = self.torch

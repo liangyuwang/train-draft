@@ -54,7 +54,11 @@ class ComponentUpdateGraphTests(unittest.TestCase):
                         self.assertIn("version_fence", dependencies)
                         self.assertIn(result.reduction_ids[key], dependencies)
                         self.assertEqual(graph.tasks[prefix + "device_commit"].lane, Lane.AUX_COMPUTE)
-                        self.assertIn(prefix + "copy", ancestors(graph, prefix + "apply"))
+                        if master == state == gradient == "device":
+                            self.assertNotIn(prefix + "copy", graph.tasks)
+                            self.assertIn(prefix + "device_commit", ancestors(graph, prefix + "apply"))
+                        else:
+                            self.assertIn(prefix + "copy", ancestors(graph, prefix + "apply"))
                         self.assertIn(prefix + "apply", ancestors(graph, result.publication_ids[key]))
                         self.assertNotIn(f"step0/optimizer/{key}/cpu_prepare", graph.tasks)
                     self.assertIn(result.commits[0],

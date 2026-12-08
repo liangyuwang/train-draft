@@ -78,7 +78,11 @@ class OptimizerTaskStateTests(unittest.TestCase):
             mirror = store.copy_task_shard_master(shard.key, version + 1, ctx)
             store.prepare_task_shard_publication(shard.key, version + 1, mirror)
             bucket = store.layout_plan.bucket_for_parameter(shard.key)
-            if bucket.residency == "streamed":
+            if bucket.device_publication:
+                self.assertIsNone(mirror)
+                tensor = store.prepare_device_bucket_publication(bucket.id, version + 1, ctx)
+                store.commit_device_bucket_publication(bucket.id, version + 1, tensor)
+            elif bucket.residency == "streamed":
                 store.commit_local_bucket_publication(bucket.id, version + 1)
             else:
                 staging = store.publication_stage_bucket(bucket.id, version + 1)

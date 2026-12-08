@@ -373,8 +373,11 @@ rank, pinned pool and lock delegate to the same runtime store, so weight and
 optimizer staging share one bounded pool and coordinated state protection.
 
 Training computes and applies updates, then calls the runtime publication path.
-The weight store tracks backing and pending versions and blocks readers until
-publication commits on both sources and receiving replicas. Training checkpoint
+The weight store tracks published, device, backing and pending versions and
+blocks readers until publication commits on sources and receiving replicas.
+Resident publication may leave CPU backing stale; explicit drained host reads
+materialize it through runtime, and training snapshots select that boundary.
+Training checkpoint
 metadata and optimizer restore remain in `training.state`; drained weight
 restore belongs to `runtime.weights`.
 

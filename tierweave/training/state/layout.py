@@ -337,6 +337,16 @@ class BucketLayout(_OptimizerOwnershipView):
         return self.id if group is None else f"{self.id}/optimizer/{group.name}"
 
     @property
+    def device_publication(self) -> bool:
+        """Publish resident device masters without a per-step host mirror.
+
+        CPU-gradient buckets retain their shared-host publication protocol.
+        Optimizer state placement does not select the compute-weight route.
+        """
+        return (self.residency == "resident" and self.master_weight_residency == "device"
+                and self.gradient_residency == "device")
+
+    @property
     def shape(self) -> tuple[int, ...]:
         return (self.numel,)
 

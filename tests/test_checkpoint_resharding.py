@@ -61,6 +61,9 @@ class CheckpointReshardingTests(unittest.TestCase):
         with torch.no_grad():
             for entry in provider.store.entries.values():
                 entry.weight.version = entry.weight.backing_version = entry.master_version = 7
+                if entry.gpu_weight is not None:
+                    entry.gpu_weight.copy_(entry.backing)
+                    entry.weight.gpu_version = 7
                 if entry.master is not None:
                     entry.optimizer_step = 5
                     entry.master.add_(.25)

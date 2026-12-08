@@ -21,6 +21,14 @@ store, entry mapping and lock. Preserve the version and lease checks when
 changing a lifecycle operation. Optimizer formulas live in `optimizers`; task
 ordering lives in `compilation`; runtime owns physical memory and transfers.
 
+`BucketLayout.device_publication` selects resident device-master publication for
+device-gradient buckets, independently of optimizer-state placement. Both update
+paths feed the fixed resident arena without a per-step CPU weight mirror. CPU
+masters, streamed weights and shared CPU-gradient publication retain their host
+routes. Snapshots explicitly materialize stale resident CPU mirrors through the
+weight store after validating a drained committed state. See
+[component placement](../../../docs/cpu_offload.md).
+
 State does not depend on the engine or a checkpoint persistence subsystem.
 `state_dict()` and `load_state_dict()` require drained execution and matching
 ownership topology. Public `ParameterStore` and `ParameterSpec` imports remain

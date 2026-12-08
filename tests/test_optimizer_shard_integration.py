@@ -198,14 +198,14 @@ class OptimizerShardIntegrationTests(unittest.TestCase):
     def test_every_optimizer_owner_reserves_its_actual_temporary_transfer_payloads(self):
         # Each owner updates one 16-element matrix with one FP32 momentum field.
         # Capacities below describe its incoming payload and candidate output,
-        # including a compute-weight mirror for device-resident masters.
+        # including a compute-weight mirror only for host publication routes.
         cases = (
             # CPU gradient, master, state, slot family, input, host output, device output.
             (False, "cpu", "cpu", "optimizer", 16, 32, 32),
             (True, "cpu", "cpu", "optimizer_transform", 16, 16, 16),
-            (False, "device", "cpu", "component", 16, 32, 48),
+            (False, "device", "cpu", "component", 16, 16, 32),
             (False, "cpu", "device", "component", 0, 16, 32),
-            (False, "device", "device", "component", 0, 16, 48),
+            (False, "device", "device", "component", 0, 0, 32),
             (True, "device", "cpu", "component", 32, 32, 48),
             (True, "cpu", "device", "component", 16, 16, 32),
             (True, "device", "device", "component", 16, 16, 48),

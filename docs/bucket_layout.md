@@ -213,14 +213,24 @@ owner/version and finite-gradient acceptance rules as the device-gradient path.
 If either component is device-resident, only CPU inputs are staged for device
 optimizer computation; results are committed to the declared destinations.
 
-The owner refreshes planned compute backing, then publishes one flat
-bucket. For device gradients, resident publication targets the fixed resident arena. Streamed
-publication uses a reusable device slot. Nonowners copy the received bucket
-back to their CPU backing; the owner already has current backing and skips D2H.
+Publication follows each bucket's resolved component placement. Device masters
+with resident weights and device gradients copy/cast directly into the fixed
+resident arena and broadcast that flat bucket when its optimizer subgroup has
+multiple ranks. Local/DDP publication needs no broadcast. Neither route refreshes
+CPU backing each step. The completed device/communication work is followed by a
+CPU version commit; reader retirement and finite acceptance still precede writes.
+This applies to both component updates and managed optimizer task shards.
+
+CPU-master publication refreshes planned compute backing first. Resident weights
+then load into the fixed resident arena; streamed publication uses a reusable
+device slot. Nonowners copy received buckets back to CPU backing, while owners
+skip this additional D2H because their backing is already current.
 A singleton streamed bucket commits backing directly, with no publication
 staging, H2D, broadcast or D2H. A singleton resident bucket keeps the H2D needed
-to refresh resident weights. Device-master owners currently stage a compute-dtype
-CPU mirror before publication, so GPU authority does not imply zero CPU copies.
+to refresh resident weights when the master is on CPU. Direct device publication
+reserves no host weight-publication or device-master mirror slots. CPU optimizer
+state transfers remain budgeted independently. Persistent CPU backing allocation
+remains in the plan and is refreshed explicitly for snapshots when stale.
 Global finite/norm and PP version fences remain.
 
 For CPU-gradient buckets, publication transfers compute-precision weights between

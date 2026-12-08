@@ -28,20 +28,23 @@ DEFAULT_MAX_PINNED_BYTES = 1 << 30
 _CONVERTIBLE_DTYPES = frozenset({"float16", "bfloat16", "float32"})
 
 
-def _validate_cpu_source(value: Any, spec: WeightSpec, shape: Any = None, *, exact: bool = False) -> None:
+def _validate_source(value: Any, spec: WeightSpec, shape: Any = None, *,
+                     device: Any = None, exact: bool = False) -> None:
     """Validate physical storage without interpreting encoded bytes or scales."""
     import torch
 
     if (not isinstance(value, torch.Tensor) or value.is_nested or value.layout != torch.strided
-            or value.is_quantized or value.device.type != "cpu" or value.numel() == 0):
-        raise ValueError("Weight sources must be nonempty dense strided CPU tensors")
+            or value.is_quantized or value.numel() == 0
+            or (value.device.type != "cpu" if device is None else value.device != device)):
+        location = "CPU" if device is None else str(device)
+        raise ValueError(f"Weight sources must be nonempty dense strided {location} tensors")
     if shape is not None and tuple(value.shape) != tuple(shape):
         raise ValueError("Weight source shape differs from the registered physical tensor")
     if exact or spec.dtype not in _CONVERTIBLE_DTYPES:
         if str(value.dtype).removeprefix("torch.") != spec.dtype:
             raise ValueError("Weight sources must match the registered dtype; raw storage is never quantized")
     elif not value.is_floating_point():
-        raise ValueError("Floating compute weights require a floating CPU source")
+        raise ValueError("Floating compute weights require a floating source")
 
 
 class Residency(str, Enum):
@@ -206,14 +209,15 @@ class HostPublication:
 
 
 class WeightStore:
-    """One rank's CPU backing and optional resident device weight copies.
+    """One rank's compute-weight storage and versioned physical copies.
 
     Registration allocates declared physical storage. FP16/BF16/FP32 targets
     permit floating conversion; raw FP8 and byte targets require exact source
-    dtypes and are copied without quantization. Publication is explicit:
-    the source prepares the next backing version, replicas receive it, and each
-    rank commits after D2H completion and old-reader retirement. A pending
-    publication blocks new readers on sources and receiving replicas alike.
+    dtypes and are copied without quantization. Publication is explicit: the
+    source prepares the next CPU or resident version, replicas receive it, and
+    each rank commits after actual completion and old-reader retirement. A
+    pending publication blocks new readers on sources and receiving replicas.
+    Resident weights may have an older CPU mirror until explicit materialization.
     """
 
     def __init__(self, device: Any = "cuda", rank: int = 0, max_pinned_bytes: int = DEFAULT_MAX_PINNED_BYTES) -> None:
@@ -285,7 +289,7 @@ class WeightStore:
                 raise TypeError("spec must be a WeightSpec")
             if spec.key in self.entries:
                 raise ValueError(f"Duplicate weight identity: {spec.key}")
-            _validate_cpu_source(initial, spec)
+            _validate_source(initial, spec)
             backing = initial.detach().to(dtype=getattr(torch, spec.dtype)).clone(memory_format=torch.contiguous_format)
             entry = WeightEntry(
                 spec, backing,
@@ -298,7 +302,8 @@ class WeightStore:
         """Require an idle, published weight version before starting new work."""
         with self.lock:
             for entry in self.entries.values():
-                if (entry.version != version or entry.backing_version != version
+                source_version = entry.gpu_version if entry.spec.residency is Residency.RESIDENT else entry.backing_version
+                if (entry.version != version or source_version != version or not 0 <= entry.backing_version <= version
                         or entry.active_leases or entry.pending_version is not None):
                     raise RuntimeError("Weights have stale versions, active readers or a pending publication")
 
@@ -308,6 +313,34 @@ class WeightStore:
             if (self.pool.active_leases or (self.device_pool is not None and self.device_pool.active_leases)
                     or any(entry.active_leases for entry in self.entries.values())):
                 raise RuntimeError("Weight operation requires a drained runtime and no staging leases")
+
+    def materialize_backing(self, keys: Iterable[str] | None = None) -> None:
+        """Refresh stale CPU mirrors at an explicitly drained host-read boundary.
+
+        This synchronous operation is for snapshots or other requested CPU
+        consumers, never an implicit part of acquiring a compute-weight view.
+        The caller must have completed execution before entering this boundary.
+        """
+        import torch
+
+        if isinstance(keys, (str, bytes)):
+            raise ValueError("Weight keys must be a sequence of identities")
+        with self.lock, torch.no_grad():
+            self.require_drained()
+            if any(entry.pending_version is not None for entry in self.entries.values()):
+                raise RuntimeError("Cannot materialize backing while a publication is pending")
+            entries = tuple(self.entries[key] for key in (self.entries if keys is None else dict.fromkeys(keys)))
+            for entry in entries:
+                source_version = entry.gpu_version if entry.spec.residency is Residency.RESIDENT else entry.backing_version
+                if (entry.pending_version is not None or source_version != entry.version
+                        or not 0 <= entry.backing_version <= entry.version):
+                    raise RuntimeError("Cannot materialize backing for an uncommitted weight version")
+            for entry in entries:
+                if entry.backing_version != entry.version:
+                    # Completion is synchronous; a failed copy must never
+                    # certify the host mirror as current.
+                    entry.backing.copy_(entry.gpu_weight)
+                    entry.backing_version = entry.version
 
     def stage_weights(self, keys: Iterable[str], version: int) -> WeightStaging:
         """CPU task: copy streamed weights into bounded pinned staging."""
@@ -323,8 +356,9 @@ class WeightStore:
         with profile_lock(self.lock, "weights.store"):
             for key in keys:
                 entry = self.entries[key]
-                if entry.version != version or entry.backing_version != version:
-                    raise RuntimeError(f"Stale backing version for {key}: expected {version}")
+                source_version = entry.gpu_version if entry.spec.residency is Residency.RESIDENT else entry.backing_version
+                if entry.version != version or source_version != version or not 0 <= entry.backing_version <= version:
+                    raise RuntimeError(f"Stale weight version for {key}: expected {version}")
                 if entry.pending_version is not None:
                     raise RuntimeError(f"Cannot read {key} while a new publication is pending")
             templates = {
@@ -350,7 +384,8 @@ class WeightStore:
         with profile_lock(self.lock, "weights.store"):
             for key in keys:
                 entry = self.entries[key]
-                if (entry.version != version or entry.backing_version != version
+                if (entry.version != version or not 0 <= entry.backing_version <= version
+                        or (entry.spec.residency is Residency.STREAMED and entry.backing_version != version)
                         or entry.pending_version is not None):
                     raise RuntimeError(f"Weight version changed while acquiring {key}")
                 if entry.spec.residency is Residency.RESIDENT:
@@ -383,7 +418,8 @@ class WeightStore:
                 raise RuntimeError("Load retained weights for this version before acquiring a reader")
             for key in staging.keys:
                 entry = self.entries[key]
-                if (entry.version != staging.version or entry.backing_version != staging.version
+                if (entry.version != staging.version or not 0 <= entry.backing_version <= staging.version
+                        or (entry.spec.residency is Residency.STREAMED and entry.backing_version != staging.version)
                         or entry.pending_version is not None):
                     raise RuntimeError(f"Weight version changed while staging {key}")
                 if entry.spec.residency == Residency.RESIDENT:
@@ -514,6 +550,57 @@ class WeightStore:
                 lease.buffers.release()
             lease.released = True
 
+    def prepare_resident_publication(
+        self, key: str, version: int, ctx: TaskContext, value: Any = None,
+    ) -> Any:
+        """Reserve a fixed resident target and optionally copy its source.
+
+        A missing value exposes the target for receive or unchanged publication.
+        The caller owns communication and must commit only after actual device
+        and transport completion. CPU backing is untouched.
+        """
+        import torch
+
+        if type(version) is not int or version < 1:
+            raise ValueError("Publication must advance to a positive integer version")
+        with self.lock, torch.no_grad():
+            entry = self.entries[key]
+            if entry.spec.residency is not Residency.RESIDENT:
+                raise ValueError("Direct device publication requires resident weights")
+            if (entry.active_leases or entry.pending_version is not None
+                    or version != entry.version + 1 or entry.gpu_version != entry.version
+                    or not 0 <= entry.backing_version <= entry.version):
+                raise RuntimeError("Resident publication conflicts with readers or version ordering")
+            _validate_source(entry.gpu_weight, entry.spec, entry.backing.shape, device=self.device, exact=True)
+            if value is not None:
+                if self.rank != entry.spec.owner_rank:
+                    raise RuntimeError("Only the publication source may supply resident weights")
+                _validate_source(value, entry.spec, entry.backing.shape, device=self.device)
+            tensor = entry.gpu_weight
+            entry.pending_version = version
+            ctx.retain(tensor)
+            if value is not None:
+                ctx.retain(value)
+                tensor.copy_(value, non_blocking=True)
+            return tensor
+
+    def commit_resident_publication(self, key: str, version: int, tensor: Any) -> int:
+        """CPU commit after device/communication completion, without a host copy."""
+        if type(version) is not int or version < 1:
+            raise ValueError("Publication must advance to a positive integer version")
+        with self.lock:
+            entry = self.entries[key]
+            if entry.spec.residency is not Residency.RESIDENT or tensor is not entry.gpu_weight:
+                raise ValueError("Resident publication must commit its fixed device storage")
+            _validate_source(tensor, entry.spec, entry.backing.shape, device=self.device, exact=True)
+            if (entry.active_leases or version != entry.version + 1
+                    or entry.pending_version != version or entry.gpu_version != entry.version
+                    or not 0 <= entry.backing_version <= entry.version):
+                raise RuntimeError("Resident commit conflicts with readers or version ordering")
+            entry.version = entry.gpu_version = version
+            entry.pending_version = None
+            return version
+
     def prepare_publication(self, key: str, value: Any, version: int) -> None:
         """Replace the source's CPU backing; readers stay blocked until commit.
 
@@ -527,10 +614,12 @@ class WeightStore:
             entry = self.entries[key]
             if self.rank != entry.spec.owner_rank:
                 raise RuntimeError("Only the publication source may replace CPU backing")
+            source_version = entry.gpu_version if entry.spec.residency is Residency.RESIDENT else entry.backing_version
             if (entry.active_leases or entry.pending_version is not None
-                    or version != entry.version + 1 or entry.backing_version != entry.version):
+                    or version != entry.version + 1 or source_version != entry.version
+                    or not 0 <= entry.backing_version <= entry.version):
                 raise RuntimeError("Publication preparation conflicts with readers or version ordering")
-            _validate_cpu_source(value, entry.spec, entry.backing.shape)
+            _validate_source(value, entry.spec, entry.backing.shape)
             entry.backing.copy_(value)
             entry.backing_version = version
             entry.pending_version = version
@@ -668,7 +757,7 @@ class WeightStore:
                 entry = self.entries[key]
                 if isinstance(version, bool) or not isinstance(version, int) or version < 0:
                     raise ValueError("Weight versions must be nonnegative integers")
-                _validate_cpu_source(backing, entry.spec, entry.backing.shape, exact=True)
+                _validate_source(backing, entry.spec, entry.backing.shape, exact=True)
             for key, (backing, version) in payload.items():
                 entry = self.entries[key]
                 entry.backing.copy_(backing)

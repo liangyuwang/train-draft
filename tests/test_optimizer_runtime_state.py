@@ -33,7 +33,10 @@ class RuntimeOptimizerStateTests(unittest.TestCase):
 
     def publish(self, store, version, ctx):
         bucket = store.bucket_order[0]
-        if store.buckets[bucket].gradient_residency == "cpu":
+        if store.buckets[bucket].device_publication:
+            value = store.prepare_device_bucket_publication(bucket, version, ctx)
+            store.commit_device_bucket_publication(bucket, version, value)
+        elif store.buckets[bucket].gradient_residency == "cpu":
             store.prepare_cpu_publication(bucket, version)
             staged = store.stage_cpu_publication(bucket, version)
             store.load_cpu_publication(staged, ctx)

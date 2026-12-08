@@ -51,6 +51,7 @@ def _worker(rank, rendezvous):
         ("device", "device", "resident", "muon", ((0, 1), (2, 3))),
         ("cpu", "device", "resident", "adamw", ((0,), (1,), (2,), (3,))),
         ("device", "cpu", "streamed", "adamw", ((0,), (1, 2, 3))),
+        ("device", "device", "resident", "adamw", ((0,), (1,), (2,), (3,))),
     )
     try:
         for case, (gradient_where, state_where, residency, algorithm, partitions) in enumerate(cases):
@@ -149,7 +150,14 @@ def _worker(rank, rendezvous):
                         torch.testing.assert_close(actual_loss, expected_loss.detach(), rtol=2e-5, atol=2e-6)
                         for key, expected in reference.named_parameters():
                             entry = store.entries[key]
-                            torch.testing.assert_close(entry.backing, expected, rtol=3e-5, atol=3e-6)
+                            if layout.bucket_for_parameter(key).device_publication:
+                                # Every replica keeps its actual compute value
+                                # current; the last snapshot's host mirror stays
+                                # stale until the next explicit checkpoint.
+                                assert entry.weight.backing_version == step
+                                torch.testing.assert_close(entry.gpu_weight, expected, rtol=3e-5, atol=3e-6)
+                            else:
+                                torch.testing.assert_close(entry.backing, expected, rtol=3e-5, atol=3e-6)
                             if entry.master is not None:
                                 torch.testing.assert_close(entry.master, expected, rtol=3e-5, atol=3e-6)
                                 for name, expected_state in states[key].items():
@@ -158,6 +166,10 @@ def _worker(rank, rendezvous):
                             assert entry.version == step + 1 and entry.active_leases == 0
                         checkpoint = store.state_dict()
                         assert checkpoint["format_version"] == 2
+                        for key, expected in reference.named_parameters():
+                            assert store.entries[key].weight.backing_version == step + 1
+                            torch.testing.assert_close(checkpoint["parameters"][key]["backing"], expected,
+                                                       rtol=3e-5, atol=3e-6)
                         store.load_state_dict(checkpoint)
                         print(f"rank={rank} case={case} step={step} restored", flush=True)
                         if step == 0:

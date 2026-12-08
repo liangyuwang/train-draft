@@ -9,7 +9,7 @@ from __future__ import annotations
 from typing import Any
 
 from ...core import TaskContext
-from ...runtime.weights import HostPublication, PublicationStaging, Residency
+from ...runtime.weights import HostPublication, PublicationStaging, Residency, _validate_source
 
 
 class _PublicationLifecycle:
@@ -19,10 +19,10 @@ class _PublicationLifecycle:
         """Prepare a successful training epoch without an optimizer update.
 
         Only the publication owner calls this, after finite acceptance and old
-        readers retire. The existing backing already contains the exact value
-        to publish, including for device masters. No tensor, optimizer state,
-        or optimizer-step counter is changed; weight epochs commit normally at
-        the existing publication boundary on every replica.
+        readers retire. The current source already contains the exact value to
+        publish. Device publication need not refresh its CPU mirror. Optimizer
+        state and update counters stay unchanged; weight epochs commit normally
+        at the existing publication boundary on every replica.
         """
         if type(version) is not int or version < 1:
             raise ValueError("Publication must advance to a positive integer version")
@@ -35,15 +35,62 @@ class _PublicationLifecycle:
                 self._require_owner(entry)
                 if (entry.active_leases or version != entry.version + 1
                         or entry.master_version != entry.version
-                        or entry.weight.backing_version != entry.version
+                        or (not bucket.device_publication and entry.weight.backing_version != entry.version)
                         or entry.weight.pending_version is not None
                         or (entry.spec.residency is Residency.RESIDENT
                             and entry.gpu_version != entry.version)):
                     raise RuntimeError("Unchanged publication conflicts with readers or version ordering")
             for entry in entries:
                 entry.master_version = version
-                entry.weight.backing_version = version
-                entry.weight.pending_version = version
+                if not bucket.device_publication:
+                    entry.weight.backing_version = version
+                    entry.weight.pending_version = version
+
+    def prepare_device_bucket_publication(self, bucket_id: str, version: int, ctx: TaskContext) -> Any:
+        """Prepare fixed resident storage directly from the local device master."""
+        with self.lock:
+            bucket = self.buckets[bucket_id]
+            if not bucket.device_publication:
+                raise ValueError("Bucket placement requires host publication")
+            owner = bucket.owner_for(self.rank) == self.rank
+            for key in bucket.keys:
+                entry = self.entries[key]
+                if (entry.active_leases or entry.version + 1 != version
+                        or entry.gpu_version != entry.version or entry.weight.pending_version is not None
+                        or not 0 <= entry.weight.backing_version <= entry.version
+                        or (owner and entry.master_version != version)):
+                    raise RuntimeError("Device publication conflicts with readers or version ordering")
+                _validate_source(entry.gpu_weight, entry.weight.spec, entry.backing.shape,
+                                 device=self.device, exact=True)
+                if owner:
+                    _validate_source(entry.master, entry.weight.spec, entry.backing.shape, device=self.device)
+            for key in bucket.keys:
+                self.weights.prepare_resident_publication(
+                    key, version, ctx, value=self.entries[key].master if owner else None)
+            tensor = self._bucket_residents[bucket_id]
+            ctx.retain(tensor)
+            return tensor
+
+    def commit_device_bucket_publication(self, bucket_id: str, version: int, tensor: Any) -> int:
+        """CPU task after device publication and any replica broadcast finish."""
+        with self.lock:
+            bucket = self.buckets[bucket_id]
+            if not bucket.device_publication or tensor is not self._bucket_residents[bucket_id]:
+                raise ValueError("Device publication must commit its fixed resident arena")
+            self._validate_bucket_commit(bucket_id, version)
+            for key in bucket.keys:
+                entry = self.entries[key]
+                if (entry.gpu_version != entry.version
+                        or not 0 <= entry.weight.backing_version <= entry.version):
+                    raise RuntimeError("Device publication has inconsistent replica versions")
+                _validate_source(entry.gpu_weight, entry.weight.spec, entry.backing.shape,
+                                 device=self.device, exact=True)
+            if bucket.owner_for(self.rank) == self.rank and any(
+                    self.entries[key].master_version != version for key in bucket.keys):
+                raise RuntimeError("Owner master and device publication versions disagree")
+            for key in bucket.keys:
+                self.weights.commit_resident_publication(key, version, self.entries[key].gpu_weight)
+            return version
 
     def prepare_cpu_publication(self, bucket_id: str, version: int) -> None:
         """Owner-only callback after the hierarchy's local old-reader barrier."""

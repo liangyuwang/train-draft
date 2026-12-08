@@ -72,10 +72,10 @@ class _OptimizerUpdates:
             value = torch.empty(tuple(entry.backing.shape), dtype=torch.float32, device="meta")
             component_out[f"direction:{key}"] = value
             component_out.update({f"state:{key}:{name}": value for name in entry.optimizer_state})
-            if entry.spec.master_weight_residency == "device":
+            if entry.spec.master_weight_residency == "device" and not bucket.device_publication:
                 component_out[f"backing:{key}"] = torch.empty(tuple(entry.backing.shape), dtype=entry.backing.dtype, device="meta")
                 component_copy.append(f"backing:{key}")
-            else:
+            elif entry.spec.master_weight_residency == "cpu":
                 component_copy.append(f"direction:{key}")
             if entry.spec.optimizer_state_residency == "cpu":
                 component_copy.extend(f"state:{key}:{name}" for name in entry.optimizer_state)
@@ -293,12 +293,16 @@ class _OptimizerUpdates:
     def _validate_component_commit(self, update: ComponentOptimizerUpdate) -> None:
         if not update.computed or update.consumed:
             raise RuntimeError("Component commit requires an unconsumed candidate update")
-        for key in self.buckets[update.key].keys:
+        bucket = self.buckets[update.key]
+        for key in bucket.keys:
             entry = self.entries[key]
             self._require_owner(entry)
             if (entry.active_leases or update.version != entry.version
                     or entry.master_version != entry.version or update.step != entry.optimizer_step + 1
-                    or entry.weight.backing_version != entry.version or entry.weight.pending_version is not None):
+                    or (entry.gpu_version if bucket.device_publication
+                        else entry.weight.backing_version) != entry.version
+                    or not 0 <= entry.weight.backing_version <= entry.version
+                    or entry.weight.pending_version is not None):
                 raise RuntimeError("Component update conflicts with readers or version ordering")
 
     def commit_component_device(self, update: ComponentOptimizerUpdate, ctx: TaskContext) -> ComponentOptimizerUpdate:
@@ -313,12 +317,14 @@ class _OptimizerUpdates:
             self._validate_component_commit(update)
             if update.device_committed:
                 raise RuntimeError("Device components were already committed")
-            for key in self.buckets[update.key].keys:
+            bucket = self.buckets[update.key]
+            for key in bucket.keys:
                 entry = self.entries[key]
                 if entry.spec.master_weight_residency == "device":
                     config = resolve_optimizer_config(entry.spec.optimizer, ctx)
                     get_optimizer(config).apply_master_(entry.master, update.outputs[f"direction:{key}"], config)
-                    update.outputs[f"backing:{key}"].copy_(entry.master)
+                    if not bucket.device_publication:
+                        update.outputs[f"backing:{key}"].copy_(entry.master)
                 if entry.spec.optimizer_state_residency == "device":
                     for name, target in entry.optimizer_state.items():
                         target.copy_(update.outputs[f"state:{key}:{name}"])
@@ -327,13 +333,13 @@ class _OptimizerUpdates:
         return update
 
     def copy_component_update(self, update: ComponentOptimizerUpdate, ctx: TaskContext) -> ComponentOptimizerUpdate:
-        """D2H task: copy CPU components and a device-master publication mirror."""
+        """D2H task: copy CPU components and any host publication payload."""
         if not update.device_committed or update.copied or update.consumed:
             raise RuntimeError("Component output copy requires a fresh device commit")
         recipe = self._optimizer_bucket_recipe(self.buckets[update.key])
         templates = {name: update.outputs[name] for name in recipe.component_copy}
-        update.host_output = self.pool.allocate(
-            templates, group="component_out" if self.weights.slots_configured else None)
+        update.host_output = (self.pool.allocate(
+            templates, group="component_out" if self.weights.slots_configured else None) if templates else None)
         for name, value in templates.items():
             update.host_output.tensors[name].copy_(value, non_blocking=True)
         update.copied = True
@@ -346,9 +352,11 @@ class _OptimizerUpdates:
 
         with self.lock, torch.no_grad():
             self._validate_component_commit(update)
-            if not update.copied or update.host_output is None or update.host_output.released:
-                raise RuntimeError("Component commit requires completed host output")
             bucket = self.buckets[update.key]
+            copied_names = self._optimizer_bucket_recipe(bucket).component_copy
+            if not update.device_committed or (copied_names and (
+                    not update.copied or update.host_output is None or update.host_output.released)):
+                raise RuntimeError("Component commit requires completed host output")
             for key in bucket.keys:
                 entry = self.entries[key]
                 if entry.spec.master_weight_residency == "cpu":
@@ -359,7 +367,7 @@ class _OptimizerUpdates:
                         target.copy_(update.host_output.tensors[f"state:{key}:{name}"])
                 entry.master_version = update.version + 1
                 entry.optimizer_step = update.step
-                if bucket.gradient_residency != "cpu":
+                if bucket.gradient_residency != "cpu" and not bucket.device_publication:
                     value = (entry.master if entry.spec.master_weight_residency == "cpu"
                              else update.host_output.tensors[f"backing:{key}"])
                     self.weights.prepare_publication(key, value, update.version + 1)

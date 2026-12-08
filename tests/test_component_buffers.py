@@ -35,9 +35,9 @@ class ComponentBufferTests(unittest.TestCase):
     def test_component_packets_budget_only_cpu_inputs_and_required_host_outputs(self):
         cases = (
             # Master, state, incoming FP32, host FP32, device FP32, BF16 mirror.
-            ("device", "cpu", 12, 12, 18, 6),
+            ("device", "cpu", 12, 12, 18, 0),
             ("cpu", "device", 0, 6, 18, 0),
-            ("device", "device", 0, 0, 18, 6),
+            ("device", "device", 0, 0, 18, 0),
         )
         for master, state, incoming, host_fp32, device_fp32, mirror in cases:
             with self.subTest(master=master, state=state):
@@ -69,7 +69,7 @@ class ComponentBufferTests(unittest.TestCase):
         self.assertEqual(buffer_slot_bytes(host), 204)
         self.assertEqual(buffer_slot_bytes(device), 216)
 
-    def test_replica_reserves_publication_but_no_owner_optimizer_packets(self):
+    def test_direct_resident_replica_needs_no_publication_transfer_packets(self):
         parameters, bucket = packet(master="device", state="cpu")
         parameters = {key: (*values[:3], ()) for key, values in parameters.items()}
         host, device = slots(parameters, (bucket,), rank=1)
@@ -78,8 +78,8 @@ class ComponentBufferTests(unittest.TestCase):
             self.assertNotIn("component_out", layouts)
             self.assertEqual(layouts["optimizer_in"], ({"float32": 0}, 2))
             self.assertEqual(layouts["optimizer_out"], ({"float32": 0}, 2))
-        self.assertEqual(buffer_slot_bytes(host), 48)
-        self.assertEqual(buffer_slot_bytes(device), 24)
+        self.assertEqual(buffer_slot_bytes(host), 0)
+        self.assertEqual(buffer_slot_bytes(device), 0)
 
     def test_heterogeneous_state_schemas_use_actual_per_parameter_packet_shapes(self):
         parameters, bucket = packet(state="cpu", items=(
@@ -88,27 +88,27 @@ class ComponentBufferTests(unittest.TestCase):
         host, device = slots(parameters, (bucket,))
         # 4 momentum + 2 * 6 Adam elements, not 3 * 10 union-schema padding.
         self.assertEqual(host["component_in"], ({"float32": 16}, 2))
-        self.assertEqual(host["component_out"], ({"float32": 16, "bfloat16": 10}, 2))
-        self.assertEqual(device["component_out"], ({"float32": 26, "bfloat16": 10}, 2))
+        self.assertEqual(host["component_out"], ({"float32": 16}, 2))
+        self.assertEqual(device["component_out"], ({"float32": 26}, 2))
         self.assertEqual(buffer_slot_bytes({"input": host["component_in"]}), 128)
 
     def test_float32_backing_mirror_merges_with_state_and_direction_capacity(self):
-        parameters, bucket = packet(dtype="float32", state="cpu")
+        parameters, bucket = packet(dtype="float32", state="cpu", gradient="cpu")
         host, device = slots(parameters, (bucket,))
-        self.assertEqual(host["component_in"], ({"float32": 12}, 2))
+        self.assertEqual(host["component_in"], ({"float32": 18}, 2))
         self.assertEqual(host["component_out"], ({"float32": 18}, 2))
         self.assertEqual(device["component_out"], ({"float32": 24}, 2))
         self.assertEqual(buffer_slot_bytes({"output": host["component_out"]}), 144)
         self.assertEqual(buffer_slot_bytes({"output": device["component_out"]}), 192)
 
     def test_mixed_buckets_reserve_independent_dtype_maxima_per_reusable_slot(self):
-        first_parameters, first = packet("bf16", state="cpu")
+        first_parameters, first = packet("bf16", state="cpu", gradient="cpu")
         second_parameters, second = packet("fp32", dtype="float32", state="cpu",
                                            items=(("other", 8, ("momentum",)),))
         host, device = slots({**first_parameters, **second_parameters}, (first, second))
-        self.assertEqual(host["component_in"], ({"float32": 12}, 2))
-        self.assertEqual(host["component_out"], ({"float32": 16, "bfloat16": 6}, 2))
-        self.assertEqual(device["component_out"], ({"float32": 24, "bfloat16": 6}, 2))
+        self.assertEqual(host["component_in"], ({"float32": 18}, 2))
+        self.assertEqual(host["component_out"], ({"float32": 12, "bfloat16": 6}, 2))
+        self.assertEqual(device["component_out"], ({"float32": 18, "bfloat16": 6}, 2))
 
     def test_bf16_device_gradient_adds_no_full_fp32_gradient_transfer_buffer(self):
         parameters, bucket = packet(gradient_dtype="bfloat16")
@@ -119,9 +119,9 @@ class ComponentBufferTests(unittest.TestCase):
             self.assertEqual(layouts["component_in"], ({"float32": 0}, 2))
         # FP32 output is exactly Adam's two candidate states plus direction;
         # there is no fourth full-size field for a gradient accumulator.
-        self.assertEqual(device["component_out"], ({"float32": 18, "bfloat16": 6}, 2))
-        self.assertEqual(buffer_slot_bytes(host), 72)
-        self.assertEqual(buffer_slot_bytes(device), 192)
+        self.assertEqual(device["component_out"], ({"float32": 18}, 2))
+        self.assertEqual(buffer_slot_bytes(host), 0)
+        self.assertEqual(buffer_slot_bytes(device), 144)
 
 
 def metadata_engine():

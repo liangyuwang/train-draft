@@ -42,7 +42,8 @@ def buffer_slot_layouts(
     Maxima are per dtype because every slot reserves all its typed subregions.
     Mixed-state buckets reserve union(state names) * bucket.numel elements.
     These are transfer buffers, excluding persistent tensors and kernel workspace.
-    GPU reductions retain the existing publication slots. CPU reductions only
+    Direct resident device publication reserves no weight mirror/transfer slots.
+    Host-based GPU reduction paths retain publication slots. CPU reductions only
     stage publication H2D for resident weights; streamed CPU backing needs no
     GPU publication round trip.
     Streamed keys needed by retained autograd graphs share one step-long cache,
@@ -125,9 +126,9 @@ def buffer_slot_layouts(
     publications_out: dict[str, int] = {}
     for bucket in buckets:
         cpu_gradient = bucket.gradient_residency == "cpu"
-        if not cpu_gradient or bucket.residency == "resident":
+        if not bucket.device_publication and (not cpu_gradient or bucket.residency == "resident"):
             publications_in[bucket.dtype] = max(publications_in.get(bucket.dtype, 0), bucket.numel)
-        if not cpu_gradient:
+        if not cpu_gradient and not bucket.device_publication:
             publications_out[bucket.dtype] = max(publications_out.get(bucket.dtype, 0), bucket.numel)
         if bucket.owner_for(rank) == rank:
             if any(key in managed for key in bucket.keys):
@@ -147,7 +148,7 @@ def buffer_slot_layouts(
                 component_in["float32"] = max(component_in.get("float32", 0), incoming)
                 host_out = {"float32": cpu_states + (bucket.numel if bucket.master_weight_residency == "cpu" else 0)}
                 device_out = {"float32": states + bucket.numel}
-                if bucket.master_weight_residency == "device":
+                if bucket.master_weight_residency == "device" and not bucket.device_publication:
                     host_out[bucket.dtype] = host_out.get(bucket.dtype, 0) + bucket.numel
                     device_out[bucket.dtype] = device_out.get(bucket.dtype, 0) + bucket.numel
                 for dtype, numel in host_out.items():
@@ -222,7 +223,7 @@ def buffer_slot_layouts(
             short_mirrors = 0
             for key in owned:
                 bucket = by_key[key]
-                if bucket.master_weight_residency != "device":
+                if bucket.master_weight_residency != "device" or bucket.device_publication:
                     continue
                 mirror_sizes[bucket.dtype] = max(mirror_sizes.get(bucket.dtype, 0), parameters[key][0])
                 if bucket.gradient_residency == "cpu":

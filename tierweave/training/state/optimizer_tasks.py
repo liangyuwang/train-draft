@@ -264,10 +264,13 @@ class _OptimizerTasks:
                 raise ValueError("Parameter is not managed by an optimizer task")
             entry = self.entries[key]
             self._require_owner(entry)
+            bucket = self.layout_plan.bucket_for_parameter(key)
             if any(task.optimizer != entry.spec.optimizer for task in self.optimizer_plan.tasks_by_key[key]):
                 raise ValueError("Optimizer task configuration changed; rebuild the plan and store")
             if (entry.active_leases or entry.version != version or entry.master_version != version
-                    or entry.weight.backing_version != version or entry.weight.pending_version is not None):
+                    or (entry.gpu_version if bucket.device_publication else entry.weight.backing_version) != version
+                    or not 0 <= entry.weight.backing_version <= version
+                    or entry.weight.pending_version is not None):
                 raise RuntimeError("Optimizer task shard conflicts with readers or version ordering")
             if entry.optimizer_state:
                 raise RuntimeError("Optimizer task shards must not retain local optimizer state")
@@ -284,13 +287,14 @@ class _OptimizerTasks:
             return version + 1
 
     def copy_task_shard_master(self, key: str, version: int, ctx: Any) -> Any:
-        """D2H task returning an explicit publication mirror, or None for CPU masters."""
+        """D2H task for device masters whose publication consumes a CPU copy."""
         with self.lock:
             entry = self.entries[key]
             self._require_owner(entry)
             if key not in self.optimizer_task_keys or entry.master_version != version:
                 raise RuntimeError("Optimizer task master copy has a stale version")
-            if entry.spec.master_weight_residency == "cpu":
+            if (entry.spec.master_weight_residency == "cpu"
+                    or self.layout_plan.bucket_for_parameter(key).device_publication):
                 return None
             mirror = self.pool.allocate({f"backing:{key}": entry.backing},
                 group="optimizer_task_masters" if self.weights.slots_configured else None)
@@ -306,6 +310,10 @@ class _OptimizerTasks:
             if (key not in self.optimizer_task_keys or entry.master_version != version
                     or entry.version + 1 != version or entry.weight.pending_version is not None):
                 raise RuntimeError("Optimizer task publication has a stale version")
+            if self.layout_plan.bucket_for_parameter(key).device_publication:
+                if mirror is not None:
+                    raise ValueError("Device publication does not require a host mirror")
+                return version
             if entry.spec.master_weight_residency == "device":
                 if mirror is None or mirror.released or set(mirror.tensors) != {f"backing:{key}"}:
                     raise RuntimeError("Device task master publication requires its completed mirror")

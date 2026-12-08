@@ -42,8 +42,21 @@ device-gradient/CPU-master-gradient mode.
 `OffloadPolicy`. Lists are complete selections, order-independent, and reject
 duplicate or unknown names. An empty list selects resident compute weights,
 device master weights/state and device gradient accumulation. Precision is
-configured separately. CPU compute-weight backing may still be retained for
-publication and checkpoints. Mode strings such as `"none"` and `"both"` are not accepted.
+configured separately. CPU initialization and initial device loading are unchanged.
+For resident weights with device masters and device gradients, publication copies
+the updated master directly into fixed device compute-weight storage, then uses
+the declared replica broadcast when needed. CPU optimizer-state offload still
+transfers its state; it does not force compute weights through CPU. This route
+is selected per resolved parameter bucket, so different block placements can
+coexist in one step and tied parameters retain one consistent placement.
+
+CPU backing storage remains allocated, but its version may lag resident weights.
+`WeightStore.materialize_backing()` explicitly refreshes stale mirrors at a
+drained host-read boundary; `ParameterStore.state_dict()` does this before
+exporting a checkpoint. Acquiring compute weights never triggers this copy.
+CPU masters, streamed weights and the shared CPU-gradient publication protocol
+keep their required host transfers. Mode strings such as `"none"` and `"both"`
+are not accepted.
 
 Omitted block settings inherit the supplied default `BlockConfig`, then existing
 parameter metadata. To apply CPU master/state placement as the default, supply

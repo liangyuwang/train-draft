@@ -137,7 +137,7 @@ retain their existing locks and explicit accumulation dependencies. See
 the training-owned `GradientSink` protocol. Backward asks `parameter_version(key)` and calls
 `accumulate(key, gradient)`, without reaching into a training store's entries.
 
-Every local replica accesses a CPU compute-precision backing value and a
+Every local replica allocates a CPU compute-precision backing value and a
 gradient accumulator. Device-gradient placement keeps that accumulator on GPU,
 with FP32 storage by default or explicitly selected BF16 storage;
 CPU-gradient placement shares backing and accumulator within each replica-group
@@ -178,9 +178,19 @@ bounded D2H accumulation, domain-representative CPU reduction and CPU optimizer
 preparation, retaining GPU orthogonalization for Muon; see [CPU offload](cpu_offload.md).
 When either authoritative component lives on device, a component update stages
 only CPU inputs, computes device candidates, commits device components after
-acceptance, then transfers CPU-destined results. Device masters produce a
-compute-precision CPU mirror for the existing publication protocol; shared CPU
-backing still waits for every local reader before replacement.
+acceptance, then transfers CPU-destined results. Device masters with resident
+weights and device gradients publish directly into fixed device compute-weight
+storage. Replica groups receive those weights through their existing broadcast;
+local publication needs no communication. CPU optimizer-state placement keeps
+its own transfers without forcing a weight mirror. Shared CPU-gradient publication
+continues using its host protocol and old-reader barrier.
+
+The runtime tracks the published version and the versions of device and CPU
+copies separately. Resident reads require the published device version; streamed
+reads require current CPU backing. A stale resident CPU mirror is materialized
+explicitly at a drained host-read boundary, including training snapshots.
+Pending publications still block readers and snapshots. CPU initialization,
+fixed storage identity and completion-before-publication rules are unchanged.
 Ownership distributes complete matrices or registered matrix groups, rather
 than independently orthogonalizing flat slices. Only the owner executes each
 parameter's Muon update; other replicas reduce gradients and receive the new
@@ -190,10 +200,11 @@ matrix or duplicates its Newton--Schulz work across replicas.
 When a parameter's replica group has one rank (or no communicator is used),
 publication does not broadcast or copy the owner's backing back through D2H.
 Streamed weights commit the CPU backing prepared by the master update directly.
-Resident weights stage that backing and perform one H2D transfer, then commit
-the completed device tensor. Version checks, old-reader retirement, finite
-acceptance and optimizer-window release still apply. The staging admission
-formula remains a conservative bound and does not discount this fast path.
+Resident weights with CPU masters stage that backing and perform one H2D
+transfer. Eligible device-master buckets use the direct path above. Version
+checks, old-reader retirement, finite acceptance and optimizer-window release
+still apply. Slot admission excludes transfers removed by direct publication;
+other publication routes retain their conservative bounds.
 
 `PinnedPool` bounds transfer bytes and fails explicitly when the budget is
 insufficient. Engine initialization preallocates typed host and weight-transfer

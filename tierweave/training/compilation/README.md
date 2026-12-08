@@ -25,6 +25,14 @@ With CPU gradient offload, the input-gradient projection owns that ID while the
 backward packet retains its separate DMA lifetime. Neither path needs an extra
 identity compute task; the CPU retirement fence still waits for cleanup.
 
+Update lowering selects publication from each resolved bucket's placement.
+Resident device-master/device-gradient buckets prepare their fixed device
+payload directly, broadcast only when required by their optimizer subgroup,
+and commit on the CPU after actual completion. Host weight mirrors and their
+transfer tasks are absent on this path; CPU optimizer-state transfers and
+host-based publication routes remain explicit. Both component and managed
+optimizer task updates use the same publication choice.
+
 Invocations whose weights are all resident or retained acquire readers directly
 on the H2D lane, preserving device-event dependencies without allocating an empty
 host transfer lease. Retained readers still retire after backward and all readers

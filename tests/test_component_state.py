@@ -42,13 +42,14 @@ class ComponentStateTests(unittest.TestCase):
         self.config = OptimizerConfig(kind="adamw", lr=0.03, weight_decay=0.1, beta1=0.8, beta2=0.95)
         self.initial = torch.tensor([[1., -2.], [3., -4.]])
 
-    def store(self, master, state, *, gradient="device", storage="float32", planned=False, device="cpu"):
-        spec = ParameterSpec("weight", dtype="float32", optimizer=self.config,
+    def store(self, master, state, *, gradient="device", storage="float32", planned=False, device="cpu",
+              dtype="float32"):
+        spec = ParameterSpec("weight", dtype=dtype, optimizer=self.config,
                              master_weight_residency=master, optimizer_state_residency=state,
                              gradient_residency=gradient, grad_storage_dtype=storage)
         if planned:
             declaration = ParameterLayoutSpec(
-                "weight", (2, 2), 0, "replicas", dtype="float32", owner_rank=0,
+                "weight", (2, 2), 0, "replicas", dtype=dtype, owner_rank=0,
                 state_names=("first_moment", "second_moment"), gradient_residency=gradient,
                 master_weight_residency=master, optimizer_state_residency=state,
                 grad_storage_dtype=storage,
@@ -75,7 +76,10 @@ class ComponentStateTests(unittest.TestCase):
 
     def publish(self, store, version):
         bucket = store.bucket_order[0]
-        if store.buckets[bucket].gradient_residency == "cpu":
+        if store.buckets[bucket].device_publication:
+            tensor = store.prepare_device_bucket_publication(bucket, version, self.ctx)
+            store.commit_device_bucket_publication(bucket, version, tensor)
+        elif store.buckets[bucket].gradient_residency == "cpu":
             store.prepare_cpu_publication(bucket, version)
             staged = store.stage_cpu_publication(bucket, version)
             store.load_cpu_publication(staged, self.ctx)
@@ -117,11 +121,18 @@ class ComponentStateTests(unittest.TestCase):
                             if gradient == "cpu":
                                 torch.testing.assert_close(entry.backing, old_backing)
                             self.publish(store, version + 1)
-                            torch.testing.assert_close(entry.backing, reference)
+                            if store.buckets[store.bucket_order[0]].device_publication:
+                                torch.testing.assert_close(entry.backing, self.initial)
+                                self.assertEqual(entry.weight.backing_version, 0)
+                            else:
+                                torch.testing.assert_close(entry.backing, reference)
                             torch.testing.assert_close(entry.gpu_weight, reference)
                             self.assertTrue(packet.consumed)
                             store.weights.require_drained()
                             self.assertFalse(store._cpu_publication_mirrors)
+                        checkpoint = store.state_dict()
+                        torch.testing.assert_close(checkpoint["parameters"]["weight"]["backing"], reference)
+                        self.assertEqual(entry.weight.backing_version, 2)
                         del entry
                         store.close()
 
@@ -204,8 +215,7 @@ class ComponentStateTests(unittest.TestCase):
             store.commit_component_device(packet, self.ctx)
         store.release_weights(lease)
         store.commit_component_device(packet, self.ctx)
-        store.copy_component_update(packet, self.ctx)
-        self.assertEqual(set(packet.host_output.tensors), {"backing:weight"})
+        self.assertIsNone(packet.host_output)
         store.apply_component_update(packet)
         self.publish(store, 1)
         store.weights.require_drained()
@@ -217,8 +227,11 @@ class ComponentStateTests(unittest.TestCase):
         source.accumulate("weight", torch.ones_like(self.initial))
         self.component_update(source)
         self.publish(source, 1)
+        self.assertEqual(source.entries["weight"].weight.backing_version, 0)
         checkpoint = source.state_dict()
+        self.assertEqual(source.entries["weight"].weight.backing_version, 1)
         saved = checkpoint["parameters"]["weight"]
+        torch.testing.assert_close(saved["backing"], source.entries["weight"].gpu_weight)
         for value in (saved["backing"], saved["master"], *saved["optimizer_state"].values()):
             self.assertEqual(value.device.type, "cpu")
         target = self.store("cpu", "device")
@@ -226,6 +239,76 @@ class ComponentStateTests(unittest.TestCase):
         torch.testing.assert_close(target.entries["weight"].master, source.entries["weight"].master)
         self.assertEqual(target.entries["weight"].optimizer_step, 1)
         self.assertEqual(target.entries["weight"].version, 1)
+
+    def test_low_precision_device_publication_needs_no_host_staging_between_snapshots(self):
+        torch = self.torch
+        for dtype in ("float16", "bfloat16"):
+            with self.subTest(dtype=dtype):
+                store = self.store("device", "device", planned=True, dtype=dtype)
+                self.addCleanup(store.close)
+                entry = store.entries["weight"]
+                original_backing = entry.backing.clone()
+                pointer = entry.gpu_weight.data_ptr()
+                with patch.object(store.pool, "allocate", side_effect=AssertionError("Unexpected host staging")):
+                    for version in range(2):
+                        store.begin_step(version)
+                        store.accumulate("weight", torch.full_like(self.initial, 0.37 + version))
+                        self.component_update(store)
+                        self.publish(store, version + 1)
+                        expected = entry.master.to(getattr(torch, dtype))
+                        torch.testing.assert_close(entry.gpu_weight, expected, rtol=0, atol=0)
+                        torch.testing.assert_close(entry.backing, original_backing, rtol=0, atol=0)
+                        self.assertEqual(entry.weight.backing_version, 0)
+                        self.assertEqual(entry.gpu_weight.data_ptr(), pointer)
+                        lease = store.acquire_weights(("weight",), version + 1)
+                        torch.testing.assert_close(lease.tensors["weight"], expected, rtol=0, atol=0)
+                        store.release_weights(lease)
+                saved = store.state_dict()["parameters"]["weight"]
+                torch.testing.assert_close(saved["backing"], expected, rtol=0, atol=0)
+                self.assertEqual(entry.weight.backing_version, 2)
+
+    def test_device_bucket_commit_validates_every_member_before_advancing_any_version(self):
+        declarations = tuple(ParameterLayoutSpec(key, (2, 2), 0, "replicas", dtype="float32",
+            state_names=("first_moment", "second_moment"), master_weight_residency="device",
+            optimizer_state_residency="device") for key in ("a", "b"))
+        layout = plan_bucket_layout(declarations, (GroupSpec("replicas", "dense_dp", (0,)),),
+                                    rank_stages={0: 0}, rank_hosts={0: 0}, bucket_target_bytes=64)
+        specs = {key: ParameterSpec(key, dtype="float32", optimizer=self.config,
+            master_weight_residency="device", optimizer_state_residency="device") for key in ("a", "b")}
+        store = ParameterStore.from_plan(layout, specs, {key: self.initial for key in specs}, device="cpu")
+        self.addCleanup(store.close)
+        self.assertEqual(len(store.bucket_order), 1)
+        bucket = store.bucket_order[0]
+        store.prepare_unchanged_bucket_publication(bucket, 1)
+        damaged = store.entries["b"].weight
+        target = damaged.gpu_weight
+        invalid_targets = (self.torch.empty(4), self.torch.empty_like(target, dtype=self.torch.float16),
+                           self.torch.empty_like(target, device="meta"))
+        for invalid in invalid_targets:
+            with self.subTest(prepare_target=(invalid.shape, invalid.dtype, invalid.device)):
+                damaged.gpu_weight = invalid
+                with self.assertRaises(ValueError):
+                    store.prepare_device_bucket_publication(bucket, 1, self.ctx)
+                self.assertTrue(all(entry.weight.pending_version is None for entry in store.entries.values()))
+                self.assertTrue(all(entry.version == 0 for entry in store.entries.values()))
+                damaged.gpu_weight = target
+        tensor = store.prepare_device_bucket_publication(bucket, 1, self.ctx)
+        for invalid in invalid_targets:
+            with self.subTest(commit_target=(invalid.shape, invalid.dtype, invalid.device)):
+                damaged.gpu_weight = invalid
+                with self.assertRaises(ValueError):
+                    store.commit_device_bucket_publication(bucket, 1, tensor)
+                self.assertTrue(all(entry.version == 0 for entry in store.entries.values()))
+                damaged.gpu_weight = target
+        for field, invalid in (("gpu_version", -1), ("backing_version", 2)):
+            with self.subTest(field=field):
+                original = getattr(damaged, field)
+                setattr(damaged, field, invalid)
+                with self.assertRaisesRegex(RuntimeError, "replica versions"):
+                    store.commit_device_bucket_publication(bucket, 1, tensor)
+                self.assertTrue(all(entry.version == 0 for entry in store.entries.values()))
+                setattr(damaged, field, original)
+        store.commit_device_bucket_publication(bucket, 1, tensor)
 
     def test_device_components_remain_owner_only(self):
         store = ParameterStore("cpu", rank=1)
@@ -274,11 +357,16 @@ class ComponentStateTests(unittest.TestCase):
                 # at this test's CPU consumer and staging-retirement boundary.
                 torch.cuda.synchronize(store.device)
                 store.apply_component_update(packet)
-                staged = store.publication_stage_bucket(bucket, 1)
-                payload = store.load_publication_bucket(staged, self.ctx)
-                torch.cuda.synchronize(store.device)
-                staged.release()
-                store.commit_local_bucket_publication(bucket, 1, payload)
+                if store.buckets[bucket].device_publication:
+                    payload = store.prepare_device_bucket_publication(bucket, 1, self.ctx)
+                    torch.cuda.synchronize(store.device)
+                    store.commit_device_bucket_publication(bucket, 1, payload)
+                else:
+                    staged = store.publication_stage_bucket(bucket, 1)
+                    payload = store.load_publication_bucket(staged, self.ctx)
+                    torch.cuda.synchronize(store.device)
+                    staged.release()
+                    store.commit_local_bucket_publication(bucket, 1, payload)
                 torch.testing.assert_close(store.entries["weight"].master.cpu(), reference)
                 torch.testing.assert_close(store.entries["weight"].gpu_weight.cpu(), reference)
                 checkpoint = store.state_dict()
