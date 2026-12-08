@@ -11,8 +11,10 @@ from .functional import FunctionalBlock
 
 def _functional_invocation(
     id: str, module: Any, parameter_names: Mapping[str, str], *, activation_policy: str,
+    compile_options: Mapping[str, Any] | None = None,
 ) -> Invocation:
-    return Invocation(id, FunctionalBlock(module, parameter_names, activation_policy=activation_policy))
+    return Invocation(id, FunctionalBlock(module, parameter_names, activation_policy=activation_policy,
+                                         compile_options=compile_options))
 
 
 def _validate_training_components(module: Any, *, allow_parallel: bool) -> None:
@@ -36,6 +38,7 @@ def gpt_invocations(
     model: Any, *, activation_policy: str = "recompute",
     invocation_factory: Callable[..., Invocation] | None = None,
     parameter_names: Mapping[str, str] | None = None,
+    compile_options: Mapping[str, Any] | None = None,
 ) -> tuple[Invocation, ...]:
     """Adapt a model's declared Tensor chain, or its entire forward as one unit.
 
@@ -66,11 +69,19 @@ def gpt_invocations(
     semantics, including any registered buffers; no distributed protocol is
     inferred from a component name. Parameters must remain trainable and untied
     between execution units. This helper never allocates or moves weights.
+
+    ``compile_options`` selects optional calculation compilation in each existing
+    execution unit. None preserves eager execution; a mapping is passed to the
+    invocation factory, which must accept and honor it. Built-in factories use
+    FunctionalBlock's compiled path without changing communication contracts.
+    Execution declarations, not a fixed Transformer class, choose the region.
     """
     if activation_policy not in {"recompute", "retain"}:
         raise ValueError("Activation policy must be 'recompute' or 'retain'")
     if invocation_factory is not None and not callable(invocation_factory):
         raise TypeError("invocation_factory must be callable")
+    if compile_options is not None and not isinstance(compile_options, Mapping):
+        raise TypeError("compile_options must be a mapping or None")
     _validate_training_components(model, allow_parallel=invocation_factory is not None)
     declaration = getattr(model, "execution_blocks", None)
     if declaration is not None and not callable(declaration):
@@ -164,7 +175,8 @@ def gpt_invocations(
     calls = []
     for invocation_id, module, names in specifications:
         expected_keys = set(names.values())
-        call = factory(invocation_id, module, dict(names), activation_policy=activation_policy)
+        options = {} if compile_options is None else {"compile_options": dict(compile_options)}
+        call = factory(invocation_id, module, dict(names), activation_policy=activation_policy, **options)
         if not isinstance(call, Invocation):
             raise TypeError("invocation_factory must return an Invocation")
         if call.id != invocation_id or call.activation_policy != activation_policy:

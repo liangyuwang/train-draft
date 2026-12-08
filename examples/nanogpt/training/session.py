@@ -18,7 +18,7 @@ def causal_loss_sum(logits, targets):
     return functional.cross_entropy(logits.float().flatten(0, 1), targets.flatten(), reduction="sum")
 
 
-def bind_blocks(model, activation_policy):
+def bind_blocks(model, activation_policy, *, compile_options=None):
     """Explicit example adapter: shared embedding/head accumulate into one key."""
     from tierweave.training.adapters.contracts import Invocation
     from tierweave.training.adapters.functional import FunctionalBlock
@@ -27,7 +27,8 @@ def bind_blocks(model, activation_policy):
     calls = []
     for path, module in model.execution_blocks():
         names = {name: canonical[id(parameter)] for name, parameter in module.named_parameters(remove_duplicate=False)}
-        calls.append(Invocation(path, FunctionalBlock(module, names, activation_policy=activation_policy)))
+        calls.append(Invocation(path, FunctionalBlock(module, names, activation_policy=activation_policy,
+                                                     compile_options=compile_options)))
     return tuple(calls)
 
 
@@ -85,7 +86,8 @@ def make_session(model_config, config: TrainConfig, *, device="cpu", rank=0, wor
     # independently after setup, while batch RNG lives in separate generators.
     torch.manual_seed(config.seed)
     model = build_model(model_config, attention=config.attention)
-    calls = bind_blocks(model, config.activation_policy)
+    calls = bind_blocks(model, config.activation_policy,
+                        compile_options={"backend": config.compile_backend} if config.compile_blocks else None)
     initial = {name: parameter.detach() for name, parameter in model.named_parameters()}
     optimizers = optimizer_configs(model, config)
     replica = GroupSpec("dp", "replica", tuple(range(world_size)))

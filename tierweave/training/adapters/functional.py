@@ -77,11 +77,20 @@ class FunctionalBlock:
     Optional ``precision_profile`` records the module author's recipe and
     guarantees. It does not change autocast, choose kernels, or prove internal
     arithmetic; changing the recipe requires constructing a new adapter/plan.
+
+    ``compile_options=None`` keeps eager execution; a mapping opts into
+    ``torch.compile`` for this module's calculation only, with ``fullgraph=True``
+    by default. See runtime ParameterInjection.compile for backend options.
+    Compilation is lazy, uses current injected tensors, and leaves leases,
+    replay and gradient accumulation outside the compiled region. Hook/forward
+    changes require rebuilding a compiled adapter. Custom backends must preserve
+    dynamic parameters, ordinary RNG replay and completion on the calling stream.
     """
 
     def __init__(
         self, module: Any, parameter_names: Mapping[str, str], *, activation_policy: str = "recompute",
         precision_profile: AdapterPrecisionProfile | None = None,
+        compile_options: Mapping[str, Any] | None = None,
     ) -> None:
         if activation_policy not in ("recompute", "retain"):
             raise ValueError("Activation policy must be 'recompute' or 'retain'")
@@ -113,7 +122,7 @@ class FunctionalBlock:
         self._layout_bindings = state.packs
         self._layout_declarations = state.declarations
         self._direct_parameter_views = state.direct
-        self._schema = ModuleSchema(module)
+        self._schema = ModuleSchema(module, freeze_call=compile_options is not None)
         self._layout_guard = LayoutGuard(state.declarations)
         self._injection = ParameterInjection(module, self.parameter_names, modules=self._schema.modules)
         self._bound_layouts = tuple(binding.bound for binding in self._layout_bindings)
@@ -146,6 +155,8 @@ class FunctionalBlock:
         self._packed_gradient_checks = ({} if self._component_bindings is None else
                                         self._component_bindings.gradient_pack_checks(self._bound_layouts))
         self._precision_profile = precision_profile
+        if compile_options is not None:
+            self._injection.compile(compile_options)
 
     @property
     def activation_policy(self) -> str:

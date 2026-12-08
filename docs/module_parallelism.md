@@ -434,6 +434,13 @@ groups. The [parallel contracts](parallel_contracts.md) and
 [fused completion contracts](fused_operations.md) still apply. No collective is
 made safe merely by attaching a group label to an ordinary FunctionalBlock.
 
+`gpt_invocations(..., compile_options={...})` also forwards calculation-compilation
+options through these factories. Compatible collectives may enter the compiled
+region, but `FusedOpContract` alone does not certify compiler support. Existing
+native completion and failure-cleanup responsibilities remain unchanged. See
+[block compilation](gpt.md#optional-block-computation-compilation) for the verified
+full/partial-graph distinction and current component restrictions.
+
 Loss covers local tokens and is normalized once by the global token/element
 count. CP and router gradients are local parameter contributions; framework
 replica-group SUM produces their global gradients. An expert already receives

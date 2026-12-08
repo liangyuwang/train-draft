@@ -105,9 +105,11 @@ class _ParallelFunctionalBlock(FunctionalBlock):
         self, module: Any, parameter_names: Mapping[str, str], *, activation_policy: str,
         invocation_id: str, group: GroupSpec, process_group: Any,
         descriptions: tuple[tuple[str, str], ...],
+        compile_options: Mapping[str, Any] | None = None,
     ) -> None:
         self._group = group
-        super().__init__(module, parameter_names, activation_policy=activation_policy)
+        super().__init__(module, parameter_names, activation_policy=activation_policy,
+                         compile_options=compile_options)
         self._invocation_id = invocation_id
         self._process_group = process_group
         self._descriptions = descriptions
@@ -199,15 +201,18 @@ def _make_parallel_invocation_factory(
 
     def factory(
         id: str, module: Any, parameter_names: Mapping[str, str], *, activation_policy: str,
+        compile_options: Mapping[str, Any] | None = None,
     ) -> Invocation:
         selected_group, selected_handle, descriptions = _describe(
             module, group, process_group, supported_adapters=block_type.supported_adapters,
         )
         if not descriptions:
-            return Invocation(id, FunctionalBlock(module, parameter_names, activation_policy=activation_policy))
+            return Invocation(id, FunctionalBlock(module, parameter_names, activation_policy=activation_policy,
+                                                 compile_options=compile_options))
         block = block_type(
             module, parameter_names, activation_policy=activation_policy,
             invocation_id=id, group=selected_group, process_group=selected_handle, descriptions=descriptions,
+            compile_options=compile_options,
         )
         signature = repr(descriptions)
         communication = BlockCommunication(

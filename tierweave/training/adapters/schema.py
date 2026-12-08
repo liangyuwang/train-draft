@@ -21,7 +21,7 @@ _FIELDS = ("_tierweave_component_info", "_tierweave_component_binding", "_tierwe
 class ModuleSchema:
     """Cached topology, schema and explicit metadata; never cached tensor data."""
 
-    def __init__(self, module: Any) -> None:
+    def __init__(self, module: Any, *, freeze_call: bool = False) -> None:
         self.module = module
         named_modules = getattr(module, "named_modules", None)
         self.nodes = tuple(named_modules()) if callable(named_modules) else (("", module),)
@@ -40,19 +40,35 @@ class ModuleSchema:
         )
         self._effect_hooks = ()
         self._effect_forwards = ()
+        self._call_guards = tuple(
+            (child, type(child), field, getattr(type(child), field, _ABSENT), child.__dict__.get(field, _ABSENT))
+            for child in self.modules for field in (
+                "__call__", "_call_impl", "_wrapped_call_impl", "_compiled_call_impl",
+                "__getattr__", "__getattribute__", "__setattr__",
+            )
+        ) if freeze_call else ()
         self.replay_rng = True
         contract = get_forward_rng_contract(module)
-        if contract is not None and not contract.uses_rng:
+        rng_free = contract is not None and not contract.uses_rng
+        if freeze_call or rng_free:
             import torch.nn.modules.module as module_runtime
 
+            hook_names = ("_forward_pre_hooks", "_forward_hooks")
             global_names = ("_global_forward_pre_hooks", "_global_forward_hooks")
+            if freeze_call:
+                hook_names += ("_forward_pre_hooks_with_kwargs", "_forward_hooks_with_kwargs",
+                               "_forward_hooks_always_called", "_backward_pre_hooks", "_backward_hooks")
+                global_names += tuple(name for name in (
+                    "_global_forward_hooks_always_called", "_global_forward_hooks_with_kwargs",
+                    "_global_forward_pre_hooks_with_kwargs", "_global_backward_pre_hooks", "_global_backward_hooks",
+                ) if hasattr(module_runtime, name))
             if all(hasattr(module_runtime, name) for name in global_names):
                 self._effect_hooks = tuple(
                     (child, name, tuple(getattr(child, name).items()))
-                    for child in self.modules for name in ("_forward_pre_hooks", "_forward_hooks")
+                    for child in self.modules for name in hook_names
                 ) + tuple((module_runtime, name, tuple(getattr(module_runtime, name).items()))
                           for name in global_names)
-                self.replay_rng = any(entries for _, _, entries in self._effect_hooks)
+                self.replay_rng = not rng_free or any(entries for _, _, entries in self._effect_hooks)
                 self._effect_forwards = tuple(
                     (child, getattr(type(child), "forward", _ABSENT), child.__dict__.get("forward", _ABSENT))
                     for child in self.modules
@@ -108,6 +124,10 @@ class ModuleSchema:
             if (getattr(type(child), "forward", _ABSENT) is not class_forward
                     or child.__dict__.get("forward", _ABSENT) is not instance_forward):
                 raise RuntimeError("Forward implementation changed; rebuild the adapter")
+        for child, owner_type, field, class_value, instance_value in self._call_guards:
+            if (type(child) is not owner_type or getattr(owner_type, field, _ABSENT) is not class_value
+                    or child.__dict__.get(field, _ABSENT) is not instance_value):
+                raise RuntimeError("Module call implementation changed; rebuild the adapter")
 
     def training(self) -> tuple[bool, ...]:
         return tuple(child.training for child in self.modules)

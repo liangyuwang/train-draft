@@ -21,6 +21,7 @@ class ParameterInjection:
     def __init__(self, module: Any, names: Mapping[str, str], *, modules: tuple[Any, ...] = (),
                  buffer_names: Sequence[str] = ()) -> None:
         self.module = module
+        self._call = module
         self.names = frozenset(names)
         self.buffer_names = frozenset(buffer_names)
         self.slots: tuple[tuple[Any, str, str], ...] | None = None
@@ -57,6 +58,59 @@ class ParameterInjection:
         self._identities = tuple(id(owner._parameters[attribute]) for owner, attribute, _ in self.slots)
         self._alias_pattern = self._aliases(self._identities)
 
+    def compile(self, options: Mapping[str, Any]) -> None:
+        """Prepare only the module call; installation and restoration stay eager.
+
+        Compile caches belong to PyTorch and guard current tensor arguments.
+        They must not freeze weights or capture lease storage in CUDA graphs.
+        The adapter owns when this preparation is selected and its schema guards.
+        """
+        import torch
+
+        if self.slots is None:
+            raise ValueError("Compiled injection requires ordinary registered tensor slots")
+        if not isinstance(options, Mapping):
+            raise TypeError("compile_options must be a mapping or None")
+        settings = dict(options)
+        unknown = settings.keys() - {"backend", "fullgraph", "dynamic", "options"}
+        if unknown:
+            raise ValueError(f"Unsupported compile_options: {sorted(unknown)}")
+        settings.setdefault("fullgraph", True)
+        if type(settings["fullgraph"]) is not bool:
+            raise TypeError("compile fullgraph must be bool")
+        if settings.get("dynamic") is not None and type(settings["dynamic"]) is not bool:
+            raise TypeError("compile dynamic must be bool or None")
+        backend = settings.get("backend", "inductor")
+        if not isinstance(backend, str) and not callable(backend):
+            raise TypeError("compile backend must be a name or callable")
+        if backend == "cudagraphs":
+            raise ValueError("Compiled injection does not own CUDA graph storage lifetimes")
+        if settings.get("options") is not None:
+            if not isinstance(settings["options"], Mapping):
+                raise TypeError("compile backend options must be a mapping")
+            settings["options"] = dict(settings["options"])
+        if backend == "inductor":
+            native = dict(settings.get("options") or {})
+            # Fresh inputs may reference recycled runtime slots. Keep parameters
+            # dynamic and preserve the caller's ordinary generator operations.
+            required = {"triton.cudagraphs": False, "freezing": False, "fallback_random": True}
+            for name, value in required.items():
+                if name in native and native[name] is not value:
+                    raise ValueError(f"Compiled injection requires {name}={value}")
+                native[name] = value
+            settings["options"] = native
+        module = self.module
+
+        def calculate(input: Any, **kwargs: Any) -> Any:
+            return module(input, **kwargs)
+
+        # Dynamo caches per code object. Factories may create a distinct module
+        # class for every layer, exhausting a shared forward's specialization
+        # limit. Give each prepared region its own bounded cache without changing
+        # module methods, aliases, effect declarations or global compiler limits.
+        calculate.__code__ = calculate.__code__.replace()
+        self._call = torch.compile(calculate, **settings)
+
     @staticmethod
     def _aliases(identities: tuple[int, ...]) -> tuple[int, ...]:
         seen = {}
@@ -92,7 +146,7 @@ class ParameterInjection:
         if ({} if buffers is None else buffers).keys() != self.buffer_names:
             raise ValueError("Injected buffer names differ from the prepared module schema")
         with self._installed(parameters, buffers):
-            return self.module(input, **({} if kwargs is None else kwargs))
+            return self._call(input, **({} if kwargs is None else kwargs))
 
     @contextmanager
     def _installed(self, parameters: Mapping[str, Any], buffers: Mapping[str, Any] | None) -> Iterator[None]:

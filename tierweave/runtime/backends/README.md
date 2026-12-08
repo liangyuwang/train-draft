@@ -55,6 +55,16 @@ when recomputation needs capture/replay; checkpointing owns its RNG schema and
 restore ordering. The helpers operate on CPU and explicitly selected CUDA
 streams and validate native state formats without changing live generators.
 
+`ParameterInjection.compile` prepares an optional Torch calculation callable;
+parameter installation and exception-safe restoration remain outside it. Callers
+own schema/hook admission and state policy. The default Inductor path keeps
+weights dynamic and ordinary RNG operations, and disables CUDA graphs because
+this callable does not own runtime slots or output lifetimes. Unsupported
+custom attribute schemas reject explicit compilation. External compiler caches
+and workspaces retain their own memory accounting; no weight lease or invocation
+tensor is cached by parameter injection. See the adapter's
+[compilation contract](../../../docs/gpt.md#optional-block-computation-compilation).
+
 Transport selection belongs to [communication backends](../../communication/backends/README.md),
 and training policy belongs to [training](../../training/README.md). Keep model
 kernels, optimizer mathematics and scheduling decisions with those owners.

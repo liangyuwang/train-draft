@@ -57,6 +57,38 @@ remain reusable. Resume continues the schedule at the restored training step.
 See the [runtime optimizer contract](../../../docs/optimizers.md#runtime-hyperparameters)
 for other adjustable hyperparameters and parameter-group bindings.
 
+## Optional block compilation
+
+`--compile-blocks` selects `torch.compile` for each declared execution block,
+including the embedding and output head. The default remains eager execution;
+`--no-compile-blocks` overrides an enabled JSON setting. The existing training
+adapter injects the current leased weights before the compiled call and owns
+retain/recompute, gradients and cleanup afterward. Tied embedding/head weights
+still share one store key; compilation does not change optimizer ownership or
+checkpoint tensor names.
+
+```sh
+TORCH_LOGS=graph_breaks,recompiles python -m examples.nanogpt.training.train \
+  --device cuda --dtype bfloat16 --compile-blocks \
+  --out-dir runs/nanogpt-compiled
+```
+
+The default `--compile-backend inductor` requires an existing working compiler
+toolchain. `--compile-backend aot_eager` is useful for capture/autograd correctness
+checks; it is not an optimized-kernel benchmark. Each block requires full-graph
+capture, so unsupported operations or selected kernels raise instead of silently
+selecting partial compilation. Optional Attention implementations must support
+the installed Torch/compiler version. The framework's
+[training adapter guide](../../../tierweave/training/adapters/README.md) describes
+the compile boundary and backend restrictions.
+
+Compilation is lazy: initial forward and gradient-enabled replay calls may each
+compile a specialization. Measure warmed steps separately, and use
+`TORCH_LOGS=graph_breaks,recompiles` to inspect capture and guard failures. The
+example keeps evaluation eager. Compiled artifacts are process-local, are not
+checkpoint state, and are rebuilt after resume. Repeat the compile settings when
+resuming a run. No automatic block merging or inference compilation is enabled.
+
 ## CPU smoke run
 
 ```sh

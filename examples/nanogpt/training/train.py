@@ -31,7 +31,11 @@ def parse_args(argv=None):
     defaults = TrainConfig()
     for field in fields(TrainConfig):
         value = getattr(defaults, field.name)
-        parser.add_argument("--" + field.name.replace("_", "-"), type=type(value), default=None)
+        argument = "--" + field.name.replace("_", "-")
+        if type(value) is bool:
+            parser.add_argument(argument, action=argparse.BooleanOptionalAction, default=None)
+        else:
+            parser.add_argument(argument, type=type(value), default=None)
     for name in ("vocab_size", "block_size", "n_layer", "n_head", "n_embd"):
         parser.add_argument("--" + name.replace("_", "-"), type=int, default=None)
     parser.add_argument("--dropout", type=float, default=None)
@@ -166,6 +170,7 @@ def run(args, model_options, config):
                     entry.backing.numel() for entry in session.store.entries.values()),
                     "world_size": world_size, "tokens_per_step": tokens_per_step,
                     "optimizer": config.optimizer, "muon_unit": config.muon_unit, "start_step": start,
+                    "compile_blocks": config.compile_blocks, "compile_backend": config.compile_backend,
                     "checkpoint_mode": config.checkpoint_mode}), flush=True)
             for step in range(start, config.steps):
                 rate = learning_rate(config, step)

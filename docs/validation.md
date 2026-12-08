@@ -1,5 +1,54 @@
 # Validation boundaries
 
+## Optional training block compilation (2026-12-07)
+
+The complete suite ran **2,047 tests with 32 skips and no failures** in
+118.341 seconds on Python 3.11.10/PyTorch 2.5.1, macOS ARM64 CPU. Existing
+training, inference, checkpoint and distributed regressions passed. Tests used
+the existing environment with `OMP_NUM_THREADS=1`; Gloo/OpenMP IPC required
+execution outside the restricted sandbox. No dependencies were installed.
+
+[`test_block_compile.py`](../tests/test_block_compile.py) exercises real
+`aot_eager` capture/autograd for retain/recompute, successive fresh weight
+versions, poisoned retired storage, meta placeholders, tied aliases, hooks,
+packed gradient ownership and dropout RNG replay. Counting compiler callbacks
+verify warm reuse and shape specialization without retaining example tensors.
+Tests also check failure restoration, saved/current step controls, retired
+invocation weak references, forward/call and hook invalidation, unchanged eager
+defaults and rejection of unsafe compiler options.
+
+[`test_block_compile_parallel.py`](../tests/test_block_compile_parallel.py)
+runs two real Gloo ranks. A differentiable all-reduce inside a full-graph
+compiled block matches analytic output/input/weight gradients across both
+activation policies and successive versions. The existing prepared native TP
+Attention passes explicit partial-compilation comparisons against eager with
+the same leases, parameters and protocol contracts. Tests observe actual
+`CompiledFunctionBackward` execution instead of treating an enabled flag as
+evidence of compilation. Native TP full-graph capture on this Torch version
+still rejects its inference-mode check; no component guard was removed.
+
+[`test_nanogpt_compile.py`](../tests/test_nanogpt_compile.py) checks the opt-in
+CLI/configuration and two AdamW updates against a complete eager model, including
+dropout, shared embedding/head weights, retained/resident and recomputed/streamed
+execution, snapshot optimizer state and drained resources. A 12-layer model
+performs two updates without exhausting a shared forward-code specialization
+limit. Per-region code identity fixes that case without raising global cache
+limits or modifying module forwards.
+
+The native CPU Inductor numerical test is skipped because the existing Python
+environment lacks `Python.h`; a separate probe failed at native C++ compilation
+before numerical execution. Safe Inductor option preparation is checked, but
+`aot_eager` results do not establish Inductor fusion, NVIDIA GPU correctness,
+throughput or memory usage. External TE/DeepEP/DeepGEMM/SonicMoE/FlashComm compile
+support is not newly certified. Existing explicit rejection guards remain.
+See the [compilation contract](gpt.md#optional-block-computation-compilation)
+for ownership, supported options and full/partial-graph boundaries.
+
+Static validation checked 467 Python files and 214 project modules with zero
+errors. Changed documentation links and `git diff --check` passed. No inference
+compilation, task/block merging, global compiler-cache override or compatibility
+path was added.
+
 ## Resident weight publication without per-step host mirrors (2026-12-07)
 
 The final complete suite ran **2,026 tests with 31 skips and no failures** in

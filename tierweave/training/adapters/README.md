@@ -47,6 +47,15 @@ exceptions. Unknown/custom schemas retain the full functional-call fallback.
 Current injected tensors and autograd leaves belong to one invocation; cached
 physical storage views must be detached into fresh leaves on every use.
 
+`FunctionalBlock` and `gpt_invocations` accept optional `compile_options` for the
+existing calculation boundary; `None` keeps eager execution. Preparation reuses
+runtime parameter injection, while autograd/replay, schema guards and completion
+remain here. All built-in invocation factories forward the option without
+changing their declared communication protocols. Compiled adapters freeze hook
+inventories and forward/call implementations even when RNG replay is required. See the
+[compilation contract](../../../docs/gpt.md#optional-block-computation-compilation)
+for options, cache ownership, diagnostics and component limitations.
+
 Forward RNG replay may be skipped only with an explicit
 `core.module_effects.ForwardRNGContract`. Unknown implementations and existing
 hooks retain replay. Changing declarations, guarded scalar configuration,

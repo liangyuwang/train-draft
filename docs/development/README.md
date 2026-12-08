@@ -410,6 +410,18 @@ or fewer Python calls does not establish CUDA overlap or end-to-end throughput.
 Kernel fusion and reference backward replacements remain separate mathematical
 changes requiring their own numerical and backend validation.
 
+For optional computation compilation, keep parameter installation, leases,
+versions, replay policy and completion retirement with their existing owners.
+Compile the selected calculation region, not the engine's scheduling/state
+transaction. Verify current weights, alias/layout gradients, RNG replay and
+exception restoration, plus warm-cache reuse and structural invalidation.
+Report full-graph capture, partial compilation and eager execution separately;
+a communication declaration does not prove compiler compatibility. Preserve
+existing native-backend rejection guards until that backend is validated.
+The [training block compile contract](../gpt.md#optional-block-computation-compilation)
+records the initial scope without making one model block the permanent maximum
+compilation region.
+
 ## Documentation maintenance
 
 Keep the root README focused on project scope, quick start and reading routes.

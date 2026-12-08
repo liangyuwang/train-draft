@@ -31,6 +31,8 @@ class TrainConfig:
     residency: str = "resident"
     activation_policy: str = "recompute"
     attention: str = "sdpa"
+    compile_blocks: bool = False
+    compile_backend: str = "inductor"
     seed: int = 1337
     eval_interval: int = 5
     eval_batches: int = 2
@@ -40,6 +42,11 @@ class TrainConfig:
     max_pinned_mib: int = 1024
 
     def __post_init__(self):
+        if type(self.compile_blocks) is not bool:
+            raise TypeError("compile_blocks must be a bool")
+        if (not isinstance(self.compile_backend, str) or not self.compile_backend
+                or self.compile_backend.strip() != self.compile_backend):
+            raise ValueError("compile_backend must be a nonempty backend name")
         positive = ("steps", "batch_size", "microbatches", "decay_steps", "eval_batches", "max_pinned_mib")
         nonnegative = ("warmup_steps", "seed", "eval_interval", "save_interval", "checkpoint_staging_mib")
         for name in (*positive, *nonnegative):

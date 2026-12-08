@@ -250,6 +250,99 @@ training components must obey the buffer-free, pure functional/recompute contrac
 in-place parameter/input changes or mutable hidden state. This first adapter
 requires trainable parameters and rejects ties across execution blocks.
 
+### Optional block computation compilation
+
+Training adapters can compile each declared execution unit without changing its
+parameter names, storage layout or task graph:
+
+```python
+calls = gpt_invocations(model, activation_policy="recompute", compile_options={})
+# Select a diagnostic backend without native code generation:
+calls = gpt_invocations(model, compile_options={"backend": "aot_eager"})
+```
+
+`FunctionalBlock(..., compile_options=...)` exposes the same option for explicit
+invocations. `None`, the default, keeps eager execution; an empty mapping selects
+Inductor and `fullgraph=True`. Accepted keys are `backend`, `fullgraph`, `dynamic`
+and backend `options`, following the corresponding
+[PyTorch compile arguments](https://docs.pytorch.org/docs/stable/generated/torch.compile.html).
+Compilation is lazy at the first calculation of each shape/grad-mode variant.
+Recompute may prepare separate no-grad forward and differentiable replay graphs.
+Constructing the adapter alone does not prove that its selected component compiles.
+
+Parameter installation/restoration, schema checks, RNG capture/replay, weight
+leases, version checks, gradient accumulation and communication completion stay
+outside the compiled call. Each call reads its freshly injected tensors, including
+logical views of packed storage; compiled execution must not capture a previous
+lease or change aliases. Ordinary registered tensor slots are required for this
+path. Custom attribute semantics retain strict functional injection when eager,
+and an explicit compile request is rejected rather than silently ignored.
+The module blueprint may still move to `meta` after adaptation.
+
+Inductor uses `fallback_random=True` to preserve the ordinary generator operations
+across no-grad forward and grad-enabled replay. It also requires `freezing=False`
+and `triton.cudagraphs=False`: runtime owns weight-slot reuse and output lifetimes.
+Conflicting options and the `cudagraphs` backend are rejected. There is no `mode`
+shortcut; backend tuning can use `options`, for example `max_autotune=True`, while
+keeping these requirements. Custom compiler backends must preserve dynamic
+parameters, RNG replay and the adapter's current-stream completion contract.
+Compiler-generated workspaces and code caches are owned by the external backend,
+not accounted as TierWeave storage slots; this path makes no peak-memory claim.
+
+The adapter owns the prepared callable and module references; PyTorch owns code
+and guard caches keyed by tensor metadata, grad mode and guarded computation
+state. Each prepared region has its own calculation code object, so factory-created
+layer classes do not exhaust another region's specialization limit. This does not
+modify module forwards or increase global compiler cache limits. Numeric weight
+versions and invocation-specific leaves are inputs, not
+cache entries. PyTorch bounds recompilation with its version-specific cache limits;
+it may specialize for new shapes. Changing topology, layouts, hook inventories or
+forward/call implementations requires rebuilding the adapter. Existing declarations
+guard computation settings; unchecked mutations are not runtime controls.
+No cache owned by TierWeave retains inputs, gradients or leases after retirement.
+
+`fullgraph=True` exposes unsupported capture as an error. Setting
+`fullgraph=False` explicitly allows compiled regions separated by eager graph
+breaks; it is not evidence that the whole block compiled. Use
+`TORCH_LOGS="graph_breaks,recompiles"` and a profiler to distinguish capture,
+recompilation and steady-state execution. `backend="eager"` and `"aot_eager"` are
+diagnostic backends, not performance claims. Keep PyTorch error suppression off
+when validating capture, and check its recompilation-limit diagnostics.
+Custom computation that reads `StepContext` or packed views through a Python
+`ContextVar` can also break full-graph capture on the tested PyTorch version.
+Explicit partial compilation still receives the current forward controls and
+restores that forward's saved controls during replay; it must not freeze a
+previous invocation's context or routing values.
+Compilation failures follow the existing engine fail-stop contract; restoring
+module parameters does not roll back a failed training step or release outstanding
+runtime readers. Rebuild failed training state as described in the
+[architecture guide](architecture.md).
+
+Communicating units use the same option together with their existing native,
+TE, DeepEP or FlashComm invocation factory. Custom factories receive the
+`compile_options` keyword when compilation is requested and must honor it.
+No group, protocol or completion guarantee is inferred from compilation.
+Supported collective operators may be inside the graph; communication is not a
+blanket exclusion. Current compatibility still depends on the selected component:
+
+- Local PyTorch dense GPT computation has CPU capture/autograd regression tests.
+- Public PyTorch functional all-reduce has a full-graph, two-rank Gloo test through
+  the native adapter. This verifies that the adapter supports compiled communication.
+- Native TP Attention's prepared-input path has a partial-graph CPU test. Its
+  inference-mode check breaks full-graph capture on the tested PyTorch 2.5.1;
+  other TP paths also perform host metadata checks. This is not blanket full-graph
+  certification of all TP/SP components or newer PyTorch versions.
+- Reference EP uses dynamic host routing/split vectors. Dispatch/combine, token
+  order, gradients and replay require backend-specific compilation validation.
+- Existing DeepGEMM, SonicMoE and FlashComm compile rejection guards remain in
+  force. Passing options through their factories does not remove those limits.
+  TE and other optional native libraries need separate native-backend validation.
+
+The region is the already declared execution unit, which can be a block, a
+smaller explicit part or a whole model. This does not merge tasks or change
+offload, recompute or pipeline boundaries. Automatic multi-block region selection,
+CUDA graph ownership and inference compilation are not implemented by this option.
+
 ## Existing libraries and parallel components
 
 Component/block/model factories may import and wrap existing high-performance
