@@ -84,6 +84,33 @@ submissions also claim the device until a subsequent drained graph boundary or
 `close()`. Raw external NCCL
 calls or untracked adapter work must not interleave with this certified schedule.
 
+## Gradient bucket readiness
+
+Training keeps the globally declared bucket order, which the bucket planner
+derives from final gradient contributions. In the ordinary step schedule, each
+bucket's subgroup reduction is followed by its replicated-owner all-reduce,
+before moving to the next bucket. DDP uses singleton subgroups; HSDP first
+reduces inside each shard subgroup and then synchronizes its corresponding
+owners. Ranks without a local owner synchronization reserve the same global
+ordinal interval. Rank-local timing never chooses collective order.
+
+This avoids making an early bucket's owner synchronization wait for all later
+bucket reductions. Serial communication retains its required completion chain;
+concurrent queues retain their launch order and actual data dependencies.
+Gradient tasks use the existing task priority so capacity planning does not
+put ready communication behind later backward producers merely by task name.
+The PP joint planner gives a ready owner synchronization precedence over later
+bucket reductions while keeping ready PP transfers first. PP's conservative
+stage readiness, paired exchanges and slot gates are unchanged.
+
+Every reduction still waits for all final bucket contributions, including
+shared parameters and CPU gradient accumulation. Statistics, finite/clipping
+acceptance, bounded optimizer windows, publication readers and actual-completion
+retirement keep their existing dependencies. Coalescing considers the resulting
+schedule and may select fewer batches; it does not delay a ready bucket to fill
+a batch. This ordering exposes an overlap opportunity, not a measured GPU
+speedup or a guarantee of physical overlap.
+
 ## Low-level graph callers
 
 `TrainingEngine.train_step()` performs negotiation and certification, and derives

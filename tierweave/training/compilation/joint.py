@@ -125,8 +125,9 @@ def plan_joint_communication(
     ready upstream activation gradient.
 
     Explicit optimizer sharding requires planned buckets. Disjoint subgroups
-    share each bucket's reduce/publish ordinal, then the owners synchronize
-    their reduced gradients before statistics or any publication.
+    share each bucket's reduce/publish ordinal. Ready owner synchronization
+    precedes later bucket reductions, while ready PP transfers keep precedence.
+    Owners synchronize before statistics or any publication.
 
     A paired pipeline exchange occupies one ordinal: its constituent transfers
     are posted together and must not acquire sequential completion edges here.
@@ -347,13 +348,13 @@ def plan_joint_communication(
             last_backward(rank, registry[member].stage)
             for member in bucket.keys for rank in groups[registry[member].group].ranks
         ))
-        priority[reduction] = (1, index)
+        priority[reduction] = (1, 2 * index)
         update_nodes[reduction] = reduction
         ready_nodes[key] = reduction
         if bucket.owner_group is not None and bucket.owner_group.size > 1:
             synchronization = f"owner_sync/{key}"
             dependencies[synchronization] = (reduction,)
-            priority[synchronization] = (2, index)
+            priority[synchronization] = (1, 2 * index + 1)
             update_nodes[synchronization] = synchronization
             ready_nodes[key] = synchronization
     if statistics:

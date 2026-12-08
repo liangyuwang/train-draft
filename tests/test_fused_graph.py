@@ -192,6 +192,27 @@ class FusedGraphTests(unittest.TestCase):
         self.assertEqual(dependencies["e"], ("c", "d"))
         graph.validate()
 
+    def test_admission_respects_ready_priority_without_bypassing_completion(self):
+        for policy, resources in ((SchedulingPolicy(max_in_flight=1), {}),
+                                  (SchedulingPolicy({"slot": 1}), {"slot": 1})):
+            with self.subTest(policy=policy):
+                graph = TaskGraph(scheduling=policy)
+                graph.add(Task("producer", Lane.COMPUTE, action, resources=resources))
+                graph.add(Task("a_later", Lane.COMPUTE, action, ("producer",), resources=resources))
+                graph.add(Task("z_ready", Lane.COMM, action, ("producer",), priority=10,
+                               resources=resources))
+                dependencies = graph.effective_dependencies()
+                self.assertEqual(dependencies["z_ready"], ("producer",))
+                self.assertIn("z_ready", dependencies["a_later"])
+                graph.validate()
+
+    def test_admission_priority_cannot_reorder_collective_sequence(self):
+        graph = TaskGraph(scheduling=SchedulingPolicy(max_in_flight=1))
+        graph.add(Task("first", Lane.COMM, action, communication_order=0))
+        graph.add(Task("second", Lane.COMM, action, priority=100, communication_order=1))
+        self.assertIn("first", graph.effective_dependencies()["second"])
+        self.assertEqual(graph.topological_order(include_communication=True), ("first", "second"))
+
     def test_unknown_and_oversized_claims_fail_before_execution(self):
         for capacities, resources, message in (
             ({}, {"scratch": 1}, "No scheduling capacity"),

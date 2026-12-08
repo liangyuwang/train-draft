@@ -71,6 +71,14 @@ dependencies, resources or policy changes the signature and rebuilds it.
 The executor keeps a ready queue driven by submission and completion changes,
 while checking backend readiness and resource capacity at admission.
 
+Certified FIFO and capacity gates use descending `Task.priority` among
+topologically ready tasks, with task IDs breaking ties. Dependencies and the
+declared collective launch order take precedence over priority. This keeps
+admission waves from defeating the executor's priority before execution starts;
+capacity limits and completion-based resource retirement are unchanged. The
+priority is already part of graph identity, so changes rebuild and recertify the
+prepared schedule rather than selecting a new order from rank-local timing.
+
 ## Phase compatibility
 
 Every phase must reference exactly the existing store's parameter keys. Shared

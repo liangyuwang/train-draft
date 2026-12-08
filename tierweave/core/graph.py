@@ -208,7 +208,9 @@ class GraphExecutionPlan:
             object.__setattr__(self, name, tuple(getattr(self, name)))
 
 
-def _topological_order(dependencies: Mapping[str, Sequence[str]]) -> tuple[str, ...]:
+def _topological_order(
+    dependencies: Mapping[str, Sequence[str]], *, priorities: Mapping[str, int] | None = None,
+) -> tuple[str, ...]:
     """Deterministic task order without calling graph dependency construction."""
     import heapq
 
@@ -219,16 +221,17 @@ def _topological_order(dependencies: Mapping[str, Sequence[str]]) -> tuple[str, 
             if dep not in dependencies:
                 raise ValueError(f"Task {key!r} depends on missing task {dep!r}")
             successors[dep].append(key)
-    ready = [key for key, count in indegree.items() if count == 0]
+    priorities = {} if priorities is None else priorities
+    ready = [(-priorities.get(key, 0), key) for key, count in indegree.items() if count == 0]
     heapq.heapify(ready)
     order: list[str] = []
     while ready:
-        key = heapq.heappop(ready)
+        _, key = heapq.heappop(ready)
         order.append(key)
         for successor in successors[key]:
             indegree[successor] -= 1
             if indegree[successor] == 0:
-                heapq.heappush(ready, successor)
+                heapq.heappush(ready, (-priorities.get(successor, 0), successor))
     if len(order) != len(dependencies):
         blocked = sorted(key for key, degree in indegree.items() if degree)
         raise ValueError(f"Dependency cycle: {blocked}")
@@ -394,7 +397,10 @@ class TaskGraph:
             return result
 
         combined = {key: tuple(dict.fromkeys((*deps, *launches[key]))) for key, deps in result.items()}
-        order = _topological_order(combined)
+        # Use the executor's declared priority before imposing FIFO/capacity
+        # gates. Lexical task names must not push ready high-priority work
+        # behind later producers; dependencies and launch order still win.
+        order = _topological_order(combined, priorities={key: task.priority for key, task in self._tasks.items()})
         previous_lane: dict[tuple[Lane, str | None], str] = {}
         for key in order:
             task = self._tasks[key]

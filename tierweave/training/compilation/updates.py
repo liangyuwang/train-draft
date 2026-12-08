@@ -124,7 +124,9 @@ class UpdateGraphBuilder:
     A caller integrating P2P and collectives supplies globally agreed order IDs
     under ``reduce/{bucket_id}``, ``owner_sync/{bucket_id}`` (hybrid owners only),
     ``statistics`` and ``publish/{bucket_id}``. Otherwise the default ordering is
-    subgroup reductions, owner synchronization, statistics, then publications.
+    each bucket's subgroup reduction followed by its owner synchronization,
+    then statistics and publications. The declared global bucket order is
+    preserved; rank-local completion timing never selects collective order.
     Only local keys (and statistics when enabled) need custom entries. Keys are
     processed in the supplied order to bound optimizer/publication windows;
     custom communication order must be compatible with those slot lifetimes.
@@ -207,14 +209,16 @@ class UpdateGraphBuilder:
         required.extend(collective_token(group, phase) for group, phase in task_schedule
                         if store.rank in group.group.ranks)
         if communication_orders is None:
-            # Use the global layout even on ranks that own no replica. A fixed
-            # bucket-sized interval keeps the statistics order world-consistent.
+            # Keep a ready bucket's owner synchronization ahead of later
+            # reductions. Use the global layout even on ranks with no local
+            # owner sync, so reserved ordinals remain world-consistent.
             has_owner_sync = any(getattr(bucket, "owner_group", None) is not None and bucket.owner_group.size > 1
                                  for bucket in (layout.buckets if layout is not None else self.buckets))
-            statistics_order = len(index) * (2 if has_owner_sync else 1)
+            stride = 2 if has_owner_sync else 1
+            statistics_order = len(index) * stride
             orders = {
-                **{f"reduce/{bucket.id}": index[bucket.id] for bucket in self.buckets},
-                **{f"owner_sync/{bucket.id}": len(index) + index[bucket.id]
+                **{f"reduce/{bucket.id}": stride * index[bucket.id] for bucket in self.buckets},
+                **{f"owner_sync/{bucket.id}": stride * index[bucket.id] + 1
                    for bucket in self.buckets if bucket.id in self.owner_groups},
                 **{collective_token(group, phase): statistics_order + 1 + position
                    for position, (group, phase) in enumerate(task_schedule)},
@@ -325,7 +329,7 @@ class UpdateGraphBuilder:
             owner = self.local_owners[key]
             reductions[key] = add(f"reduce/{key}", Lane.CPU_COMM if cpu else Lane.COMM, reduce,
                                   (*(last_backward[member] for member in bucket.keys),
-                                   *reduction_dependencies), order=order,
+                                   *reduction_dependencies), order=order, priority=10,
                                   communication_queue=group if not cpu and self.communicator is not None else None)
             subgroup_reductions[key] = reductions[key]
             if not cpu and self.communicator is not None:
@@ -346,7 +350,7 @@ class UpdateGraphBuilder:
 
                 order = self.orders[f"owner_sync/{key}"]
                 reductions[key] = add(f"owner_sync/{key}", Lane.CPU_COMM if cpu else Lane.COMM,
-                    synchronize_owners, (reductions[key],), order=order,
+                    synchronize_owners, (reductions[key],), order=order, priority=10,
                     communication_queue=None if cpu else owner_group)
                 if not cpu:
                     collective_inputs[reductions[key]] = lambda ctx, key=key: self.store.bucket_gradient(key)

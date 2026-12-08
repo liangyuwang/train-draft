@@ -1,5 +1,35 @@
 # Validation boundaries
 
+## Ready replicated-gradient communication (2026-12-08)
+
+The complete suite ran **2,103 tests with 36 skips and no failures** in
+118.823 seconds on the existing Python 3.11.10/PyTorch 2.5.1 macOS ARM64 CPU
+environment, with `OMP_NUM_THREADS=1` and `MKL_NUM_THREADS=1`. Local distributed
+IPC required execution outside the restricted sandbox; no dependencies were
+installed. Static validation checked 478 Python files and 217 project modules
+with zero errors; `git diff --check` passed.
+
+[`test_gradient_communication_order.py`](../tests/test_gradient_communication_order.py)
+checks four-rank DDP/HSDP bucket ordering in serial and concurrent modes,
+CPU/device/mixed gradient layouts, shared-parameter final contributions and
+statistics/acceptance/publication fences. Its 24-block, two-microbatch compiled
+graph verifies that the default 64-task admission waves do not make the first
+owner synchronization wait for later backward producers. Multi-bucket PP graphs
+retain joint certification and optimizer/prefetch windows of one and two.
+
+[`test_fused_graph.py`](../tests/test_fused_graph.py) checks priority-aware
+capacity admission without bypassing resource limits, producer completion or
+collective launch order. The VPP clipping regression checks the actual CPU
+gradient accumulation producer, separately retaining the public input-gradient
+projection in the final completion dependencies. Existing four-rank Gloo
+training tests cover DDP/HSDP numerical updates, shared CPU gradients, mixed
+placements, checkpoint restore and released leases. The full suite also covers
+inference, coalescing, PP/VPP and compiled optimizer paths.
+
+These results establish dependency and CPU numerical behavior, not physical
+NCCL overlap or NVIDIA GPU throughput. No block merging or new communication
+stream/lifetime mechanism was introduced.
+
 ## Replicated optimizer choices and checkpoint audits (2026-12-08)
 
 The complete suite ran **2,077 tests with 33 skips and no failures** in

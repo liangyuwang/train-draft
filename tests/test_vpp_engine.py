@@ -150,7 +150,17 @@ class VirtualPipelineEngineTests(unittest.TestCase):
         for rank, plan in plans.items():
             deps = ancestors(plan.graph, "step0/global_statistics")
             for stage in range(model.mesh.stage_of(rank), 4, 2):
-                self.assertIn(f"pipeline.stage{stage}.mb3.backward", deps)
+                bucket = model.layout_plan.bucket_for_parameter(f"p{stage}")
+                boundary = f"pipeline.stage{stage}.mb3.backward"
+                # CPU parameter gradients finish at accumulation. The public
+                # backward task separately projects the PP input gradient.
+                producer = (f"step0/chunk{stage}/mb3/b0/gradient_accumulate"
+                            if bucket.gradient_residency == "cpu" else boundary)
+                reduction = f"step0/reduce/{bucket.id}"
+                self.assertIn(producer, plan.graph.tasks[reduction].dependencies)
+                self.assertIn(producer, deps)
+                self.assertIn(reduction, deps)
+                self.assertIn(boundary, ancestors(plan.graph, plan.result_id))
             for key, task in plan.graph.tasks.items():
                 if "/optimizer/" in key and key.endswith("/compute"):
                     self.assertIn("step0/global_statistics", ancestors(plan.graph, key))
