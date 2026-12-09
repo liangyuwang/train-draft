@@ -194,6 +194,77 @@ class TrainingCUDAGraphTests(unittest.TestCase):
             torch.testing.assert_close(sink.gradients[key], value)
         self.assertEqual([graph.calls for graph in graphs], counts)
 
+    def test_upstream_gradient_autograd_history_does_not_disable_replay(self):
+        torch = self.torch
+        module = self.component()
+        block, lease = self.block(module), self.lease(module)
+        x = torch.randn(2, 3, 8)
+        graphs = self.prepare(block, x, lease)
+        record = block.forward(x, lease, 0)
+        seed = torch.randn_like(record.output, requires_grad=True)
+        dy = seed * 2
+        expected, gradients, dx = self.reference(module, lease, x, dy)
+        saved, version = dy.detach().clone(), dy._version
+        sink = _Sink()
+        actual = block.backward(record, dy, lease, sink)
+        self.assertEqual(graphs[1].calls, 1, "Upstream autograd history must not cause an eager miss")
+        torch.testing.assert_close(record.output, expected)
+        torch.testing.assert_close(actual, dx)
+        for key, gradient in gradients.items():
+            torch.testing.assert_close(sink.gradients[key], gradient)
+        torch.testing.assert_close(dy, saved)
+        self.assertEqual(dy._version, version)
+        self.assertTrue(dy.requires_grad)
+        self.assertIsNotNone(dy.grad_fn)
+        self.assertIsNone(seed.grad)
+        self.assertFalse(actual.requires_grad)
+        record.release()
+
+    def test_compiled_calls_reject_before_native_graph_preparation(self):
+        torch = self.torch
+        if not hasattr(torch, "compile"):
+            self.skipTest("Requires torch.compile")
+        for kind in ("options", "inplace_root", "inplace_child", "wrapped_root", "wrapped_child",
+                     "compiled_forward", "compiled_child_forward"):
+            with self.subTest(kind=kind):
+                module = self.component()
+                options = None
+                if kind == "options":
+                    options = {"backend": "eager"}
+                elif kind == "inplace_root":
+                    module.compile(backend="eager")
+                elif kind == "inplace_child":
+                    module.up.compile(backend="eager")
+                elif kind == "wrapped_root":
+                    module = torch.compile(torch.nn.Linear(8, 8), backend="eager")
+                elif kind == "wrapped_child":
+                    module = torch.nn.Sequential(torch.compile(torch.nn.Linear(8, 8), backend="eager"))
+                elif kind == "compiled_forward":
+                    module.forward = torch.compile(module.forward, backend="eager")
+                else:
+                    module.up.forward = torch.compile(module.up.forward, backend="eager")
+                block = self.Block(module, {name: name for name, _ in module.named_parameters()},
+                                   compile_options=options)
+                with patch("tierweave.runtime.backends.graphs.prepare_cuda_graph") as prepare:
+                    with self.assertRaisesRegex(ValueError, "requires uncompiled"):
+                        block.prepare_graph(torch.randn(2, 3, 8), self.lease(module))
+                    prepare.assert_not_called()
+                self.assertEqual(block.graph_nbytes, 0)
+
+    def test_compile_after_graph_preparation_invalidates_the_adapter(self):
+        torch = self.torch
+        if not hasattr(torch, "compile"):
+            self.skipTest("Requires torch.compile")
+        module = self.component()
+        block, lease = self.block(module), self.lease(module)
+        x = torch.randn(2, 3, 8)
+        graphs = self.prepare(block, x, lease)
+        calls = [graph.calls for graph in graphs]
+        module.up.compile(backend="eager")
+        with self.assertRaisesRegex(RuntimeError, "call implementation changed"):
+            block.forward(x, lease, 0)
+        self.assertEqual([graph.calls for graph in graphs], calls)
+
     def test_retain_unknown_and_hooked_calls_reject_before_native_preparation(self):
         torch = self.torch
         local = self.component()
@@ -335,25 +406,38 @@ class TrainingCUDAGraphTests(unittest.TestCase):
 
     def test_native_cuda_forward_and_backward_match_eager(self):
         torch = self.torch
+        from tierweave.runtime.backends.graphs import PreparedCUDAGraph
+
         if not torch.cuda.is_available():
             self.skipTest("Requires NVIDIA GPU")
         module = self.component(device="cuda")
         block, lease = self.block(module), self.lease(module)
         self.addCleanup(block.close_graph)
-        x, dy = torch.randn(2, 3, 8, device="cuda"), torch.randn(2, 3, 8, device="cuda")
+        x = torch.randn(2, 3, 8, device="cuda")
+        dy = torch.randn(2, 3, 8, device="cuda", requires_grad=True) * 2
         block.prepare_graph(x, lease, warmup=2)
+        replays = []
+        native_call = PreparedCUDAGraph.__call__
+
+        def replay(graph, *arguments):
+            replays.append(graph)
+            return native_call(graph, *arguments)
+
         for version in range(2):
             current = self.Lease({key: value + 0.03 * version for key, value in lease.tensors.items()},
                                  tuple(lease.tensors), version)
             expected, gradients, dx = self.reference(module, current, x, dy)
-            record = block.forward(x, current, version)
-            sink = _Sink(version)
-            actual_dx = block.backward(record, dy, current, sink)
+            with patch.object(PreparedCUDAGraph, "__call__", replay):
+                record = block.forward(x, current, version)
+                sink = _Sink(version)
+                actual_dx = block.backward(record, dy, current, sink)
             torch.cuda.synchronize()
             torch.testing.assert_close(record.output, expected)
             torch.testing.assert_close(actual_dx, dx)
             for key, value in gradients.items():
                 torch.testing.assert_close(sink.gradients[key], value)
+            record.release()
+        self.assertEqual(replays, [*block._graphs, *block._graphs])
 
 
 if __name__ == "__main__":

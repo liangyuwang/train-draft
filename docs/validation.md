@@ -1,5 +1,32 @@
 # Validation boundaries
 
+## Native graph review fixes (2026-12-09)
+
+The complete suite ran **2,186 tests with 41 skips and no failures** in
+129.514 seconds in the existing macOS ARM64 CPU/PyTorch environment, with
+`OMP_NUM_THREADS=1` and `MKL_NUM_THREADS=1`. Local Gloo/OpenMP IPC required
+execution outside the restricted sandbox; no dependencies were installed.
+Static validation checked 490 Python files and 220 project modules with zero
+errors. Changed Markdown links and `git diff --check` passed.
+
+- [Training graph tests](../tests/test_training_cuda_graph.py) check that
+  `compile_options`, compiled module wrappers, in-place compilation and compiled
+  forwards on root/child modules reject before native allocation. Compilation
+  after preparation invalidates existing guards. Numerical CPU replay doubles
+  verify that a nonleaf upstream gradient with `requires_grad=True` still hits
+  backward replay, matches eager gradients and preserves the caller's tensor
+  and autograd history.
+- [Inference graph tests](../tests/test_inference_head_graph.py) use the same
+  setup-only native compilation inspection. The CUDA integration test now
+  supplies CPU int64 tokens to the engine and device tokens to its direct model
+  reference. Training and inference CUDA tests assert actual replay calls, so
+  silent eager fallback cannot make the numerical comparisons pass.
+
+The CUDA tests remain skipped without an NVIDIA GPU. Native capture/backward
+compatibility and performance are not established by this run. Input/weight
+copies, detached output copies and separate training graph buffers are unchanged;
+their ownership and costs remain explicit in [native graphs](native_graphs.md).
+
 ## Explicit native graph preparation (2026-12-09)
 
 The complete suite ran **2,181 tests with 41 skips and no failures** in

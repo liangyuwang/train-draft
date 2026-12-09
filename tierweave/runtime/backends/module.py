@@ -70,6 +70,21 @@ class ParameterInjection:
             raise ValueError("Compiled injection requires ordinary registered tensor slots")
         self._call = compile_callable(self.module, options)
 
+    def has_compiled_call(self, modules: Sequence[Any] = ()) -> bool:
+        """Inspect native compilation at an adapter's preparation boundary.
+
+        Adapters supply their already discovered module tree and decide which
+        execution combinations to admit. This does not run on ordinary calls.
+        """
+        if self._call is not self.module:
+            return True
+        from torch._dynamo import OptimizedModule
+
+        return any(isinstance(child, OptimizedModule)
+                   or getattr(child, "_compiled_call_impl", None) is not None
+                   or getattr(getattr(child, "forward", None), "_torchdynamo_orig_callable", None) is not None
+                   for child in modules or (self.module,))
+
     @staticmethod
     def _aliases(identities: tuple[int, ...]) -> tuple[int, ...]:
         seen = {}

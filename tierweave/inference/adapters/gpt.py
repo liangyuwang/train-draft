@@ -365,12 +365,9 @@ def gpt_adapter(model: Any, *, dtype: Any = None,
 
     head_graph = None
     if graph_shapes:
-        from torch._dynamo import OptimizedModule
-
         if adapter.parallel is not None or hasattr(model, "pipeline_layout"):
             raise ValueError("Head graph preparation currently requires local inference")
-        if any(isinstance(module, OptimizedModule) or getattr(module, "_compiled_call_impl", None) is not None
-               for _, module in adapter._guards.nodes):
+        if adapter._injection.has_compiled_call(tuple(module for _, module in adapter._guards.nodes)):
             raise ValueError("Head graph preparation requires uncompiled inference modules")
         for _, module in adapter._guards.nodes:
             adapter._guards.add_attributes(module, ("_compiled_call_impl",))

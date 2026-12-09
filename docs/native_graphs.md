@@ -85,11 +85,16 @@ block.close_graph()
 ```
 
 Initial admission requires a whole-component `cuda_graph` training declaration,
-explicit RNG-free computation, no hooks, ordinary registered parameter slots
-and direct storage. The two independent graphs contain forward math and atomic
-recompute plus `autograd.grad`, respectively. Backward uses the current input,
-original-version weights and upstream gradient. It holds no saved activation
-graph between calls, so several forwards may precede their backwards.
+uncompiled module calls, explicit RNG-free computation, no hooks, ordinary
+registered parameter slots and direct storage. The two independent graphs contain
+forward math and atomic recompute plus `autograd.grad`, respectively. Backward
+uses the current input, original-version weights and upstream gradient. It holds
+no saved activation graph between calls, so several forwards may precede their
+backwards.
+The upstream gradient is a first-order value operand: its autograd history is
+detached without copying or modifying the caller's tensor. A gradient with
+`requires_grad=True` therefore does not cause a graph miss merely for that flag.
+
 Preparing both graphs currently retains two private copies of the component's
 calculation-weight operands. Every replay refreshes its own copy from the live
 lease; this is explicit extra storage and transfer, not a resident-weight reuse
@@ -101,6 +106,14 @@ Different tensor shapes execute normally without online capture. Configuration,
 hooks, implementation, parameter mapping or mode changes invalidate the adapter;
 they do not authorize stale replay. The declared RNG-free contract must cover
 backward too; unknown custom backward randomness is not eligible.
+
+This initial adapter also rejects `compile_options`, native compiled module
+wrappers, in-place `module.compile()` and compiled `forward` wrappers before
+native graph allocation. Training and inference reuse the native compilation
+inspection in `ParameterInjection`; each adapter owns this admission policy.
+This restriction describes the currently supported combinations, not an inherent
+incompatibility between compilation and CUDA Graphs. Ordinary compiled execution
+remains available. Compilation after graph preparation invalidates the adapter.
 
 Weight readers, version checks, gradient submission, optimizer policy and
 publication remain in training. Per-block offload placement is unchanged:

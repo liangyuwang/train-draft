@@ -167,7 +167,8 @@ class FunctionalBlock:
         Select a local, RNG-free whole-component training recipe with explicit
         ``cuda_graph`` capability before constructing this adapter. Its promise
         covers backward as well: no hidden controls, randomness or host effects.
-        Only direct parameters and recompute are admitted in this first path.
+        Only uncompiled module calls, direct parameters and recompute are
+        admitted in this first path.
         Inputs/weights are copied into independent native scratch; leases,
         accumulation, versions and publication remain outside capture. Changed
         tensor geometry uses ordinary execution, without capture on the hot path.
@@ -180,6 +181,8 @@ class FunctionalBlock:
         if self._graphs is not None:
             raise RuntimeError("Close the prepared graph before preparing another variant")
         self.check_execution_contracts()
+        if self._injection.has_compiled_call(self._schema.modules):
+            raise ValueError("Training graph preparation currently requires uncompiled module calls")
         binding = get_component_binding(self.module)
         if (binding is None or binding.mode != "training"
                 or "cuda_graph" not in binding.contract.native_graph_backends
@@ -574,7 +577,8 @@ class FunctionalBlock:
             return (None,) * len(targets)
 
         graph = None if self._graphs is None or len(self._graphs) != 2 else self._graphs[1]
-        operands = ((input.detach(), *(value.detach() for value in unique.values()), grad_output)
+        operands = ((input.detach(), *(value.detach() for value in unique.values()),
+                     grad_output.detach() if isinstance(grad_output, torch.Tensor) else grad_output)
                     if graph is not None and not retain and not layouts else ())
         if graph is not None and operands:
             with torch.no_grad():

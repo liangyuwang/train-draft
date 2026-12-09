@@ -167,6 +167,10 @@ class InferenceHeadGraphTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "does not declare"):
             gpt_adapter(self.model, head_graph_shapes=((1, 1),))
         head._tierweave_component_info = original
+        head.forward = self.torch.compile(head.forward, backend="eager")
+        with self.assertRaisesRegex(ValueError, "uncompiled"):
+            gpt_adapter(self.model, head_graph_shapes=((1, 1),))
+        del head.forward
         head.compile(backend="eager")
         with self.assertRaisesRegex(ValueError, "uncompiled"):
             gpt_adapter(self.model, head_graph_shapes=((1, 1),))
@@ -186,21 +190,32 @@ class InferenceHeadGraphCUDA(unittest.TestCase):
         import torch
         from tierweave.inference import InferenceEngine, gpt_adapter
         from tierweave.modeling.gpt import GPTConfig, build_gpt
+        from tierweave.runtime.backends.graphs import PreparedCUDAGraph
 
         if not torch.cuda.is_available():
             self.skipTest("Requires an NVIDIA GPU")
         model = build_gpt(GPTConfig(vocab_size=19, hidden_size=8, num_heads=2,
                                    num_layers=1, max_seq_len=16)).eval().cuda()
-        tokens = torch.tensor([[1, 2, 3, 4]], device="cuda")
+        # The engine stages CPU token IDs; the direct reference runs on CUDA.
+        tokens = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
         with torch.inference_mode():
-            expected = model(tokens)
+            expected = model(tokens.to("cuda"))
         engine = InferenceEngine(gpt_adapter(model, head_graph_shapes=((1, 2), (1, 1))),
                                  device="cuda", num_pages=12, page_size=2)
+        replays = []
+        native_call = PreparedCUDAGraph.__call__
+
+        def replay(graph, *arguments):
+            replays.append(graph)
+            return native_call(graph, *arguments)
+
         try:
             engine.create("one")
-            first = engine.prefill(("one",), tokens[:, :2])
-            second = engine.decode(("one",), tokens[:, 2:3])
-            third = engine.decode(("one",), tokens[:, 3:])
+            with patch.object(PreparedCUDAGraph, "__call__", replay):
+                first = engine.prefill(("one",), tokens[:, :2])
+                second = engine.decode(("one",), tokens[:, 2:3])
+                third = engine.decode(("one",), tokens[:, 3:])
+            self.assertEqual(len(replays), 3, "Prepared shapes must execute native replay, not eager fallback")
             torch.testing.assert_close(torch.cat((first, second, third), dim=1), expected.cpu())
             self.assertEqual(engine.cached_length("one"), 4)
         finally:
