@@ -178,7 +178,8 @@ class Executor:
         submit = getattr(self.backend, "_submit_ready", self.backend.submit)
         poll_completed = getattr(self.backend, "_poll_completed", None)
         dependencies = plan.dependencies
-        task_values = plan.task_values if getattr(self.backend, "supports_task_values", False) is True else {}
+        task_values = plan.task_values
+        has_task_values = bool(task_values) and getattr(self.backend, "supports_task_values", False) is True
         consumers = dict(plan.consumer_counts)
         in_degree = dict(plan.in_degree)
         remaining = len(graph.tasks)
@@ -191,9 +192,18 @@ class Executor:
         backend_waiters: set[str] = set()
         handles: dict[str, Completion] = {}
         active: dict[str, None] = {}
-        value_waiters: dict[str, list[str]] = {}
-        value_pending: dict[str, int] = {}
-        value_completed: deque[str] = deque()
+        if has_task_values:
+            value_waiters: dict[str, list[str]] = {}
+            value_pending: dict[str, int] = {}
+            value_completed: deque[str] = deque()
+
+            def completed_tasks(native):
+                # Native polling retains its submission order and error
+                # behavior. Notifications may append more logical completions
+                # while this queue is being drained.
+                yield from native
+                while value_completed:
+                    yield value_completed.popleft()
         ordinary_active = 0
         cpu_communication_active = False
         used = {name: 0 for name in self.capacities}
@@ -224,16 +234,6 @@ class Executor:
                 if method is not None:
                     method()
 
-        def completed_tasks():
-            # Native polling retains its submission order and error behavior.
-            # Logical completions are driven by notifications, never by
-            # recursively querying their native ancestors on every sweep.
-            pending = ((key, handles[key]) for key in tuple(active) if key not in task_values)
-            yield from (poll_completed(pending) if poll_completed is not None else
-                        (key for key, handle in pending if handle.done()))
-            while value_completed:
-                yield value_completed.popleft()
-
         try:
             while remaining or active:
                 progress = False
@@ -244,16 +244,25 @@ class Executor:
                 backend_waiters.clear()
                 # Preserve submission order for backends with ordered native
                 # completion domains. Other backends keep per-handle polling.
-                for key in completed_tasks():
+                if has_task_values:
+                    pending = ((key, handles[key]) for key in tuple(active) if key not in task_values)
+                else:
+                    pending = ((key, handles[key]) for key in tuple(active))
+                completed = (poll_completed(pending) if poll_completed is not None else
+                             (key for key, handle in pending if handle.done()))
+                if has_task_values:
+                    completed = completed_tasks(completed)
+                for key in completed:
                     # Polling must surface exceptions; backend admission also
                     # checks values before dependency consumers launch.
                     del active[key]
-                    for successor in value_waiters.pop(key, ()):
-                        value_pending[successor] -= 1
-                        if value_pending[successor] == 0:
-                            del value_pending[successor]
-                            handles[successor].complete()
-                            value_completed.append(successor)
+                    if has_task_values:
+                        for successor in value_waiters.pop(key, ()):
+                            value_pending[successor] -= 1
+                            if value_pending[successor] == 0:
+                                del value_pending[successor]
+                                handles[successor].complete()
+                                value_completed.append(successor)
                     task = tasks[key]
                     if task.lane is Lane.CPU_COMM:
                         cpu_communication_active = False
@@ -319,7 +328,7 @@ class Executor:
                             {"dependencies": list(dependencies[key]),
                              "observed_waits": sorted(observed_waits.pop(key, ()))},
                         ))
-                    value = task_values.get(key)
+                    value = task_values.get(key) if has_task_values else None
                     if value is None:
                         handle = submit(task, dep_handles)
                     else:

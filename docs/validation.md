@@ -1,5 +1,28 @@
 # Validation boundaries
 
+## Empty TaskValue candidate execution (2026-12-08)
+
+The complete suite ran **2,148 tests with 37 skips and no failures** in
+127.835 seconds in the existing macOS ARM64 CPU/PyTorch environment, with
+`OMP_NUM_THREADS=1` and `MKL_NUM_THREADS=1`. Local Gloo/OpenMP IPC required
+execution outside the restricted sandbox; no dependencies were installed.
+Static validation checked 486 Python files and 219 project modules with zero
+errors; `git diff --check` passed.
+
+[`test_executor_task_values_empty.py`](../tests/test_executor_task_values_empty.py)
+checks that empty candidate graphs skip capability queries and logical-state
+construction, and that backend-rejected candidates retain native submission
+without logical-state construction. Warm executions cover current bindings,
+empty/eligible/empty transitions on one executor and changed device eligibility.
+Communication order, actual completion before resource reuse, output retirement
+and processing earlier completions before a later polling error remain covered.
+
+The same executor loop handles all graphs. Empty paths omit logical-state
+allocation, candidate lookup and polling filters; a few boolean branches remain.
+Existing logical-value tests and the full suite cover the eligible path,
+training and inference. These results do not measure inference latency or
+NVIDIA GPU throughput.
+
 ## Declared logical task values (2026-12-08)
 
 The complete suite ran **2,142 tests with 37 skips and no failures** in

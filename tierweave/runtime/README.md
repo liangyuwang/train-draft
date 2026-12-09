@@ -103,6 +103,12 @@ recursive polling. CPU joins still require actual completion. Reader management,
 cleanup and version publication remain executable actions. Custom backends keep
 normal callable execution unless they support this contract; CUDA eligibility
 and native dependency expansion belong to [the backend](backends/README.md).
+Executions without eligible logical values use ordinary completion polling and
+submission, without logical waiter maps, a logical completion queue, candidate
+lookups or completion filtering. An empty prepared candidate table also skips
+the backend capability query. This choice is local to each execution, including
+when the same executor changes graphs or backend eligibility between runs; the
+shared scheduling, communication and resource-retirement loop remains unchanged.
 
 Prepared geometry belongs to its storage owner; tensor views also need a live
 allocation/lease identity. Graph metadata is shared across runs while bindings,

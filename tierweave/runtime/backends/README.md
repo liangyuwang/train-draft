@@ -51,10 +51,11 @@ Without that policy, or with overridden submission/admission methods, declaratio
 execute as ordinary callable tasks. Subclasses do not inherit submission elision:
 they must explicitly override `supports_task_values` to accept the contract,
 including device eligibility and rejecting unknown subclasses of that override.
-Omitting a native submission must lose no custom
-hooks, tracked work or resource obligations. This is checked once per graph,
-not by inspecting each task's backend methods. CUDA consumers expand logical
-completions to their native prerequisites and retain the existing event-wait rules; CPU
+Omitting a native submission must lose no custom hooks, tracked work or resource
+obligations. Capability is checked once per execution with prepared candidates;
+empty candidate tables skip the query. There is no per-task backend-method
+inspection. CUDA consumers expand logical completions to their native
+prerequisites and retain the existing event-wait rules; CPU
 consumers still wait for actual completion. No CUDA operation enters the shared
 descriptor or graph-preparation code.
 

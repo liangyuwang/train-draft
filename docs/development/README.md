@@ -295,10 +295,14 @@ capacity accounting or completion conditions. Resource, communication, fused and
 unknown backend behavior retain ordinary execution. Backend subclasses default
 to ordinary submission; overriding `supports_task_values` explicitly promises
 that omitting the whole native submission loses no hooks, work or resource
-obligations. The capability is checked once per execution. Its owner must also
-reject unknown subclasses, preserve device eligibility and complete dependency
-forwarding; unregistered
-internal streams or asynchronous work violate the existing runtime contract.
+obligations. The capability is checked once per execution with prepared
+candidates; empty candidate tables skip that query. Executions without eligible
+candidates skip logical completion allocation, candidate lookups and polling
+filters within the same executor. Select this path anew for each execution,
+without caching backend eligibility or duplicating scheduling/lifetime logic.
+The capability owner must also reject unknown subclasses, preserve device
+eligibility and complete dependency forwarding; unregistered internal streams
+or asynchronous work violate the existing runtime contract.
 Reader updates, cleanup, validation and version publication are effects, not
 empty tasks. Device-specific
 eligibility and dependency expansion stay in backends; CUDA requires explicit
