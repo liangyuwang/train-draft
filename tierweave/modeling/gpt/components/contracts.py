@@ -115,6 +115,15 @@ class ComponentContract(_PrecisionMetadata):
     gradient port. Missing arithmetic guarantees mean unknown, not FP32.
     ``communication=()`` explicitly means this recipe performs no communication.
     Contracts may share a recipe across modes; training always has a backward.
+    ``native_graph_backends`` declares preparation candidates for the complete recipe,
+    including backward for training. It does not certify a composed call or its
+    live storage. An empty tuple declares no native graph execution support.
+    A declared recipe must not require per-call host state effects or device-to-
+    host synchronization. Mathematics consumes current tensor inputs and guarded
+    configuration; dynamic controls cannot hide in StepContext or mutable
+    closures. Explicit device output/state writes may be captured when their
+    owner declares the write and its lifetime. Execution adapters may admit a
+    narrower subset than this capability declaration.
     """
 
     name: str
@@ -124,6 +133,7 @@ class ComponentContract(_PrecisionMetadata):
     communication: tuple[ComponentCommunication, ...] = ()
     constraints: tuple[str, ...] = ()
     autocast: str = "disabled"
+    native_graph_backends: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         _text(self.name, "component contract name")
@@ -150,13 +160,14 @@ class ComponentContract(_PrecisionMetadata):
             raise ValueError("Training communication requires a backward protocol")
         object.__setattr__(self, "communication", tuple(sorted(communication, key=lambda item: item.group)))
         object.__setattr__(self, "constraints", _texts(self.constraints, "contract constraints"))
+        object.__setattr__(self, "native_graph_backends", _texts(self.native_graph_backends, "native graph backends"))
 
     def to_dict(self) -> dict:
         return {"name": self.name, "modes": list(self.modes), "autocast": self.autocast,
                 "forward": self.forward.to_dict(),
                 "backward": None if self.backward is None else self.backward.to_dict(),
                 "communication": [item.to_dict() for item in self.communication],
-                "constraints": list(self.constraints)}
+                "constraints": list(self.constraints), "native_graph_backends": list(self.native_graph_backends)}
 
 
 @dataclass(frozen=True)

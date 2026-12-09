@@ -4,6 +4,12 @@ Choose the functional directory first, then the mathematical family file and
 its opening implementation index. Components are selected through the slots in
 [`GPTComponents`](../config.py); [GPT construction](../README.md) owns composition.
 
+`ComponentContract.native_graph_backends` declares optional native execution capability
+for a complete recipe, including backward for training. `list_components` and
+`ComponentInfo.find_contracts` accept `native_graph_backend` filters without importing
+native libraries. A declaration is a candidate for adapter preparation, not
+whole-model capture. See [native computation graphs](../../../../docs/native_graphs.md).
+
 | Directory | Family files | Selection slot |
 | --- | --- | --- |
 | [attention/](attention/README.md) | Causal softmax attention and Gated DeltaNet | `attention` |

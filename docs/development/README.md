@@ -448,6 +448,16 @@ Report full-graph capture, partial compilation and eager execution separately;
 a communication declaration does not prove compiler compatibility. Preserve
 existing native-backend rejection guards until that backend is validated.
 
+Native graph capability belongs to the selected implementation/condition recipe.
+Adapters admit an explicit calculation boundary; CUDA capture/replay mechanics
+belong to runtime backends. A set of individually capturable children does not
+prove their Python composition capturable. Prepare at a quiescent boundary on
+independent scratch; preserve current inputs, host state effects and completed
+resource retirement. Geometry misses may select ordinary execution before
+submission, but native failures must not trigger an implicit retry. Report known
+graph payloads and unknown native pool allocations separately. See
+[native computation graphs](../native_graphs.md) for the implemented subset.
+
 Optimizer compilation follows the same rule: training selects an already-ready
 bucket segment or complete optimizer task, and compiles its pure candidate math.
 One device alone does not establish readiness, ownership or a memory bound.

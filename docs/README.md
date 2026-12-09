@@ -28,6 +28,7 @@ READMEs locate code; feature documents explain its contracts; the
 | Storage, computation and communication precision | [Precision](precision.md) |
 | Expert/context parallel computation and backend adapters | [Module parallelism](module_parallelism.md) |
 | Fused operation launch, completion and resource obligations | [Fused operations](fused_operations.md) |
+| Declared native graph capability and prepared CUDA replay | [Native computation graphs](native_graphs.md) |
 
 ## Training, placement and memory
 

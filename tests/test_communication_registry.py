@@ -36,6 +36,42 @@ class _Tensor:
 
 
 class CommunicationRegistryTests(unittest.TestCase):
+    def test_graph_filter_preserves_transport_split_and_async_conditions(self):
+        captured = CommunicationConditions("nccl", ("cuda",), ("bfloat16",),
+                                            async_modes=(False,), native_graph_backends=("cuda_graph",))
+        variable = replace(captured, split_modes=("variable",), native_graph_backends=())
+        cpu = CommunicationConditions("gloo", ("cpu",), ("float32",))
+        info = CommunicationImplementation("test.graph_conditions", "test.graph_operation", "test.provider",
+                                           (captured, variable, cpu), "test.graph_operation.v1")
+        request = {"backend": "nccl", "device": "cuda", "dtype": "bfloat16"}
+        self.assertTrue(info.supports(**request, native_graph_backend="cuda_graph"))
+        self.assertTrue(info.supports(**request, split_mode="variable"))
+        self.assertFalse(info.supports(**request, split_mode="variable", native_graph_backend="cuda_graph"))
+        self.assertFalse(info.supports(**request, async_op=True, native_graph_backend="cuda_graph"))
+        self.assertFalse(info.supports(backend="gloo", device="cpu", dtype="float32", native_graph_backend="cuda_graph"))
+        with self.assertRaises(ValueError):
+            info.require(**request, split_mode="variable", native_graph_backend="cuda_graph")
+        register_communication_implementation(info, lambda *_: None)
+        self.assertEqual(list_communication_implementations(operation=info.operation, **request,
+                                                            native_graph_backend="cuda_graph"), (info,))
+        self.assertEqual(list_communication_implementations(operation=info.operation, **request,
+                         split_mode="variable", native_graph_backend="cuda_graph"), ())
+
+    def test_graph_conditions_freeze_and_invalidate_metadata_identity(self):
+        original = CommunicationConditions("nccl", ("cuda",), ("float32",))
+        candidates = ["cuda_graph"]
+        captured = replace(original, native_graph_backends=candidates)
+        candidates.clear()
+        self.assertEqual(original.native_graph_backends, ())
+        self.assertEqual(captured.native_graph_backends, ("cuda_graph",))
+        self.assertNotEqual(original.signature, captured.signature)
+        self.assertEqual(captured.to_dict()["native_graph_backends"], ["cuda_graph"])
+        for invalid in ("cuda_graph", ("",), ("cuda_graph", "cuda_graph")):
+            with self.subTest(invalid=invalid), self.assertRaises((TypeError, ValueError)):
+                replace(original, native_graph_backends=invalid)
+        with self.assertRaises(ValueError):
+            captured.matches(backend="nccl", device="cuda", dtype="float32", native_graph_backend="")
+
     def test_catalogue_import_and_export_do_not_import_torch(self):
         code = """import json,sys
 from tierweave.communication import list_communication_backends,list_communication_implementations

@@ -1,5 +1,50 @@
 # Validation boundaries
 
+## Explicit native graph preparation (2026-12-09)
+
+The complete suite ran **2,181 tests with 41 skips and no failures** in
+129.096 seconds in the existing macOS ARM64 CPU/PyTorch environment, with
+`OMP_NUM_THREADS=1` and `MKL_NUM_THREADS=1`. Local Gloo/OpenMP IPC required
+execution outside the restricted sandbox; no dependencies were installed.
+After the final inference-mode binding guard, detached static-output and
+incomplete-preparation admission changes, the affected suites ran **45 tests
+with 5 skips and no failures** in 2.606 seconds.
+Static validation checked 490 Python files and 220 project modules with zero
+errors. Changed Markdown links and `git diff --check` passed.
+
+The subsequent capability-name cleanup uses `native_graph_backends` for fields
+and serialized keys, and `native_graph_backend` for query filters. Its targeted
+component/communication/native-graph/training/inference regression ran **66 tests
+with 4 CUDA skips and no failures** in 1.657 seconds. Static and whitespace checks
+passed; no deprecated-name aliases or compatibility paths were introduced.
+
+- [Native graph calls](../tests/test_cuda_graph_calls.py): CPU doubles cover
+  private operands, current input values, output ownership, shape/context misses,
+  cross-stream dependencies, failed replay, failed-drain quarantine and successful
+  retirement. Weak references check that preparation does not retain caller
+  inputs or Python autograd contexts. These doubles do not execute CUDA capture.
+- [Training integration](../tests/test_training_cuda_graph.py): numerical CPU
+  replay doubles cover changed weights, multiple forwards before backward,
+  gradient accumulation, shape fallback, configuration/hook invalidation,
+  StepContext ownership, input/version/lease checks and partial-preparation
+  cleanup. Eval-mode training cannot consume an inference kernel binding.
+- [Inference head integration](../tests/test_inference_head_graph.py): the actual
+  inference engine runs chunked prefill and decode with CPU replay doubles;
+  tests cover matching/missing shapes, tied/current weights, output lifetimes,
+  setup failure, cache rollback on replay failure, resource reporting and
+  compilation guards. Existing block-compilation tests remain passing.
+- Component and communication catalogue tests cover correlated graph capability
+  filters, conservative defaults, serialization/signatures and explicit math
+  configuration guards.
+
+Four added real-CUDA tests are present but skipped because this environment has
+no NVIDIA GPU. Native capture/backward compatibility, numerical behavior on GPU
+and performance are therefore **not established by this run**. This first path
+copies current operands into private graph buffers and clones outputs; it has
+extra persistent storage and transfer costs. It enables neither distributed
+capture nor cross-task admission reduction. See the
+[implemented scope and ownership](native_graphs.md).
+
 ## Empty TaskValue candidate execution (2026-12-08)
 
 The complete suite ran **2,148 tests with 37 skips and no failures** in

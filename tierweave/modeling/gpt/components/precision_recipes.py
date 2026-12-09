@@ -37,6 +37,7 @@ def _matching_contracts(
     backward_guarantees: _Guarantees,
     communication: Callable[[str], tuple[ComponentCommunication, ...]] | None = None,
     constraints: tuple[str, ...] = (),
+    native_graph_backends: tuple[str, ...] = (),
 ) -> tuple[ComponentContract, ...]:
     """Describe complete modules with equal activation, output and weight dtype."""
     result = []
@@ -64,6 +65,7 @@ def _matching_contracts(
                 "Other eager or autocast combinations are not described by this contract.",
             ) + constraints,
             autocast="disabled",
+            native_graph_backends=native_graph_backends,
         ))
     return tuple(result)
 

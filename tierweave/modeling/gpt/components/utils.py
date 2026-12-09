@@ -39,10 +39,10 @@ def bind_component_kernels(kernels: Mapping[int, Callable[..., Any]]) -> Iterato
         _component_kernels.reset(token)
 
 
-def _get_component_kernel(module: Any) -> Callable[..., Any]:
+def _get_component_kernel(module: Any, *, required: bool = True) -> Callable[..., Any] | None:
     kernels = _component_kernels.get()
     kernel = None if kernels is None else kernels.get(id(module))
-    if kernel is None:
+    if kernel is None and required:
         raise RuntimeError("This component requires a prepared adapter kernel binding")
     return kernel
 

@@ -55,7 +55,7 @@ from ..utils import (
                     modes=("training", "prefill", "decode"),
                     contracts=_matching_contracts(
                         "tierweave.ffn.gelu", forward_guarantees={"arithmetic": "backend_defined"},
-                        backward_guarantees={"arithmetic": "backend_defined"}),
+                        backward_guarantees={"arithmetic": "backend_defined"}, native_graph_backends=("cuda_graph",)),
                     devices=("cpu", "cuda"), parameter_schema="gelu.up_down.v1",
                     parameter_layout_kind="direct", parameter_layout_recipe="ffn.gelu.direct.v1")
 def gelu_mlp(config: GPTConfig) -> Any:
@@ -66,14 +66,15 @@ def gelu_mlp(config: GPTConfig) -> Any:
         ("activation", nn.GELU()),
         ("down", nn.Linear(config.intermediate_size, config.hidden_size, bias=config.bias)),
     )))
-    return declare_forward_rng(declare_parameter_layout(module, "ffn.gelu.direct.v1"), False)
+    return declare_forward_rng(declare_parameter_layout(module, "ffn.gelu.direct.v1"), False,
+                               guard_attributes=(("activation", "approximate"),))
 
 
 @register_component("mlp", "swiglu", backend="torch", dependencies=("torch",),
                     modes=("training", "prefill", "decode"),
                     contracts=_matching_contracts(
                         "tierweave.ffn.swiglu", forward_guarantees={"arithmetic": "backend_defined"},
-                        backward_guarantees={"arithmetic": "backend_defined"}),
+                        backward_guarantees={"arithmetic": "backend_defined"}, native_graph_backends=("cuda_graph",)),
                     devices=("cpu", "cuda"), parameter_schema="swiglu.gate_up_down.v1",
                     parameter_layout_kind="direct", parameter_layout_recipe="ffn.swiglu.direct.v1")
 def swiglu_mlp(config: GPTConfig) -> Any:

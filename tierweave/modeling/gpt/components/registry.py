@@ -126,7 +126,7 @@ class ComponentInfo:
 
     def find_contracts(
         self, *, mode: str | None = None, inputs: Mapping[str, str] | None = None,
-        outputs: Mapping[str, str] | None = None,
+        outputs: Mapping[str, str] | None = None, native_graph_backend: str | None = None,
     ) -> tuple[ComponentContract, ...]:
         """Match requested forward ports within one complete supported record.
 
@@ -136,10 +136,13 @@ class ComponentInfo:
         """
         if mode is not None:
             _mode(mode)
+        if native_graph_backend is not None:
+            _text(native_graph_backend, "Native graph backend")
         inputs = _dtype_map({} if inputs is None else inputs, "inputs", _PORT_DTYPES)
         outputs = _dtype_map({} if outputs is None else outputs, "outputs", _PORT_DTYPES)
         return tuple(item for item in self.contracts or ()
                      if (mode is None or mode in item.modes)
+                     and (native_graph_backend is None or native_graph_backend in item.native_graph_backends)
                      and all(item.forward.inputs.get(port) == dtype for port, dtype in inputs.items())
                      and all(item.forward.outputs.get(port) == dtype for port, dtype in outputs.items()))
 
@@ -220,12 +223,15 @@ def get_component_info(kind: str, selection: str | ComponentFactory) -> Componen
 def list_components(
     kind: str | None = None, *, mode: str | None = None, input_dtype: str | None = None,
     output_dtype: str | None = None, weight_dtype: str | None = None,
+    native_graph_backend: str | None = None,
 ) -> tuple[ComponentInfo, ...]:
     """List immutable declarations without probing installed libraries/devices."""
     if kind is not None:
         _kind(kind)
     if mode is not None:
         _mode(mode)
+    if native_graph_backend is not None:
+        _text(native_graph_backend, "Native graph backend")
     inputs = {key: value for key, value in (("activation", input_dtype), ("weight", weight_dtype))
               if value is not None}
     outputs = {} if output_dtype is None else {"activation": output_dtype}
@@ -234,7 +240,9 @@ def list_components(
     kinds = _KINDS if kind is None else (kind,)
     return tuple(info for current in kinds for _, info in _REGISTRY[current].values()
                  if (mode is None or info.supports(mode))
-                 and (not inputs and not outputs or info.find_contracts(mode=mode, inputs=inputs, outputs=outputs)))
+                 and (not inputs and not outputs and native_graph_backend is None
+                      or info.find_contracts(mode=mode, inputs=inputs, outputs=outputs,
+                                             native_graph_backend=native_graph_backend)))
 
 
 def _check_binding(module: Any, bound: BoundComponentContract) -> None:

@@ -19,6 +19,7 @@ device/RNG operations, native compilation and parameter injection.
 | [backends/device.py](backends/device.py) | Inert CPU/CUDA capabilities, prepared input staging/transfers/events and lazy metadata fallback |
 | [backends/rng.py](backends/rng.py) | Prepared random-stream capture/replay, selected-device normalization and checkpoint format validation |
 | [backends/compilation.py](backends/compilation.py) | Native Torch compilation, configuration metadata, artifact export/loading and preparation completion |
+| [backends/graphs.py](backends/graphs.py) | Explicit CUDA calculation capture/replay, private buffers and drained cleanup; [contract](../../docs/native_graphs.md) |
 | [backends/module.py](backends/module.py) | Prepared parameter/buffer injection and exception-safe module calls |
 | [fused.py](fused.py) | `FusedImplementation` finalizers and backend submission ownership |
 | [distributed.py](distributed.py) | `ProcessGroups`, prepared communication bindings, task completion and shared-CPU routes |

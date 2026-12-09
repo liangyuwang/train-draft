@@ -124,6 +124,27 @@ class ComponentRegistryTests(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch is not installed")
 class ComponentModeIntegrationTests(unittest.TestCase):
+    def test_graph_baseline_math_configuration_has_explicit_live_guards(self):
+        from tierweave.core.module_effects import get_forward_rng_contract
+        from tierweave.modeling.gpt.components.ffn.dense import gelu_mlp
+        from tierweave.modeling.gpt.components.norm.rms import rms_norm
+        from tierweave.training.adapters.schema import ModuleSchema
+
+        config = GPTConfig(vocab_size=19, hidden_size=8, num_heads=2)
+        for factory, path, field, changed in ((gelu_mlp, "activation", "approximate", "tanh"),
+                                               (rms_norm, "", "eps", 0.1)):
+            with self.subTest(factory=factory):
+                module = factory(config)
+                owner = module.get_submodule(path) if path else module
+                declaration = get_forward_rng_contract(module)
+                self.assertIn((path, field, getattr(owner, field)), declaration.attributes)
+                schema = ModuleSchema(module, freeze_call=True)
+                schema.check_metadata()
+                setattr(owner, field, changed)
+                self.assertIsNone(get_forward_rng_contract(module))
+                with self.assertRaisesRegex(RuntimeError, "attribute changed"):
+                    schema.check_metadata()
+
     def test_registered_and_partial_capabilities_reach_training_boundary(self):
         from torch import nn
         from tierweave.training.adapters import gpt_invocations, make_parallel_invocation_factory

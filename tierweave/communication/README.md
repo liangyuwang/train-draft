@@ -41,6 +41,11 @@ are backend choices through that provider. A named implementation identifies
 one executable operation. Each implementation has correlated conditions, a
 semantic identity, dependency declarations and a completion contract.
 Declarations are not runtime availability probes or benchmark evidence.
+`CommunicationConditions.native_graph_backends` optionally declares native graph
+support for that exact condition combination; catalogue filters accept
+`native_graph_backend`. An empty tuple does not authorize capture. The current
+[native graph integration](../../docs/native_graphs.md) captures local math
+only and does not enable distributed capture from a completion declaration.
 `backends.torch_distributed.describe_group_backend` validates the fixed builtin
 support table without importing Torch. The same descriptors are registered in
 the catalogue and consumed by group bindings and native parallel adapters.

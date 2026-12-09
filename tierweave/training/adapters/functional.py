@@ -155,8 +155,106 @@ class FunctionalBlock:
         self._packed_gradient_checks = ({} if self._component_bindings is None else
                                         self._component_bindings.gradient_pack_checks(self._bound_layouts))
         self._precision_profile = precision_profile
+        self._graphs = None
+        self._graph_training = None
+        self._graph_names = None
         if compile_options is not None:
             self._injection.compile(compile_options)
+
+    def prepare_graph(self, input: Any, lease: WeightView, *, warmup: int = 3) -> None:
+        """Prepare one bounded CUDA forward/recompute-gradient shape variant.
+
+        Select a local, RNG-free whole-component training recipe with explicit
+        ``cuda_graph`` capability before constructing this adapter. Its promise
+        covers backward as well: no hidden controls, randomness or host effects.
+        Only direct parameters and recompute are admitted in this first path.
+        Inputs/weights are copied into independent native scratch; leases,
+        accumulation, versions and publication remain outside capture. Changed
+        tensor geometry uses ordinary execution, without capture on the hot path.
+        Close the variant explicitly before preparing another one.
+        """
+        import torch
+        from ...modeling.gpt.components.registry import get_component_binding
+        from ...runtime.backends.graphs import prepare_cuda_graph
+
+        if self._graphs is not None:
+            raise RuntimeError("Close the prepared graph before preparing another variant")
+        self.check_execution_contracts()
+        binding = get_component_binding(self.module)
+        if (binding is None or binding.mode != "training"
+                or "cuda_graph" not in binding.contract.native_graph_backends
+                or binding.contract.communication):
+            raise ValueError("Graph preparation requires a declared local whole-component training recipe")
+        if self.activation_policy != "recompute":
+            raise ValueError("Prepared training graphs currently require recompute")
+        schema = ModuleSchema(self.module, freeze_call=True)
+        if schema.replay_rng or any(entries for _, _, entries in schema._effect_hooks):
+            raise ValueError("Prepared training graphs require explicit RNG-free computation without hooks")
+        if self._injection.slots is None:
+            raise ValueError("Prepared graphs require ordinary registered tensor slots")
+        parameters, unique, views, layouts = self._parameters(lease, grad=False)
+        if views or layouts:
+            raise ValueError("Prepared training graphs currently require direct parameter storage")
+        self._component_bindings.validate_runtime(self.module, lease, input, phase="forward")
+        names = dict(self.parameter_names)
+        keys = tuple(unique)
+
+        def calculate(value, *weights):
+            logical = dict(zip(keys, weights))
+            installed = {name: logical[key] for name, key in names.items()}
+            with bind_parameter_views({}), bind_parameter_checks(self._parameter_checks, installed, {}):
+                return self._injection(installed, value)
+
+        def differentiate(value, *operands):
+            weights, gradient = operands[:-1], operands[-1]
+            with torch.enable_grad():
+                value = value.detach()
+                differentiable = value.is_floating_point() or value.is_complex()
+                value.requires_grad_(differentiable)
+                leaves = tuple(weight.detach().requires_grad_() for weight in weights)
+                output = calculate(value, *leaves)
+                targets = (*leaves, value) if differentiable else leaves
+                if output.requires_grad and targets:
+                    return torch.autograd.grad(output, targets, gradient, allow_unused=True)
+                return (None,) * len(targets)
+
+        graphs = []
+        try:
+            # Declared graph mathematics consumes explicit tensor operands. No
+            # invocation StepContext, lease, sink or graph-connected value is
+            # captured in a reusable native callable.
+            with bind_step_context(None), torch.no_grad():
+                operands = (input.detach(), *unique.values())
+                forward = prepare_cuda_graph(calculate, operands, warmup=warmup)
+                graphs.append(forward)
+                sample_output = forward(*operands)
+                self._component_bindings.validate_output(sample_output, phase="forward")
+                backward = prepare_cuda_graph(differentiate, (*operands, torch.zeros_like(sample_output)),
+                                              warmup=warmup)
+                graphs.append(backward)
+        except BaseException:
+            # Retain native owners if close cannot confirm completion. The
+            # caller may retry close_graph; never discard undrained storage.
+            self._graphs = tuple(graphs) if graphs else None
+            self.close_graph()
+            raise
+        self._schema = schema
+        self._graph_training = schema.training()
+        self._graph_names = names
+        self._graphs = tuple(graphs)
+
+    @property
+    def graph_nbytes(self) -> int:
+        """Known persistent graph operands/results; native pool size is unknown."""
+        return sum(graph.nbytes for graph in self._graphs or ())
+
+    def close_graph(self) -> None:
+        """Drain native use before releasing the explicitly prepared variant."""
+        for graph in self._graphs or ():
+            graph.close()
+        self._graphs = None
+        self._graph_training = None
+        self._graph_names = None
 
     @property
     def activation_policy(self) -> str:
@@ -202,6 +300,11 @@ class FunctionalBlock:
         """Warm admission guard: no recursive discovery, binding or hashing."""
         self._check_layout_declarations()
         self._schema.check_metadata()
+        if self._graphs is not None:
+            if self._graph_training is None:
+                raise RuntimeError("Graph preparation did not complete; close the pending graphs before execution")
+            if self._schema.training() != self._graph_training or self.parameter_names != self._graph_names:
+                raise RuntimeError("Prepared graph module mode or parameter mapping changed; rebuild the adapter")
 
     def validate_parameter_precision(self, parameters: Any) -> None:
         """Validate selected recipes against resolved store metadata, not initial tensors."""
@@ -376,7 +479,11 @@ class FunctionalBlock:
         with (bind_parameter_views(parameter_views),
               bind_parameter_checks(self._parameter_checks, parameters, parameter_views),
               torch.enable_grad() if retain else torch.no_grad()):
-            output = self._injection(parameters, graph_input if retain else input)
+            operands = (input.detach(), *unique.values()) if self._graphs is not None else ()
+            graph = None if self._graphs is None or len(self._graphs) != 2 else self._graphs[0]
+            output = (graph(*operands) if graph is not None and not retain and not layouts
+                      and graph.matches(operands) else
+                      self._injection(parameters, graph_input if retain else input))
         self._check_input(graph_input, input_version, "during forward")
         if not isinstance(output, torch.Tensor):
             raise TypeError("FunctionalBlock expects one Tensor output")
@@ -466,7 +573,20 @@ class FunctionalBlock:
                 )
             return (None,) * len(targets)
 
-        if retain:
+        graph = None if self._graphs is None or len(self._graphs) != 2 else self._graphs[1]
+        operands = ((input.detach(), *(value.detach() for value in unique.values()), grad_output)
+                    if graph is not None and not retain and not layouts else ())
+        if graph is not None and operands:
+            with torch.no_grad():
+                replay = graph.matches(operands)
+        else:
+            replay = False
+        if replay:
+            if not isinstance(grad_output, torch.Tensor) or grad_output.shape != record.output.shape:
+                raise ValueError("Output gradient must be a Tensor with the output shape")
+            with torch.no_grad():
+                gradients = graph(*operands)
+        elif retain:
             gradients = differentiate(record.graph_output)
         else:
             rng = self._rng_operations(lease, input.device) if record.cpu_rng is not None else None

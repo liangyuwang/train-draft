@@ -33,6 +33,9 @@ class CommunicationConditions:
 An empty topologies tuple imposes no topology restriction. A constrained
 implementation never accepts unknown topology. Precision describes payload
 dtype; reduction arithmetic is explicitly reported by the implementation.
+Native graph backends are preparation candidates under this complete combination,
+not proof of live-buffer or distributed-capture eligibility. Empty means no
+native graph capability is declared, while ordinary execution remains valid.
 """
 
     backend: str
@@ -45,6 +48,7 @@ dtype; reduction arithmetic is explicitly reported by the implementation.
     min_group_size: int = 1
     max_group_size: int | None = None
     async_modes: tuple[bool, ...] = (False, True)
+    native_graph_backends: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         _text(self.backend, "backend")
@@ -59,6 +63,7 @@ dtype; reduction arithmetic is explicitly reported by the implementation.
         if not modes or any(type(value) is not bool for value in modes) or len(set(modes)) != len(modes):
             raise ValueError("async_modes must contain distinct booleans")
         object.__setattr__(self, "async_modes", modes)
+        object.__setattr__(self, "native_graph_backends", _texts(self.native_graph_backends, "native_graph_backends", empty=True))
 
     def matches_group(self, backend: str, topology: str, group_size: int | None) -> bool:
         size_matches = ((self.min_group_size == 1 and self.max_group_size is None) if group_size is None else
@@ -68,23 +73,28 @@ dtype; reduction arithmetic is explicitly reported by the implementation.
 
     def matches(self, *, backend: str, device: str, dtype: str, topology: str = "unknown",
                 group_size: int | None = None, reduction: str = "none", split_mode: str = "equal",
-                layout: str = "contiguous", async_op: bool = False) -> bool:
+                layout: str = "contiguous", async_op: bool = False,
+                native_graph_backend: str | None = None) -> bool:
+        if native_graph_backend is not None:
+            _text(native_graph_backend, "native_graph_backend")
         return (self.matches_group(backend, topology, group_size)
                 and device in self.devices and dtype in self.dtypes and reduction in self.reductions
                 and split_mode in self.split_modes and layout in self.layouts
-                and type(async_op) is bool and async_op in self.async_modes)
+                and type(async_op) is bool and async_op in self.async_modes
+                and (native_graph_backend is None or native_graph_backend in self.native_graph_backends))
 
     def to_dict(self) -> dict[str, Any]:
         return {"backend": self.backend, "devices": list(self.devices), "dtypes": list(self.dtypes),
                 "reductions": list(self.reductions), "split_modes": list(self.split_modes),
                 "layouts": list(self.layouts), "topologies": list(self.topologies),
                 "min_group_size": self.min_group_size, "max_group_size": self.max_group_size,
-                "async_modes": list(self.async_modes)}
+                "async_modes": list(self.async_modes), "native_graph_backends": list(self.native_graph_backends)}
 
     @property
     def signature(self) -> tuple[Any, ...]:
         return (self.backend, self.devices, self.dtypes, self.reductions, self.split_modes,
-                self.layouts, self.topologies, self.min_group_size, self.max_group_size, self.async_modes)
+                self.layouts, self.topologies, self.min_group_size, self.max_group_size, self.async_modes,
+                self.native_graph_backends)
 
 
 @dataclass(frozen=True)

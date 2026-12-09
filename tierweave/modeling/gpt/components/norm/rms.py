@@ -37,6 +37,7 @@ from ..utils import _validate_liger_tensors
                                             "inverse_rms": "float32", "reduction_accumulation": "backend_defined"},
                         backward_guarantees={"normalization_operands": "float32",
                                              "reduction_accumulation": "backend_defined"},
+                        native_graph_backends=("cuda_graph",),
                         constraints=("Normalization explicitly converts even float64 input to float32 before casting back and applying scale.",)),
                     devices=("cpu", "cuda"), parameter_schema="rms_norm.weight.v1",
                     parameter_layout_kind="direct", parameter_layout_recipe="norm.rms.direct.v1")
@@ -48,13 +49,15 @@ def rms_norm(config: GPTConfig) -> Any:
         def __init__(self):
             super().__init__()
             self.weight = nn.Parameter(torch.ones(config.hidden_size))
+            self.eps = config.norm_eps
 
         def forward(self, hidden):
             value = hidden.float()
-            value = value * torch.rsqrt(value.square().mean(dim=-1, keepdim=True) + config.norm_eps)
+            value = value * torch.rsqrt(value.square().mean(dim=-1, keepdim=True) + self.eps)
             return value.to(hidden.dtype) * self.weight
 
-    return declare_forward_rng(declare_parameter_layout(RMSNorm(), "norm.rms.direct.v1"), False)
+    return declare_forward_rng(declare_parameter_layout(RMSNorm(), "norm.rms.direct.v1"), False,
+                               guard_attributes=(("", "eps"),))
 
 
 @register_component(

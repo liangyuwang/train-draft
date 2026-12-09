@@ -27,7 +27,7 @@ from .....core.parameter_layout import declare_parameter_layout
 from .....core.module_effects import declare_forward_rng
 from ..precision_recipes import _matching_contracts
 from ..registry import register_component
-from ..utils import _prepared_linear, _quantized_contracts, _quantized_linear
+from ..utils import _get_component_kernel, _prepared_linear, _quantized_contracts, _quantized_linear
 
 
 @register_component(
@@ -36,14 +36,27 @@ from ..utils import _prepared_linear, _quantized_contracts, _quantized_linear
     parameter_layout_kind="direct", parameter_layout_recipe="head.linear.direct.v1",
     contracts=_matching_contracts(
         "tierweave.head.linear", forward_guarantees={"gemm_arithmetic": "backend_defined"},
-        backward_guarantees={"gemm_arithmetic": "backend_defined"}),
+        backward_guarantees={"gemm_arithmetic": "backend_defined"}, native_graph_backends=("cuda_graph",)),
     constraints=("Returns logits; loss and sampling are caller-owned.",),
 )
 def linear_head(config: GPTConfig) -> Any:
+    import torch
     from torch import nn
+    from torch.nn import functional as F
+
+    class LinearHead(nn.Linear):
+        def forward(self, hidden):
+            # Ordinary compilation keeps the original mathematical boundary.
+            # Prepared inference kernels are bound outside that compilation.
+            if (torch.compiler.is_compiling() or self.training or torch.is_grad_enabled()
+                    or not torch.is_inference_mode_enabled()):
+                return F.linear(hidden, self.weight, self.bias)
+            kernel = _get_component_kernel(self, required=False)
+            return (F.linear(hidden, self.weight, self.bias) if kernel is None
+                    else kernel(hidden, self.weight, self.bias))
 
     # Untied weights keep the first model usable across pipeline boundaries.
-    module = declare_parameter_layout(nn.Linear(config.hidden_size, config.vocab_size, bias=False),
+    module = declare_parameter_layout(LinearHead(config.hidden_size, config.vocab_size, bias=False),
                                       "head.linear.direct.v1")
     return declare_forward_rng(module, False)
 

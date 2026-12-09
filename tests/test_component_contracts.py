@@ -59,6 +59,54 @@ def info(*records, name="contract_example", modes=("training", "prefill")):
 
 
 class ComponentContractQueryTests(unittest.TestCase):
+    def test_graph_capabilities_preserve_mode_and_precision_correlations(self):
+        training = recipe("training", modes=("training",))
+        decode = replace(recipe("decode", modes=("decode",)), native_graph_backends=("cuda_graph",))
+        fp32 = recipe("fp32", "float32", modes=("decode",))
+        declared = info(training, decode, fp32, modes=("training", "decode"))
+        self.assertEqual(declared.find_contracts(native_graph_backend="cuda_graph"), (decode,))
+        self.assertEqual(declared.find_contracts(mode="training", native_graph_backend="cuda_graph"), ())
+        self.assertEqual(declared.find_contracts(inputs={"activation": "float32"},
+                                                native_graph_backend="cuda_graph"), ())
+        self.assertEqual(declared.find_contracts(mode="training"), (training,))
+        self.assertEqual(ComponentInfo("mlp", "unknown_graph").find_contracts(native_graph_backend="cuda_graph"), ())
+        factory = register_component("mlp", "test_graph_correlations", modes=declared.modes,
+                                     contracts=declared.contracts)(lambda cfg: None)
+        selected = get_component_info("mlp", factory)
+        self.assertIn(selected, list_components("mlp", mode="decode", native_graph_backend="cuda_graph"))
+        self.assertNotIn(selected, list_components("mlp", mode="training", native_graph_backend="cuda_graph"))
+        self.assertNotIn(selected, list_components("mlp", input_dtype="float32", native_graph_backend="cuda_graph"))
+        with self.assertRaises(ValueError):
+            declared.find_contracts(native_graph_backend="")
+        with self.assertRaises(ValueError):
+            list_components(native_graph_backend="")
+
+    def test_graph_declaration_is_immutable_and_part_of_execution_identity(self):
+        candidates = ["cuda_graph"]
+        original = recipe()
+        declared = replace(original, native_graph_backends=candidates)
+        candidates.clear()
+        self.assertEqual(original.native_graph_backends, ())
+        self.assertEqual(declared.native_graph_backends, ("cuda_graph",))
+        self.assertNotEqual(original.signature, declared.signature)
+        self.assertEqual(declared.to_dict()["native_graph_backends"], ["cuda_graph"])
+        for invalid in ("cuda_graph", ("",), ("cuda_graph", "cuda_graph")):
+            with self.subTest(invalid=invalid), self.assertRaises((TypeError, ValueError)):
+                replace(original, native_graph_backends=invalid)
+        with self.assertRaises(ValueError):
+            replace(declared, backward=None)
+
+    def test_graph_catalogue_marks_only_explicit_baseline_recipes(self):
+        for kind, name in (("mlp", "gelu"), ("mlp", "swiglu"), ("norm", "rms_norm"), ("head", "linear")):
+            with self.subTest(kind=kind, name=name):
+                declared = get_component_info(kind, name)
+                for mode in declared.modes:
+                    self.assertTrue(declared.find_contracts(mode=mode, native_graph_backend="cuda_graph"))
+        for kind, name in (("attention", "sdpa"), ("mlp", "expert_parallel"),
+                           ("norm", "torch_rms_norm"), ("norm", "liger_rms_norm"), ("head", "flashinfer_fp8")):
+            with self.subTest(kind=kind, name=name):
+                self.assertEqual(get_component_info(kind, name).find_contracts(native_graph_backend="cuda_graph"), ())
+
     def test_precision_filters_preserve_correlations_and_modes(self):
         low, high = recipe(), recipe("fp32", "float32")
         decode = recipe("decode_cast", modes=("decode",), output_dtype="float32")

@@ -73,6 +73,14 @@ and shares compatible layers' backend instances. Option validation and defaults
 remain in the backend; FlashInfer attention defaults to 32 MiB per prefill/decode workspace.
 Model components declare implementation and computation requirements only.
 
+`gpt_adapter(..., head_graph_shapes=((batch, query_tokens), ...))` prepares a
+bounded set of local baseline vocabulary-projection graphs before serving.
+This reuses computation-kernel binding and runtime native replay; other shapes
+use ordinary math. KV transactions and full-model execution are unchanged.
+Known buffers and unknown native graph allocation are separately reported.
+See [native computation graphs](../../../docs/native_graphs.md) for restrictions
+and lifecycle; this is not distributed or whole-model capture.
+
 Distributed admission binds the model's explicit group, native process-group
 handle, component communication signatures and
 [`ParameterShardingContract`](../../core/parameter_sharding.py) declarations.

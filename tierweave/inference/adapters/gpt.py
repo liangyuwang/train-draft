@@ -124,10 +124,11 @@ class _ComputeKernels:
     quantized. Compatible tied projections share their prepared weight copy.
     """
 
-    def __init__(self, requests, moe_requests, operations):
+    def __init__(self, requests, moe_requests, operations, head_graph=None):
         from ...modeling.backends.flashinfer_linear import FlashInferLinearBackend
 
         self._backends = {}
+        self._head_graphs = {}
         self._version = None
         try:
             kernels = {}
@@ -148,6 +149,21 @@ class _ComputeKernels:
                         self._backends[identity] = FlashInferMoEBackend(
                             implementation, hidden, intermediate, experts, top_k, dtype, operations.device, **options)
                     kernels[identifier] = self._backends[identity].run
+            if head_graph is not None:
+                import torch
+                from torch.nn import functional as F
+                from ...runtime.backends.graphs import prepare_cuda_graph
+
+                identifier, shapes, inputs, outputs, dtype = head_graph
+                with torch.inference_mode():
+                    for batch, query in shapes:
+                        shape = (batch, query, inputs)
+                        arguments = (torch.zeros(shape, dtype=dtype, device=operations.device),
+                                     torch.zeros((outputs, inputs), dtype=dtype, device=operations.device))
+                        graph = prepare_cuda_graph(F.linear, arguments)
+                        self._head_graphs[shape] = graph
+                        self._backends["head_graph", shape] = graph
+                kernels[identifier] = self._head
             self._kernels = MappingProxyType(kernels)
         except BaseException:
             self.close()
@@ -156,6 +172,14 @@ class _ComputeKernels:
     @property
     def nbytes(self):
         return sum(backend.nbytes for backend in self._backends.values())
+
+    def _head(self, hidden, weight, bias):
+        from torch.nn import functional as F
+
+        graph = self._head_graphs.get(tuple(hidden.shape))
+        if bias is None and graph is not None and graph.matches((hidden, weight)):
+            return graph(hidden, weight)
+        return F.linear(hidden, weight, bias)
 
     @contextmanager
     def bind(self, lease):
@@ -172,6 +196,7 @@ class _ComputeKernels:
         for backend in self._backends.values():
             backend.close()
         self._backends.clear()
+        self._head_graphs.clear()
         self._kernels = MappingProxyType({})
 
 
@@ -181,6 +206,7 @@ def gpt_adapter(model: Any, *, dtype: Any = None,
                 output_dtype: Any = None, cache_dtype: Any = None, output_width: int | None = None,
                 buffer_dtypes: Mapping[str, Any] | None = None,
                 guard_attributes: Sequence[tuple[str, str]] = (),
+                head_graph_shapes: Sequence[tuple[int, int]] = (),
                 backend_options: Mapping[str, Mapping[str, Any]] | None = None) -> TorchModelAdapter:
     """Prepare GPT's explicit cache/precision declarations for inference.
 
@@ -190,8 +216,20 @@ def gpt_adapter(model: Any, *, dtype: Any = None,
     ``backend_options`` supplies constructor options for selected cache backends,
     e.g. {"flashinfer": {"workspace_bytes": 64 << 20}}. Options are copied at
     adaptation; defaults and validation belong to the backend.
+    ``head_graph_shapes`` optionally prepares the local baseline vocabulary
+    projection for explicit (batch, query) shapes. Other calls execute its
+    ordinary math. This does not capture Attention, KV state or the full model.
     """
     import torch
+
+    if isinstance(head_graph_shapes, (str, bytes)):
+        raise TypeError("head_graph_shapes must contain (batch, query) pairs")
+    graph_shapes = tuple(head_graph_shapes)
+    if any(not isinstance(shape, tuple) or len(shape) != 2
+           or any(type(value) is not int or value < 1 for value in shape) for shape in graph_shapes):
+        raise ValueError("head_graph_shapes must contain positive integer (batch, query) pairs")
+    if len(set(graph_shapes)) != len(graph_shapes):
+        raise ValueError("head_graph_shapes must be distinct")
 
     if backend_options is not None and not isinstance(backend_options, Mapping):
         raise TypeError("backend_options must map backend names to option mappings")
@@ -325,6 +363,35 @@ def gpt_adapter(model: Any, *, dtype: Any = None,
 
     adapter.parallel = _parallel_execution(adapter, parallel_modules)
 
+    head_graph = None
+    if graph_shapes:
+        from torch._dynamo import OptimizedModule
+
+        if adapter.parallel is not None or hasattr(model, "pipeline_layout"):
+            raise ValueError("Head graph preparation currently requires local inference")
+        if any(isinstance(module, OptimizedModule) or getattr(module, "_compiled_call_impl", None) is not None
+               for _, module in adapter._guards.nodes):
+            raise ValueError("Head graph preparation requires uncompiled inference modules")
+        for _, module in adapter._guards.nodes:
+            adapter._guards.add_attributes(module, ("_compiled_call_impl",))
+        info = getattr(head, "_tierweave_component_info", None)
+        if info is None or (info.kind, info.name) != ("head", "linear") or head.bias is not None:
+            raise ValueError("Head graphs require the local baseline linear head")
+        head_weight_dtype = adapter.parameter_dtypes[canonical[id(head.weight)]]
+        ports = {"activation": dtype_name, "weight": str(head_weight_dtype).removeprefix("torch.")}
+        bound = get_component_binding(head)
+        for mode in ("prefill", "decode"):
+            choices = info.find_contracts(mode=mode, inputs=ports,
+                outputs={"activation": dtype_name}, native_graph_backend="cuda_graph")
+            if bound is not None:
+                choices = tuple(contract for contract in choices if contract == bound.contract)
+            if not choices or any(contract.communication for contract in choices):
+                raise ValueError("Selected head contract does not declare local CUDA Graph computation")
+        if any(query > adapter.limits.max_seq_len for _, query in graph_shapes):
+            raise ValueError("Head graph query length exceeds the model limit")
+        adapter._guards.add_attributes(head, ("in_features", "out_features"))
+        head_graph = (id(head), graph_shapes, head.in_features, head.out_features, head_weight_dtype)
+
     requests = {}
     known = {spec.key: spec for spec in specs}
     blocks = getattr(model, "blocks", ())
@@ -364,12 +431,12 @@ def gpt_adapter(model: Any, *, dtype: Any = None,
                     backend.close()
                 raise
         adapter._prepare_backends = prepare_backends
-    if projections or mixtures:
+    if projections or mixtures or head_graph is not None:
         projection_requests = tuple(projections)
         moe_requests = tuple(mixtures)
         adapter._prepare_compute = lambda operations: _ComputeKernels(
-            projection_requests, moe_requests, operations)
-    if requests or projections or mixtures:
+            projection_requests, moe_requests, operations, head_graph)
+    if requests or projections or mixtures or head_graph is not None:
         # Match prepared-instance ownership rather than counting every call
         # site. Compatible attention layers and tied projections share storage.
         cache_geometries = tuple(dict.fromkeys((known[key].schema, known[key].num_heads, known[key].head_dim)
@@ -378,6 +445,12 @@ def gpt_adapter(model: Any, *, dtype: Any = None,
 
         def describe_memory(*, num_pages, page_size):
             result = {}
+            if head_graph is not None:
+                _, shapes, inputs, outputs, graph_dtype = head_graph
+                result["head_graph.payload"] = sum(
+                    (batch * query * (inputs + outputs) + inputs * outputs) * graph_dtype.itemsize
+                    for batch, query in shapes)
+                result["head_graph.native_pool"] = None
             if cache_geometries:
                 from ..backends.flashinfer import describe_memory as describe_cache_memory
 

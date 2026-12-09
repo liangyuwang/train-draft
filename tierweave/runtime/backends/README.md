@@ -10,6 +10,7 @@ ownership and completion, then follow the relevant entry below.
 | [device.py](device.py) | `get_device_capabilities`, `prepare_device_operations` and `device_operations_for`: CPU/CUDA metadata, staging, copies and external-event callbacks |
 | [rng.py](rng.py) | `prepare_rng`, selected CUDA RNG device normalization and scratch-generator state validation |
 | [compilation.py](compilation.py) | Native Torch compilation options, environment metadata, executable artifacts and preparation completion |
+| [graphs.py](graphs.py) | Explicit atomic CUDA calculation preparation, private operands, replay and completion-safe retirement |
 | [module.py](module.py) | Prepared parameter/buffer injection, module calls and exception-safe restoration |
 
 Use `TorchBackend` with an explicit CPU or CUDA device in an existing PyTorch
@@ -122,3 +123,12 @@ See [prepared device operations](../README.md#prepared-device-operations),
 [development rules](../../../docs/development/README.md) and the
 [CUDA dependency map](../../../docs/cuda_dependencies.md) before extending this
 boundary.
+
+`graphs.prepare_cuda_graph` prepares one explicitly admitted calculation, not an
+arbitrary task callback. Inputs are private copies and outputs are detached
+owned copies; shape/context misses permit caller-selected ordinary execution.
+Failed or closed instances raise. Capture occurs only at a quiescent setup
+boundary, with live-state policy owned by the adapter. Stream/event reuse and
+drained retirement preserve the existing task completion contract. No second
+Executor or cross-task region is introduced. See [native computation graphs](../../../docs/native_graphs.md)
+for current training/inference entry points and memory limits.

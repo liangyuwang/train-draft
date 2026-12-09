@@ -26,6 +26,14 @@ Functional records save the original `StepContext` and restore it through
 recompute and backward. Custom autograd functions explicitly save their backward
 controls; see [step-dependent behavior](../../../docs/step_behavior.md).
 
+`FunctionalBlock.prepare_graph` optionally prepares one explicitly declared
+local, RNG-free component shape for forward and atomic recompute/gradient math.
+It uses runtime's native replay and keeps gradient sinks, readers and publication
+outside capture. The caller owns the extra graph memory and `close_graph()`;
+retain, packed storage and communicating regions keep ordinary execution.
+See [native computation graphs](../../../docs/native_graphs.md) for admission,
+configuration invalidation and setup/retirement boundaries.
+
 Model math and component factories remain in `modeling`. Backend dependencies
 are loaded only when their execution path is selected. Declare all distributed
 work and its true completion so the training graph can retain inputs and state

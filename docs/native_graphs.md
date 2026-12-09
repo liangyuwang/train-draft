@@ -1,0 +1,146 @@
+# Prepared native computation graphs
+
+TierWeave's task graph remains the dependency, communication-order and resource
+description. Native graph replay is an optional implementation of an explicitly
+admitted calculation inside that graph. The same Executor, task completion and
+state owners remain in use. This first implementation does not combine tasks,
+capture a whole training step or capture a model's KV transaction.
+
+## Declarations and admission
+
+`ComponentContract.native_graph_backends` and
+`CommunicationConditions.native_graph_backends` describe supported native execution
+mechanisms for one complete implementation/precision/layout combination. The
+default empty tuple declares no native graph support. Existing catalogue
+queries accept `native_graph_backend="cuda_graph"`; a declaration neither imports a
+native library nor enables capture. A component training recipe's declaration
+covers both forward and backward. Different supported combinations need separate
+records, not an unconditional flag on an entire library.
+
+TierWeave's task graph is the enclosing execution mechanism, so it is implicit
+and is not listed as a native graph backend. An empty declaration still permits
+ordinary execution through TierWeave.
+
+The implementation owner promises that graph mathematics consumes current
+explicit tensor inputs and guarded configuration, without per-invocation Python
+effects or CPU synchronization. Mutable closures and ambient `StepContext`
+values must not become frozen calculation inputs. Dynamic numerical controls
+need explicit operands before such an implementation can declare support.
+Declared device writes are not inherently forbidden by native graphs; however,
+the initial runtime callable admits read-only inputs and independently owned
+outputs only. It cannot prove the semantics of arbitrary Python callbacks.
+
+The adapter admits a concrete calculation boundary. All children having a
+capability does not establish that their parent's Python composition is safe.
+Likewise, communication completion on the calling stream does not establish
+capture support. No communication implementation is enabled for capture in this
+first execution path; TP/EP/CP/PP retain their ordinary execution.
+
+## Runtime mechanism
+
+[`prepare_cuda_graph`](../tierweave/runtime/backends/graphs.py) prepares one
+bounded callable at an explicit quiescent boundary. It accepts a flat tuple of
+non-aliasing, dense CUDA tensor operands and returns a `PreparedCUDAGraph`.
+The callable returns a tensor or a nonempty tuple of tensors/`None`. It must
+not communicate, mutate external state or leave untracked native work.
+
+Preparation clones operands into private scratch, warms up on a side stream,
+then uses native Torch CUDA capture. It preserves the default CPU and selected
+device RNG states; additional generators and state require their owner's
+explicit admission. Autocast with its weight cache enabled is rejected, since
+reusing a warmup cast could freeze a weight conversion outside capture.
+
+Repeated calls copy current operands, replay, and return independent detached
+output copies. No current weight lease, request reservation or autograd graph
+is cached. Reusing the private buffers on another stream waits for the previous
+output copies. The surrounding runtime task still records its normal completion
+and retains resources through actual completion. The returned output does not
+alias a reusable graph buffer and does not expose higher-order autograd.
+
+`matches(args)` checks tensor geometry and the native execution context. A
+geometry/context miss permits ordinary execution before submission. A failed or
+closed graph raises instead; an execution failure is never retried eagerly.
+`close()` drains actual use before releasing storage. Failed drains retain
+references; a preparation whose cleanup cannot complete is quarantined rather
+than freeing in-flight buffers.
+
+`nbytes` counts known persistent input/output storage. Private CUDA graph pools,
+intermediates and opaque library allocations are additional unknown memory.
+Callers must budget for them and bound the number of variants. Static input
+copies and output copies are real costs: this mechanism does not by itself
+establish a speedup.
+
+## Training integration
+
+[`FunctionalBlock.prepare_graph`](../tierweave/training/adapters/functional.py)
+prepares a single input shape at a drained setup boundary:
+
+```python
+# component already has an explicit local training recipe binding.
+block = FunctionalBlock(component, parameter_names, activation_policy="recompute")
+block.prepare_graph(sample_input, sample_weight_lease)
+# Existing forward/backward invocations and GradientSink remain unchanged.
+# After all invocations have retired:
+block.close_graph()
+```
+
+Initial admission requires a whole-component `cuda_graph` training declaration,
+explicit RNG-free computation, no hooks, ordinary registered parameter slots
+and direct storage. The two independent graphs contain forward math and atomic
+recompute plus `autograd.grad`, respectively. Backward uses the current input,
+original-version weights and upstream gradient. It holds no saved activation
+graph between calls, so several forwards may precede their backwards.
+Preparing both graphs currently retains two private copies of the component's
+calculation-weight operands. Every replay refreshes its own copy from the live
+lease; this is explicit extra storage and transfer, not a resident-weight reuse
+optimization.
+
+Retain, packed parameter storage, undeclared compositions and communication are
+not admitted for this optional path. Their ordinary behavior is unchanged.
+Different tensor shapes execute normally without online capture. Configuration,
+hooks, implementation, parameter mapping or mode changes invalidate the adapter;
+they do not authorize stale replay. The declared RNG-free contract must cover
+backward too; unknown custom backward randomness is not eligible.
+
+Weight readers, version checks, gradient submission, optimizer policy and
+publication remain in training. Per-block offload placement is unchanged:
+the current lease supplies graph operands on each call. Private graph storage
+is additional to placement storage, reported through `graph_nbytes`, and must
+be included in caller reserves alongside the unknown native pool. This is not
+an automatic planner choice. The caller owns closing explicitly prepared block
+graphs; the engine does not discover or silently prepare them.
+
+## Inference integration
+
+[`gpt_adapter`](../tierweave/inference/adapters/gpt.py) accepts explicit bounded
+vocabulary-head shapes:
+
+```python
+adapter = gpt_adapter(model.eval(), head_graph_shapes=((1, 1), (1, 128)))
+```
+
+Each pair is `(batch, query_tokens)`. The existing adapter preparation creates
+native graphs for the local baseline linear head. The component uses the
+existing computation-kernel binding; unmatched shapes execute ordinary linear
+math. Preparation occurs before serving, never on a decode cache miss. This
+option does not enable whole-model capture and rejects distributed or already
+compiled model execution. The default empty selection prepares no graphs.
+
+Weights are current tensor operands, including tied vocabulary weights. KV
+reads/writes, positions, reservation/commit/rollback, sampling and request
+scheduling keep their existing owners and paths. Head graphs close with the
+adapter after runtime completion. Adapter memory descriptions report bounded
+known graph buffers separately from unknown native graph allocation.
+
+## Subsequent execution regions
+
+Cross-task replay, capture-safe communication and distributed EP need further
+admission and region lowering. Region construction must preserve external
+consumers, communication order, true completion and a valid resource budget.
+It must not turn per-block streamed storage into unbounded persistent storage.
+Participating ranks must coordinate replay variants and fallback before entering
+collectives. These capabilities are not implied by the declarations added here.
+
+See the [development rules](development/README.md),
+[runtime backends](../tierweave/runtime/backends/README.md) and
+[validation record](validation.md) for ownership and measured coverage.

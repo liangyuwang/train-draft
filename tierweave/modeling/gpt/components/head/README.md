@@ -36,3 +36,12 @@ table, and the default GPT does not automatically encode activations.
 Read the registration for supported modes and precision combinations. See
 [GPT composition](../../../../../docs/gpt.md) for model wiring and
 [parameter layouts](../../../../../docs/parameter_layouts.md) for storage contracts.
+
+The baseline `linear` head accepts a call-scoped prepared computation through
+the existing component-kernel binding. Without a binding its mathematics and
+training gradients remain ordinary PyTorch Linear; ordinary `torch.compile`
+keeps that same mathematical path. Inference can prepare explicit vocabulary
+projection shapes through `gpt_adapter(head_graph_shapes=...)`. Capturing this
+projection leaves Attention, cache transactions and sampling with their current
+owners. See [native graph execution](../../../../../docs/native_graphs.md) for
+preparation, fallback, memory accounting and the initial scope.
