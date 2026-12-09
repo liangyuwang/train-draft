@@ -21,6 +21,12 @@ lowering lives in [compilation/blocks.py](../compilation/blocks.py). Global
 PP/DP ordering lives in [compilation/joint.py](../compilation/joint.py).
 Physical group/stream execution remains in runtime.
 
+Schedule gates, communication retirement tokens and final completion joins use
+the shared `TaskValue` description. These retain their logical completion
+conditions without requiring separate native jobs on supporting runtimes.
+Transfers, shape validation and state cleanup remain executable actions; a
+value-free join never replaces a communication or resource-release operation.
+
 Schedule factories validate dimensions before consulting a bounded cache of 32
 immutable schedules per factory. Reusing a schedule never bypasses interleaved
 microbatch divisibility or other admission checks, and retains no runtime tensors.

@@ -10,6 +10,7 @@ from types import MappingProxyType
 from typing import Any, Callable, Mapping, Sequence
 
 from ...core.graph import Lane, Task, TaskContext, TaskGraph
+from ...core.task_values import TaskValue
 from ..adapters.contracts import Invocation
 from ...core.communication import CommunicationCall
 from ...runtime.parameter_layout import split_packed
@@ -75,12 +76,6 @@ class _GradientPacket:
             # Preserve repeated-submission semantics for custom adapters.
             for key, contribution in logical.items():
                 self.accumulate(key, contribution)
-
-
-@dataclass
-class _BackwardResult:
-    input_gradient: Any
-    gradients: dict[str, Any]
 
 
 @dataclass
@@ -428,7 +423,7 @@ class _ChunkLowerer:
             return copy_scalar_to_host(ctx.get(loss_id)[1], ctx)
 
         self.loss_copies.append(self._add(f"mb{microbatch}/loss_host", Lane.D2H, copy_loss, (loss_id,)))
-        self._add(task_id, Lane.COMPUTE, lambda ctx: ctx.get(loss_id)[0], (loss_id,), public=True)
+        self._add(task_id, Lane.COMPUTE, TaskValue(loss_id, item=0), (loss_id,), public=True)
 
     def backward(
         self, graph: TaskGraph, task_id: str, microbatch: int, gradient_id: str,
@@ -471,7 +466,9 @@ class _ChunkLowerer:
                 packet = _GradientPacket(self.store, keys, cpu_keys, ctx.get(load))
                 input_gradient = (block.backward(ctx.get(rid), ctx.get(grad), ctx.get(load), packet, context=ctx)
                                   if declared else block.backward(ctx.get(rid), ctx.get(grad), ctx.get(load), packet))
-                return _BackwardResult(input_gradient, packet.gradients)
+                # A mutable pair lets DMA detach its gradients independently
+                # of the input-gradient reference passed to the previous block.
+                return [input_gradient, packet.gradients]
 
             deps = (loaded, record, upstream,
                     *((reserved,) if reserved is not None else ()),
@@ -489,10 +486,10 @@ class _ChunkLowerer:
                 self.last_backward[key] = computed
             if cpu_keys:
                 upstream = self._add(task_id if boundary else f"{name}/input_gradient", Lane.COMPUTE,
-                    lambda ctx, source=computed: ctx.get(source).input_gradient, (computed,), public=boundary)
+                    TaskValue(computed, item=0), (computed,), public=boundary)
                 def copy_gradients(ctx: TaskContext, source=computed, lease=reserved) -> Any:
                     result = ctx.get(source)
-                    packet, result.gradients = result.gradients, {}
+                    packet, result[1] = result[1], {}
                     # Source references belong to this DMA completion only;
                     # neither PP input-grad consumers nor CPU adds retain them.
                     ctx.retain(packet)
@@ -532,7 +529,7 @@ class _ChunkLowerer:
                 self.cleanup.append(released)
                 self._microbatch_cleanup.setdefault(microbatch, []).append(released)
                 self._release(name, microbatch, call.block.parameter_keys, staged, loaded, computed)
-        retired = self._add(f"mb{microbatch}/retired", Lane.CPU, lambda ctx: None,
+        retired = self._add(f"mb{microbatch}/retired", Lane.CPU, TaskValue(),
                             (task_id, *self._microbatch_cleanup[microbatch]), priority=20)
         if self._chunk_stage is not None:
             self._local_retirement_ids[microbatch] = retired

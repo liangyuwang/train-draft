@@ -12,6 +12,7 @@ from .graph import (
 from .weights import (
     WeightView,
 )
+from .task_values import TaskValue
 from .model_state import AttentionState, KVCacheSpec
 from .communication import (
     CommunicationCall,
@@ -84,6 +85,7 @@ __all__ = [
     "Task",
     "TaskContext",
     "TaskGraph",
+    "TaskValue",
     "WeightView",
     "AttentionState",
     "KVCacheSpec",

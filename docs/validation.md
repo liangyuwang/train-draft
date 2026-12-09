@@ -1,5 +1,46 @@
 # Validation boundaries
 
+## Declared logical task values (2026-12-08)
+
+The complete suite ran **2,142 tests with 37 skips and no failures** in
+129.689 seconds in the existing macOS ARM64 CPU/PyTorch environment. Local
+Gloo/OpenMP IPC required execution outside the restricted sandbox; no
+dependencies were installed. Static validation checked 485 Python files and
+219 project modules with zero errors; `git diff --check` passed.
+
+[`test_task_values.py`](../tests/test_task_values.py) checks reference capture
+before source cleanup, public outputs and multiple consumers, current bindings
+on cached plans, selector invalidation, completion/error propagation, and
+resource/communication/custom-backend fallback. It also checks that core and
+standard-library runtime execution do not import Torch. Projection rejection
+cannot call mapping-key equality, metaclass methods, a forged `__class__` or
+custom indexing/index conversion. Field and mapping callbacks retain ordinary
+worker execution; supported projections use only exact tuple/list values and
+exact integer indices.
+[`test_task_value_backend_contract.py`](../tests/test_task_value_backend_contract.py)
+checks unknown backend subclasses retain native submission, extra finalizers
+and their tracked Work. Explicit opt-in preserves device eligibility, rejects
+unknown descendants and is read only once per graph execution.
+[`test_task_value_plans.py`](../tests/test_task_value_plans.py) covers graph
+snapshots, bound action replacement, coalesced producers and preview identity.
+
+[`test_training_task_values.py`](../tests/test_training_task_values.py) covers
+resident/streamed placement, retain/recompute, CPU/device gradients, PP/VPP,
+and numerical apply/no-update/apply with fresh inputs and loss scales. Reader,
+DMA, publication and retirement dependencies remain intact. Custom forward
+records with output properties continue through their ordinary callback.
+
+[`test_cuda_task_values.py`](../tests/test_cuda_task_values.py) uses controlled
+native-event substitutes to verify that a 32-node alias chain adds no native
+events or recursive queries, retains cross-stream/FIFO dependencies, waits for
+actual completion before CPU consumers, and preserves storage after failure
+until drain. Its actual NVIDIA GPU numerical test is skipped on this host.
+Logical ready/admission nodes and capacity accounting remain; this change
+omits eligible native submissions, Futures and events, not all scheduler work.
+These tests do not establish NVIDIA GPU throughput or reproduce the reported
+training trace. The full suite also covers existing inference and distributed
+training behavior.
+
 ## Ready replicated-gradient communication (2026-12-08)
 
 The complete suite ran **2,103 tests with 36 skips and no failures** in

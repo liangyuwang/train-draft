@@ -28,6 +28,13 @@ profiling does not create CUDA timing events or read clocks in staging hooks.
 intervals. These include asynchronous waiting and executor polling latency, so
 they are not GPU service times.
 
+Supported `TaskValue` nodes remain in these logical spans and in admission
+measurements even though they create no native task, worker Future or CUDA event.
+Their spans end when the existing completion prerequisites retire. Consequently,
+logical task/span counts do not measure native submission counts, and these
+nodes have no separate device timing. Compiler previews report declared value
+semantics and candidate eligibility; backend support determines actual inlining.
+
 `runtime_spans` contains synchronous host intervals, attributed to task ID,
 lane, and worker thread. The `started` and `completed` times are seconds relative
 to this execution's start. The trace puts these intervals on host-thread tracks:

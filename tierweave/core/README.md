@@ -9,6 +9,7 @@ The main shared exports are listed in [__init__.py](__init__.py).
 | Source | Responsibility and entry points |
 | --- | --- |
 | [graph.py](graph.py) | `Task`, `TaskContext`, `TaskGraph`, prepared `GraphExecutionPlan`, backend and completion protocols |
+| [task_values.py](task_values.py) | `TaskValue`: explicit dependency joins, result aliases and exact tuple/list element references |
 | [communication.py](communication.py) | `GroupSpec`, `GroupRegistry`, `ParallelTopology`, communication manifests and their validation; ranks and roots are global |
 | [collectives.py](collectives.py) | Shared CPU collective routes and payload/source descriptions |
 | [fused.py](fused.py) | `FusedOpContract`, resource scheduling policy and completion-order requirements |
@@ -28,6 +29,15 @@ native group creation belong to [runtime](../runtime/README.md). Shared executab
 collectives live in [communication](../communication/README.md), while generic
 graph certification belongs to [compiler](../compiler/README.md). Model factories
 and training state remain with their respective owners.
+
+`TaskValue` declares reference-only results without inspecting arbitrary Python
+actions. Element projections accept only exact tuple/list values and exact int
+indices; field, mapping and custom indexing callbacks remain ordinary tasks.
+Existing graph preparation caches eligible declarations in
+`GraphExecutionPlan.task_values`; selectors enter the execution signature, while
+current values remain invocation-owned. Resource, communication and fused claims
+keep normal submission. Logical IDs, dependencies and consumer lifetimes remain
+visible to certification, inspection and runtime admission.
 
 Parameter packing does not define optimizer mathematics, and a TP shard is not
 automatically an independent optimization unit. Capability declarations do not

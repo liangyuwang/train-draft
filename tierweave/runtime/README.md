@@ -14,6 +14,7 @@ device/RNG operations, native compilation and parameter injection.
 | File | Responsibility |
 | --- | --- |
 | [executor.py](executor.py) | `Executor`, dependency/resource admission, `ExecutionResult` and `ThreadBackend` |
+| [completion.py](completion.py) | Logical result capture and completion over existing native prerequisites |
 | [backends/torch.py](backends/torch.py) | `TorchBackend`, CUDA streams/events, CPU workers and completion cleanup |
 | [backends/device.py](backends/device.py) | Inert CPU/CUDA capabilities, prepared input staging/transfers/events and lazy metadata fallback |
 | [backends/rng.py](backends/rng.py) | Prepared random-stream capture/replay, selected-device normalization and checkpoint format validation |
@@ -93,6 +94,15 @@ queries each stream only through its first unfinished event in a sweep. Each
 task retains its own completion and resource-release boundary. Other backends
 keep individual `done()` checks; stream identity and CUDA ordering stay in
 [the backend](backends/README.md).
+
+Prepared `TaskValue` nodes on supporting backends retain ready/admission order,
+capacity accounting, logical IDs and host spans, but create no native submission,
+worker Future or device event. Their result reference is captured once at
+admission; completion notifications from their dependencies advance them without
+recursive polling. CPU joins still require actual completion. Reader management,
+cleanup and version publication remain executable actions. Custom backends keep
+normal callable execution unless they support this contract; CUDA eligibility
+and native dependency expansion belong to [the backend](backends/README.md).
 
 Prepared geometry belongs to its storage owner; tensor views also need a live
 allocation/lease identity. Graph metadata is shared across runs while bindings,

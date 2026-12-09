@@ -15,6 +15,7 @@ from typing import Any
 
 from ..core.communication import CommunicationCall, ParallelLayout, ParallelMesh, ParallelTopology
 from ..core.graph import Lane, TaskGraph
+from ..core.task_values import TaskValue
 from .validation import describe_rank_graph, validate_joint_graphs
 
 
@@ -149,7 +150,7 @@ def _rank_preview(
     lane_counts = {lane.value: sum(task.lane is lane for task in graph.tasks.values()) for lane in Lane}
     tasks = []
     for key in sorted(graph.tasks):
-        task = graph.tasks[key]
+        task = graph.execution_tasks[key]
         tasks.append({
             "id": key,
             "lane": task.lane.value,
@@ -168,6 +169,9 @@ def _rank_preview(
         })
         if task.coalesced:
             tasks[-1]["coalesced"] = task.coalesced
+        if type(task.action) is TaskValue:
+            tasks[-1]["value"] = asdict(task.action)
+            tasks[-1]["inline_candidate"] = key in plan.task_values
     return {
         "rank": rank,
         "tasks": tasks,

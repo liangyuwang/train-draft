@@ -143,10 +143,10 @@ class TrainingCleanupTests(unittest.TestCase):
                 boundary = graph.tasks[f"pipeline.stage{chunk.removeprefix('chunk')}.{microbatch}.backward"]
                 self.assertEqual(boundary.dependencies, (backward,))
                 self.assertNotIn(f"{backward}/input_gradient", graph.tasks)
-                packet = SimpleNamespace(input_gradient=object(), gradients={"still_live": object()})
+                packet = [object(), {"still_live": object()}]
                 result = boundary.action(TaskContext(boundary.id, {backward: packet}, None))
-                self.assertIs(result, packet.input_gradient)
-                self.assertIn("still_live", packet.gradients)
+                self.assertIs(result, packet[0])
+                self.assertIn("still_live", packet[1])
                 checked += 1
         self.assertGreater(checked, 0)
 

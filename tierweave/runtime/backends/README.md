@@ -39,9 +39,24 @@ Within one sweep, the first incomplete event on a stream suppresses queries
 for later events on that stream; other streams and CPU futures remain eligible.
 The next sweep queries again. No negative result is cached between sweeps and
 no earlier completion waits for a later event. Overridden submission paths and
-unknown completion types retain per-handle polling. Every completed task keeps
+unknown completion types retain per-handle polling. Every native CUDA task keeps
 its own event, timing, error and resource retirement; this adds neither host
 blocking nor event pooling or task merging.
+
+`TaskValue` candidates bypass native submission only on supported execution
+paths. Torch CPU and the standard `ThreadBackend` support them directly. CUDA
+requires an explicit `SchedulingPolicy`: its effective lane-order dependencies
+preserve the stream waits that an omitted native task would otherwise establish.
+Without that policy, or with overridden submission/admission methods, declarations
+execute as ordinary callable tasks. Subclasses do not inherit submission elision:
+they must explicitly override `supports_task_values` to accept the contract,
+including device eligibility and rejecting unknown subclasses of that override.
+Omitting a native submission must lose no custom
+hooks, tracked work or resource obligations. This is checked once per graph,
+not by inspecting each task's backend methods. CUDA consumers expand logical
+completions to their native prerequisites and retain the existing event-wait rules; CPU
+consumers still wait for actual completion. No CUDA operation enters the shared
+descriptor or graph-preparation code.
 
 Device capabilities are inert setup/compilation metadata. Native stores and
 backends bind device callbacks once; repeated execution reuses them without

@@ -13,6 +13,7 @@ from typing import Any, Callable, Mapping, Protocol
 
 from ...core.communication import CommunicationCall, P2PTransfer, ParallelTopology, PipelinePath
 from ...core.graph import Lane, Task, TaskGraph
+from ...core.task_values import TaskValue
 from ...core.tensors import TensorSpec
 from ...core.pipeline_layout import PipelineLayout
 from ...runtime.distributed import Communicator
@@ -203,7 +204,7 @@ def build_interleaved_pipeline(
     for key in order:
         if key in gates:
             if gates[key] == builder.stage:
-                graph.add(Task(key, Lane.CPU, lambda ctx: None, dependencies[key]))
+                graph.add(Task(key, Lane.CPU, TaskValue(), dependencies[key]))
         elif key in transfers:
             transfer = transfers[key]
             source_rank = layout.physical_stage(transfer.source_stage)
@@ -304,7 +305,7 @@ def build_interleaved_pipeline(
         final_dependencies = (fence_id,)
         for calls in manifests.values():
             calls.append(CommunicationCall(fence_order, "world", "all_reduce_sum", (1,), "float32"))
-    graph.add(Task(completion, Lane.CPU, lambda ctx: None, final_dependencies))
+    graph.add(Task(completion, Lane.CPU, TaskValue(), final_dependencies))
     graph.validate()
     return PipelineGraphPlan(
         graph, local_forward, local_backward, local_inputs, local_gradients, dict(local_forward),

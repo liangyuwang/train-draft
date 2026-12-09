@@ -19,6 +19,13 @@ Launch dependencies remain distinct from completion dependencies throughout
 validation. A plan identifier describes declared structure, not measured speed
 or numerical equivalence.
 
+The existing `core.TaskGraph.execution_plan()` preparation caches eligible
+`TaskValue` declarations; this is not a separate compiler rewrite pass. Previews
+report their `value` semantics and `inline_candidate` status while keeping all
+logical nodes and dependencies. Eligibility does not establish backend support
+or fewer scheduler admissions: runtime may omit the native job while retaining
+the node's completion and lifetime obligations.
+
 Coalescing proposals are local candidates. Distributed callers must agree batch
 boundaries and certify the resulting graphs before execution. Backend support,
 payload ownership and native submission remain outside the compiler. See

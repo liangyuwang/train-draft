@@ -10,6 +10,7 @@ from typing import Any, Callable, Mapping, Protocol, Sequence
 from .fused import FusedOpContract, SchedulingPolicy, ordered_completion_predecessors
 from .cache import VersionedDict
 from .execution_bindings import BoundTasks
+from .task_values import TaskValue
 
 
 class Lane(str, Enum):
@@ -98,6 +99,8 @@ class Task:
             raise ValueError("Dependencies must contain nonempty task ids")
         if len(set(dependencies)) != len(dependencies):
             raise ValueError("Task dependencies must not contain duplicates")
+        if type(self.action) is TaskValue and self.action.source is not None and self.action.source not in dependencies:
+            raise ValueError("TaskValue source must be a direct task dependency")
         if isinstance(self.priority, bool) or not isinstance(self.priority, int):
             raise ValueError("Priority must be an integer")
         if (isinstance(self.estimated_seconds, bool) or
@@ -146,6 +149,8 @@ class Task:
         """Share validated immutable metadata when only execution binding changes."""
         if not callable(action):
             raise TypeError("Task action must be callable")
+        if type(action) is TaskValue and action.source is not None and action.source not in self.dependencies:
+            raise ValueError("TaskValue source must be a direct task dependency")
         if type(self) is not Task:
             return replace(self, action=action)
         result = object.__new__(Task)
@@ -179,10 +184,11 @@ class Backend(Protocol):
 
 @dataclass(frozen=True)
 class GraphExecutionPlan:
-    """Reusable graph analysis, containing no actions or execution state.
+    """Reusable graph analysis, containing no opaque actions or execution state.
 
     Submission edges include launch ordering; value consumers include only
     completion dependencies. Executors copy the counters for each invocation.
+    Logical value declarations contain only source names and selectors.
     """
 
     signature: tuple[Any, ...]
@@ -196,6 +202,7 @@ class GraphExecutionPlan:
     order: tuple[str, ...]
     declared_order: tuple[str, ...]
     communication_sequence: tuple[str, ...]
+    task_values: Mapping[str, TaskValue] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         for name in ("dependencies", "launch_dependencies", "communication_sequences", "submission_successors"):
@@ -206,6 +213,7 @@ class GraphExecutionPlan:
             object.__setattr__(self, name, MappingProxyType(dict(getattr(self, name))))
         for name in ("signature", "order", "declared_order", "communication_sequence"):
             object.__setattr__(self, name, tuple(getattr(self, name)))
+        object.__setattr__(self, "task_values", MappingProxyType(dict(self.task_values)))
 
 
 def _topological_order(
@@ -476,7 +484,8 @@ class TaskGraph:
         A certificate attests to metadata and dependencies, not to arbitrary
         callback code. Fused adapter implementations have separate protocol
         registration obligations. Direct task/policy replacement is detected
-        by comparing this signature again before execution.
+        by comparing this signature again before execution. Explicit TaskValue
+        selectors are execution metadata, unlike opaque action identity.
         """
         token = self.revision
         if self._signature_token == token and self._signature is not None:
@@ -502,8 +511,10 @@ class TaskGraph:
                 key, task.lane.value, task.dependencies, tuple(sorted(task.resources.items())),
                 task.priority, task.estimated_seconds, task.communication_order, fused, task.communication_queue,
                 task.coalesced,
+                ((task.action.source, task.action.item)
+                 if type(task) is Task and type(task.action) is TaskValue else None),
             ))
-        signature = ("tierweave.execution.v2", scheduling, self.communication_concurrency, tuple(tasks))
+        signature = ("tierweave.execution.v3", scheduling, self.communication_concurrency, tuple(tasks))
         if self._signature != signature:
             self._signature = signature
         self._signature_token = token
@@ -542,7 +553,7 @@ class TaskGraph:
     def execution_plan(self) -> GraphExecutionPlan:
         """Validate and cache structural analysis, checking mutable membership.
 
-        Replacing actions alone preserves the plan. Changing any execution
+        Replacing opaque actions alone preserves the plan. Changing any execution
         metadata, including policy, requires fresh analysis and certification.
         This cache never carries task values, events, leases or versions.
         """
@@ -589,6 +600,11 @@ class TaskGraph:
             in_degree={key: len(deps) for key, deps in submission_dependencies.items()},
             consumer_counts={key: len(children) for key, children in successors.items()},
             order=order, declared_order=declared_order, communication_sequence=sequence,
+            task_values={key: task.action for key, task in self._tasks.items()
+                         if type(task) is Task and type(task.action) is TaskValue
+                         and not task.resources and task.communication_order is None
+                         and task.fused is None and task.communication_queue is None
+                         and not task.coalesced and task.lane not in (Lane.COMM, Lane.CPU_COMM)},
         )
         self._execution_plan = plan
         return plan

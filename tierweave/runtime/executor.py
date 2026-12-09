@@ -6,6 +6,7 @@ import json
 import math
 import threading
 import time
+from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -16,6 +17,7 @@ from ..core.graph import Backend, Completion, GraphExecutionPlan, Lane, Task, Ta
 from ..core.execution_bindings import prepare_execution_context
 from ..core.step_context import run_with_step_context
 from .fused import _ExecutionLease
+from .completion import _ValueCompletion
 from .profiling import DeviceTiming, RuntimeProfiler, RuntimeSpan, profile_task
 
 
@@ -176,6 +178,7 @@ class Executor:
         submit = getattr(self.backend, "_submit_ready", self.backend.submit)
         poll_completed = getattr(self.backend, "_poll_completed", None)
         dependencies = plan.dependencies
+        task_values = plan.task_values if getattr(self.backend, "supports_task_values", False) is True else {}
         consumers = dict(plan.consumer_counts)
         in_degree = dict(plan.in_degree)
         remaining = len(graph.tasks)
@@ -188,6 +191,9 @@ class Executor:
         backend_waiters: set[str] = set()
         handles: dict[str, Completion] = {}
         active: dict[str, None] = {}
+        value_waiters: dict[str, list[str]] = {}
+        value_pending: dict[str, int] = {}
+        value_completed: deque[str] = deque()
         ordinary_active = 0
         cpu_communication_active = False
         used = {name: 0 for name in self.capacities}
@@ -218,6 +224,16 @@ class Executor:
                 if method is not None:
                     method()
 
+        def completed_tasks():
+            # Native polling retains its submission order and error behavior.
+            # Logical completions are driven by notifications, never by
+            # recursively querying their native ancestors on every sweep.
+            pending = ((key, handles[key]) for key in tuple(active) if key not in task_values)
+            yield from (poll_completed(pending) if poll_completed is not None else
+                        (key for key, handle in pending if handle.done()))
+            while value_completed:
+                yield value_completed.popleft()
+
         try:
             while remaining or active:
                 progress = False
@@ -228,13 +244,16 @@ class Executor:
                 backend_waiters.clear()
                 # Preserve submission order for backends with ordered native
                 # completion domains. Other backends keep per-handle polling.
-                pending = ((key, handles[key]) for key in tuple(active))
-                completed = (poll_completed(pending) if poll_completed is not None else
-                             (key for key, handle in pending if handle.done()))
-                for key in completed:
+                for key in completed_tasks():
                     # Polling must surface exceptions; backend admission also
                     # checks values before dependency consumers launch.
                     del active[key]
+                    for successor in value_waiters.pop(key, ()):
+                        value_pending[successor] -= 1
+                        if value_pending[successor] == 0:
+                            del value_pending[successor]
+                            handles[successor].complete()
+                            value_completed.append(successor)
                     task = tasks[key]
                     if task.lane is Lane.CPU_COMM:
                         cpu_communication_active = False
@@ -300,7 +319,22 @@ class Executor:
                             {"dependencies": list(dependencies[key]),
                              "observed_waits": sorted(observed_waits.pop(key, ()))},
                         ))
-                    handle = submit(task, dep_handles)
+                    value = task_values.get(key)
+                    if value is None:
+                        handle = submit(task, dep_handles)
+                    else:
+                        # The descriptor reads only a reference, once, while
+                        # all original dependency values are still retained.
+                        selected = value.resolve(None if value.source is None else dep_handles[value.source].value())
+                        handle = _ValueCompletion(selected, dep_handles.values())
+                        unfinished = tuple(dep for dep in dependencies[key] if dep in active)
+                        if unfinished:
+                            value_pending[key] = len(unfinished)
+                            for dep in unfinished:
+                                value_waiters.setdefault(dep, []).append(key)
+                        else:
+                            handle.complete()
+                            value_completed.append(key)
                     handles[key] = handle
                     if self.trace:
                         start_times[key] = submitted
@@ -404,6 +438,14 @@ class ThreadBackend:
         # Preserve the action-wrapper protocol unless it explicitly opts in.
         return (type(self).submit is ThreadBackend.submit and "submit" not in self.__dict__
                 and type(self)._submit is ThreadBackend._submit and "_submit" not in self.__dict__)
+
+    @property
+    def supports_task_values(self) -> bool:
+        # An unknown subclass may add effects outside the submit/admission
+        # hooks checked below. It must explicitly declare this capability.
+        return (type(self) is ThreadBackend and self.supports_execution_bindings
+                and type(self)._submit_ready is ThreadBackend._submit_ready and "_submit_ready" not in self.__dict__
+                and type(self).can_submit is ThreadBackend.can_submit and "can_submit" not in self.__dict__)
 
     def __init__(self, workers: int = 4, *, profile: bool = False) -> None:
         if isinstance(workers, bool) or not isinstance(workers, int) or workers <= 0:

@@ -13,6 +13,7 @@ from typing import Any, Callable, Mapping, Sequence
 from ...core.communication import CommunicationCall, P2PMessage, P2PTransfer, ParallelLayout, as_parallel_topology
 from ...runtime.distributed import Communicator
 from ...core.graph import Lane, Task, TaskContext, TaskGraph
+from ...core.task_values import TaskValue
 from ...core.tensors import TensorSpec
 from ...core.pipeline_layout import PipelineLayout
 from .schedule_contracts import normalize_stage_costs
@@ -303,7 +304,7 @@ class PipelineGraphBuilder:
         for key in order:
             if key in gate_stage:
                 if gate_stage[key] == self.stage:
-                    graph.add(Task(key, Lane.CPU, lambda ctx: None, dependencies[key]))
+                    graph.add(Task(key, Lane.CPU, TaskValue(), dependencies[key]))
                 continue
             if key in exchanges:
                 members = exchanges[key]
@@ -462,7 +463,7 @@ class PipelineGraphBuilder:
             final_dependencies = (fence_id,)
             for calls in manifests.values():
                 calls.append(CommunicationCall(fence_order, "world", "all_reduce_sum", (1,), "float32"))
-        graph.add(Task(completion_id, Lane.CPU, lambda ctx: None, final_dependencies))
+        graph.add(Task(completion_id, Lane.CPU, TaskValue(), final_dependencies))
         graph.validate()
         return PipelineGraphPlan(
             graph, local_forward, local_backward, local_inputs, local_gradients,

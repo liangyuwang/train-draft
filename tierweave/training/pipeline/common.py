@@ -7,6 +7,7 @@ from typing import Any, Callable, Mapping, Protocol, Sequence
 
 from ...core.communication import CommunicationCall
 from ...core.graph import Lane, Task, TaskContext, TaskGraph
+from ...core.task_values import TaskValue
 from ...core.tensors import TensorSpec
 from ...core.pipeline_layout import PipelineLayout
 from .schedules import Phase, PipelineOperation
@@ -104,7 +105,7 @@ def communication_retirement_tasks(graph: TaskGraph, prefix: str) -> tuple[str, 
     tokens = []
     for index, source in enumerate(tails.values()):
         token = f"{prefix}.communication_complete{index}"
-        graph.add(Task(token, Lane.CPU, lambda ctx: None, (source,), priority=20))
+        graph.add(Task(token, Lane.CPU, TaskValue(), (source,), priority=20))
         tokens.append(token)
     return tuple(tokens)
 

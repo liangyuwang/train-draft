@@ -24,6 +24,18 @@ The final backward producer uses the stage's public output task ID directly.
 With CPU gradient offload, the input-gradient projection owns that ID while the
 backward packet retains its separate DMA lifetime. Neither path needs an extra
 identity compute task; the CPU retirement fence still waits for cleanup.
+The private backward result is a mutable pair: the input-gradient projection
+captures its first element, while DMA detaches the gradient packet from the
+second element and retains it through copy completion.
+
+Framework-owned result projections and pure dependency joins use the shared
+`TaskValue` description. Their logical IDs and completion dependencies remain in
+the graph; supporting runtimes can evaluate these descriptions without a separate native
+submission. Reader acquisition/release, record cleanup, version transitions and
+publication remain ordinary actions. The declarations apply equally to resident
+and streamed weights, retain/recompute and CPU/device gradient paths.
+Custom forward-state output properties remain ordinary actions because the
+adapter protocol does not require a stored-reference lookup.
 
 Update lowering selects publication from each resolved bucket's placement.
 Resident device-master/device-gradient buckets prepare their fixed device

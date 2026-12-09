@@ -16,6 +16,7 @@ from ...core.graph import Completion, Lane, Task, TaskContext, TaskGraph
 from ...core.execution_bindings import prepare_execution_context
 from ...core.step_context import run_with_step_context
 from ..fused import FusedImplementation, _ExecutionLease
+from ..completion import _ValueCompletion
 from ..profiling import RuntimeProfiler, profile_task
 from ..communication_policy import CommunicationCapability, claim_device, release_device
 from .device import prepare_device_operations
@@ -190,6 +191,15 @@ class TorchBackend:
     def supports_execution_bindings(self) -> bool:
         return (type(self).submit is TorchBackend.submit and "submit" not in self.__dict__
                 and type(self)._submit is TorchBackend._submit and "_submit" not in self.__dict__)
+
+    @property
+    def supports_task_values(self) -> bool:
+        # Subclasses must explicitly accept omission of the entire native
+        # submission, including any additional hooks/finalizers they install.
+        return (type(self) is TorchBackend
+                and getattr(self, "_task_values_enabled", False) and self.supports_execution_bindings
+                and type(self)._submit_ready is TorchBackend._submit_ready and "_submit_ready" not in self.__dict__
+                and type(self).can_submit is TorchBackend.can_submit and "can_submit" not in self.__dict__)
 
     def __init__(
         self, device: str | Any = "cuda", *, cpu_workers: int = 2,
@@ -408,6 +418,9 @@ class TorchBackend:
         if getattr(self, "_execution_owner", None) != get_ident():
             raise RuntimeError("Only the execution owner may activate graph routing")
         self._execution_bindings = graph.execution_bindings
+        # Device graphs need explicit lane FIFO dependencies before omitting
+        # a node that would otherwise insert waits into a physical stream.
+        self._task_values_enabled = self.device.type == "cpu" or graph.scheduling is not None
         _, _, queues, _ = graph.execution_features()
         concurrent = bool(queues and graph.communication_concurrency)
         if concurrent:
@@ -448,6 +461,11 @@ class TorchBackend:
                     dependency._error_observed = True
                     raise dependency._error
                 if host_consumer and not dependency.done():
+                    return False
+            elif type(dependency) is _ValueCompletion and not host_consumer:
+                # Its native prerequisites are already flat; forwarding a
+                # device result must not turn event waits into host polling.
+                if not self.can_submit(task, dependency.dependencies):
                     return False
             elif not dependency.done():
                 return False
@@ -546,7 +564,12 @@ class TorchBackend:
         timing = None
         with torch.cuda.device(self.device), torch.cuda.stream(stream):
             for dependency in dependencies.values():
-                if isinstance(dependency, _CudaCompletion):
+                if type(dependency) is _ValueCompletion:
+                    for parent in dependency.dependencies:
+                        if isinstance(parent, _CudaCompletion) and (
+                                type(parent) is not _CudaCompletion or parent._stream is None or parent._stream != stream):
+                            stream.wait_event(parent.event)
+                elif isinstance(dependency, _CudaCompletion):
                     if (type(dependency) is not _CudaCompletion or dependency._stream is None
                             or dependency._stream != stream):
                         stream.wait_event(dependency.event)

@@ -281,6 +281,30 @@ Native backends receive this binding through TaskContext; direct calls to
 `graph.tasks[key].action(context)` retain a lazy compatibility wrapper.
 Graph copies preserve membership isolation through copy-on-write storage.
 
+Use `core.task_values.TaskValue` only for pure dependency joins, aliases and
+exact tuple/list projections with exact integer indices. Attribute and mapping
+lookups remain ordinary actions: descriptors, metaclasses and even keys in a
+built-in dict may invoke user code. Reject unsupported projections without
+executing their lookup; do not scan objects or mapping keys on the hot path.
+Graph preparation caches eligible declarations and includes their selectors in
+the execution signature; it never infers purity
+from a task name, zero duration or a previous result. Runtime captures each
+current reference once and preserves its dependencies and consumer lifetime.
+The supported path omits native submission, not logical ready/admission order,
+capacity accounting or completion conditions. Resource, communication, fused and
+unknown backend behavior retain ordinary execution. Backend subclasses default
+to ordinary submission; overriding `supports_task_values` explicitly promises
+that omitting the whole native submission loses no hooks, work or resource
+obligations. The capability is checked once per execution. Its owner must also
+reject unknown subclasses, preserve device eligibility and complete dependency
+forwarding; unregistered
+internal streams or asynchronous work violate the existing runtime contract.
+Reader updates, cleanup, validation and version publication are effects, not
+empty tasks. Device-specific
+eligibility and dependency expansion stay in backends; CUDA requires explicit
+scheduling metadata. Step controls and data-dependent outcomes remain current
+execution inputs, never cached branch decisions.
+
 Torch module structure needs a different guard: ordinary module dictionaries
 are externally mutable. Cache the known module/attribute locations and compare
 the relevant references or structural fields, rather than rediscovering the

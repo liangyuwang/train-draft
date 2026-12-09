@@ -16,6 +16,7 @@ from ...runtime.distributed import Communicator
 from ...runtime.weights import Residency
 from ...runtime.backends.device import device_operations_for
 from ...core.graph import Lane, Task, TaskContext, TaskGraph
+from ...core.task_values import TaskValue
 from ..state.layout import BucketLayout, ParameterRegion
 from ..state.store import ParameterStore
 from .bindings import require_step_bindings
@@ -464,7 +465,7 @@ class UpdateGraphBuilder:
         if self.update_parameters and any(
                 self.local_owners[bucket.id] == self.store.rank and bucket.optimizer_state_residency == "cpu"
                 for bucket in self.buckets):
-            optimizer_phase = add("optimizer_phase_ready", Lane.CPU, lambda ctx: None,
+            optimizer_phase = add("optimizer_phase_ready", Lane.CPU, TaskValue(),
                 (begin_id, *optimizer_dependencies, *(last_backward[key] for key in self.keys),
                  *(task for readers in releases.values() for task in readers), *commit_dependencies))
 
@@ -707,7 +708,7 @@ class UpdateGraphBuilder:
             # when different replica groups now use independent queues. A
             # value-free token avoids retaining A's weight payload until B.
             previous_device_publication = add(f"publish/{key}/communication_complete", Lane.CPU,
-                lambda ctx: None, (published,), priority=20)
+                TaskValue(), (published,), priority=20)
             cleanup.append(previous_device_publication)
             if self.communicator is not None:
                 manifest.append(CommunicationCall(order, group, "broadcast",
