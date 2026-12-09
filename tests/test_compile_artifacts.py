@@ -230,6 +230,31 @@ class CompileArtifactTests(unittest.TestCase):
         with patch("torch.cuda.device", side_effect=AssertionError("CPU validation touched CUDA")):
             self.assertEqual(run_compile_validation(lambda: 7, device="cpu"), 7)
 
+    def test_failed_preparation_drain_preserves_incomplete_native_contract(self):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from tierweave.runtime.backends.device import IncompleteNativeCompletion
+
+        for original in (None, ValueError("invalid calculation"),
+                         IncompleteNativeCompletion("private capture completion unconfirmed")):
+            with self.subTest(original=original):
+                drain = RuntimeError("caller stream drain failed")
+                stream = SimpleNamespace(synchronize=Mock(side_effect=drain))
+
+                def prepare():
+                    if original is not None:
+                        raise original
+                    return 7
+
+                with patch("torch.cuda.device", return_value=nullcontext()), \
+                        patch("torch.cuda.current_stream", return_value=stream):
+                    with self.assertRaises(IncompleteNativeCompletion) as raised:
+                        run_compile_validation(prepare, device="cuda:0")
+                self.assertIs(raised.exception.__cause__, drain)
+                self.assertIs(drain.__context__, original)
+                stream.synchronize.assert_called_once()
+
     def test_native_artifact_roundtrip_uses_fresh_state_and_rejects_layout_change(self):
         import torch
 

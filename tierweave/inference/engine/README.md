@@ -20,11 +20,18 @@ belongs to [adapters](../adapters/README.md).
 
 `plan_inference(adapter, device_type="cpu", ...)` previews the same capacity
 calculation that setup stores in `engine.plan`. It reports local weight/KV,
-adapter and control payloads, bounded call payloads, host backing/transfers and
+adapter and control payloads, bounded call payloads, host staging/backing/transfers and
 explicit unknown costs. `memory_budget_bytes` admits known capacity plus the
 caller-supplied `reserve_bytes`; it does not prove the full device peak. The
 plan retains no model, tensor, process group or task action. Distributed setup
 uses its small control buffer to agree plan errors before larger allocations.
+Persistent adapter declarations beginning with `host.` are reported separately
+in `host_persistent_bytes`; CPU budgets include them and CUDA budgets exclude them.
+When an adapter has automatic choices, an unresolved preview reports their
+storage as unknown. Setup first invokes its optional allocation-free
+`resolve_execution` hook, then plans and checks the selected concrete resources
+before allocating them. The immutable selection participates in setup agreement.
+The engine does not inspect backend names or discover model implementations.
 
 `max_batch_tokens` bounds `batch * query_length` before staging or KV reservation.
 Its default is the existing `max_batch_size * max_seq_len` limit. Serving clamps

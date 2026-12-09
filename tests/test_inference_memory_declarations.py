@@ -112,7 +112,7 @@ class InferenceMemoryDeclarationTests(unittest.TestCase):
             backend = FlashInferBackend(KVCacheSpec("kv", 2, 4), self.torch.float16,
                                         prepare_device_operations("cpu"), workspace_bytes=256)
         self.addCleanup(backend.close)
-        backend.prepare_cache(5, 2)
+        backend.prepare_cache(5, 2, {})
         self.assertEqual(backend.nbytes, sum(value for value in declared.values() if value is not None))
         for options in ({"workspace_bytes": True}, {"workspace_bytes": 0},
                         {"num_pages": 0}, {"num_pages": 1 << 30}, {"page_size": False}):
@@ -140,6 +140,22 @@ class InferenceMemoryDeclarationTests(unittest.TestCase):
         self.assertEqual(len(derived), 3)
         self.assertTrue(all(value is None for value in derived.values()))
         self.assertIsNone(declared["cache.0.native_workspace"])
+
+    def test_gpt_preserves_host_placement_when_nesting_cache_requirements(self):
+        from tierweave.inference import gpt_adapter
+        from tierweave.modeling.gpt import GPTComponents, GPTConfig, build_gpt
+
+        with self.torch.device("meta"):
+            model = build_gpt(GPTConfig(vocab_size=31, max_seq_len=16, hidden_size=128,
+                                       num_heads=4, num_layers=1, intermediate_size=128),
+                              GPTComponents(attention="flashinfer"))
+        adapter = gpt_adapter(model.eval(), dtype=self.torch.bfloat16)
+        with patch("tierweave.inference.backends.flashinfer.describe_memory",
+                   return_value={"metadata": 128, "host.metadata": 64}):
+            declared = adapter.memory_requirements(num_pages=5, page_size=2)
+        self.assertEqual(declared["cache.0.metadata"], 128)
+        self.assertEqual(declared["host.cache.0.metadata"], 64)
+        self.assertNotIn("cache.0.host.metadata", declared)
 
     def test_prequantized_fp8_borrows_weight_storage_but_native_scratch_stays_unknown(self):
         from tierweave.inference import gpt_adapter

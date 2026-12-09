@@ -15,9 +15,12 @@ The broader ownership boundary is in [modeling](../README.md).
 
 `GPTComponents` selects the `embedding`, `attention`, `mlp`, `norm` and `head`
 slots by registered name or factory. The default choices use learned token and
-position embeddings, SDPA attention, a GELU FFN, RMSNorm and an untied linear
+position embeddings, `auto` Attention, a GELU FFN, RMSNorm and an untied linear
 head. A factory receives `GPTConfig` and returns a fresh module; a partial can
 bind explicit process groups or backend options before construction.
+Auto preserves SDPA training math and consumes a prepared integrated attention
+capability when explicitly supplied in cached state. Inference adapters own
+backend selection; modeling does not probe optional libraries or devices.
 
 `GPTBuilder` is a construction context. Block factories own residual connections;
 model factories own their forward signature, state flow and component wiring.

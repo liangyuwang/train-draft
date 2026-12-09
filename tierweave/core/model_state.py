@@ -32,7 +32,10 @@ class AttentionState(Protocol):
     ``positions`` is absolute int64 [batch, query]. Append accepts matching
     [batch, query, heads, dim] K/V; read returns dense history and its boolean
     [batch, history] validity mask. An integrated kernel may implement attention
-    directly over its own representation. Consumers must not infer a paging
+    directly over its own representation. An optional ``supports_attention``
+    boolean advertises that prepared capability before any writes; its absence
+    means append/read only. It is a preparation result, not an instruction to
+    probe dependencies or retry failed computation. Consumers must not infer a paging
     scheme, request identity, allocator or active phase from this protocol.
     All operations require a live invocation; writes never publish lengths.
     """

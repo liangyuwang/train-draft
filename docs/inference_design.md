@@ -89,6 +89,14 @@ free GPU memory, initialize a process group or import an optional kernel library
 The returned `InferencePlan` contains immutable metadata and no model, tensor,
 native handle or action references.
 
+Automatic backend and graph choices remain unknown in an unresolved preview.
+Engine setup first calls the adapter's optional `resolve_execution` hook with
+the prepared device and declared cache/batch capacity. Native eligibility probes
+belong to that setup hook's backend, not `plan_inference`. The selected concrete
+resources then enter the same budget calculation before allocation, and its
+immutable selection participates in setup agreement. Resolution is fixed for
+the adapter's lifetime; changing those capacities requires rebuilding it.
+
 ```python
 from tierweave.inference import plan_inference
 
@@ -114,13 +122,17 @@ Local budgets and memory totals may differ across PP stages; common execution
 limits, including `max_batch_tokens`, must agree.
 
 The report distinguishes persistent payloads, bounded named per-call payloads,
-host backing/transfers, and unknown costs. It includes computation weights, KV
+host persistent staging/backing/transfers, and unknown costs. It includes computation weights, KV
 pool storage, adapter-declared buffers/workspaces, distributed agreement storage,
 input/logit payload capacity and PP boundary payloads. A CUDA budget excludes
 the separately reported host bytes; a CPU budget includes them. An owned CPU
 `WeightStore` has separate backing and computation copies, so both count.
 Canonical parameters and buffer identities follow their existing allocation
 owners; compatible kernel instances are counted once.
+Adapter declaration names beginning with `host.` populate the separate
+`host_persistent_bytes` report. Other names describe execution-device storage;
+the planner does not infer placement from a kernel name. Unknown host allocations
+remain explicit and require their own host-memory allowance.
 
 `accounted_bytes` includes known payload capacities plus the caller's
 `reserve_bytes`. This is neither observed allocator usage nor a proof of total
@@ -667,11 +679,15 @@ insufficient.
 
 ## Reuse existing kernels
 
-`attention="sdpa"` and `"eager"` support cached reference execution.
+The default `attention="auto"` preserves SDPA training and prefers FlashInfer
+for eligible local cached execution. Setup resolves available native interfaces,
+device, dtype and geometry once; CPU and known ineligible automatic choices
+retain SDPA. `attention="sdpa"` and `"eager"` select fixed reference execution.
 `attention="flashinfer"` selects optional CUDA FP16/BF16 paged kernels through
 `GPTComponents` or `@use_components`. FlashInfer owns paged append and batched
 prefill/decode kernels; TierWeave owns page/request policy. Dependencies load
-only when the selected adapter backend is prepared, with no silent fallback. See
+only during eligible backend resolution/preparation, with no fallback after
+native execution starts. Explicit FlashInfer remains a strict requirement. See
 [backend requirements](component_backends.md#flashinfer-cached-attention).
 
 The component declares its kernel requirement; the inference adapter binds
@@ -686,9 +702,14 @@ selected backend, which owns defaults and validation. The default remains
 32 MiB per prefill/decode workspace; compatible layers share the allocation.
 Wrappers only retain backend-owned scratch views, not retired invocation tensors.
 Upstream wrapper-private scratch is additional library overhead.
-Compatible layers reuse one plan per invocation, while new calls plan current
-metadata. Workspaces are separate from K/V capacity and retired after completion
-at adapter close. CUDA graph capture is not implemented.
+Compatible layers share planning within a call; exact unchanged metadata can
+reuse the prepared plan across calls. Workspaces are separate from K/V capacity
+and retired after completion at adapter close. Eligible local decode uses
+bounded CUDA Graph variants by default; stable metadata/KV storage and bounded
+host staging preserve their completion lifetimes. Prefill and unmatched decode
+shapes use ordinary FlashInfer execution. See
+[native computation graphs](native_graphs.md#flashinfer-decode-and-prepared-computation)
+for opt-out, exact shapes, memory costs and parallel scope.
 Mode tags alone still do not establish incremental cache support: FlashAttention-2/4,
 TE CP and recurrent attention need explicit compatible cache interfaces before
 they can use this engine. Native and PyTorch DTensor TP attention have an explicit
@@ -737,8 +758,10 @@ do not depend on requests, paged KV, engines or weight leases.
 The generic `TorchModelAdapter.prepare_compute` callback creates an owned resource
 with `bind(lease)`, `nbytes` and `close()`. The adapter binds it for each computation,
 includes its bytes in `adapter.nbytes`, and closes it after runtime completion.
-GPT's `_ComputeKernels` resolves component slots once and shares compatible
-resources by canonical weight keys, implementation and computation geometry.
+GPT resolves component slots once and passes admitted requests to
+`backends.computation.PreparedComputation`, which shares compatible resources
+by canonical weight keys, implementation and computation geometry and owns
+native graph preparation. The GPT adapter performs no native capture itself.
 `bind_component_kernels` supplies call-scoped implementations through modeling's
 existing utilities; it does not make modeling depend on inference.
 For floating-source selections, a head tied to its embedding table may prepare a

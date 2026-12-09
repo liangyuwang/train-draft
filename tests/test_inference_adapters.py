@@ -81,7 +81,7 @@ class InferenceAdapterTests(unittest.TestCase):
         prepared = []
 
         class Backend:
-            def __init__(self, spec, dtype, operations, *, workspace_bytes):
+            def __init__(self, spec, dtype, operations, *, workspace_bytes, decode_graph_batch_sizes):
                 self.nbytes = workspace_bytes * 2
                 self.closed = False
                 prepared.append(self)
@@ -96,6 +96,7 @@ class InferenceAdapterTests(unittest.TestCase):
         options.clear()
         self.assertEqual(adapter.nbytes, 0)
         with patch("tierweave.inference.backends.flashinfer.FlashInferBackend", Backend):
+            adapter.resolve_execution(prepare_device_operations("cpu"), num_pages=8, page_size=2, max_batch_size=2)
             adapter.prepare(prepare_device_operations("cpu"))
         self.assertEqual(len(prepared), 1)
         self.assertEqual(len(adapter.cache_backends), 2)
@@ -110,7 +111,8 @@ class InferenceAdapterTests(unittest.TestCase):
         from tierweave.runtime.backends.device import prepare_device_operations
 
         with self.assertRaisesRegex(ValueError, "selected"):
-            gpt_adapter(self.model, backend_options={"flashinfer": {"workspace_bytes": 256}})
+            gpt_adapter(build_gpt(self.model.config, GPTComponents(attention="sdpa")).eval(),
+                        backend_options={"flashinfer": {"workspace_bytes": 256}})
         model = build_gpt(self.model.config, GPTComponents(attention="flashinfer")).eval()
         with self.assertRaisesRegex(ValueError, "selected"):
             gpt_adapter(model, backend_options={"flashinfr": {"workspace_bytes": 256}})
@@ -124,7 +126,8 @@ class InferenceAdapterTests(unittest.TestCase):
                                       backend_options={"flashinfer": options})
                 with patch("tierweave.inference.backends.flashinfer._check_device") as device_check:
                     with self.assertRaisesRegex(error, message):
-                        adapter.prepare(prepare_device_operations("cpu"))
+                        adapter.resolve_execution(prepare_device_operations("cpu"),
+                                                  num_pages=8, page_size=2, max_batch_size=2)
                 device_check.assert_not_called()
                 self.assertEqual(adapter.nbytes, 0)
 

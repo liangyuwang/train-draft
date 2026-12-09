@@ -143,6 +143,8 @@ class TorchModelAdapter:
         self._prepare_backends = prepare_backends
         self._prepare_compute = prepare_compute
         self._describe_memory = describe_memory
+        self._resolve_execution = None
+        self._resolved_execution = None
         self._compute = None
         self._buffers: dict[str, Any] = {}
         self._buffer_versions: tuple[Any, ...] = ()
@@ -165,12 +167,38 @@ class TorchModelAdapter:
                 self._packs.append((id(child), pack.name, pack.bind(binding, name=prefix + pack.name)))
         self._parameter_checks = MappingProxyType(checks)
 
+    def resolve_execution(self, device_operations: Any, *, num_pages: int, page_size: int,
+                          max_batch_size: int) -> tuple:
+        """Resolve optional implementations once, before resource accounting.
+
+        Selection may inspect backend availability, but must not allocate native
+        resources. Memory inspection itself remains free of environment probes.
+        The returned immutable description participates in setup agreement.
+        """
+        self.check()
+        capacity = (device_operations.device, num_pages, page_size, max_batch_size)
+        if any(type(value) is not int or value < 1 for value in capacity[1:]):
+            raise ValueError("Execution selection requires positive cache and batch capacity")
+        if self._resolved_execution is not None:
+            previous, description = self._resolved_execution
+            if previous != capacity:
+                raise ValueError("Execution selection changed; rebuild the inference adapter")
+            return description
+        if self._device is not None:
+            raise RuntimeError("Resolve execution before preparing the adapter")
+        description = (() if self._resolve_execution is None else self._resolve_execution(
+            device_operations, num_pages=num_pages, page_size=page_size, max_batch_size=max_batch_size))
+        self._resolved_execution = (capacity, description)
+        return description
+
     def memory_requirements(self, *, num_pages: int, page_size: int) -> Mapping[str, int | None]:
         """Describe owned storage before preparation, without allocating tensors.
 
         Unknown backend storage stays explicit, including lazy allocations that
         have not yet appeared in ``nbytes``. This setup/inspection method never
         runs from a cached forward or introduces device synchronization.
+        Names beginning with ``host.`` declare persistent CPU storage; all other
+        entries belong to the execution device. Unknown host costs remain None.
         """
         if any(type(value) is not int or value < 1 for value in (num_pages, page_size)):
             raise ValueError("Memory requirements need positive cache capacity")
@@ -209,6 +237,8 @@ class TorchModelAdapter:
 
         if self._closed or self._device is not None:
             raise RuntimeError("An adapter can be prepared for only one engine; create another adapter")
+        if self._resolved_execution is not None and self._resolved_execution[0][0] != device_operations.device:
+            raise ValueError("Prepared device differs from execution selection; rebuild the inference adapter")
         self.check()
         self._device = device_operations.device
         by_identity = {}
@@ -242,6 +272,20 @@ class TorchModelAdapter:
             raise ValueError("Adapter output width differs from its declared execution boundary")
         self._guards.check(dynamic_topology=self._injection.slots is None)
         self._injection.check_schema()
+
+    def prepare_weights(self, lease: Any) -> None:
+        """Prepare optional computation resources against loaded real weights.
+
+        Called at engine setup with a live lease. The engine confirms native
+        completion before releasing it; ordinary forward never prepares graphs.
+        """
+        if self._closed or self._device is None:
+            raise RuntimeError("Prepare the inference adapter before its weights")
+        prepare = None if self._compute is None else getattr(self._compute, "prepare_weights", None)
+        if prepare is not None:
+            from ...runtime.backends.compilation import run_compile_validation
+
+            run_compile_validation(prepare, (lease,), device=self._device)
 
     def forward(self, tokens: Any, lease: Any, *, positions: Any, cache: Mapping[str, Any]) -> Any:
         import torch
@@ -280,6 +324,7 @@ class TorchModelAdapter:
         self._prepare_backends = None
         self._prepare_compute = None
         self._describe_memory = None
+        self._resolve_execution = None
         self._closed = True
 
 

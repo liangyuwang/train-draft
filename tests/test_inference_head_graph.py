@@ -116,7 +116,9 @@ class InferenceHeadGraphTests(unittest.TestCase):
         self.assertIn("adapter.head_graph.native_pool", plan.unknown_bytes)
         with patch(_PREPARE, side_effect=self.prepare):
             from tierweave.runtime.backends.device import prepare_device_operations
-            adapter.prepare(prepare_device_operations(self.torch.device("cpu")))
+            operations = prepare_device_operations("cpu")
+            adapter.resolve_execution(operations, num_pages=12, page_size=2, max_batch_size=2)
+            adapter.prepare(operations)
         self.assertEqual(adapter.nbytes, expected)
         adapter.close()
 

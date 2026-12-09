@@ -36,7 +36,7 @@ class InferencePlan:
     allocation. ``call_payload_bytes`` bounds the named payloads for one serial
     call, not all model intermediates. Budget admission includes these known
     values plus the caller's reserve. Unknown costs remain explicit even when
-    that admission succeeds. Host backing/transfer payloads are reported apart
+    that admission succeeds. Host persistent/backing/transfer payloads are reported apart
     from a CUDA device budget; CPU execution includes them in its budget.
     """
 
@@ -46,6 +46,7 @@ class InferencePlan:
     max_batch_size: int
     max_batch_tokens: int
     persistent_bytes: tuple[tuple[str, int | None], ...]
+    host_persistent_bytes: tuple[tuple[str, int | None], ...]
     call_payload_bytes: tuple[tuple[str, int], ...]
     host_backing_bytes: int
     host_transfer_bytes: int
@@ -64,7 +65,9 @@ class InferencePlan:
 
     @property
     def accounted_bytes(self) -> int:
-        host = self.host_backing_bytes + self.host_transfer_bytes if self.device_type == "cpu" else 0
+        host = (self.host_backing_bytes + self.host_transfer_bytes
+                + sum(value for _, value in self.host_persistent_bytes if value is not None)
+                if self.device_type == "cpu" else 0)
         return self.known_persistent_bytes + self.known_call_payload_bytes + host + self.reserve_bytes
 
     @property
@@ -83,6 +86,7 @@ class InferencePlan:
             "num_pages": self.num_pages, "page_size": self.page_size,
             "max_batch_size": self.max_batch_size, "max_batch_tokens": self.max_batch_tokens,
             "persistent_bytes": dict(self.persistent_bytes),
+            "host_persistent_bytes": dict(self.host_persistent_bytes),
             "call_payload_bytes": dict(self.call_payload_bytes),
             "host_backing_bytes": self.host_backing_bytes, "host_transfer_bytes": self.host_transfer_bytes,
             "accounted_bytes": self.accounted_bytes, "memory_budget_bytes": self.memory_budget_bytes,
@@ -128,8 +132,13 @@ def plan_inference(adapter: InferenceAdapter, *, device_type: str = "cpu",
            or value is not None and (type(value) is not int or value < 0)
            for name, value in declared.items()):
         raise ValueError("Adapter memory requirements need nonempty names and nonnegative integer bytes or None")
+    # A host. declaration has explicit placement, independent of kernel names.
+    # Host preparation buffers must not consume a CUDA device-memory budget.
     persistent = (("compute_weights", weights), ("kv_cache", kv),
-                  *(("adapter." + name, value) for name, value in declared.items()))
+                  *(("adapter." + name, value) for name, value in declared.items()
+                    if not name.startswith("host.")))
+    host_persistent = tuple(("adapter." + name, value) for name, value in declared.items()
+                            if name.startswith("host."))
     parallel = adapter.parallel
     if parallel is not None:
         from ..backends.distributed import control_storage_bytes
@@ -160,7 +169,7 @@ def plan_inference(adapter: InferenceAdapter, *, device_type: str = "cpu",
     # host. Both devices produce a separate CPU logits download allocation.
     host_transfer = logits_bytes + (token_bytes if device_type != "cpu" else 0)
     return InferencePlan(device_type, num_pages, page_size, max_batch_size, max_batch_tokens,
-                         persistent, call, weights, host_transfer, unknown,
+                         persistent, host_persistent, call, weights, host_transfer, unknown,
                          memory_budget_bytes, reserve_bytes, execution)
 
 

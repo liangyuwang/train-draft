@@ -123,10 +123,11 @@ tierweave/
     adapters/
       functional.py        Torch parameter/buffer injection and computation-resource lifecycle
       guards.py            Prepared model snapshots, configuration guards and warm checks
-      gpt.py               GPT component admission, layout adaptation and kernel binding
+      gpt.py               GPT component admission, layout adaptation and backend selection
       pipeline.py          Explicit local GPT stage admission and global pipeline schema
     backends/
       torch.py             Physical KV allocation, tensor metadata and paged views
+      computation.py       Prepared component bindings, weight versions and native graph resources
       flashinfer.py        Optional paged-attention wrappers and workspace
       distributed.py       Native control transport and distributed completion adaptation
       pipeline.py          Prepared P2P/broadcast payloads and tracked native transfers
@@ -166,10 +167,13 @@ the feature-level rules below. Standard-library imports are omitted.
 | `training` | `core`, `communication`, `runtime`, `compiler`, `modeling`, `configuration` | Own training contracts, adapters, planning, state and execution policy |
 | `inference` | `core`, `communication`, `runtime`, `compiler`, `modeling`, `configuration` | Own compute-weight loading, sequence/cache state, request scheduling and cached execution policy |
 
-Within inference, only `adapters` may import modeling. The `engine` and `state`
-packages consume explicit contracts; backends consume shared state geometry and runtime
-mechanisms. Modeling never imports inference or depends on its concrete page
-views. The structure checker enforces this adapter boundary.
+Within inference, only `adapters` discover models and admit components.
+`backends.computation` may import native implementations from `modeling/backends`
+and the existing call-scoped kernel binder from `modeling.gpt.components.utils`;
+it receives admitted weight mappings and never inspects a model. The `engine`
+and `state` packages consume explicit contracts; other backends consume shared
+state geometry and runtime mechanisms. Modeling never imports inference or
+depends on its concrete page views. The structure checker enforces this boundary.
 
 Inference feature boundaries follow state ownership. `engine.execution` owns a
 single cached execution transaction and its completion/rollback; `engine.graph`
@@ -192,8 +196,11 @@ constructed local GPT stage. `engine.pipeline` owns inference forward ordering,
 while `backends.pipeline` binds existing P2P/broadcast implementations and tracks
 native completion. Local weight/KV ownership stays in inference and runtime;
 training retains its separate forward/backward schedules and optimizer state.
-For FlashInfer Linear/MoE, inference adapters own the selected instances,
-weight-version binding, byte accounting and completion-safe release. These
+For FlashInfer Linear/MoE, inference adapters own a prepared computation backend
+that manages selected native instances, weight-version binding, byte accounting
+and completion-safe release. Model discovery/admission stays in adapters;
+native graph orchestration stays in `backends.computation`, reusing runtime's
+capture/replay mechanism. These modeling
 backends accept an explicit device and tensors, without runtime services or
 inference state. TE Attention
 and DeepGEMM grouped computation use native helpers in the same backend package;

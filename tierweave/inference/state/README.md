@@ -26,3 +26,9 @@ lengths across its group. Allocated contents remain local: TP stores local KV
 heads, EP with local Attention stores full KV, and PP stores only its stage's
 declared layer states. Placement is supplied by the adapter; the page ledger
 does not discover or implement a parallel strategy.
+
+Cache backends prepare against explicit stable physical KV tensor pairs after
+allocation. They must implement `prepare_cache`, `run` and idempotent `close`.
+Cache close retires their native graphs before returning KV storage to the pool;
+unconfirmed completion prevents release. Page ownership and append transactions
+remain the same for ordinary and native-graph computation.

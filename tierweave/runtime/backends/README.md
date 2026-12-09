@@ -128,10 +128,21 @@ See [prepared device operations](../README.md#prepared-device-operations),
 boundary.
 
 `graphs.prepare_cuda_graph` prepares one explicitly admitted calculation, not an
-arbitrary task callback. Inputs are private copies and outputs are detached
-owned copies; shape/context misses permit caller-selected ordinary execution.
+arbitrary task callback. Inputs default to private copies; explicit borrowed
+operands reuse stable owner-managed storage. Mutable native scratch is declared
+separately, with non-overlap and address checks. Outputs remain detached owned
+copies; shape/context misses permit caller-selected ordinary execution.
 Failed or closed instances raise. Capture occurs only at a quiescent setup
 boundary, with live-state policy owned by the adapter. Stream/event reuse and
 drained retirement preserve the existing task completion contract. No second
 Executor or cross-task region is introduced. See [native computation graphs](../../../docs/native_graphs.md)
 for current training/inference entry points and memory limits.
+
+`TorchDeviceOperations.complete_external_event` completes a supplied event or
+the bound device's current preparation stream. It is used only at setup/retirement,
+not per task or token. Failure quarantines declared owners/resources until a
+successful retry confirms completion; it never synchronizes an entire device.
+`IncompleteNativeCompletion` reports preparation work whose own completion
+could not be established, including a private capture stream. Its retained
+owners keep logical readers as well as physical storage alive; a different
+stream's successful completion cannot authorize their release.

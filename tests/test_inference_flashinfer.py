@@ -1,5 +1,6 @@
 """Optional paged-kernel adaptation, fixed workspace lifetime and lazy imports."""
 from contextlib import nullcontext
+from dataclasses import replace
 import importlib.util
 from pathlib import Path
 import subprocess
@@ -90,7 +91,7 @@ class FlashInferBackendTests(unittest.TestCase):
                 mock.patch("tierweave.inference.backends.flashinfer._check_device"), \
                 mock.patch("torch.cuda.device", return_value=nullcontext()):
             backend = FlashInferBackend(self.spec, self.torch.float16, self.operations, workspace_bytes=256)
-        backend.prepare_cache(num_pages, page_size)
+        backend.prepare_cache(num_pages, page_size, {})
         self.addCleanup(backend.close)
         return backend
 
@@ -100,6 +101,7 @@ class FlashInferBackendTests(unittest.TestCase):
         positions = torch.tensor([1, 3])[:, None] + torch.arange(length)
         batch = SimpleNamespace(lengths=(1, 3), query_length=length, positions=positions,
                                 block_table=torch.tensor([[0, 1, -1], [2, 3, 4]], dtype=torch.int32),
+                                pages=((0, 1), (2, 3, 4)),
                                 phase=phase, prepared={})
         return SimpleNamespace(spec=self.spec, dtype=torch.float16, device=torch.device("cpu"),
                                validate=mock.Mock(), page_size=2, batch=batch,
@@ -108,7 +110,7 @@ class FlashInferBackendTests(unittest.TestCase):
 
     def test_workspaces_are_zeroed_once_bounded_and_released(self):
         backend = self.fake_backend()
-        self.assertEqual(backend.nbytes, 512 + 168)
+        self.assertEqual(backend.nbytes, 512 + 2 * 168)
         self.assertEqual(backend._pool.active_leases, 1)
         self.assertEqual([(layout, size, dtype, count) for _, layout, size, dtype, count in self.constructed],
                          [("NHD", 256, self.torch.uint8, 0)] * 2)
@@ -130,7 +132,7 @@ class FlashInferBackendTests(unittest.TestCase):
         with self.torch.no_grad():
             self.torch.testing.assert_close(backend.run(state, query, query, query), query)
 
-    def test_plan_is_shared_only_within_one_batch_and_geometry(self):
+    def test_plan_reuse_requires_unchanged_complete_metadata(self):
         backend = self.fake_backend()
         state = self.state()
         query = self.torch.ones(2, 2, 2, 4, dtype=self.torch.float16)
@@ -142,15 +144,103 @@ class FlashInferBackendTests(unittest.TestCase):
             backend.run(other, query, query, query)
             self.assertEqual(len(self.plans), 1)
             backend.run(self.state(), query, query, query)
-            self.assertEqual(len(self.plans), 2)
+            self.assertEqual(len(self.plans), 1, "An unchanged exact native plan may be reused across batches")
             decode = self.state(phase="decode")
             backend.run(decode, query[:, :1], query[:, :1], query[:, :1])
         self.assertEqual(len(self.constructed), 2)
-        self.assertEqual(len(self.plans), 3)
+        self.assertEqual(len(self.plans), 2)
         self.assertTrue(self.plans[0][1]["causal"])
         self.assertNotIn("causal", self.plans[-1][1])
         self.assertEqual(self.appends[0], ((4, 2, 4), [0, 0, 1, 1], [1, 2, 3, 4],
                                           [0, 1, 2, 3, 4], [0, 2, 5], [1, 1], "NHD"))
+
+    def test_host_metadata_refill_waits_for_pending_dma_and_reuses_allocations(self):
+        backend = self.fake_backend()
+        query = self.torch.ones(2, 2, 2, 4, dtype=self.torch.float16)
+        first, identical, changed = self.state(), self.state(), self.state()
+        changed.batch.lengths = (2, 4)  # Same page counts, different effective lengths.
+        changed.batch.positions = self.torch.tensor([[2, 3], [4, 5]])
+        host = backend._host_metadata.tensors
+        bindings = {name: value.data_ptr() for name, value in host.items()}
+        event = SimpleNamespace(query=mock.Mock(return_value=False), record=mock.Mock())
+        stream = object()
+        completions = []
+
+        def complete(target, *, resources):
+            self.assertIs(target, event)
+            self.assertEqual(resources, (backend,))
+            self.assertEqual(host["last"][:2].tolist(), [1, 1], "Refill must follow the preceding DMA")
+            completions.append(target)
+
+        backend._host_event = event
+        backend._operations = replace(self.operations, complete_external_event=complete)
+        with self.torch.no_grad(), mock.patch("torch.cuda.current_stream", return_value=stream):
+            backend.run(first, query, query, query)
+            with mock.patch.object(self.torch, "tensor", side_effect=AssertionError("per-call metadata allocation")):
+                backend.run(identical, query, query, query)
+                self.assertEqual(len(self.plans), 1)
+                event.query.assert_not_called()
+                backend.run(changed, query, query, query)
+        self.assertEqual(len(self.plans), 2, "Length changes must replan even within the same pages")
+        self.assertEqual(completions, [event])
+        self.assertEqual(host["last"][:2].tolist(), [2, 2])
+        self.assertEqual({name: value.data_ptr() for name, value in host.items()}, bindings)
+        self.assertEqual(event.record.call_args_list, [mock.call(stream), mock.call(stream)])
+        event.query.return_value = True
+        backend.close()
+
+    def test_same_length_page_reordering_invalidates_native_plan(self):
+        backend = self.fake_backend()
+        first, changed = self.state(), self.state()
+        changed.batch.pages = ((1, 0), (4, 3, 2))
+        query = self.torch.ones(2, 2, 2, 4, dtype=self.torch.float16)
+        with self.torch.no_grad():
+            backend.run(first, query, query, query)
+            backend.run(changed, query, query, query)
+        self.assertEqual(len(self.plans), 2)
+        self.assertEqual(backend._metadata.tensors["indices"].tolist(), [1, 0, 4, 3, 2])
+
+    def test_metadata_event_record_failure_keeps_exact_stream_until_close(self):
+        backend = self.fake_backend()
+        event = SimpleNamespace(query=mock.Mock(), record=mock.Mock(side_effect=RuntimeError("record failed")))
+        stream = object()
+        complete = mock.Mock()
+        backend._host_event = event
+        backend._operations = replace(self.operations, complete_external_event=complete)
+        state = self.state()
+        query = self.torch.ones(2, 2, 2, 4, dtype=self.torch.float16)
+        with self.torch.no_grad(), mock.patch("torch.cuda.current_stream", return_value=stream):
+            with self.assertRaisesRegex(RuntimeError, "record failed"):
+                backend.run(state, query, query, query)
+        self.assertIs(backend._host_upload, stream)
+        self.assertGreater(backend._host_metadata.pool.allocated_bytes, 0)
+        backend.close()
+        complete.assert_called_once_with(stream, resources=(backend,))
+        event.query.assert_not_called()
+        self.assertEqual(backend.nbytes, 0)
+
+    def test_metadata_upload_drain_failure_quarantines_host_and_device_storage(self):
+        from tierweave.runtime.backends.device import IncompleteNativeCompletion, _quarantined_preparations
+
+        backend = self.fake_backend()
+        before = len(_quarantined_preparations)
+        event = SimpleNamespace(query=mock.Mock(return_value=False))
+        backend._host_event = backend._host_upload = event
+        backend._operations = replace(self.operations,
+            complete_external_event=mock.Mock(side_effect=RuntimeError("upload drain failed")))
+        try:
+            with self.assertRaises(IncompleteNativeCompletion):
+                backend._wait_host_metadata()
+            self.assertEqual(_quarantined_preparations[-1][2], (backend,))
+            self.assertGreater(backend._host_metadata.pool.allocated_bytes, 0)
+            self.assertGreater(backend._metadata.pool.allocated_bytes, 0)
+            with self.assertRaisesRegex(RuntimeError, "remain retained"):
+                backend.close()
+        finally:
+            # All tensor operations in this failure double completed on CPU.
+            backend._host_upload = backend._prepare_drain_error = None
+            backend.close()
+            del _quarantined_preparations[before:]
 
     def test_wrapper_retains_only_backend_owned_metadata_after_reservation(self):
         from tierweave.inference.state.cache import PagedKVCache
@@ -222,7 +312,7 @@ class FlashInferBackendTests(unittest.TestCase):
                                engine.decode(("a",), tokens[:, 5:])]
                     torch.testing.assert_close(torch.cat(outputs, dim=1), expected, rtol=1e-2, atol=3e-3)
                     self.assertEqual([size for _, _, size, *_ in self.constructed], [workspace_bytes] * 2)
-                    self.assertEqual(adapter.nbytes, 2 * workspace_bytes + 264)
+                    self.assertEqual(adapter.nbytes, 2 * workspace_bytes + 2 * 264)
                     self.assertEqual(len({id(backend) for backend in adapter.cache_backends.values()}), 1)
                     self.assertEqual(len(self.plans), 3)
                     self.assertEqual(engine.cached_length("a"), 6)
@@ -257,18 +347,64 @@ class FlashInferBackendTests(unittest.TestCase):
 
         pool = PinnedPool(512, pin=False, device="cpu")
         self.library.BatchDecodeWithPagedKVCacheWrapper = mock.Mock(side_effect=RuntimeError("wrapper setup failed"))
-        def synchronize(device):
+        def synchronize(event=None, *, resources):
             self.assertEqual(pool.active_leases, 1)
+            self.assertIsNone(event)
+            self.assertIs(resources[0]._pool, pool)
+        completion = mock.Mock(side_effect=synchronize)
+        operations = replace(self.operations, complete_external_event=completion)
         with mock.patch.dict(sys.modules, {"flashinfer": self.library, "flashinfer.page": self.page}), \
                 mock.patch("tierweave.inference.backends.flashinfer._check_device"), \
                 mock.patch("tierweave.inference.backends.flashinfer.PinnedPool", return_value=pool), \
                 mock.patch("torch.cuda.device", return_value=nullcontext()), \
-                mock.patch("torch.cuda.synchronize", side_effect=synchronize) as completion:
+                mock.patch("torch.cuda.synchronize", side_effect=AssertionError("unexpected device-wide drain")):
             with self.assertRaisesRegex(RuntimeError, "wrapper setup failed"):
-                FlashInferBackend(self.spec, self.torch.float16, self.operations, workspace_bytes=256)
+                FlashInferBackend(self.spec, self.torch.float16, operations, workspace_bytes=256)
         completion.assert_called_once()
         self.assertEqual(pool.active_leases, 0)
         self.assertEqual(pool.allocated_bytes, 0)
+
+    def test_failed_constructor_drain_keeps_native_workspace_quarantined(self):
+        from tierweave.inference.backends.flashinfer import FlashInferBackend
+        from tierweave.runtime.backends.device import _complete_external, _quarantined_preparations
+
+        self.library.BatchDecodeWithPagedKVCacheWrapper = mock.Mock(side_effect=RuntimeError("wrapper setup failed"))
+        failure = RuntimeError("constructor drain failed")
+        native = SimpleNamespace(synchronize=mock.Mock(side_effect=failure))
+        key = ("event", id(native))
+        before = len(_quarantined_preparations)
+
+        def complete(event=None, *, resources):
+            self.assertIsNone(event)
+            _complete_external(native, key, resources)
+
+        operations = replace(self.operations, complete_external_event=complete)
+        backend = None
+        try:
+            with mock.patch.dict(sys.modules, {"flashinfer": self.library, "flashinfer.page": self.page}), \
+                    mock.patch("tierweave.inference.backends.flashinfer._check_device"), \
+                    mock.patch("torch.cuda.device", return_value=nullcontext()), \
+                    mock.patch("torch.cuda.synchronize", side_effect=AssertionError("unexpected device-wide drain")):
+                with self.assertRaisesRegex(RuntimeError, "constructor drain failed"):
+                    FlashInferBackend(self.spec, self.torch.float16, operations, workspace_bytes=256)
+            self.assertEqual(len(_quarantined_preparations), before + 1)
+            backend, = _quarantined_preparations[-1][2]
+            self.assertIs(backend._prepare_drain_error, failure)
+            self.assertFalse(backend._storage.released)
+            self.assertEqual(backend._pool.active_leases, 1)
+            self.assertEqual(backend.nbytes, 512)
+            self.assertTrue(backend._wrappers)
+            with self.assertRaisesRegex(RuntimeError, "remain retained"):
+                backend.close()
+            native.synchronize.assert_called_once()
+        finally:
+            # No asynchronous work exists in this CPU failure double.
+            native.synchronize.side_effect = None
+            _complete_external(native, key, ())
+            if backend is not None:
+                backend._prepare_drain_error = None
+                backend.close()
+            self.assertEqual(len(_quarantined_preparations), before)
 
     def test_cuda_cached_execution_matches_full_reference(self):
         torch = self.torch

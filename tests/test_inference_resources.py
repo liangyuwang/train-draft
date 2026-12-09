@@ -104,6 +104,27 @@ class InferenceResourceTests(unittest.TestCase):
         self.assertTrue(plan.to_dict()["execution"]["ranks"])
         self.assertEqual(plan.execution.plan_id, original_id)
 
+    def test_host_preparation_storage_is_reported_without_using_device_budget(self):
+        from tierweave.inference import gpt_adapter, plan_inference
+
+        adapter = gpt_adapter(_model(meta=True))
+        options = dict(num_pages=8, page_size=2, max_batch_size=2, max_batch_tokens=3)
+        cpu_base = plan_inference(adapter, **options)
+        device_base = plan_inference(adapter, device_type="cuda", **options)
+        describe = adapter._describe_memory
+        adapter._describe_memory = lambda **kwargs: {**describe(**kwargs), "host.metadata": 128, "host.native": None}
+        cpu = plan_inference(adapter, **options)
+        device = plan_inference(adapter, device_type="cuda",
+                                memory_budget_bytes=device_base.accounted_bytes, **options)
+        self.assertEqual(dict(device.host_persistent_bytes),
+                         {"adapter.host.metadata": 128, "adapter.host.native": None})
+        self.assertEqual(device.persistent_bytes, device_base.persistent_bytes)
+        self.assertEqual(device.accounted_bytes, device_base.accounted_bytes)
+        self.assertTrue(device.fits_budget)
+        self.assertEqual(cpu.accounted_bytes, cpu_base.accounted_bytes + 128)
+        self.assertIn("adapter.host.native", device.unknown_bytes)
+        self.assertEqual(device.to_dict()["host_persistent_bytes"], dict(device.host_persistent_bytes))
+
     def test_unknown_costs_remain_explicit_under_a_sufficient_budget(self):
         from tierweave.inference import ModelLimits, TorchModelAdapter, plan_inference
 

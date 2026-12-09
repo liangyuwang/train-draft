@@ -10,7 +10,7 @@ from functools import partial
 from threading import Lock
 from typing import Any, Mapping, Sequence
 
-from ...runtime.backends.device import prepare_device_operations
+from ...runtime.backends.device import IncompleteNativeCompletion, prepare_device_operations
 from ...runtime.backends.torch import TorchBackend
 from ...runtime.executor import Executor
 from ...runtime.weights import WeightStore
@@ -85,6 +85,9 @@ class InferenceEngine:
                     raise ValueError("WeightStore and inference execution devices must match")
                 if self.parallel is not None and self.parallel.rank != self._distributed.rank:
                     raise ValueError("Declared execution rank differs from the native process group")
+                resolve = getattr(adapter, "resolve_execution", None)
+                selection = (() if resolve is None else resolve(operations, num_pages=num_pages,
+                    page_size=page_size, max_batch_size=max_batch_size))
                 self._plan = plan_inference(adapter, device_type=self.device.type,
                     num_pages=num_pages, page_size=page_size, max_batch_size=max_batch_size,
                     max_batch_tokens=max_batch_tokens, memory_budget_bytes=memory_budget_bytes,
@@ -93,7 +96,7 @@ class InferenceEngine:
                 descriptor = (self.device.type, num_pages, page_size, max_batch_size,
                               self.max_batch_tokens, model_version,
                               self.limits.vocab_size, self.limits.max_seq_len,
-                              str(adapter.output_dtype), str(adapter.cache_dtype))
+                              str(adapter.output_dtype), str(adapter.cache_dtype), selection)
             except BaseException as cause:
                 error = cause
             # Only the small control binding exists at this point. All ranks
@@ -115,7 +118,24 @@ class InferenceEngine:
                     self.weights = load_weights(adapter, values, device=self.device)
                 self._validate_weights()
                 probe = self.weights.acquire_weights(self._keys, model_version)
-                self.weights.release_weights(probe)
+                prepare_weights = getattr(adapter, "prepare_weights", None)
+                try:
+                    if prepare_weights is not None:
+                        prepare_weights(probe)
+                except IncompleteNativeCompletion as cause:
+                    self._drain_error = cause
+                    cause.retain((self, probe))
+                    raise
+                finally:
+                    complete = operations.complete_external_event
+                    if prepare_weights is not None and complete is not None:
+                        try:
+                            complete(None, resources=(self, probe))
+                        except BaseException as cause:
+                            self._drain_error = cause
+                            raise
+                    if self._drain_error is None:
+                        self.weights.release_weights(probe)
                 self.cache = PagedKVCache(adapter.cache_specs, num_pages=self.plan.num_pages,
                                          page_size=self.plan.page_size,
                                          max_seq_len=self.limits.max_seq_len, dtype=adapter.cache_dtype,

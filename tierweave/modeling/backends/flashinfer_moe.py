@@ -81,6 +81,10 @@ class FlashInferMoEBackend:
         self._prepare, self._quant, self._kernel, self._recipe = _load_moe_api(implementation)
         self._check_recipe()
         self.implementation = implementation
+        self._native_fields = ("gemm1_weights", "gemm2_weights", "gemm1_weights_scale", "gemm2_weights_scale")
+        if implementation == "flashinfer_nvfp4_moe":
+            self._native_fields += ("output1_scale_scalar", "output1_scale_gate_scalar",
+                                    "output2_scale_scalar", "gemm1_alpha")
         self.quantized = quantized
         self.hidden_size, self.intermediate_size = hidden_size, intermediate_size
         self.num_experts, self.top_k = num_experts, top_k
@@ -178,6 +182,21 @@ class FlashInferMoEBackend:
                 "gemm1_alpha": torch.ones(self.num_experts, dtype=torch.float32, device=self.device)}
 
     def run(self, hidden_flat: Any, expert_ids: Any, gates: Any, expert_weights: tuple[Any, ...]) -> Any:
+        return self.calculate(*self.operands(hidden_flat, expert_ids, gates, expert_weights))
+
+    @property
+    def borrowed_inputs(self) -> tuple[int, ...]:
+        """Read-only prepared expert operands; routing and activation stay live."""
+        return tuple(range(3, 3 + len(self._native_fields)))
+
+    def operands(self, hidden_flat: Any, expert_ids: Any, gates: Any,
+                 expert_weights: tuple[Any, ...]) -> tuple[Any, ...]:
+        """Validate source versions and expose the native math's tensor operands.
+
+        Weight quantization/layout preparation occurs here, before capture.
+        Callers own any graph and retain the native weight operands through
+        actual completion; this backend never receives a runtime or request.
+        """
         import torch
 
         if self._closed:
@@ -214,6 +233,23 @@ class FlashInferMoEBackend:
                 w13, w2, s13, s2 = expert_weights
                 prepared = {"gemm1_weights": w13, "gemm2_weights": w2,
                             "gemm1_weights_scale": s13, "gemm2_weights_scale": s2}
+            return (hidden_flat, expert_ids, gates, *(prepared[name] for name in self._native_fields))
+
+    def calculate(self, hidden_flat: Any, expert_ids: Any, gates: Any, *weights: Any) -> Any:
+        """Prepared routed computation with explicit weight and routing tensors.
+
+        Native warmup precedes capture. The current hidden states, expert IDs
+        and gates remain device inputs, including changed routing/empty experts;
+        no weight conversion or source validation is hidden in the graph.
+        """
+        import torch
+
+        if self._closed:
+            raise RuntimeError("Low-precision MoE backend is closed")
+        if len(weights) != len(self._native_fields):
+            raise ValueError("Prepared MoE operand fields changed")
+        prepared = dict(zip(self._native_fields, weights))
+        with torch.inference_mode(False), torch.no_grad():
             quantized, scale = self._prepare.prepare_activations(hidden_flat.contiguous(), quant=self._quant)
             options = ({"use_shuffled_weight": False} if self.implementation == "flashinfer_fp8_moe"
                        else {"gemm1_bias": None, "gemm1_beta": None, "gemm1_clamp_limit": None,

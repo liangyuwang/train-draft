@@ -197,6 +197,28 @@ class StructureCheckerTests(unittest.TestCase):
         self.assertEqual(paths, {"tierweave/inference/engine/execution.py", "tierweave/inference/state/cache.py",
                                 "tierweave/inference/backends/torch.py"})
 
+    def test_prepared_computation_uses_native_kernels_without_model_discovery(self):
+        files = {
+            "tierweave/inference/__init__.py": "",
+            "tierweave/inference/backends/__init__.py": "",
+            "tierweave/inference/backends/computation.py": (
+                "from ...modeling.backends.kernel import Kernel\n"
+                "from ...modeling.gpt.components.utils import bind_component_kernels\n"),
+            "tierweave/modeling/__init__.py": "",
+            "tierweave/modeling/model.py": "class Model: pass\n",
+            "tierweave/modeling/backends/__init__.py": "",
+            "tierweave/modeling/backends/kernel.py": "class Kernel: pass\n",
+            "tierweave/modeling/gpt/__init__.py": "",
+            "tierweave/modeling/gpt/components/__init__.py": "",
+            "tierweave/modeling/gpt/components/utils.py": "def bind_component_kernels(): pass\n",
+        }
+        self.assertTrue(self.check(files).ok)
+        files["tierweave/inference/backends/computation.py"] += "from ...modeling.model import Model\n"
+        files["tierweave/inference/backends/torch.py"] = "from ...modeling.backends.kernel import Kernel\n"
+        paths = {item.path for item in self.check(files).diagnostics if item.code == "inference-layer"}
+        self.assertEqual(paths, {"tierweave/inference/backends/computation.py",
+                                "tierweave/inference/backends/torch.py"})
+
     def test_relative_import_cannot_escape_package(self):
         report = self.check({"tierweave/core/broken.py": "from ...outside import value\n"})
         self.assertTrue(any(diagnostic.code == "import" and "escapes" in diagnostic.message

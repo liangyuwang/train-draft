@@ -172,6 +172,30 @@ class FlashInferLinearBackend:
 
     def run(self, hidden: Any, weight: Any, bias: Any = None, *, weight_scale: Any = None,
             weight_global_scale: Any = None, input_scale: Any = None, input_global_scale: Any = None) -> Any:
+        return self.calculate(*self.operands(
+            hidden, weight, bias, weight_scale=weight_scale, weight_global_scale=weight_global_scale,
+            input_scale=input_scale, input_global_scale=input_global_scale))
+
+    @property
+    def borrowed_inputs(self) -> tuple[int, ...]:
+        """Read-only prepared weight operands; activations/scales and bias stay live."""
+        import torch
+
+        fp8 = self.implementation == "flashinfer_fp8"
+        encoded = self.input_dtype in (torch.float8_e4m3fn, torch.uint8)
+        start = 1 + (1 if fp8 else 2) * encoded
+        return tuple(range(start, start + (2 if fp8 else 3)))
+
+    def operands(self, hidden: Any, weight: Any, bias: Any = None, *, weight_scale: Any = None,
+                 weight_global_scale: Any = None, input_scale: Any = None,
+                 input_global_scale: Any = None) -> tuple[Any, ...]:
+        """Validate current sources and prepare explicit native calculation operands.
+
+        Activation scale fields precede weight fields; an optional bias is last.
+        Only weight preparation is cached. The caller may capture ``calculate``
+        after setup and retain the declared read-only weight operands through
+        actual completion. No graph, request or runtime object is owned here.
+        """
         import torch
         from torch.nn import functional as F
 
@@ -252,7 +276,38 @@ class FlashInferLinearBackend:
                 self._source, self._source_version = ref(weight), source_version
             if not self.quantized:
                 native_weight, native_scale = self._weight, self._scale
-                native_global = None if fp8 else self._global_scale.reciprocal()
+                native_global = self._global_scale
+            activation_scales = ((input_scale,) if fp8 else (input_scale, input_global_scale)) if encoded_input else ()
+            weights = (native_weight, native_scale) if fp8 else (native_weight, native_scale, native_global)
+            return (hidden, *activation_scales, *weights, *((bias,) if bias is not None else ()))
+
+    def calculate(self, hidden: Any, *operands: Any) -> Any:
+        """Prepared local math; every tensor read is an explicit operand.
+
+        The adapter owns geometry selection, native graph resources and source
+        version admission. Calling ``operands`` first preserves those checks for
+        ordinary execution as well as replay. Native warmup/autotuning precedes
+        capture; this method never creates or changes a derived weight cache.
+        """
+        import torch
+        from torch.nn import functional as F
+
+        if self._closed:
+            raise RuntimeError("Low-precision projection backend is closed")
+        fp8 = self.implementation == "flashinfer_fp8"
+        encoded_input = self.input_dtype in (torch.float8_e4m3fn, torch.uint8)
+        input_width = self.in_features // 2 if self.input_dtype == torch.uint8 else self.in_features
+        scale_count = (1 if fp8 else 2) if encoded_input else 0
+        weight_count = 2 if fp8 else 3
+        count = scale_count + weight_count
+        if len(operands) not in (count, count + 1):
+            raise ValueError("Prepared projection operand fields changed")
+        input_scale = operands[0] if encoded_input else None
+        input_global_scale = operands[1] if encoded_input and not fp8 else None
+        native_weight, native_scale = operands[scale_count:scale_count + 2]
+        native_global = operands[scale_count + 2] if not fp8 else None
+        bias = operands[-1] if len(operands) == count + 1 else None
+        with torch.inference_mode(False), torch.no_grad():
             flat = hidden.reshape(-1, input_width).contiguous()
             if encoded_input:
                 encoded, scale, global_scale = flat, input_scale, input_global_scale
@@ -267,8 +322,9 @@ class FlashInferLinearBackend:
                 result = self._gemm(encoded.unsqueeze(0), native_weight, scale, native_scale,
                                     self.dtype, backend="cutlass").squeeze(0)
             else:
-                alpha = ((quant_scale * self._global_scale).reciprocal()
-                         if not self.quantized and not encoded_input else global_scale * native_global)
+                alpha = ((quant_scale * native_global).reciprocal()
+                         if not self.quantized and not encoded_input else
+                         global_scale * (native_global if self.quantized else native_global.reciprocal()))
                 result = self._gemm(encoded, native_weight, scale, native_scale,
                                     alpha=alpha, out_dtype=self.dtype, block_size=16,
                                     use_8x4_sf_layout=False, backend="cutlass", use_nvfp4=True)

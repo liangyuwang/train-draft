@@ -87,6 +87,32 @@ class _LowPrecisionCase(unittest.TestCase):
 
 
 class LowPrecisionBackendTests(_LowPrecisionCase):
+    def test_explicit_operands_reuse_weights_and_keep_activation_and_bias_live(self):
+        torch = self.torch
+        backend = self.backend()
+        weight = torch.randn(256, 128, dtype=torch.bfloat16) * 0.04
+        first = torch.randn(3, 128, dtype=torch.bfloat16)
+        second = torch.randn_like(first)
+        bias = torch.randn(256, dtype=torch.bfloat16)
+        with torch.no_grad():
+            original = backend.operands(first, weight)
+            expected = backend.run(second, weight, bias)
+            current = backend.operands(second, weight, bias)
+            self.assertEqual(backend.borrowed_inputs, (1, 2))
+            self.assertEqual(len(current), len(original) + 1)
+            self.assertIs(current[0], second)
+            self.assertIs(current[-1], bias)
+            for index in backend.borrowed_inputs:
+                self.assertIs(current[index], original[index])
+            with mock.patch.object(backend, "operands", side_effect=AssertionError("repeated source preparation")):
+                torch.testing.assert_close(backend.calculate(*current), expected, rtol=0, atol=0)
+            # Native math must read its explicit operand, not the cached field.
+            changed = (*current[:1], torch.zeros_like(current[1]), *current[2:])
+            torch.testing.assert_close(backend.calculate(*changed), bias.expand(3, -1), rtol=0, atol=0)
+            weight.add_(1)
+            with self.assertRaisesRegex(RuntimeError, "weight changed"):
+                backend.operands(second, weight, bias)
+
     def test_fp8_matches_linear_reference_for_decode_prefill_and_zero(self):
         torch = self.torch
         for dtype in (torch.float16, torch.bfloat16):
@@ -500,6 +526,7 @@ class LowPrecisionAdapterTests(_LowPrecisionCase):
 
         with self.fp8_library(), mock.patch(BACKEND + ".FlashInferLinearBackend", side_effect=construct), \
                 self.assertRaisesRegex(RuntimeError, "prepare failed"):
+            adapter.resolve_execution(self.operations, num_pages=8, page_size=2, max_batch_size=2)
             adapter.prepare(self.operations)
         self.assertTrue(adapter._closed)
         self.assertTrue(created[0]._closed)
@@ -511,7 +538,7 @@ class LowPrecisionAdapterTests(_LowPrecisionCase):
         constructed = []
 
         class AttentionBackend:
-            def __init__(self, spec, dtype, operations, *, workspace_bytes):
+            def __init__(self, spec, dtype, operations, *, workspace_bytes, decode_graph_batch_sizes):
                 self.nbytes = workspace_bytes
                 self.closed = False
                 constructed.append(self)
@@ -524,6 +551,7 @@ class LowPrecisionAdapterTests(_LowPrecisionCase):
                               backend_options={"flashinfer": {"workspace_bytes": 384}})
         with self.fp8_library(), \
                 mock.patch("tierweave.inference.backends.flashinfer.FlashInferBackend", AttentionBackend):
+            adapter.resolve_execution(self.operations, num_pages=8, page_size=2, max_batch_size=2)
             adapter.prepare(self.operations)
         self.assertEqual(len(constructed), 1)
         self.assertEqual(len(adapter.cache_backends), 2)
@@ -561,6 +589,37 @@ class FlashInferLowPrecisionCUDA(unittest.TestCase):
         if installed.split("+")[0].split(".")[:3] != ["0", "7", "6"]:
             raise unittest.SkipTest("Native low-precision validation requires FlashInfer 0.7.6.x")
         cls.torch = torch
+
+    def test_native_graph_replays_current_activations_and_bias_without_weight_copies(self):
+        from tierweave.modeling.backends.flashinfer_linear import FlashInferLinearBackend
+        from tierweave.runtime.backends.graphs import prepare_cuda_graph
+
+        torch = self.torch
+        device = torch.device("cuda", torch.cuda.current_device())
+        for implementation in ("flashinfer_fp8", "flashinfer_nvfp4"):
+            with self.subTest(implementation=implementation):
+                backend = FlashInferLinearBackend(implementation, 256, 256, torch.bfloat16, device)
+                graph = None
+                try:
+                    with torch.inference_mode():
+                        weight = torch.randn(256, 256, device=device, dtype=torch.bfloat16) * 0.04
+                        bias = torch.randn(256, device=device, dtype=torch.bfloat16) * 0.01
+                        hidden = torch.randn(3, 256, device=device, dtype=torch.bfloat16)
+                        operands = backend.operands(hidden, weight, bias)
+                        graph = prepare_cuda_graph(backend.calculate, operands,
+                                                   borrowed_inputs=backend.borrowed_inputs)
+                        for _ in range(2):
+                            current = backend.operands(torch.randn_like(hidden), weight, torch.randn_like(bias))
+                            expected = backend.calculate(*current)
+                            self.assertTrue(graph.matches(current))
+                            actual = graph(*current)
+                            torch.testing.assert_close(actual, expected)
+                        self.assertLess(graph.nbytes, weight.numel() * weight.element_size())
+                finally:
+                    if graph is not None:
+                        graph.close()
+                    torch.cuda.synchronize(device)
+                    backend.close()
 
     def test_fp8_and_nvfp4_decode_prefill_against_dense_reference(self):
         from tierweave.modeling.backends.flashinfer_linear import FlashInferLinearBackend

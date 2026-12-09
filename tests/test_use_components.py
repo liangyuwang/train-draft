@@ -42,7 +42,7 @@ class UseComponentsMetadataTests(unittest.TestCase):
             scoped, index = use_components(attention='flash_attn')(block)(builder=parent, layer_index=1)
             assert scoped is not parent and index == 1
             assert scoped.components.attention == 'flash_attn'
-            assert parent.components.attention == 'sdpa'
+            assert parent.components.attention == 'auto'
             for operation in (lambda: use_components()(None), lambda: wrapped(object())):
                 try:
                     operation()

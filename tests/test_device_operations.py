@@ -5,8 +5,10 @@ numerical behavior, DMA completion, or throughput.
 """
 from contextlib import nullcontext
 from dataclasses import FrozenInstanceError, dataclass
+import gc
 from types import SimpleNamespace
 import unittest
+import weakref
 from unittest.mock import Mock, call, patch
 
 from tierweave.core import TaskContext, TaskGraph
@@ -44,7 +46,9 @@ class _Tensor:
 def _torch():
     event = SimpleNamespace(query=Mock(side_effect=AssertionError("unexpected event query")),
                             synchronize=Mock(side_effect=AssertionError("unexpected host wait")))
-    stream = SimpleNamespace(record_event=Mock(return_value=event), wait_event=Mock())
+    stream = SimpleNamespace(record_event=Mock(return_value=event), wait_event=Mock(),
+                             device=_Device("cuda", 2), cuda_stream=101,
+                             synchronize=Mock(side_effect=AssertionError("unexpected stream synchronization")))
     cuda = SimpleNamespace(current_device=Mock(side_effect=AssertionError("explicit device")),
                            current_stream=Mock(return_value=stream),
                            get_rng_state=Mock(), set_rng_state=Mock(),
@@ -78,6 +82,7 @@ class DeviceOperationsTests(unittest.TestCase):
         self.assertFalse(operations.pin_host_memory)
         self.assertIsNone(operations.record_external_event)
         self.assertIsNone(operations.wait_external_event)
+        self.assertIsNone(operations.complete_external_event)
         tensor, marker = _Tensor(), object()
         for value in (tensor, marker, None):
             self.assertIs(operations.stage_input(value), value)
@@ -124,6 +129,110 @@ class DeviceOperationsTests(unittest.TestCase):
         event.query.assert_not_called()
         event.synchronize.assert_not_called()
         torch.cuda.synchronize.assert_not_called()
+
+    def test_explicit_completion_waits_only_for_its_event_and_propagates_failure(self):
+        for native in (True, False):
+            with self.subTest(native=native):
+                torch, stream, event = _torch()
+                operations = (prepare_device_operations("cuda:2", torch_module=torch) if native else
+                              device_operations_for(SimpleNamespace(device=_Device("cuda", 2))))
+                event.synchronize.side_effect = None
+                with patch.dict("sys.modules", {"torch": None}):
+                    operations.complete_external_event(event)
+                event.synchronize.assert_called_once_with()
+                event.query.assert_not_called()
+                stream.record_event.assert_not_called()
+                stream.wait_event.assert_not_called()
+                torch.cuda.current_stream.assert_not_called()
+                torch.cuda.synchronize.assert_not_called()
+                event.synchronize.side_effect = RuntimeError("unconfirmed native completion")
+                with self.assertRaisesRegex(RuntimeError, "unconfirmed native completion"):
+                    operations.complete_external_event(event)
+                event.synchronize.side_effect = None
+                operations.complete_external_event(event)
+
+    def test_failed_completion_retains_preparation_owner_until_successful_retry(self):
+        from tierweave.runtime.backends.device import _quarantined_preparations
+
+        class Owner:
+            pass
+
+        torch, _, event = _torch()
+        operations = prepare_device_operations("cuda:2", torch_module=torch)
+        before = len(_quarantined_preparations)
+        owner = Owner()
+        reference = weakref.ref(owner)
+        event.synchronize.side_effect = RuntimeError("setup drain failed")
+        with self.assertRaisesRegex(RuntimeError, "setup drain failed"):
+            operations.complete_external_event(event, resources=(owner,))
+        del owner
+        gc.collect()
+        self.assertIsNotNone(reference())
+        self.assertEqual(len(_quarantined_preparations), before + 1)
+        with self.assertRaisesRegex(RuntimeError, "setup drain failed"):
+            operations.complete_external_event(event)
+        self.assertIsNotNone(reference())
+        self.assertEqual(len(_quarantined_preparations), before + 1)
+        event.synchronize.side_effect = None
+        operations.complete_external_event(event)
+        gc.collect()
+        self.assertIsNone(reference())
+        self.assertEqual(len(_quarantined_preparations), before)
+
+    def test_setup_stream_completion_needs_no_event_and_retries_by_native_handle(self):
+        from tierweave.runtime.backends.device import _quarantined_preparations
+
+        for native in (True, False):
+            with self.subTest(native=native):
+                torch, stream, _ = _torch()
+                operations = (prepare_device_operations("cuda:2", torch_module=torch) if native else
+                              device_operations_for(SimpleNamespace(device=_Device("cuda", 2))))
+                before = len(_quarantined_preparations)
+                stream.synchronize.side_effect = RuntimeError("setup stream failed")
+                with patch.dict("sys.modules", {"torch": torch}):
+                    with self.assertRaisesRegex(RuntimeError, "setup stream failed"):
+                        operations.complete_external_event(resources=(object(),))
+                    self.assertEqual(len(_quarantined_preparations), before + 1)
+                    replacement = SimpleNamespace(device=stream.device, cuda_stream=stream.cuda_stream,
+                                                  synchronize=Mock())
+                    torch.cuda.current_stream.return_value = replacement
+                    operations.complete_external_event()
+                replacement.synchronize.assert_called_once_with()
+                self.assertEqual(len(_quarantined_preparations), before)
+                stream.record_event.assert_not_called()
+                torch.cuda.synchronize.assert_not_called()
+
+    def test_unknown_setup_stream_retains_resources_after_unrelated_completion(self):
+        from tierweave.runtime.backends.device import _quarantined_preparations
+
+        class Owner:
+            pass
+
+        for native in (True, False):
+            with self.subTest(native=native):
+                torch, stream, _ = _torch()
+                operations = (prepare_device_operations("cuda:2", torch_module=torch) if native else
+                              device_operations_for(SimpleNamespace(device=_Device("cuda", 2))))
+                before = len(_quarantined_preparations)
+                owner = Owner()
+                reference = weakref.ref(owner)
+                torch.cuda.current_stream.side_effect = RuntimeError("stream lookup failed")
+                try:
+                    with patch.dict("sys.modules", {"torch": torch}):
+                        with self.assertRaisesRegex(RuntimeError, "stream lookup failed"):
+                            operations.complete_external_event(resources=(owner,))
+                        del owner
+                        gc.collect()
+                        self.assertIsNotNone(reference())
+                        self.assertEqual(len(_quarantined_preparations), before + 1)
+                        torch.cuda.current_stream.side_effect = None
+                        stream.synchronize.side_effect = None
+                        operations.complete_external_event()
+                        self.assertIsNotNone(reference(), "A new current stream cannot certify the unknown stream")
+                        self.assertEqual(len(_quarantined_preparations), before + 1)
+                finally:
+                    # Only fake native calls ran; remove this test's retention.
+                    del _quarantined_preparations[before:]
 
     def test_scalar_download_retains_both_ends_and_cpu_scalar_needs_no_allocation(self):
         for device, pinned in (("cpu", False), ("cuda:2", True)):
@@ -191,6 +300,7 @@ class DeviceOperationsTests(unittest.TestCase):
             fallback = device_operations_for(SimpleNamespace(device=_Device("cpu")))
             self.assertIs(fallback.stage_input(marker), marker)
         self.assertIsNone(fallback.record_external_event)
+        self.assertIsNone(fallback.complete_external_event)
 
     def test_compiled_upload_keeps_staging_owner_and_uses_fresh_bindings(self):
         torch, stream, event = _torch()

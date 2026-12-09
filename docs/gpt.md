@@ -2,7 +2,9 @@
 
 `tierweave.modeling.gpt` contains a small decoder-only GPT. Its default computation
 is learned token/position embeddings, repeated pre-norm transformer blocks with
-SDPA attention and GELU MLP, final RMSNorm and an untied vocabulary projection.
+`auto` Attention and GELU MLP, final RMSNorm and an untied vocabulary projection.
+Auto retains the SDPA training calculation and permits prepared FlashInfer
+selection for eligible cached inference.
 RMSNorm is the default for all normalization slots. The block itself is just:
 
 ```python
@@ -16,7 +18,7 @@ Positions start at zero; default inputs are full, unpadded sequences. Alternativ
 TP/SP, EP and CP components are selected through the same factories below;
 the default GPT has no distributed layout policy. Callers supply local inputs,
 global positions and groups; see [module parallelism](module_parallelism.md).
-The default SDPA/eager attention also accepts explicit cached state and absolute
+Auto, SDPA and eager attention also accept explicit cached state and absolute
 positions for [incremental inference](inference_design.md). Packed sequences,
 automatic weight tying and RL remain outside this reference model.
 
@@ -42,7 +44,7 @@ MLP factories must preserve causal token independence themselves.
 | Slot | Built-in implementations |
 | --- | --- |
 | `embedding` | `learned`: token and absolute-position embeddings |
-| `attention` | `sdpa`, `eager`: causal multi-head attention with identical parameter names/shapes |
+| `attention` | `auto` (default), `sdpa`, `eager`: causal multi-head attention with identical parameter names/shapes |
 | `attention` | `gated_delta`: causal Gated DeltaNet reference; optional `fla_gated_delta` shares its parameter recipe |
 | `mlp` | `gelu`, `swiglu` |
 | `norm` | `rms_norm` (default), `torch_rms_norm` |
@@ -78,7 +80,7 @@ model = build_gpt(config, GPTComponents(mlp="relu"))
 Registration does not execute the factory. Duplicate registrations are rejected;
 each call must construct a fresh module. Selection happens during construction,
 before adapting or compiling the model. Replacing a component does not imply
-checkpoint compatibility: its own parameter schema may differ. SDPA and eager
+checkpoint compatibility: its own parameter schema may differ. Auto, SDPA and eager
 attention deliberately share a schema; whole models can exchange `state_dict()`
 when their other choices agree. Save architecture/component choices alongside
 the state dictionary and rebuild the model to load it.
@@ -417,9 +419,12 @@ Training, prefill and decode share the same modeling layer. Default GPT accepts
 `cache_specs()` declares its KV requirements. `gpt_adapter` resolves these before
 execution and binds concrete state views and prepared computation instances.
 Reusable Linear/MoE kernels live in modeling backends; the adapter owns their
-instances and weight-version lifetime. Paged cache adaptation stays in inference. SDPA/eager
-preserve their original no-cache training path and add
-cached execution. FlashInfer supplies optional paged prefill/decode kernels.
+instances and weight-version lifetime. Paged cache adaptation stays in inference.
+Auto/SDPA/eager preserve their no-cache training path and add cached execution.
+Auto prefers prepared FlashInfer paged kernels during eligible local inference;
+explicit SDPA remains fixed. The
+[backend selection contract](component_backends.md#flashinfer-cached-attention)
+describes conditions and overrides.
 Custom Block/Model factories can define their own producer/consumer composition;
 shared state is not required to identify a layer number. Request policy and
 physical storage stay in inference/runtime. See the

@@ -64,8 +64,12 @@ future work; sharing a file does not establish bitwise equality.
 ## Optional backends and evidence
 
 Optional libraries remain external dependencies; the repository contains their
-integration code and requirements. Selecting a factory loads its dependencies.
-There is no automatic installation or silent backend substitution.
+integration code and requirements. Selected factories or their execution
+adapters load dependencies during preparation. There is no automatic
+installation or silent substitution of a fixed implementation. GPT's default
+`auto` Attention explicitly permits setup-time selection of a prepared cached
+kernel; [its contract](../../docs/component_backends.md#flashinfer-cached-attention)
+preserves the SDPA training path and explicit overrides.
 
 Factory registration is the capability source: modes, valid input/output and
 compute precision combinations, communication groups, parameter schemas,

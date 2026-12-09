@@ -96,16 +96,29 @@ class ComponentContractQueryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             replace(declared, backward=None)
 
-    def test_graph_catalogue_marks_only_explicit_baseline_recipes(self):
+    def test_graph_catalogue_marks_only_explicit_recipes(self):
         for kind, name in (("mlp", "gelu"), ("mlp", "swiglu"), ("norm", "rms_norm"), ("head", "linear")):
             with self.subTest(kind=kind, name=name):
                 declared = get_component_info(kind, name)
                 for mode in declared.modes:
                     self.assertTrue(declared.find_contracts(mode=mode, native_graph_backend="cuda_graph"))
         for kind, name in (("attention", "sdpa"), ("mlp", "expert_parallel"),
-                           ("norm", "torch_rms_norm"), ("norm", "liger_rms_norm"), ("head", "flashinfer_fp8")):
+                           ("norm", "torch_rms_norm"), ("norm", "liger_rms_norm")):
             with self.subTest(kind=kind, name=name):
                 self.assertEqual(get_component_info(kind, name).find_contracts(native_graph_backend="cuda_graph"), ())
+
+    def test_flashinfer_prepared_math_graphs_preserve_inference_only_admission(self):
+        for family in ("fp8", "nvfp4"):
+            for quantized in ("", "_quantized"):
+                names = (("head", f"flashinfer_{family}{quantized}"),
+                         *(("mlp", f"flashinfer_{family}{quantized}_{kind}")
+                           for kind in ("gelu", "swiglu", "moe")))
+                for kind, name in names:
+                    with self.subTest(kind=kind, name=name):
+                        declaration = get_component_info(kind, name)
+                        for mode in ("prefill", "decode"):
+                            self.assertTrue(declaration.find_contracts(mode=mode, native_graph_backend="cuda_graph"))
+                        self.assertEqual(declaration.find_contracts(mode="training", native_graph_backend="cuda_graph"), ())
 
     def test_precision_filters_preserve_correlations_and_modes(self):
         low, high = recipe(), recipe("fp32", "float32")

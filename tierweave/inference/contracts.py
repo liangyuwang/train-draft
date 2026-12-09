@@ -81,6 +81,14 @@ class InferenceAdapter(Protocol):
     adapter. Invocation tensors and weight views are borrowed for one forward.
     Backend resources created by prepare are bounded and retired by close only
     after the engine has observed completion.
+    An optional ``resolve_execution(device_operations, num_pages=..., page_size=...,
+    max_batch_size=...)`` setup hook resolves available implementations before
+    resource accounting without allocating native resources. Its immutable tuple
+    result participates in distributed setup agreement. Unresolved automatic
+    resources remain unknown in allocation-free memory previews.
+    An optional ``prepare_weights(lease)`` hook prepares weight-dependent
+    resources once after loading. The engine confirms preparation completion
+    before releasing that lease; the hook never runs on a warm invocation.
     Parameter dtypes describe individual physical slots, including quantized
     payloads and scales. Logits and KV storage have independent dtype contracts.
     """
@@ -96,7 +104,9 @@ class InferenceAdapter(Protocol):
     cache_backends: Mapping[str, Any]
     parallel: DistributedExecution | None
 
-    def memory_requirements(self, *, num_pages: int, page_size: int) -> Mapping[str, int | None]: ...
+    def memory_requirements(self, *, num_pages: int, page_size: int) -> Mapping[str, int | None]:
+        """Persistent bytes by name; host. names declare CPU placement, None is unknown."""
+        ...
     def prepare(self, device_operations: Any) -> None: ...
     def check(self) -> None: ...
     def forward(self, tokens: Any, lease: Any, *, positions: Any, cache: Mapping[str, Any]) -> Any: ...

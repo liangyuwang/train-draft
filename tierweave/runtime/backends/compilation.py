@@ -300,6 +300,7 @@ def run_compile_validation(call: Any, args: tuple[Any, ...] = (), *, device: Any
     preparation boundary, never a replacement for runtime task completion.
     """
     import torch
+    from .device import IncompleteNativeCompletion
 
     target = torch.device(device)
     if target.type == "cpu":
@@ -311,7 +312,10 @@ def run_compile_validation(call: Any, args: tuple[Any, ...] = (), *, device: Any
         try:
             return call(*args, **(kwargs or {}))
         finally:
-            stream.synchronize()
+            try:
+                stream.synchronize()
+            except BaseException as error:
+                raise IncompleteNativeCompletion("Preparation stream completion was not confirmed") from error
 
 
 __all__ = ("compile_callable", "prepare_compile_options", "compile_environment",

@@ -1,5 +1,136 @@
 # Validation boundaries
 
+## Automatic FlashInfer Attention and bounded decode graphs (2026-12-09)
+
+The complete suite ran **2,264 tests with 44 skips and no failures** in
+134.120 seconds using the existing macOS ARM64 CPU/PyTorch environment with
+`OMP_NUM_THREADS=1`, `MKL_NUM_THREADS=1`. Local OpenMP/Gloo IPC ran outside the
+restricted sandbox; no dependencies were installed. Static validation checked
+500 Python files and 221 project modules with zero errors. Changed Markdown
+links and `git diff --check` passed.
+
+- [Model tests](../tests/test_auto_attention.py) compare default `auto` with
+  explicit SDPA: training outputs, dropout RNG progression and parameter
+  gradients are bit-identical on this CPU run. Cached computation selects only
+  the explicit state's prepared capability; native failure never retries.
+- [Selection tests](../tests/test_inference_auto_attention.py) cover bounded
+  automatic graph shapes, explicit overrides, environment-free memory previews,
+  one-time resolution, compiled-state mutation, capacity invalidation and budget
+  rejection before native allocation. A numerical backend double runs through
+  actual engine prefill/decode transactions and matches the SDPA reference.
+- [Backend admission tests](../tests/test_flashinfer_auto_admission.py) cover
+  device/dtype/schema/geometry/API restrictions, absent optional libraries,
+  native initialization errors and int32 capacity limits without allocations.
+  Native limits do not constrain a declined auto path's ordinary Torch cache.
+- The [CUDA tests](../tests/test_inference_flashinfer_graph_cuda.py) now also
+  check that default auto selection prepares and actually replays decode graphs.
+  They remain skipped here. No GPU numerical or latency result follows from CPU
+  doubles; use the [end-to-end benchmark](../scripts/benchmark_decode_graph.py)
+  on an NVIDIA GPU for performance acceptance.
+
+Automatic selection covers local engines and independent DP replicas.
+Model-parallel implementations retain explicit backend/graph configuration;
+no collective capture, automatic precision conversion or whole-model graph was
+added. The CUDA dependency inventory includes stable borrowed/mutable buffers,
+preparation completion and failure quarantine.
+
+## Decode metadata reuse, append capture and backend ownership (2026-12-09)
+
+The complete suite ran **2,240 tests with 43 skips and no failures** in
+129.009 seconds using the existing macOS ARM64 CPU/PyTorch environment and
+`OMP_NUM_THREADS=1`, `MKL_NUM_THREADS=1`. Local Gloo/OpenMP IPC ran outside the
+restricted sandbox; no dependency was installed. Static validation checked
+497 Python files and 221 project modules with zero errors. Changed Markdown
+links and `git diff --check` passed.
+
+- [FlashInfer backend tests](../tests/test_inference_flashinfer.py) cover bounded
+  host/device metadata, no host-buffer refill before pending DMA completes,
+  event-record failure retaining its exact stream, failed-completion quarantine,
+  and complete plan signatures. Equal page counts with changed sequence lengths
+  and equal lengths with reordered pages must replan. Repeated identical
+  metadata may reuse the plan, including after a completed append rollback.
+- [Engine graph tests](../tests/test_inference_flashinfer_graph.py) check that
+  current K/V append and Attention occur inside the same replay, with no eager
+  append on that path. Current Q/K/V, page-boundary growth, request reuse/reorder,
+  shape misses, rollback and resource retirement remain covered. The
+  [CUDA test](../tests/test_inference_flashinfer_graph_cuda.py) additionally
+  asserts replay across prepared/unprepared batch transitions, but is skipped
+  here without an NVIDIA GPU.
+- [Resource tests](../tests/test_inference_resources.py) and
+  [declaration tests](../tests/test_inference_memory_declarations.py) verify
+  generic `host.` placement and separate host persistent storage. CUDA budgets
+  exclude it, CPU budgets include it, and unknown host costs stay explicit.
+- [Admission tests](../tests/test_inference_graph_admission.py) cover local DP
+  replicas, native EP plus local FlashInfer Attention, basic PP stage-local
+  Attention, standard TP rejection of an unselected FlashInfer backend, and
+  continued distributed rejection for head/compute graph options. These are
+  declaration tests with group discovery replaced; they do not run collectives
+  or establish multi-GPU graph correctness.
+- The existing prepared computation implementation moved from the GPT adapter
+  into [the inference backend](../tierweave/inference/backends/computation.py),
+  with no old alias or forwarding wrapper. Structure checks permit native
+  modeling backends and their existing binder there, while keeping model
+  discovery in adapters. Existing head/Linear/MoE regressions remain passing.
+
+Ordinary growing decode lengths still require native planning: this change does
+not assume that identical page counts imply an identical scheduling plan.
+Graph mode supplies host planning metadata to fixed native device buffers;
+ordinary wrappers retain their existing device inputs. Capturing append adds
+bounded K/V input copies, so fewer Python dispatches do not establish a net
+speedup. Use the [same end-to-end benchmark](../scripts/benchmark_decode_graph.py)
+for NVIDIA GPU acceptance. Its replay probe still expects one Attention region
+per layer; preparation and probes remain outside timing. No GPU numerical or
+performance result is claimed from this validation.
+
+## FlashInfer decode and prepared computation graphs (2026-12-09)
+
+The complete suite ran **2,226 tests with 43 skips and no failures** in
+129.545 seconds in the existing macOS ARM64 CPU/PyTorch environment, with
+`OMP_NUM_THREADS=1` and `MKL_NUM_THREADS=1`. Local Gloo/OpenMP IPC required
+execution outside the restricted sandbox; no dependencies were installed.
+After the final constructor-failure cleanup adjustment, the affected suites ran
+**33 tests with 1 CUDA skip and no failures**. This also covers a native wrapper
+constructor that fails after submitting work, followed by a failed stream drain:
+the backend and workspace remain quarantined without device-wide synchronization.
+Static validation checked 495 Python files and 220 project modules with zero
+errors. Changed Markdown links and `git diff --check` passed.
+
+- [Runtime graph tests](../tests/test_cuda_graph_calls.py) cover stable borrowed
+  operands, read-only aliases and disjoint arena views, mutable resource
+  bindings, changed storage, current values, independent outputs and ordering
+  external writes across streams. Preparation/replay failures retain allocations
+  until actual completion; failed private-stream cleanup is propagated so the
+  inference engine also retains the logical weight reader.
+- [Device-operation tests](../tests/test_device_operations.py) cover explicit
+  setup completion, failed-drain quarantine and retry of the same native target.
+  [Compilation tests](../tests/test_compile_artifacts.py) cover propagation of
+  unconfirmed setup completion without hiding the original error chain.
+- [FlashInfer integration tests](../tests/test_inference_flashinfer_graph.py)
+  run the actual inference engine with numerical CPU native doubles. They cover
+  chunked prefill, decode, page growth, request reorder/reuse, current metadata,
+  planning reuse across layers, graph/ordinary transitions, changed batch sizes,
+  replay failure rollback, shutdown ordering and memory declarations.
+- [Computation graph tests](../tests/test_inference_compute_graphs.py) use actual
+  loaded weights rather than model templates, including tied reuse and current
+  routing, bias and scales. They cover version guards, missing shapes without
+  online capture, setup failure and retention of a weight lease after an
+  unconfirmed drain. Existing default low-precision paths remain covered.
+- The [benchmark tests](../tests/test_decode_graph_benchmark.py) check full-call
+  timing and its untimed actual-replay probe; silent fallback fails the probe.
+  A local smoke run of [the script](../scripts/benchmark_decode_graph.py) returned
+  `not_run: Requires an NVIDIA GPU` with exit code 2, as intended.
+
+[Real CUDA decode tests](../tests/test_inference_flashinfer_graph_cuda.py) and
+the Linear/MoE CUDA tests are present but skipped here. They assert actual replay
+and numerical results, including changed routing and KV histories. **Native
+capture compatibility, GPU numerical behavior and end-to-end speedup are not
+established by the CPU run.** The user will run the same-weight eager/graph
+benchmark on an NVIDIA GPU; its median/p95 complete-decode latency and tokens/s
+are the performance evidence. Setup/capture and the replay probe are outside
+timing. Known graph payloads and unknown native pool/workspace costs are reported
+separately; outputs still use independent copies. See
+[native graph scope and commands](native_graphs.md).
+
 ## Native graph review fixes (2026-12-09)
 
 The complete suite ran **2,186 tests with 41 skips and no failures** in

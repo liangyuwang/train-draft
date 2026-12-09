@@ -133,6 +133,7 @@ class PipelineGPTTests(unittest.TestCase):
         for rank in range(3):
             model = self.stage(rank).to("meta")
             adapter = self.adapter(model)
+            adapter.resolve_execution(prepare_device_operations("cpu"), num_pages=12, page_size=2, max_batch_size=1)
             adapter.prepare(prepare_device_operations("cpu"))
             self.addCleanup(adapter.close)
             values = {name: self.full.state_dict()[name] for name in adapter.parameters}
@@ -188,6 +189,7 @@ class PipelineGPTTests(unittest.TestCase):
         adapter = self.adapter(model, dtype=self.torch.float16)
         self.addCleanup(adapter.close)
         with patch("tierweave.inference.backends.flashinfer.FlashInferBackend", Backend):
+            adapter.resolve_execution(prepare_device_operations("cpu"), num_pages=12, page_size=2, max_batch_size=1)
             adapter.prepare(prepare_device_operations("cpu"))
         self.assertEqual(created, ["blocks.1.attention"])
         self.assertEqual(tuple(adapter.cache_backends), ("blocks.1.attention",))

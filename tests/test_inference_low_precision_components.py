@@ -162,12 +162,12 @@ class LowPrecisionCompositionTests(unittest.TestCase):
         test = self
 
         class PagedAttention:
-            def __init__(self, spec, dtype, operations, *, workspace_bytes):
+            def __init__(self, spec, dtype, operations, *, workspace_bytes, decode_graph_batch_sizes):
                 self.spec, self.dtype, self.device = spec, dtype, operations.device
                 self.nbytes, self.closed = workspace_bytes, False
                 constructed.append(self)
 
-            def prepare_cache(self, num_pages, page_size):
+            def prepare_cache(self, num_pages, page_size, tensors):
                 prepared.append((num_pages, page_size))
 
             def run(self, state, query, key, value):

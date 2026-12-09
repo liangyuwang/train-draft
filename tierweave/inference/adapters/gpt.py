@@ -1,14 +1,12 @@
 """Reference GPT admission and optional cached-kernel adaptation."""
 from __future__ import annotations
 
-from contextlib import contextmanager
-from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
 from ...core.communication import GroupSpec
 from ...core.parameter_sharding import collect_parameter_sharding
 from ...modeling.gpt.components.registry import get_component_binding
-from ...modeling.gpt.components.utils import bind_component_kernels
+from ..backends.computation import PreparedComputation
 from ..contracts import DistributedExecution, ModelLimits
 from .functional import TorchModelAdapter
 
@@ -116,90 +114,6 @@ def _parallel_execution(adapter, modules):
     return DistributedExecution(group, handle, rank, signature, schema=schema)
 
 
-class _ComputeKernels:
-    """Adapter-owned resources for explicitly selected component implementations.
-
-    A prepared group belongs to one engine and one weight version. Actual
-    parameters are borrowed only inside bind/forward; model templates are never
-    quantized. Compatible tied projections share their prepared weight copy.
-    """
-
-    def __init__(self, requests, moe_requests, operations, head_graph=None):
-        from ...modeling.backends.flashinfer_linear import FlashInferLinearBackend
-
-        self._backends = {}
-        self._head_graphs = {}
-        self._version = None
-        try:
-            kernels = {}
-            for identifier, keys, implementation, inputs, outputs, dtype, input_dtype, quantized in requests:
-                identity = (keys, implementation, inputs, outputs, dtype, input_dtype, quantized)
-                if identity not in self._backends:
-                    options = {"quantized": True, "input_dtype": input_dtype} if quantized else {}
-                    self._backends[identity] = FlashInferLinearBackend(
-                        implementation, inputs, outputs, dtype, operations.device, **options)
-                kernels[identifier] = self._backends[identity].run
-            if moe_requests:
-                from ...modeling.backends.flashinfer_moe import FlashInferMoEBackend
-
-                for identifier, keys, implementation, hidden, intermediate, experts, top_k, dtype, quantized in moe_requests:
-                    identity = (keys, implementation, hidden, intermediate, experts, top_k, dtype, quantized)
-                    if identity not in self._backends:
-                        options = {"quantized": True} if quantized else {}
-                        self._backends[identity] = FlashInferMoEBackend(
-                            implementation, hidden, intermediate, experts, top_k, dtype, operations.device, **options)
-                    kernels[identifier] = self._backends[identity].run
-            if head_graph is not None:
-                import torch
-                from torch.nn import functional as F
-                from ...runtime.backends.graphs import prepare_cuda_graph
-
-                identifier, shapes, inputs, outputs, dtype = head_graph
-                with torch.inference_mode():
-                    for batch, query in shapes:
-                        shape = (batch, query, inputs)
-                        arguments = (torch.zeros(shape, dtype=dtype, device=operations.device),
-                                     torch.zeros((outputs, inputs), dtype=dtype, device=operations.device))
-                        graph = prepare_cuda_graph(F.linear, arguments)
-                        self._head_graphs[shape] = graph
-                        self._backends["head_graph", shape] = graph
-                kernels[identifier] = self._head
-            self._kernels = MappingProxyType(kernels)
-        except BaseException:
-            self.close()
-            raise
-
-    @property
-    def nbytes(self):
-        return sum(backend.nbytes for backend in self._backends.values())
-
-    def _head(self, hidden, weight, bias):
-        from torch.nn import functional as F
-
-        graph = self._head_graphs.get(tuple(hidden.shape))
-        if bias is None and graph is not None and graph.matches((hidden, weight)):
-            return graph(hidden, weight)
-        return F.linear(hidden, weight, bias)
-
-    @contextmanager
-    def bind(self, lease):
-        if lease.released:
-            raise RuntimeError("Component kernels require a live weight lease")
-        if self._version is None:
-            self._version = lease.version
-        elif lease.version != self._version:
-            raise RuntimeError("Prepared computation weight version changed; rebuild the inference adapter")
-        with bind_component_kernels(self._kernels):
-            yield
-
-    def close(self):
-        for backend in self._backends.values():
-            backend.close()
-        self._backends.clear()
-        self._head_graphs.clear()
-        self._kernels = MappingProxyType({})
-
-
 def gpt_adapter(model: Any, *, dtype: Any = None,
                 parameter_names: Mapping[str, str] | None = None,
                 parameter_dtypes: Mapping[str, Any] | None = None,
@@ -207,6 +121,7 @@ def gpt_adapter(model: Any, *, dtype: Any = None,
                 buffer_dtypes: Mapping[str, Any] | None = None,
                 guard_attributes: Sequence[tuple[str, str]] = (),
                 head_graph_shapes: Sequence[tuple[int, int]] = (),
+                compute_graph_rows: Sequence[int] = (),
                 backend_options: Mapping[str, Mapping[str, Any]] | None = None) -> TorchModelAdapter:
     """Prepare GPT's explicit cache/precision declarations for inference.
 
@@ -219,6 +134,9 @@ def gpt_adapter(model: Any, *, dtype: Any = None,
     ``head_graph_shapes`` optionally prepares the local baseline vocabulary
     projection for explicit (batch, query) shapes. Other calls execute its
     ordinary math. This does not capture Attention, KV state or the full model.
+    ``compute_graph_rows`` prepares FlashInfer Linear/MoE math for explicit
+    flattened token counts after actual weights load. Current routing, scales
+    and bias stay invocation inputs; prepared weights are borrowed by storage.
     """
     import torch
 
@@ -230,6 +148,11 @@ def gpt_adapter(model: Any, *, dtype: Any = None,
         raise ValueError("head_graph_shapes must contain positive integer (batch, query) pairs")
     if len(set(graph_shapes)) != len(graph_shapes):
         raise ValueError("head_graph_shapes must be distinct")
+    if isinstance(compute_graph_rows, (str, bytes)):
+        raise TypeError("compute_graph_rows must contain positive integer token counts")
+    graph_rows = tuple(compute_graph_rows)
+    if any(type(rows) is not int or rows < 1 for rows in graph_rows) or len(set(graph_rows)) != len(graph_rows):
+        raise ValueError("compute_graph_rows must contain distinct positive integer token counts")
 
     if backend_options is not None and not isinstance(backend_options, Mapping):
         raise TypeError("backend_options must map backend names to option mappings")
@@ -276,6 +199,7 @@ def gpt_adapter(model: Any, *, dtype: Any = None,
     dtype_name = str(default_dtype).removeprefix("torch.")
     aliases = {name: canonical[id(value)] for name, value in model.named_parameters(remove_duplicate=False)}
     projections, mixtures, parallel_modules = [], [], []
+    projection_biases = {}
     for path, module in adapter._guards.nodes:
         declared = tuple(name for name in ("parameter_storage_dtypes", "component_input_dtype",
                                           "component_output_dtype", "component_weight_dtype")
@@ -298,6 +222,7 @@ def gpt_adapter(model: Any, *, dtype: Any = None,
             input_dtype = getattr(module, "projection_input_dtype", str(compute_dtype).removeprefix("torch."))
             projections.append((id(module), keys, projection, module.in_features, module.out_features,
                                 compute_dtype, input_dtype, quantized))
+            projection_biases[id(module)] = (None if module.bias is None else adapter._aliases[prefix + "bias"])
         mixture = getattr(module, "moe_backend", None)
         if mixture is not None:
             if mixture not in ("flashinfer_fp8_moe", "flashinfer_nvfp4_moe"):
@@ -363,14 +288,23 @@ def gpt_adapter(model: Any, *, dtype: Any = None,
 
     adapter.parallel = _parallel_execution(adapter, parallel_modules)
 
+    if graph_rows:
+        if not projections and not mixtures:
+            raise ValueError("compute_graph_rows requires selected FlashInfer computation")
+        if adapter.parallel is not None or hasattr(model, "pipeline_layout"):
+            raise ValueError("Prepared computation graphs currently require local inference")
+
+    compiled = adapter._injection.has_compiled_call(tuple(module for _, module in adapter._guards.nodes))
+    if graph_rows or graph_shapes or options.get("flashinfer", {}).get("decode_graph_batch_sizes"):
+        if compiled:
+            raise ValueError("Native graph preparation requires uncompiled inference modules")
+        for _, module in adapter._guards.nodes:
+            adapter._guards.add_attributes(module, ("_compiled_call_impl",))
+
     head_graph = None
     if graph_shapes:
         if adapter.parallel is not None or hasattr(model, "pipeline_layout"):
             raise ValueError("Head graph preparation currently requires local inference")
-        if adapter._injection.has_compiled_call(tuple(module for _, module in adapter._guards.nodes)):
-            raise ValueError("Head graph preparation requires uncompiled inference modules")
-        for _, module in adapter._guards.nodes:
-            adapter._guards.add_attributes(module, ("_compiled_call_impl",))
         info = getattr(head, "_tierweave_component_info", None)
         if info is None or (info.kind, info.name) != ("head", "linear") or head.bias is not None:
             raise ValueError("Head graphs require the local baseline linear head")
@@ -389,7 +323,7 @@ def gpt_adapter(model: Any, *, dtype: Any = None,
         adapter._guards.add_attributes(head, ("in_features", "out_features"))
         head_graph = (id(head), graph_shapes, head.in_features, head.out_features, head_weight_dtype)
 
-    requests = {}
+    requests, automatic = {}, {}
     known = {spec.key: spec for spec in specs}
     blocks = getattr(model, "blocks", ())
     for block in blocks.values() if isinstance(blocks, (Mapping, torch.nn.ModuleDict)) else blocks:
@@ -397,22 +331,83 @@ def gpt_adapter(model: Any, *, dtype: Any = None,
         request = getattr(attention, "cache_backend", None)
         if request is None:
             continue
-        if request != "flashinfer":
+        if request not in ("auto", "flashinfer"):
             raise ValueError("GPT cache backend declaration is unsupported by this adapter")
         query_dtype = getattr(torch, getattr(attention, "component_output_dtype", dtype_name))
-        if query_dtype != adapter.cache_dtype:
+        if request == "flashinfer" and query_dtype != adapter.cache_dtype:
             raise ValueError("FlashInfer paged attention currently requires matching query and KV storage dtypes")
         for spec in block.cache_specs():
             if known.get(spec.key) != spec:
                 raise ValueError("Block cache backend specification differs from the model declaration")
-            requests[spec.key] = request
+            if request == "auto":
+                automatic[spec.key] = query_dtype
+            else:
+                requests[spec.key] = request
 
-    if set(options) - set(requests.values()):
+    if set(options) - (set(requests.values()) | ({"flashinfer"} if automatic else set())):
         raise ValueError("Backend options must target a backend selected by the model")
-    if requests:
+    if requests or automatic:
+        for _, module in adapter._guards.nodes:
+            adapter._guards.add_attributes(module, ("_compiled_call_impl",))
+        explicit_requests = dict(requests)
+        resolved = False
+        graph_option = options.get("flashinfer", {}).get("decode_graph_batch_sizes")
+        # None/omission requests bounded automatic shapes; () explicitly opts out.
+        if graph_option is not None:
+            from ..backends.flashinfer import _graph_batches
+
+            _graph_batches(graph_option)
+
+        def resolve_execution(operations, *, num_pages, page_size, max_batch_size):
+            from ..backends.flashinfer import supports_auto, default_decode_graph_batches, describe_memory
+
+            nonlocal resolved
+            selected = dict(explicit_requests)
+            # Automatic substitution currently covers local engines and DP
+            # replicas. Model-parallel stages retain explicit implementation
+            # selection; no rank may choose different collective participation.
+            local = adapter.parallel is None and not hasattr(model, "pipeline_layout")
+            eligible = {}
+            def supported(key):
+                spec = known[key]
+                geometry = (spec.schema, spec.num_heads, spec.head_dim)
+                if geometry not in eligible:
+                    eligible[geometry] = supports_auto(spec, adapter.cache_dtype, operations,
+                                                       num_pages=num_pages, page_size=page_size)
+                return eligible[geometry]
+            if local and not compiled:
+                for key, query_dtype in automatic.items():
+                    if query_dtype == adapter.cache_dtype and supported(key):
+                        selected[key] = "flashinfer"
+            selected_options = dict(options.get("flashinfer", {}))
+            if graph_option is None:
+                selected_options["decode_graph_batch_sizes"] = (
+                    default_decode_graph_batches(max_batch_size, num_pages)
+                    if selected and local and not compiled and all(supported(key) for key in selected) else ())
+            elif graph_option and not selected:
+                raise ValueError("Decode graph shapes require an eligible FlashInfer attention backend")
+            # Validate options even when auto declines, without imposing native
+            # address limits on a cache that will execute through ordinary Torch.
+            describe_memory(num_pages=num_pages if selected else 1, page_size=page_size if selected else 1,
+                spec=known[next(iter(selected or automatic))], dtype_bytes=adapter.cache_dtype.itemsize,
+                **selected_options)
+            requests.clear()
+            requests.update(selected)
+            options["flashinfer"] = selected_options
+            resolved = True
+            # Local selection is observable without exposing native objects.
+            # Distributed explicit choices are already model declarations;
+            # PP stages can have different state keys and local geometries.
+            return (() if not local else (tuple(sorted(requests.items())),
+                    selected_options["decode_graph_batch_sizes"] if requests else ()))
+
+        adapter._resolve_execution = resolve_execution
+
         def prepare_backends(operations):
             from ..backends.flashinfer import FlashInferBackend
 
+            if not resolved:
+                raise RuntimeError("Resolve inference execution before preparing cache backends")
             shared, result = {}, {}
             try:
                 for key, backend in requests.items():
@@ -431,30 +426,65 @@ def gpt_adapter(model: Any, *, dtype: Any = None,
     if projections or mixtures or head_graph is not None:
         projection_requests = tuple(projections)
         moe_requests = tuple(mixtures)
-        adapter._prepare_compute = lambda operations: _ComputeKernels(
-            projection_requests, moe_requests, operations, head_graph)
-    if requests or projections or mixtures or head_graph is not None:
+        adapter._prepare_compute = lambda operations: PreparedComputation(
+            projection_requests, moe_requests, operations, head_graph,
+            graph_rows=graph_rows, bias_keys=projection_biases)
+    if requests or automatic or projections or mixtures or head_graph is not None:
         # Match prepared-instance ownership rather than counting every call
         # site. Compatible attention layers and tied projections share storage.
-        cache_geometries = tuple(dict.fromkeys((known[key].schema, known[key].num_heads, known[key].head_dim)
-                                              for key in requests))
         compute_instances = tuple(dict.fromkeys(tuple(request[1:]) for request in (*projections, *mixtures)))
 
         def describe_memory(*, num_pages, page_size):
             result = {}
+            if automatic and not resolved:
+                result["cache.auto"] = None
+            if graph_rows:
+                payload = 0
+                variants = set()
+                for identifier, keys, implementation, inputs, outputs, compute_dtype, input_dtype, quantized in projections:
+                    has_bias = projection_biases[identifier] is not None
+                    identity = (keys, implementation, inputs, outputs, compute_dtype, input_dtype, quantized, has_bias)
+                    if identity in variants:
+                        continue
+                    variants.add(identity)
+                    dtype = getattr(torch, input_dtype)
+                    width = inputs // 2 if dtype == torch.uint8 else inputs
+                    output_storage = outputs if has_bias else outputs + (-outputs) % 128
+                    for rows in graph_rows:
+                        payload += rows * (width * dtype.itemsize + output_storage * compute_dtype.itemsize)
+                        payload += outputs * compute_dtype.itemsize if has_bias else 0
+                        if dtype == torch.float8_e4m3fn:
+                            payload += 4
+                        elif dtype == torch.uint8:
+                            payload += rows * inputs // 16 + 4
+                for request in dict.fromkeys(tuple(value[1:]) for value in mixtures):
+                    _, _, hidden, _, _, top_k, compute_dtype, _ = request
+                    payload += sum(rows * (2 * hidden * compute_dtype.itemsize + top_k * 12) for rows in graph_rows)
+                result["compute_graphs.payload"] = payload
+                result["compute_graphs.native_pool"] = None
             if head_graph is not None:
                 _, shapes, inputs, outputs, graph_dtype = head_graph
                 result["head_graph.payload"] = sum(
                     (batch * query * (inputs + outputs) + inputs * outputs) * graph_dtype.itemsize
                     for batch, query in shapes)
                 result["head_graph.native_pool"] = None
+            cache_geometries = tuple(dict.fromkeys((known[key].schema, known[key].num_heads, known[key].head_dim)
+                                                  for key in requests))
             if cache_geometries:
                 from ..backends.flashinfer import describe_memory as describe_cache_memory
 
-                declared = describe_cache_memory(num_pages=num_pages, page_size=page_size,
-                                                 **options.get("flashinfer", {}))
-                for index, _ in enumerate(cache_geometries):
-                    result.update((f"cache.{index}.{name}", value) for name, value in declared.items())
+                for index, geometry in enumerate(cache_geometries):
+                    matching = tuple(spec for key, spec in known.items() if key in requests
+                                     and (spec.schema, spec.num_heads, spec.head_dim) == geometry)
+                    cache_options = dict(options.get("flashinfer", {}))
+                    if cache_options.get("decode_graph_batch_sizes") is None:
+                        cache_options["decode_graph_batch_sizes"] = ()
+                        result[f"cache.{index}.decode_graph.auto"] = None
+                    declared = describe_cache_memory(num_pages=num_pages, page_size=page_size,
+                        spec=matching[0], dtype_bytes=adapter.cache_dtype.itemsize, state_count=len(matching),
+                        **cache_options)
+                    result.update((f"host.cache.{index}.{name.removeprefix('host.')}" if name.startswith("host.")
+                                   else f"cache.{index}.{name}", value) for name, value in declared.items())
             for index, request in enumerate(compute_instances):
                 # Prequantized FP8 kernels borrow canonical payloads/scales.
                 # Other recipes can prepare padded/swizzled derived storage;

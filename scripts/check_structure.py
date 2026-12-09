@@ -383,6 +383,9 @@ def check_repository(root: Path) -> Report:
         if (source.module.startswith("tierweave.inference.")
                 and not source.module.startswith("tierweave.inference.adapters.")
                 and source.module != "tierweave.inference.adapters"
+                and not (source.module == "tierweave.inference.backends.computation" and (
+                    target.startswith("tierweave.modeling.backends.")
+                    or target == "tierweave.modeling.gpt.components.utils"))
                 and (target == "tierweave.modeling" or target.startswith("tierweave.modeling."))):
             error(source.relative_path, line, "inference-layer",
                   "model discovery and component admission belong in inference.adapters")

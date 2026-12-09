@@ -112,7 +112,8 @@ def _quantized_linear(in_features: int, out_features: int, *, bias: bool, backen
     return module
 
 
-def _quantized_contracts(recipe: str, backend: str, *, encoded_inputs: bool = True, bias: bool = True):
+def _quantized_contracts(recipe: str, backend: str, *, encoded_inputs: bool = True, bias: bool = True,
+                         native_graph_backends: tuple[str, ...] = ()):
     """Describe physical weight/scale ports independently of activation dtypes."""
     from ....core.precision import AdapterComputePrecision
     from .contracts import ComponentContract
@@ -137,6 +138,7 @@ def _quantized_contracts(recipe: str, backend: str, *, encoded_inputs: bool = Tr
                 f"{input_dtype}-{output_dtype}", ("prefill", "decode"),
                 AdapterComputePrecision(f"{recipe}.forward.v1", inputs=ports,
                                         outputs={"activation": output_dtype}, guarantees={}),
+                native_graph_backends=native_graph_backends,
                 constraints=("FP8 uses scalar dequantization; NVFP4 uses linear group-16 block scales and global dequantization.",
                              "Physical output rows are padded to 128; input width is a multiple of 128.",
                              "Encoded activation scale tensors are explicit call arguments; outputs are floating tensors.")))

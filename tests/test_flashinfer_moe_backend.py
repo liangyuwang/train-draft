@@ -182,6 +182,28 @@ class MoEBackendTests(unittest.TestCase):
             output.index_add_(0, rows, (projected @ down.float().t()) * gates[rows, slots, None])
         return output
 
+    def test_explicit_native_operands_reuse_weights_and_keep_routing_live(self):
+        torch = self.torch
+        for implementation in ("flashinfer_fp8_moe", "flashinfer_nvfp4_moe"):
+            with self.subTest(implementation=implementation), torch.no_grad():
+                backend, weights = self.backend(implementation), self.weights()
+                hidden, ids, gates = self.inputs()
+                original = backend.operands(hidden, ids, gates, weights)
+                changed_hidden, changed_ids, changed_gates = self.inputs()
+                changed_ids = (changed_ids + 1) % self.num_experts
+                current = backend.operands(changed_hidden, changed_ids, changed_gates, weights)
+                self.assertEqual(backend.borrowed_inputs, tuple(range(3, len(current))))
+                for index in backend.borrowed_inputs:
+                    self.assertIs(current[index], original[index])
+                expected = backend.run(changed_hidden, changed_ids, changed_gates, weights)
+                with mock.patch.object(backend, "_prepare_weights", side_effect=AssertionError("weight preparation")):
+                    torch.testing.assert_close(backend.calculate(*current), expected, rtol=0, atol=0)
+                    zero_gates = (*current[:2], torch.zeros_like(changed_gates), *current[3:])
+                    self.assertEqual(backend.calculate(*zero_gates).count_nonzero().item(), 0)
+                weights[0].add_(1)
+                with self.assertRaisesRegex(RuntimeError, "weight changed"):
+                    backend.operands(hidden, ids, gates, weights)
+
     def test_fp8_block_math_ragged_routing_and_weight_preparation_once(self):
         torch = self.torch
         backend, weights = self.backend(), self.weights()
@@ -334,6 +356,7 @@ class MoEBackendTests(unittest.TestCase):
         if installed.split("+")[0].split(".")[:3] != ["0", "7", "6"]:
             self.skipTest("Requires FlashInfer 0.7.6.x")
         from tierweave.modeling.backends.flashinfer_moe import FlashInferMoEBackend
+        from tierweave.runtime.backends.graphs import prepare_cuda_graph
 
         device = torch.device("cuda", torch.cuda.current_device())
         weights = tuple(value.to(device) for value in self.weights())
@@ -350,6 +373,18 @@ class MoEBackendTests(unittest.TestCase):
                         self.assertEqual(actual.dtype, torch.bfloat16)
                         self.assertTrue(torch.isfinite(actual).all())
                         self.assertLess(((actual.float() - expected).norm() / expected.norm()).item(), tolerance)
+                        operands = backend.operands(hidden, ids, gates, weights)
+                        graph = prepare_cuda_graph(backend.calculate, operands,
+                                                   borrowed_inputs=backend.borrowed_inputs)
+                        try:
+                            # Changed routing and gates must remain graph inputs.
+                            current = backend.operands(hidden * 0.5, (ids + 1) % self.num_experts,
+                                                       gates.flip(-1).contiguous(), weights)
+                            expected_graph = backend.calculate(*current)
+                            self.assertTrue(graph.matches(current))
+                            torch.testing.assert_close(graph(*current), expected_graph)
+                        finally:
+                            graph.close()
             finally:
                 torch.cuda.synchronize()
                 backend.close()

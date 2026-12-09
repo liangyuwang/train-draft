@@ -53,10 +53,12 @@ class GPTComponents:
     attention and MLP map [batch, sequence, hidden] to the same shape; embedding
     maps token IDs to hidden states, and head maps hidden states to logits.
     Attention owns causal masking. Residual connections belong to the block.
+    The default auto Attention retains SDPA training and permits an inference
+    adapter to prepare an integrated cache kernel. Explicit sdpa never opts in.
     """
 
     embedding: str | ComponentFactory = "learned"
-    attention: str | ComponentFactory = "sdpa"
+    attention: str | ComponentFactory = "auto"
     mlp: str | ComponentFactory = "gelu"
     norm: str | ComponentFactory = "rms_norm"
     head: str | ComponentFactory = "linear"

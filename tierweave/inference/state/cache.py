@@ -74,14 +74,9 @@ class PagedKVCache:
         self.backends = MappingProxyType(dict(backends or {}))
         if set(self.backends) - {spec.key for spec in specs}:
             raise ValueError("Kernel backend bindings must name declared cache states")
-        if any(not callable(getattr(backend, "run", None)) or not callable(getattr(backend, "prepare_cache", None))
+        if any(any(not callable(getattr(backend, name, None)) for name in ("run", "prepare_cache", "close"))
                for backend in self.backends.values() if backend is not None):
-            raise TypeError("Cache kernel backends must implement prepare_cache and run")
-        prepared = set()
-        for backend in self.backends.values():
-            if backend is not None and id(backend) not in prepared:
-                backend.prepare_cache(num_pages, page_size)
-                prepared.add(id(backend))
+            raise TypeError("Cache kernel backends must implement prepare_cache, run and close")
         self._model_version = model_version
         self._sequences: dict[str, _Sequence] = {}
         self._free_pages = list(reversed(range(num_pages)))
@@ -89,6 +84,14 @@ class PagedKVCache:
         self._closed = False
         self._lock = RLock()
         self._storage = allocate_kv_storage(specs, num_pages, page_size, dtype, self.device_operations)
+        try:
+            for backend in {id(value): value for value in self.backends.values() if value is not None}.values():
+                tensors = {key: (self._storage.tensors[key, "key"], self._storage.tensors[key, "value"])
+                           for key, value in self.backends.items() if value is backend}
+                backend.prepare_cache(num_pages, page_size, tensors)
+        except BaseException:
+            self.close()
+            raise
 
     @property
     def model_version(self) -> int:
@@ -191,6 +194,9 @@ class PagedKVCache:
                 return
             if self._reservations:
                 raise RuntimeError("Cannot close a KV cache with active reservations")
+            # Retire native graphs borrowing pages before releasing the storage.
+            for backend in {id(value): value for value in self.backends.values() if value is not None}.values():
+                backend.close()
             self._storage.release()
             self._sequences.clear()
             self._free_pages.clear()

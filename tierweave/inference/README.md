@@ -9,7 +9,7 @@ There is no dependency on training.
 | --- | --- |
 | [contracts.py](contracts.py) | Model-independent `InferenceAdapter`, `ModelLimits`, `DistributedExecution` and `PipelineExecution` |
 | [adapters](adapters/README.md) | Prepared model admission, parameter injection and GPT adaptation |
-| [backends](backends/README.md) | Paged tensor access, cache-specific kernels/workspaces and native distributed control adaptation |
+| [backends](backends/README.md) | Prepared component/native graph resources, paged tensor access, cache-specific kernels/workspaces and native distributed control adaptation |
 | [backends/connection.py](backends/connection.py) | `ServingClient` / `serve_connection`: serving endpoints over a caller-established trusted connection |
 | [weights.py](weights.py) | Canonical compute-weight validation and loading into a fresh runtime `WeightStore` |
 | [engine](engine/README.md) | `InferenceEngine`: resource preparation, cached execution transactions and lifecycle; graph construction and communication certification |
@@ -26,8 +26,9 @@ ownership intact: the engine owns one execution transaction, the scheduler
 owns request/session state, and backends own their prepared native resources.
 
 Reusable Linear/MoE kernel implementations live in
-[modeling/backends](../modeling/backends/README.md). Inference adapters create and
-hold their prepared instances, bind current weights/model versions and retire
+[modeling/backends](../modeling/backends/README.md). Inference adapters admit their
+use and hold a [prepared computation backend](backends/computation.py), which
+creates native instances, binds current weights/model versions and retires
 their resources after completion. Paged Attention adaptation stays in inference
 because its planning depends on current cache pages, lengths and phase.
 

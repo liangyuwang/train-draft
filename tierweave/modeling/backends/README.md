@@ -16,8 +16,9 @@ These implementations do not depend on GPT configuration or own execution policy
 | [__init__.py](__init__.py) | Inert backend package entry |
 
 Code ownership and instance ownership are separate. For FlashInfer, the
-[inference GPT adapter](../../inference/adapters/gpt.py) currently constructs
-these backends, shares compatible instances, binds the current weight lease and
+[inference GPT adapter](../../inference/adapters/gpt.py) admits implementations
+and weight mappings; its [prepared computation backend](../../inference/backends/computation.py)
+constructs these backends, shares compatible instances, binds the current weight lease and
 model version, counts `nbytes` and calls `close()` after runtime completion.
 Model components consume call-scoped kernel bindings. They do not retain an
 active request, weight lease or hidden backend instance. Other callers must
@@ -36,6 +37,22 @@ backend because complete expert groups have different packed weight/scale
 layouts and preparation. Neither backend schedules requests or implements EP.
 Their existing prefill/decode and precision declarations remain unchanged;
 placing their source in modeling does not add training backward support.
+
+FlashInfer Linear and MoE expose `operands(...)` and `calculate(*operands)`.
+The former checks current source identities/versions and prepares native weight
+layouts; the latter consumes only explicit tensor operands for activation
+quantization and local computation. `borrowed_inputs` identifies the stable
+read-only weight/scales, including shared scalar storage. Activation scales,
+routing IDs, gates and optional bias remain current call inputs. Ordinary `run`
+uses the same two methods. No graph or runtime object is owned by modeling.
+
+Their inference-only component recipes declare `cuda_graph` for warmed,
+preprepared mathematical bindings. The inference computation backend owns bounded
+graph variants, weight-version binding, storage retention and retirement, under
+the adapter's admitted contract. Native workspaces,
+JIT and tuning caches remain external overhead. This declaration does not mark
+Attention's request/KV operations or any EP communication capturable, and does
+not allow weight preparation, autotuning or cache mutation inside capture.
 
 The [TE Attention component](../gpt/components/attention/softmax.py) keeps QKV and
 output parameters, the `core_attention` child, model composition and declared CP

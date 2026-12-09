@@ -7,7 +7,7 @@ matching configurations, weights and logical input layouts.
 
 | File | Main entries and responsibility |
 | --- | --- |
-| [softmax.py](softmax.py) | `eager_attention`, `sdpa_attention`, adapted `flashinfer_attention`, `flashinfer_{fp8,nvfp4}_attention` and corresponding `_quantized_attention` factories, FlashAttention factories, native CP/TP, official PyTorch TP/SP and Transformer Engine CP |
+| [softmax.py](softmax.py) | `auto_attention`, `eager_attention`, `sdpa_attention`, adapted `flashinfer_attention`, `flashinfer_{fp8,nvfp4}_attention` and corresponding `_quantized_attention` factories, FlashAttention factories, native CP/TP, official PyTorch TP/SP and Transformer Engine CP |
 | [gated_delta.py](gated_delta.py) | `gated_delta_attention` reference recurrence and `fla_gated_delta_attention` chunk-kernel implementation |
 | [__init__.py](__init__.py) | Public attention factories |
 
@@ -20,6 +20,12 @@ registration for the selected mode, precision and group requirements.
 SDPA/eager accept explicit `positions` and the shared `AttentionState` computation
 protocol in eval/no-grad calls. They append K/V, read valid history and compute
 the causal mask; storage need not be paged. Full-sequence training is unchanged.
+The default `auto` component uses the same SDPA training calculation and parameter
+layout. In cached calls it consumes an integrated kernel only when the explicit
+state advertises `supports_attention`; otherwise it uses the SDPA append/read
+path. Backend availability and graph policy are resolved by the inference adapter
+at preparation, without model mutation, native discovery in forward, or retries
+after a kernel failure. Explicit `sdpa` and `eager` keep their fixed selections.
 `flashinfer` keeps QKV/output projection math and declares a backend requirement.
 Its native loading, CUDA checks, bounded workspaces and paged plan/run calls live
 in the [inference backend](../../../../inference/backends/flashinfer.py).
@@ -28,8 +34,9 @@ Select the component through `use_components(attention="flashinfer")` or
 identity and computation requirements. Workspace budgets belong to the
 [inference adapter's backend options](../../../../inference/adapters/README.md).
 The adapter binds that capability explicitly, with no silent fallback or request
-state in the model. No CUDA graph capture is provided; GPU results require
-validation on the installed FlashInfer/CUDA pair.
+state in the model. Optional bounded decode capture belongs to the inference and
+runtime backends; see [native graphs](../../../../../docs/native_graphs.md).
+GPU results require validation on the installed FlashInfer/CUDA pair.
 
 `use_components(attention="flashinfer_fp8")` or `"flashinfer_nvfp4"` selects
 low-precision QKV/output projections with FP16/BF16 external contracts. These

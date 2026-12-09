@@ -135,7 +135,8 @@ def _flashinfer_moe(config: GPTConfig, implementation: str, num_experts: int, to
     "mlp", "flashinfer_fp8_moe", modes=("prefill", "decode"), backend="flashinfer",
     dependencies=("torch", "flashinfer-python>=0.7.6,<0.7.7"), devices=("cuda",), dtypes=("bfloat16",),
     contracts=_matching_contracts("tierweave.ffn.flashinfer_fp8_moe", modes=("prefill", "decode"),
-                                  dtypes=("bfloat16",), forward_guarantees={}, backward_guarantees={}),
+                                  dtypes=("bfloat16",), forward_guarantees={}, backward_guarantees={},
+                                  native_graph_backends=("cuda_graph",)),
     parameter_schema="moe.router_global_swiglu_experts.v1", parameter_layout_kind="direct",
     parameter_layout_recipe="moe.swiglu_experts.direct.v1",
     constraints=("Local inference only: no EP, backward, token dropping or auxiliary loss.",
@@ -150,7 +151,8 @@ def flashinfer_fp8_moe(config: GPTConfig, *, num_experts: int = 8, top_k: int = 
     "mlp", "flashinfer_nvfp4_moe", modes=("prefill", "decode"), backend="flashinfer",
     dependencies=("torch", "flashinfer-python>=0.7.6,<0.7.7"), devices=("cuda",), dtypes=("bfloat16",),
     contracts=_matching_contracts("tierweave.ffn.flashinfer_nvfp4_moe", modes=("prefill", "decode"),
-                                  dtypes=("bfloat16",), forward_guarantees={}, backward_guarantees={}),
+                                  dtypes=("bfloat16",), forward_guarantees={}, backward_guarantees={},
+                                  native_graph_backends=("cuda_graph",)),
     parameter_schema="moe.router_global_swiglu_experts.v1", parameter_layout_kind="direct",
     parameter_layout_recipe="moe.swiglu_experts.direct.v1",
     constraints=("Local inference only: no EP, backward, token dropping or auxiliary loss.",
@@ -169,7 +171,8 @@ def _quantized_moe_contract(fp8: bool) -> tuple[ComponentContract, ...]:
         inputs["weight_global_scale"] = "float32"
     return (ComponentContract(f"{family}-bf16", ("prefill", "decode"),
                               AdapterComputePrecision(f"tierweave.ffn.{family}_quantized_moe.forward.v1",
-                                                      inputs=inputs, outputs={"activation": "bfloat16"})),)
+                                                      inputs=inputs, outputs={"activation": "bfloat16"}),
+                              native_graph_backends=("cuda_graph",)),)
 
 
 @register_component(

@@ -6,6 +6,9 @@ head configuration, mask, dropout and positions, after mapping CP shards to the
 same global sequence. Backend arithmetic may differ in floating-point rounding.
 
 Implementation index (slot: attention; names are registry selections):
+    auto -> auto_attention
+        SDPA training; cached calls use an adapter-prepared attention capability
+        when declared by the explicit state, otherwise SDPA append/read.
     sdpa -> sdpa_attention
         PyTorch SDPA; local CPU/CUDA; training/prefill/decode; explicit attention state.
     eager -> eager_attention
@@ -41,7 +44,7 @@ Implementation index (slot: attention; names are registry selections):
         training only; explicit group/handle and TE training adapter;
         p2p/all_gather/a2a; dropout=0; no FP8.
 
-Helpers: _attention shares SDPA/eager construction; _check_flash_attention_input
+Helpers: _attention shares auto/SDPA/eager construction; _check_flash_attention_input
 and _check_flash_attention_tensor guard FA inputs; _check_flash_attention4_tensor
 adds FA4 checks. Group helpers live in ../utils.py; native TE preparation and
 execution live in modeling/backends/transformer_engine.py. Training communication
@@ -102,7 +105,8 @@ def _check_cache_call(module: Any, hidden: Any, positions: Any, cache: Attention
         raise ValueError("Cached Attention requires matching explicit state positions")
 
 
-def _attention(config: GPTConfig, *, sdpa: bool, linear_factory: Callable[..., Any] | None = None) -> Any:
+def _attention(config: GPTConfig, *, sdpa: bool, linear_factory: Callable[..., Any] | None = None,
+               auto_cache: bool = False) -> Any:
     import torch
     from torch import nn
     from torch.nn import functional as F
@@ -130,6 +134,9 @@ def _attention(config: GPTConfig, *, sdpa: bool, linear_factory: Callable[..., A
             ).permute(2, 0, 3, 1, 4).unbind(0)
             dropout = config.dropout if self.training else 0.0
             if cache is not None:
+                if auto_cache and getattr(cache, "supports_attention", False):
+                    value = cache.attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))
+                    return self.projection(value.reshape(batch, length, width))
                 cache.append(k.transpose(1, 2), v.transpose(1, 2))
                 keys, values, valid = cache.read()
                 k, v = keys.transpose(1, 2).to(q.dtype), values.transpose(1, 2).to(q.dtype)
@@ -150,7 +157,28 @@ def _attention(config: GPTConfig, *, sdpa: bool, linear_factory: Callable[..., A
                 value = F.dropout(probabilities, p=dropout, training=self.training) @ v
             return self.projection(value.transpose(1, 2).reshape(batch, length, width))
 
-    return CausalAttention()
+    module = CausalAttention()
+    if auto_cache:
+        module.cache_backend = "auto"
+    return module
+
+
+@register_component(
+    "attention", "auto", modes=("training", "prefill", "decode"), backend="torch",
+    contracts=_matching_contracts(
+        "tierweave.attention.auto", modes=("training", "prefill", "decode"),
+        forward_guarantees={"attention_arithmetic": "backend_defined", "projection_arithmetic": "backend_defined"},
+        backward_guarantees={"arithmetic": "backend_defined"}),
+    dependencies=("torch",), devices=("cpu", "cuda"),
+    constraints=("Training uses SDPA; cached calls use an explicitly prepared attention capability when available.",
+                 "Otherwise cached calls append/read through SDPA; no native discovery or execution retry."),
+    parameter_schema="attention.qkv_projection.v1",
+    parameter_layout_kind="direct", parameter_layout_recipe="attention.qkv_projection.direct.v1",
+)
+def auto_attention(config: GPTConfig) -> Any:
+    """SDPA with an adapter-selected integrated cached-attention capability."""
+    module = declare_parameter_layout(_attention(config, sdpa=True, auto_cache=True), "attention.qkv_projection.direct.v1")
+    return declare_forward_rng(module, config.dropout != 0)
 
 
 @register_component(
@@ -1090,7 +1118,7 @@ def build_transformer_engine_attention(
     return declare_parameter_layout(TransformerEngineAttention(), "attention.qkv_projection.direct.v1")
 
 
-__all__ = ("sdpa_attention", "eager_attention", "flash_attention", "flash_attention4", "flashinfer_attention",
+__all__ = ("auto_attention", "sdpa_attention", "eager_attention", "flash_attention", "flash_attention4", "flashinfer_attention",
            "flashinfer_fp8_attention", "flashinfer_nvfp4_attention",
            "flashinfer_fp8_quantized_attention", "flashinfer_nvfp4_quantized_attention",
            "build_context_parallel_attention", "build_transformer_engine_attention", "build_tensor_parallel_attention",

@@ -34,7 +34,7 @@ from .contracts import ComponentContract, ComponentCommunication, BoundComponent
 from .attention import (
     build_context_parallel_attention, build_transformer_engine_attention, build_tensor_parallel_attention, eager_attention,
     build_torch_tensor_parallel_attention,
-    flash_attention, flash_attention4, flashinfer_attention, sdpa_attention,
+    auto_attention, flash_attention, flash_attention4, flashinfer_attention, sdpa_attention,
     flashinfer_fp8_attention, flashinfer_nvfp4_attention,
     flashinfer_fp8_quantized_attention, flashinfer_nvfp4_quantized_attention,
     gated_delta_attention, fla_gated_delta_attention,
@@ -59,7 +59,7 @@ __all__ = ("ComponentFactory", "COMPONENT_MODES", "ComponentInfo", "register_com
            "ComponentContract", "ComponentCommunication", "BoundComponentContract",
            "bind_component_contract", "get_component_binding",
            "get_component_info", "list_components", "resolve_components", "learned_embedding",
-           "sdpa_attention", "eager_attention", "flash_attention", "flash_attention4", "flashinfer_attention", "gelu_mlp", "swiglu_mlp",
+           "auto_attention", "sdpa_attention", "eager_attention", "flash_attention", "flash_attention4", "flashinfer_attention", "gelu_mlp", "swiglu_mlp",
            "liger_swiglu_mlp", "rms_norm", "torch_rms_norm",
            "flashinfer_fp8_attention", "flashinfer_nvfp4_attention", "flashinfer_fp8_head", "flashinfer_nvfp4_head",
            "flashinfer_fp8_gelu_mlp", "flashinfer_fp8_swiglu_mlp", "flashinfer_nvfp4_gelu_mlp", "flashinfer_nvfp4_swiglu_mlp",

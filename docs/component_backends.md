@@ -4,8 +4,10 @@ Each component implementation registers its factory and immutable capabilities
 with `@register_component`. The implementation stays in the corresponding file
 under `modeling/gpt/components/`. Registration, selection resolution and catalogue
 queries import neither PyTorch nor optional kernel libraries. Selected factories or their explicit execution adapters load dependencies
-when preparing that implementation. There is no automatic installation,
-performance-based selection or silent fallback to another implementation.
+when preparing that implementation. There is no automatic installation or
+performance-based selection. The default `auto` Attention explicitly permits
+setup-time backend selection; fixed selections and execution failures never
+silently switch implementation.
 
 `tierweave.modeling.gpt.components` is the common public entry point: its
 `__init__.py` exports component factories, registration, `use_components` and
@@ -21,7 +23,7 @@ reference and optional implementation factories in one file:
 
 | Functional directory | Mathematical family and source | Implementations |
 | --- | --- | --- |
-| `attention/` | [softmax attention](../tierweave/modeling/gpt/components/attention/softmax.py) | SDPA, eager, FlashInfer cached attention, FP8/NVFP4 projection variants, FlashAttention-2/4, native CP, native or PyTorch DTensor TP/SP and TE CP |
+| `attention/` | [softmax attention](../tierweave/modeling/gpt/components/attention/softmax.py) | Auto, SDPA, eager, FlashInfer cached attention, FP8/NVFP4 projection variants, FlashAttention-2/4, native CP, native or PyTorch DTensor TP/SP and TE CP |
 | `attention/` | [Gated DeltaNet](../tierweave/modeling/gpt/components/attention/gated_delta.py) | PyTorch reference and FLA chunk recurrence |
 | `ffn/` | [dense feed-forward](../tierweave/modeling/gpt/components/ffn/dense.py) | GELU, SwiGLU, Liger SwiGLU and FlashInfer FP8/NVFP4 inference variants |
 | `ffn/` | [mixture of experts](../tierweave/modeling/gpt/components/ffn/moe.py) | Native EP, ScatterMoE, SonicMoE, DeepEP + DeepGEMM, FlashComm and FlashInfer FP8/NVFP4 inference |
@@ -60,7 +62,9 @@ different results; mathematical equivalence does not promise bitwise equality.
 GELU and SwiGLU remain distinct configured operations within the dense FFN family.
 Automatic precision alignment across backends is future work and is not implemented.
 
-The defaults are learned embeddings, SDPA, GELU MLP, RMSNorm and a linear head.
+The defaults are learned embeddings, `auto` Attention, GELU MLP, RMSNorm and a
+linear head. Auto Attention retains the SDPA training calculation; its optional
+cached inference selection is described below.
 LayerNorm and `liger_layer_norm` are no longer provided. The optional backends
 below use existing community kernels.
 
@@ -94,7 +98,7 @@ Modes describe the component's calculation, not availability of an engine:
   required input/state contract. Token-local Norm, MLP and Head components may
   support this without implementing any cache themselves.
 
-SDPA/eager support explicit cached prefill/decode as well as their original
+Auto/SDPA/eager support explicit cached prefill/decode as well as their original
 full-sequence training path. Learned embeddings accept explicit absolute positions
 and support decode. FlashInfer is prefill/decode-only. FlashAttention-2/4 and
 parallel attention still have full-sequence contracts; TE CP is training-only.
@@ -104,7 +108,20 @@ decoder. Mode tags do not change `nn.Module.training` or autograd. See the
 
 ## FlashInfer cached attention
 
-Select `GPTComponents(attention="flashinfer")` or decorate a Block/Model factory
+`GPTComponents()` defaults to `attention="auto"`. Training and calls without a
+prepared integrated attention state retain the same SDPA math, parameter layout
+and RNG behavior. During local inference setup, `gpt_adapter` prefers FlashInfer
+when its backend admits the execution device, matching FP16/BF16 query and KV
+dtypes, cache geometry and installed public interfaces. The model consumes the
+explicit state's optional `supports_attention` capability; it does not probe the
+environment, import inference or replace its modules. CPU, unavailable libraries
+and other known ineligible configurations select ordinary SDPA before execution.
+Auto selection currently covers local engines and independent DP replicas;
+compiled modules and model-parallel TP/EP/PP compositions retain explicit
+implementation selection. It does not enable low-precision projections or MoE.
+
+Set `GPTComponents(attention="sdpa")` to keep SDPA on every device. To require
+FlashInfer, select `GPTComponents(attention="flashinfer")` or decorate a Block/Model factory
 with `@use_components(attention="flashinfer")`. The component retains the same
 QKV/projection parameter schema and declares
 its cache-kernel requirement. The implementation is bound by the inference adapter
@@ -114,7 +131,14 @@ CUDA, FP16/BF16 weights and activations, eval mode, disabled gradients and expli
 state implementing the component's attention-kernel contract. It does not support
 backward or CP. Importing the catalogue
 does not import FlashInfer; adapter preparation loads the selected backend and
-never silently falls back to SDPA.
+never silently falls back to SDPA. With `auto`, only setup admission can select
+SDPA; capture, planning and execution failures still propagate.
+
+Eligible local FlashInfer inference also enables bounded decode CUDA Graphs by
+default. `backend_options={"flashinfer": {"decode_graph_batch_sizes": ()}}`
+disables those graphs without disabling FlashInfer. Exact shapes, automatic
+capacity limits, memory accounting and parallel scope are specified in
+[native computation graphs](native_graphs.md#flashinfer-decode-and-prepared-computation).
 
 The adapter reuses the public
 [`append_paged_kv_cache`](https://docs.flashinfer.ai/generated/flashinfer.page.append_paged_kv_cache.html),
@@ -126,8 +150,9 @@ end of each sequence's K/V history. Decode appends one token per request.
 
 Configure workspace in inference with
 `gpt_adapter(model, backend_options={"flashinfer": {"workspace_bytes": 64 << 20}})`.
-Options are copied when adapting the model and passed directly to the backend
-constructor at preparation. The backend owns validation and the default of
+Options are copied when adapting the model, automatic graph shapes are resolved
+against serving capacity, and concrete options reach the backend constructor at
+preparation. The backend owns validation and the workspace default of
 32 MiB per phase/geometry; attention carries no workspace budget. Workspace is zero-initialized once and held
 by a runtime pool owned by the prepared backend; wrapper-internal allocations
 are additional backend overhead. Cache capacity also bounds the backend's
@@ -135,8 +160,9 @@ preallocated planning metadata. Wrappers reference these owned buffers rather
 than retaining request tensors. Compatible layers share a plan within a call;
 a generation guard prevents reuse after another batch changes that plan.
 Backend `nbytes` counts supplied workspace and planning metadata, separately from
-`PagedKVCache.nbytes`. No kernel source is vendored, and no CUDA graph capture or
-workspace budget tuner is provided. The optional CUDA numerical test requires the installed backend;
+`PagedKVCache.nbytes`. No kernel source is vendored and no workspace budget tuner
+is provided. Decode graph preparation reuses the runtime mechanism described
+above. The optional CUDA numerical test requires the installed backend;
 CPU metadata/reference tests alone do not validate GPU execution or performance.
 
 Capabilities are declarations, not evidence that a package is installed or a
@@ -476,7 +502,7 @@ The catalogue contains:
 | Slot | Names | Modes |
 | --- | --- | --- |
 | Embedding | `learned` | training, prefill, decode |
-| Reference Attention | `sdpa`, `eager` | training, prefill, decode |
+| Automatic/reference Attention | `auto`, `sdpa`, `eager` | training, prefill, decode |
 | Full-sequence Attention | `flash_attn`, `flash_attn4`, `context_parallel` | training, prefill |
 | TP Attention | `tensor_parallel`, `torch_tensor_parallel` | training, prefill, decode (cached calls require SP disabled) |
 | Cached/low-precision Attention | `flashinfer`, `flashinfer_fp8`, `flashinfer_nvfp4` | prefill, decode |

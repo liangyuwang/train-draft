@@ -22,14 +22,36 @@ adapters accept fixed eval models and frozen computation buffers. Instances of
 `nbytes` and close only after engine completion. External-library caches are
 documented separately.
 
+An optional `prepare_weights(lease)` setup hook consumes already loaded real
+weights. `TorchModelAdapter` forwards it to prepared compute resources through
+runtime's device-bound preparation helper; the engine confirms completion before
+releasing its probe lease. Failure to confirm completion retains the owner and
+lease. This hook never runs from a decode call. GPT's `compute_graph_rows`
+prepares bounded FlashInfer Linear/MoE math variants with borrowed weight/scale
+storage. Native math remains in modeling; the adapter owns a
+[prepared computation backend](../backends/computation.py) that manages native
+graph resources and delegates CUDA capture/replay mechanics to runtime.
+
+The engine first calls optional
+`resolve_execution(device_operations, num_pages=..., page_size=..., max_batch_size=...)`.
+It resolves automatic implementations without allocating native resources and
+returns an immutable tuple for setup agreement. GPT delegates native eligibility
+checks to its backend, freezes the choice for that capacity, then prepares only
+the selected resources. A changed device or capacity requires another adapter;
+this hook never runs on warm invocations. Direct preparation callers resolve
+GPT cache backend choices before calling `prepare`, including explicit choices.
+
 `memory_requirements(num_pages=..., page_size=...)` supplies byte counts or
 `None` before resource preparation. Frozen buffers use their target dtype and
 are counted once per identity. A custom `describe_memory` callback can declare
 additional prepared backend storage; absent declarations for custom preparation
 hooks remain unknown. Names must be distinct and nonempty, and counts must be
-nonnegative integers. The callback performs no tensor allocation, native-device
+nonnegative integers. A `host.` prefix declares persistent CPU placement;
+other entries describe execution-device storage. The callback performs no tensor allocation, native-device
 query or optional-kernel loading. It runs only for setup/inspection, never in
-forward or warm guards.
+forward or warm guards. Before execution selection, automatic backend/graph
+storage is explicitly unknown. Engine setup resolves the choice before enforcing
+its memory budget, so selected buffers are counted before allocation.
 
 GPT declarations deduplicate compatible cache geometries and prepared compute
 instances. FlashInfer Attention uses the backend's own workspace/metadata sizing
@@ -57,21 +79,32 @@ remain component/kernel contracts, not a generic tensor-bundle protocol.
 `prepare_compute(device_operations)` optionally returns a resource with
 `bind(lease)`, `nbytes` and `close()`. The generic adapter supplies its live weight
 lease during the call and owns cleanup, without discovering model-family kernels.
-GPT uses `_ComputeKernels` to bind selected attention, FFN and vocabulary-head
+GPT creates `PreparedComputation` to bind selected attention, FFN and vocabulary-head
 projections and complete fused MoE computation through `bind_component_kernels`.
-Their native implementations live in `modeling/backends`; the adapter passes
-the prepared device value to their constructors and retains ownership of each
-instance. Modeling declares requirements but does not import inference. Derived weight
+Their native implementations live in `modeling/backends`; the computation
+backend passes the prepared device to their constructors and owns their native
+preparation and retirement. GPT retains model discovery, capability admission
+and canonical weight mappings. Modeling declares requirements but does not import inference. Derived weight
 preparation, sharing and invalidation follow the
 [low-precision lifecycle](../../../docs/inference_design.md#internal-low-precision-computation).
 
 Configure backend resources through the existing adapter entry point:
 `gpt_adapter(model, backend_options={"flashinfer": {"workspace_bytes": 64 << 20}})`.
-This supplies constructor options directly to the selected backend. The adapter
-copies both mappings at construction, rejects options for unselected backends,
-and shares compatible layers' backend instances. Option validation and defaults
-remain in the backend; FlashInfer attention defaults to 32 MiB per prefill/decode workspace.
+The adapter copies both mappings at construction, rejects options unrelated to
+selected or automatically eligible backends, and shares compatible layers'
+backend instances. It resolves automatic decode graph shapes against declared
+serving capacity before passing concrete constructor options. Workspace validation
+and defaults remain in the backend; FlashInfer attention defaults to 32 MiB per
+prefill/decode workspace.
 Model components declare implementation and computation requirements only.
+
+GPT's default `auto` Attention prefers FlashInfer for eligible local cached
+execution and retains SDPA otherwise; explicit `sdpa` and `flashinfer` choices
+remain fixed. Automatic decode graphs accompany eligible local FlashInfer
+selection; `decode_graph_batch_sizes=()` disables them. Compiled modules and
+model-parallel automatic selection remain outside this policy. See the
+[selection contract](../../../docs/component_backends.md#flashinfer-cached-attention)
+and [graph options](../../../docs/native_graphs.md#flashinfer-decode-and-prepared-computation).
 
 `gpt_adapter(..., head_graph_shapes=((batch, query_tokens), ...))` prepares a
 bounded set of local baseline vocabulary-projection graphs before serving.

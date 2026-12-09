@@ -3,16 +3,65 @@
 Navigation: get_device_capabilities supplies inert execution/transfer metadata;
 prepare_device_operations binds tensor operations at construction;
 device_operations_for keeps metadata-only/custom stores on a lazy fallback.
-Callbacks enqueue on the current native stream; the task backend still owns
-completion, scheduling and failure cleanup. No callback synchronizes a device.
+Ordinary callbacks enqueue on the current native stream; the task backend owns
+completion, scheduling and failure cleanup. Explicit external-event completion
+waits on the host only at setup or retirement boundaries, never a whole device.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
+import threading
 from types import MappingProxyType
 from typing import Any, Callable
 
 from .rng import prepare_rng
+
+
+_preparation_lock = threading.Lock()
+_quarantined_preparations: list[tuple[tuple[Any, ...], Any, tuple[Any, ...]]] = []
+
+
+def _retain_external(target: Any, key: tuple[Any, ...], resources: tuple[Any, ...]) -> None:
+    if type(resources) is not tuple:
+        raise TypeError("External completion resources must be a tuple")
+    # Failed constructor cleanup must keep its source/store/backend alive even
+    # after the caller abandons the partly constructed owner.
+    with _preparation_lock:
+        for index, (saved_key, saved_target, retained) in enumerate(_quarantined_preparations):
+            if saved_key == key:
+                retained += tuple(value for value in resources
+                                  if not any(value is existing for existing in retained))
+                _quarantined_preparations[index] = saved_key, saved_target, retained
+                break
+        else:
+            _quarantined_preparations.append((key, target, resources))
+
+
+def _complete_external(target: Any, key: tuple[Any, ...], resources: tuple[Any, ...]) -> None:
+    if type(resources) is not tuple:
+        raise TypeError("External completion resources must be a tuple")
+    try:
+        target.synchronize()
+    except BaseException:
+        _retain_external(target, key, resources)
+        raise
+    with _preparation_lock:
+        for index, (saved_key, _, _) in enumerate(_quarantined_preparations):
+            if saved_key == key:
+                del _quarantined_preparations[index]
+                break
+
+
+class IncompleteNativeCompletion(RuntimeError):
+    """Native work remains unconfirmed after a failed preparation cleanup.
+
+    Owners must retain semantic readers/leases as well as native allocations.
+    Completing an unrelated caller stream cannot discharge this failure.
+    """
+
+    def retain(self, resources: tuple[Any, ...]) -> None:
+        """Quarantine owners whose storage must not be reused or published."""
+        _retain_external(self, ("incomplete_native", id(self)), resources)
 
 
 @dataclass(frozen=True)
@@ -49,6 +98,10 @@ class TorchDeviceOperations:
     Input-copy callers retain the staged source through task completion. Scalar
     downloads retain both ends themselves. Event callbacks pass native events
     unchanged; ``wait_external_event(event, context)`` uses the task's stream.
+    ``complete_external_event(event=None, resources=())`` confirms completion at
+    an explicit setup/retirement boundary. None drains the current stream; a
+    failed drain retains declared resources until a successful retry. This must
+    not be used as a per-call execution fence.
     Device migration requires rebuilding the owning store/backend and plans.
     """
 
@@ -60,6 +113,7 @@ class TorchDeviceOperations:
     copy_scalar_to_host: Callable[[Any, Any], Any]
     record_external_event: Callable[[], Any] | None
     wait_external_event: Callable[[Any, Any], None] | None
+    complete_external_event: Callable[..., None] | None
     rng: Any
 
 
@@ -110,9 +164,25 @@ def prepare_device_operations(device: Any, *, torch_module: Any = None) -> Torch
     def wait_external_event(event: Any, ctx: Any) -> None:
         torch.cuda.current_stream(device).wait_event(event)
 
+    def complete_external_event(event: Any = None, *, resources: tuple[Any, ...] = ()) -> None:
+        if event is None:
+            try:
+                target = torch.cuda.current_stream(device)
+                key = ("stream", device.type, device.index, target.cuda_stream)
+            except BaseException:
+                # The original stream is unknown. A later current stream
+                # cannot establish its completion, so never clear this entry
+                # implicitly after an unrelated successful synchronization.
+                _retain_external(None, ("unidentified_stream", object()), resources)
+                raise
+        else:
+            target, key = event, ("event", id(event))
+        _complete_external(target, key, resources)
+
     return TorchDeviceOperations(device, pin_host_memory, stage_cuda if pin_host_memory else _identity,
         copy_input, copy_to_host, copy_scalar_to_host, record_external_event if is_cuda else None,
-        wait_external_event if is_cuda else None, prepare_rng(device, torch_module=torch))
+        wait_external_event if is_cuda else None, complete_external_event if is_cuda else None,
+        prepare_rng(device, torch_module=torch))
 
 
 class _DeferredDeviceOperations:
@@ -131,6 +201,7 @@ class _DeferredDeviceOperations:
         if device.type != "cuda":
             self.record_external_event = None
             self.wait_external_event = None
+            self.complete_external_event = None
 
     def stage_input(self, value: Any) -> Any:
         import torch
@@ -170,6 +241,20 @@ class _DeferredDeviceOperations:
 
     def wait_external_event(self, event: Any, ctx: Any) -> None:
         ctx.backend.torch.cuda.current_stream(self.device).wait_event(event)
+
+    def complete_external_event(self, event: Any = None, *, resources: tuple[Any, ...] = ()) -> None:
+        if event is None:
+            import torch
+
+            try:
+                target = torch.cuda.current_stream(self.device)
+                key = ("stream", target.device.type, target.device.index, target.cuda_stream)
+            except BaseException:
+                _retain_external(None, ("unidentified_stream", object()), resources)
+                raise
+        else:
+            target, key = event, ("event", id(event))
+        _complete_external(target, key, resources)
 
 
 def device_operations_for(owner: Any) -> TorchDeviceOperations | _DeferredDeviceOperations:

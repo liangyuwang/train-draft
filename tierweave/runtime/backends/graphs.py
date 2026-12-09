@@ -1,7 +1,7 @@
 """Prepared CUDA replay of an explicitly admitted, atomic calculation.
 
 The caller supplies read-only tensor operands and owns mathematical admission,
-state policy and specialization selection. Preparation uses private scratch;
+state policy and specialization selection. Preparation normally uses private scratch;
 replay returns owned values, not an autograd graph or borrowed static outputs.
 This is not an Executor, a task merger, or a detector of Python side effects.
 """
@@ -51,16 +51,38 @@ def _spec(tensor: Any, torch: Any) -> tuple[Any, ...]:
             tensor.requires_grad)
 
 
-def _inputs(args: tuple[Any, ...], torch: Any) -> tuple[tuple[Any, ...], ...]:
+def _binding(tensor: Any) -> tuple[int, int, int, int]:
+    storage = tensor.untyped_storage()
+    return storage._cdata, storage.nbytes(), tensor.storage_offset(), tensor.data_ptr()
+
+
+def _inputs(args: tuple[Any, ...], torch: Any, borrowed: frozenset[int] = frozenset()) -> tuple[tuple[Any, ...], ...]:
     if type(args) is not tuple or not args:
         raise TypeError("CUDA graph operands must be a nonempty tuple of Tensors")
     specs = tuple(_spec(value, torch) for value in args)
     if len({item[3] for item in specs}) != 1:
         raise ValueError("A CUDA graph calculation requires one device")
     storage = [value.untyped_storage()._cdata for value in args]
-    if len(set(storage)) != len(storage):
-        raise ValueError("CUDA graph operands must not share storage")
+    if not borrowed:
+        if len(set(storage)) != len(storage):
+            raise ValueError("CUDA graph operands must not share storage")
+    else:
+        seen = {}
+        for index, identity in enumerate(storage):
+            previous = seen.setdefault(identity, [])
+            if any((index not in borrowed or other not in borrowed)
+                   and _overlap(args[index], args[other]) for other in previous):
+                raise ValueError("CUDA graph copied operands must not overlap other operands")
+            previous.append(index)
     return specs
+
+
+def _overlap(left: Any, right: Any) -> bool:
+    # Admission already established dense, non-overlapping views on one device.
+    start, other = left.data_ptr(), right.data_ptr()
+    return (left.numel() > 0 and right.numel() > 0
+            and start < other + right.numel() * right.element_size()
+            and other < start + left.numel() * left.element_size())
 
 
 def _outputs(value: Any, torch: Any, device: Any) -> tuple[tuple[Any, ...], bool]:
@@ -84,7 +106,14 @@ class PreparedCUDAGraph:
     Output alias identity and higher-order differentiation are not this API's
     contract. Forward/backward may be captured together as one atomic call.
 
-    ``nbytes`` reports known input/output storage only. CUDA's private graph pool
+    Explicit borrowed inputs keep stable caller-owned storage and are not copied.
+    Resources are owner-managed mutable storage used by the native calculation;
+    they must not overlap inputs. Call ``wait()`` before externally updating any
+    borrowed input/resource, and serialize those updates with replay. The caller
+    must not release or repurpose their storage before this graph closes.
+
+    ``nbytes`` reports graph-owned input/output storage only. Borrowed storage is
+    accounted by its owner. CUDA's private graph pool
     and opaque library allocations remain additional, unknown reserved memory.
     The caller must bound the number of prepared specializations.
     """
@@ -93,6 +122,14 @@ class PreparedCUDAGraph:
         self._torch, self._specs = torch, specs
         self._device, self._context = specs[0][3], _context(torch)
         self._inputs: tuple[Any, ...] = ()
+        self._preparation_inputs: tuple[Any, ...] = ()
+        self._borrowed: frozenset[int] = frozenset()
+        self._borrowed_indices: tuple[int, ...] = ()
+        self._borrowed_bindings: tuple[Any, ...] = ()
+        self._resources: tuple[Any, ...] = ()
+        self._resource_specs: tuple[Any, ...] = ()
+        self._resource_bindings: tuple[Any, ...] = ()
+        self._call = None
         self._outputs: tuple[Any, ...] = ()
         self._single = False
         self._graph = None
@@ -105,8 +142,12 @@ class PreparedCUDAGraph:
 
     @property
     def nbytes(self) -> int:
+        external = {item.untyped_storage()._cdata for item in
+                    (*(value for index, value in enumerate(self._inputs) if index in self._borrowed),
+                     *self._resources)}
         stores = {item.untyped_storage()._cdata: item.untyped_storage()
-                  for item in (*self._inputs, *self._outputs) if item is not None}
+                  for item in (*self._inputs, *self._outputs)
+                  if item is not None and item.untyped_storage()._cdata not in external}
         return sum(storage.nbytes() for storage in stores.values())
 
     def matches(self, args: tuple[Any, ...]) -> bool:
@@ -115,9 +156,42 @@ class PreparedCUDAGraph:
         if _context(self._torch) != self._context:
             return False
         try:
-            return _inputs(args, self._torch) == self._specs
+            if _inputs(args, self._torch, self._borrowed) != self._specs:
+                return False
+            if self._borrowed and (
+                    tuple(_binding(args[index]) for index in self._borrowed_indices) != self._borrowed_bindings
+                    or tuple(_binding(self._inputs[index]) for index in self._borrowed_indices) != self._borrowed_bindings):
+                return False
+            return not self._resources or (
+                tuple(_spec(value, self._torch) for value in self._resources) == self._resource_specs
+                and tuple(_binding(value) for value in self._resources) == self._resource_bindings)
         except (TypeError, ValueError):
             return False
+
+    def _wait(self, stream: Any) -> None:
+        if self._pending_stream is not None:
+            if self._pending_stream != stream:
+                stream.wait_stream(self._pending_stream)
+        elif self._last_stream is not None and self._last_stream != stream:
+            stream.wait_event(self._last_event)
+        self._pending_stream = stream
+
+    def wait(self) -> None:
+        """Order caller-owned buffer updates after prior use, without host waits.
+
+        The caller serializes this method, external buffer updates and replay.
+        Pending updates remain covered by close even if planning raises or the
+        owner selects ordinary execution instead of this prepared variant.
+        """
+        with self._lock:
+            if self._closed or self._failed:
+                raise RuntimeError("CUDA graph calculation is closed or failed")
+            with self._torch.cuda.device(self._device):
+                try:
+                    self._wait(self._torch.cuda.current_stream(self._device))
+                except BaseException:
+                    self._failed = True
+                    raise
 
     def __call__(self, *args: Any) -> Any:
         with self._lock:
@@ -130,14 +204,15 @@ class PreparedCUDAGraph:
                 stream = torch.cuda.current_stream(self._device)
                 # Waiting on the preceding output copies makes static-buffer
                 # reuse safe even when calls move between actual streams.
-                if self._last_stream is not None and self._last_stream != stream:
-                    stream.wait_event(self._last_event)
-                self._pending_stream = stream
                 try:
+                    self._wait(stream)
                     with torch.no_grad():
-                        for target, source in zip(self._inputs, args):
-                            target.copy_(source)
+                        for index, (target, source) in enumerate(zip(self._inputs, args)):
+                            if index not in self._borrowed:
+                                target.copy_(source)
                             source.record_stream(stream)
+                        for resource in self._resources:
+                            resource.record_stream(stream)
                         self._graph.replay()
                         result = tuple(None if item is None else item.detach().clone()
                                        for item in self._outputs)
@@ -174,7 +249,11 @@ class PreparedCUDAGraph:
                 raise
             self._graph = self._stream = self._last_event = None
             self._last_stream = self._pending_stream = None
-            self._inputs = self._outputs = ()
+            self._inputs = self._outputs = self._resources = ()
+            self._preparation_inputs = ()
+            self._call = None
+            self._borrowed = frozenset()
+            self._borrowed_indices = self._borrowed_bindings = self._resource_specs = self._resource_bindings = ()
             self._closed = True
             with _quarantine_lock:
                 for index, value in enumerate(_quarantined_graphs):
@@ -184,16 +263,25 @@ class PreparedCUDAGraph:
 
 
 def prepare_cuda_graph(call: Callable[..., Any], sample_args: tuple[Any, ...], *,
-                       warmup: int = 3) -> PreparedCUDAGraph:
+                       warmup: int = 3, borrowed_inputs: tuple[int, ...] = (),
+                       resources: tuple[Any, ...] = ()) -> PreparedCUDAGraph:
     """Capture an admitted calculation at an explicit, quiescent boundary.
 
-    ``call`` must perform no external state writes, Python side effects, hidden
-    work or communication. Its inputs are read-only and every dynamic operand
-    is explicit. These are caller promises, not properties inferred by capture.
+    ``call`` must perform no external state writes other than declared mutable
+    ``resources``, Python side effects, hidden work or communication. Inputs are
+    read-only and every dynamic operand is explicit. Borrowed operands and
+    resources retain caller-owned storage; their owner must prepare at a drained
+    boundary, permit warmup/capture writes to those resources, and keep storage
+    valid until close completes. Preparing over live state requires separate
+    owner admission; capture does not provide rollback. The calculation
+    callable is retained when borrowing, so it must own only prepared backend
+    state, never a request or invocation. These are caller promises, not
+    properties inferred by capture.
     Preparation preserves CPU and this device's default RNG states. Additional
     generators and backend states require owner-specific admission.
     """
     import torch
+    from .device import IncompleteNativeCompletion
     from .rng import prepare_rng
 
     if not callable(call):
@@ -202,7 +290,32 @@ def prepare_cuda_graph(call: Callable[..., Any], sample_args: tuple[Any, ...], *
         raise ValueError("CUDA graph warmup must be a positive integer")
     if torch.is_autocast_enabled("cuda") and torch.is_autocast_cache_enabled():
         raise ValueError("CUDA graph preparation requires autocast cache_enabled=False")
-    prepared = PreparedCUDAGraph(torch, _inputs(sample_args, torch))
+    if (type(borrowed_inputs) is not tuple or any(type(index) is not int or index < 0
+            or index >= len(sample_args) for index in borrowed_inputs)
+            or len(set(borrowed_inputs)) != len(borrowed_inputs)):
+        raise ValueError("CUDA graph borrowed_inputs must contain distinct operand indices")
+    borrowed = frozenset(borrowed_inputs)
+    prepared = PreparedCUDAGraph(torch, _inputs(sample_args, torch, borrowed))
+    if type(resources) is not tuple:
+        raise TypeError("CUDA graph resources must be a tuple of mutable Tensors")
+    resource_specs = tuple(_spec(value, torch) for value in resources)
+    if any(spec[3] != prepared._device for spec in resource_specs):
+        raise ValueError("CUDA graph resources and inputs must be on one device")
+    for index, resource in enumerate(resources):
+        if any(_overlap(resource, value) for value in (*sample_args, *resources[:index])):
+            raise ValueError("CUDA graph mutable resources must not overlap operands or each other")
+    prepared._borrowed = borrowed
+    prepared._borrowed_indices = tuple(sorted(borrowed))
+    prepared._borrowed_bindings = tuple(_binding(sample_args[index]) for index in prepared._borrowed_indices)
+    prepared._resources = resources
+    prepared._resource_specs = resource_specs
+    prepared._resource_bindings = tuple(_binding(value) for value in resources)
+    # Native library wrappers can own opaque scratch referenced by capture.
+    # Owners must provide a prepared calculation, never an invocation closure.
+    prepared._call = call if borrowed or resources else None
+    # Private clones can still read their sources when native setup fails.
+    # Caller leases protect semantic reuse; these refs protect allocation life.
+    prepared._preparation_inputs = sample_args
     try:
         with _capture_lock, torch.cuda.device(prepared._device), prepare_rng(prepared._device).fork():
             stream = prepared._stream = torch.cuda.Stream(device=prepared._device)
@@ -211,8 +324,16 @@ def prepare_cuda_graph(call: Callable[..., Any], sample_args: tuple[Any, ...], *
                 # Ordinary tensors permit mutation checks even when the owner
                 # prepares an inference call under inference_mode.
                 with torch.inference_mode(False), torch.no_grad():
-                    prepared._inputs = tuple(value.detach().clone(memory_format=torch.preserve_format)
-                                             .requires_grad_(value.requires_grad) for value in sample_args)
+                    # Disjoint pooled views can share a version counter. Give
+                    # borrowed operands their own storage views so declared
+                    # scratch writes do not appear to mutate read-only inputs.
+                    prepared._inputs = tuple(torch.empty(0, dtype=value.dtype, device=value.device)
+                                             .set_(value.untyped_storage(), value.storage_offset(),
+                                                   value.shape, value.stride()).requires_grad_(value.requires_grad)
+                                             if index in borrowed else
+                                             value.detach().clone(memory_format=torch.preserve_format)
+                                             .requires_grad_(value.requires_grad)
+                                             for index, value in enumerate(sample_args))
                 if tuple(_spec(value, torch) for value in prepared._inputs) != prepared._specs:
                     raise ValueError("CUDA graph scratch cannot preserve the operand layouts")
                 versions = tuple(value._version for value in prepared._inputs)
@@ -232,12 +353,15 @@ def prepare_cuda_graph(call: Callable[..., Any], sample_args: tuple[Any, ...], *
                     raise ValueError("CUDA graph calculation mutated its read-only operands")
                 prepared._last_event = torch.cuda.Event()
                 stream.synchronize()
+        prepared._preparation_inputs = ()
         return prepared
     except BaseException as error:
         try:
             prepared.close()
         except BaseException as drain_error:
-            raise error from drain_error
+            raise IncompleteNativeCompletion(
+                f"CUDA graph preparation failed ({error}); native completion was not confirmed"
+            ) from drain_error
         raise
 
 

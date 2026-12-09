@@ -1,6 +1,6 @@
 # Inference backends
 
-These adapters prepare tensor cache views, cache-specific kernels and transports for
+These backends prepare component bindings, tensor cache views, cache-specific kernels and transports for
 [inference](../README.md). Request admission, page assignments and valid lengths
 remain in the cache owner; model computation consumes the small
 [shared state protocol](../../core/model_state.py). Device selection, memory
@@ -9,6 +9,7 @@ pools and completion reuse [runtime backends](../../runtime/backends/README.md).
 | Source | Responsibility |
 | --- | --- |
 | [torch.py](torch.py) | Runtime-backed KV storage, per-call tensor geometry, mutation guards and paged computation views |
+| [computation.py](computation.py) | `PreparedComputation`: selected component instances, weight-version binding and bounded native graph preparation/replay/retirement |
 | [flashinfer.py](flashinfer.py) | Prepared optional FlashInfer workspace, wrappers and paged attention execution |
 | [distributed.py](distributed.py) | Borrowed Gloo/NCCL control binding, bounded leader command broadcast, all-rank call agreement and native TP/EP completion adaptation |
 | [pipeline.py](pipeline.py) | `PipelineTransport`: prepared stage-boundary payloads, shared P2P/broadcast operations and tracked runtime completion |
@@ -16,8 +17,8 @@ pools and completion reuse [runtime backends](../../runtime/backends/README.md).
 | [__init__.py](__init__.py) | Inert package entry |
 
 Backend constructors own resource options, defaults and validation. The
-[GPT adapter](../adapters/gpt.py) forwards its copied `backend_options` mapping
-directly to the selected constructor; attention components carry no workspace
+[GPT adapter](../adapters/gpt.py) resolves automatic selection and forwards its
+copied concrete `backend_options` mapping to the selected constructor; attention components carry no workspace
 budget. FlashInfer's `workspace_bytes` defaults to 32 MiB for each of its prefill
 and decode workspaces, shared by compatible layers in one prepared adapter.
 FlashInfer's allocation-free `describe_memory` uses the same workspace default
@@ -25,18 +26,48 @@ and metadata geometry functions as its allocator. It reports native-private
 scratch separately as unknown. The distributed control storage size likewise
 uses one shared sizing function. These helpers do not load native kernels or
 probe free device memory; inference adapters and engine preparation consume them.
+Memory declaration keys prefixed with `host.` identify persistent CPU storage.
+Adapters preserve that leading prefix when nesting backend names, so cache
+`host.metadata` becomes `host.cache.<index>.metadata` in the resource report.
+FlashInfer's separate `supports_auto` helper checks native eligibility during
+execution resolution only. Its optional-library/device probes do not run from
+`describe_memory`, model construction or a repeated invocation.
 
 Reusable Linear and fused MoE computation lives in
 [modeling/backends](../../modeling/backends/README.md). Those implementations
 consume tensors and an explicit device, without interpreting requests or cache
-pages. The GPT adapter owns their instances, weight-version binding, byte
-accounting and completion-safe release. See the
+pages. The GPT adapter discovers and admits component requests and weight maps;
+`PreparedComputation` constructs their native instances, binds the weight version,
+accounts bytes and retires them after completion. The adapter owns that prepared
+resource through its existing `prepare_compute` contract. See the
 [computation lifecycle](../../../docs/inference_design.md#internal-low-precision-computation).
+
+Native graph preparation belongs to `computation.py`, which delegates capture,
+replay and actual stream retirement to runtime. It borrows admitted weight slots
+and uses modeling's existing call-scoped kernel binder without discovering model
+structure or changing its math. No native graph allocation occurs in the GPT
+adapter; its graph options remain admission and bounded-shape declarations.
 
 Paged Attention remains here because `FlashInferBackend` interprets the current
 cache's page tables, lengths and execution phase, prepares their native plans
 and manages bounded metadata/workspace. Its model-facing component still owns
 QKV/output projections and consumes explicit computation state.
+
+`decode_graph_batch_sizes` selects exact bounded FlashInfer decode shapes. GPT
+adapters resolve omitted/`None` options to a bounded automatic selection when
+eligible; explicit `()` disables it. The lower-level backend constructor takes
+concrete shapes and retains its empty default. `prepare_cache(num_pages, page_size,
+tensors)` receives stable physical KV pairs keyed by cache identity. Graphs
+read stable metadata and append current K/V to explicitly mutable pages before
+Attention, never retaining a request reservation. Planning remains outside
+replay; compatible layers reuse the current plan. Exact cross-call plan reuse
+checks phase, wrapper, query length, sequence lengths and ordered pages. Host
+staging is bounded and cannot be refilled until its prior upload completes.
+Graph-to-eager transitions and batch changes preserve prior-use dependencies.
+Backends implement idempotent `close()`: the cache closes borrowing graphs before
+returning pages to runtime storage, and adapter shutdown retires remaining owners.
+See [native graphs](../../../docs/native_graphs.md) for setup, memory and latency
+acceptance, including failures before the first graph has been captured.
 
 `DistributedInferenceBackend` borrows the model's native group and binds the
 shared communication registry once. It checks the fixed WORLD generation and

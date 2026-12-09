@@ -43,6 +43,7 @@ class PreparedKVBatch:
     phase: str
     history_slots: Any
     valid: Any
+    pages: tuple[tuple[int, ...], ...]
     prepared: dict = field(default_factory=dict)
     _versions: tuple[int, ...] = field(init=False, repr=False)
 
@@ -78,7 +79,7 @@ def prepare_kv_batch(pages: tuple[tuple[int, ...], ...], lengths: tuple[int, ...
         selected = table_tensor[:, index // page_size].long()
         history_slots = torch.where(valid, selected * page_size + index % page_size, 0)
     return PreparedKVBatch(table_tensor, lengths, query_length, positions_tensor, slot_tensor,
-                           phase, history_slots, valid)
+                           phase, history_slots, valid, pages)
 
 
 class PagedAttentionState:
@@ -154,6 +155,10 @@ class PagedAttentionState:
                        [batch.history_slots.reshape(-1)].view(shape).masked_fill(~batch.valid[..., None, None], 0)
                        for tensor in (self.key, self.value))
         return (*values, batch.valid)
+
+    @property
+    def supports_attention(self) -> bool:
+        return self.spec.key in self._reservation._cache.backends
 
     def attention(self, query: Any, key: Any, value: Any) -> Any:
         self.validate()
