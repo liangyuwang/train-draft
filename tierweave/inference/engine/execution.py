@@ -21,6 +21,11 @@ from ..weights import load_weights
 from .graph import build_execution_graph
 from .resources import plan_inference
 
+# Completion polling backs off to this interval while a call waits on its
+# device work. Each decode step waits once, so the executor default (0.5 ms)
+# can add up to that much latency per generated token.
+_POLL_SECONDS = 2e-5
+
 
 _FULL_LOGITS = object()
 
@@ -117,7 +122,7 @@ class InferenceEngine:
             error, descriptor = None, ()
             try:
                 self.backend = TorchBackend(self.device, fused_implementations=implementations)
-                self.executor = Executor(self.backend, trace=False)
+                self.executor = Executor(self.backend, trace=False, poll_seconds=_POLL_SECONDS)
                 if self.parallel is not None and self.parallel.pipeline is not None:
                     from ..backends.pipeline import PipelineTransport
 
