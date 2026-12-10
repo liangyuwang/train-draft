@@ -868,6 +868,61 @@ policy and model-version checks; runtime provides generic transfer completion.
 Logical cache identities continue to support cross-layer sharing. Neither CPU
 KV offload nor SSD offload is implemented by this design agreement.
 
+## Multi-agent inference, large batches and rollout
+
+Today, a retained session reuses its own history across turns. Independent
+sessions that start from the same prompt each run prefill and allocate KV for
+that prompt. Concurrent requests can already share a batch, and each retained
+session stays on its original replica. The following design applies to future
+prefix sharing, scheduling and KV offload.
+
+- **Multi-agent branches.** When a coordinator gives several agents the same
+  document and different instructions, prefill the common token prefix once on
+  the serving replica. Fork the committed history at the divergence point.
+  Branches can reference the same read-only pages when tokens, positions, mask,
+  cache schema/layout and complete model version agree. Copy a shared partial
+  tail page before the first divergent append. Each branch owns its suffix,
+  committed length and any sampled token still waiting to enter KV. Releasing
+  one branch must let its siblings continue.
+- **Large batches.** Budget the tokens computed in this call and the physical
+  pages retained across calls separately. Count each shared page once and
+  reserve space for private tails and new pages on each active branch.
+  For example, eight branches with 4,096 shared tokens and 256 private tokens
+  each occupy 2,176 pages independently at 16 tokens per page. Sharing the
+  aligned prefix would require 256 shared pages and 128 private pages, or 384
+  total. This frees slots in the fixed pool for other requests. For unrelated
+  prompts, admit batches that fit, chunk long prefills and give ready decodes
+  execution time as shorter requests finish. See the
+  [current admission policy](#in-process-concurrent-serving).
+- **Rollout.** Multiple samples from a prompt can reuse its prefill while each
+  trajectory advances its own sampling state, tool inputs and stopping point.
+  A rollout coordinator owns trajectory IDs, policy versions and any training
+  masks or rewards. Pin each trajectory to its published policy version,
+  including across tool waits. New rollouts under updated weights need KV
+  computed for that version. Current serving returns token IDs and the model
+  version. If training needs token log probabilities, the rollout must also
+  obtain them under the policy and sampling rule that produced each token.
+
+For a session waiting on a tool, compare the cost of keeping its KV on the
+device with offloading and reloading its cold pages or recomputing from the exact
+token history under the same model version. Recomputation requires the caller
+to retain that history. Keep pages used by active siblings resident. When
+offloading, recycle a device page after its copy and outstanding accesses
+complete. Before resuming a branch, finish the read and verify the restored
+state's version and layout. Budget host staging and transfers as well as device
+pages. The [offload roadmap](ssd_offload.md#implementation-priorities) starts
+with CPU memory and reserves SSD for colder sessions.
+
+Evaluate these alternatives against independent prefill on the same prompts,
+model version and sampling settings. Vary prefix length, branch count, output
+length and tool wait time. Check branch outputs against independent execution,
+including cancellation of a sibling and resumption across a partial page.
+Record repeated prefill tokens, peak physical KV pages and transferred bytes.
+For interactive agents measure p95 time from tool return to the next token.
+For mixed batches measure time to first token and p95 inter-token latency
+alongside throughput. For rollout measure generated tokens per second and time
+until the last sample in a group finishes.
+
 ## Current limits and future coordination
 
 The fixed engine version, fixed-capacity KV allocation, one prepared adapter per

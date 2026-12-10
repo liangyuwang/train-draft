@@ -65,6 +65,5 @@ Capability declarations describe supported contracts; validation records describ
 observed evidence for a specific environment. Keep the distinction when selecting
 an optional backend or interpreting a performance result.
 
-The [inference guide](inference_design.md#retained-sessions-for-agent-turns) describes
-implemented multi-turn sessions and the boundaries with future prefix sharing
-and distributed work.
+The inference guide covers [retained sessions](inference_design.md#retained-sessions-for-agent-turns)
+and the proposed [prefix sharing, batching and KV offload for multi-agent inference and rollout](inference_design.md#multi-agent-inference-large-batches-and-rollout).
