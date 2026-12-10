@@ -75,7 +75,7 @@ def _expect_rejected(call):
 def _equivalence(group, process_group, device):
     import torch
     import torch.distributed as dist
-    from tierweave.inference import InferenceEngine, InferenceServing
+    from tierweave.inference import GenerationRows, InferenceEngine, InferenceServing
     from tierweave.inference.adapters.gpt import gpt_adapter
 
     for official, gated in ((False, False), (True, False), (False, True)):
@@ -125,6 +125,17 @@ def _equivalence(group, process_group, device):
                                                  side_effect=AssertionError("Warm object collective")))
                 append(("agent", "other"), [[15], [16]], decode=True)
 
+            if not official and not gated:
+                outputs = engine.generation_step(("agent", "other"), torch.tensor([[5], [2]]),
+                    phase="decode", rows=GenerationRows((1,), (0,)))
+                if engine.parallel.rank == 0:
+                    ids, scores = outputs
+                    assert ids.tolist() == [_reference(reference, history["other"] + [2], 1).argmax().item()]
+                    torch.testing.assert_close(scores, _reference(reference, history["agent"] + [5], 1)[:, -1],
+                                               rtol=3e-5, atol=3e-6)
+                else:
+                    assert outputs == (None, None)
+
             engine.release("other")
             engine.create("recycled")
             history["recycled"] = []
@@ -139,7 +150,7 @@ def _equivalence(group, process_group, device):
 
 def _admission(group, process_group, rank):
     import torch
-    from tierweave.inference import InferenceEngine
+    from tierweave.inference import GenerationRows, InferenceEngine
     from tierweave.inference.adapters.gpt import gpt_adapter
 
     reference, model, values = _models(group, process_group)
@@ -178,6 +189,9 @@ def _admission(group, process_group, rank):
             assert all(entry.active_leases == 0 for entry in engine.weights.entries.values())
 
         _expect_rejected(lambda: engine.decode(("one",), torch.tensor([[4 + rank]])))
+        unchanged()
+        _expect_rejected(lambda: engine.generation_step(("one",), torch.tensor([[4]]),
+                         phase="decode", rows=GenerationRows((0,)) if rank == 0 else GenerationRows()))
         unchanged()
         operation = engine.prefill if rank == 0 else engine.decode
         _expect_rejected(lambda: operation(("one",), torch.tensor([[4]])))

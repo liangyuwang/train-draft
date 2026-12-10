@@ -3,11 +3,10 @@
 Run from the repository root in an existing NVIDIA GPU / FlashInfer environment:
     python scripts/benchmark_decode_graph.py --batch-sizes 1 4 --histories 128 512
 
-Both modes reuse identical random weights and CPU token traces. Timing covers
-InferenceEngine.decode through completed CPU logits, including host dispatch,
-page metadata/planning and transfers. Model construction, graph preparation,
-replay verification, prefill, warmup, validation and shutdown are outside the
-measured samples. Both modes use the same FlashInfer Attention implementation.
+Both modes reuse identical weights and prompts. The fixed-input decode trace
+measures completed CPU logits. A separate greedy serving trace measures time
+to first token and per-request inter-token latency at streaming publication.
+Both modes use the same FlashInfer Attention implementation.
 """
 from __future__ import annotations
 
@@ -19,6 +18,7 @@ import json
 import math
 import os
 from pathlib import Path
+from queue import Queue
 import statistics
 import subprocess
 import sys
@@ -50,7 +50,7 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--rtol", type=float, default=0.02)
     parser.add_argument("--atol", type=float, default=0.02)
     parser.add_argument("--min-speedup", type=float, default=1.0,
-                        help="Minimum median decode latency ratio (eager / whole-model graph) in each case")
+                        help="Minimum eager/graph median speedup for CPU logits and serving inter-token latency")
     args = parser.parse_args(argv)
     for name in ("steps", "warmup", "repeats", "prefill_chunk_size", "page_size", "workspace_mib",
                  "layers", "hidden_size", "heads", "vocab_size"):
@@ -71,15 +71,18 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
-def summarize(samples: list[float], batch_size: int) -> dict[str, Any]:
-    """A decode step emits one token per request; do not divide latency by batch."""
+def latency_summary(samples: list[float]) -> dict[str, Any]:
     if not samples or any(not math.isfinite(value) or value <= 0 for value in samples):
         raise ValueError("Latency samples must be finite and positive")
     ordered = sorted(samples)
     return {"median_ms": 1000 * statistics.median(ordered),
             "p95_ms": 1000 * ordered[math.ceil(0.95 * len(ordered)) - 1],
-            "tokens_per_second": len(samples) * batch_size / sum(samples),
             "samples_ms": [1000 * value for value in samples]}
+
+
+def summarize(samples: list[float], batch_size: int) -> dict[str, Any]:
+    """A decode step emits one token per request; do not divide latency by batch."""
+    return {**latency_summary(samples), "tokens_per_second": len(samples) * batch_size / sum(samples)}
 
 
 def verify_replay(engine: Any, prompts: Any, token: Any, *, prefill_chunk_size: int,
@@ -145,6 +148,47 @@ def run_trace(engine: Any, prompts: Any, continuation: Any, *, warmup: int,
             "samples_seconds": samples}, outputs
 
 
+def run_greedy_serving(engine: Any, prompts: Any, *, steps: int, warmup: int,
+                       prefill_chunk_size: int, clock=perf_counter) -> tuple[dict[str, Any], list[tuple[int, ...]]]:
+    """Time a burst at the producer's streaming queues, independently of consumer scheduling."""
+    from tierweave.inference import InferenceServing, SamplingParams, TokenEvent
+
+    class TimedQueue(Queue):
+        def __init__(self, capacity):
+            super().__init__(maxsize=capacity)
+            self.published = []
+
+        def _put(self, event):
+            super()._put(event)
+            if isinstance(event, TokenEvent):
+                self.published.append(clock())
+
+    rows = prompts.tolist()
+    count = 1 + warmup + steps
+    params = SamplingParams(max_new_tokens=count, seed=0)
+    queues = [TimedQueue(count + 1) for _ in rows]
+    with InferenceServing(engine, max_pending=len(rows), max_batch_size=len(rows),
+                          prefill_chunk_size=prefill_chunk_size, token_budget=engine.max_batch_tokens) as serving:
+        # Release a single burst to the real scheduler. Install the timed
+        # queues before it can publish any token, including the first one.
+        with serving._condition:
+            started = clock()
+            handles = []
+            for index, prompt in enumerate(rows):
+                handle = serving.submit(prompt, params, request_id=f"greedy-{index}")
+                handle._events = queues[index]
+                handles.append(handle)
+        results = [handle.result() for handle in handles]
+    ttft, inter_token = [], []
+    for result, queue in zip(results, queues):
+        times = queue.published
+        if result.finish_reason != "length" or len(times) != count or len(result.token_ids) != count:
+            raise AssertionError("Greedy serving trace must publish every requested token")
+        ttft.append(times[0] - started)
+        inter_token.extend(times[index] - times[index - 1] for index in range(warmup + 1, count))
+    return {"ttft_seconds": ttft, "inter_token_seconds": inter_token}, [result.token_ids for result in results]
+
+
 def benchmark(args: argparse.Namespace) -> dict[str, Any]:
     import torch
     from tierweave.inference.adapters.gpt import gpt_adapter
@@ -191,7 +235,9 @@ def benchmark(args: argparse.Namespace) -> dict[str, Any]:
               "seed": args.seed, "repeats": args.repeats, "warmup": args.warmup, "steps": args.steps,
               "rtol": args.rtol, "atol": args.atol, "page_size": args.page_size,
               "workspace_mib": args.workspace_mib, "prefill_chunk_size": args.prefill_chunk_size,
-              "measurement": "wall-clock engine.decode through CPU logits; no sampling or HTTP",
+              "measurement": "wall-clock engine.decode through CPU logits",
+              "serving_measurement": "in-process greedy burst submission to first published token, then "
+                                     "per-request publication intervals after warmup",
               "cases": []}
     for batch in args.batch_sizes:
         for history in args.histories:
@@ -202,8 +248,9 @@ def benchmark(args: argparse.Namespace) -> dict[str, Any]:
             trials = {"eager": [], "graph": []}
             max_error = 0.0
             argmax_differences = 0
+            greedy_sequence_mismatches = 0
             for repeat in range(args.repeats):
-                outputs = {}
+                outputs, greedy_ids = {}, {}
                 # Alternate order to reduce systematic cache/thermal order bias.
                 for mode in (("eager", "graph") if repeat % 2 == 0 else ("graph", "eager")):
                     torch.cuda.synchronize(device)
@@ -221,28 +268,43 @@ def benchmark(args: argparse.Namespace) -> dict[str, Any]:
                         probe_replays = verify_replay(engine, prompts, continuation[:, :1],
                             prefill_chunk_size=args.prefill_chunk_size, enabled=mode == "graph")
                         probe_seconds = perf_counter() - started
+                        generation, greedy_ids[mode] = run_greedy_serving(engine, prompts, steps=args.steps,
+                            warmup=args.warmup, prefill_chunk_size=args.prefill_chunk_size)
                         torch.cuda.reset_peak_memory_stats(device)
                         metrics, outputs[mode] = run_trace(engine, prompts, continuation, warmup=args.warmup,
                                                           prefill_chunk_size=args.prefill_chunk_size)
-                        metrics.update(setup_seconds=setup_seconds, probe_seconds=probe_seconds,
+                        metrics.update(generation=generation, setup_seconds=setup_seconds, probe_seconds=probe_seconds,
                                        probe_replays=probe_replays,
                                        peak_allocated_bytes=torch.cuda.max_memory_allocated(device))
                         trials[mode].append(metrics)
+                greedy_sequence_mismatches += sum(eager != graph for eager, graph in
+                                                  zip(greedy_ids["eager"], greedy_ids["graph"], strict=True))
                 for eager, graph in zip(outputs["eager"], outputs["graph"]):
                     if eager.device.type != "cpu" or graph.device.type != "cpu":
                         raise AssertionError("Benchmark requires completed CPU logits from the engine")
                     torch.testing.assert_close(graph, eager, rtol=args.rtol, atol=args.atol)
                     max_error = max(max_error, (graph.float() - eager.float()).abs().max().item())
                     argmax_differences += int((eager.argmax(-1) != graph.argmax(-1)).sum().item())
-            summary = {mode: summarize([value for trial in records for value in trial["samples_seconds"]], batch)
-                       for mode, records in trials.items()}
+            summary, serving_latency = {}, {}
+            for mode, records in trials.items():
+                summary[mode] = summarize([value for trial in records for value in trial["samples_seconds"]], batch)
+                serving_latency[mode] = {}
+                for name in ("ttft", "inter_token"):
+                    samples = [value for trial in records for value in trial["generation"][name + "_seconds"]]
+                    serving_latency[mode][name] = latency_summary(samples)
             speedup = summary["eager"]["median_ms"] / summary["graph"]["median_ms"]
+            inter_token_speedup = (serving_latency["eager"]["inter_token"]["median_ms"] /
+                                   serving_latency["graph"]["inter_token"]["median_ms"])
             result["cases"].append({"batch_size": batch, "prompt_tokens": history,
                 "measured_context_start": history + args.warmup,
                 "median_speedup": speedup, "max_abs_logit_error": max_error,
+                "serving_latency": serving_latency, "inter_token_speedup": inter_token_speedup,
+                "greedy_sequence_mismatches": greedy_sequence_mismatches,
                 "argmax_differences": argmax_differences, "latency": summary, "trials": trials})
     result["min_speedup"] = args.min_speedup
-    result["accepted"] = all(case["median_speedup"] >= args.min_speedup for case in result["cases"])
+    result["accepted"] = all(case["greedy_sequence_mismatches"] == 0 and
+                             min(case["median_speedup"], case["inter_token_speedup"]) >= args.min_speedup
+                             for case in result["cases"])
     return result
 
 

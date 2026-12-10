@@ -7,7 +7,7 @@ There is no dependency on training.
 
 | Source | Responsibility |
 | --- | --- |
-| [contracts.py](contracts.py) | Model-independent `InferenceAdapter`, `ModelLimits`, `DistributedExecution` and `PipelineExecution` |
+| [contracts.py](contracts.py) | Model-independent adapter, limits, distributed execution and `GenerationRows` output selection |
 | [adapters](adapters/README.md) | Prepared model admission, parameter injection and GPT adaptation |
 | [backends](backends/README.md) | Prepared component/native graph resources, paged tensor access, cache-specific kernels/workspaces and native distributed control adaptation |
 | [backends/connection.py](backends/connection.py) | `ServingClient` / `serve_connection`: serving endpoints over a caller-established trusted connection |

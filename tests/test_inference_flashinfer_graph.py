@@ -232,6 +232,21 @@ class FlashInferDecodeGraphTests(unittest.TestCase):
                 self.assertEqual(events[index + 1:index + 5], ["append", "run"] * 2,
                                  "Both layers must use the prepared plan inside one replay")
 
+    def test_compact_greedy_output_uses_one_whole_model_replay(self):
+        from tierweave.inference import GenerationRows
+
+        engine, reference = self.engine(batches=(1,))
+        engine.create("sequence")
+        tokens = self.torch.tensor([[2, 8, 4]])
+        engine.generation_step(("sequence",), tokens[:, :2], phase="prefill", rows=GenerationRows())
+        ids, scores = engine.generation_step(("sequence",), tokens[:, -1:], phase="decode",
+                                             rows=GenerationRows((0,)))
+        self.assertEqual(self.graphs[0].calls, 1)
+        with self.torch.no_grad():
+            self.torch.testing.assert_close(ids, reference(tokens)[:, -1].argmax(-1))
+        self.assertIsNone(scores)
+        self.assertEqual(engine.cached_length("sequence"), 3)
+
     def test_unprepared_batch_uses_ordinary_math_without_new_capture(self):
         torch = self.torch
         engine, reference = self.engine(batches=(1,))

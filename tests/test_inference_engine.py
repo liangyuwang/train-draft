@@ -66,6 +66,58 @@ class InferenceEngineTests(unittest.TestCase):
         engine.release("first")
         self.assertEqual(engine.cache.used_pages, 0)
 
+    def test_generation_transfers_only_selected_rows_and_commits_every_append(self):
+        from dataclasses import replace
+        from tierweave.inference import GenerationRows
+
+        engine = self.engine()
+        ids = ("a", "b", "c")
+        for key in ids:
+            engine.create(key)
+        tokens = self.torch.tensor([[1, 2, 3], [3, 4, 6], [2, 5, 7]])
+        expected = self.full(tokens)[:, -1]
+        operations = engine._operations
+        copies = []
+
+        def copy_to_host(value, context):
+            copies.append((tuple(value.shape), value.dtype))
+            return operations.copy_to_host(value, context)
+
+        with patch.object(engine, "_operations", replace(operations, copy_to_host=copy_to_host)):
+            self.assertEqual(engine.generation_step(ids, tokens[:, :2], phase="prefill",
+                                                   rows=GenerationRows()), (None, None))
+            self.assertFalse(copies)
+            greedy, scores = engine.generation_step(ids, tokens[:, 2:], phase="decode",
+                                                    rows=GenerationRows((0, 2), (1,)))
+        self.assertEqual(copies, [((2,), self.torch.int64), ((1, self.config.vocab_size), expected.dtype)])
+        self.torch.testing.assert_close(greedy, expected[[0, 2]].argmax(-1))
+        self.torch.testing.assert_close(scores, expected[1:2], rtol=1e-5, atol=1e-6)
+        self.assertEqual(tuple(engine.cached_length(key) for key in ids), (3, 3, 3))
+
+    def test_generation_rejects_invalid_rows_before_reserving(self):
+        from tierweave.inference import GenerationRows
+
+        engine = self.engine()
+        engine.create("a")
+        for rows in (None, GenerationRows((0,), (0,)), GenerationRows((0, 0)),
+                     GenerationRows(sample=(1,)), GenerationRows((False,))):
+            with self.subTest(rows=rows), self.assertRaises((TypeError, ValueError)):
+                engine.generation_step(("a",), self.torch.tensor([[1]]), phase="decode", rows=rows)
+        self.assertEqual(engine.cache.used_pages, 0)
+        self.assertEqual(engine.cached_length("a"), 0)
+
+    def test_device_greedy_uses_cpu_sampler_precision_ties_and_finite_checks(self):
+        from tierweave.inference.backends.generation import generation_output
+        from tierweave.inference import GenerationRows
+
+        values = self.torch.tensor([[1., 1. + 1e-10], [0., -float("inf")], [float("nan"), 1.],
+                                    [2., 1e100], [3., 4.]], dtype=self.torch.float64)[:, None, :]
+        ids, scores = generation_output(values, GenerationRows((0, 1, 2, 3), (4,)), (5, 1, 2))
+        self.assertEqual(ids.tolist(), [0, -1, -1, -1])
+        self.torch.testing.assert_close(scores, values[4:, -1])
+        with self.assertRaisesRegex(ValueError, "vocabulary"):
+            generation_output(values, GenerationRows(), (5, 1, 3))
+
     def test_ragged_prefix_batch_and_recycled_pages_are_isolated(self):
         engine = self.engine()
         for identity in ("short", "long"):

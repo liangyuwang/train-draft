@@ -2,11 +2,12 @@
 from contextlib import redirect_stderr
 import importlib.util
 import io
+from itertools import count
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from scripts.benchmark_decode_graph import arguments, run_trace, summarize, verify_replay
+from scripts.benchmark_decode_graph import arguments, run_greedy_serving, run_trace, summarize, verify_replay
 
 
 class DecodeBenchmarkConfigTests(unittest.TestCase):
@@ -37,6 +38,30 @@ class DecodeBenchmarkConfigTests(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec("torch"), "Requires existing PyTorch")
 class DecodeBenchmarkTraceTests(unittest.TestCase):
+    def test_greedy_serving_times_publication_for_each_request_in_a_burst(self):
+        import torch
+        from tierweave.inference import InferenceEngine, gpt_adapter
+        from tierweave.modeling.gpt import GPTConfig, build_gpt
+
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(4)
+            model = build_gpt(GPTConfig(vocab_size=16, hidden_size=8, num_heads=2,
+                                       num_layers=1, max_seq_len=12)).eval()
+        prompts = torch.tensor([[1, 2, 3], [4, 5, 6]])
+        with InferenceEngine(gpt_adapter(model), device="cpu", num_pages=8, page_size=2,
+                             max_batch_size=2) as engine:
+            metrics, ids = run_greedy_serving(engine, prompts, steps=2, warmup=1,
+                                              prefill_chunk_size=2, clock=count().__next__)
+            self.assertEqual(engine.cache.used_pages, 0)
+        # A single initial timestamp and one per publication, even when both
+        # requests finish before the result futures are read on this thread.
+        self.assertEqual(metrics, {"ttft_seconds": [1, 2], "inter_token_seconds": [2, 2, 2, 2]})
+        tokens = prompts
+        with torch.no_grad():
+            for _ in range(4):
+                tokens = torch.cat((tokens, model(tokens)[:, -1].argmax(dim=-1, keepdim=True)), dim=1)
+        self.assertEqual(ids, [tuple(row) for row in tokens[:, prompts.shape[1]:].tolist()])
+
     def test_untimed_probe_rejects_fallback_and_restores_native_call(self):
         import torch
 

@@ -50,9 +50,11 @@ agreement. Shutdown drains the adapter's calculations before returning KV pages.
 The [inference guide](../../../docs/inference_design.md) describes caller-owned
 groups, fixed model versions and supported layouts.
 
-TP/EP use one admitted model call per rank. Basic PP executes one local stage per
-rank, transferring hidden states in declared order and broadcasting last-stage
-logits to every member. The engine consumes `PipelineExecution` rather than
+TP/EP use one admitted model call per rank. Basic PP transfers hidden states in
+declared order. Direct `prefill` and `decode` calls broadcast full logits to all
+ranks. For `generation_step`, the final stage sends the requested token IDs
+and last-position scores to the leader. Empty selections still join completion
+and commit each append. The engine consumes `PipelineExecution` rather than
 discovering GPT modules. Each stage's weight lease and append reservation cover
 only its local state; committed lengths still advance together after group-wide
 success. Training's pipeline schedules and optimizer policy are unchanged.

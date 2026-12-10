@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
+from tierweave.inference.contracts import GenerationRows
 
 BACKEND = "tierweave.inference.backends.distributed"
 
@@ -55,10 +56,13 @@ class ServingTransportTests(unittest.TestCase):
         return backend
 
     def exchange(self, leader, follower, operation, ids=(), tokens=None, **kwargs):
+        if tokens is not None:
+            kwargs.setdefault("output_rows", GenerationRows(tuple(range(len(ids))), ()))
         sent = leader.exchange_command(operation, ids, tokens, **kwargs)
         received = follower.exchange_command()
         self.assertEqual(sent[:2], received[:2])
-        self.assertEqual(sent[3], received[3])
+        self.assertEqual(sent[3:], received[3:])
+        self.assertEqual(sent[3], kwargs.get("output_rows"))
         if tokens is None:
             self.assertIsNone(sent[2])
             self.assertIsNone(received[2])
@@ -70,13 +74,14 @@ class ServingTransportTests(unittest.TestCase):
 
     def test_commands_roundtrip_and_scratch_never_escapes(self):
         leader, follower = self.backend(0), self.backend(1)
-        expected_bytes = (self.group.size + 1) * 48 + 7 * 8 + 64 + 2 * 3 * 8
+        expected_bytes = (self.group.size + 1) * 48 + 7 * 8 + 64 + 2 + 2 * 3 * 8
         self.assertEqual(leader.nbytes, expected_bytes)
         storage = leader._commands
         self.exchange(leader, follower, "create", ("会话",))
         tokens = self.torch.tensor([[1, 2, 3], [4, 5, 6]])
         with mock.patch(f"{BACKEND}.bind_communication", side_effect=AssertionError("warm binding")):
-            sent, received = self.exchange(leader, follower, "prefill", ("会话", "other"), tokens)
+            sent, received = self.exchange(leader, follower, "prefill", ("会话", "other"), tokens,
+                                           output_rows=GenerationRows((), (1,)))
             tokens.zero_()
             for result in (sent, received):
                 self.torch.testing.assert_close(result[2], self.torch.tensor([[1, 2, 3], [4, 5, 6]]))
@@ -112,6 +117,9 @@ class ServingTransportTests(unittest.TestCase):
             ("decode", ("x",), self.torch.tensor([[1, 2]]), {}),
             ("prefill", ("x",), self.torch.tensor([[1, 2, 3, 4]]), {}),
             ("prefill", ("x",), self.torch.tensor([[1.0]]), {}),
+            ("prefill", ("x",), self.torch.tensor([[1]]), {}),
+            ("decode", ("x",), self.torch.tensor([[1]]), {"output_rows": GenerationRows((1,), ())}),
+            ("release", ("x",), None, {"output_rows": GenerationRows((), ())}),
             ("stop", ("x",), None, {}),
         )
         for operation, ids, tokens, kwargs in cases:
@@ -156,7 +164,7 @@ class ServingTransportTests(unittest.TestCase):
         leader = self.backend(0, max_query_length=1_000_000)
         follower = self.backend(1, max_query_length=1_000_000)
         self.assertEqual(leader._commands.tensors["tokens"].numel(), 6)
-        self.assertEqual(leader.nbytes, (self.group.size + 1) * 48 + 7 * 8 + 64 + 6 * 8)
+        self.assertEqual(leader.nbytes, (self.group.size + 1) * 48 + 7 * 8 + 64 + 2 + 6 * 8)
         for call in (lambda: leader.exchange_command("prefill", ("a", "b"),
                     self.torch.ones((2, 4), dtype=self.torch.int64)), follower.exchange_command):
             with self.assertRaisesRegex(RuntimeError, "serving.command failed"):

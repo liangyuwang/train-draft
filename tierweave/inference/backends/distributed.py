@@ -19,6 +19,7 @@ from ...core.communication import GroupSpec
 from ...core.graph import Lane, TaskContext
 from ...runtime.fused import FusedImplementation
 from ...runtime.memory import PinnedPool
+from ..contracts import GenerationRows
 
 
 NATIVE_DISTRIBUTED_FORWARD = "tierweave.inference.native_distributed.forward.v1"
@@ -225,7 +226,7 @@ class DistributedInferenceBackend:
                 self.process_group, group_spec=self.group, operations=("broadcast",))
         except BaseException as cause:
             error = cause
-        self.agree("serving.setup", ("commands.v1", limits), error=error)
+        self.agree("serving.setup", ("commands.v2", limits), error=error)
         # Setup is collective. Reuse the small agreement buffer to distribute
         # the scheduling budget and a fresh Store namespace before allocation.
         try:
@@ -248,10 +249,10 @@ class DistributedInferenceBackend:
             if self._commands is None:
                 templates = {
                     "header": torch.empty(_COMMAND_HEADER_SIZE, dtype=torch.int64, device="meta"),
-                    "metadata": torch.empty(metadata_bytes, dtype=torch.uint8, device="meta"),
+                    "metadata": torch.empty(metadata_bytes + max_batch_size, dtype=torch.uint8, device="meta"),
                     "tokens": torch.empty(max_tokens, dtype=torch.int64, device="meta"),
                 }
-                capacity = _COMMAND_HEADER_SIZE * 8 + metadata_bytes + max_tokens * 8
+                capacity = _COMMAND_HEADER_SIZE * 8 + metadata_bytes + max_batch_size + max_tokens * 8
                 with torch.inference_mode(False), torch.no_grad():
                     storage = PinnedPool(capacity, pin=False, device=self.device).allocate(templates)
         except BaseException as cause:
@@ -270,7 +271,8 @@ class DistributedInferenceBackend:
         self._command_count = 0
 
     def exchange_command(self, operation: str | None = None, sequence_ids: Any = (),
-                         tokens: Any = None, *, close_engine: bool = False) -> tuple[Any, ...]:
+                         tokens: Any = None, *, output_rows: GenerationRows | None = None,
+                         close_engine: bool = False) -> tuple[Any, ...]:
         """Broadcast one leader command and return private CPU invocation inputs.
 
         Followers call without arguments. A bad command is rejected collectively
@@ -316,17 +318,28 @@ class DistributedInferenceBackend:
                         raise ValueError("Command tokens must be bounded CPU int64 [batch, query]")
                     source = tokens.clone().contiguous()
                     rows, columns = source.shape
-                elif tokens is not None:
-                    raise ValueError("Only prefill/decode commands carry tokens")
+                elif tokens is not None or output_rows is not None:
+                    raise ValueError("Only prefill/decode commands carry tokens or output rows")
                 encoded = json.dumps(ids, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
                 if len(encoded) > maximum_bytes:
                     raise ValueError("Command identity metadata exceeds its byte capacity")
-                header = (self._ordinal, _COMMANDS.index(operation), len(encoded), rows, columns,
+                identity_bytes = len(encoded)
+                if rows:
+                    if not isinstance(output_rows, GenerationRows):
+                        raise ValueError("Generation commands require output row selections")
+                    output_rows.validate(rows)
+                    modes = bytearray(rows)
+                    for index in output_rows.greedy:
+                        modes[index] = 1
+                    for index in output_rows.sample:
+                        modes[index] = 2
+                    encoded += modes
+                header = (self._ordinal, _COMMANDS.index(operation), identity_bytes, rows, columns,
                           int(close_engine), 0)
             except Exception as cause:
                 error = cause
         elif (operation is not None or type(sequence_ids) is not tuple or len(sequence_ids) != 0
-                or tokens is not None or close_engine is not False):
+                or tokens is not None or output_rows is not None or close_engine is not False):
             error = ValueError("Only the serving leader may submit commands")
 
         buffers = self._commands.tensors
@@ -350,7 +363,9 @@ class DistributedInferenceBackend:
                     if error is None:
                         error = ValueError("The serving leader rejected its command")
                 else:
-                    metadata = buffers["metadata"][:size]
+                    # The row modes share the identity broadcast. Each row
+                    # adds one byte, independent of the JSON identity capacity.
+                    metadata = buffers["metadata"][:size + rows]
                     token_view = buffers["tokens"][:rows * columns]
                     if self.rank == 0:
                         metadata.copy_(torch.tensor(list(encoded), dtype=torch.uint8))
@@ -373,7 +388,13 @@ class DistributedInferenceBackend:
                         or not 0 <= columns <= maximum_query or rows * columns > maximum_tokens
                         or close not in (0, 1)):
                     raise ValueError("Serving command header differs from its prepared bounds")
-                ids = tuple(json.loads(payload.decode("utf-8")))
+                ids = tuple(json.loads(payload[:size].decode("utf-8")))
+                if rows:
+                    modes = payload[size:]
+                    if len(modes) != rows or any(mode > 2 for mode in modes):
+                        raise ValueError("Invalid serving output row selection")
+                    output_rows = GenerationRows(tuple(i for i, mode in enumerate(modes) if mode == 1),
+                                                 tuple(i for i, mode in enumerate(modes) if mode == 2))
         except Exception as cause:
             error = cause
         vote_ordinal = self._ordinal
@@ -394,7 +415,7 @@ class DistributedInferenceBackend:
                     except BaseException as cause:
                         self._transport_error = cause
                         raise
-        return _COMMANDS[opcode], ids, current_tokens, bool(close)
+        return _COMMANDS[opcode], ids, current_tokens, output_rows, bool(close)
 
     def close(self) -> None:
         """Release only owned control tensors, without touching the borrowed group."""

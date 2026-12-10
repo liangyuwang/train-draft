@@ -11,6 +11,7 @@ pools and completion reuse [runtime backends](../../runtime/backends/README.md).
 | [torch.py](torch.py) | Runtime-backed KV storage, per-call tensor geometry, mutation guards and paged computation views |
 | [computation.py](computation.py) | `PreparedComputation`: selected component instances, weight-version binding and bounded native graph preparation/replay/retirement |
 | [decode.py](decode.py) | Whole-model decode variants over stable weights, metadata, workspace and KV pages |
+| [generation.py](generation.py) | Device-side last-position row selection, greedy token IDs and finite-score checks |
 | [flashinfer.py](flashinfer.py) | Prepared optional FlashInfer workspace, wrappers and paged attention execution |
 | [distributed.py](distributed.py) | Borrowed Gloo/NCCL control binding, bounded leader command broadcast, all-rank call agreement and native TP/EP completion adaptation |
 | [pipeline.py](pipeline.py) | `PipelineTransport`: prepared stage-boundary payloads, shared P2P/broadcast operations and tracked runtime completion |
@@ -122,9 +123,11 @@ private default-group helpers.
 The command allocation is keyed by the fixed engine batch/query bounds, the
 leader's scheduler token budget and metadata capacity (64 KiB by default).
 Followers receive the token budget during setup. It retains
-`56 + metadata_bytes + 8 * max_tokens` bytes and is included
+`56 + metadata_bytes + max_batch_size + 8 * max_tokens` bytes and is included
 in backend `nbytes`; a long maximum context does not allocate a batch of maximum
-context token payloads. Only the used portions are broadcast. Returned CPU tokens
+context token payloads. Prefill and decode commands append one byte per row to
+the identity broadcast to identify omitted outputs, greedy IDs or sampling scores.
+Only the used portions are broadcast. Returned CPU tokens
 are private copies, so later broadcasts cannot overwrite invocation inputs.
 This later serving allocation is outside `InferencePlan`'s engine-only budget;
 applications must allow for it separately. The scheduler clamps its token budget

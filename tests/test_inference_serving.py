@@ -7,6 +7,7 @@ from threading import Event, Thread, get_ident
 from types import SimpleNamespace
 import unittest
 
+from tierweave.inference.contracts import GenerationRows
 from tierweave.inference.serving.scheduler import InferenceServing
 from tierweave.inference.serving.generation import SamplingParams
 
@@ -25,6 +26,7 @@ class _Engine:
         self.started = Event()
         self.histories = {}
         self.calls, self.created, self.released = [], [], []
+        self.output_rows = []
         self.thread_id = None
         self.in_flight = False
         self.closed = False
@@ -82,12 +84,13 @@ class _Engine:
         finally:
             self.in_flight = False
 
-    def prefill(self, identifiers, tokens):
-        return self._execute(identifiers, tokens, "prefill")
-
-    def decode(self, identifiers, tokens):
-        assert tokens.shape[1] == 1
-        return self._execute(identifiers, tokens, "decode")
+    def generation_step(self, identifiers, tokens, *, phase, rows):
+        assert phase == "prefill" or phase == "decode" and tokens.shape[1] == 1
+        scores = self._execute(identifiers, tokens, phase)[:, -1]
+        self.output_rows.append(rows)
+        ids = scores[list(rows.greedy)].argmax(dim=-1) if rows.greedy else None
+        logits = scores[list(rows.sample)] if rows.sample else None
+        return ids, logits
 
     def close(self):
         self._owner()
@@ -260,6 +263,50 @@ class InferenceServingTests(unittest.TestCase):
             self.assertEqual(target.result(5).token_ids, expected)
             first.result(5)
             peer.result(5)
+
+    def test_batch_requests_only_finishing_rows_with_their_sampling_mode(self):
+        gate = Event()
+        engine = _Engine(gate=gate)
+        greedy = SamplingParams(max_new_tokens=1)
+        stochastic = SamplingParams(temperature=1, seed=17, max_new_tokens=1)
+        with InferenceServing(engine, prefill_chunk_size=2) as service:
+            prime = service.submit([1], greedy)
+            self.assertTrue(engine.started.wait(5))
+            try:
+                long = service.submit([1, 2, 3, 4, 5], greedy)
+                short = service.submit([3, 4], greedy)
+                random = service.submit([3, 4], stochastic)
+            finally:
+                gate.set()
+            self.assertEqual(prime.result(5).token_ids, (2,))
+            self.assertEqual(long.result(5).token_ids, (6,))
+            self.assertEqual(short.result(5).token_ids, (5,))
+            self.assertEqual(len(random.result(5).token_ids), 1)
+        self.assertIn(GenerationRows((1,), (2,)), engine.output_rows)
+        self.assertIn(GenerationRows((), ()), engine.output_rows)
+
+    def test_nonfinite_greedy_row_is_reported_only_if_request_still_needs_a_token(self):
+        class NonfiniteEngine(_Engine):
+            def generation_step(self, identifiers, tokens, *, phase, rows):
+                ids, logits = super().generation_step(identifiers, tokens, phase=phase, rows=rows)
+                if rows.greedy and int(tokens[0, -1]) == 7:
+                    ids[0] = -1
+                return ids, logits
+
+        gate = Event()
+        engine = NonfiniteEngine(gate=gate)
+        with InferenceServing(engine) as service:
+            abandoned = service.submit([7], SamplingParams(max_new_tokens=1))
+            self.assertTrue(engine.started.wait(5))
+            try:
+                self.assertTrue(abandoned.cancel())
+            finally:
+                gate.set()
+            with self.assertRaises(CancelledError):
+                abandoned.result(5)
+            self.assertEqual(service.generate([2], SamplingParams(max_new_tokens=1), timeout=5).token_ids, (3,))
+            with self.assertRaisesRegex(ValueError, "finite model logits"):
+                service.generate([7], SamplingParams(max_new_tokens=1), timeout=5)
 
     def test_old_handle_cannot_cancel_reused_request_id(self):
         engine = _Engine()

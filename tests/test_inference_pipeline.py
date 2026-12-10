@@ -1,5 +1,6 @@
 """Real forward-only PP cached execution and serving on local Gloo ranks."""
 from contextlib import nullcontext
+from dataclasses import replace
 from datetime import timedelta
 from functools import partial
 import importlib.util
@@ -69,6 +70,7 @@ def _expect_rejection(action, contains):
 
 def _execution(rank, size):
     import torch
+    from tierweave.inference.contracts import GenerationRows
 
     reference, engine = _engine(rank, size)
     history = {"agent": [], "other": []}
@@ -92,6 +94,51 @@ def _execution(rank, size):
         append(("other",), [[4]])
         append(("agent", "other"), [[5, 6], [7, 8]])
         append(("agent", "other"), [[9], [10]], decode=True)
+        # The same prepared PP schedule also serves token generation. Only
+        # the last stage produces results, and only the scheduling rank reads them.
+        for phase, tokens, rows in (
+            ("prefill", [[10, 8], [7, 4]], GenerationRows((), ())),
+            ("prefill", [[2, 3], [4, 8]], GenerationRows((1,), (0,))),
+            ("decode", [[11], [6]], GenerationRows((0, 1), ())),
+        ):
+            downloaded = []
+            operations = engine._operations
+            def copy_to_host(value, context, **kwargs):
+                downloaded.append(tuple(value.shape))
+                return operations.copy_to_host(value, context, **kwargs)
+
+            with patch.object(engine, "_operations", replace(operations, copy_to_host=copy_to_host)), \
+                    patch.object(engine._pipeline, "broadcast", side_effect=AssertionError("full broadcast")), \
+                    patch.object(engine._pipeline, "send", wraps=engine._pipeline.send) as sends, \
+                    patch.object(engine._pipeline, "receive", wraps=engine._pipeline.receive) as receives:
+                ids, scores = engine.generation_step(tuple(history), torch.tensor(tokens), phase=phase, rows=rows)
+            shapes = []
+            if rows.greedy:
+                shapes.append((len(rows.greedy),))
+            if rows.sample:
+                shapes.append((len(rows.sample), engine.limits.vocab_size))
+            assert downloaded == (shapes if rank == 0 else [])
+            if rank == size - 1:
+                assert [(tuple(call.args[1].shape), call.args[2]) for call in sends.call_args_list] == [
+                    (shape, 0) for shape in shapes]
+            if rank == 0:
+                assert [(tuple(call.args[1].shape), call.args[2]) for call in receives.call_args_list] == [
+                    (shape, size - 1) for shape in shapes]
+            last = []
+            with torch.inference_mode():
+                for (identity, previous), row in zip(history.items(), tokens):
+                    previous.extend(row)
+                    last.append(reference(torch.tensor([previous]))[0, -1])
+                    assert engine.cached_length(identity) == len(previous)
+            if rank == 0 and rows.greedy:
+                torch.testing.assert_close(ids, torch.stack([last[index].argmax() for index in rows.greedy]))
+            else:
+                assert ids is None
+            if rank == 0 and rows.sample:
+                torch.testing.assert_close(scores, torch.stack([last[index] for index in rows.sample]),
+                                           atol=3e-6, rtol=3e-5)
+            else:
+                assert scores is None
         pages = engine.cache.used_pages
         reservation_failure = (patch.object(engine.cache, "reserve", side_effect=MemoryError("full"))
                                if rank == size - 1 else nullcontext())
@@ -132,6 +179,27 @@ def _execution(rank, size):
     engine.release("failure")
     engine.close()
     assert engine.cache.closed and engine._closed
+
+    # The receiver may fail on the second result. Both compact sends must
+    # still be unposted, and every stage must roll back its KV append.
+    _, engine = _engine(rank, size)
+    with engine:
+        for identity in history:
+            engine.create(identity)
+        prepare = engine._pipeline.prepare
+        def fail_scores(context, tensor, shape, dtype):
+            if rank == 0 and shape == (1, engine.limits.vocab_size):
+                raise MemoryError("compact score receive allocation")
+            return prepare(context, tensor, shape, dtype)
+        with patch.object(engine._pipeline, "prepare", side_effect=fail_scores), \
+                patch.object(engine._pipeline, "send", wraps=engine._pipeline.send) as sends:
+            _expect_rejection(lambda: engine.generation_step(tuple(history), torch.tensor([[1], [2]]),
+                              phase="decode", rows=GenerationRows((0,), (1,))), "completion")
+        if rank == size - 1:
+            sends.assert_not_called()
+        assert engine.cache.used_pages == 0
+        assert all(engine.cache.length(identity) == 0 for identity in history)
+        assert all(entry.active_leases == 0 for entry in engine.weights.entries.values())
 
 
 def _serving(rank, size, store):

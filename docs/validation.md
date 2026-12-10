@@ -1,5 +1,26 @@
 # Validation boundaries
 
+## Compact serving outputs (2026-12-09)
+
+The final CPU suite ran 2,278 tests in 130.373 seconds with 44 skips and zero
+failures. Structure validation checked 502 Python files and 223 project modules.
+All 202 local links in the changed guides and `git diff --check` passed.
+
+Against the previous full-logits serving path at `5d691d2`, a CPU run of
+12 requests produced the same 84 token IDs using identical weights, prompts
+and seeds. Each batch combined greedy and stochastic requests with chunked
+prefill, top-k and top-p. The [engine tests](../tests/test_inference_engine.py)
+observe the actual host-copy shapes for skipped, greedy and stochastic rows.
+The [pipeline tests](../tests/test_inference_pipeline.py) exercise two- and
+three-rank Gloo, including mixed outputs and receive allocation failure before
+the first send. The [TP tests](../tests/test_inference_tp.py) cover leader-only
+output and collectively rejected row selections.
+
+The [benchmark](../scripts/benchmark_decode_graph.py) reports full-logits
+decode latency, greedy time to first token and intervals between published
+tokens. On this Apple Silicon host it returned `not_run` because NVIDIA CUDA
+was unavailable.
+
 ## Local dense GPT whole-model decode (2026-12-09)
 
 The full CPU suite ran 2,270 tests in 130.639 seconds on macOS ARM64 with

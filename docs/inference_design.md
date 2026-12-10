@@ -56,6 +56,15 @@ and return CPU `[batch, query_length, vocab]` logits after completion. Decode
 requires query length one. Rows share a query length but may have different
 committed history lengths. There is no inferred padding or sequence splitting.
 
+Serving uses `engine.generation_step(sequence_ids, tokens, phase=..., rows=...)`.
+`GenerationRows(greedy=(...), sample=(...))` gives increasing, disjoint batch
+row indices. The leader receives int64 IDs for greedy rows and last-position
+scores for stochastic rows as a pair of CPU tensors in the requested row
+orders. Each empty part is `None`. All rows complete the model forward and
+advance KV, including intermediate prefill rows that request no output.
+Device argmax preserves first-index ties. A negative ID marks a nonfinite
+greedy row, which serving rejects if the request is still live.
+
 The model must already be in eval mode, with fixed structure and computation
 settings throughout the engine lifetime. Cached execution enters
 `torch.inference_mode` on the runtime worker. Direct engine calls require a serial
@@ -127,7 +136,9 @@ limits, including `max_batch_tokens`, must agree.
 The report distinguishes persistent payloads, bounded named per-call payloads,
 host persistent staging/backing/transfers, and unknown costs. It includes computation weights, KV
 pool storage, adapter-declared buffers/workspaces, distributed agreement storage,
-input/logit payload capacity and PP boundary payloads. A CUDA budget excludes
+input/logit payload capacity and PP boundary payloads. Host output capacity
+covers either full logits or compact generation results. Row selection and
+finite-score reduction use additional temporary device workspace. A CUDA budget excludes
 the separately reported host bytes; a CPU budget includes them. An owned CPU
 `WeightStore` has separate backing and computation copies, so both count.
 Canonical parameters and buffer identities follow their existing allocation
@@ -333,8 +344,9 @@ with InferenceEngine(adapter, device="cpu", num_pages=16, page_size=2) as engine
 Every rank holds only its declared stage weights and layer KV. The first stage
 embeds token IDs, intermediate boundaries carry `[batch, query, hidden]` tensors,
 and the last stage projects logits. Positions and local cache views remain
-explicit. Last-stage logits are broadcast and returned on every rank, preserving
-the existing collective engine and serving interfaces. Weight loading retains
+explicit. Direct prefill/decode broadcasts last-stage logits to every rank.
+Generation sends the selected outputs from the last stage to the leader.
+Weight loading retains
 canonical `blocks.N` keys; a checkpoint recipe supplies only those local keys.
 
 The initial adapter accepts one complete ordered path with one chunk per rank,
@@ -477,12 +489,12 @@ and load accounting until the underlying work has stopped.
 There is one `InferenceServing` per execution group, on group-local rank zero. It owns
 batch selection, chunk boundaries, sampling, cancellation and session lifecycle.
 Followers execute the resulting create/release/prefill/decode/stop commands in
-order. They keep their local weight/KV shards and use the existing collective
-engine; they do not independently schedule or sample. Output logits remain
-replicated and downloaded to CPU on every rank in this first implementation.
-The same worker protocol and public control Store cover native TP, EP,
-same-group TP+EP and basic PP. PP stage zero schedules and samples the logits
-received from the last stage; no second stage scheduler is introduced.
+order, retaining their local weight/KV shards. With replicated logits in TP or
+EP, the leader selects results on its execution device. With PP, the final stage
+performs selection and sends results to stage zero after both ends have prepared
+their payloads. Only the leader downloads results. Greedy rows return one ID.
+Temperature, top-k, top-p and multinomial sampling consume last-position scores
+and the original per-request CPU generator.
 
 The caller creates the engine and groups on every rank. Use the same shared
 `core.communication` topology and `runtime.distributed.ProcessGroups` machinery
@@ -519,7 +531,8 @@ Once execution starts, normal group timeouts and fail-stop completion rules
 apply. The caller keeps the Store and group alive until every worker exits.
 
 Command transport reuses the declared communication group and a runtime-owned
-allocation: a fixed header, 64 KiB of identity metadata and `8 * token_budget`
+allocation: a fixed header, 64 KiB of identity metadata, one output-selection
+byte per batch row and `8 * token_budget`
 bytes for int64 tokens on each rank. It never allocates batch times maximum
 context scratch. Buffers are included in backend accounting, remain owned until
 engine close and can be reused for another service with the same bounds.
@@ -825,7 +838,7 @@ Future work should proceed in this order, without introducing placeholder APIs:
    semantics. Releasing a request drops its reference; physical reclamation also
    requires completion of submitted work and absence of other live references.
 2. Add eviction, offload and reload, followed by more efficient packed batching,
-   device sampling and overlap. Keep logical policies in inference and native
+   stochastic device sampling and overlap. Keep logical policies in inference and native
    device operations in backends. HTTP can wrap the same in-process lifecycle.
 
 The [SGLang session-cache contract](https://docs.sglang.io/docs/advanced_features/session_radix_cache)
@@ -859,7 +872,7 @@ KV offload nor SSD offload is implemented by this design agreement.
 
 The fixed engine version, fixed-capacity KV allocation, one prepared adapter per
 engine, serial engine owner, collective execution with replicated token boundaries,
-one serving leader per execution group, sequential PP and CPU sampling are current implementation choices.
+one serving leader per execution group, sequential PP and stochastic sampling on CPU are current implementation choices.
 They are not universal restrictions on future inference
 or RL. Correctness boundaries remain: explicit complete model versions, live
 weight leases, no overwrite of live readers, qualified cache reuse, accounted

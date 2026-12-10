@@ -13,6 +13,7 @@ from typing import Any, Callable
 from ...core.fused import FusedOpContract, SchedulingPolicy
 from ...core.graph import Lane, Task, TaskGraph
 from ..backends.distributed import NATIVE_DISTRIBUTED_FORWARD, NATIVE_PIPELINE_TRANSFER
+from ..backends.generation import generation_output
 from ..contracts import DistributedExecution
 from .graph import certify_execution_graph
 
@@ -24,16 +25,49 @@ def _compute_stage(engine, stage, source, context):
         if engine.parallel.rank == stage:
             if source is not None:
                 inputs = context.get(source)
-            _, reservation, lease, _ = context.bindings
+            _, reservation, lease, _, rows = context.bindings
             result = engine.adapter.forward(inputs, lease, positions=reservation.positions, cache=views)
+            if rows is not None and stage == engine.parallel.group.size - 1:
+                result = generation_output(result, rows, (*inputs.shape[:2], engine.limits.vocab_size))
     except BaseException as cause:
         error = cause
     engine._agree("pipeline.compute", (stage,), error=error)
     return result
 
 
+def _transfer_generation(engine, stage, source, context, rows):
+    """Return just the requested last-stage results to the scheduling rank."""
+    if stage == 0:
+        return context.get(source)
+    rank = engine.parallel.rank
+    parts = (None, None)
+    error = None
+    try:
+        if rank in (0, stage):
+            ids, scores = context.get(source) if rank == stage else parts
+            if rows.greedy:
+                ids = engine._pipeline.prepare(context, ids, (len(rows.greedy),), context.backend.torch.int64)
+            if rows.sample:
+                scores = engine._pipeline.prepare(context, scores, (len(rows.sample), engine.limits.vocab_size),
+                                                  engine.adapter.output_dtype)
+            parts = (ids, scores)
+    except BaseException as cause:
+        error = cause
+    # Both receives must be ready before either corresponding send is posted.
+    engine._agree("pipeline.transfer", (stage, True), error=error)
+    for part in parts:
+        if part is not None:
+            if rank == stage:
+                engine._pipeline.send(context, part, 0)
+            else:
+                engine._pipeline.receive(context, part, stage)
+    return parts if rank == 0 else (None, None)
+
+
 def _transfer(engine, stage, source, context, *, logits=False):
-    tokens, _, _, _ = context.bindings
+    tokens, _, _, _, rows = context.bindings
+    if logits and rows is not None:
+        return _transfer_generation(engine, stage, source, context, rows)
     rank = engine.parallel.rank
     width = engine.limits.vocab_size if logits else engine.parallel.pipeline.hidden_size
     tensor, error = None, None

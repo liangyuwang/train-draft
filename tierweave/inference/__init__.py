@@ -1,7 +1,7 @@
 """In-process cached inference; optional tensor/kernel imports stay lazy."""
 
 from .state.cache import PagedKVCache
-from .contracts import InferenceAdapter, ModelLimits, DistributedExecution, PipelineExecution
+from .contracts import InferenceAdapter, ModelLimits, DistributedExecution, PipelineExecution, GenerationRows
 from .adapters.functional import TorchModelAdapter
 from .adapters.gpt import gpt_adapter
 from .adapters.pipeline import gpt_pipeline_adapter
@@ -17,5 +17,5 @@ from .backends.connection import ServingClient, serve_connection
 __all__ = ("InferenceAdapter", "ModelLimits", "DistributedExecution", "PipelineExecution", "TorchModelAdapter",
            "gpt_adapter", "gpt_pipeline_adapter",
            "PagedKVCache", "InferenceEngine", "InferencePlan", "plan_inference", "load_weights", "InferenceServing", "SamplingParams",
-           "GenerationHandle", "GenerationResult", "TokenEvent", "run_serving_worker", "InferenceRouter",
+           "GenerationHandle", "GenerationResult", "GenerationRows", "TokenEvent", "run_serving_worker", "InferenceRouter",
            "ServingClient", "serve_connection")

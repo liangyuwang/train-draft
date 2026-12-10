@@ -15,10 +15,14 @@ from ...runtime.backends.torch import TorchBackend
 from ...runtime.executor import Executor
 from ...runtime.weights import Residency, WeightStore
 from ..state.cache import PagedKVCache
-from ..contracts import InferenceAdapter
+from ..backends.generation import generation_output
+from ..contracts import GenerationRows, InferenceAdapter
 from ..weights import load_weights
 from .graph import build_execution_graph
 from .resources import plan_inference
+
+
+_FULL_LOGITS = object()
 
 
 class InferenceEngine:
@@ -283,7 +287,17 @@ class InferenceEngine:
     def decode(self, sequence_ids: Sequence[str], tokens: Any) -> Any:
         return self._run(sequence_ids, tokens, "decode")
 
-    def _run(self, sequence_ids: Sequence[str], tokens: Any, phase: str) -> Any:
+    def generation_step(self, sequence_ids: Sequence[str], tokens: Any, *,
+                        phase: str, rows: GenerationRows) -> tuple[Any, Any]:
+        """Append tokens and return compact CPU outputs to the local replica leader.
+
+        The pair contains greedy IDs and last-position scores in the designated
+        row orders. Empty parts and follower outputs are None. A negative ID
+        identifies a nonfinite greedy row.
+        """
+        return self._run(sequence_ids, tokens, phase, rows)
+
+    def _run(self, sequence_ids: Sequence[str], tokens: Any, phase: str, output: Any = _FULL_LOGITS) -> Any:
         import torch
 
         with self._exclusive():
@@ -297,6 +311,13 @@ class InferenceEngine:
                     if isinstance(sequence_ids, (str, bytes)):
                         raise TypeError("sequence_ids must be a sequence of identities")
                     ids = tuple(sequence_ids)
+                    rows = None if output is _FULL_LOGITS else output
+                    if output is not _FULL_LOGITS:
+                        if not isinstance(rows, GenerationRows):
+                            raise TypeError("Compact generation requires a GenerationRows selection")
+                        rows.validate(len(ids))
+                    if phase not in ("prefill", "decode"):
+                        raise ValueError("Cached inference phase must be prefill or decode")
                     if (not isinstance(tokens, torch.Tensor) or tokens.device.type != "cpu"
                             or tokens.dtype != torch.long or tokens.ndim != 2
                             or tokens.shape[0] != len(ids) or not 0 < len(ids) <= self.max_batch_size
@@ -316,13 +337,13 @@ class InferenceEngine:
                     lengths = tuple(self.cache.length(identifier) for identifier in ids)
                     reservation = self.cache.reserve(ids, tokens.shape[1])
                     lease = self.weights.acquire_weights(self._keys, self.model_version)
-                    descriptor = (phase, ids, lengths, self.model_version)
+                    descriptor = (phase, ids, lengths, self.model_version, rows)
                 except BaseException as cause:
                     error = cause
                 # Compare the actual private input copy; caller tensors may be
                 # changed after staging without changing this invocation.
                 self._agree("admission", descriptor, tokens=None if error else staged, error=error)
-                graph = self._graph.bind((staged, reservation, lease, phase))
+                graph = self._graph.bind((staged, reservation, lease, phase, rows))
                 error = None
                 try:
                     result = self.executor.run(graph, outputs=("logits",))
@@ -355,7 +376,7 @@ class InferenceEngine:
                     self.weights.release_weights(lease)
 
     def _prepare_compute(self, context: Any) -> Any:
-        tokens, reservation, lease, phase = context.bindings
+        tokens, reservation, lease, phase, _ = context.bindings
         context.retain(tokens, reservation, lease, self.adapter)
         error = None
         try:
@@ -376,13 +397,21 @@ class InferenceEngine:
 
     def _compute(self, context: Any) -> Any:
         inputs, views = self._prepare_compute(context)
-        _, reservation, lease, _ = context.bindings
-        return self.adapter.forward(inputs, lease,
-                                    positions=reservation.positions, cache=views)
+        _, reservation, lease, _, rows = context.bindings
+        logits = self.adapter.forward(inputs, lease, positions=reservation.positions, cache=views)
+        if rows is None:
+            return logits
+        if self.parallel is not None and self.parallel.rank != 0:
+            return None, None
+        return generation_output(logits, rows, (*inputs.shape, self.limits.vocab_size))
 
     def _download(self, context: Any) -> Any:
         source = "compute" if self._pipeline is None else "pipeline.logits"
-        return self._operations.copy_to_host(context.get(source), context)
+        value = context.get(source)
+        if context.bindings[-1] is None:
+            return self._operations.copy_to_host(value, context)
+        return tuple(None if part is None else self._operations.copy_to_host(part, context)
+                     for part in value)
 
     def close(self) -> None:
         with self._lock:

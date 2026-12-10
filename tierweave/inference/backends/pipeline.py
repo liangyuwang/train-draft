@@ -55,15 +55,24 @@ class PipelineTransport:
         self.check()
         if context.backend.device != self.device:
             raise ValueError("Pipeline task and transport devices must match")
-        spec = TensorSpec(shape, str(dtype).removeprefix("torch."))
-        if tensor is None:
-            tensor = spec.allocate(context)
+        torch = context.backend.torch
+        if tensor is not None and (not isinstance(tensor, torch.Tensor) or tensor.device != self.device):
+            raise ValueError("Pipeline payload must be a tensor on the execution device")
+        if dtype == torch.int64:
+            # Generation returns a token per selected greedy row. Model stage
+            # boundaries use the shared floating-point TensorSpec below.
+            if len(shape) != 1 or type(shape[0]) is not int or shape[0] < 1:
+                raise ValueError("Pipeline token IDs require a nonempty vector")
+            if tensor is None:
+                return torch.empty(shape, dtype=dtype, device=self.device)
+            if tensor.dtype != dtype or tuple(tensor.shape) != shape:
+                raise ValueError("Pipeline token IDs must match the selected rows")
         else:
-            if not isinstance(tensor, context.backend.torch.Tensor) or tensor.device != self.device:
-                raise ValueError("Pipeline payload must be a tensor on the execution device")
+            spec = TensorSpec(shape, str(dtype).removeprefix("torch."))
+            if tensor is None:
+                return spec.allocate(context)
             spec.check(tensor)
-            tensor = tensor.contiguous()
-        return tensor
+        return tensor.contiguous()
 
     def _peer(self, stage: int) -> int:
         if type(stage) is not int or not 0 <= stage < self.group.size:

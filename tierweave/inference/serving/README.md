@@ -18,8 +18,11 @@ session ownership and request retirement together. Splitting source files does
 not create extra state owners or alter execution order. Followers execute the
 leader's commands; only the leader admits requests and samples tokens. Native
 command transport remains in the [distributed backend](../backends/distributed.py).
-The same leader/worker protocol serves TP, native EP, same-group TP+EP and basic
-PP; stage zero remains the scheduling owner when the last stage produces logits.
+The scheduler requests greedy token IDs or last-position scores for each row
+that needs a new token. Intermediate prefill rows only advance KV. Stochastic
+sampling uses the request's CPU generator. The same protocol serves TP, EP,
+same-group TP+EP and basic PP. The PP last stage selects outputs on its device
+and sends them to stage zero for publication or CPU sampling.
 
 Generation types are independent of the scheduler. The router and the
 [connection backend](../backends/connection.py) consume them directly. A handle's

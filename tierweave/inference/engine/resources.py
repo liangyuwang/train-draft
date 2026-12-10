@@ -152,7 +152,7 @@ def plan_inference(adapter: InferenceAdapter, *, device_type: str = "cpu",
         call += (("pipeline_hidden", 2 * max_batch_tokens * parallel.pipeline.hidden_size
                   * adapter.output_dtype.itemsize),)
     unknown = tuple("adapter." + name for name, value in declared.items() if value is None) + (
-        "model_activations_and_workspace", "cache_metadata_and_dense_history",
+        "model_activations_and_workspace", "cache_metadata_and_dense_history", "generation_selection_workspace",
         "native_communication_workspace", "allocator_overhead", "weight_layout_padding",
     )
     # Production builders own topology. Inspection has no executable binding;
@@ -165,9 +165,9 @@ def plan_inference(adapter: InferenceAdapter, *, device_type: str = "cpu",
     else:
         graph = build_execution_graph(_inspection_action, _inspection_action, parallel)
     execution = describe_execution_plan({0 if parallel is None else parallel.rank: graph})
-    # CPU input is already the execution payload; CUDA additionally stages it on
-    # host. Both devices produce a separate CPU logits download allocation.
-    host_transfer = logits_bytes + (token_bytes if device_type != "cpu" else 0)
+    # A greedy int64 ID can exceed a vocabulary row for very small models.
+    output_bytes = max(logits_bytes, min(max_batch_size, max_batch_tokens) * 8)
+    host_transfer = output_bytes + (token_bytes if device_type != "cpu" else 0)
     return InferencePlan(device_type, num_pages, page_size, max_batch_size, max_batch_tokens,
                          persistent, host_persistent, call, weights, host_transfer, unknown,
                          memory_budget_bytes, reserve_bytes, execution)

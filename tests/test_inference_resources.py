@@ -81,6 +81,17 @@ class InferenceResourceTests(unittest.TestCase):
         self.assertEqual(cuda.accounted_bytes, weights + kv + 20 + 300 + 91)
         self.assertEqual(cpu.accounted_bytes, cuda.accounted_bytes + weights + 260)
 
+    def test_host_output_capacity_covers_greedy_ids_for_a_small_vocabulary(self):
+        import torch
+        from tierweave.inference import ModelLimits, TorchModelAdapter, plan_inference
+
+        model = _model(meta=True)
+        adapter = TorchModelAdapter(model, limits=ModelLimits(1, 24), cache_specs=model.cache_specs(),
+                                    dtype=torch.float16)
+        plan = plan_inference(adapter, device_type="cuda", max_batch_size=3, max_batch_tokens=3)
+        self.assertEqual(dict(plan.call_payload_bytes)["logits"], 6)
+        self.assertEqual(plan.host_transfer_bytes, 24 + 24)  # Input tokens plus selected int64 IDs.
+
     def test_plan_snapshot_is_immutable_and_retains_no_adapter_or_model(self):
         from tierweave.inference import gpt_adapter, plan_inference
 
@@ -258,18 +269,17 @@ class InferenceResourceTests(unittest.TestCase):
 
         with InferenceEngine(gpt_adapter(_model()), num_pages=32, page_size=2,
                              max_batch_size=4, max_batch_tokens=3) as engine:
-            with patch.object(engine, "prefill", wraps=engine.prefill) as prefill, \
-                    patch.object(engine, "decode", wraps=engine.decode) as decode:
+            with patch.object(engine, "generation_step", wraps=engine.generation_step) as step:
                 with InferenceServing(engine, prefill_chunk_size=9, token_budget=32) as serving:
                     handles = [serving.submit([1, 2, 3, 4, 5], SamplingParams(max_new_tokens=3))
                                for _ in range(5)]
                     for handle in handles:
                         self.assertEqual(len(handle.result(timeout=10).token_ids), 3)
                     self.assertEqual(serving.token_budget, 3)
-            calls = prefill.call_args_list + decode.call_args_list
-            self.assertTrue(prefill.call_count > 5)
-            self.assertTrue(decode.called)
-            self.assertTrue(all(call.args[1].numel() <= 3 for call in calls))
+            phases = [call.kwargs["phase"] for call in step.call_args_list]
+            self.assertGreater(phases.count("prefill"), 5)
+            self.assertIn("decode", phases)
+            self.assertTrue(all(call.args[1].numel() <= 3 for call in step.call_args_list))
             self.assertEqual(engine.cache.used_pages, 0)
 
 

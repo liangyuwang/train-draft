@@ -262,9 +262,14 @@ reported separately and excluded from steady-state decode. The untimed probe
 checks that the admitted path replays once from token inputs through vocabulary
 logits and that eager executes zero replays. The comparison checks the logits
 from each step and reports median and p95 latency, tokens/s and peak allocated
-device bytes. The default acceptance threshold is median eager latency divided
-by median graph latency of at least 1.0 in every case. Supply `--min-speedup`
-for a deployment-specific target. To compare the previous per-Attention graph,
+device bytes. A separate greedy serving run submits the same prompts as one
+burst to the warmed engine. It measures time from burst submission to each
+request's first token and intervals between consecutive tokens when the serving
+worker publishes them to their stream queues. The first `--warmup` intervals
+are excluded from inter-token summaries. Each mode must produce identical
+token IDs for every request. Both the complete-logits and inter-token median
+speedup must meet `--min-speedup` (default 1.0) in every case. TTFT includes
+admission, prefill and first-token selection. To compare the previous per-Attention graph,
 run that revision's benchmark separately with the same model, hardware,
 precision, inputs and thread settings. The benchmark reports `not_run` without
 a compatible NVIDIA GPU and FlashInfer installation.

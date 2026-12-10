@@ -14,6 +14,7 @@ from threading import Condition, Event, Thread, current_thread
 from typing import Any, Sequence
 from uuid import uuid4
 
+from ..contracts import GenerationRows
 from .generation import GenerationHandle, GenerationResult, SamplingParams, TokenEvent, _END
 
 
@@ -140,14 +141,16 @@ class InferenceServing:
         with self._condition:
             return not self._closing and self._failure is None
 
-    def _engine_call(self, operation: str, sequence_ids: Sequence[str], tokens: Any = None) -> Any:
+    def _engine_call(self, operation: str, sequence_ids: Sequence[str], tokens: Any = None,
+                     rows: GenerationRows | None = None) -> Any:
         if self._commands is not None:
             if self.engine._drain_error is not None:
                 raise RuntimeError("Unconfirmed engine completion; serving resources remain retained") from self.engine._drain_error
-            operation, sequence_ids, tokens, _ = self._commands.exchange_command(operation, sequence_ids, tokens)
+            operation, sequence_ids, tokens, rows, _ = self._commands.exchange_command(
+                operation, sequence_ids, tokens, output_rows=rows)
         if operation in ("create", "release"):
             return getattr(self.engine, operation)(sequence_ids[0])
-        return getattr(self.engine, operation)(sequence_ids, tokens)
+        return self.engine.generation_step(sequence_ids, tokens, phase=operation, rows=rows)
 
     def create_session(self, session_id: str | None = None) -> str:
         """Create an empty retained sequence; KV pages are allocated on execution."""
@@ -373,11 +376,12 @@ class InferenceServing:
             if not session.created:
                 self._engine_call("create", (session.sequence_id,))
                 session.created = True
-            request.generator = torch.Generator(device="cpu")
-            if request.sampling.seed is None:
-                request.generator.seed()
-            else:
-                request.generator.manual_seed(request.sampling.seed)
+            if request.sampling.temperature > 0:
+                request.generator = torch.Generator(device="cpu")
+                if request.sampling.seed is None:
+                    request.generator.seed()
+                else:
+                    request.generator.manual_seed(request.sampling.seed)
             self._prefill_ready.append(request.id)
 
     @staticmethod
@@ -386,8 +390,6 @@ class InferenceServing:
         if not bool(torch.isfinite(scores).all()):
             raise ValueError("Sampling requires finite model logits")
         params = request.sampling
-        if params.temperature == 0:
-            return int(scores.argmax())
         scores = (scores - scores.max()) / params.temperature
         if params.top_k:
             values, indices = scores.topk(min(params.top_k, scores.numel()))
@@ -407,11 +409,21 @@ class InferenceServing:
         tokens = [request.inputs[request.prefilled:request.prefilled + length] if prefill else
                   (request.generated[-1],) for request in batch]
         inputs = torch.tensor(tokens, dtype=torch.int64)
-        logits = self._engine_call("prefill" if prefill else "decode",
-                                   [request.session.sequence_id for request in batch], inputs)
-        if (not isinstance(logits, torch.Tensor) or logits.device.type != "cpu"
-                or tuple(logits.shape) != (len(batch), length, self._vocab_size)):
-            raise ValueError("Engine must return CPU logits with shape [batch, query_length, vocabulary]")
+        greedy, sample = [], []
+        for index, request in enumerate(batch):
+            if not prefill or request.prefilled + length == len(request.inputs):
+                (greedy if request.sampling.temperature == 0 else sample).append(index)
+        rows = GenerationRows(tuple(greedy), tuple(sample))
+        ids, logits = self._engine_call("prefill" if prefill else "decode",
+                                       [request.session.sequence_id for request in batch], inputs, rows)
+        if greedy and (not isinstance(ids, torch.Tensor) or ids.device.type != "cpu"
+                       or ids.dtype != torch.int64 or ids.shape != (len(greedy),)):
+            raise ValueError("Engine must return one CPU int64 token per greedy row")
+        if sample and (not isinstance(logits, torch.Tensor) or logits.device.type != "cpu"
+                       or logits.shape != (len(sample), self._vocab_size)):
+            raise ValueError("Engine must return one CPU vocabulary vector per stochastic row")
+        greedy_tokens = dict(zip(greedy, ids.tolist(), strict=True)) if greedy else {}
+        sample_scores = dict(zip(sample, logits.unbind(), strict=True)) if sample else {}
         for index, request in enumerate(batch):
             if request.cancelled.is_set():
                 self._finish(request)
@@ -421,7 +433,12 @@ class InferenceServing:
                 if request.prefilled < len(request.inputs):
                     self._prefill_ready.append(request.id)
                     continue
-            token = self._sample(torch, request, logits[index, -1])
+            if index in greedy_tokens:
+                token = greedy_tokens[index]
+                if token == -1:
+                    raise ValueError("Sampling requires finite model logits")
+            else:
+                token = self._sample(torch, request, sample_scores[index])
             request.generated.append(token)
             request.handle._events.put_nowait(TokenEvent(request.id, token, len(request.generated) - 1))
             if token in request.sampling.stop_token_ids:

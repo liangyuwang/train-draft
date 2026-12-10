@@ -24,7 +24,7 @@ def run_serving_worker(engine: Any, *, control_store: Any) -> None:
                               control_store=control_store)
     while True:
         try:
-            operation, ids, tokens, close_engine = commands.exchange_command()
+            operation, ids, tokens, rows, close_engine = commands.exchange_command()
         except CommandRejected:
             # Invalid leader inputs have already been rejected collectively.
             # Stay available for the leader's cleanup and stop commands.
@@ -37,7 +37,7 @@ def run_serving_worker(engine: Any, *, control_store: Any) -> None:
             if operation in ("create", "release"):
                 getattr(engine, operation)(ids[0])
             else:
-                getattr(engine, operation)(ids, tokens)
+                engine.generation_step(ids, tokens, phase=operation, rows=rows)
         except Exception:
             if commands.failed or engine._drain_error is not None:
                 raise

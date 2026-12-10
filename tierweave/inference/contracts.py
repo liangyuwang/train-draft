@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Mapping, Protocol
+from typing import Any, Mapping, NamedTuple, Protocol
 
 from ..core.communication import GroupSpec
 from ..core.pipeline_layout import PipelineLayout
@@ -74,6 +74,22 @@ class ModelLimits:
             raise ValueError("Model vocabulary and sequence limits must be positive integers")
 
 
+class GenerationRows(NamedTuple):
+    """Selected batch rows in output order. Omitted rows only advance their KV."""
+
+    greedy: tuple[int, ...] = ()
+    sample: tuple[int, ...] = ()
+
+    def validate(self, batch_size: int) -> None:
+        for indices in self:
+            if (type(indices) is not tuple
+                    or any(type(i) is not int or not 0 <= i < batch_size for i in indices)
+                    or any(a >= b for a, b in zip(indices, indices[1:]))):
+                raise ValueError("Generation rows must be increasing tuples of valid batch indices")
+        if not set(self.greedy).isdisjoint(self.sample):
+            raise ValueError("Greedy and sampling rows must be disjoint")
+
+
 class InferenceAdapter(Protocol):
     """Prepared model binding consumed by the engine, not implemented by models.
 
@@ -118,4 +134,4 @@ class InferenceAdapter(Protocol):
     def close(self) -> None: ...
 
 
-__all__ = ("InferenceAdapter", "ModelLimits", "DistributedExecution", "PipelineExecution")
+__all__ = ("InferenceAdapter", "ModelLimits", "DistributedExecution", "PipelineExecution", "GenerationRows")
