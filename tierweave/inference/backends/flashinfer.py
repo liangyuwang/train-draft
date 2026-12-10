@@ -339,18 +339,24 @@ class FlashInferBackend:
         if changed_layout:
             page_ids = tuple(page for row, count in zip(pages, counts) for page in row[:count])
             host["indices"][:references].copy_(torch.tensor(page_ids, dtype=torch.int32))
-        offset = 0
-        host_indptr[0] = 0
-        host["qo_indptr"][0] = 0
-        for row, (length, total, count) in enumerate(zip(lengths, totals, counts)):
-            start, end = row * query_length, (row + 1) * query_length
-            if changed_layout:
-                host["rows"][start:end].fill_(row)
-            offset += count
-            host_indptr[row + 1] = offset
-            host_last[row] = (total - 1) % page_size + 1
-            host["qo_indptr"][row + 1] = end
-            torch.arange(length, total, out=host["positions"][start:end])
+        # Fill host scheduling metadata with array operations; per-row tensor
+        # indexing costs several microseconds per element on the host.
+        import numpy as np
+
+        length_array = np.asarray(lengths, dtype=np.int64)
+        total_array = length_array + query_length
+        indptr_host = host_indptr.numpy()
+        indptr_host[0] = 0
+        indptr_host[1:] = np.cumsum((total_array + page_size - 1) // page_size)
+        host_last.numpy()[:] = (total_array - 1) % page_size + 1
+        host["qo_indptr"].numpy()[:rows_count + 1] = np.arange(rows_count + 1, dtype=np.int64) * query_length
+        positions_host = host["positions"].numpy()[:tokens_count]
+        if query_length == 1:
+            positions_host[:] = length_array
+        else:
+            positions_host[:] = (length_array[:, None] + np.arange(query_length, dtype=np.int64)).reshape(-1)
+        if changed_layout:
+            host["rows"].numpy()[:tokens_count] = np.repeat(np.arange(rows_count, dtype=np.int64), query_length)
         rows, positions = storage["rows"][:tokens_count], storage["positions"][:tokens_count]
         indptr = storage["indptr"][:rows_count + 1]
         indices = storage["indices"][:references]
