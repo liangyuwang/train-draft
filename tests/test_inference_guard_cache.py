@@ -81,6 +81,19 @@ class InferenceGuardCacheTests(unittest.TestCase):
                 adapter.check()
         adapter.check()
 
+    def test_removed_class_metadata_is_observed(self):
+        cls = type(self.model)
+        group = object()
+        with patch.object(cls, "parallel_group", group, create=True):
+            adapter = self.adapter()
+            del cls.parallel_group
+            try:
+                with self.assertRaisesRegex(RuntimeError, "metadata"):
+                    adapter.check()
+            finally:
+                cls.parallel_group = group
+            adapter.check()
+
     def test_custom_metadata_identity_is_evaluated_once_per_check(self):
         original, changed = object(), object()
 

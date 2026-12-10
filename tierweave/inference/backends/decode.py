@@ -56,9 +56,6 @@ class PreparedDecode:
                                            resources=tuple(resources.values()))
                 self._graphs[batch] = graph, fixed
 
-    def prepared(self, batch_size):
-        return batch_size in self._graphs
-
     @property
     def nbytes(self):
         return sum(graph.nbytes for graph, _ in self._graphs.values())

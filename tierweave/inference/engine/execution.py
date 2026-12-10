@@ -21,11 +21,6 @@ from ..weights import load_weights
 from .graph import build_execution_graph
 from .resources import plan_inference
 
-# Completion polling backs off to this interval while a call waits on its
-# device work. Each decode step waits once, so the executor default (0.5 ms)
-# can add up to that much latency per generated token.
-_POLL_SECONDS = 2e-5
-
 
 _FULL_LOGITS = object()
 
@@ -122,7 +117,7 @@ class InferenceEngine:
             error, descriptor = None, ()
             try:
                 self.backend = TorchBackend(self.device, fused_implementations=implementations)
-                self.executor = Executor(self.backend, trace=False, poll_seconds=_POLL_SECONDS)
+                self.executor = Executor(self.backend, trace=False)
                 if self.parallel is not None and self.parallel.pipeline is not None:
                     from ..backends.pipeline import PipelineTransport
 
@@ -312,12 +307,7 @@ class InferenceEngine:
                 try:
                     if self.adapter.parallel is not self.parallel:
                         raise RuntimeError("Parallel execution binding changed; rebuild the inference engine")
-                    check_decode = getattr(self.adapter, "check_decode", None)
-                    if (phase == "decode" and check_decode is not None and isinstance(tokens, torch.Tensor)
-                            and tokens.ndim == 2 and tokens.shape[1] == 1):
-                        check_decode(tokens.shape[0])
-                    else:
-                        self.adapter.check()
+                    self.adapter.check()
                     if isinstance(sequence_ids, (str, bytes)):
                         raise TypeError("sequence_ids must be a sequence of identities")
                     ids = tuple(sequence_ids)

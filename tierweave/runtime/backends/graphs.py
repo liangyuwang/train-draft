@@ -128,9 +128,6 @@ class PreparedCUDAGraph:
         self._borrowed_indices: tuple[int, ...] = ()
         self._borrowed_bindings: tuple[Any, ...] = ()
         self._copied_indices: tuple[int, ...] = ()
-        # Last fully validated borrowed operands: (objects, data pointers,
-        # resource data pointers, storage groups, stream with recorded uses).
-        self._fast: Any = None
         self._resources: tuple[Any, ...] = ()
         self._resource_specs: tuple[Any, ...] = ()
         self._resource_bindings: tuple[Any, ...] = ()
@@ -198,50 +195,10 @@ class PreparedCUDAGraph:
                     self._failed = True
                     raise
 
-    def _fast_matches(self, args: tuple[Any, ...]) -> bool:
-        """Cheap re-admission of the previously validated borrowed operands.
-
-        Borrowed operands must keep their prepared storage anyway, so after one
-        full validation the same tensor objects at the same addresses only need
-        identity and pointer checks. Copied operands are validated as usual.
-        """
-        fast = self._fast
-        if fast is None or type(args) is not tuple or len(args) != len(self._specs):
-            return False
-        objects, pointers, resource_pointers, groups, _ = fast
-        torch = self._torch
-        if _context(torch) != self._context:
-            return False
-        indices = self._borrowed_indices
-        if any(args[index] is not old for index, old in zip(indices, objects)):
-            return False
-        if (tuple(args[index].data_ptr() for index in indices) != pointers
-                or tuple(value.data_ptr() for value in self._resources) != resource_pointers):
-            return False
-        try:
-            copied = self._copied_indices
-            for position, index in enumerate(copied):
-                value = args[index]
-                if _spec(value, torch) != self._specs[index]:
-                    return False
-                for other in groups.get(value.untyped_storage()._cdata, ()):
-                    if _overlap(value, args[other]):
-                        return False
-                for other in copied[position + 1:]:
-                    if (value.untyped_storage()._cdata == args[other].untyped_storage()._cdata
-                            and _overlap(value, args[other])):
-                        return False
-        except (TypeError, ValueError):
-            return False
-        return True
-
     def __call__(self, *args: Any, allow_miss: bool = False) -> Any:
         """Return None on an allowed pre-submission miss. Native failures propagate."""
         with self._lock:
-            if self._closed or self._failed:
-                raise RuntimeError("CUDA graph calculation is closed or failed")
-            fast = self._fast_matches(args)
-            if not fast and not self.matches(args):
+            if not self.matches(args):
                 if allow_miss:
                     return None
                 raise ValueError("CUDA graph operands or execution context changed; select another calculation")
@@ -252,14 +209,15 @@ class PreparedCUDAGraph:
                 # reuse safe even when calls move between actual streams.
                 try:
                     self._wait(stream)
-                    recorded = fast and self._fast[4] == stream
                     with torch.no_grad():
                         for index in self._copied_indices:
                             self._inputs[index].copy_(args[index])
                             args[index].record_stream(stream)
-                        if not recorded:
+                        # Admission verified the same allocations, and the graph
+                        # holds their storage until close drains the last use.
+                        if stream != self._last_stream:
                             for index in self._borrowed_indices:
-                                args[index].record_stream(stream)
+                                self._inputs[index].record_stream(stream)
                             for resource in self._resources:
                                 resource.record_stream(stream)
                         self._graph.replay()
@@ -268,19 +226,9 @@ class PreparedCUDAGraph:
                     self._last_event.record(stream)
                     self._last_stream = stream
                     self._pending_stream = None
-                    if self._borrowed and not recorded:
-                        indices = self._borrowed_indices
-                        groups: dict[int, list[int]] = {}
-                        for index in indices:
-                            groups.setdefault(args[index].untyped_storage()._cdata, []).append(index)
-                        self._fast = (tuple(args[index] for index in indices),
-                                      tuple(args[index].data_ptr() for index in indices),
-                                      tuple(value.data_ptr() for value in self._resources),
-                                      {key: tuple(value) for key, value in groups.items()}, stream)
                     return result[0] if self._single else result
                 except BaseException:
                     self._failed = True
-                    self._fast = None
                     raise
 
     def close(self) -> None:
@@ -312,7 +260,6 @@ class PreparedCUDAGraph:
             self._preparation_inputs = ()
             self._call = None
             self._borrowed = frozenset()
-            self._fast = None
             self._copied_indices = ()
             self._borrowed_indices = self._borrowed_bindings = self._resource_specs = self._resource_bindings = ()
             self._closed = True

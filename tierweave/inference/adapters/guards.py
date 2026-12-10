@@ -140,7 +140,9 @@ class PreparedModelGuards:
                 for base in mro:
                     if base not in self._class_attributes:
                         namespace = vars(base)
-                        self._class_attributes[base] = tuple((name, namespace.get(name, _ABSENT)) for name in names)
+                        absent = frozenset(name for name in names if name not in namespace)
+                        present = tuple((name, namespace[name]) for name in names if name in namespace)
+                        self._class_attributes[base] = namespace, absent, present
                 for name in _PREPARED_ATTRIBUTES:
                     value = next((vars(base)[name] for base in mro if name in vars(base)), _ABSENT)
                     if value is _ABSENT or type(value) in (*_PLAIN_TYPES, FunctionType):
@@ -154,9 +156,11 @@ class PreparedModelGuards:
         for cls, mro in self._class_mros.items():
             if cls.__mro__ is not mro:
                 return False
-        for cls, attributes in self._class_attributes.items():
-            namespace = vars(cls)
-            for name, original in attributes:
+        for namespace, absent, present in self._class_attributes.values():
+            # A class namespace is a live mapping proxy, including new descriptors.
+            if not namespace.keys().isdisjoint(absent):
+                return False
+            for name, original in present:
                 if namespace.get(name, _ABSENT) is not original:
                     return False
         return True

@@ -1,73 +1,5 @@
 # Validation boundaries
 
-## Warm whole-model decode host overhead (2026-12-10)
-
-Measured on one NVIDIA H100 80GB HBM3 with PyTorch 2.14.0+cu130 and
-FlashInfer 0.7.6.post1. For GPT-2 1.5B shapes at batch 1, a `54b5ce6` decode
-step took 10.2 ms, but only 4.3 ms of that was the graph replay. The rest was
-host work outside the graph:
-
-- The per-call module guard walk took about 2.5 ms.
-- Re-admitting all 490 graph operands, plus `record_stream`, took about 1.9 ms.
-- FlashInfer host planning took 0.25 ms. At batch 64 it took about 1 ms, mostly in per-row tensor writes; this change brings it to 0.36 ms.
-- Completion polling backed off to 0.5 ms intervals.
-
-The reference `rms_norm` accounted for about 1.4 ms of 4.6 ms of eager decode
-kernel time.
-
-The complete CUDA suite ran 2,281 tests with 18 skips. One new engine test
-initially decoded after changing the model, but the replay double runs the
-Python calculation; that step was removed and the two changed test modules then
-passed (30 tests). The remaining failures matched the baseline plus the
-intermittent DP/TP serving routing test. The baseline `54b5ce6` ran 2,278 tests
-with 3 failures and 18 skips on the same environment:
-`test_block_compile_parallel` (a `torch.distributed.nn` all-reduce under
-`torch.compile` in PyTorch 2.14), a four-rank optimizer sharding worker timeout,
-and the three-stage pipeline serving concurrency test. That pipeline test and
-the DP/TP serving routing test were intermittent on both trees in repeated
-targeted runs. Static validation checked 502 Python files and 223 project
-modules with zero errors. `git diff --check` passed.
-
-- The new [CUDA graph tests](../tests/test_cuda_graph_calls.py) cover the warm
-  borrowed-operand path. They check that it skips complete admission and
-  repeated stream retention. They also check that copied operand geometry still
-  misses, and that another view object or a replaced resource returns to
-  complete admission.
-- The new [engine tests](../tests/test_inference_flashinfer_graph.py) check
-  four cases. A replayed decode skips the module guard walk. An unprepared
-  shape and a replay miss both still run it. A changed model is rejected by the
-  next prefill without failing the engine. The tests also check that
-  `torch_rms_norm` replays the whole-model decode against its reference.
-- With default `rms_norm`, teacher-forced last-position logits for prefill plus
-  32 decode steps were bitwise identical to `54b5ce6`. The models were GPT-2
-  124M, 1.5B and 6.7B shapes with random bf16 weights, batch 4 and 512 prompt
-  tokens. Greedy serving output (64 tokens, batches 1/5/64) was also
-  token-identical.
-- With `torch_rms_norm`, logits RMSE against an fp32 full-sequence reference
-  was 0.0054/0.0128/0.0189. For `rms_norm` it was 0.0057/0.0131/0.0197.
-- The [decode benchmark](../scripts/benchmark_decode_graph.py) defaults use 12
-  layers and hidden size 768. Graph decode median latency fell from
-  3.01/3.09/3.13/3.15 ms to 1.67/1.66/1.85/1.90 ms. The cases are batch 1 and 4,
-  each with 128 and 512 prompt tokens. Graph serving inter-token medians fell
-  from 2.85–3.36 ms to 1.78–1.96 ms. There were zero greedy mismatches and zero
-  argmax differences. Eager latency was unchanged within 2.5%.
-
-In-process greedy serving used 512 prompt and 256 output tokens with random
-bf16 weights. Values are decode ms per token, the median of 3 runs on one node:
-
-| Model shape | Batch | `54b5ce6` | This change | With `torch_rms_norm` |
-| --- | --- | --- | --- | --- |
-| 124M | 1 / 16 / 64 / 256 | 2.92 / 3.56 / 4.95 / 10.70 | 1.79 / 2.17 / 2.96 / 6.92 | 1.46 / 1.83 / 2.52 / 6.27 |
-| 1.5B | 1 / 16 / 64 / 256 | 10.06 / 12.40 / 15.80 / 34.95 | 5.56 / 7.18 / 10.79 / 28.44 | 4.44 / 6.15 / 9.58 / 26.01 |
-| 6.7B | 1 / 16 / 64 / 128 | 10.69 / 13.70 / 19.31 / 27.89 | 7.56 / 10.12 / 15.67 / 23.73 | 7.04 / 9.37 / 14.73 / 22.53 |
-
-Whole-model replay counts confirmed graph use in every timed run. Prefill at
-batch 16 and above is unchanged with `rms_norm`. Batch-1 prefill measured
-4–12% slower in three same-node runs. An interleaved per-commit rerun placed it
-within run-to-run variation: `54b5ce6` itself ranged from 24.9 to 33.5 ms for
-1.5B. With `torch_rms_norm`, prefill is 11–23% faster at batch 16 and above.
-Every timed run computed the vocabulary projection for all prompt positions.
-
 ## Compact serving outputs (2026-12-09)
 
 The final CPU suite ran 2,278 tests in 130.373 seconds with 44 skips and zero
@@ -109,6 +41,80 @@ The [latency benchmark](../scripts/benchmark_decode_graph.py) reported
 end-to-end decode latency remain unmeasured here. The
 [performance acceptance procedure](native_graphs.md#decode-latency-acceptance)
 compares completed eager and whole-model decode calls for identical token traces.
+
+### Warm whole-model decode host overhead (2026-12-10)
+
+The revised code ran 2,285 tests on macOS ARM64 with PyTorch 2.5.1 and local
+Gloo, with 44 skips and zero failures. The [decode tests](../tests/test_inference_flashinfer_graph.py)
+change a live model after preparation and retry on the same sequence. The
+[graph tests](../tests/test_cuda_graph_calls.py) exercise same-address stride
+changes, stream switches and release of borrowed tensor wrappers. The
+[FlashInfer tests](../tests/test_inference_flashinfer.py) check page crossings
+and the contents of the host staging buffers. The [latency benchmark](../scripts/benchmark_decode_graph.py)
+reported `not_run` on this host because it requires an NVIDIA GPU.
+
+The following measurements compare PR revision `abcafd2` with `54b5ce6` on
+one NVIDIA H100 80GB HBM3 with PyTorch 2.14.0+cu130 and FlashInfer
+0.7.6.post1. The measured revision deferred module checks, used a pointer-based
+replay shortcut and shortened executor polling. The revised implementation
+restores admission and the default polling interval. Its end-to-end CUDA
+decode latency still requires a new measurement.
+
+For GPT-2 1.5B shapes at batch 1, a `54b5ce6` decode
+step took 10.2 ms, but only 4.3 ms of that was the graph replay. The rest was
+host work outside the graph:
+
+- The per-call module guard walk took about 2.5 ms.
+- Re-admitting all 490 graph operands, plus `record_stream`, took about 1.9 ms.
+- FlashInfer host planning took 0.25 ms. At batch 64 the baseline spent about
+  1 ms, mostly in per-row tensor writes. Revision `abcafd2` took 0.36 ms.
+- Completion polling backed off to 0.5 ms intervals.
+
+The reference `rms_norm` accounted for about 1.4 ms of 4.6 ms of eager decode
+kernel time.
+
+The CUDA suite for the original change ran 2,281 tests with 18 skips. One new engine test
+initially decoded after changing the model, but the replay double runs the
+Python calculation; that step was removed and the two changed test modules then
+passed (30 tests). The remaining failures matched the baseline plus the
+intermittent DP/TP serving routing test. The baseline `54b5ce6` ran 2,278 tests
+with 3 failures and 18 skips on the same environment:
+`test_block_compile_parallel` (a `torch.distributed.nn` all-reduce under
+`torch.compile` in PyTorch 2.14), a four-rank optimizer sharding worker timeout,
+and the three-stage pipeline serving concurrency test. That pipeline test and
+the DP/TP serving routing test were intermittent on both trees in repeated
+targeted runs. Static validation checked 502 Python files and 223 project
+modules with zero errors. `git diff --check` passed.
+
+- With default `rms_norm`, teacher-forced last-position logits for prefill plus
+  32 decode steps were bitwise identical to `54b5ce6`. The models were GPT-2
+  124M, 1.5B and 6.7B shapes with random bf16 weights, batch 4 and 512 prompt
+  tokens. Greedy serving output (64 tokens, batches 1/5/64) was also
+  token-identical.
+- With `torch_rms_norm`, logits RMSE against an fp32 full-sequence reference
+  was 0.0054/0.0128/0.0189. For `rms_norm` it was 0.0057/0.0131/0.0197.
+- The [decode benchmark](../scripts/benchmark_decode_graph.py) defaults use 12
+  layers and hidden size 768. Graph decode median latency fell from
+  3.01/3.09/3.13/3.15 ms to 1.67/1.66/1.85/1.90 ms. The cases are batch 1 and 4,
+  each with 128 and 512 prompt tokens. Graph serving inter-token medians fell
+  from 2.85–3.36 ms to 1.78–1.96 ms. There were zero greedy mismatches and zero
+  argmax differences. Eager latency was unchanged within 2.5%.
+
+In-process greedy serving used 512 prompt and 256 output tokens with random
+bf16 weights. Values are decode ms per token, the median of 3 runs on one node:
+
+| Model shape | Batch | `54b5ce6` | `abcafd2` | `abcafd2` with `torch_rms_norm` |
+| --- | --- | --- | --- | --- |
+| 124M | 1 / 16 / 64 / 256 | 2.92 / 3.56 / 4.95 / 10.70 | 1.79 / 2.17 / 2.96 / 6.92 | 1.46 / 1.83 / 2.52 / 6.27 |
+| 1.5B | 1 / 16 / 64 / 256 | 10.06 / 12.40 / 15.80 / 34.95 | 5.56 / 7.18 / 10.79 / 28.44 | 4.44 / 6.15 / 9.58 / 26.01 |
+| 6.7B | 1 / 16 / 64 / 128 | 10.69 / 13.70 / 19.31 / 27.89 | 7.56 / 10.12 / 15.67 / 23.73 | 7.04 / 9.37 / 14.73 / 22.53 |
+
+Whole-model replay counts confirmed graph use in every timed run. Prefill at
+batch 16 and above is unchanged with `rms_norm`. Batch-1 prefill measured
+4–12% slower in three same-node runs. An interleaved per-commit rerun placed it
+within run-to-run variation: `54b5ce6` itself ranged from 24.9 to 33.5 ms for
+1.5B. With `torch_rms_norm`, prefill is 11–23% faster at batch 16 and above.
+Every timed run computed the vocabulary projection for all prompt positions.
 
 ## Automatic FlashInfer Attention and bounded decode graphs (2026-12-09)
 

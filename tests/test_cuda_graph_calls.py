@@ -289,57 +289,59 @@ class PreparedCudaGraphTests(unittest.TestCase):
                 prepare_cuda_graph(lambda x: x + 1, (source,), resources=(scratch, scratch))
             self.assertFalse(native.log, "Invalid resource declarations must not allocate native streams")
 
-    def test_warm_borrowed_replay_rechecks_identity_addresses_and_copied_operands(self):
-        from tierweave.runtime.backends import graphs
-
+    def test_warm_replay_checks_layout_and_records_stable_storage_on_stream_changes(self):
         with self.native() as (torch, native), torch.no_grad():
-            arena = torch.arange(12.)
-            weight, bias, scratch = arena[:4], arena[4:8], arena[8:12]
-            source = torch.ones(4)
+            source, bias = torch.ones(2, 2), torch.zeros(2, 2)
+            weight, scratch = torch.arange(4.).reshape(2, 2), torch.empty(2, 2)
 
-            def calculate(query, weight, bias):
-                scratch.copy_(query * weight + bias)
+            def calculate(query, bias, weight):
+                scratch.copy_(query @ weight + bias)
                 if native.capturing:
-                    native.capturing.run = lambda: scratch.copy_(query * weight + bias)
+                    native.capturing.run = lambda: scratch.copy_(query @ weight + bias)
                 return scratch
 
-            def retained():
-                return len([item for item in native.log if item[0] == "retain_input"])
-
-            prepared = prepare_cuda_graph(calculate, (source, weight, bias),
-                                          borrowed_inputs=(1, 2), resources=(scratch,))
+            args = source, bias, weight
+            prepared = prepare_cuda_graph(calculate, args, borrowed_inputs=(2,), resources=(scratch,))
             self.addCleanup(prepared.close)
-            torch.testing.assert_close(prepared(source, weight, bias), source * weight + bias)
-            before = retained()
-            # Cache hit: the same borrowed objects at the same addresses skip
-            # complete admission and repeated stream retention.
-            with patch.object(graphs, "_inputs", side_effect=AssertionError("complete admission on a warm call")):
-                source.add_(1)
-                torch.testing.assert_close(prepared(source, weight, bias), source * weight + bias)
-            self.assertEqual(retained(), before + 1, "Only the copied operand is retained again")
-            # Copied operand geometry is still checked on the warm path.
-            self.assertIsNone(prepared(source[:2], weight, bias, allow_miss=True))
-            # Invalidation: another view object returns to complete admission.
-            admitted = []
-            original = graphs._inputs
+            for stream, expected_count in ((native.current, 4), (native.current, 2), (_Stream("other", native.log), 4)):
+                native.current = stream
+                native.log.clear()
+                torch.testing.assert_close(prepared(*args), source @ weight + bias)
+                self.assertEqual(native.log.count(("retain_input", stream.name)), expected_count)
 
-            def counted(*args, **kwargs):
-                admitted.append(1)
-                return original(*args, **kwargs)
-
-            with patch.object(graphs, "_inputs", side_effect=counted):
-                torch.testing.assert_close(prepared(source, weight.detach(), bias), source * weight + bias)
-                self.assertFalse(prepared.matches((source, weight.clone(), bias)))
-                with self.assertRaisesRegex(ValueError, "execution context changed"):
-                    prepared(source, weight.clone(), bias)
-            self.assertEqual(len(admitted), 3)
-            # Replaced resource storage cannot replay through the warm path.
             prepared.wait()
-            scratch.set_(torch.zeros(4))
-            replays = len([item for item in native.log if item[0] == "replay"])
-            with self.assertRaisesRegex(ValueError, "execution context changed"):
-                prepared(source, weight.detach(), bias)
-            self.assertEqual(len([item for item in native.log if item[0] == "replay"]), replays)
+            native.log.clear()
+            for tensor in (weight, scratch):
+                pointer = tensor.data_ptr()
+                tensor.t_()
+                self.assertEqual(tensor.data_ptr(), pointer)
+                self.assertFalse(prepared.matches(args))
+                self.assertIsNone(prepared(*args, allow_miss=True))
+                tensor.t_()
+            self.assertIsNone(prepared(source, None, weight, allow_miss=True))
+            self.assertNotIn(("replay",), native.log)
+            torch.testing.assert_close(prepared(*args), source @ weight + bias)
+            prepared.close()
+
+    def test_warm_replay_releases_borrowed_tensor_autograd_history(self):
+        with self.native() as (torch, native), torch.no_grad():
+            with torch.enable_grad():
+                leaf = torch.ones(2, requires_grad=True)
+                weight = leaf * 2
+            refs = weakref.ref(weight), weakref.ref(leaf)
+
+            def calculate(value):
+                result = value + 1
+                if native.capturing:
+                    native.capturing.run = lambda: result.copy_(value + 1)
+                return result
+
+            prepared = prepare_cuda_graph(calculate, (weight,), borrowed_inputs=(0,))
+            self.addCleanup(prepared.close)
+            torch.testing.assert_close(prepared(weight), weight + 1)
+            del weight, leaf
+            gc.collect()
+            self.assertTrue(all(ref() is None for ref in refs))
             prepared.close()
 
     def test_wait_orders_external_updates_and_keeps_failed_work_and_owner_alive(self):

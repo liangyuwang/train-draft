@@ -12,12 +12,12 @@ import weakref
 
 
 class FlashInferImportTests(unittest.TestCase):
-    def test_backend_metadata_import_does_not_load_torch_or_flashinfer(self):
+    def test_backend_metadata_import_keeps_optional_libraries_lazy(self):
         script = """
 import sys
 class Guard:
     def find_spec(self, fullname, path=None, target=None):
-        if fullname.split('.')[0] in ('torch', 'flashinfer'):
+        if fullname.split('.')[0] in ('torch', 'numpy', 'flashinfer'):
             raise AssertionError(fullname)
 sys.meta_path.insert(0, Guard())
 from tierweave.inference.backends.flashinfer import FlashInferBackend
@@ -158,6 +158,22 @@ class FlashInferBackendTests(unittest.TestCase):
         self.assertNotIn("causal", self.plans[-1][1])
         self.assertEqual(self.appends[0], ((4, 2, 4), [0, 0, 1, 1], [1, 2, 3, 4],
                                           [0, 1, 2, 3, 4], [0, 2, 5], [1, 1], "NHD"))
+
+    def test_single_token_prefill_refreshes_query_offsets_after_longer_prefill(self):
+        backend = self.fake_backend(num_pages=8, page_size=4)
+        batch = SimpleNamespace(phase="prefill", query_length=3, lengths=(0, 2, 5),
+                                pages=((6,), (4, 0), (1, 5)), prepared={})
+        backend.plan_metadata(batch)
+        self.assertEqual(self.plans[-1][2], [[0, 3, 6, 9], [0, 1, 3, 5], [6, 4, 0, 1, 5], [3, 1, 4]])
+        host = backend._host_metadata.tensors
+        self.assertEqual(host["positions"][:9].tolist(), [0, 1, 2, 2, 3, 4, 5, 6, 7])
+        self.assertEqual(host["rows"][:9].tolist(), [0, 0, 0, 1, 1, 1, 2, 2, 2])
+        single = SimpleNamespace(phase="prefill", query_length=1, lengths=(3, 5, 8),
+                                 pages=((6,), (4, 0), (1, 5, 2)), prepared={})
+        backend.plan_metadata(single)
+        self.assertEqual(self.plans[-1][2], [[0, 1, 2, 3], [0, 1, 3, 6], [6, 4, 0, 1, 5, 2], [4, 2, 1]])
+        self.assertEqual(host["positions"][:3].tolist(), [3, 5, 8])
+        self.assertEqual(host["rows"][:3].tolist(), [0, 1, 2])
 
     def test_host_metadata_refill_waits_for_pending_dma_and_reuses_allocations(self):
         backend = self.fake_backend()

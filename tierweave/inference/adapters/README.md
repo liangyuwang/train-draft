@@ -149,11 +149,8 @@ on warm calls or cache a successful check indefinitely.
 
 Adaptation discovers module declarations once. Warm guards still check binding
 and process-group lifetime, while each engine call agrees current inputs and
-admission with its peers. Before a one-token decode, the engine calls the
-optional `check_decode(batch_size)`: for a prepared whole-model decode graph the
-module guard walk is deferred to `forward` and runs only if replay misses, since
-replay executes no module code. A changed model is rejected by its next ordinary
-call. Group ownership remains with the caller; rebuilding an
+admission with its peers. The same checks apply before a prepared whole-model
+decode. Group ownership remains with the caller; rebuilding an
 adapter is required when its group, layout or computation contract changes.
 Canonical weight loading uses local parameter shapes and never infers checkpoint
 resharding. See the [engine's collective-call contract](../README.md#distributed-execution)

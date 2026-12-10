@@ -247,38 +247,43 @@ class FlashInferDecodeGraphTests(unittest.TestCase):
         self.assertIsNone(scores)
         self.assertEqual(engine.cached_length("sequence"), 3)
 
-    def test_replayed_decode_defers_module_guards_to_ordinary_calls(self):
+    def test_prepared_decode_rejects_changed_model_before_replay_or_fallback(self):
+        torch = self.torch
+        engine, reference = self.engine(batches=(1,))
+        graph = self.graphs[0]
+        block = engine.adapter.module.blocks[0]
+        tokens = torch.tensor([[6, 2, 9, 3, 5]])
+        engine.create("a")
+        engine.prefill(("a",), tokens[:, :2])
+        engine.decode(("a",), tokens[:, 2:3])
+        for length, matches in ((3, True), (4, False)):
+            with self.subTest(matches=matches), patch.object(graph, "matches", return_value=matches):
+                token = tokens[:, length:length + 1]
+                begin = len(self.events)
+                with block.register_forward_hook(lambda *args: None):
+                    with self.assertRaisesRegex(RuntimeError, "Model hooks changed"):
+                        engine.decode(("a",), token)
+                self.assertEqual(len(self.events), begin)
+                self.assertEqual(engine.cached_length("a"), length)
+                output = engine.decode(("a",), token)
+                with torch.no_grad():
+                    expected = reference(tokens[:, :length + 1])[:, -1:]
+                torch.testing.assert_close(output, expected, rtol=1e-2, atol=3e-3)
+        self.assertEqual(graph.calls, 2)
+        self.assertEqual(engine.cached_length("a"), 5)
+
+    def test_prepared_decode_checks_output_width_before_cache_append(self):
         torch = self.torch
         engine, _ = self.engine(batches=(1,))
-        guards = engine.adapter._guards
-        checks = []
-        original = guards.check
-
-        def check(*args, **kwargs):
-            checks.append(1)
-            return original(*args, **kwargs)
-
-        for key in ("a", "b"):
-            engine.create(key)
-        with patch.object(guards, "check", side_effect=check):
-            engine.prefill(("a",), torch.tensor([[1, 2]]))
-            engine.prefill(("b",), torch.tensor([[3]]))
-            self.assertEqual(len(checks), 2)
-            engine.decode(("a",), torch.tensor([[4]]))
-            self.assertEqual((len(checks), self.graphs[0].calls), (2, 1), "Replay executes no module code")
-            engine.decode(("a", "b"), torch.tensor([[5], [6]]))
-            self.assertEqual(len(checks), 3, "Unprepared shapes check before admission")
-            with patch.object(self.graphs[0], "matches", return_value=False):
-                engine.decode(("b",), torch.tensor([[7]]))
-            self.assertEqual(len(checks), 4, "A replay miss checks before ordinary execution")
-        # A changed model is rejected by its next ordinary call. (This replay
-        # double runs the Python calculation, so it cannot model a replay of
-        # the admitted computation after the change.)
-        guards.module.blocks[0].train()
-        with self.assertRaisesRegex(RuntimeError, "rebuild the inference adapter"):
-            engine.prefill(("a",), torch.tensor([[9]]))
-        self.assertFalse(engine._failed)
-        self.assertEqual(engine.cached_length("a"), 4)
+        engine.create("a")
+        engine.prefill(("a",), torch.tensor([[1, 2]]))
+        with patch.object(engine.adapter, "output_width", engine.adapter.output_width + 1):
+            with self.assertRaisesRegex(ValueError, "Adapter output width"):
+                engine.decode(("a",), torch.tensor([[3]]))
+        self.assertEqual(engine.cached_length("a"), 2)
+        output = engine.decode(("a",), torch.tensor([[3]]))
+        self.assertEqual(output.shape, (1, 1, engine.adapter.output_width))
+        self.assertEqual(engine.cached_length("a"), 3)
 
     def test_native_rms_norm_composition_replays_whole_model_decode(self):
         torch = self.torch
