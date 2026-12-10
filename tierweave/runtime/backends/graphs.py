@@ -8,6 +8,8 @@ This is not an Executor, a task merger, or a detector of Python side effects.
 from __future__ import annotations
 
 import threading
+from bisect import bisect_left
+from collections.abc import Iterable
 from typing import Any, Callable
 
 
@@ -56,34 +58,62 @@ def _binding(tensor: Any) -> tuple[int, int, int, int]:
     return storage._cdata, storage.nbytes(), tensor.storage_offset(), tensor.data_ptr()
 
 
+def _matches_borrowed(value: Any, captured: Any, spec: tuple, binding: tuple, torch: Any) -> bool:
+    if type(value) is not torch.Tensor or value.is_quantized or value.has_names():
+        return (_spec(value, torch) == spec and _binding(value) == binding
+                and _binding(captured) == binding)
+    # is_set_to compares storage identity, offset, sizes and strides in native
+    # code. The storage itself can be resized or relocated under both views.
+    return (value.layout == torch.strided and value.dtype == spec[2] and value.device == spec[3]
+            and value.requires_grad == spec[4] and not value.is_conj() and not value.is_neg()
+            and torch.Tensor.is_set_to(value, captured) and value.untyped_storage().nbytes() == binding[1]
+            and value.data_ptr() == binding[3])
+
+
 def _inputs(args: tuple[Any, ...], torch: Any, borrowed: frozenset[int] = frozenset()) -> tuple[tuple[Any, ...], ...]:
     if type(args) is not tuple or not args:
         raise TypeError("CUDA graph operands must be a nonempty tuple of Tensors")
     specs = tuple(_spec(value, torch) for value in args)
     if len({item[3] for item in specs}) != 1:
         raise ValueError("A CUDA graph calculation requires one device")
-    storage = [value.untyped_storage()._cdata for value in args]
-    if not borrowed:
-        if len(set(storage)) != len(storage):
-            raise ValueError("CUDA graph operands must not share storage")
-    elif len(set(storage)) != len(storage):
-        # A captured model can borrow many read-only views of one weight arena.
-        # Only the operands copied at replay impose an overlap restriction.
-        for index, tensor in enumerate(args):
-            if index in borrowed:
-                continue
-            if any(other != index and identity == storage[index] and _overlap(tensor, args[other])
-                   for other, identity in enumerate(storage)):
-                raise ValueError("CUDA graph copied operands must not overlap other operands")
+    if not borrowed and len({value.untyped_storage()._cdata for value in args}) != len(args):
+        raise ValueError("CUDA graph operands must not share storage")
     return specs
 
 
-def _overlap(left: Any, right: Any) -> bool:
-    # Admission already established dense, non-overlapping views on one device.
-    start, other = left.data_ptr(), right.data_ptr()
-    return (left.numel() > 0 and right.numel() > 0
-            and start < other + right.numel() * right.element_size()
-            and other < start + left.numel() * left.element_size())
+def _byte_range(value: Any, *, fixed: bool = False) -> tuple[int, int]:
+    start = value.data_ptr()
+    if not start:
+        # A lazy zero can be copied into private scratch without reading any
+        # storage. A captured, nonempty operand needs a real device address.
+        if fixed and value.numel():
+            raise ValueError("Nonempty borrowed CUDA graph operands and resources require addressable storage")
+        return 0, 0
+    return start, start + value.numel() * value.element_size()
+
+
+def _fixed_ranges(values: Iterable[Any]) -> tuple[tuple[int, int], ...]:
+    # Borrowed views of the same weight arena may partially overlap. Keep a
+    # prefix maximum so a single binary search covers all earlier intervals.
+    result = []
+    furthest = 0
+    for start, end in sorted(_byte_range(value, fixed=True) for value in values):
+        if start != end:
+            furthest = max(furthest, end)
+            result.append((start, furthest))
+    return tuple(result)
+
+
+def _overlaps(values: Iterable[Any], fixed: tuple[tuple[int, int], ...]) -> bool:
+    previous_end = 0
+    for start, end in sorted(_byte_range(value) for value in values):
+        if start == end:
+            continue
+        index = bisect_left(fixed, (end,))
+        if start < previous_end or (index and fixed[index - 1][1] > start):
+            return True
+        previous_end = end
+    return False
 
 
 def _outputs(value: Any, torch: Any, device: Any) -> tuple[tuple[Any, ...], bool]:
@@ -127,6 +157,7 @@ class PreparedCUDAGraph:
         self._borrowed: frozenset[int] = frozenset()
         self._borrowed_indices: tuple[int, ...] = ()
         self._borrowed_bindings: tuple[Any, ...] = ()
+        self._fixed_ranges: tuple[tuple[int, int], ...] = ()
         self._copied_indices: tuple[int, ...] = ()
         self._resources: tuple[Any, ...] = ()
         self._resource_specs: tuple[Any, ...] = ()
@@ -158,15 +189,23 @@ class PreparedCUDAGraph:
         if _context(self._torch) != self._context:
             return False
         try:
-            if _inputs(args, self._torch, self._borrowed) != self._specs:
+            if type(args) is not tuple or len(args) != len(self._specs):
                 return False
-            if self._borrowed and (
-                    tuple(_binding(args[index]) for index in self._borrowed_indices) != self._borrowed_bindings
-                    or tuple(_binding(self._inputs[index]) for index in self._borrowed_indices) != self._borrowed_bindings):
+            torch = self._torch
+            if self._borrowed:
+                for index, binding in zip(self._borrowed_indices, self._borrowed_bindings):
+                    if not _matches_borrowed(args[index], self._inputs[index], self._specs[index], binding, torch):
+                        return False
+                if any(_spec(args[index], torch) != self._specs[index] for index in self._copied_indices):
+                    return False
+            elif _inputs(args, torch) != self._specs:
                 return False
-            return not self._resources or (
-                tuple(_spec(value, self._torch) for value in self._resources) == self._resource_specs
-                and tuple(_binding(value) for value in self._resources) == self._resource_bindings)
+            if (self._borrowed or self._resources) and _overlaps(
+                    (args[index] for index in self._copied_indices), self._fixed_ranges):
+                return False
+            return not self._resources or all(
+                _spec(value, torch) == spec and _binding(value) == binding
+                for value, spec, binding in zip(self._resources, self._resource_specs, self._resource_bindings))
         except (TypeError, ValueError):
             return False
 
@@ -211,8 +250,10 @@ class PreparedCUDAGraph:
                     self._wait(stream)
                     with torch.no_grad():
                         for index in self._copied_indices:
-                            self._inputs[index].copy_(args[index])
-                            args[index].record_stream(stream)
+                            source = args[index]
+                            self._inputs[index].copy_(source)
+                            if source.data_ptr():
+                                source.record_stream(stream)
                         # Admission verified the same allocations, and the graph
                         # holds their storage until close drains the last use.
                         if stream != self._last_stream:
@@ -260,6 +301,7 @@ class PreparedCUDAGraph:
             self._preparation_inputs = ()
             self._call = None
             self._borrowed = frozenset()
+            self._fixed_ranges = ()
             self._copied_indices = ()
             self._borrowed_indices = self._borrowed_bindings = self._resource_specs = self._resource_bindings = ()
             self._closed = True
@@ -309,13 +351,17 @@ def prepare_cuda_graph(call: Callable[..., Any], sample_args: tuple[Any, ...], *
     resource_specs = tuple(_spec(value, torch) for value in resources)
     if any(spec[3] != prepared._device for spec in resource_specs):
         raise ValueError("CUDA graph resources and inputs must be on one device")
-    for index, resource in enumerate(resources):
-        if any(_overlap(resource, value) for value in (*sample_args, *resources[:index])):
-            raise ValueError("CUDA graph mutable resources must not overlap operands or each other")
     prepared._borrowed = borrowed
     prepared._borrowed_indices = tuple(sorted(borrowed))
     prepared._copied_indices = tuple(index for index in range(len(sample_args)) if index not in borrowed)
-    prepared._borrowed_bindings = tuple(_binding(sample_args[index]) for index in prepared._borrowed_indices)
+    borrowed_values = tuple(sample_args[index] for index in prepared._borrowed_indices)
+    if resources and _overlaps(resources, _fixed_ranges(borrowed_values)):
+        raise ValueError("CUDA graph mutable resources must not overlap operands or each other")
+    prepared._fixed_ranges = _fixed_ranges((*borrowed_values, *resources))
+    if (borrowed or resources) and _overlaps(
+            (sample_args[index] for index in prepared._copied_indices), prepared._fixed_ranges):
+        raise ValueError("CUDA graph copied operands must not overlap other operands or resources")
+    prepared._borrowed_bindings = tuple(_binding(value) for value in borrowed_values)
     prepared._resources = resources
     prepared._resource_specs = resource_specs
     prepared._resource_bindings = tuple(_binding(value) for value in resources)

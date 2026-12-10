@@ -221,6 +221,7 @@ class PreparedCudaGraphTests(unittest.TestCase):
             prepared = prepare_cuda_graph(calculate, (source,), resources=(resource,))
             self.addCleanup(prepared.close)
             prepared(source)
+            self.assertIsNone(prepared(resource, allow_miss=True))
             prepared.wait()
             resource.set_(torch.zeros(4))
             self.assertFalse(prepared.matches((source,)))
@@ -342,6 +343,61 @@ class PreparedCudaGraphTests(unittest.TestCase):
             del weight, leaf
             gc.collect()
             self.assertTrue(all(ref() is None for ref in refs))
+            prepared.close()
+
+    def test_borrowed_admission_checks_flags_allocation_and_copied_resource_overlap(self):
+        with self.native() as (torch, native), torch.no_grad():
+            weight = torch.ones(2, 2, dtype=torch.complex64)
+            arena = torch.zeros(8, dtype=torch.complex64)
+            scratch, source = arena[:4].view(2, 2), arena[4:].view(2, 2)
+
+            def calculate(query, weight):
+                scratch.copy_(query + weight)
+                if native.capturing:
+                    native.capturing.run = lambda: scratch.copy_(query + weight)
+                return scratch
+
+            prepared = prepare_cuda_graph(calculate, (source, weight), borrowed_inputs=(1,), resources=(scratch,))
+            self.addCleanup(prepared.close)
+            torch.testing.assert_close(prepared(source, weight.detach()), source + weight)
+            native.log.clear()
+            for args in ((source, weight.view(torch.int64)), (source, weight.conj()),
+                         (source, weight.detach().requires_grad_()),
+                         (source, torch.from_dlpack(weight)), (torch.from_dlpack(scratch), weight),
+                         (arena[2:6].view(2, 2), weight)):
+                self.assertFalse(prepared.matches(args))
+                self.assertIsNone(prepared(*args, allow_miss=True))
+            # Both the caller and the static view can see a resized allocation.
+            prepared.wait()
+            weight.untyped_storage().resize_(64)
+            self.assertIsNone(prepared(source, weight, allow_miss=True))
+            self.assertNotIn(("replay",), native.log)
+            prepared.close()
+
+    def test_unmaterialized_zero_operands_can_be_copied_but_not_borrowed(self):
+        with self.native() as (torch, native), torch.no_grad():
+            with torch.enable_grad():
+                leaf = torch.ones(4, requires_grad=True)
+                zeros = tuple(torch.autograd.grad(leaf.sgn().sum(), leaf)[0] for _ in range(2))
+            if any(value.data_ptr() for value in zeros):
+                self.skipTest("Requires a Torch sgn backward with unmaterialized zeros")
+            weight = torch.ones(4)
+
+            def calculate(left, right, weight):
+                result = left + right + weight
+                if native.capturing:
+                    native.capturing.run = lambda: result.copy_(left + right + weight)
+                return result
+
+            args = (*zeros, weight)
+            for options in (dict(borrowed_inputs=(0,)), dict(resources=(zeros[0],))):
+                with self.assertRaisesRegex(ValueError, "addressable storage"):
+                    prepare_cuda_graph(calculate, args, **options)
+            self.assertFalse(native.log)
+            prepared = prepare_cuda_graph(calculate, args, borrowed_inputs=(2,))
+            self.addCleanup(prepared.close)
+            torch.testing.assert_close(prepared(*args), weight)
+            self.assertEqual(native.log.count(("retain_input", "caller")), 1)
             prepared.close()
 
     def test_wait_orders_external_updates_and_keeps_failed_work_and_owner_alive(self):

@@ -23,6 +23,7 @@ from .resources import plan_inference
 
 
 _FULL_LOGITS = object()
+_DECODE_POLL_SECONDS = 0.00002
 
 
 class InferenceEngine:
@@ -158,6 +159,8 @@ class InferenceEngine:
                     if self._drain_error is None:
                         self.weights.release_weights(probe)
                 self._wait_decode = getattr(adapter, "wait_decode", None)
+                self._prepared_decode_batches = (frozenset(getattr(adapter, "prepared_decode_batches", ()))
+                                                 if self.parallel is None else frozenset())
                 record = operations.record_external_event
                 self._ready = record() if record is not None else None
                 if self._pipeline is None:
@@ -346,7 +349,11 @@ class InferenceEngine:
                 graph = self._graph.bind((staged, reservation, lease, phase, rows))
                 error = None
                 try:
-                    result = self.executor.run(graph, outputs=("logits",))
+                    # Replay admission can still miss inside forward. This hint applies
+                    # to one local decode transaction whose exact batch was prepared.
+                    poll_cap = (_DECODE_POLL_SECONDS if phase == "decode" and len(ids) in self._prepared_decode_batches
+                                else None)
+                    result = self.executor.run(graph, outputs=("logits",), max_poll_seconds=poll_cap)
                 except BaseException as cause:
                     error = cause
                     self._failed = True

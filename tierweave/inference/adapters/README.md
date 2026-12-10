@@ -181,6 +181,8 @@ Output shape follows the explicit `[batch, query]` positions, so later stages
 can consume hidden tensors. Guarded stage metadata and layout identity cannot
 change after adaptation. There is no separate pipeline injection mechanism.
 
+## Model guards
+
 Configuration guards cover explicit computation and preparation requirements:
 known Torch implementations' mathematical fields (for example RMSNorm epsilon,
 Embedding renormalization and GELU approximation), declared forward-effect
@@ -210,6 +212,15 @@ lookups. Class changes invalidate this access shortcut, then normal lookup
 compares the effective value against the original expectation. They do not
 automatically reject a model whose guarded values remain unchanged. Descriptors,
 custom attribute handlers and registered-slot collisions retain normal lookup.
+
+After successful local whole-model capture, a hook-free model with ordinary
+Python attribute lookup can reuse a validated set of bindings. On supported
+CPython/PyTorch builds the adapter checks dictionary revisions for the module
+namespaces and registries, along with the current classes and hook maps.
+A change sends the current call through full admission before it can touch
+KV. Parameter geometry is checked separately because a tensor can change
+shape without replacing its registry entry. Adapters with dynamic providers
+or without a dictionary revision facility use the regular checks.
 
 Static layout declarations reuse their prepared result while the declaration
 reference and absence of a provider remain valid. Dynamic providers are queried

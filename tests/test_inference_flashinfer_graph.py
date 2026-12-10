@@ -21,7 +21,7 @@ class _Replay:
         self.events = events
         self.calls = 0
         self.closed = False
-        self.failure = self.close_failure = None
+        self.failure_after_forward = self.close_failure = None
         self.on_close = None
         # Exercise the setup calculation on unassigned pages with actual loaded
         # weights, just as native warmup/capture do before a request exists.
@@ -54,14 +54,15 @@ class _Replay:
             return None
         self.calls += 1
         self.events.append(("replay", self))
-        if self.failure is not None:
-            raise self.failure
         if not self.matches(values):
             raise ValueError("graph bindings changed")
         for index, (target, source) in enumerate(zip(self.inputs, values)):
             if index not in self.borrowed:
                 target.copy_(source)
-        return self.call(*self.inputs).detach().clone()
+        result = self.call(*self.inputs)
+        if self.failure_after_forward is not None:
+            raise self.failure_after_forward
+        return result.detach().clone()
 
     def close(self):
         if self.closed:
@@ -297,6 +298,29 @@ class FlashInferDecodeGraphTests(unittest.TestCase):
             expected = reference(torch.tensor([[1, 2, 3]]))[:, -1:]
         torch.testing.assert_close(output, expected, rtol=1e-2, atol=3e-3)
 
+    def test_only_prepared_decode_batches_select_short_completion_polling(self):
+        engine, _ = self.engine(batches=(1,))
+        for key in ("a", "b"):
+            engine.create(key)
+        token = self.torch.tensor([[1]])
+        with patch.object(engine.executor, "run", wraps=engine.executor.run) as run:
+            engine.prefill(("a",), token)
+            engine.prefill(("b",), token)
+            engine.decode(("a",), token)
+            engine.decode(("a", "b"), token.repeat(2, 1))
+            with patch.object(self.graphs[0], "matches", return_value=False):
+                engine.decode(("a",), token)
+            self.assertEqual([call.kwargs["max_poll_seconds"] for call in run.call_args_list],
+                             [None, None, 0.00002, None, 0.00002])
+        self.assertEqual(self.graphs[0].calls, 1)
+
+        eager, _ = self.engine(batches=())
+        eager.create("a")
+        eager.prefill(("a",), token)
+        with patch.object(eager.executor, "run", wraps=eager.executor.run) as run:
+            eager.decode(("a",), token)
+        self.assertIsNone(run.call_args.kwargs["max_poll_seconds"])
+
     def test_unprepared_batch_uses_ordinary_math_without_new_capture(self):
         torch = self.torch
         engine, reference = self.engine(batches=(1,))
@@ -326,12 +350,13 @@ class FlashInferDecodeGraphTests(unittest.TestCase):
         engine, _ = self.engine(batches=(1,))
         engine.create("a")
         engine.prefill(("a",), torch.tensor([[1, 2]]))
-        self.graphs[0].failure = RuntimeError("native replay failed")
-        runs = sum(wrapper.runs for wrapper in self.graph_wrappers)
+        self.graphs[0].failure_after_forward = RuntimeError("native replay failed")
+        begin = len(self.events)
         with self.assertRaisesRegex(RuntimeError, "native replay failed"):
             engine.decode(("a",), torch.tensor([[3]]))
         self.assertEqual(sum(graph.calls for graph in self.graphs), 1)
-        self.assertEqual(sum(wrapper.runs for wrapper in self.graph_wrappers), runs)
+        events = self.events[begin:]
+        self.assertEqual(events.count(("append", None)), len(engine.adapter.cache_specs))
         self.assertEqual(engine.cache.length("a"), 2)
         self.assertEqual(engine.cache.used_pages, 1)
         self.assertTrue(engine._failed)

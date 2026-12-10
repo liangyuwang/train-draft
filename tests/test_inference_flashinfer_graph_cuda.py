@@ -40,8 +40,16 @@ class FlashInferDecodeGraphCUDA(unittest.TestCase):
                     self.assertEqual(logits.shape, (1, 1, model.config.vocab_size))
                     return logits
                 with patch.object(PreparedCUDAGraph, "__call__", replay):
-                    output = engine.decode(("a",), torch.tensor([[3]]))
-                self.assertEqual(len(replays), int(enabled))
+                    first = engine.decode(("a",), torch.tensor([[3]]))
+                    norm = model.head.norm
+                    with patch.object(norm, "eps", norm.eps + 0.5):
+                        with self.assertRaisesRegex(RuntimeError, "configuration"):
+                            engine.decode(("a",), torch.tensor([[4]]))
+                    self.assertEqual(len(replays), int(enabled))
+                    self.assertEqual(engine.cached_length("a"), 3)
+                    second = engine.decode(("a",), torch.tensor([[4]]))
+                self.assertEqual(len(replays), 2 * int(enabled))
+                output = (first, second)
                 if expected is None:
                     expected = output
                 else:

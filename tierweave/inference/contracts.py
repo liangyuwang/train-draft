@@ -109,7 +109,10 @@ class InferenceAdapter(Protocol):
     calculations requiring both the loaded weights and the newly allocated empty
     cache. The engine confirms setup completion before releasing the lease.
     An adapter can provide ``wait_decode()`` to order the next call's metadata
-    updates after its previous replay on the consuming stream.
+    updates after its previous replay on the consuming stream. After setup, a
+    local adapter may expose ``prepared_decode_batches``, an immutable tuple of
+    batch sizes with a prepared whole-model decode graph. These shapes select
+    shorter completion polling for that call, including a later replay miss.
     Parameter dtypes describe individual physical slots, including quantized
     payloads and scales. Logits and KV storage have independent dtype contracts.
     """

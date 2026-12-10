@@ -91,7 +91,9 @@ integrate through the [fused operation contract](../../docs/fused_operations.md)
 
 The executor can delegate completion polling to the backend using a snapshot
 in submission order. Torch's native path omits redundant same-stream waits and
-queries each stream only through its first unfinished event in a sweep. Each
+queries each stream only through its first unfinished event in a sweep.
+`Executor.run(max_poll_seconds=...)` can tighten the idle sleep cap for
+one execution. Each
 task retains its own completion and resource-release boundary. Other backends
 keep individual `done()` checks; stream identity and CUDA ordering stay in
 [the backend](backends/README.md).

@@ -215,16 +215,23 @@ class ReadyQueueTests(unittest.TestCase):
         self.assertEqual(backend.submitted, ["running", "gated"])
         self.assertGreater(backend.checked["gated"], 1)
 
-    def test_idle_polling_uses_bounded_adaptive_delay(self):
+    def test_idle_polling_uses_the_tighter_cap_for_one_run(self):
         backend = _Backend({"task": 10})
         graph = TaskGraph()
-        graph.add(Task("task", Lane.COMPUTE, lambda c: None))
-        with patch("tierweave.runtime.executor.time.sleep") as sleep:
-            Executor(backend, poll_seconds=0.0005).run(graph)
-        delays = [call.args[0] for call in sleep.call_args_list]
-        self.assertEqual(delays[0], 0.00001)
-        self.assertEqual(delays, sorted(delays))
-        self.assertEqual(max(delays), 0.0005)
+        graph.add(Task("task", Lane.COMPUTE, lambda c: 7))
+        executor = Executor(backend, poll_seconds=0.0005)
+        for cap, expected in ((0.00002, 0.00002), (None, 0.0005), (0.001, 0.0005)):
+            with self.subTest(cap=cap), patch("tierweave.runtime.executor.time.sleep") as sleep:
+                result = executor.run(graph, outputs=("task",), max_poll_seconds=cap)
+                self.assertEqual(result.outputs["task"], 7)
+                self.assertTrue(backend.handles["task"].ready)
+                delays = [call.args[0] for call in sleep.call_args_list]
+                self.assertEqual(delays[0], 0.00001)
+                self.assertEqual(delays, sorted(delays))
+                self.assertEqual(max(delays), expected)
+        for invalid in (-1, float("nan"), True):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                executor.run(graph, max_poll_seconds=invalid)
 
 
 if __name__ == "__main__":

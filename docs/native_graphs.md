@@ -81,10 +81,15 @@ if that completion fails; this is not a per-token synchronization.
 
 `matches(args)` and replay use the same checks for tensor geometry, borrowed
 and resource storage bindings, and the native execution context. A changed
-stride can cause a miss even when the data pointer is unchanged. The caller
+stride can cause a miss even when the data pointer is unchanged. For ordinary
+dense borrowed tensors, PyTorch's `is_set_to` compares storage, offset, sizes
+and strides against the captured view. Admission also checks the allocation
+size and address. The fixed operand and resource byte ranges are prepared
+once so each call can check copied inputs for overlap. The caller
 can select ordinary execution on a pre-submission miss. Consecutive replays
 on one stream reuse its registration for the validated borrowed storage and
-resources. Each call records its copied operands on the consuming stream.
+resources. Each call records the source storage of its copied operands on the
+consuming stream.
 Closed graphs and native execution failures raise.
 `close()` drains actual use before releasing storage. Failed drains retain
 references; a preparation whose cleanup cannot complete is quarantined rather
@@ -191,7 +196,10 @@ GELU or SwiGLU MLP and a linear vocabulary projection. Each call checks the
 prepared model's guards during admission, including eval mode, module
 structure, hooks and declared computation attributes. This lets the engine
 reject a changed model before reserving KV pages or entering model collectives.
-Other model families and model-parallel compositions keep their own execution. The default `auto`
+After local capture, eligible module trees can use the adapter's
+[revision checks](../tierweave/inference/adapters/README.md#model-guards)
+for warm admission. Other model families and model-parallel compositions keep
+their own execution. The default `auto`
 Attention selects the eligible native backend once at setup. Explicit SDPA
 keeps its Torch cache execution. See the
 [component selection contract](component_backends.md#flashinfer-cached-attention).
@@ -219,18 +227,27 @@ library-private allocations remain additional unknown costs.
 
 A call follows this order.
 
-1. The engine reserves pages and acquires the current weight reader.
+1. The engine checks the adapter, reserves pages and acquires the current
+   weight reader. Distributed participants agree on admission before execution.
 2. On the compute lane the cache constructs the invocation views. Each distinct
    FlashInfer backend prepares the native plan for the phase, query length,
    exact sequence lengths and ordered pages. Compatible layers share that
    plan. The backend updates fixed buffers and orders writes after prior use.
    Pinned upload sources remain live through transfer completion.
 3. A matching decode replays the entire device calculation with the current
-   tokens and positions. Ordinary forward uses the same batch planning phase.
+   tokens and positions. A binding or geometry miss can select ordinary
+   forward before native submission, using the same batch plan.
 4. The logits task returns an independent CPU result. After confirmed success,
    the engine commits the append and releases its weight reader. Failure paths
-   drain submitted work before rollback. Unconfirmed native completion retains
-   the affected storage.
+   drain submitted work before rollback. A replay can already have written KV
+   when an error surfaces. The engine propagates that failure and retains the
+   affected resources until native completion is confirmed.
+
+For a local decode whose exact batch size was captured at setup, the engine
+caps the executor's idle polling interval at 20 microseconds for that call.
+The cap still applies if a later operand check selects ordinary forward.
+Prefill, other batch sizes and model-parallel calls use the executor's
+configured interval.
 
 The adapter also supports independent, explicitly selected native computation.
 `compute_graph_rows` selects flattened token counts for local FlashInfer FP8

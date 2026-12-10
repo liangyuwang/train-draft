@@ -1,5 +1,34 @@
 # Validation boundaries
 
+## Checked warm decode admission and completion polling (2026-12-10)
+
+On macOS ARM64, CPython 3.11.10 and PyTorch 2.5.1, two GPT adapters checked
+the same unchanged meta-device model with hidden size 16, two heads and one
+Torch CPU thread. The warm adapter used the local decode revision checks.
+Seven rounds alternated the order of 100 checks per adapter. Median host
+time per `adapter.check()` fell from 0.315 to 0.055 ms for 12 layers and
+from 1.109 to 0.181 ms for 48 layers.
+
+The host graph-admission comparison used two copied tensors, 488 borrowed
+tensors and 96 resources. Real CPU tensors exercised the layout and storage
+checks with the CUDA device requirement lifted. Median time per
+`matches()` fell from 0.443 to 0.265 ms for separate allocations and from
+0.486 to 0.266 ms for a shared arena, relative to `b9ae342`.
+
+In 120 pairs of short CPU backend tasks, reducing the idle polling cap from
+500 to 20 microseconds reduced the median time from task completion to
+executor return from 445 to 35 microseconds. Median scheduler-thread CPU
+time per call increased from 115 to 395 microseconds.
+
+Full unittest discovery ran 2,327 tests in 138 seconds, with 44 skips and
+zero failures. Coverage included same-size module replacements, same-address
+tensor layout changes, a fault after KV writes and multi-rank Gloo inference.
+
+The [decode latency benchmark](../scripts/benchmark_decode_graph.py)
+reported `not_run` because this host has no NVIDIA GPU. End-to-end acceptance
+requires completed decode latency and greedy inter-token latency on the
+same NVIDIA workload as the baseline.
+
 ## Training graph and adapter overhead (2026-12-10)
 
 Compared with `54b5ce6` on Apple M4 CPU, using Python 3.11.10, PyTorch 2.5.1,
@@ -102,8 +131,8 @@ reported `not_run` on this host because it requires an NVIDIA GPU.
 The following measurements compare PR revision `abcafd2` with `54b5ce6` on
 one NVIDIA H100 80GB HBM3 with PyTorch 2.14.0+cu130 and FlashInfer
 0.7.6.post1. The measured revision deferred module checks, used a pointer-based
-replay shortcut and shortened executor polling. The revised implementation
-restores admission and the default polling interval. Its end-to-end CUDA
+replay shortcut and shortened executor polling. Revision `ab1f11d`
+restored admission and the default polling interval. Its end-to-end CUDA
 decode latency still requires a new measurement.
 
 For GPT-2 1.5B shapes at batch 1, a `54b5ce6` decode

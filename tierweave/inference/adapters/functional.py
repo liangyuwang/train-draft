@@ -312,7 +312,13 @@ class TorchModelAdapter:
         self._decode.prepare(self._decode_batches, lease, injection=self._injection,
                              aliases=self._aliases, cache=cache, backends=self.cache_backends,
                              device=self._device)
+        self._guards.enable_decode_guard()
         self.wait_decode = self._decode.wait
+
+    @property
+    def prepared_decode_batches(self) -> tuple[int, ...]:
+        """Batch sizes available for whole-model replay after successful preparation."""
+        return self._decode_batches if self.wait_decode is not None else ()
 
     def forward(self, tokens: Any, lease: Any, *, positions: Any, cache: Mapping[str, Any]) -> Any:
         import torch
@@ -347,6 +353,7 @@ class TorchModelAdapter:
         if self._decode is not None:
             self._decode.close()
             self._decode = self.wait_decode = None
+        self._guards.release_decode_guard()
         for backend in {id(value): value for value in self.cache_backends.values() if value is not None}.values():
             backend.close()
         if self._compute is not None:

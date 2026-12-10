@@ -375,5 +375,84 @@ class InferenceGuardCacheTests(unittest.TestCase):
             adapter.check()
 
 
+class PreparedDecodeGuardTests(InferenceGuardCacheTests):
+    """Exercise the same mutation contracts with local replay admission enabled."""
+
+    def adapter(self, module=None, **kwargs):
+        adapter = super().adapter(module, **kwargs)
+        adapter._guards.enable_decode_guard()
+        adapter.check()
+        return adapter
+
+    def test_warm_hit_and_same_length_child_registry_replacement(self):
+        adapter = self.adapter()
+        native = getattr(getattr(self.torch._C, "_dynamo", None), "guards", None)
+        if sys.implementation.name == "cpython" and hasattr(native, "dict_version"):
+            self.assertIsNotNone(adapter._guards._decode_guard)
+            with patch.object(adapter._guards, "_attribute_classes_current", side_effect=AssertionError("full check")):
+                adapter.check()
+        children = self.model._modules
+        with patch.dict(children, head=self.torch.nn.Identity().eval()):
+            with self.assertRaisesRegex(RuntimeError, "structure"):
+                adapter.check()
+        adapter.check()
+        self.model._modules = dict(children)
+        adapter.check()
+        self.model._modules["head"] = self.torch.nn.Identity().eval()
+        with self.assertRaisesRegex(RuntimeError, "structure"):
+            adapter.check()
+
+    def test_external_configuration_owner_keeps_live_checks(self):
+        from types import SimpleNamespace
+
+        owner = SimpleNamespace(scale=1.0)
+        adapter = self.adapter()
+        adapter._guards.add_attributes(owner, ("scale",))
+        adapter.check()
+        self.assertIsNone(adapter._guards._decode_guard)
+        owner.scale = 2.0
+        with self.assertRaisesRegex(RuntimeError, "configuration attribute 'scale'"):
+            adapter.check()
+
+    def test_copy_into_empty_registry_is_observed(self):
+        adapter = self.adapter()
+        adapter.check()
+        buffers = self.model._buffers
+        self.assertFalse(buffers)
+        buffers.update({"unexpected": self.torch.tensor(1)})
+        with self.assertRaisesRegex(RuntimeError, "structure"):
+            adapter.check()
+        buffers.clear()
+        adapter.check()
+
+    def test_unavailable_dictionary_revision_uses_ordinary_checks(self):
+        adapter = self.adapter()
+        adapter._guards._decode_guard = None
+        with patch.object(adapter._guards, "_decode_revision", side_effect=RuntimeError("unavailable")):
+            adapter.check()
+        self.assertIsNone(adapter._guards._decode_guard)
+        with self.model.register_forward_hook(lambda *args: None):
+            with self.assertRaisesRegex(RuntimeError, "hooks"):
+                adapter.check()
+
+    def test_equal_tuple_replacement_cannot_freeze_mutable_configuration(self):
+        self.model.setting = (4,)
+        adapter = self.adapter(guard_attributes=(("", "setting"),))
+        changing = self.torch.tensor(4)
+        self.model.setting = (changing,)
+        adapter.check()
+        changing.fill_(5)
+        with self.assertRaisesRegex(RuntimeError, "configuration attribute 'setting'"):
+            adapter.check()
+
+    def test_global_hook_is_observed_after_warm_hit(self):
+        adapter = self.adapter()
+        adapter.check()
+        with self.torch.nn.modules.module.register_module_forward_hook(lambda *args: None):
+            with self.assertRaisesRegex(RuntimeError, "hooks"):
+                adapter.check()
+        adapter.check()
+
+
 if __name__ == "__main__":
     unittest.main()

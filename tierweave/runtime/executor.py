@@ -61,6 +61,13 @@ class ExecutionResult:
         }, indent=2))
 
 
+def _poll_interval(seconds: float) -> float:
+    if (isinstance(seconds, bool) or not isinstance(seconds, (int, float))
+            or not math.isfinite(seconds) or seconds < 0):
+        raise ValueError("Completion polling requires a finite nonnegative interval")
+    return seconds
+
+
 class Executor:
     """Submit independent work without turning CUDA dependencies into host waits.
 
@@ -76,10 +83,7 @@ class Executor:
         self, backend: Backend, *, capacities: Mapping[str, int] | None = None,
         max_in_flight: int = 64, poll_seconds: float = 0.0005, trace: bool = True,
     ) -> None:
-        if (isinstance(max_in_flight, bool) or not isinstance(max_in_flight, int) or
-                max_in_flight <= 0 or isinstance(poll_seconds, bool) or
-                not isinstance(poll_seconds, (int, float)) or
-                not math.isfinite(poll_seconds) or poll_seconds < 0):
+        if isinstance(max_in_flight, bool) or not isinstance(max_in_flight, int) or max_in_flight <= 0:
             raise ValueError("Invalid executor bounds")
         self.backend = backend
         configured = dict(capacities or {})
@@ -89,13 +93,18 @@ class Executor:
                 raise ValueError("Resource capacities require nonempty names and positive integers")
         self.capacities = MappingProxyType(configured)
         self.max_in_flight = max_in_flight
-        self.poll_seconds = poll_seconds
+        self.poll_seconds = _poll_interval(poll_seconds)
         if type(trace) is not bool:
             raise TypeError("trace must be a bool")
         self.trace = trace
         self._run_lock = threading.Lock()
 
-    def run(self, graph: TaskGraph, *, outputs: Sequence[str] = ()) -> ExecutionResult:
+    def run(self, graph: TaskGraph, *, outputs: Sequence[str] = (),
+            max_poll_seconds: float | None = None) -> ExecutionResult:
+        """Execute the graph, optionally capping idle polling sleeps for this call."""
+        poll_seconds = self.poll_seconds
+        if max_poll_seconds is not None:
+            poll_seconds = min(poll_seconds, _poll_interval(max_poll_seconds))
         if not self._run_lock.acquire(blocking=False):
             raise RuntimeError("Executor.run is not reentrant")
         acquired_backend = False
@@ -151,7 +160,7 @@ class Executor:
             if callable(begin_graph):
                 begin_graph(graph)
             execution_started = True
-            return self._run(graph, wanted, plan)
+            return self._run(graph, wanted, plan, poll_seconds)
         except BaseException:
             failed = True
             raise
@@ -168,7 +177,7 @@ class Executor:
                 self._run_lock.release()
 
     def _run(
-        self, graph: TaskGraph, wanted: set[str], plan: GraphExecutionPlan,
+        self, graph: TaskGraph, wanted: set[str], plan: GraphExecutionPlan, poll_seconds: float,
     ) -> ExecutionResult:
         bound_natively = (
             getattr(self.backend, "supports_execution_bindings", False)
@@ -213,7 +222,7 @@ class Executor:
         profiler = getattr(self.backend, "profiler", None)
         ready_times: dict[str, float] = {}
         observed_waits: dict[str, set[str]] = {}
-        initial_delay = min(self.poll_seconds, 0.00001)
+        initial_delay = min(poll_seconds, 0.00001)
         delay = initial_delay
 
         def enqueue(key: str) -> None:
@@ -374,7 +383,7 @@ class Executor:
                     # CUDA events still need polling. Start with a short yield
                     # after progress and back off only while nothing changes.
                     time.sleep(delay)
-                    delay = min(self.poll_seconds, delay * 2)
+                    delay = min(poll_seconds, delay * 2)
                 else:
                     delay = initial_delay
         except BaseException:

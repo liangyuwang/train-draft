@@ -7,7 +7,10 @@ normal validation path instead of being treated as static metadata.
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import fields, is_dataclass
+from inspect import getattr_static
+import sys
 from types import FunctionType, GetSetDescriptorType, MethodType
 from typing import Any, Mapping, Sequence
 
@@ -44,6 +47,153 @@ def _configuration_value(value: Any) -> bool:
             and all(_configuration_value(getattr(value, field.name)) for field in fields(value)))
 
 
+def _class_fields(namespace, names):
+    absent = frozenset(names).difference(namespace)
+    present = tuple((name, namespace[name]) for name in names if name not in absent)
+    return namespace, absent, present
+
+
+def _classes_current(mros, declarations):
+    for kind, mro in mros.items():
+        if kind.__mro__ is not mro:
+            return False
+    for namespace, absent, present in declarations:
+        if not namespace.keys().isdisjoint(absent):
+            return False
+        for name, value in present:
+            if namespace.get(name, _ABSENT) is not value:
+                return False
+    return True
+
+
+class _DecodeModelGuard:
+    """Recheck ordinary model bindings using observable dictionary revisions.
+
+    Only a fully checked, hook-free model with ordinary attribute lookup can
+    use this proof. Dictionary revisions certify references, never tensor
+    geometry. Parameter shapes keep their separate injection-schema check.
+    """
+
+    @classmethod
+    def prepare(cls, guards, revision):
+        from torch import nn
+
+        original_getattr = getattr(sys.modules.get("torch.fx._symbolic_trace"), "_orig_module_getattr", None)
+        if (original_getattr is None or getattr_static(nn.Module, "__getattr__") is not original_getattr
+                or guards.has_hooks):
+            return None
+        fields = {"training", "_modules", "_parameters", "_buffers", *_HOOKS, *_PREPARED_ATTRIBUTES}
+        owners = {id(module) for _, module in guards.nodes}
+        for owner, name, original, identity in guards._configuration_guards.values():
+            # An equal replacement can contain mutable values, e.g. a scalar
+            # Tensor comparing equal to an integer inside a tuple. Fall back
+            # unless lookup still returns the original immutable binding.
+            if (id(owner) not in owners or getattr_static(owner, name, _ABSENT) is not original
+                    or not identity and type(original) not in (str, int, float, bool, type(None), tuple)):
+                return None
+            fields.add(name)
+        plan = cls()
+        plan.revision = revision
+        plan.objects, plan.namespaces, plan.registries, plan.empty = [], [], [], []
+        plan.classes, plan.bases = {}, {}
+        records = {}
+        for (module, kind, _, _, _, metadata), layout in zip(guards._modules, guards.layouts):
+            if (type(module) is not kind or not plan._class(kind, fields, original_getattr)
+                    or type(module.__dict__) is not dict or module.__dict__.get("training") is not False
+                    or getattr_static(module, "parameter_layout_contract", None) is not None
+                    or getattr_static(module, "_tierweave_parameter_layout_contract", None) is not layout[3]):
+                return None
+            namespace = module.__dict__
+            plan.objects.append((module, kind, namespace))
+            plan.namespaces.append(namespace)
+            for name in ("_modules", "_parameters", "_buffers"):
+                registry = namespace.get(name)
+                if type(registry) is not dict or not registry.keys().isdisjoint(fields):
+                    return None
+                plan.registries.append(registry)
+            for name in _HOOKS:
+                hooks = namespace.get(name)
+                if type(hooks) not in (dict, OrderedDict) or hooks:
+                    return None
+                plan.empty.append(hooks)
+            for name, original, _ in metadata:
+                value = namespace.get(name, _ABSENT)
+                if value is _ABSENT or (type(type(value)) is type and type(value) in (*_PLAIN_TYPES, MethodType)):
+                    continue
+                # Bound class methods have an immutable __func__. An instance
+                # record can gain its own __func__, which changes _identity().
+                if value is not original:
+                    return None
+                records[id(value)] = value
+        for value in records.values():
+            kind = type(value)
+            if (not plan._class(kind, {"__func__"}, _ABSENT)
+                    or getattr_static(value, "__func__", _ABSENT) is not _ABSENT):
+                return None
+            namespace = getattr(value, "__dict__", None)
+            if namespace is not None:
+                if type(namespace) is not dict:
+                    return None
+                plan.namespaces.append(namespace)
+            plan.objects.append((value, kind, namespace))
+        plan.global_hooks = tuple((owner, name, getattr(owner, name)) for owner, name, _ in guards._hooks
+                                  if name.startswith("_global"))
+        if any(type(mapping) not in (dict, OrderedDict) for _, _, mapping in plan.global_hooks):
+            return None
+        # Some CPython/Torch watchers ignore CLONED when an empty target
+        # updates from another dict. Test empty mappings directly. A nonempty
+        # target must first be cleared (a version change) before such a clone.
+        plan.empty.extend(mapping for mapping in (*plan.namespaces, *plan.registries) if not mapping)
+        plan.namespaces = tuple(mapping for mapping in plan.namespaces if mapping)
+        plan.registries = tuple(mapping for mapping in plan.registries if mapping)
+        plan.namespace_versions = plan.versions(plan.namespaces)
+        plan.registry_versions = plan.versions(plan.registries)
+        if plan.namespace_versions is None or plan.registry_versions is None:
+            return None
+        plan.class_fields = tuple(_class_fields(ns, names) for ns, names in plan.bases.values())
+        del plan.bases
+        return plan
+
+    def _class(self, kind, fields, missing):
+        if type(kind) is not type or getattr_static(kind, "__getattr__", _ABSENT) is not missing:
+            return False
+        if kind in self.classes:
+            return True
+        lookup = getattr_static(kind, "__getattribute__")
+        if lookup is not object.__getattribute__ and lookup is not tuple.__getattribute__:
+            return False
+        names = fields | {"__getattribute__", "__getattr__", "__dict__"}
+        for base in kind.__mro__:
+            namespace = vars(base)
+            if "__dict__" in namespace and type(namespace["__dict__"]) is not GetSetDescriptorType:
+                return False
+            for name in fields.intersection(namespace):
+                value_type = type(namespace[name])
+                if type(value_type) is not type or value_type not in (*_PLAIN_TYPES, FunctionType):
+                    return False
+            tracked = self.bases.setdefault(base, (namespace, set()))[1]
+            tracked.update(names)
+        self.classes[kind] = kind.__mro__
+        return True
+
+    def versions(self, mappings):
+        try:
+            return tuple(map(self.revision, mappings))
+        except (RuntimeError, SystemError, TypeError, ValueError):
+            # Dictionary watchers are optional on some Torch/Python builds.
+            return None
+
+    def bindings_current(self):
+        if not _classes_current(self.classes, self.class_fields):
+            return False
+        for obj, kind, namespace in self.objects:
+            if type(obj) is not kind or (namespace is not None and obj.__dict__ is not namespace):
+                return False
+        return (self.versions(self.namespaces) == self.namespace_versions and not any(self.empty)
+                and all(getattr(owner, name) is mapping and not mapping
+                        for owner, name, mapping in self.global_hooks))
+
+
 class PreparedModelGuards:
     """One adapter's model snapshot and prepared attribute comparison plan.
 
@@ -60,6 +210,7 @@ class PreparedModelGuards:
         import torch.nn.modules.module as module_runtime
 
         self.module, self.nodes = module, nodes
+        self._decode_revision = self._decode_guard = None
         modules = tuple(child for _, child in nodes)
         self._attribute_defaults = {}
         self._class_mros = {}
@@ -140,9 +291,7 @@ class PreparedModelGuards:
                 for base in mro:
                     if base not in self._class_attributes:
                         namespace = vars(base)
-                        absent = frozenset(name for name in names if name not in namespace)
-                        present = tuple((name, namespace[name]) for name in names if name in namespace)
-                        self._class_attributes[base] = namespace, absent, present
+                        self._class_attributes[base] = _class_fields(namespace, names)
                 for name in _PREPARED_ATTRIBUTES:
                     value = next((vars(base)[name] for base in mro if name in vars(base)), _ABSENT)
                     if value is _ABSENT or type(value) in (*_PLAIN_TYPES, FunctionType):
@@ -153,17 +302,7 @@ class PreparedModelGuards:
                 for name, value in defaults.items()}
 
     def _attribute_classes_current(self) -> bool:
-        for cls, mro in self._class_mros.items():
-            if cls.__mro__ is not mro:
-                return False
-        for namespace, absent, present in self._class_attributes.values():
-            # A class namespace is a live mapping proxy, including new descriptors.
-            if not namespace.keys().isdisjoint(absent):
-                return False
-            for name, original in present:
-                if namespace.get(name, _ABSENT) is not original:
-                    return False
-        return True
+        return _classes_current(self._class_mros, self._class_attributes.values())
 
     def add_attributes(self, owner: Any, names: Sequence[str]) -> None:
         """Resolve an adapter's explicit configuration requirements at setup."""
@@ -174,8 +313,40 @@ class PreparedModelGuards:
             if not _configuration_value(value):
                 raise TypeError("Guarded configuration must contain immutable scalar, tuple or frozen-dataclass values")
             self._configuration_guards[id(owner), name] = (owner, name, value, is_dataclass(value))
+        self._decode_guard = None
+
+    def enable_decode_guard(self):
+        """Enable optional revision checks only after local model graph preparation."""
+        import torch
+
+        native = getattr(getattr(getattr(torch, "_C", None), "_dynamo", None), "guards", None)
+        revision = getattr(native, "dict_version", None)
+        if sys.implementation.name == "cpython" and callable(revision):
+            probe = {"field": False}
+            try:
+                before = revision(probe)
+                probe["field"] = True
+                if type(before) is not int or revision(probe) == before:
+                    return
+            except (RuntimeError, SystemError, TypeError, ValueError):
+                return
+            self._decode_revision = revision
+            self.check(dynamic_topology=False)
+
+    def release_decode_guard(self):
+        self._decode_guard = self._decode_revision = None
 
     def check(self, *, dynamic_topology: bool) -> None:
+        guard = self._decode_guard
+        same_bindings = guard is not None and not dynamic_topology and guard.bindings_current()
+        versions = guard.versions(guard.registries) if same_bindings else None
+        if versions is not None and versions == guard.registry_versions:
+            return
+        # Collect fresh evidence *before* full validation. A dynamic provider
+        # that writes during validation must never certify its resulting state.
+        candidate = None
+        if not same_bindings and not dynamic_topology and self._decode_revision is not None:
+            candidate = _DecodeModelGuard.prepare(self, self._decode_revision)
         if dynamic_topology:
             current = tuple(self.module.named_modules())
             if len(current) != len(self.nodes) or any(
@@ -232,3 +403,11 @@ class PreparedModelGuards:
             current = get_parameter_layout_contract(module)
             if current is not original and current != original:
                 raise RuntimeError("Parameter layout declarations changed; rebuild the inference adapter")
+        if same_bindings and versions is not None:
+            # Ordinary parameter injection restores the original slots after
+            # prefill, but its temporary writes advance registry revisions.
+            guard.registry_versions = versions
+        elif self._decode_revision is not None and not dynamic_topology:
+            self._decode_guard = candidate
+            if candidate is None:
+                self._decode_revision = None
