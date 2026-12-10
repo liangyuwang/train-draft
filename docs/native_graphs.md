@@ -189,7 +189,7 @@ the captured calculation. Prefill and unprepared batch sizes use the ordinary
 forward with the same weights.
 
 The adapter admits the bundled sequential GPT composition with learned embedding,
-the `rms_norm` implementation, FlashInfer-backed Attention, dense GELU or
+the `rms_norm` or `torch_rms_norm` implementation, FlashInfer-backed Attention, dense GELU or
 SwiGLU MLP and a linear vocabulary projection. Admission checks the concrete implementations, eval
 mode, precision, module structure and hooks. A replayed decode executes no
 module code, so its warm call defers the module guard walk; a replay miss runs

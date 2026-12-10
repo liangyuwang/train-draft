@@ -146,14 +146,14 @@ class FlashInferDecodeGraphTests(unittest.TestCase):
         self.graphs.append(graph)
         return graph
 
-    def engine(self, batches=(1, 2)):
+    def engine(self, batches=(1, 2), norm="rms_norm"):
         from tierweave.inference import InferenceEngine, gpt_adapter
         from tierweave.modeling.gpt import GPTComponents, GPTConfig, build_gpt
 
         torch = self.torch
         config = GPTConfig(vocab_size=32, max_seq_len=16, num_layers=2, hidden_size=8, num_heads=2)
-        reference = build_gpt(config).half().eval()
-        model = build_gpt(config, GPTComponents(attention="flashinfer")).half().eval()
+        reference = build_gpt(config, GPTComponents(norm=norm)).half().eval()
+        model = build_gpt(config, GPTComponents(attention="flashinfer", norm=norm)).half().eval()
         # Make the template unusable as a source of calculation weights.
         reference.head.projection.weight = reference.embedding.token.weight
         model.to("meta")
@@ -279,6 +279,18 @@ class FlashInferDecodeGraphTests(unittest.TestCase):
             engine.prefill(("a",), torch.tensor([[9]]))
         self.assertFalse(engine._failed)
         self.assertEqual(engine.cached_length("a"), 4)
+
+    def test_native_rms_norm_composition_replays_whole_model_decode(self):
+        torch = self.torch
+        engine, reference = self.engine(batches=(1,), norm="torch_rms_norm")
+        self.assertEqual(len(self.graphs), 1)
+        engine.create("a")
+        engine.prefill(("a",), torch.tensor([[1, 2]]))
+        output = engine.decode(("a",), torch.tensor([[3]]))
+        self.assertEqual(self.graphs[0].calls, 1)
+        with torch.no_grad():
+            expected = reference(torch.tensor([[1, 2, 3]]))[:, -1:]
+        torch.testing.assert_close(output, expected, rtol=1e-2, atol=3e-3)
 
     def test_unprepared_batch_uses_ordinary_math_without_new_capture(self):
         torch = self.torch

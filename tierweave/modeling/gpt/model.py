@@ -314,8 +314,8 @@ def _build_gpt_sequence(builder: GPTBuilder, *, split_blocks: bool, pipeline=Non
     if (pipeline is None and module._tierweave_forward_rng is not None
             and builder._block_factory is build_transformer_block
             and builder.components.embedding == "learned" and builder.components.head == "linear"
-            and builder.components.norm == "rms_norm"
-            and all(choice.attention in ("auto", "flashinfer") and choice.norm == "rms_norm"
+            and builder.components.norm in ("rms_norm", "torch_rms_norm")
+            and all(choice.attention in ("auto", "flashinfer") and choice.norm in ("rms_norm", "torch_rms_norm")
                     and choice.mlp in ("gelu", "swiglu") for choice in builder.layer_components)):
         checks = (("", "_check_cache_blocks", GPT._check_cache_blocks), *(
             (f"blocks.{index}", "_check_cache_declaration", type(block)._check_cache_declaration)
