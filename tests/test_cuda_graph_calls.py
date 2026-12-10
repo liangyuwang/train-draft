@@ -289,6 +289,59 @@ class PreparedCudaGraphTests(unittest.TestCase):
                 prepare_cuda_graph(lambda x: x + 1, (source,), resources=(scratch, scratch))
             self.assertFalse(native.log, "Invalid resource declarations must not allocate native streams")
 
+    def test_warm_borrowed_replay_rechecks_identity_addresses_and_copied_operands(self):
+        from tierweave.runtime.backends import graphs
+
+        with self.native() as (torch, native), torch.no_grad():
+            arena = torch.arange(12.)
+            weight, bias, scratch = arena[:4], arena[4:8], arena[8:12]
+            source = torch.ones(4)
+
+            def calculate(query, weight, bias):
+                scratch.copy_(query * weight + bias)
+                if native.capturing:
+                    native.capturing.run = lambda: scratch.copy_(query * weight + bias)
+                return scratch
+
+            def retained():
+                return len([item for item in native.log if item[0] == "retain_input"])
+
+            prepared = prepare_cuda_graph(calculate, (source, weight, bias),
+                                          borrowed_inputs=(1, 2), resources=(scratch,))
+            self.addCleanup(prepared.close)
+            torch.testing.assert_close(prepared(source, weight, bias), source * weight + bias)
+            before = retained()
+            # Cache hit: the same borrowed objects at the same addresses skip
+            # complete admission and repeated stream retention.
+            with patch.object(graphs, "_inputs", side_effect=AssertionError("complete admission on a warm call")):
+                source.add_(1)
+                torch.testing.assert_close(prepared(source, weight, bias), source * weight + bias)
+            self.assertEqual(retained(), before + 1, "Only the copied operand is retained again")
+            # Copied operand geometry is still checked on the warm path.
+            self.assertIsNone(prepared(source[:2], weight, bias, allow_miss=True))
+            # Invalidation: another view object returns to complete admission.
+            admitted = []
+            original = graphs._inputs
+
+            def counted(*args, **kwargs):
+                admitted.append(1)
+                return original(*args, **kwargs)
+
+            with patch.object(graphs, "_inputs", side_effect=counted):
+                torch.testing.assert_close(prepared(source, weight.detach(), bias), source * weight + bias)
+                self.assertFalse(prepared.matches((source, weight.clone(), bias)))
+                with self.assertRaisesRegex(ValueError, "execution context changed"):
+                    prepared(source, weight.clone(), bias)
+            self.assertEqual(len(admitted), 3)
+            # Replaced resource storage cannot replay through the warm path.
+            prepared.wait()
+            scratch.set_(torch.zeros(4))
+            replays = len([item for item in native.log if item[0] == "replay"])
+            with self.assertRaisesRegex(ValueError, "execution context changed"):
+                prepared(source, weight.detach(), bias)
+            self.assertEqual(len([item for item in native.log if item[0] == "replay"]), replays)
+            prepared.close()
+
     def test_wait_orders_external_updates_and_keeps_failed_work_and_owner_alive(self):
         from tierweave.runtime.backends.graphs import _quarantined_graphs
 

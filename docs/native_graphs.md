@@ -80,7 +80,14 @@ operations confirm preparation completion and quarantine the owner and lease
 if that completion fails; this is not a per-token synchronization.
 
 `matches(args)` checks tensor geometry and the native execution context. A
-geometry/context miss permits ordinary execution before submission. A failed or
+geometry/context miss permits ordinary execution before submission. After one
+complete admission, a call with the same borrowed tensor objects at unchanged
+borrowed and resource addresses re-checks only object identity, those
+addresses, the execution context and the copied operands, and does not repeat
+stream retention on the same stream. Another borrowed view object or a
+replaced resource allocation returns to complete admission. Changing a borrowed
+tensor's metadata in place at the same address is outside the borrowing
+contract, like repurposing its storage. A failed or
 closed graph raises instead; an execution failure is never retried eagerly.
 `close()` drains actual use before releasing storage. Failed drains retain
 references; a preparation whose cleanup cannot complete is quarantined rather
