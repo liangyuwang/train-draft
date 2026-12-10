@@ -7,8 +7,23 @@ Package READMEs identify source owners and entry points. Feature documents
 describe behavior; [validation records](../validation.md) describe what was
 actually checked.
 
+## Working rules
+
+Use these guides together when changing the project:
+
+| Decision | Guide |
+| --- | --- |
+| Where code belongs, when to introduce an abstraction, and what a refactor should remove | [Design and change boundaries](design.md) |
+| How to justify a shared optimization and preserve ordering, memory and completion | [Safe optimization and performance evidence](optimization.md) |
+| How to scope work, manage experiments, validate and deliver changes | [Development workflow](workflow.md) |
+
+These are accepted development rules, not a list of implemented features or a
+request to implement future designs. The detailed contracts below complement
+them; feature support and measurements remain in their owning documents.
+
 ## Contents
 
+- [Working rules](#working-rules)
 - [Ownership](#ownership)
 - [Repeated execution](#repeated-execution)
 - [Step-dependent behavior](#step-dependent-behavior)
@@ -278,7 +293,8 @@ contents. Raw writes to private implementation fields are outside the contract.
 backend requirements. Immutable Task metadata is shared across executions.
 Binding a run creates fresh execution state without recreating every Task.
 Native backends receive this binding through TaskContext; direct calls to
-`graph.tasks[key].action(context)` retain a lazy compatibility wrapper.
+`graph.tasks[key].action(context)` use a lazy bound-action view of the current
+execution. This is an active calling convention, not a deprecated import alias.
 Graph copies preserve membership isolation through copy-on-write storage.
 
 Use `core.task_values.TaskValue` only for pure dependency joins, aliases and
@@ -438,6 +454,8 @@ thresholds. GPU performance must be measured on the target backend. CPU timing
 or fewer Python calls does not establish CUDA overlap or end-to-end throughput.
 Kernel fusion and reference backward replacements remain separate mathematical
 changes requiring their own numerical and backend validation.
+Use the [optimization guide](optimization.md#performance-evidence) for comparison
+conditions, path verification and interpretation of host/device timing.
 
 For optional computation compilation, keep parameter installation, leases,
 versions, replay policy and completion retirement with their existing owners.

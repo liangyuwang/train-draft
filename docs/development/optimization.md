@@ -1,0 +1,140 @@
+# Safe optimization and performance evidence
+
+These rules apply to shared mechanisms used by training and inference. They
+constrain an optimization's admission and evidence; they do not claim that a
+new execution compiler, task merger or whole-step native graph already exists.
+Start with [design boundaries](design.md) and the existing
+[cache contracts](README.md#cache-contracts).
+
+## State the applicability argument
+
+Before removing work, identify the repeated cost, the declaration that makes
+it redundant, and what invalidates that declaration. State the behaviors that
+must remain observable: outputs and gradients, state transitions, hooks/RNG,
+communication, resource use and failure handling, as applicable.
+
+Eligibility should follow contracts, not a model name, optimizer name, task
+label, device coincidence or one successful trace. Specialized paths are useful
+when their admission is explicit and other supported paths keep their behavior.
+An optimization may help resident execution more than offload, or one workload
+more than another; it must not assume those choices throughout shared code.
+Unknown callbacks, dynamic providers and backend subclasses need their existing
+validated execution unless they explicitly establish the required capability.
+
+Tests cannot enumerate every model, algorithm and distributed combination.
+Provide the argument for why the allowed changes preserve the invariants, then
+test representative success, invalidation and failure cases. Distinguish
+contract-based applicability, tested combinations and remaining limitations.
+Neither passing tests nor missing hardware justifies a claim of zero risk.
+
+## Prepare structure, execute current state
+
+Reuse the existing TaskGraph, execution plan, Executor and backend contracts.
+Avoid separate training/inference executors or a second scheduling loop solely
+for an optimization. Prepare stable task indices, dependency relationships,
+routes and resource/release recipes where useful. Actual values, outstanding
+work, capacity occupancy and dynamic admission belong to each execution.
+Do not turn a legal dynamic schedule into a fixed launch order without proving
+that it preserves the required behavior and progress.
+
+Use the existing prepare/execute/invalidate model. Numeric changes such as
+current inputs, learning rate, weight values or routing results are current
+operands or controlled state updates, not reusable branch decisions. Structural
+changes select or rebuild the appropriate bounded variant. Small live guards
+should replace repeated discovery, not a full fingerprint of the same objects.
+See [step behavior](README.md#step-dependent-behavior) and
+[guard rules](README.md#boundaries-and-guards).
+
+Distinguish a structural-plan cache from an executable cache. The current
+TaskGraph signature intentionally excludes opaque callback identity so actions
+can change without repeating topology analysis. Reusing native code or captured
+work additionally requires evidence for the implementation, configuration,
+operand bindings and relevant storage generation. A structural cache hit alone
+does not establish executable identity. Do not invalidate every structural plan
+for ordinary numerical updates, or ignore a changed implementation because the
+topology stayed the same.
+
+## Native execution regions and host effects
+
+Native replay can replace repeated device submission for an admitted region.
+It does not replay arbitrary Python state effects. Preserve necessary host
+actions such as leases, reservations, publication, commit/rollback and cleanup
+at their existing owner. A compute lane or a set of individually capturable
+children does not prove a whole callback or composition safe to capture.
+CPU optimizer work and offload control remain real work even when surrounding
+device computation can replay.
+
+Region preparation must name its inputs/outputs, storage needs, effects and
+completion boundary. Treat current controls as inputs rather than captured
+closure values. Native mechanics and eligibility stay in backends; generic
+graph analysis must not import CUDA or learn model algorithms. Keep ordinary
+execution for unsupported contracts. The [native graph guide](../native_graphs.md)
+records current support separately from these rules.
+
+## Preserve ordering, memory and completion
+
+Keep launch ordering distinct from completion ordering. Removing a wait needs
+evidence about the actual execution stream or completion domain and all work
+covered by it. Matching logical lanes, fewer events or apparently finished
+Python calls do not establish device completion. Account for all internal-stream
+work and register asynchronous Work/native completion through the existing
+contract. Private library streams may remain opaque when the declared completion
+boundary demonstrably covers their work.
+Distributed transformations must preserve every participant's collective order
+and progress; local readiness alone cannot authorize a different collective.
+
+Keep per-block placement and offload decisions intact when packing storage,
+batching tasks or preparing native graphs. Recompute the peak live memory and
+release boundaries of a proposed transformation. Holding an entire region's
+resources until its final event can exceed the budget or prevent useful overlap.
+Retain necessary internal completion boundaries, or prove and account the new
+lifetime before admitting the region. A block's placement unit does not require
+one stream per block or one native launch per logical task.
+
+CPU initialization and durable checkpoint backing do not require resident state
+to travel through CPU on every step. Optimize the placement actually selected,
+including mixed placements, rather than introducing a global offload switch.
+Temporary offload is not a checkpoint: its ownership and recovery guarantees
+remain different. See [CPU offload](../cpu_offload.md) and
+[the proposed SSD boundary](../ssd_offload.md).
+
+Stable borrowed buffers still have an owner, a reuse condition and a retirement
+fence. Output references, pinned transfer sources, private native work and
+logical readers must remain protected until actual completion. When completion
+cannot be confirmed, retain the affected resources and semantic leases; keeping
+only a tensor reference is insufficient. Native failure after submission must
+not trigger an eager retry that repeats state writes or collectives. Preserve
+the original failure and report unconfirmed cleanup.
+
+## Performance evidence
+
+Use a comparison that preserves the requested semantics. Record the revision,
+local modifications, device/backend and dependency versions, precision, model
+scale, batch/microbatch counts, sequence lengths, parallel/placement policies
+and thread settings that affect the result. Express parameter counts in M or B;
+include exact counts when needed. A temporary reproduction does not need to
+become a permanent benchmark artifact.
+
+Keep weights and input traces comparable, and separate setup, compilation,
+autotuning, capture and warmup from steady execution. Verify that the intended
+path actually ran: an enabled option, a cache hit or an installed library is
+not evidence of replay or native execution. Shape misses and ordinary fallback
+must be visible in the interpretation of the measurement.
+
+Measure the completed workload: completed training-step time/throughput and
+end-to-end inference latency/throughput, with the included boundaries stated.
+Report variation over repeated samples. Separate host self-time, inclusive
+call time and device/completion waits; a slow `Executor.run()` interval does
+not prove that its Python bookkeeping consumed that interval. Kernel timings
+and task/event counts help diagnose a result but do not establish end-to-end
+speedup. Include additional memory and lost overlap in the tradeoff.
+
+Do not combine speedups from overlapping causes as independent savings. If a
+profile suggests a cause, label it as a hypothesis until a controlled comparison
+supports it. CPU doubles validate logic, not device capture or distributed GPU
+performance. Record unavailable hardware and unverified performance explicitly;
+preserve useful negative results rather than weakening correctness checks to
+obtain a speedup. Numerical changes need the separate validation described in
+the [main guide](README.md#validation).
+
+Use [workflow rules](workflow.md) for test scope, artifact ownership and delivery.

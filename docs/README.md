@@ -12,6 +12,7 @@ READMEs locate code; feature documents explain its contracts; the
 | Locate a layer or check allowed dependencies | [Package structure](package_structure.md) |
 | Locate CUDA/NCCL assumptions and checkpoint migration boundaries | [CUDA dependency map](cuda_dependencies.md) |
 | Change code, add a cache or validate a fast path | [Development guide](development/README.md) |
+| Review abstraction boundaries, safe optimizations or delivery practices | [Design rules](development/design.md), [optimization rules](development/optimization.md), [workflow](development/workflow.md) |
 | Find model/component implementation files | [Modeling source map](../tierweave/modeling/README.md) |
 | Find executor, memory and communication files | [Runtime source map](../tierweave/runtime/README.md) |
 | Find training lifecycle, state, planner and adapter files | [Training source map](../tierweave/training/README.md) |
