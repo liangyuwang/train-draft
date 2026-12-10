@@ -45,10 +45,13 @@ transfer tasks are absent on this path; CPU optimizer-state transfers and
 host-based publication routes remain explicit. Both component and managed
 optimizer task updates use the same publication choice.
 
-Invocations whose weights are all resident or retained acquire readers directly
-on the H2D lane, preserving device-event dependencies without allocating an empty
-host transfer lease. Retained readers still retire after backward and all readers
-must retire before publication. Retain lowers record cleanup followed by reader
+An ordinary retain forward whose weights are all resident acquires its reader
+inside the compute action and carries that lease with its forward record.
+Recompute, cached streamed weights and forwards with a communication contract
+keep a separate weight task. When all requested weights are resident or cached,
+this task acquires readers on the H2D lane without allocating transfer storage.
+Retained readers retire after backward and all readers must retire before
+publication. Retain lowers record cleanup followed by reader
 release into one CPU task, preserving their failure ordering and retirement
 dependencies; recompute keeps its independent cleanups. See
 [activation lifetimes](../../../docs/activation_policy.md#weight-lifetime-and-prefetch-safety).

@@ -7,11 +7,15 @@ separately and only observe the calling thread, not backend worker threads.
 
 Example: python scripts/profile_python_overhead.py --source-root /path/to/checkout
     --device cpu --output /tmp/python-baseline.json --cprofile /tmp/python-baseline.prof
+
+Use --case training-noop to time a resident, retain-mode step with identity
+Transformer blocks. Embedding, head, loss, optimizer and task lifetimes still run.
 """
 from __future__ import annotations
 
 import argparse
 import cProfile
+from collections import Counter
 from dataclasses import dataclass
 import hashlib
 import json
@@ -40,8 +44,11 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--source-root", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
-    parser.add_argument("--case", action="append", choices=("chain", "wide", "training"),
+    parser.add_argument("--case", action="append", choices=("chain", "wide", "training", "training-noop"),
                         help="Repeat to select cases; default runs all six cases")
+    parser.add_argument("--training-layers", type=int, default=1)
+    parser.add_argument("--training-microbatches", type=int, default=2)
+    parser.add_argument("--trace", action="store_true", help="Include the executor's host completion spans")
     parser.add_argument("--tasks", type=int, default=64)
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--samples", type=int, default=15)
@@ -58,7 +65,7 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args(argv)
     for name in ("tasks", "warmup", "samples", "iterations", "chain_iterations", "wide_iterations",
-                 "cpu_threads", "cpu_workers", "profile_iterations"):
+                 "cpu_threads", "cpu_workers", "profile_iterations", "training_layers", "training_microbatches"):
         if getattr(args, name) < 1:
             parser.error(f"--{name.replace('_', '-')} must be positive")
     args.source_root = args.source_root.resolve()
@@ -100,7 +107,7 @@ def graph_case(kind: str, args: argparse.Namespace, torch: Any) -> Case:
     from tierweave.runtime import Executor, TorchBackend
 
     backend = TorchBackend(args.device, cpu_workers=args.cpu_workers, profile=False)
-    executor = Executor(backend, trace=False)
+    executor = Executor(backend, trace=args.trace)
     graph = TaskGraph()
     seed = 0 if args.device == "cpu" else torch.zeros((), device=args.device)
     for index in range(args.tasks):
@@ -116,8 +123,8 @@ def graph_case(kind: str, args: argparse.Namespace, torch: Any) -> Case:
         checksum = sum(values) if args.device == "cpu" else float(torch.stack(values).sum().item())
         if checksum != args.tasks:
             raise RuntimeError("Task graph result changed")
-        if result.spans or result.runtime_spans or result.device_timings:
-            raise RuntimeError("Timing run unexpectedly enabled tracing/profiling")
+        if len(result.spans) != (args.tasks if args.trace else 0) or result.runtime_spans or result.device_timings:
+            raise RuntimeError("Unexpected trace or profile coverage")
         return {"checksum": checksum}
 
     return Case(f"dispatch_{kind}", lambda: executor.run(graph, outputs=outputs), check,
@@ -126,9 +133,10 @@ def graph_case(kind: str, args: argparse.Namespace, torch: Any) -> Case:
                          "measurement": "whole graph dispatch and completion; construction excluded"}, backend.close)
 
 
-def training_case(policy: str, residency: str, args: argparse.Namespace, torch: Any) -> Case:
+def training_case(policy: str, residency: str, args: argparse.Namespace, torch: Any, *,
+                  identity_blocks: bool = False) -> Case:
     from tierweave.core import GroupSpec
-    from tierweave.modeling.gpt import GPTConfig, build_gpt
+    from tierweave.modeling.gpt import GPTComponents, GPTConfig, build_gpt
     from tierweave.runtime import Executor, Residency, TorchBackend
     from tierweave.training import (
         EngineConfig, Microbatch, OptimizerConfig, ParameterLayoutSpec, ParameterSpec, ParameterStore, TrainingEngine,
@@ -137,10 +145,21 @@ def training_case(policy: str, residency: str, args: argparse.Namespace, torch: 
     from tierweave.training.planning import plan_bucket_layout
 
     torch.manual_seed(1234)
-    config = GPTConfig(vocab_size=32, max_seq_len=8, num_layers=1, hidden_size=16,
-                       num_heads=4, intermediate_size=32)
-    model = build_gpt(config)
+    config = GPTConfig(vocab_size=32, max_seq_len=8, num_layers=args.training_layers, hidden_size=16,
+                       num_heads=4, intermediate_size=64 if identity_blocks else 32, bias=not identity_blocks)
+    model = build_gpt(config, GPTComponents(mlp="swiglu") if identity_blocks else None)
     calls = gpt_invocations(model, activation_policy=policy)
+    if identity_blocks:
+        blocks = [call.block for call in calls if call.id.startswith("blocks.")]
+        if len(blocks) != config.num_layers:
+            raise RuntimeError("The no-op probe requires one invocation per Transformer block")
+        for block in blocks:
+            # Keep the real guards, parameter installation/restoration and autograd.
+            # Identity has no weight derivative; the sink receives None for these keys.
+            injection = block._injection
+            if injection.slots is None:
+                raise RuntimeError("The no-op probe requires prepared parameter injection")
+            injection._call = torch.nn.Identity()
     group = GroupSpec("world", "dp", (0,))
     storage = Residency(residency)
     initial = {name: value.detach() for name, value in model.named_parameters()}
@@ -156,10 +175,10 @@ def training_case(policy: str, residency: str, args: argparse.Namespace, torch: 
     model.to("meta")
     del initial
     backend = TorchBackend(args.device, cpu_workers=args.cpu_workers, profile=False)
-    engine = TrainingEngine(store, calls, Executor(backend, trace=False), config=EngineConfig(max_grad_norm=1.0))
+    engine = TrainingEngine(store, calls, Executor(backend, trace=args.trace), config=EngineConfig(max_grad_norm=1.0))
     generator = torch.Generator().manual_seed(5678)
     batches = []
-    for _ in range(2):
+    for _ in range(args.training_microbatches):
         tokens = torch.randint(config.vocab_size, (2, config.max_seq_len + 1), generator=generator)
         batches.append(Microbatch(tokens[:, :-1].contiguous(), tokens[:, 1:].contiguous()))
 
@@ -170,17 +189,24 @@ def training_case(policy: str, residency: str, args: argparse.Namespace, torch: 
     def check(result):
         if not math.isfinite(result.local_loss):
             raise RuntimeError("Training produced a nonfinite loss")
-        if result.execution.spans or result.execution.runtime_spans or result.execution.device_timings:
-            raise RuntimeError("Timing run unexpectedly enabled tracing/profiling")
+        if bool(result.execution.spans) != args.trace or result.execution.runtime_spans or result.execution.device_timings:
+            raise RuntimeError("Unexpected trace or profile coverage")
         return {"loss": result.local_loss, "version": result.version}
 
     def describe():
         # Inspection only, outside timed execution. No monkeypatching of submit.
         cached = tuple(engine._plan_cache.values())
+        graph = cached[-1].template.graph
+        inlined = graph.execution_plan().task_values if getattr(backend, "supports_task_values", False) else {}
         return {"tasks_per_execution": sorted({len(item.template.graph.tasks) for item in cached}),
+                "logical_tasks_by_lane": dict(Counter(task.lane.value for task in graph.tasks.values())),
+                "backend_submissions_by_lane": dict(Counter(task.lane.value for key, task in graph.tasks.items()
+                                                            if key not in inlined)),
                 "cached_step_templates": len(cached), "activation_policy": policy, "residency": residency,
-                "model": "tiny causal GPT, RMSNorm/GELU/SDPA, no dropout", "layers": 1,
-                "hidden": 16, "sequence": 8, "batch": 2, "microbatches": 2, "optimizer": "adamw",
+                "model": ("bias-free dense SwiGLU GPT with identity Transformer block calls" if identity_blocks
+                          else "tiny causal GPT, RMSNorm/GELU/SDPA, no dropout"), "layers": config.num_layers,
+                "hidden": 16, "sequence": 8, "batch": 2, "microbatches": len(batches), "optimizer": "adamw",
+                "first_transformer_block_parameter_tensors": len(calls[1].block.parameter_keys),
                 "measurement": "train_step including admission, math, transfers, optimizer and completion; setup excluded"}
 
     def close():
@@ -189,8 +215,8 @@ def training_case(policy: str, residency: str, args: argparse.Namespace, torch: 
         finally:
             store.close()
 
-    return Case(f"training_{residency}_{policy}",
-                lambda: engine.train_step(batches, loss_sum, loss_scale=1 / 32), check, describe, close)
+    return Case("training_noop" if identity_blocks else f"training_{residency}_{policy}",
+                lambda: engine.train_step(batches, loss_sum, loss_scale=1 / (16 * len(batches))), check, describe, close)
 
 
 def profile_rows(profile: cProfile.Profile, root: Path) -> list[dict[str, Any]]:
@@ -271,13 +297,15 @@ def main(argv: list[str] | None = None) -> None:
                               "device": args.device, "cuda_version": torch.version.cuda,
                               "device_name": torch.cuda.get_device_name() if args.device == "cuda" else platform.machine(),
                               "cpu_threads": torch.get_num_threads(), "cpu_workers": args.cpu_workers},
-              "measurement": {"trace": False, "runtime_profile": False,
+              "measurement": {"trace": args.trace, "runtime_profile": False,
                   "wall": "elapsed execution including completion; setup, warmup and result checks excluded",
                   "calling_thread_cpu": "CPU clock includes Python and native host work, excludes workers and blocked time",
                   "process_cpu": "CPU clock includes worker tensor operations; not a Python-only measure",
                   "cuda": "synchronization at sample boundaries only; no per-task synchronization added",
                   "cprofile": "separate diagnostic executions, not included in timing statistics"}, "cases": []}
-    factories = [(lambda kind=kind: graph_case(kind, args, torch)) for kind in args.case if kind != "training"]
+    factories = [(lambda kind=kind: graph_case(kind, args, torch)) for kind in args.case if kind in ("chain", "wide")]
+    if "training-noop" in args.case:
+        factories.append(lambda: training_case("retain", "resident", args, torch, identity_blocks=True))
     if "training" in args.case:
         factories += [(lambda policy=policy, residency=residency: training_case(policy, residency, args, torch))
                       for residency in ("resident", "streamed") for policy in ("retain", "recompute")]

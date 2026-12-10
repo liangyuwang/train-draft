@@ -49,6 +49,14 @@ remain shared [communication operations](../../communication/collectives/moe_rou
 Follow [hot-path development](../../../docs/development/README.md): prepare
 module discovery, aliases, precision and resource bindings at construction;
 warm execution checks cached owners, live handles and current tensor metadata.
+`ModuleSchema` groups absent metadata names for each ordinary Torch module.
+It verifies present fields by identity in the current instance dictionary
+and checks the parameter, buffer and child registries for the missing names.
+This shortcut requires live class lookup to match the original module getter
+saved by Torch FX. If that reference is unavailable, the adapter uses normal
+Python lookup.
+When a module needs ordinary lookup or value comparison, subsequent modules
+in that check also use ordinary lookup because user code can change them.
 `check_execution_contracts()` is the warm admission guard, while
 `validate_parameter_layouts()` performs full structural admission. Prepared
 parameter injection in [runtime](../../runtime/backends/module.py) keeps ordinary module hooks and restores parameters after

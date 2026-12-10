@@ -6,6 +6,8 @@ Parameter injection is shared through runtime.backends.module.
 """
 from __future__ import annotations
 
+import sys
+from types import GetSetDescriptorType
 from typing import Any
 
 from ...core.module_effects import get_forward_rng_contract
@@ -16,6 +18,70 @@ _FIELDS = ("_tierweave_component_info", "_tierweave_component_binding", "_tierwe
            "parallel_group", "parallel_process_group", "parallel_signature", "parallel_adapter",
            "parallel_communication", "parallel_routing",
            "_tierweave_forward_rng", "_tierweave_parameter_sharding_contract")
+_LOOKUP_FIELDS = ("__getattribute__", "__getattr__", "__dict__")
+
+
+class _AbsentMetadata:
+    """Prove a group of missing attributes still takes ordinary Torch lookup."""
+
+    def __init__(self, modules: tuple[Any, ...]) -> None:
+        # Metadata-only callers need not import Torch. A native nn.Module
+        # instance necessarily has its module runtime loaded already.
+        module_type = getattr(sys.modules.get("torch.nn"), "Module", None)
+        # Torch FX keeps the original method when it temporarily patches
+        # nn.Module.__getattr__. Use that independent reference when available.
+        torch_getattr = getattr(sys.modules.get("torch.fx._symbolic_trace"), "_orig_module_getattr", None)
+        self.classes = {}
+        bases = {}
+        if module_type is not None and torch_getattr is not None:
+            dictionary = vars(module_type).get("__dict__")
+            expected = (object.__getattribute__, torch_getattr, dictionary)
+            for child in modules:
+                cls = type(child)
+                if (type(cls) is not type or cls in self.classes or module_type not in cls.__mro__
+                        or type(dictionary) is not GetSetDescriptorType):
+                    continue
+                namespaces = tuple(vars(base) for base in cls.__mro__)
+                if any(next((ns[name] for ns in namespaces if name in ns), _ABSENT) is not original
+                       for name, original in zip(_LOOKUP_FIELDS, expected)):
+                    continue
+                if any(name in ns for ns in namespaces for name in _FIELDS):
+                    continue
+                self.classes[cls] = cls.__mro__
+                for base, ns in zip(cls.__mro__, namespaces):
+                    if base not in bases:
+                        names = (*_FIELDS, *_LOOKUP_FIELDS)
+                        absent = frozenset(name for name in names if name not in ns)
+                        present = tuple((name, ns[name]) for name in names if name in ns)
+                        bases[base] = (ns, ns.keys(), absent, present)
+        self.bases = tuple(bases.values())
+
+    def classes_current(self) -> bool:
+        for cls, mro in self.classes.items():
+            if cls.__mro__ is not mro:
+                return False
+        for namespace, keys, absent, present in self.bases:
+            if not keys.isdisjoint(absent):
+                return False
+            for name, previous in present:
+                if namespace.get(name, _ABSENT) is not previous:
+                    return False
+        return True
+
+    @staticmethod
+    def matches(module: Any, present: tuple[tuple[str, Any], ...], absent: frozenset[str]) -> bool:
+        namespace = module.__dict__
+        if type(namespace) is not dict or not namespace.keys().isdisjoint(absent):
+            return False
+        for name, original in present:
+            if namespace.get(name, _ABSENT) is not original:
+                return False
+        # nn.Module.__getattr__ consults each live registry on a Python miss.
+        for name in ("_parameters", "_buffers", "_modules"):
+            registry = namespace.get(name)
+            if type(registry) is not dict or not registry.keys().isdisjoint(absent):
+                return False
+        return True
 
 
 class ModuleSchema:
@@ -31,8 +97,17 @@ class ModuleSchema:
                              and isinstance(getattr(child, "_buffers", None), dict) for child in self.modules)
         self._topology = tuple((child, tuple(child._modules.items()), frozenset(child._parameters),
                                 frozenset(child._buffers)) for child in self.modules) if self._standard else ()
-        self._metadata = tuple((child, tuple(getattr(child, field, _ABSENT) for field in _FIELDS))
-                               for child in self.modules)
+        self._absence = _AbsentMetadata(self.modules)
+        metadata = []
+        for child in self.modules:
+            fields = tuple((name, getattr(child, name, _ABSENT)) for name in _FIELDS)
+            present = tuple(item for item in fields if item[1] is not _ABSENT)
+            absent = frozenset(name for name, value in fields if value is _ABSENT)
+            cls = type(child)
+            if type(cls) is not type or cls not in self._absence.classes:
+                cls = None
+            metadata.append((child, cls, fields, present, absent))
+        self._metadata = tuple(metadata)
         self._rng_guards = tuple(
             (child.get_submodule(path) if path else child, name, value)
             for child in self.modules for contract in (get_forward_rng_contract(child),)
@@ -94,8 +169,14 @@ class ModuleSchema:
                 raise RuntimeError("Module topology or parameter layout declarations changed; rebuild the adapter")
 
     def check_metadata(self) -> None:
-        for child, values in self._metadata:
-            for field, original in zip(_FIELDS, values):
+        classes_current = self._absence.classes_current()
+        for child, cls, fields, present, absent in self._metadata:
+            if classes_current and type(child) is cls and self._absence.matches(child, present, absent):
+                continue
+            # A custom getter or equality comparison can change a later class.
+            # The original class evidence no longer covers this pass.
+            classes_current = False
+            for field, original in fields:
                 current = getattr(child, field, _ABSENT)
                 if field == "_tierweave_forward_rng" and current is not original:
                     raise RuntimeError("Forward RNG declaration changed; rebuild the adapter")

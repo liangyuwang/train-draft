@@ -318,6 +318,10 @@ class _StoreMetadata:
     bucket_order: tuple[str, ...]
     layout_plan: BucketLayoutPlan | None = None
 
+    def acquire_weights(self, keys: Sequence[str], version: int) -> Any:
+        """Expose the same direct-reader capability as the runtime parameter store."""
+        raise RuntimeError("Training previews must never acquire weights")
+
 
 @dataclass(frozen=True)
 class _BlockMetadata:

@@ -1,5 +1,51 @@
 # Validation boundaries
 
+## Training graph and adapter overhead (2026-12-10)
+
+Compared with `54b5ce6` on Apple M4 CPU, using Python 3.11.10, PyTorch 2.5.1,
+one Torch intra-op thread and two backend CPU workers. Both checkouts ran the
+[same training probe](../scripts/profile_python_overhead.py) with 24 layers,
+hidden size 16, 32 microbatches, batch size 2, sequence length 8, trace off,
+three warmups and 11 timed steps. Times are median drained step wall times.
+
+| Workload | Logical tasks before → after | Before | After |
+| --- | ---: | ---: | ---: |
+| Resident retain, identity Transformer blocks | 3,738 → 2,906 | 326.70 ms | 244.59 ms |
+| Resident retain, real dense GPT | 3,700 → 2,868 | 608.07 ms | 526.15 ms |
+| Resident recompute, real dense GPT | 6,196 → 6,196 | 869.27 ms | 798.34 ms |
+| Streamed retain, real dense GPT | 3,692 → 3,692 | 606.22 ms | 539.70 ms |
+| Streamed recompute, real dense GPT | 7,848 → 7,848 | 1,014.97 ms | 918.04 ms |
+
+The resident retain graph removed one reader submission for each embedding,
+Transformer block and head invocation, 832 per step. Separate runs of the
+identity-block workload measured 309.94 ms with only reader acquisition moved
+into forward and 264.81 ms with only the adapter guard change. A separate
+three-step worker diagnostic measured 47.0 µs of active CPU time per Transformer
+contract check, down from 90.3 µs, with the same 1,536 worker checks per step.
+
+A deterministic two-step run used a two-layer dense GPT, three microbatches
+and resident AdamW. The loss and all 24 parameters' gradients, master weights,
+published weights and both optimizer moments matched byte for byte after each
+step, with no outstanding readers. NVIDIA training latency remains unmeasured.
+The full suite ran 2,290 tests with 44 skips and zero failures. The
+[reader tests](../tests/test_training_resident_acquire.py) cover the original
+lease, custom output access order, failure cleanup and communication boundaries.
+The [schema tests](../tests/test_training_module_guards.py) exercise both the
+ordinary lookup shortcut and changes that require Python attribute lookup.
+
+## Training task overhead on Apple M4 CPU (2026-12-10)
+
+The [identity-block probe](runtime_profiling.md#comparing-runs) used Python
+3.11.10, PyTorch 2.5.1, one Torch intra-op thread and two backend CPU workers.
+With 24 Transformer layers, hidden size 16, 32 microbatches and trace disabled,
+the resident retain step at `54b5ce6` had 3,738 logical tasks and 3,673 backend submissions.
+After three warmups, the median of 13 drained steps was 327.95 ms, or 87.73 µs
+per logical task. The calling thread used 85.69 ms of CPU time per step.
+A separate CPU run of the same bound graph retained its dependencies, lanes
+and inlined value nodes and replaced the other actions with a constant return.
+Its median was 75.30 ms per graph, or 20.14 µs per logical task. Worker
+scheduling and completion polling contribute to both wall times.
+
 ## Compact serving outputs (2026-12-09)
 
 The final CPU suite ran 2,278 tests in 130.373 seconds with 44 skips and zero

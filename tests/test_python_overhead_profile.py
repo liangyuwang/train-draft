@@ -36,6 +36,26 @@ runpy.run_path(sys.argv[0], run_name='__main__')
         self.assertIn("--cprofile", result.stdout)
 
     @unittest.skipUnless(importlib.util.find_spec("torch"), "Requires existing PyTorch")
+    def test_noop_training_reports_logical_and_submitted_tasks(self):
+        with TemporaryDirectory() as directory:
+            output = Path(directory) / "measurement.json"
+            result = subprocess.run([
+                sys.executable, "-B", str(SCRIPT), "--case", "training-noop", "--device", "cpu", "--trace",
+                "--training-layers", "2", "--training-microbatches", "3", "--warmup", "1",
+                "--samples", "1", "--iterations", "1", "--output", str(output),
+            ], cwd=ROOT, text=True, capture_output=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            record = json.loads(output.read_text())
+        case, = record["cases"]
+        self.assertTrue(record["measurement"]["trace"])
+        self.assertEqual((case["name"], case["layers"], case["microbatches"]), ("training_noop", 2, 3))
+        self.assertEqual(case["first_transformer_block_parameter_tensors"], 7)
+        self.assertEqual(case["last_timing_result"]["version"], 2)
+        logical, = case["tasks_per_execution"]
+        self.assertEqual(sum(case["logical_tasks_by_lane"].values()), logical)
+        self.assertLess(sum(case["backend_submissions_by_lane"].values()), logical)
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "Requires existing PyTorch")
     def test_exported_source_selection_and_measurement_record(self):
         with TemporaryDirectory() as directory:
             base = Path(directory)

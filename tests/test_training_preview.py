@@ -221,12 +221,30 @@ class TrainingPreviewTests(unittest.TestCase):
             self.assertEqual(resource["transfer_slots"]["device"]["retained_weights"]["count"], 1)
             self.assertNotIn("saved_activations", resource["unknown_bytes"])
         for rank in payload["ranks"]:
-            ids = {task["id"] for task in rank["tasks"]}
-            self.assertIn("step0/retained_weights/load", ids)
-            self.assertNotIn("step0/mb0/b0/load", ids)
-            self.assertIn("step0/mb0/b1/load", ids)
+            tasks = {task["id"]: task for task in rank["tasks"]}
+            self.assertIn("step0/retained_weights/load", tasks["step0/mb0/f0/load"]["effective_dependencies"])
+            self.assertNotIn("step0/mb0/f0/stage", tasks)
+            self.assertNotIn("step0/mb0/b0/load", tasks)
+            self.assertIn("step0/mb0/b1/load", tasks)
+            self.assertNotIn("step0/mb0/b1/stage", tasks)
         with self.assertRaisesRegex(ValueError, "[Rr]etained"):
             compile_training_preview(model, config=EngineConfig(max_retained_bytes=223))
+
+    def test_resident_retain_preview_binds_reader_to_compute(self):
+        model = description(2, microbatches=2)
+        ranks = tuple(replace(rank, invocations=(rank.invocations[0],
+            replace(rank.invocations[1], activation_policy="retain"))) for rank in model.ranks)
+        preview = compile_training_preview(replace(model, ranks=ranks)).to_dict()
+        for rank in preview["ranks"]:
+            tasks = {task["id"]: task for task in rank["tasks"]}
+            for microbatch in range(2):
+                prefix = f"step0/mb{microbatch}"
+                self.assertIn(f"{prefix}/f0/stage", tasks)
+                self.assertIn(f"{prefix}/f0/load", tasks)
+                self.assertNotIn(f"{prefix}/f1/load", tasks)
+                self.assertNotIn(f"{prefix}/b1/load", tasks)
+                self.assertIn(f"{prefix}/f1", tasks[f"{prefix}/b1/release"]["effective_dependencies"])
+                self.assertIn(f"{prefix}/b1", tasks[f"{prefix}/b1/release"]["effective_dependencies"])
 
     def test_unknown_saved_state_is_explicit_and_cannot_pass_a_budget(self):
         model = description(1)

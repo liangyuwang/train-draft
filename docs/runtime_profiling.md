@@ -73,6 +73,23 @@ durations.
 
 ## Comparing runs
 
+For a CPU training step with identity Transformer blocks, run the
+[Python overhead probe](../scripts/profile_python_overhead.py) from the checkout:
+
+```sh
+python scripts/profile_python_overhead.py --device cpu --case training-noop \
+    --training-layers 24 --training-microbatches 32 --warmup 3 --samples 13 \
+    --iterations 1 --output /tmp/training-noop.json
+```
+
+The probe uses a single-rank resident GPT with retained activations. It replaces
+the block calculation inside parameter injection. Parameter guards, the original
+lease, activation gradients, embedding, head, loss and AdamW all run. The block
+weights have no gradient contribution. Divide the drained step wall time by the
+logical task count for amortized time per task. The JSON also reports backend
+submissions by lane, excluding inlined value nodes. Add `--trace` to measure
+the cost of collecting the executor's host completion spans.
+
 Compare the same model, microbatch count, bucket/window settings, rank topology,
 thread counts, and CPU memory placement. Inspect per-rank copy and lock intervals
 before combining ranks. CPU copy `bytes` is logical payload, not total DRAM bus

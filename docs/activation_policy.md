@@ -76,7 +76,10 @@ execution. A fused replay-plus-backward kernel can remain one task. See
 
 ## Weight lifetime and prefetch safety
 
-Resident retain uses existing resident weight storage. Streamed parameters used
+An ordinary retain forward with entirely resident weights acquires its reader
+when the compute task runs. Backward receives the same lease. A forward with
+a declared communication protocol keeps its separate reader task so its
+registered completion handler governs partial launches. Streamed parameters used
 by any retain block receive a separate typed device cache, deduplicated by key.
 Each step stages and loads this cache once; all relevant consumers wait for the
 load completion. Other recompute blocks using the same keys reuse this cache.
