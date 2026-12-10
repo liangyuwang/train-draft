@@ -127,6 +127,7 @@ class PreparedCUDAGraph:
         self._borrowed: frozenset[int] = frozenset()
         self._borrowed_indices: tuple[int, ...] = ()
         self._borrowed_bindings: tuple[Any, ...] = ()
+        self._copied_indices: tuple[int, ...] = ()
         self._resources: tuple[Any, ...] = ()
         self._resource_specs: tuple[Any, ...] = ()
         self._resource_bindings: tuple[Any, ...] = ()
@@ -209,12 +210,16 @@ class PreparedCUDAGraph:
                 try:
                     self._wait(stream)
                     with torch.no_grad():
-                        for index, (target, source) in enumerate(zip(self._inputs, args)):
-                            if index not in self._borrowed:
-                                target.copy_(source)
-                            source.record_stream(stream)
-                        for resource in self._resources:
-                            resource.record_stream(stream)
+                        for index in self._copied_indices:
+                            self._inputs[index].copy_(args[index])
+                            args[index].record_stream(stream)
+                        # Admission verified the same allocations, and the graph
+                        # holds their storage until close drains the last use.
+                        if stream != self._last_stream:
+                            for index in self._borrowed_indices:
+                                self._inputs[index].record_stream(stream)
+                            for resource in self._resources:
+                                resource.record_stream(stream)
                         self._graph.replay()
                         result = tuple(None if item is None else item.detach().clone()
                                        for item in self._outputs)
@@ -255,6 +260,7 @@ class PreparedCUDAGraph:
             self._preparation_inputs = ()
             self._call = None
             self._borrowed = frozenset()
+            self._copied_indices = ()
             self._borrowed_indices = self._borrowed_bindings = self._resource_specs = self._resource_bindings = ()
             self._closed = True
             with _quarantine_lock:
@@ -308,6 +314,7 @@ def prepare_cuda_graph(call: Callable[..., Any], sample_args: tuple[Any, ...], *
             raise ValueError("CUDA graph mutable resources must not overlap operands or each other")
     prepared._borrowed = borrowed
     prepared._borrowed_indices = tuple(sorted(borrowed))
+    prepared._copied_indices = tuple(index for index in range(len(sample_args)) if index not in borrowed)
     prepared._borrowed_bindings = tuple(_binding(sample_args[index]) for index in prepared._borrowed_indices)
     prepared._resources = resources
     prepared._resource_specs = resource_specs

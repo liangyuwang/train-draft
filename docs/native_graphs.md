@@ -79,9 +79,13 @@ Native initialization and weight conversion occur at setup. Shared device
 operations confirm preparation completion and quarantine the owner and lease
 if that completion fails; this is not a per-token synchronization.
 
-`matches(args)` checks tensor geometry and the native execution context. A
-geometry/context miss permits ordinary execution before submission. A failed or
-closed graph raises instead; an execution failure is never retried eagerly.
+`matches(args)` and replay use the same checks for tensor geometry, borrowed
+and resource storage bindings, and the native execution context. A changed
+stride can cause a miss even when the data pointer is unchanged. The caller
+can select ordinary execution on a pre-submission miss. Consecutive replays
+on one stream reuse its registration for the validated borrowed storage and
+resources. Each call records its copied operands on the consuming stream.
+Closed graphs and native execution failures raise.
 `close()` drains actual use before releasing storage. Failed drains retain
 references; a preparation whose cleanup cannot complete is quarantined rather
 than freeing in-flight buffers.
@@ -181,11 +185,13 @@ and returns vocabulary logits. Q/K/V, residuals and FFN activations stay inside
 the captured calculation. Prefill and unprepared batch sizes use the ordinary
 forward with the same weights.
 
-The adapter admits the bundled sequential GPT composition with learned embedding,
-the `rms_norm` implementation, FlashInfer-backed Attention, dense GELU or
-SwiGLU MLP and a linear vocabulary projection. Admission checks the concrete implementations, eval
-mode, precision, module structure and hooks. Other model families and
-model-parallel compositions keep their own execution. The default `auto`
+The adapter admits the bundled sequential GPT composition with learned
+embedding, `rms_norm` or `torch_rms_norm`, FlashInfer-backed Attention, dense
+GELU or SwiGLU MLP and a linear vocabulary projection. Each call checks the
+prepared model's guards during admission, including eval mode, module
+structure, hooks and declared computation attributes. This lets the engine
+reject a changed model before reserving KV pages or entering model collectives.
+Other model families and model-parallel compositions keep their own execution. The default `auto`
 Attention selects the eligible native backend once at setup. Explicit SDPA
 keeps its Torch cache execution. See the
 [component selection contract](component_backends.md#flashinfer-cached-attention).

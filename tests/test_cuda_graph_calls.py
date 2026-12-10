@@ -289,6 +289,61 @@ class PreparedCudaGraphTests(unittest.TestCase):
                 prepare_cuda_graph(lambda x: x + 1, (source,), resources=(scratch, scratch))
             self.assertFalse(native.log, "Invalid resource declarations must not allocate native streams")
 
+    def test_warm_replay_checks_layout_and_records_stable_storage_on_stream_changes(self):
+        with self.native() as (torch, native), torch.no_grad():
+            source, bias = torch.ones(2, 2), torch.zeros(2, 2)
+            weight, scratch = torch.arange(4.).reshape(2, 2), torch.empty(2, 2)
+
+            def calculate(query, bias, weight):
+                scratch.copy_(query @ weight + bias)
+                if native.capturing:
+                    native.capturing.run = lambda: scratch.copy_(query @ weight + bias)
+                return scratch
+
+            args = source, bias, weight
+            prepared = prepare_cuda_graph(calculate, args, borrowed_inputs=(2,), resources=(scratch,))
+            self.addCleanup(prepared.close)
+            for stream, expected_count in ((native.current, 4), (native.current, 2), (_Stream("other", native.log), 4)):
+                native.current = stream
+                native.log.clear()
+                torch.testing.assert_close(prepared(*args), source @ weight + bias)
+                self.assertEqual(native.log.count(("retain_input", stream.name)), expected_count)
+
+            prepared.wait()
+            native.log.clear()
+            for tensor in (weight, scratch):
+                pointer = tensor.data_ptr()
+                tensor.t_()
+                self.assertEqual(tensor.data_ptr(), pointer)
+                self.assertFalse(prepared.matches(args))
+                self.assertIsNone(prepared(*args, allow_miss=True))
+                tensor.t_()
+            self.assertIsNone(prepared(source, None, weight, allow_miss=True))
+            self.assertNotIn(("replay",), native.log)
+            torch.testing.assert_close(prepared(*args), source @ weight + bias)
+            prepared.close()
+
+    def test_warm_replay_releases_borrowed_tensor_autograd_history(self):
+        with self.native() as (torch, native), torch.no_grad():
+            with torch.enable_grad():
+                leaf = torch.ones(2, requires_grad=True)
+                weight = leaf * 2
+            refs = weakref.ref(weight), weakref.ref(leaf)
+
+            def calculate(value):
+                result = value + 1
+                if native.capturing:
+                    native.capturing.run = lambda: result.copy_(value + 1)
+                return result
+
+            prepared = prepare_cuda_graph(calculate, (weight,), borrowed_inputs=(0,))
+            self.addCleanup(prepared.close)
+            torch.testing.assert_close(prepared(weight), weight + 1)
+            del weight, leaf
+            gc.collect()
+            self.assertTrue(all(ref() is None for ref in refs))
+            prepared.close()
+
     def test_wait_orders_external_updates_and_keeps_failed_work_and_owner_alive(self):
         from tierweave.runtime.backends.graphs import _quarantined_graphs
 

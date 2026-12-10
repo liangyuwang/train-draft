@@ -325,8 +325,7 @@ class FlashInferBackend:
         self._plan_signature = self._planned_call = None
         self._plan_generation += 1
         num_pages, page_size = self._geometry
-        totals = tuple(length + query_length for length in lengths)
-        counts = tuple((length + page_size - 1) // page_size for length in totals)
+        counts = tuple((length + query_length + page_size - 1) // page_size for length in lengths)
         tokens_count, references = rows_count * query_length, sum(counts)
         storage = self._metadata.tensors
         if rows_count > num_pages or references > num_pages or tokens_count > storage["rows"].numel():
@@ -339,18 +338,26 @@ class FlashInferBackend:
         if changed_layout:
             page_ids = tuple(page for row, count in zip(pages, counts) for page in row[:count])
             host["indices"][:references].copy_(torch.tensor(page_ids, dtype=torch.int32))
-        offset = 0
-        host_indptr[0] = 0
-        host["qo_indptr"][0] = 0
-        for row, (length, total, count) in enumerate(zip(lengths, totals, counts)):
-            start, end = row * query_length, (row + 1) * query_length
-            if changed_layout:
-                host["rows"][start:end].fill_(row)
-            offset += count
-            host_indptr[row + 1] = offset
-            host_last[row] = (total - 1) % page_size + 1
-            host["qo_indptr"][row + 1] = end
-            torch.arange(length, total, out=host["positions"][start:end])
+        # Fill host scheduling metadata with array operations; per-row tensor
+        # indexing costs several microseconds per element on the host.
+        import numpy as np
+
+        length_array = np.asarray(lengths, dtype=np.int32)
+        indptr_host = host_indptr.numpy()
+        indptr_host[0] = 0
+        np.cumsum(counts, dtype=np.int32, out=indptr_host[1:])
+        host_last.numpy()[:] = (length_array + (query_length - 1)) % page_size + 1
+        if phase == "prefill":
+            host["qo_indptr"].numpy()[:rows_count + 1] = np.arange(0, tokens_count + 1, query_length, dtype=np.int32)
+        positions_host = host["positions"].numpy()[:tokens_count]
+        if query_length == 1:
+            positions_host[:] = length_array
+        else:
+            offsets = np.arange(query_length, dtype=np.int32)
+            np.add(length_array[:, None], offsets, out=positions_host.reshape(rows_count, query_length))
+        if changed_layout:
+            rows_host = host["rows"].numpy()[:tokens_count].reshape(rows_count, query_length)
+            rows_host[:] = np.arange(rows_count, dtype=np.int32)[:, None]
         rows, positions = storage["rows"][:tokens_count], storage["positions"][:tokens_count]
         indptr = storage["indptr"][:rows_count + 1]
         indices = storage["indices"][:references]

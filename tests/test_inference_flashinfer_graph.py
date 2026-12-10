@@ -146,14 +146,14 @@ class FlashInferDecodeGraphTests(unittest.TestCase):
         self.graphs.append(graph)
         return graph
 
-    def engine(self, batches=(1, 2)):
+    def engine(self, batches=(1, 2), norm="rms_norm"):
         from tierweave.inference import InferenceEngine, gpt_adapter
         from tierweave.modeling.gpt import GPTComponents, GPTConfig, build_gpt
 
         torch = self.torch
         config = GPTConfig(vocab_size=32, max_seq_len=16, num_layers=2, hidden_size=8, num_heads=2)
-        reference = build_gpt(config).half().eval()
-        model = build_gpt(config, GPTComponents(attention="flashinfer")).half().eval()
+        reference = build_gpt(config, GPTComponents(norm=norm)).half().eval()
+        model = build_gpt(config, GPTComponents(attention="flashinfer", norm=norm)).half().eval()
         # Make the template unusable as a source of calculation weights.
         reference.head.projection.weight = reference.embedding.token.weight
         model.to("meta")
@@ -246,6 +246,56 @@ class FlashInferDecodeGraphTests(unittest.TestCase):
             self.torch.testing.assert_close(ids, reference(tokens)[:, -1].argmax(-1))
         self.assertIsNone(scores)
         self.assertEqual(engine.cached_length("sequence"), 3)
+
+    def test_prepared_decode_rejects_changed_model_before_replay_or_fallback(self):
+        torch = self.torch
+        engine, reference = self.engine(batches=(1,))
+        graph = self.graphs[0]
+        block = engine.adapter.module.blocks[0]
+        tokens = torch.tensor([[6, 2, 9, 3, 5]])
+        engine.create("a")
+        engine.prefill(("a",), tokens[:, :2])
+        engine.decode(("a",), tokens[:, 2:3])
+        for length, matches in ((3, True), (4, False)):
+            with self.subTest(matches=matches), patch.object(graph, "matches", return_value=matches):
+                token = tokens[:, length:length + 1]
+                begin = len(self.events)
+                with block.register_forward_hook(lambda *args: None):
+                    with self.assertRaisesRegex(RuntimeError, "Model hooks changed"):
+                        engine.decode(("a",), token)
+                self.assertEqual(len(self.events), begin)
+                self.assertEqual(engine.cached_length("a"), length)
+                output = engine.decode(("a",), token)
+                with torch.no_grad():
+                    expected = reference(tokens[:, :length + 1])[:, -1:]
+                torch.testing.assert_close(output, expected, rtol=1e-2, atol=3e-3)
+        self.assertEqual(graph.calls, 2)
+        self.assertEqual(engine.cached_length("a"), 5)
+
+    def test_prepared_decode_checks_output_width_before_cache_append(self):
+        torch = self.torch
+        engine, _ = self.engine(batches=(1,))
+        engine.create("a")
+        engine.prefill(("a",), torch.tensor([[1, 2]]))
+        with patch.object(engine.adapter, "output_width", engine.adapter.output_width + 1):
+            with self.assertRaisesRegex(ValueError, "Adapter output width"):
+                engine.decode(("a",), torch.tensor([[3]]))
+        self.assertEqual(engine.cached_length("a"), 2)
+        output = engine.decode(("a",), torch.tensor([[3]]))
+        self.assertEqual(output.shape, (1, 1, engine.adapter.output_width))
+        self.assertEqual(engine.cached_length("a"), 3)
+
+    def test_native_rms_norm_composition_replays_whole_model_decode(self):
+        torch = self.torch
+        engine, reference = self.engine(batches=(1,), norm="torch_rms_norm")
+        self.assertEqual(len(self.graphs), 1)
+        engine.create("a")
+        engine.prefill(("a",), torch.tensor([[1, 2]]))
+        output = engine.decode(("a",), torch.tensor([[3]]))
+        self.assertEqual(self.graphs[0].calls, 1)
+        with torch.no_grad():
+            expected = reference(torch.tensor([[1, 2, 3]]))[:, -1:]
+        torch.testing.assert_close(output, expected, rtol=1e-2, atol=3e-3)
 
     def test_unprepared_batch_uses_ordinary_math_without_new_capture(self):
         torch = self.torch
