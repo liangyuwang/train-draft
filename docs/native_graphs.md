@@ -191,7 +191,10 @@ forward with the same weights.
 The adapter admits the bundled sequential GPT composition with learned embedding,
 the `rms_norm` implementation, FlashInfer-backed Attention, dense GELU or
 SwiGLU MLP and a linear vocabulary projection. Admission checks the concrete implementations, eval
-mode, precision, module structure and hooks. Other model families and
+mode, precision, module structure and hooks. A replayed decode executes no
+module code, so its warm call defers the module guard walk; a replay miss runs
+it before ordinary execution, and prefill and unprepared shapes check before
+admission. Other model families and
 model-parallel compositions keep their own execution. The default `auto`
 Attention selects the eligible native backend once at setup. Explicit SDPA
 keeps its Torch cache execution. See the

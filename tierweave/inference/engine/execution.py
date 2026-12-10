@@ -307,7 +307,12 @@ class InferenceEngine:
                 try:
                     if self.adapter.parallel is not self.parallel:
                         raise RuntimeError("Parallel execution binding changed; rebuild the inference engine")
-                    self.adapter.check()
+                    check_decode = getattr(self.adapter, "check_decode", None)
+                    if (phase == "decode" and check_decode is not None and isinstance(tokens, torch.Tensor)
+                            and tokens.ndim == 2 and tokens.shape[1] == 1):
+                        check_decode(tokens.shape[0])
+                    else:
+                        self.adapter.check()
                     if isinstance(sequence_ids, (str, bytes)):
                         raise TypeError("sequence_ids must be a sequence of identities")
                     ids = tuple(sequence_ids)

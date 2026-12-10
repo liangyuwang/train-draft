@@ -148,6 +148,7 @@ class TorchModelAdapter:
         self._all_resident = True
         self._compute = None
         self._decode = None
+        self._deferred_check = False
         self._decode_batches = ()
         self.wait_decode = None
         self._buffers: dict[str, Any] = {}
@@ -276,6 +277,7 @@ class TorchModelAdapter:
             raise
 
     def check(self) -> None:
+        self._deferred_check = False
         if self._closed:
             raise RuntimeError("Inference adapter is closed")
         pipeline = None if self.parallel is None else self.parallel.pipeline
@@ -285,6 +287,19 @@ class TorchModelAdapter:
             raise ValueError("Adapter output width differs from its declared execution boundary")
         self._guards.check(dynamic_topology=self._injection.slots is None)
         self._injection.check_schema()
+
+    def check_decode(self, batch_size: int) -> None:
+        """Warm check before a one-token decode of ``batch_size`` rows.
+
+        A prepared whole-model replay runs no Python module code, so the module
+        guard walk only protects ordinary execution. For a prepared batch size
+        it is deferred to ``forward`` and runs there only if replay misses.
+        Prefill and other shapes keep the complete check before admission.
+        """
+        if self._decode is not None and not self._closed and self._decode.prepared(batch_size):
+            self._deferred_check = True
+            return
+        self.check()
 
     def prepare_weights(self, lease: Any) -> None:
         """Prepare optional computation resources against loaded real weights.
@@ -321,10 +336,13 @@ class TorchModelAdapter:
             raise RuntimeError("Prepare the inference adapter before execution")
         if lease.released:
             raise RuntimeError("Inference requires a live weight lease")
+        deferred, self._deferred_check = self._deferred_check, False
         if self._decode is not None:
             result = self._decode.run(tokens, positions, cache, lease)
             if result is not None:
                 return result
+        if deferred:
+            self.check()
         parameters = {name: lease.tensors[key] for name, key in self._aliases.items()}
         views = {(identifier, name): value for identifier, name, layout in self._packs
                  if (value := packed_view(lease.tensors, layout, strict=False)) is not None}

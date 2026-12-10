@@ -247,6 +247,39 @@ class FlashInferDecodeGraphTests(unittest.TestCase):
         self.assertIsNone(scores)
         self.assertEqual(engine.cached_length("sequence"), 3)
 
+    def test_replayed_decode_defers_module_guards_to_ordinary_calls(self):
+        torch = self.torch
+        engine, _ = self.engine(batches=(1,))
+        guards = engine.adapter._guards
+        checks = []
+        original = guards.check
+
+        def check(*args, **kwargs):
+            checks.append(1)
+            return original(*args, **kwargs)
+
+        for key in ("a", "b"):
+            engine.create(key)
+        with patch.object(guards, "check", side_effect=check):
+            engine.prefill(("a",), torch.tensor([[1, 2]]))
+            engine.prefill(("b",), torch.tensor([[3]]))
+            self.assertEqual(len(checks), 2)
+            engine.decode(("a",), torch.tensor([[4]]))
+            self.assertEqual((len(checks), self.graphs[0].calls), (2, 1), "Replay executes no module code")
+            engine.decode(("a", "b"), torch.tensor([[5], [6]]))
+            self.assertEqual(len(checks), 3, "Unprepared shapes check before admission")
+            with patch.object(self.graphs[0], "matches", return_value=False):
+                engine.decode(("b",), torch.tensor([[7]]))
+            self.assertEqual(len(checks), 4, "A replay miss checks before ordinary execution")
+        # A changed model is rejected by its next ordinary call. (This replay
+        # double runs the Python calculation, so it cannot model a replay of
+        # the admitted computation after the change.)
+        guards.module.blocks[0].train()
+        with self.assertRaisesRegex(RuntimeError, "rebuild the inference adapter"):
+            engine.prefill(("a",), torch.tensor([[9]]))
+        self.assertFalse(engine._failed)
+        self.assertEqual(engine.cached_length("a"), 4)
+
     def test_unprepared_batch_uses_ordinary_math_without_new_capture(self):
         torch = self.torch
         engine, reference = self.engine(batches=(1,))
