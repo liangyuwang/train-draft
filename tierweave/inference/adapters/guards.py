@@ -23,7 +23,7 @@ _METADATA = ("_tierweave_component_info", "_tierweave_component_binding", "_tier
              "_tierweave_parameter_sharding_contract", "parallel_group", "parallel_process_group",
              "parallel_signature", "parallel_adapter", "parallel_communication", "parallel_routing",
              "_tierweave_forward_rng", "cache_backend", "cache_specs", "cache_spec", "projection_backend", "moe_backend",
-             "pipeline_layout")
+             "pipeline_layout", "paged_decode_graph", "_check_cache_blocks", "_check_cache_declaration")
 _HOOKS = ("_forward_pre_hooks", "_forward_hooks", "_forward_hooks_with_kwargs",
           "_forward_pre_hooks_with_kwargs", "_forward_hooks_always_called",
           "_backward_pre_hooks", "_backward_hooks")
@@ -111,6 +111,11 @@ class PreparedModelGuards:
             layouts.append((path, child, type(child), contract,
                             *(access[id(child)][name] for name in _LAYOUT_ATTRIBUTES)))
         self.layouts = tuple(layouts)
+
+    @property
+    def has_hooks(self) -> bool:
+        """Whether the admitted module tree or its global dispatch has hooks."""
+        return any(callbacks for _, _, callbacks in self._hooks)
 
     def _prepare_attribute_access(self, module: Any) -> Mapping[str, Any]:
         """Cache ordinary Python lookup without changing module dictionaries.

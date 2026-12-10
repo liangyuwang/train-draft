@@ -13,7 +13,7 @@ from typing import Any, Mapping, Sequence
 from ...runtime.backends.device import IncompleteNativeCompletion, prepare_device_operations
 from ...runtime.backends.torch import TorchBackend
 from ...runtime.executor import Executor
-from ...runtime.weights import WeightStore
+from ...runtime.weights import Residency, WeightStore
 from ..state.cache import PagedKVCache
 from ..contracts import InferenceAdapter
 from ..weights import load_weights
@@ -85,6 +85,14 @@ class InferenceEngine:
                     raise ValueError("WeightStore and inference execution devices must match")
                 if self.parallel is not None and self.parallel.rank != self._distributed.rank:
                     raise ValueError("Declared execution rank differs from the native process group")
+                bind_residency = getattr(adapter, "bind_weight_residency", None)
+                if bind_residency is not None:
+                    # Engine-owned weights are resident. Retained external slots
+                    # can return to their pool between invocation leases.
+                    all_resident = weights is None or all(
+                        key in weights.entries and weights.entries[key].spec.residency is Residency.RESIDENT
+                        for key in self._keys)
+                    bind_residency(all_resident=all_resident)
                 resolve = getattr(adapter, "resolve_execution", None)
                 selection = (() if resolve is None else resolve(operations, num_pages=num_pages,
                     page_size=page_size, max_batch_size=max_batch_size))
@@ -119,16 +127,25 @@ class InferenceEngine:
                 self._validate_weights()
                 probe = self.weights.acquire_weights(self._keys, model_version)
                 prepare_weights = getattr(adapter, "prepare_weights", None)
+                prepare_decode = getattr(adapter, "prepare_decode", None)
                 try:
                     if prepare_weights is not None:
                         prepare_weights(probe)
+                    self.cache = PagedKVCache(adapter.cache_specs, num_pages=self.plan.num_pages,
+                                             page_size=self.plan.page_size,
+                                             max_seq_len=self.limits.max_seq_len, dtype=adapter.cache_dtype,
+                                             device=self.device, model_version=model_version,
+                                             backends=adapter.cache_backends)
+                    # The adapter can now borrow actual weights and an empty cache.
+                    if prepare_decode is not None:
+                        prepare_decode(probe, self.cache)
                 except IncompleteNativeCompletion as cause:
                     self._drain_error = cause
                     cause.retain((self, probe))
                     raise
                 finally:
                     complete = operations.complete_external_event
-                    if prepare_weights is not None and complete is not None:
+                    if (prepare_weights is not None or prepare_decode is not None) and complete is not None:
                         try:
                             complete(None, resources=(self, probe))
                         except BaseException as cause:
@@ -136,11 +153,7 @@ class InferenceEngine:
                             raise
                     if self._drain_error is None:
                         self.weights.release_weights(probe)
-                self.cache = PagedKVCache(adapter.cache_specs, num_pages=self.plan.num_pages,
-                                         page_size=self.plan.page_size,
-                                         max_seq_len=self.limits.max_seq_len, dtype=adapter.cache_dtype,
-                                         device=self.device, model_version=model_version,
-                                         backends=adapter.cache_backends)
+                self._wait_decode = getattr(adapter, "wait_decode", None)
                 record = operations.record_external_event
                 self._ready = record() if record is not None else None
                 if self._pipeline is None:
@@ -174,10 +187,10 @@ class InferenceEngine:
                 raise
             if self.backend is not None:
                 self.backend.close()
-            if self.cache is not None:
-                self.cache.close()
             if prepared:
                 adapter.close()
+            if self.cache is not None:
+                self.cache.close()
             if self._owns_weights and self.weights is not None:
                 self.weights.entries.clear()
             if self._distributed is not None:
@@ -295,7 +308,11 @@ class InferenceEngine:
                         raise ValueError("Batch tokens exceed the prepared max_batch_tokens capacity")
                     if tokens.min().item() < 0 or tokens.max().item() >= self.limits.vocab_size:
                         raise ValueError("Token identity is outside the model vocabulary")
-                    staged = self._operations.stage_input(tokens.clone())
+                    # A one-token slice can be contiguous yet retain its source
+                    # row stride. Stage it in the prepared decode input layout.
+                    layout = (torch.contiguous_format if phase == "decode" and self._wait_decode is not None
+                              else torch.preserve_format)
+                    staged = self._operations.stage_input(tokens.clone(memory_format=layout))
                     lengths = tuple(self.cache.length(identifier) for identifier in ids)
                     reservation = self.cache.reserve(ids, tokens.shape[1])
                     lease = self.weights.acquire_weights(self._keys, self.model_version)
@@ -346,6 +363,8 @@ class InferenceEngine:
                 self._operations.wait_external_event(self._ready, context)
             if self._distributed is not None:
                 self._distributed.validate_context(context, signature=self.parallel.signature)
+            if self._wait_decode is not None:
+                self._wait_decode()
             views = reservation.views(phase)
             inputs = self._operations.copy_input(tokens)
         except BaseException as cause:
@@ -376,10 +395,18 @@ class InferenceEngine:
             try:
                 self.backend.close()
             except BaseException as error:
+                self._failed = True
                 self._drain_error = error
                 raise
+            # Retire any model calculation borrowing KV storage before releasing pages.
+            try:
+                self.adapter.close()
+            except BaseException:
+                # Execution has stopped. Only retirement can be retried.
+                self._failed = True
+                raise
+            self._wait_decode = None
             self.cache.close()
-            self.adapter.close()
             if self._distributed is not None:
                 self._distributed.close()
             if self._pipeline is not None:

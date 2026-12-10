@@ -21,6 +21,11 @@ bind explicit process groups or backend options before construction.
 Auto preserves SDPA training math and consumes a prepared integrated attention
 capability when explicitly supplied in cached state. Inference adapters own
 backend selection; modeling does not probe optional libraries or devices.
+The sequential reference model declares `paged_decode_graph` for evaluation
+with learned embeddings, RMSNorm, auto or integrated attention, dense GELU/SwiGLU
+and a linear head using the default residual blocks. Its inference adapter
+admits the actual model and prepared per-layer state operations before selecting
+whole-model replay.
 
 `GPTBuilder` is a construction context. Block factories own residual connections;
 model factories own their forward signature, state flow and component wiring.

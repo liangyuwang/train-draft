@@ -25,8 +25,9 @@ documented separately.
 An optional `prepare_weights(lease)` setup hook consumes already loaded real
 weights. `TorchModelAdapter` forwards it to prepared compute resources through
 runtime's device-bound preparation helper; the engine confirms completion before
-releasing its probe lease. Failure to confirm completion retains the owner and
-lease. This hook never runs from a decode call. GPT's `compute_graph_rows`
+releasing its probe lease. After the empty KV cache exists, an optional
+`prepare_decode(lease, cache)` call prepares model graphs against both real
+resources. Failure to confirm completion retains the owner and lease. GPT's `compute_graph_rows`
 prepares bounded FlashInfer Linear/MoE math variants with borrowed weight/scale
 storage. Native math remains in modeling; the adapter owns a
 [prepared computation backend](../backends/computation.py) that manages native
@@ -92,16 +93,22 @@ Configure backend resources through the existing adapter entry point:
 `gpt_adapter(model, backend_options={"flashinfer": {"workspace_bytes": 64 << 20}})`.
 The adapter copies both mappings at construction, rejects options unrelated to
 selected or automatically eligible backends, and shares compatible layers'
-backend instances. It resolves automatic decode graph shapes against declared
-serving capacity before passing concrete constructor options. Workspace validation
+backend instances. The separate `decode_graph_batch_sizes` model option selects bounded shapes
+against declared serving capacity before preparing backend wrappers. Workspace validation
 and defaults remain in the backend; FlashInfer attention defaults to 32 MiB per
 prefill/decode workspace.
 Model components declare implementation and computation requirements only.
 
 GPT's default `auto` Attention prefers FlashInfer for eligible local cached
 execution and retains SDPA otherwise; explicit `sdpa` and `flashinfer` choices
-remain fixed. Automatic decode graphs accompany eligible local FlashInfer
-selection; `decode_graph_batch_sizes=()` disables them. Compiled modules and
+remain fixed. The reference local dense eval model can declare complete single-token forward
+capture with paged attention. The adapter checks its original composition,
+activation precision, hooks, compilation and static schema, then requires a
+selected FlashInfer backend for every layer. `decode_graph_batch_sizes=()`
+disables the model graphs. An explicit component graph selection has its own
+calculation boundary. The engine binds the store's weight residency before
+selection. Whole-model graphs borrow resident weights, while a store with
+temporarily retained weights uses ordinary execution. Compiled modules and
 model-parallel automatic selection remain outside this policy. See the
 [selection contract](../../../docs/component_backends.md#flashinfer-cached-attention)
 and [graph options](../../../docs/native_graphs.md#flashinfer-decode-and-prepared-computation).
@@ -109,10 +116,10 @@ and [graph options](../../../docs/native_graphs.md#flashinfer-decode-and-prepare
 `gpt_adapter(..., head_graph_shapes=((batch, query_tokens), ...))` prepares a
 bounded set of local baseline vocabulary-projection graphs before serving.
 This reuses computation-kernel binding and runtime native replay; other shapes
-use ordinary math. KV transactions and full-model execution are unchanged.
+use ordinary math. Each decode uses a single selected capture boundary.
 Known buffers and unknown native graph allocation are separately reported.
 See [native computation graphs](../../../docs/native_graphs.md) for restrictions
-and lifecycle; this is not distributed or whole-model capture.
+and lifecycle.
 
 Distributed admission binds the model's explicit group, native process-group
 handle, component communication signatures and

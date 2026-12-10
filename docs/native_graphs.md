@@ -174,121 +174,75 @@ known graph buffers separately from unknown native graph allocation.
 
 ### FlashInfer decode and prepared computation
 
-For eligible local inference, GPT's default `auto` Attention selects FlashInfer
-and enables bounded decode graphs during engine setup. This requires compatible
-NVIDIA GPU execution, matching FP16/BF16 query/KV dtypes, supported geometry and
-installed native interfaces. The backend owns those checks; model construction,
-metadata inspection and training do not probe CUDA or load FlashInfer. Explicit
-`attention="sdpa"` retains SDPA. See the
+The local dense GPT adapter can replay a complete one-token forward in one
+CUDA Graph. Each graph starts with the current token IDs and positions, runs
+embedding, all transformer blocks (including KV append and paged Attention),
+and returns vocabulary logits. Q/K/V, residuals and FFN activations stay inside
+the captured calculation. Prefill and unprepared batch sizes use the ordinary
+forward with the same weights.
+
+The adapter admits the bundled sequential GPT composition with learned embedding,
+the `rms_norm` implementation, FlashInfer-backed Attention, dense GELU or
+SwiGLU MLP and a linear vocabulary projection. Admission checks the concrete implementations, eval
+mode, precision, module structure and hooks. Other model families and
+model-parallel compositions keep their own execution. The default `auto`
+Attention selects the eligible native backend once at setup. Explicit SDPA
+keeps its Torch cache execution. See the
 [component selection contract](component_backends.md#flashinfer-cached-attention).
 
-In `gpt_adapter` backend options, omitted or `None` `decode_graph_batch_sizes`
-requests automatic shapes: powers of two up to
-`min(max_batch_size, num_pages)`, plus that exact bound when needed. These are
-exact batch variants, not padding buckets. Unlisted batches use ordinary
-FlashInfer execution. Automatic graph selection currently covers uncompiled
-local engines and independent DP replicas. Model-parallel TP/EP/PP requires
-explicit graph shapes within the admission table below.
-
-Use `decode_graph_batch_sizes=()` to disable graphs while retaining FlashInfer,
-or select bounded exact decode batch sizes explicitly:
+`decode_graph_batch_sizes` belongs to the model adapter. Omitting it or using
+`None` selects exact powers of two up to `min(max_batch_size, num_pages)` and
+includes that bound when needed for eligible compositions. Pass an empty tuple
+to select ordinary model execution, or supply the exact decode batch sizes:
 
 ```python
 adapter = gpt_adapter(
     model.eval(),
-    backend_options={"flashinfer": {"decode_graph_batch_sizes": (1, 2, 4)}},
-    compute_graph_rows=(1, 2, 4),  # Optional; requires FlashInfer Linear/MoE components.
+    decode_graph_batch_sizes=(1, 2, 4),
+    backend_options={"flashinfer": {"workspace_bytes": 32 << 20}},
 )
 ```
 
-`compute_graph_rows` and `head_graph_shapes` still default to empty; neither
-low-precision computation nor whole-model capture is enabled automatically.
-Omit `compute_graph_rows` for a model using only FlashInfer Attention. Variants
-are prepared before requests begin; unsupported shapes use ordinary math without
-online capture. Known unsupported automatic choices use ordinary execution
-before preparation; native capture or execution failures are never hidden by a
-retry.
+Setup resolves the selection before memory admission. A graph uses the actual
+loaded weights and stable KV allocation. Warmup and capture use unassigned
+pages before the first request. The graph owner keeps the prepared native
+resources alive and drains them before the cache returns page storage.
+The resource report separates fixed graph inputs and logits from borrowed
+weights, paged KV, backend metadata and workspace. Native graph pools and
+library-private allocations remain additional unknown costs.
 
-The engine calls the adapter's optional `resolve_execution` hook before memory
-planning and native allocation. The hook returns an immutable selection for setup
-agreement, and the resolved buffers enter the existing capacity calculation.
-Standalone memory previews remain metadata-only: unresolved automatic backend or
-graph costs are reported as unknown rather than zero. Reusing a resolved adapter
-with different device/cache/batch capacity requires rebuilding it. There are no
-per-token environment probes or new scheduling tasks.
+A call follows this order.
 
-Decode uses FlashInfer's native graph-compatible wrapper and persistent metadata.
-Each cache-state identity has its own captured KV binding; compatible layers
-share one wrapper/plan per batch size. The captured region appends current K/V
-and runs Attention. Q/K/V use bounded scratch; the whole KV pool is never copied.
-KV storage is an explicitly mutable resource, with current page tables, positions
-and valid lengths supplied through stable metadata. Initial warmup/capture writes
-only unassigned pages before any request exists; it cannot prepare over live
-session history. Python validation, `plan()`, reservation/commit/rollback and
-scheduling remain outside capture. Prefill keeps ordinary execution. The
-Attention component does not claim its entire cache-aware Python forward is
-capturable; its backend explicitly prepares the smaller decode calculation.
+1. The engine reserves pages and acquires the current weight reader.
+2. On the compute lane the cache constructs the invocation views. Each distinct
+   FlashInfer backend prepares the native plan for the phase, query length,
+   exact sequence lengths and ordered pages. Compatible layers share that
+   plan. The backend updates fixed buffers and orders writes after prior use.
+   Pinned upload sources remain live through transfer completion.
+3. A matching decode replays the entire device calculation with the current
+   tokens and positions. Ordinary forward uses the same batch planning phase.
+4. The logits task returns an independent CPU result. After confirmed success,
+   the engine commits the append and releases its weight reader. Failure paths
+   drain submitted work before rollback. Unconfirmed native completion retains
+   the affected storage.
 
-Immutable host page assignments are retained with the prepared invocation. The
-graph-compatible wrapper accepts this host planning metadata without device
-readback; ordinary wrappers keep their existing device inputs. Bounded host staging is reused
-only after its previous upload has completed. Plans are reused only for the same
-wrapper, phase, query length, ordered pages and exact sequence lengths; mutation
-or a failed planning attempt invalidates the record. An unchanged batch size or
-page count alone does not certify reuse. In particular, ordinary growing decode
-histories still replan; this implementation does not assume an undocumented
-length-invariant scheduler. Metadata updates and planning are shared across
-compatible layers in one invocation. Host staging bytes are reported separately
-from execution-device payloads.
-
-`compute_graph_rows` selects flattened token counts for local FlashInfer
-FP8/NVFP4 Linear and routed MoE math, including dense FFN/head uses and
-prequantized weights. Preparation uses real loaded `WeightStore` values at
-setup, not model templates. Prepared weights/scales are explicit borrowed
-operands. Activations, activation scales, bias, expert IDs and routing gates
-stay dynamic. Source identity, observable tensor version and model version
-remain guarded; replacing weights requires rebuilding the adapter. These are
-inference math capabilities with prepared bindings, not training or EP dispatch.
-Linear children of a dense FFN remain separate captured regions.
-
-Native math stays in `modeling/backends`, without runtime imports. Inference
-adapters discover models, admit component combinations and map weight names.
-The existing prepared computation implementation lives in
-[`inference/backends/computation.py`](../tierweave/inference/backends/computation.py):
-it owns native graph variants and their bound resources, without a forwarding
-adapter wrapper. Paged FlashInfer adaptation stays in `inference/backends`.
-Runtime owns capture/replay and actual
-completion. Cache close drains borrowing backends before returning pages to the
-pool. Backend close is idempotent because adapter shutdown also retires resources.
-Failed replay is never retried eagerly; failed drain cannot authorize storage
-reuse. No communication task is captured or reordered.
-
-Native workspace and graph pools remain unknown additional memory. Outputs are
-still independent copies. Capturing append adds bounded K/V input copies to the
-query copy; it removes the separate Python append dispatch, not the mathematical
-write or its bandwidth cost. This phase avoids full-KV and prepared-weight copies;
-it does not eliminate output copies, Python planning or task admission.
+The adapter also supports independent, explicitly selected native computation.
+`compute_graph_rows` selects flattened token counts for local FlashInfer FP8
+and NVFP4 Linear or routed MoE math. `head_graph_shapes` selects the baseline
+head. These calculation options keep their component-specific weight bindings.
+The whole-model path uses one replay for the complete forward and excludes
+nested component graphs. See the
+[prepared component implementation](../tierweave/inference/backends/computation.py).
 
 ### Parallel inference scope
 
-Local calculation capture and capturing distributed communication are separate
-capabilities. This table describes current adapter admission, not multi-GPU
-performance or native capture validation. No collective or P2P operation is
-captured by the current inference implementation.
-
-| Composition | Current graph scope |
-| --- | --- |
-| Local engine / independent DP replicas | Eligible local FlashInfer decode graphs are selected automatically. Linear/MoE and baseline head variants remain explicit. DP routing stays outside computation. |
-| Native EP with replicated local FlashInfer Attention | Local Attention decode regions are admitted. EP routing, dispatch, expert math and combine use ordinary execution. This does not enable FlashInfer MoE with EP. |
-| Basic PP with local FlashInfer Attention on each stage | Stage-local Attention decode regions are admitted; stage transfers remain ordinary runtime tasks. |
-| Standard TP Attention | The bundled TP implementation uses SDPA and has no FlashInfer cache backend, so these decode graph options do not apply to it. |
-| TP in other components with replicated local FlashInfer Attention | Local Attention regions can be admitted; this does not implement TP-sharded FlashInfer Attention. |
-| FlashInfer Linear/MoE `compute_graph_rows` or baseline `head_graph_shapes` with TP/EP/PP | Currently rejected by the adapter, including otherwise local subcalculations within a distributed model. |
-| Cached SP/CP, or PP combined with stage-local TP/EP | Not currently supported by the cached-inference adapter; graph options do not extend this admission. |
-
-The [admission tests](../tests/test_inference_graph_admission.py) use real model
-component declarations without native execution. GPU correctness, stream
-completion and distributed replay still need validation on the target deployment.
+Whole-model decode applies to a local engine, including an independently
+routed DP replica. TP and EP retain their declared collectives during model
+execution; PP retains its stage computation and transfers. Batch planning runs
+before the model execution that consumes it. Stage-local FlashInfer attention
+uses the ordinary prepared kernel. The graph option requires a local dense
+composition. The [admission tests](../tests/test_inference_graph_admission.py)
+exercise the supported boundaries.
 
 ### Decode latency acceptance
 
@@ -304,15 +258,16 @@ The [script](../scripts/benchmark_decode_graph.py) recreates engines with identi
 weights, precision and CPU token traces, alternating eager/graph order. Timing
 covers complete `engine.decode` through CPU logits return, including metadata,
 planning, host dispatch and transfer. Setup/capture, prefill and warmup are
-reported separately and excluded from steady-state decode. Compare median/p95,
-tokens/s and numerical outputs at the same batch, history and thread settings;
-model sizes use M/B. Optional `--min-speedup` sets a hardware-specific threshold.
-`--compute-kernels fp8` or `nvfp4` adds the corresponding dense MLP/head in both
-modes and enables their prepared math only in the graph mode. An untimed probe
-checks actual replay counts before measurement; silent ordinary fallback fails
-the comparison rather than producing misleading graph timings.
-Without applicable hardware/dependencies it reports `not_run`. Capability
-declarations, CPU doubles and microkernel timing do not establish this result.
+reported separately and excluded from steady-state decode. The untimed probe
+checks that the admitted path replays once from token inputs through vocabulary
+logits and that eager executes zero replays. The comparison checks the logits
+from each step and reports median and p95 latency, tokens/s and peak allocated
+device bytes. The default acceptance threshold is median eager latency divided
+by median graph latency of at least 1.0 in every case. Supply `--min-speedup`
+for a deployment-specific target. To compare the previous per-Attention graph,
+run that revision's benchmark separately with the same model, hardware,
+precision, inputs and thread settings. The benchmark reports `not_run` without
+a compatible NVIDIA GPU and FlashInfer installation.
 
 ## Subsequent execution regions
 

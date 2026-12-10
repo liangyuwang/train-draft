@@ -214,6 +214,42 @@ class InferenceWeightTests(unittest.TestCase):
         self.assertIs(self.model.embedding.token.weight, original)
         store.require_version(0)
 
+    def test_retained_store_slot_supports_ordinary_inference_between_reloads(self):
+        from tierweave.runtime.memory import PinnedPool
+        from tierweave.runtime.weights import Residency, WeightSpec, WeightStore
+
+        values = self.values()
+        key = "embedding.token.weight"
+        store = WeightStore(device="cpu")
+        for name, value in values.items():
+            residency = Residency.STREAMED if name == key else Residency.RESIDENT
+            store.register(WeightSpec(name, residency=residency, dtype="float32"), value)
+        with self.assertRaisesRegex(ValueError, "resident weight storage"):
+            self.engine(self.adapter(decode_graph_batch_sizes=(1,)), weights=store)
+
+        store.configure_retained_weights((key,))
+        count = values[key].numel()
+        store.device_pool = PinnedPool(count * 4, pin=False, device="cpu")
+        for pool in (store.pool, store.device_pool):
+            pool.prepare("retained_weights", {"float32": count}, 1)
+        store.slots_configured = True
+        tokens = self.torch.tensor([[2, 4]])
+        with self.torch.no_grad():
+            expected = self.model(tokens)
+        for step in range(2):
+            staged = store.stage_retained_weights(0)
+            store.load_retained_weights(staged, SimpleNamespace(retain=lambda *args: None))
+            staged.release()
+            try:
+                if step == 0:
+                    engine = self.engine(weights=store)
+                    engine.create("a")
+                logits = engine.decode(("a",), tokens[:, step:step + 1])
+                self.torch.testing.assert_close(logits, expected[:, step:step + 1], rtol=1e-5, atol=1e-6)
+            finally:
+                store.release_retained_weights()
+        self.assertEqual(store.device_pool.used_bytes, 0)
+
     def test_meta_parameter_template_uses_explicit_cpu_weight_values(self):
         torch = self.torch
         source = self.values()

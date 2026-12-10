@@ -2,6 +2,7 @@
 from contextlib import redirect_stderr
 import importlib.util
 import io
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -14,10 +15,8 @@ class DecodeBenchmarkConfigTests(unittest.TestCase):
                           "--steps", "50", "--min-speedup", "1.05"])
         self.assertEqual((args.batch_sizes, args.histories, args.steps), ([1, 8], [127, 513], 50))
         self.assertIsNone(args.threads)
-        self.assertEqual(args.compute_kernels, "none")
         self.assertEqual(args.min_speedup, 1.05)
-        for implementation in ("fp8", "nvfp4"):
-            self.assertEqual(arguments(["--compute-kernels", implementation]).compute_kernels, implementation)
+        self.assertEqual(arguments([]).min_speedup, 1.0)
         for values in (["--batch-sizes", "0"], ["--histories", "1", "1"], ["--warmup", "0"],
                        ["--rtol", "nan"], ["--min-speedup", "-1"], ["--hidden-size", "769"]):
             with self.subTest(values=values), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
@@ -43,11 +42,12 @@ class DecodeBenchmarkTraceTests(unittest.TestCase):
 
         class NativeReplay:
             def __call__(self, tokens):
-                return tokens.float()
+                return tokens.float().unsqueeze(-1).expand(*tokens.shape, 8)
 
         class Engine:
             def __init__(self, replays):
                 self.replays, self.ids = replays, set()
+                self.limits = SimpleNamespace(vocab_size=8)
 
             def create(self, key):
                 self.ids.add(key)
@@ -66,12 +66,16 @@ class DecodeBenchmarkTraceTests(unittest.TestCase):
         prompts, token = torch.tensor([[1, 2]]), torch.tensor([[3]])
         original = NativeReplay.__call__
         with patch("tierweave.runtime.backends.graphs.PreparedCUDAGraph", NativeReplay):
-            engine = Engine(3)
-            self.assertEqual(verify_replay(engine, prompts, token, prefill_chunk_size=1, expected_calls=3), 3)
+            engine = Engine(1)
+            self.assertEqual(verify_replay(engine, prompts, token, prefill_chunk_size=1, enabled=True), 1)
             self.assertEqual(engine.ids, set())
             self.assertIs(NativeReplay.__call__, original)
-            with self.assertRaisesRegex(AssertionError, "expected 3 native calls, observed 0"):
-                verify_replay(Engine(0), prompts, token, prefill_chunk_size=1, expected_calls=3)
+            for count in (0, 2):
+                with self.subTest(count=count), self.assertRaisesRegex(AssertionError, "expected 1 native calls"):
+                    verify_replay(Engine(count), prompts, token, prefill_chunk_size=1, enabled=True)
+            with patch.object(NativeReplay, "__call__", lambda graph, tokens: tokens.float()), \
+                    self.assertRaisesRegex(AssertionError, "must produce vocabulary logits"):
+                verify_replay(Engine(1), prompts, token, prefill_chunk_size=1, enabled=True)
             self.assertIs(NativeReplay.__call__, original)
 
     def test_fixed_inputs_and_timing_exclude_prefill_and_warmup(self):

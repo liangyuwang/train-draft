@@ -10,6 +10,7 @@ attached cache capacity. No invocation tensor is borrowed into a later call.
 """
 from __future__ import annotations
 
+from functools import partial
 from typing import Any, Mapping
 
 from ...core.model_state import KVCacheSpec
@@ -101,26 +102,16 @@ def _metadata_counts(num_pages: int, page_size: int) -> dict[str, int]:
 
 def describe_memory(*, num_pages: int, page_size: int,
                     workspace_bytes: int = _DEFAULT_WORKSPACE_BYTES,
-                    decode_graph_batch_sizes: tuple[int, ...] = (),
-                    spec: KVCacheSpec | None = None, dtype_bytes: int | None = None,
-                    state_count: int = 1) -> dict[str, int | None]:
+                    decode_graph_batch_sizes: tuple[int, ...] = ()) -> dict[str, int | None]:
     """The same explicit allocation geometry used by native preparation.
 
     Native wrapper-private allocations are not specified by the public kernel
     API and remain unknown. This function imports no tensor or kernel library.
     """
     metadata_bytes = 4 * sum(_metadata_counts(num_pages, page_size).values())
-    result = {"workspace": sum(_workspace_counts(workspace_bytes).values()),
-              "metadata": metadata_bytes, "host.metadata": metadata_bytes,
-              "native_workspace": None}
-    batches = _graph_batches(decode_graph_batch_sizes, num_pages)
-    if batches:
-        if spec is None or dtype_bytes is None:
-            raise ValueError("Decode graph sizing requires cache geometry and dtype_bytes")
-        # Three current q/k/v inputs and one output; KV/metadata stay in place.
-        result["decode_graph.payload"] = 4 * sum(batches) * spec.num_heads * spec.head_dim * dtype_bytes * state_count
-        result["decode_graph.native_pool"] = None
-    return result
+    _graph_batches(decode_graph_batch_sizes, num_pages)
+    return {"workspace": sum(_workspace_counts(workspace_bytes).values()),
+            "metadata": metadata_bytes, "host.metadata": metadata_bytes, "native_workspace": None}
 
 
 def _check_device(torch: Any, device: Any, dtype: Any) -> None:
@@ -128,6 +119,17 @@ def _check_device(torch: Any, device: Any, dtype: Any) -> None:
         raise ValueError("FlashInfer requires an available NVIDIA CUDA device")
     if dtype not in (torch.float16, torch.bfloat16):
         raise ValueError("FlashInfer requires explicit float16 or bfloat16 computation")
+
+
+def _attention(append, wrapper, metadata, pages, query, key, value):
+    """Launch only append and attention on an already planned wrapper."""
+    import torch
+
+    rows, positions, indptr, indices, last = metadata
+    flattened = tuple(tensor.reshape(-1, *tensor.shape[-2:]).contiguous() for tensor in (query, key, value))
+    with torch.inference_mode(False), torch.no_grad():
+        append(flattened[1], flattened[2], rows, positions, pages, indices, indptr, last, kv_layout="NHD")
+        return wrapper.run(flattened[0], pages).reshape(query.shape)
 
 
 class FlashInferBackend:
@@ -139,6 +141,9 @@ class FlashInferBackend:
     device requires rebuilding the backend; changed page/length metadata is
     replanned once per invocation and reused by its compatible layers.
     """
+
+    # Both eager and captured attention read paged KV directly.
+    requires_torch_indices = False
 
     def __init__(self, spec: KVCacheSpec, dtype: Any, device_operations: Any, *,
                  workspace_bytes: int = _DEFAULT_WORKSPACE_BYTES,
@@ -163,9 +168,8 @@ class FlashInferBackend:
         self._closed = False
         self._wrappers: dict[str, Any] = {}
         self._decode_wrappers = {}
-        self._graphs = {}
-        self._cache_bindings = None
-        self._last_graph = None
+        self._pages = {}
+        self._planned_call = None
         self._decode_factory = BatchDecodeWithPagedKVCacheWrapper
         self._geometry: tuple[int, int] | None = None
         self._metadata = None
@@ -204,8 +208,7 @@ class FlashInferBackend:
     @property
     def nbytes(self) -> int:
         return (self._pool.allocated_bytes + (0 if self._metadata is None else self._metadata.pool.allocated_bytes)
-                + (0 if self._host_metadata is None else self._host_metadata.pool.allocated_bytes)
-                + sum(graph.nbytes for graph in self._graphs.values()))
+                + (0 if self._host_metadata is None else self._host_metadata.pool.allocated_bytes))
 
     def _wait_host_metadata(self) -> None:
         """Protect pinned upload sources even between direct backend calls."""
@@ -241,11 +244,12 @@ class FlashInferBackend:
         counts = _metadata_counts(num_pages, page_size)
         _graph_batches(self._graph_batches, num_pages)
         geometry = (num_pages, page_size)
-        bindings = {key: tuple(value.data_ptr() for value in pages) for key, pages in tensors.items()}
         if self._geometry is not None:
             if geometry != self._geometry:
                 raise ValueError("FlashInfer cache geometry changed; rebuild the backend")
-            if self._graph_batches and bindings != self._cache_bindings:
+            if self._graph_batches and (self._pages.keys() != tensors.keys() or any(
+                    original.data_ptr() != current.data_ptr() for key, pair in tensors.items()
+                    for original, current in zip(self._pages[key], pair))):
                 raise ValueError("Prepared decode graphs belong to one cache allocation")
             return
         if self._graph_batches and not tensors:
@@ -260,68 +264,49 @@ class FlashInferBackend:
             with torch.cuda.device(self.device):
                 self._host_event = torch.cuda.Event()
         self._geometry = geometry
-        self._cache_bindings = bindings
         if not self._graph_batches:
             return
-        from ...runtime.backends.device import IncompleteNativeCompletion
-        from ...runtime.backends.graphs import prepare_cuda_graph
-
+        self._pages = dict(tensors)
         storage = self._metadata.tensors
-        host = self._host_metadata.tensors
         workspace = self._storage.tensors["decode"]
-        # This new cache has no live sequences. Synthetic append preparation
-        # touches only its unused pages; normal replay appends current K/V.
-        with torch.cuda.device(self.device), torch.inference_mode(False), torch.no_grad():
-            try:
+        try:
+            with torch.cuda.device(self.device), torch.inference_mode(False), torch.no_grad():
                 for batch in self._graph_batches:
-                    indptr, indices, last = storage["indptr"][:batch + 1], storage["indices"], storage["last"][:batch]
+                    metadata = (storage["rows"][:batch], storage["positions"][:batch], storage["indptr"][:batch + 1],
+                                storage["indices"], storage["last"][:batch])
                     wrapper = self._decode_factory(workspace, kv_layout="NHD", use_cuda_graph=True,
-                        paged_kv_indptr_buffer=indptr, paged_kv_indices_buffer=indices,
-                        paged_kv_last_page_len_buffer=last)
-                    self._decode_wrappers[batch] = wrapper
-                    rows, positions = storage["rows"][:batch], storage["positions"][:batch]
-                    host_indptr, host_last = host["indptr"][:batch + 1], host["last"][:batch]
-                    torch.arange(batch + 1, out=host_indptr)
-                    torch.arange(num_pages, out=host["indices"])
-                    torch.arange(batch, out=host["rows"][:batch])
-                    host["positions"][:batch].zero_()
-                    host_last.fill_(1)
-                    for target, source in ((indices, host["indices"]), (rows, host["rows"][:batch]),
-                                           (positions, host["positions"][:batch])):
-                        target.copy_(source, non_blocking=self._operations.pin_host_memory)
-                    wrapper.plan(host_indptr, indices[:batch], host_last, self.num_heads, self.num_heads,
-                                 self.head_dim, page_size, q_data_type=self.dtype, kv_data_type=self.dtype,
-                                 non_blocking=self._operations.pin_host_memory)
-                    for key, pages in tensors.items():
-                        query = torch.zeros((batch, self.num_heads, self.head_dim), dtype=self.dtype, device=self.device)
+                        paged_kv_indptr_buffer=metadata[2], paged_kv_indices_buffer=metadata[3],
+                        paged_kv_last_page_len_buffer=metadata[4])
+                    self._decode_wrappers[batch] = wrapper, metadata
+        finally:
+            # A constructor can enqueue work and fail before returning its wrapper.
+            complete = self._operations.complete_external_event
+            if complete is not None:
+                try:
+                    complete(None, resources=(self, tensors))
+                except BaseException as cause:
+                    self._prepare_drain_error = cause
+                    raise
 
-                        def calculate(query, key, value, rows, positions, indptr, indices, last,
-                                      wrapper=wrapper, pages=pages, append=self._append):
-                            append(key, value, rows, positions, pages, indices, indptr, last, kv_layout="NHD")
-                            return wrapper.run(query, pages)
+    def prepare_decode(self, batch_size: int) -> None:
+        """Plan disjoint unused KV pages immediately before model capture at setup."""
+        if batch_size not in self._decode_wrappers:
+            raise ValueError("Decode shape was not prepared for this FlashInfer backend")
+        self._plan("decode", 1, (0,) * batch_size, tuple((row,) for row in range(batch_size)))
 
-                        self._graphs[key, batch] = prepare_cuda_graph(calculate,
-                            (query, query.clone(), query.clone(), rows, positions, indptr, indices, last),
-                            borrowed_inputs=(3, 4, 5, 6, 7), resources=(workspace, *pages))
-            except IncompleteNativeCompletion as cause:
-                self._prepare_drain_error = cause
-                cause.retain((self, tensors))
-                raise
-            finally:
-                # A plan can enqueue native work before the first graph exists.
-                # Its source/workspace lifetimes need the same confirmed drain
-                # as capture, including failures during wrapper/query setup.
-                complete = self._operations.complete_external_event
-                if complete is not None:
-                    try:
-                        complete(None, resources=(self, tensors))
-                    except BaseException as cause:
-                        self._prepare_drain_error = cause
-                        raise
-        # Preparation used synthetic metadata, not a live reservation's plan.
-        self._plan_generation += 1
+    def decode_binding(self, state_key: str, batch_size: int):
+        """Return a stable device calculation and its read-only and mutable storage."""
+        wrapper, metadata = self._decode_wrappers[batch_size]
+        pages = self._pages[state_key]
+        return (partial(_attention, self._append, wrapper, metadata, pages),
+                metadata, (self._storage.tensors["decode"], *pages))
 
-    def run(self, state: Any, query: Any, key: Any, value: Any) -> Any:
+    def plan_metadata(self, batch: Any) -> None:
+        """Prepare the current invocation on its compute lane, before model forward."""
+        self._plan(batch.phase, batch.query_length, batch.lengths, batch.pages)
+        batch.prepared[id(self)] = self._plan_generation
+
+    def _plan(self, phase, query_length, lengths, pages):
         import torch
 
         if self._closed:
@@ -330,6 +315,89 @@ class FlashInferBackend:
             raise RuntimeError("FlashInfer preparation completion was not confirmed") from self._prepare_drain_error
         if self._metadata is None:
             raise RuntimeError("Prepare FlashInfer cache capacity before execution")
+        rows_count = len(lengths)
+        fixed = self._decode_wrappers.get(rows_count) if phase == "decode" else None
+        wrapper = fixed[0] if fixed is not None else self._wrappers[phase]
+        signature = (id(wrapper), phase, query_length, lengths, pages)
+        if self._plan_signature == signature:
+            return
+        self._wait_host_metadata()
+        self._plan_signature = self._planned_call = None
+        self._plan_generation += 1
+        num_pages, page_size = self._geometry
+        totals = tuple(length + query_length for length in lengths)
+        counts = tuple((length + page_size - 1) // page_size for length in totals)
+        tokens_count, references = rows_count * query_length, sum(counts)
+        storage = self._metadata.tensors
+        if rows_count > num_pages or references > num_pages or tokens_count > storage["rows"].numel():
+            raise ValueError("FlashInfer batch exceeds the prepared cache metadata capacity")
+        layout = pages, counts, query_length
+        changed_layout = layout != self._layout_signature
+        self._layout_signature = None
+        host = self._host_metadata.tensors
+        host_indptr, host_last = host["indptr"][:rows_count + 1], host["last"][:rows_count]
+        if changed_layout:
+            page_ids = tuple(page for row, count in zip(pages, counts) for page in row[:count])
+            host["indices"][:references].copy_(torch.tensor(page_ids, dtype=torch.int32))
+        offset = 0
+        host_indptr[0] = 0
+        host["qo_indptr"][0] = 0
+        for row, (length, total, count) in enumerate(zip(lengths, totals, counts)):
+            start, end = row * query_length, (row + 1) * query_length
+            if changed_layout:
+                host["rows"][start:end].fill_(row)
+            offset += count
+            host_indptr[row + 1] = offset
+            host_last[row] = (total - 1) % page_size + 1
+            host["qo_indptr"][row + 1] = end
+            torch.arange(length, total, out=host["positions"][start:end])
+        rows, positions = storage["rows"][:tokens_count], storage["positions"][:tokens_count]
+        indptr = storage["indptr"][:rows_count + 1]
+        indices = storage["indices"][:references]
+        last = storage["last"][:rows_count]
+        non_blocking = self._operations.pin_host_memory
+        if self._host_event is not None:
+            self._host_upload = torch.cuda.current_stream(self.device)
+        try:
+            if changed_layout:
+                indices.copy_(host["indices"][:references], non_blocking=non_blocking)
+                rows.copy_(host["rows"][:tokens_count], non_blocking=non_blocking)
+            positions.copy_(host["positions"][:tokens_count], non_blocking=non_blocking)
+            if fixed is None:
+                indptr.copy_(host_indptr, non_blocking=non_blocking)
+                last.copy_(host_last, non_blocking=non_blocking)
+            # Fixed wrappers upload host scheduling metadata into their prepared device buffers.
+            with torch.inference_mode(False), torch.no_grad():
+                if phase == "decode":
+                    wrapper.plan(host_indptr if fixed is not None else indptr, indices,
+                                 host_last if fixed is not None else last, self.num_heads, self.num_heads,
+                                 self.head_dim, page_size, q_data_type=self.dtype, kv_data_type=self.dtype,
+                                 non_blocking=non_blocking)
+                else:
+                    qo_indptr = storage["qo_indptr"][:rows_count + 1]
+                    qo_indptr.copy_(host["qo_indptr"][:rows_count + 1], non_blocking=non_blocking)
+                    wrapper.plan(qo_indptr, indptr, indices, last, self.num_heads, self.num_heads,
+                                 self.head_dim, page_size, causal=True,
+                                 q_data_type=self.dtype, kv_data_type=self.dtype)
+        finally:
+            if self._host_upload is not None:
+                self._host_event.record(self._host_upload)
+                self._host_upload = self._host_event
+        self._planned_call = wrapper, (rows, positions, indptr, indices, last)
+        self._layout_signature = layout
+        self._plan_signature = signature
+
+    def validate_plan(self, batch: Any) -> None:
+        if self._prepare_drain_error is not None:
+            raise RuntimeError("FlashInfer preparation completion was not confirmed") from self._prepare_drain_error
+        if self._planned_call is None or batch.prepared.get(id(self)) != self._plan_generation:
+            raise RuntimeError("Prepare current FlashInfer metadata before model forward")
+
+    def run(self, state: Any, query: Any, key: Any, value: Any) -> Any:
+        import torch
+
+        if self._closed:
+            raise RuntimeError("FlashInfer backend is closed")
         if torch.is_grad_enabled() or torch.is_autocast_enabled("cuda"):
             raise RuntimeError("FlashInfer cache execution requires disabled gradients and explicit precision")
         state.validate()
@@ -338,117 +406,14 @@ class FlashInferBackend:
         if (state.spec.num_heads != self.num_heads or state.spec.head_dim != self.head_dim
                 or state.dtype != self.dtype or state.device != self.device
                 or any(not isinstance(tensor, torch.Tensor) or tuple(tensor.shape) != shape
-                       or tensor.dtype != self.dtype or tensor.device != self.device
-                       for tensor in (query, key, value))):
+                       or tensor.dtype != self.dtype or tensor.device != self.device for tensor in (query, key, value))):
             raise ValueError("FlashInfer input/state geometry, dtype and device differ from the prepared backend")
         pages = (state.key, state.value)
         if self._geometry != (pages[0].shape[0], state.page_size):
             raise ValueError("FlashInfer state differs from the prepared cache capacity")
-        graph = self._graphs.get((state.spec.key, len(batch.lengths))) if batch.phase == "decode" else None
-        if graph is not None and tuple(value.data_ptr() for value in pages) != self._cache_bindings[state.spec.key]:
-            raise ValueError("Prepared decode graphs belong to one cache allocation")
-        wrapper = self._decode_wrappers[len(batch.lengths)] if graph is not None else self._wrappers[batch.phase]
-        if self._last_graph is not None:
-            # Includes graph -> eager and changes of batch variant. Workspace,
-            # page metadata and KV writes must follow the previous native use.
-            self._last_graph.wait()
-        # The invocation stores only scalar plan dimensions. Native wrappers
-        # retain our fixed storage views, never batch.positions or page tables.
-        plan_key = (id(self), "flashinfer.plan")
-        plan = batch.prepared.get(plan_key)
-        dimensions = None if plan is None or plan[0] != self._plan_generation else plan[1:]
-        storage = self._metadata.tensors
-        if dimensions is None:
-            signature = (id(wrapper), batch.phase, batch.query_length, batch.lengths, batch.pages)
-            if self._plan_signature is not None and self._plan_signature[0] == signature:
-                dimensions = self._plan_signature[1]
-            else:
-                totals = tuple(length + batch.query_length for length in batch.lengths)
-                counts = tuple((length + state.page_size - 1) // state.page_size for length in totals)
-                rows_count, tokens_count, references = len(totals), len(totals) * batch.query_length, sum(counts)
-                if (rows_count > self._geometry[0] or references > self._geometry[0]
-                        or tokens_count > storage["rows"].numel()):
-                    raise ValueError("FlashInfer batch exceeds the prepared cache metadata capacity")
-                dimensions = rows_count, tokens_count, references
-                self._wait_host_metadata()
-                # Native scheduling may depend on exact lengths, not just page
-                # counts. Keep only one exact plan; failed updates invalidate it.
-                self._plan_generation += 1
-                self._plan_signature = None
-                layout = batch.pages, counts, batch.query_length
-                changed_layout = layout != self._layout_signature
-                self._layout_signature = None
-                host = self._host_metadata.tensors
-                host_indptr, host_last = host["indptr"][:rows_count + 1], host["last"][:rows_count]
-                if changed_layout:
-                    # Materialize only changed page layouts, in one CPU copy;
-                    # avoid a Python/Tensor dispatch for every page reference.
-                    page_ids = tuple(page for row, count in zip(batch.pages, counts) for page in row[:count])
-                    host["indices"][:references].copy_(torch.tensor(page_ids, dtype=torch.int32))
-                offset = 0
-                host_indptr[0] = 0
-                host["qo_indptr"][0] = 0
-                for row, (length, total, count) in enumerate(zip(batch.lengths, totals, counts)):
-                    start, end = row * batch.query_length, (row + 1) * batch.query_length
-                    if changed_layout:
-                        host["rows"][start:end].fill_(row)
-                    offset += count
-                    host_indptr[row + 1] = offset
-                    host_last[row] = (total - 1) % state.page_size + 1
-                    host["qo_indptr"][row + 1] = end
-                    torch.arange(length, total, out=host["positions"][start:end])
-                indptr = storage["indptr"][:rows_count + 1]
-                indices = storage["indices"][:references]
-                last = storage["last"][:rows_count]
-                if self._host_event is not None:
-                    self._host_upload = torch.cuda.current_stream(self.device)
-                try:
-                    if changed_layout:
-                        indices.copy_(host["indices"][:references], non_blocking=self._operations.pin_host_memory)
-                        storage["rows"][:tokens_count].copy_(host["rows"][:tokens_count],
-                                                            non_blocking=self._operations.pin_host_memory)
-                    storage["positions"][:tokens_count].copy_(host["positions"][:tokens_count],
-                                                             non_blocking=self._operations.pin_host_memory)
-                    if graph is None:
-                        indptr.copy_(host_indptr, non_blocking=self._operations.pin_host_memory)
-                        last.copy_(host_last, non_blocking=self._operations.pin_host_memory)
-                    # Graph wrappers own fixed device buffers. Host planning
-                    # avoids their indptr/length D2H readback; indices already
-                    # use our persistent device buffer. Ordinary wrappers keep
-                    # device inputs so upstream .to(device) cannot allocate them.
-                    with torch.inference_mode(False), torch.no_grad():
-                        if batch.phase == "decode":
-                            wrapper.plan(host_indptr if graph is not None else indptr, indices,
-                                         host_last if graph is not None else last, self.num_heads, self.num_heads,
-                                         self.head_dim, state.page_size, q_data_type=self.dtype, kv_data_type=self.dtype,
-                                         non_blocking=self._operations.pin_host_memory)
-                        else:
-                            qo_indptr = storage["qo_indptr"][:rows_count + 1]
-                            qo_indptr.copy_(host["qo_indptr"][:rows_count + 1], non_blocking=self._operations.pin_host_memory)
-                            wrapper.plan(qo_indptr, indptr, indices, last, self.num_heads, self.num_heads,
-                                         self.head_dim, state.page_size, causal=True,
-                                         q_data_type=self.dtype, kv_data_type=self.dtype)
-                finally:
-                    if self._host_upload is not None:
-                        self._host_event.record(self._host_upload)
-                        self._host_upload = self._host_event
-                self._layout_signature = layout
-                self._plan_signature = signature, dimensions
-            batch.prepared[plan_key] = (self._plan_generation, *dimensions)
-        rows_count, tokens_count, references = dimensions
-        indptr, indices, last = (storage["indptr"][:rows_count + 1], storage["indices"][:references],
-                                storage["last"][:rows_count])
-        rows, positions = storage["rows"][:tokens_count], storage["positions"][:tokens_count]
-        flattened = tuple(tensor.reshape(-1, self.num_heads, self.head_dim).contiguous()
-                          for tensor in (query, key, value))
-        with torch.inference_mode(False), torch.no_grad():
-            if graph is not None:
-                operands = (*flattened, rows, positions, indptr, storage["indices"], last)
-                if graph.matches(operands):
-                    self._last_graph = graph
-                    return graph(*operands).reshape(shape)
-            self._append(flattened[1], flattened[2], rows, positions, pages, indices, indptr, last, kv_layout="NHD")
-            return wrapper.run(flattened[0], pages).reshape(shape)
+        self.validate_plan(batch)
+        wrapper, metadata = self._planned_call
+        return _attention(self._append, wrapper, metadata, pages, query, key, value)
 
     def close(self) -> None:
         if self._closed:
@@ -456,12 +421,8 @@ class FlashInferBackend:
         if self._prepare_drain_error is not None:
             raise RuntimeError("FlashInfer preparation completion was not confirmed; resources remain retained") from self._prepare_drain_error
         self._wait_host_metadata()
-        # A failed drain keeps both the graphs and their borrowed storage alive.
-        for graph in self._graphs.values():
-            graph.close()
-        self._graphs.clear()
-        self._last_graph = None
-        self._cache_bindings = None
+        self._pages.clear()
+        self._planned_call = None
         self._decode_wrappers.clear()
         self._wrappers.clear()
         if self._metadata is not None:

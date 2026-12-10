@@ -1,10 +1,10 @@
-"""Prepared FlashInfer decode policy with CPU math and native-replay doubles."""
+"""Whole-model decode with CPU math and FlashInfer/CUDA replay doubles."""
 from contextlib import nullcontext
 from dataclasses import replace
 import importlib.util
 import sys
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 from tests import test_inference_flashinfer as fixtures
 
@@ -23,7 +23,13 @@ class _Replay:
         self.closed = False
         self.failure = self.close_failure = None
         self.on_close = None
-        self.nbytes = 4 * samples[0].numel() * samples[0].element_size()
+        # Exercise the setup calculation on unassigned pages with actual loaded
+        # weights, just as native warmup/capture do before a request exists.
+        output = call(*self.inputs)
+        self.output_shape = tuple(output.shape)
+        self.nbytes = output.numel() * output.element_size() + sum(
+            value.numel() * value.element_size() for index, value in enumerate(self.inputs)
+            if index not in borrowed_inputs)
 
     @staticmethod
     def _specs(values):
@@ -43,7 +49,9 @@ class _Replay:
     def wait(self):
         self.events.append(("wait", self))
 
-    def __call__(self, *values):
+    def __call__(self, *values, allow_miss=False):
+        if allow_miss and not self.matches(values):
+            return None
         self.calls += 1
         self.events.append(("replay", self))
         if self.failure is not None:
@@ -132,10 +140,9 @@ class FlashInferDecodeGraphTests(unittest.TestCase):
         self.enterContext(patch("torch.cuda.device", return_value=nullcontext()))
         self.enterContext(patch("tierweave.runtime.backends.graphs.prepare_cuda_graph", side_effect=self.prepare))
 
-    def prepare(self, call, samples, *, borrowed_inputs, resources):
-        self.assertFalse(self.torch.is_grad_enabled())
-        self.assertEqual(borrowed_inputs, (3, 4, 5, 6, 7))
-        graph = _Replay(call, samples, borrowed_inputs=borrowed_inputs, resources=resources, events=self.events)
+    def prepare(self, call, samples, *, borrowed_inputs=(), resources=()):
+        with self.torch.no_grad():
+            graph = _Replay(call, samples, borrowed_inputs=borrowed_inputs, resources=resources, events=self.events)
         self.graphs.append(graph)
         return graph
 
@@ -147,10 +154,14 @@ class FlashInferDecodeGraphTests(unittest.TestCase):
         config = GPTConfig(vocab_size=32, max_seq_len=16, num_layers=2, hidden_size=8, num_heads=2)
         reference = build_gpt(config).half().eval()
         model = build_gpt(config, GPTComponents(attention="flashinfer")).half().eval()
-        model.load_state_dict(reference.state_dict())
-        adapter = gpt_adapter(model, backend_options={"flashinfer": {
-            "workspace_bytes": 256, "decode_graph_batch_sizes": batches}})
-        engine = InferenceEngine(adapter, num_pages=12, page_size=2, max_batch_size=3)
+        # Make the template unusable as a source of calculation weights.
+        reference.head.projection.weight = reference.embedding.token.weight
+        model.to("meta")
+        model.head.projection.weight = model.embedding.token.weight
+        weights = {name: value.detach() for name, value in reference.named_parameters()}
+        adapter = gpt_adapter(model, backend_options={"flashinfer": {"workspace_bytes": 256}},
+                              decode_graph_batch_sizes=batches)
+        engine = InferenceEngine(adapter, num_pages=12, page_size=2, max_batch_size=3, weight_values=weights)
         self.addCleanup(engine.close)
         return engine, reference
 
@@ -158,18 +169,20 @@ class FlashInferDecodeGraphTests(unittest.TestCase):
         torch = self.torch
         engine, reference = self.engine()
         backend = next(iter(engine.adapter.cache_backends.values()))
-        self.assertEqual(len(self.graphs), 4)  # Two state identities and two batch shapes.
+        self.assertEqual([graph.output_shape for graph in self.graphs], [(1, 1, 32), (2, 1, 32)])
         self.assertEqual(len(self.graph_wrappers), 2)
         self.assertEqual(len({id(value) for value in engine.adapter.cache_backends.values()}), 1)
         memory = engine.adapter.nbytes
         requirements = engine.adapter.memory_requirements(num_pages=12, page_size=2)
         self.assertEqual(memory, sum(value for value in requirements.values() if value is not None))
-        self.assertEqual(requirements["cache.0.decode_graph.payload"], 4 * (1 + 2) * 2 * 4 * 2 * 2)
+        self.assertEqual(requirements["decode_graph.payload"], (1 + 2) * (16 + 32 * 2))
+        self.assertIsNone(requirements["decode_graph.native_pool"])
         self.assertEqual(requirements["host.cache.0.metadata"], requirements["cache.0.metadata"])
-        self.assertIsNone(requirements["cache.0.decode_graph.native_pool"])
-        for (key, batch), graph in backend._graphs.items():
-            self.assertIs(graph.resources[1], engine.cache._storage.tensors[key, "key"])
-            self.assertIs(graph.resources[2], engine.cache._storage.tensors[key, "value"])
+        for graph in self.graphs:
+            resource_addresses = {value.data_ptr() for value in graph.resources}
+            for spec in engine.adapter.cache_specs:
+                for key in ("key", "value"):
+                    self.assertIn(engine.cache._storage.tensors[spec.key, key].data_ptr(), resource_addresses)
         history = {"a": [1, 2, 3], "b": [4, 5]}
         for key, values in history.items():
             engine.create(key)
@@ -179,8 +192,11 @@ class FlashInferDecodeGraphTests(unittest.TestCase):
         saved_outputs = []
 
         def decode(ids, tokens):
-            with patch.object(backend, "_append", side_effect=AssertionError("uncaptured KV append")):
-                output = engine.decode(ids, torch.tensor(tokens)[:, None])
+            # Single-token slices of a continuation keep its row stride, even
+            # when batch=1 makes the view contiguous.
+            continuation = torch.tensor([[0, value] for value in tokens])
+            with patch.object(backend, "run", side_effect=AssertionError("per-layer host dispatch during replay")):
+                output = engine.decode(ids, continuation[:, 1:2])
             saved_outputs.append((output, output.clone()))
             expected = []
             with torch.no_grad():
@@ -200,7 +216,7 @@ class FlashInferDecodeGraphTests(unittest.TestCase):
             history["b"] = [13]
             engine.prefill(("b",), torch.tensor([[13]]))
             decode(("b", "a"), (14, 15))
-        self.assertEqual(sum(graph.calls for graph in self.graphs), 8)
+        self.assertEqual(sum(graph.calls for graph in self.graphs), 4)
         self.assertEqual(len(self.plans), 6, "Compatible layers must share one plan per engine call")
         self.assertEqual(engine.adapter.nbytes, memory)
         for output, saved in saved_outputs:
@@ -213,22 +229,32 @@ class FlashInferDecodeGraphTests(unittest.TestCase):
             if kind == "plan" and index:
                 self.assertEqual(events[index - 1], "wait")
             if kind == "replay":
-                self.assertEqual(events[index + 1:index + 3], ["append", "run"],
-                                 "Current K/V append must run inside the same prepared call as Attention")
+                self.assertEqual(events[index + 1:index + 5], ["append", "run"] * 2,
+                                 "Both layers must use the prepared plan inside one replay")
 
     def test_unprepared_batch_uses_ordinary_math_without_new_capture(self):
         torch = self.torch
         engine, reference = self.engine(batches=(1,))
+        backend = next(iter(engine.adapter.cache_backends.values()))
+        forward = engine.adapter.forward
+
+        def require_prepared(*args, **kwargs):
+            batch = next(iter(kwargs["cache"].values())).batch
+            backend.validate_plan(batch)
+            with patch.object(backend, "plan_metadata", side_effect=AssertionError("planning inside forward")):
+                return forward(*args, **kwargs)
+
         for key in ("a", "b"):
             engine.create(key)
-        engine.prefill(("a", "b"), torch.tensor([[1, 2], [3, 4]]))
-        with patch("tierweave.runtime.backends.graphs.prepare_cuda_graph", side_effect=AssertionError("hot capture")):
+        with patch.object(engine.adapter, "forward", side_effect=require_prepared), \
+                patch("tierweave.runtime.backends.graphs.prepare_cuda_graph", side_effect=AssertionError("hot capture")):
+            engine.prefill(("a", "b"), torch.tensor([[1, 2], [3, 4]]))
             output = engine.decode(("a", "b"), torch.tensor([[5], [6]]))
         with torch.no_grad():
             expected = reference(torch.tensor([[1, 2, 5], [3, 4, 6]]))[:, -1:]
         torch.testing.assert_close(output, expected, rtol=1e-2, atol=3e-3)
         self.assertEqual(sum(graph.calls for graph in self.graphs), 0)
-        self.assertEqual(len(self.graphs), 2)
+        self.assertEqual(len(self.graphs), 1)
 
     def test_replay_failure_is_not_retried_and_does_not_commit_new_history(self):
         torch = self.torch
@@ -264,6 +290,8 @@ class FlashInferDecodeGraphTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "unconfirmed graph completion"):
             engine.close()
         self.assertFalse(engine.cache.closed)
+        with self.assertRaisesRegex(RuntimeError, "closed or failed"):
+            engine.create("after-close")
         require_live_storage()
         graph.close_failure = None
         engine.close()
@@ -278,7 +306,7 @@ class FlashInferDecodeGraphTests(unittest.TestCase):
             if self.graphs:
                 raise RuntimeError("capture failed")
             graph = self.prepare(*args, **kwargs)
-            pages = graph.inputs[1:]
+            pages = graph.resources
             graph.on_close = lambda: self.assertTrue(all(value.numel() for value in pages))
             return graph
 
@@ -289,108 +317,81 @@ class FlashInferDecodeGraphTests(unittest.TestCase):
         self.assertTrue(self.graphs[0].closed)
         self.assertEqual(self.graphs[0].inputs, ())
 
-    def test_plan_failure_before_first_graph_drains_before_cache_retirement(self):
-        from tierweave.inference.backends.flashinfer import FlashInferBackend
-        from tierweave.inference.state.cache import PagedKVCache
-
+    def test_synthetic_plan_failure_drains_before_retiring_cache_and_weight_reader(self):
         observed = []
 
         def complete(event=None, *, resources):
-            backend, tensors = resources
-            self.assertIsNone(event)
-            self.assertFalse(backend._graphs)
-            self.assertGreater(backend._pool.allocated_bytes, 0)
-            self.assertGreater(backend._metadata.pool.allocated_bytes, 0)
-            self.assertTrue(all(value.numel() for pages in tensors.values() for value in pages))
-            observed.append("drained")
+            engine, lease = resources
+            if getattr(engine, "cache", None) is not None:
+                self.assertIsNone(event)
+                self.assertFalse(lease.released)
+                self.assertFalse(engine.cache.closed)
+                backend = next(iter(engine.adapter.cache_backends.values()))
+                self.assertGreater(backend.nbytes, 0)
+                observed.append((engine, lease))
 
-        backend = FlashInferBackend(self.spec, self.torch.float16,
-            replace(self.operations, complete_external_event=complete),
-            workspace_bytes=256, decode_graph_batch_sizes=(1,))
-        factory = backend._decode_factory
+        operations = replace(self.operations, complete_external_event=complete)
+        with patch("tierweave.inference.engine.execution.prepare_device_operations", return_value=operations), \
+                patch.object(self.library.BatchDecodeWithPagedKVCacheWrapper, "plan",
+                             side_effect=RuntimeError("plan failed after submission")):
+            with self.assertRaisesRegex(RuntimeError, "plan failed after submission"):
+                self.engine()
+        self.assertEqual(len(observed), 1)
+        engine, lease = observed[0]
+        self.assertTrue(lease.released)
+        self.assertTrue(engine.cache.closed)
+        self.assertTrue(engine.adapter._closed)
+        self.assertEqual(engine.adapter.nbytes, 0)
 
-        def fail_plan(*args, **kwargs):
-            wrapper = factory(*args, **kwargs)
-            wrapper.plan = Mock(side_effect=RuntimeError("plan failed after submission"))
-            return wrapper
-
-        backend._decode_factory = fail_plan
-        with self.assertRaisesRegex(RuntimeError, "plan failed after submission"):
-            PagedKVCache((self.spec,), num_pages=4, page_size=2, max_seq_len=8,
-                         dtype=self.torch.float16, device="cpu", backends={self.spec.key: backend})
-        self.assertEqual(observed, ["drained"])
-        self.assertTrue(backend._closed)
-        self.assertEqual(backend.nbytes, 0)
-
-    def test_failed_setup_drain_keeps_workspace_and_refuses_close_retry(self):
-        from tierweave.inference.backends.flashinfer import FlashInferBackend
-        from tierweave.inference.state.cache import PagedKVCache
-
-        retained = []
-
-        def complete(event=None, *, resources):
-            retained.append(resources)
-            raise RuntimeError("setup drain failed")
-
-        callback = Mock(side_effect=complete)
-        backend = FlashInferBackend(self.spec, self.torch.float16,
-            replace(self.operations, complete_external_event=callback),
-            workspace_bytes=256, decode_graph_batch_sizes=(1,))
-        factory = backend._decode_factory
-
-        def fail_plan(*args, **kwargs):
-            wrapper = factory(*args, **kwargs)
-            wrapper.plan = Mock(side_effect=RuntimeError("plan failed after submission"))
-            return wrapper
-
-        backend._decode_factory = fail_plan
-        try:
-            with self.assertRaisesRegex(RuntimeError, "completion was not confirmed"):
-                PagedKVCache((self.spec,), num_pages=4, page_size=2, max_seq_len=8,
-                             dtype=self.torch.float16, device="cpu", backends={self.spec.key: backend})
-            self.assertIs(retained[0][0], backend)
-            self.assertTrue(all(value.numel() for pages in retained[0][1].values() for value in pages))
-            self.assertFalse(backend._closed)
-            self.assertGreater(backend._pool.allocated_bytes, 0)
-            self.assertGreater(backend._metadata.pool.allocated_bytes, 0)
-            with self.assertRaisesRegex(RuntimeError, "completion was not confirmed"):
-                backend.close()
-            callback.assert_called_once()
-        finally:
-            # No native work ran in this CPU double; release test storage only.
-            backend._prepare_drain_error = None
-            backend.close()
-
-    def test_private_capture_drain_failure_survives_successful_setup_drain(self):
-        from tierweave.inference.backends.flashinfer import FlashInferBackend
-        from tierweave.inference.state.cache import PagedKVCache
+    def test_unconfirmed_setup_keeps_graph_cache_workspace_and_weight_reader(self):
         from tierweave.runtime.backends.device import IncompleteNativeCompletion, _quarantined_preparations
 
-        failure = IncompleteNativeCompletion("private capture completion unconfirmed")
-        complete = Mock()
-        backend = FlashInferBackend(self.spec, self.torch.float16,
-            replace(self.operations, complete_external_event=complete),
-            workspace_bytes=256, decode_graph_batch_sizes=(1,))
-        retained_before = len(_quarantined_preparations)
-        try:
-            with patch("tierweave.runtime.backends.graphs.prepare_cuda_graph", side_effect=failure):
-                with self.assertRaisesRegex(RuntimeError, "completion was not confirmed"):
-                    PagedKVCache((self.spec,), num_pages=4, page_size=2, max_seq_len=8,
-                                 dtype=self.torch.float16, device="cpu", backends={self.spec.key: backend})
-            complete.assert_called_once()
-            self.assertIs(backend._prepare_drain_error, failure)
-            self.assertFalse(backend._closed)
-            owner, tensors = _quarantined_preparations[-1][2]
-            self.assertIs(owner, backend)
-            self.assertTrue(all(value.numel() for pages in tensors.values() for value in pages))
-            self.assertGreater(backend._pool.allocated_bytes, 0)
-            with self.assertRaisesRegex(RuntimeError, "remain retained"):
-                backend.close()
-        finally:
-            # No asynchronous work exists in this CPU failure double.
-            backend._prepare_drain_error = None
-            backend.close()
-            del _quarantined_preparations[retained_before:]
+        for private_failure in (False, True):
+            with self.subTest(private_capture_failure=private_failure):
+                retained = []
+                start = len(_quarantined_preparations)
+                self.graphs.clear()
+                failure = (IncompleteNativeCompletion("private capture drain failed")
+                           if private_failure else RuntimeError("setup drain failed"))
+
+                def prepare(*args, **kwargs):
+                    if private_failure and self.graphs:
+                        raise failure
+                    return self.prepare(*args, **kwargs)
+
+                def complete(event=None, *, resources):
+                    engine, lease = resources
+                    if getattr(engine, "cache", None) is not None:
+                        retained.append((engine, lease))
+                        if not private_failure:
+                            raise failure
+
+                operations = replace(self.operations, complete_external_event=complete)
+                try:
+                    with patch("tierweave.runtime.backends.graphs.prepare_cuda_graph", side_effect=prepare), \
+                            patch("tierweave.inference.engine.execution.prepare_device_operations", return_value=operations):
+                        with self.assertRaisesRegex(RuntimeError, "drain failed"):
+                            self.engine()
+                    engine, lease = retained[-1]
+                    self.assertIs(engine._drain_error, failure)
+                    self.assertFalse(lease.released)
+                    self.assertFalse(engine.cache.closed)
+                    self.assertFalse(engine.adapter._closed)
+                    self.assertTrue(all(entry.active_leases == 1 for entry in engine.weights.entries.values()))
+                    self.assertTrue(self.graphs and all(not graph.closed for graph in self.graphs))
+                    self.assertGreater(engine.cache._storage.pool.allocated_bytes, 0)
+                    backend = next(iter(engine.adapter.cache_backends.values()))
+                    self.assertGreater(backend.nbytes, 0)
+                    with self.assertRaisesRegex(RuntimeError, "remain retained"):
+                        engine.close()
+                finally:
+                    # The CPU double has no asynchronous native work.
+                    if retained:
+                        engine, lease = retained[-1]
+                        engine._drain_error = None
+                        engine.weights.release_weights(lease)
+                        engine.close()
+                    del _quarantined_preparations[start:]
 
 
 if __name__ == "__main__":

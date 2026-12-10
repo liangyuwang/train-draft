@@ -70,6 +70,9 @@ engine. Pass optional `parameter_names={unique_model_parameter_name: store_key}`
 and per-parameter `parameter_dtypes` to `gpt_adapter`. Tied aliases retain
 their identity. Physical shapes, each dtype, version and resident/retained availability are
 checked; a live lease covers every computation and is released after completion.
+Whole-model decode graphs require resident weights. A retained weight slot can
+return to its pool between calls, so automatic selection uses ordinary model
+execution when a supplied store includes such weights.
 The model template can be on meta when externally supplied weights and its
 buffers permit it. The optional `dtype` argument supplies an ordinary float32,
 float16 or bfloat16 default cast for dense parameters; it is not a global engine
@@ -702,12 +705,13 @@ selected backend, which owns defaults and validation. The default remains
 32 MiB per prefill/decode workspace; compatible layers share the allocation.
 Wrappers only retain backend-owned scratch views, not retired invocation tensors.
 Upstream wrapper-private scratch is additional library overhead.
-Compatible layers share planning within a call; exact unchanged metadata can
-reuse the prepared plan across calls. Workspaces are separate from K/V capacity
-and retired after completion at adapter close. Eligible local decode uses
-bounded CUDA Graph variants by default; stable metadata/KV storage and bounded
-host staging preserve their completion lifetimes. Prefill and unmatched decode
-shapes use ordinary FlashInfer execution. See
+The cache prepares one native plan per compatible backend on the compute lane
+before calling the model. Exact unchanged metadata can reuse the plan across
+calls. Eligible local dense GPTs replay the full single-token forward for a
+prepared batch size. Each variant uses the current token IDs and positions,
+loaded weights, stable page metadata and mutable KV storage. The engine retires
+prepared calculations before releasing pages and workspace. Prefill and
+unmatched decode shapes use ordinary FlashInfer execution. See
 [native computation graphs](native_graphs.md#flashinfer-decode-and-prepared-computation)
 for opt-out, exact shapes, memory costs and parallel scope.
 Mode tags alone still do not establish incremental cache support: FlashAttention-2/4,

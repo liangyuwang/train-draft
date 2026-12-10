@@ -3,7 +3,8 @@ import importlib.util
 import unittest
 import gc
 import weakref
-from unittest.mock import patch
+from types import MappingProxyType
+from unittest.mock import Mock, patch
 
 from tierweave.inference.state.cache import PagedKVCache
 from tierweave.core.model_state import KVCacheSpec
@@ -89,7 +90,7 @@ class PagedKVCacheTests(unittest.TestCase):
         first, second = views.values()
         self.assertIs(first.batch, second.batch)
         self.assertNotEqual(first.key.data_ptr(), second.key.data_ptr())
-        self.assertEqual(first.batch.slot_mapping.unique().numel(), 6)
+        self.assertEqual(first.batch.torch_indices.slot_mapping.unique().numel(), 6)
         with self.torch.no_grad():
             second.append(self.torch.full((2, 3, 2, 1), 99.0), self.torch.full((2, 3, 2, 1), -99.0))
         key, value, valid = first.read()
@@ -221,6 +222,67 @@ class PagedKVCacheTests(unittest.TestCase):
         self.assertFalse(following.batch.prepared)
         self.assertEqual(following.positions.tolist(), [[1]])
 
+    def test_only_live_canonical_views_recognized_by_their_cache(self):
+        cache, other = self.cache(), self.cache()
+        cache.create("a")
+        cache.create("b")
+        other.create("a")
+        first, second = self.reserve(cache, ("a",), 1), self.reserve(cache, ("b",), 1)
+        foreign = self.reserve(other, ("a",), 1)
+        views, second_views, foreign_views = first.views("decode"), second.views("decode"), foreign.views("decode")
+        self.assertIs(cache.prepared_batch(views), first.batch)
+        self.assertIs(cache.prepared_batch(second_views), second.batch)
+        self.assertIsNone(cache.prepared_batch(foreign_views))
+        self.assertIsNone(other.prepared_batch(views))
+        self.assertIsNone(cache.prepared_batch(MappingProxyType(dict(views))))
+        self.assertIsNone(cache.prepared_batch({self.spec.key: object()}))
+
+        class CustomMapping(dict):
+            def get(self, *args):
+                raise AssertionError("Graph admission must not inspect caller mappings")
+
+        self.assertIsNone(cache.prepared_batch(MappingProxyType(CustomMapping(views))))
+        view = views[self.spec.key]
+        with self.assertRaises(AttributeError):
+            view.spec = KVCacheSpec("changed", 1, 2)
+        with self.assertRaises(AttributeError):
+            view.attention = lambda *args: None
+        first.commit()
+        self.assertIsNone(cache.prepared_batch(views))
+        self.assertIs(cache.prepared_batch(second_views), second.batch)
+        second.rollback()
+        self.assertIsNone(cache.prepared_batch(second_views))
+
+    def test_views_prepare_dense_indices_before_model_work_for_mixed_and_unknown_backends(self):
+        specs = (self.spec, KVCacheSpec("other", 1, 2))
+        custom = Mock(spec=("prepare_cache", "close", "run"))
+        native = Mock(spec=("prepare_cache", "close", "run", "requires_torch_indices"))
+        native.requires_torch_indices = False
+        for mode, backends in (("torch", {}), ("mixed", {self.spec.key: native}),
+                               ("custom", {spec.key: custom for spec in specs})):
+            with self.subTest(mode=mode):
+                cache = self.cache(specs, backends=backends)
+                cache.create("a")
+                reservation = self.reserve(cache, ("a",), 1)
+                with patch.object(self.torch, "arange", side_effect=MemoryError("dense indices")):
+                    with self.assertRaisesRegex(MemoryError, "dense indices"):
+                        reservation.views("decode")
+                # A failed worker preparation has not published a partial batch.
+                with self.assertRaisesRegex(RuntimeError, "runtime worker"):
+                    _ = reservation.batch
+                view = reservation.views("decode")[self.spec.key]
+                with patch.object(self.torch, "arange", side_effect=AssertionError("late allocation")):
+                    view.read()
+                reservation.rollback()
+
+        cache = self.cache(specs, backends={spec.key: native for spec in specs})
+        cache.create("a")
+        reservation = self.reserve(cache, ("a",), 1)
+        with patch.object(self.torch, "arange", side_effect=AssertionError("unused dense metadata")):
+            views = reservation.views("decode")
+            self.assertIs(views[self.spec.key].batch, views["other"].batch)
+            self.assertEqual(reservation.positions.tolist(), [[0]])
+
     def test_invalid_sequence_and_append_inputs_preserve_capacity(self):
         cache = self.cache()
         for sequence_id in ("", " padded", 1, None):
@@ -252,7 +314,7 @@ class PagedKVCacheTests(unittest.TestCase):
                 patch.object(self.torch, "arange", side_effect=AssertionError("rebuild read geometry")):
             view.read()
             view.read()
-        view.batch.slot_mapping.add_(1)
+        view.batch.torch_indices.slot_mapping.add_(1)
         with self.assertRaisesRegex(RuntimeError, "metadata was mutated"):
             view.read()
         with self.torch.no_grad(), self.assertRaisesRegex(RuntimeError, "metadata was mutated"):

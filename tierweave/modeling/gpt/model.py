@@ -3,13 +3,20 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Mapping
-from typing import Any, Sequence
+from typing import Any, NamedTuple, Sequence
 
 from .config import GPTComponents, GPTConfig
 from .composition import BlockFactory, ExecutionPart, GPTBuilder, ModelFactory
-from ...core.module_effects import declare_composed_forward_rng
+from ...core.module_effects import ForwardRNGContract, declare_composed_forward_rng
 from ...core.model_state import KVCacheSpec
 from ...core.pipeline_layout import PipelineLayout
+
+
+class PagedDecodeGraph(NamedTuple):
+    """Implementation evidence for the reference dense model's cached calculation."""
+
+    forward: ForwardRNGContract
+    cache_checks: tuple[tuple[str, str, Any], ...]
 
 
 def build_transformer_block(builder: GPTBuilder, layer_index: int) -> Any:
@@ -297,8 +304,24 @@ def _build_gpt_sequence(builder: GPTBuilder, *, split_blocks: bool, pipeline=Non
                     *((("head", self.head),) if last else ()))
 
     module = GPT()
-    return declare_composed_forward_rng(
+    declare_composed_forward_rng(
         module, (*((module.embedding,) if first else ()), *local_blocks(module), *((module.head,) if last else ())))
+    # This declaration covers the complete sequential eval calculation. Its
+    # cached attention receives an already planned native operation. Custom
+    # factories and communicating blocks require their own capture contract.
+    # Retain the construction-time implementation proof: a later RNG
+    # declaration for a replacement forward cannot authorize model replay.
+    if (pipeline is None and module._tierweave_forward_rng is not None
+            and builder._block_factory is build_transformer_block
+            and builder.components.embedding == "learned" and builder.components.head == "linear"
+            and builder.components.norm == "rms_norm"
+            and all(choice.attention in ("auto", "flashinfer") and choice.norm == "rms_norm"
+                    and choice.mlp in ("gelu", "swiglu") for choice in builder.layer_components)):
+        checks = (("", "_check_cache_blocks", GPT._check_cache_blocks), *(
+            (f"blocks.{index}", "_check_cache_declaration", type(block)._check_cache_declaration)
+            for index, block in enumerate(module.blocks)))
+        module.paged_decode_graph = PagedDecodeGraph(module._tierweave_forward_rng, checks)
+    return module
 
 
 def build_gpt(
@@ -325,4 +348,4 @@ def build_gpt(
     return model
 
 
-__all__ = ("build_gpt", "build_transformer_block", "build_sequential_gpt", "build_pipeline_gpt")
+__all__ = ("build_gpt", "build_transformer_block", "build_sequential_gpt", "build_pipeline_gpt", "PagedDecodeGraph")

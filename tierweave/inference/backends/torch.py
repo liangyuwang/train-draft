@@ -8,7 +8,8 @@ allocation on each operation, never retained by a retired view.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from functools import cached_property
+from typing import Any, NamedTuple
 from weakref import ref
 
 from ...core.model_state import KVCacheSpec
@@ -33,59 +34,80 @@ def allocate_kv_storage(specs: tuple[KVCacheSpec, ...], num_pages: int, page_siz
         return PinnedPool(capacity, pin=False, device=device_operations.device).allocate(templates)
 
 
+class _TorchIndices(NamedTuple):
+    slot_mapping: Any
+    history_slots: Any
+    valid: Any
+
+
 @dataclass(frozen=True)
 class PreparedKVBatch:
-    block_table: Any
     lengths: tuple[int, ...]
     query_length: int
     positions: Any
-    slot_mapping: Any
     phase: str
-    history_slots: Any
-    valid: Any
     pages: tuple[tuple[int, ...], ...]
+    page_size: int
     prepared: dict = field(default_factory=dict)
-    _versions: tuple[int, ...] = field(init=False, repr=False)
+    _versions: tuple = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "_versions", tuple(value._version for value in self._metadata()))
+        object.__setattr__(self, "_versions", ((self.positions, self.positions._version),))
 
-    def _metadata(self) -> tuple[Any, ...]:
-        return (self.block_table, self.positions, self.slot_mapping, self.history_slots, self.valid)
+    @cached_property
+    def torch_indices(self) -> _TorchIndices:
+        """Gather/scatter indices are needed only by the Torch append/read implementation."""
+        import torch
+
+        self.validate()
+        width = max(len(row) for row in self.pages)
+        table = [list(row) + [-1] * (width - len(row)) for row in self.pages]
+        slots = [[row[pos // self.page_size] * self.page_size + pos % self.page_size
+                  for pos in range(length, length + self.query_length)] for row, length in zip(self.pages, self.lengths)]
+        device = self.positions.device
+        with torch.inference_mode(False), torch.no_grad():
+            slot_mapping = torch.tensor(slots, dtype=torch.int64, device=device)
+            table_tensor = torch.tensor(table, dtype=torch.int32, device=device)
+            index = torch.arange(max(self.lengths) + self.query_length, device=device)
+            totals = torch.tensor(self.lengths, device=device) + self.query_length
+            valid = index[None, :] < totals[:, None]
+            selected = table_tensor[:, index // self.page_size].long()
+            history_slots = torch.where(valid, selected * self.page_size + index % self.page_size, 0)
+        indices = _TorchIndices(slot_mapping, history_slots, valid)
+        versions = tuple((value, value._version) for value in indices)
+        object.__setattr__(self, "_versions", self._versions + versions)
+        return indices
 
     def validate(self) -> None:
-        if any(value._version != version for value, version in zip(self._metadata(), self._versions)):
+        if any(value._version != version for value, version in self._versions):
             raise RuntimeError("Prepared KV metadata was mutated; discard this reservation")
 
 
 def prepare_kv_batch(pages: tuple[tuple[int, ...], ...], lengths: tuple[int, ...],
-                     query_length: int, *, page_size: int, phase: str, device: Any) -> PreparedKVBatch:
-    """Convert validated allocator metadata once, on the consuming task lane."""
+                     query_length: int, *, page_size: int, phase: str, device: Any,
+                     requires_torch_indices: bool) -> PreparedKVBatch:
+    """Prepare all required metadata on the compute lane before its admission vote."""
     import torch
 
-    width = max(len(row) for row in pages)
-    table = [list(row) + [-1] * (width - len(row)) for row in pages]
-    positions = [[length + offset for offset in range(query_length)] for length in lengths]
-    slots = [[row[position // page_size] * page_size + position % page_size for position in indices]
-             for row, indices in zip(pages, positions)]
-    # Metadata remains versioned even when preparation runs under inference_mode.
+    positions = [range(length, length + query_length) for length in lengths]
     with torch.inference_mode(False), torch.no_grad():
-        table_tensor = torch.tensor(table, dtype=torch.int32, device=device)
         positions_tensor = torch.tensor(positions, dtype=torch.int64, device=device)
-        slot_tensor = torch.tensor(slots, dtype=torch.int64, device=device)
-        index = torch.arange(max(lengths) + query_length, device=device)
-        totals = torch.tensor(lengths, device=device) + query_length
-        valid = index[None, :] < totals[:, None]
-        selected = table_tensor[:, index // page_size].long()
-        history_slots = torch.where(valid, selected * page_size + index % page_size, 0)
-    return PreparedKVBatch(table_tensor, lengths, query_length, positions_tensor, slot_tensor,
-                           phase, history_slots, valid, pages)
+    batch = PreparedKVBatch(lengths, query_length, positions_tensor, phase, pages, page_size)
+    if requires_torch_indices:
+        _ = batch.torch_indices
+    return batch
 
 
 class PagedAttentionState:
+    __slots__ = ("_owner", "_spec", "__weakref__")
+
     def __init__(self, reservation: Any, spec: KVCacheSpec) -> None:
         self._owner = ref(reservation)
-        self.spec = spec
+        self._spec = spec
+
+    @property
+    def spec(self) -> KVCacheSpec:
+        return self._spec
 
     @property
     def _reservation(self) -> Any:
@@ -142,27 +164,31 @@ class PagedAttentionState:
                or item.dtype not in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
                or item.device != self.device for item in (key, value)):
             raise ValueError("Appended KV tensors must match state geometry, dtype and device")
-        slots = self.batch.slot_mapping.reshape(-1)
+        slots = self.batch.torch_indices.slot_mapping.reshape(-1)
         for target, source in ((self.key, key), (self.value, value)):
             target.view(-1, self.spec.num_heads, self.spec.head_dim).index_copy_(
                 0, slots, source.reshape(-1, *shape[2:]).to(dtype=self.dtype))
 
     def read(self) -> tuple[Any, Any, Any]:
         self.validate()
-        batch = self.batch
-        shape = (*batch.history_slots.shape, self.spec.num_heads, self.spec.head_dim)
+        _, history_slots, valid = self.batch.torch_indices
+        shape = (*history_slots.shape, self.spec.num_heads, self.spec.head_dim)
         values = tuple(tensor.view(-1, self.spec.num_heads, self.spec.head_dim)
-                       [batch.history_slots.reshape(-1)].view(shape).masked_fill(~batch.valid[..., None, None], 0)
+                       [history_slots.reshape(-1)].view(shape).masked_fill(~valid[..., None, None], 0)
                        for tensor in (self.key, self.value))
-        return (*values, batch.valid)
+        return (*values, valid)
+
+    @property
+    def _backend(self) -> Any:
+        return self._reservation._cache.backends.get(self.spec.key)
 
     @property
     def supports_attention(self) -> bool:
-        return self.spec.key in self._reservation._cache.backends
+        return self._backend is not None
 
     def attention(self, query: Any, key: Any, value: Any) -> Any:
         self.validate()
-        backend = self._reservation._cache.backends.get(self.spec.key)
+        backend = self._backend
         if backend is None:
             raise ValueError("This attention state has no prepared kernel backend")
         return backend.run(self, query, key, value)

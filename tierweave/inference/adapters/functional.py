@@ -145,7 +145,11 @@ class TorchModelAdapter:
         self._describe_memory = describe_memory
         self._resolve_execution = None
         self._resolved_execution = None
+        self._all_resident = True
         self._compute = None
+        self._decode = None
+        self._decode_batches = ()
+        self.wait_decode = None
         self._buffers: dict[str, Any] = {}
         self._buffer_versions: tuple[Any, ...] = ()
         self.cache_backends: Mapping[str, Any] = MappingProxyType({})
@@ -167,6 +171,14 @@ class TorchModelAdapter:
                 self._packs.append((id(child), pack.name, pack.bind(binding, name=prefix + pack.name)))
         self._parameter_checks = MappingProxyType(checks)
 
+    def _bind_weight_residency(self, *, all_resident: bool) -> None:
+        """Bind the supplied store's stable-storage capability before selection."""
+        if type(all_resident) is not bool:
+            raise TypeError("all_resident must be a bool")
+        if self._resolved_execution is not None and all_resident != self._all_resident:
+            raise ValueError("Weight residency changed after execution selection; rebuild the inference adapter")
+        self._all_resident = all_resident
+
     def resolve_execution(self, device_operations: Any, *, num_pages: int, page_size: int,
                           max_batch_size: int) -> tuple:
         """Resolve optional implementations once, before resource accounting.
@@ -176,9 +188,9 @@ class TorchModelAdapter:
         The returned immutable description participates in setup agreement.
         """
         self.check()
-        capacity = (device_operations.device, num_pages, page_size, max_batch_size)
-        if any(type(value) is not int or value < 1 for value in capacity[1:]):
+        if any(type(value) is not int or value < 1 for value in (num_pages, page_size, max_batch_size)):
             raise ValueError("Execution selection requires positive cache and batch capacity")
+        capacity = (device_operations.device, num_pages, page_size, max_batch_size, self._all_resident)
         if self._resolved_execution is not None:
             previous, description = self._resolved_execution
             if previous != capacity:
@@ -230,7 +242,8 @@ class TorchModelAdapter:
         backends = {id(value): value for value in self.cache_backends.values() if value is not None}
         return (sum(value.numel() * value.element_size() for value in buffers.values())
                 + sum(value.nbytes for value in backends.values())
-                + (0 if self._compute is None else self._compute.nbytes))
+                + (0 if self._compute is None else self._compute.nbytes)
+                + (0 if self._decode is None else self._decode.nbytes))
 
     def prepare(self, device_operations: Any) -> None:
         import torch
@@ -287,6 +300,20 @@ class TorchModelAdapter:
 
             run_compile_validation(prepare, (lease,), device=self._device)
 
+    def prepare_decode(self, lease: Any, cache: Any) -> None:
+        """Capture admitted calls with real weights after the empty KV pool is ready."""
+        if not self._decode_batches:
+            return
+        if self._closed or self._device is None or lease.released or self._decode is not None:
+            raise RuntimeError("Decode preparation requires a fresh adapter and live weight lease")
+        from ..backends.decode import PreparedDecode
+
+        self._decode = PreparedDecode()
+        self._decode.prepare(self._decode_batches, lease, injection=self._injection,
+                             aliases=self._aliases, cache=cache, backends=self.cache_backends,
+                             device=self._device)
+        self.wait_decode = self._decode.wait
+
     def forward(self, tokens: Any, lease: Any, *, positions: Any, cache: Mapping[str, Any]) -> Any:
         import torch
 
@@ -294,6 +321,10 @@ class TorchModelAdapter:
             raise RuntimeError("Prepare the inference adapter before execution")
         if lease.released:
             raise RuntimeError("Inference requires a live weight lease")
+        if self._decode is not None:
+            result = self._decode.run(tokens, positions, cache, lease)
+            if result is not None:
+                return result
         parameters = {name: lease.tensors[key] for name, key in self._aliases.items()}
         views = {(identifier, name): value for identifier, name, layout in self._packs
                  if (value := packed_view(lease.tensors, layout, strict=False)) is not None}
@@ -313,6 +344,9 @@ class TorchModelAdapter:
     def close(self) -> None:
         if self._closed:
             return
+        if self._decode is not None:
+            self._decode.close()
+            self._decode = self.wait_decode = None
         for backend in {id(value): value for value in self.cache_backends.values() if value is not None}.values():
             backend.close()
         if self._compute is not None:

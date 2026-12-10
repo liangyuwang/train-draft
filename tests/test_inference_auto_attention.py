@@ -34,7 +34,7 @@ class AutoAttentionInferenceTests(unittest.TestCase):
             probe.assert_called_once()  # compatible layers share selection
         requirements = adapter.memory_requirements(num_pages=8, page_size=2)
         self.assertNotIn("cache.auto", requirements)
-        self.assertEqual(requirements["cache.0.decode_graph.payload"], 4 * 13 * 64 * 2 * 2)
+        self.assertEqual(requirements["decode_graph.payload"], 13 * (16 + 19 * 2))
         with self.assertRaisesRegex(ValueError, "rebuild"):
             adapter.resolve_execution(self.operations, num_pages=9, page_size=2, max_batch_size=6)
 
@@ -51,12 +51,12 @@ class AutoAttentionInferenceTests(unittest.TestCase):
     def test_graph_opt_out_and_exact_shapes_preserve_attention_selection(self):
         for batches in ((), (1, 3)):
             with self.subTest(batches=batches):
-                adapter = self.adapter(backend_options={"flashinfer": {"decode_graph_batch_sizes": batches}})
+                adapter = self.adapter(decode_graph_batch_sizes=batches)
                 with patch("tierweave.inference.backends.flashinfer.supports_auto", return_value=True):
                     description = self.resolve(adapter)
                 self.assertTrue(description[0])
                 self.assertEqual(description[1], batches)
-        adapter = self.adapter(backend_options={"flashinfer": {"decode_graph_batch_sizes": (1,)}})
+        adapter = self.adapter(decode_graph_batch_sizes=(1,))
         with self.assertRaisesRegex(ValueError, "eligible FlashInfer"):
             self.resolve(adapter)
 
@@ -85,8 +85,29 @@ class AutoAttentionInferenceTests(unittest.TestCase):
             with self.assertRaises((RuntimeError, ValueError)):
                 self.resolve(adapter)
 
+    def test_retained_weights_preserve_native_attention_and_decline_model_capture(self):
+        adapter = self.adapter()
+        adapter.bind_weight_residency(all_resident=False)
+        with patch("tierweave.inference.backends.flashinfer.supports_auto", return_value=True):
+            selected, batches = self.resolve(adapter)
+            self.assertTrue(selected)
+            self.assertEqual(batches, ())
+            self.assertEqual(self.resolve(adapter), (selected, batches))
+        with self.assertRaisesRegex(ValueError, "residency changed"):
+            adapter.bind_weight_residency(all_resident=True)
+        explicit = self.adapter(decode_graph_batch_sizes=(1,))
+        explicit.bind_weight_residency(all_resident=False)
+        with self.assertRaisesRegex(ValueError, "resident weight storage"):
+            self.resolve(explicit)
+
     def test_invalid_options_and_setup_failure_are_not_silently_ignored(self):
-        for options in ({"workspace_bytes": 0}, {"misspelled_option": 1}, {"decode_graph_batch_sizes": (9,)}):
+        with self.assertRaisesRegex(TypeError, "model adapter option"):
+            self.adapter(backend_options={"flashinfer": {"decode_graph_batch_sizes": (1,)}})
+        adapter = self.adapter(decode_graph_batch_sizes=(7,))
+        with patch("tierweave.inference.backends.flashinfer.supports_auto", return_value=True), \
+                self.assertRaisesRegex(ValueError, "batch capacity"):
+            self.resolve(adapter)
+        for options in ({"workspace_bytes": 0}, {"misspelled_option": 1}):
             with self.subTest(options=options):
                 adapter = self.adapter(backend_options={"flashinfer": options})
                 with self.assertRaises((ValueError, TypeError)):
@@ -104,7 +125,7 @@ class AutoAttentionInferenceTests(unittest.TestCase):
                 patch("tierweave.inference.backends.flashinfer.FlashInferBackend", side_effect=AssertionError("allocation")):
             with self.assertRaisesRegex(MemoryError, "budget"):
                 InferenceEngine(adapter, num_pages=8, page_size=2, memory_budget_bytes=1)
-        self.assertIn("cache.0.decode_graph.payload", adapter.memory_requirements(num_pages=8, page_size=2))
+        self.assertIn("decode_graph.payload", adapter.memory_requirements(num_pages=8, page_size=2))
 
     def test_selected_backend_runs_through_real_cache_transactions(self):
         from tierweave.inference import InferenceEngine
@@ -117,6 +138,8 @@ class AutoAttentionInferenceTests(unittest.TestCase):
                 pass
             def close(self):
                 pass
+            def plan_metadata(self, batch):
+                pass
             def run(self, state, q, k, v):
                 calls.append(("run", state.batch.phase))
                 state.append(k, v)
@@ -125,7 +148,7 @@ class AutoAttentionInferenceTests(unittest.TestCase):
                                                        <= state.positions[:, None, :, None])
                 return torch.nn.functional.scaled_dot_product_attention(
                     q.transpose(1, 2), keys.transpose(1, 2), values.transpose(1, 2), attn_mask=mask).transpose(1, 2)
-        auto, baseline = self.adapter(), self.adapter("sdpa")
+        auto, baseline = self.adapter(decode_graph_batch_sizes=()), self.adapter("sdpa")
         baseline.module.load_state_dict(auto.module.state_dict())
         with patch("tierweave.inference.backends.flashinfer.supports_auto", return_value=True), \
                 patch("tierweave.inference.backends.flashinfer.FlashInferBackend", Backend):
@@ -133,7 +156,7 @@ class AutoAttentionInferenceTests(unittest.TestCase):
         second = InferenceEngine(baseline, num_pages=8, page_size=2, max_batch_size=3)
         self.addCleanup(first.close)
         self.addCleanup(second.close)
-        self.assertEqual(calls, [("prepare", {"decode_graph_batch_sizes": (1, 2, 3)})])
+        self.assertEqual(calls, [("prepare", {"decode_graph_batch_sizes": ()})])
         for engine in (first, second):
             engine.create("one")
         for operation, tokens in (("prefill", torch.tensor([[1, 2]])), ("decode", torch.tensor([[3]])),

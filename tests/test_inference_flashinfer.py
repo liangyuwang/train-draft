@@ -127,6 +127,7 @@ class FlashInferBackendTests(unittest.TestCase):
         self.assertTrue(all(not value.is_inference() for value in backend._metadata.tensors.values()))
         state = self.state()
         query = self.torch.ones(2, 2, 2, 4, dtype=self.torch.float16)
+        backend.plan_metadata(state.batch)
         with self.torch.inference_mode():
             self.torch.testing.assert_close(backend.run(state, query, query, query), query)
         with self.torch.no_grad():
@@ -136,6 +137,7 @@ class FlashInferBackendTests(unittest.TestCase):
         backend = self.fake_backend()
         state = self.state()
         query = self.torch.ones(2, 2, 2, 4, dtype=self.torch.float16)
+        backend.plan_metadata(state.batch)
         with self.torch.no_grad():
             self.torch.testing.assert_close(backend.run(state, query, query, query), query)
             # Another layer has separate page payload but the same batch plan.
@@ -143,9 +145,12 @@ class FlashInferBackendTests(unittest.TestCase):
             other.key, other.value = state.key.clone(), state.value.clone()
             backend.run(other, query, query, query)
             self.assertEqual(len(self.plans), 1)
-            backend.run(self.state(), query, query, query)
+            identical = self.state()
+            backend.plan_metadata(identical.batch)
+            backend.run(identical, query, query, query)
             self.assertEqual(len(self.plans), 1, "An unchanged exact native plan may be reused across batches")
             decode = self.state(phase="decode")
+            backend.plan_metadata(decode.batch)
             backend.run(decode, query[:, :1], query[:, :1], query[:, :1])
         self.assertEqual(len(self.constructed), 2)
         self.assertEqual(len(self.plans), 2)
@@ -175,11 +180,14 @@ class FlashInferBackendTests(unittest.TestCase):
         backend._host_event = event
         backend._operations = replace(self.operations, complete_external_event=complete)
         with self.torch.no_grad(), mock.patch("torch.cuda.current_stream", return_value=stream):
+            backend.plan_metadata(first.batch)
             backend.run(first, query, query, query)
             with mock.patch.object(self.torch, "tensor", side_effect=AssertionError("per-call metadata allocation")):
+                backend.plan_metadata(identical.batch)
                 backend.run(identical, query, query, query)
                 self.assertEqual(len(self.plans), 1)
                 event.query.assert_not_called()
+                backend.plan_metadata(changed.batch)
                 backend.run(changed, query, query, query)
         self.assertEqual(len(self.plans), 2, "Length changes must replan even within the same pages")
         self.assertEqual(completions, [event])
@@ -195,7 +203,9 @@ class FlashInferBackendTests(unittest.TestCase):
         changed.batch.pages = ((1, 0), (4, 3, 2))
         query = self.torch.ones(2, 2, 2, 4, dtype=self.torch.float16)
         with self.torch.no_grad():
+            backend.plan_metadata(first.batch)
             backend.run(first, query, query, query)
+            backend.plan_metadata(changed.batch)
             backend.run(changed, query, query, query)
         self.assertEqual(len(self.plans), 2)
         self.assertEqual(backend._metadata.tensors["indices"].tolist(), [1, 0, 4, 3, 2])
@@ -211,7 +221,7 @@ class FlashInferBackendTests(unittest.TestCase):
         query = self.torch.ones(2, 2, 2, 4, dtype=self.torch.float16)
         with self.torch.no_grad(), mock.patch("torch.cuda.current_stream", return_value=stream):
             with self.assertRaisesRegex(RuntimeError, "record failed"):
-                backend.run(state, query, query, query)
+                backend.plan_metadata(state.batch)
         self.assertIs(backend._host_upload, stream)
         self.assertGreater(backend._host_metadata.pool.allocated_bytes, 0)
         backend.close()
@@ -252,15 +262,15 @@ class FlashInferBackendTests(unittest.TestCase):
         cache.create("a")
         reservation = cache.reserve(("a",), 2)
         state = reservation.views("prefill")[self.spec.key]
-        positions, table = weakref.ref(state.positions), weakref.ref(state.batch.block_table)
+        positions = weakref.ref(state.positions)
+        self.assertNotIn("torch_indices", vars(state.batch))
         query = self.torch.rand(1, 2, 2, 4, dtype=self.torch.float16)
         with self.torch.no_grad():
             backend.run(state, query, query, query)
-            self.assertTrue(all(isinstance(value, int) for dimensions in state.batch.prepared.values()
-                                for value in dimensions))
+            self.assertNotIn("torch_indices", vars(state.batch))
+            self.assertTrue(all(isinstance(generation, int) for generation in state.batch.prepared.values()))
         reservation.commit()
         self.assertIsNone(positions())
-        self.assertIsNone(table())
         self.assertGreater(backend.nbytes, 0)
         backend.close()
         self.assertEqual(backend.nbytes, 0)
@@ -275,11 +285,15 @@ class FlashInferBackendTests(unittest.TestCase):
         cache.create("a")
         cache.create("b")
         first, second = cache.reserve(("a",), 2), cache.reserve(("b",), 1)
-        a, b = first.views("prefill")[self.spec.key], second.views("decode")[self.spec.key]
+        a = first.views("prefill")[self.spec.key]
         query = self.torch.rand(1, 2, 2, 4, dtype=self.torch.float16)
         with self.torch.no_grad():
             expected = backend.run(a, query, query, query)
+            b = second.views("decode")[self.spec.key]
             backend.run(b, query[:, :1], query[:, :1], query[:, :1])
+            with self.assertRaisesRegex(RuntimeError, "Prepare current FlashInfer metadata"):
+                backend.run(a, query, query, query)
+            first.views("prefill")
             actual = backend.run(a, query, query, query)
         self.assertEqual(len(self.plans), 3)
         self.torch.testing.assert_close(actual, expected, rtol=0, atol=0)
@@ -364,6 +378,34 @@ class FlashInferBackendTests(unittest.TestCase):
         self.assertEqual(pool.active_leases, 0)
         self.assertEqual(pool.allocated_bytes, 0)
 
+    def test_fixed_wrapper_constructor_failure_drains_with_actual_cache_pages(self):
+        from tierweave.inference.backends.flashinfer import FlashInferBackend
+        from tierweave.inference.state.cache import PagedKVCache
+
+        observed = []
+
+        def complete(event, *, resources):
+            owner, tensors = resources
+            self.assertIsNone(event)
+            self.assertFalse(owner._storage.released)
+            self.assertFalse(owner._metadata.released)
+            for pages in tensors.values():
+                self.assertTrue(all(tensor.shape == (4, 2, 2, 4) for tensor in pages))
+            observed.append(owner)
+
+        operations = replace(self.operations, complete_external_event=complete)
+        with mock.patch.dict(sys.modules, {"flashinfer": self.library, "flashinfer.page": self.page}), \
+                mock.patch("tierweave.inference.backends.flashinfer._check_device"), \
+                mock.patch("torch.cuda.device", return_value=nullcontext()):
+            backend = FlashInferBackend(self.spec, self.torch.float16, operations, workspace_bytes=256,
+                                        decode_graph_batch_sizes=(1,))
+            backend._decode_factory = mock.Mock(side_effect=RuntimeError("fixed wrapper failed"))
+            with self.assertRaisesRegex(RuntimeError, "fixed wrapper failed"):
+                PagedKVCache((self.spec,), num_pages=4, page_size=2, max_seq_len=8,
+                             dtype=self.torch.float16, device="cpu", backends={self.spec.key: backend})
+        self.assertEqual(observed, [backend])
+        self.assertEqual(backend.nbytes, 0)
+
     def test_failed_constructor_drain_keeps_native_workspace_quarantined(self):
         from tierweave.inference.backends.flashinfer import FlashInferBackend
         from tierweave.runtime.backends.device import _complete_external, _quarantined_preparations
@@ -433,7 +475,7 @@ class FlashInferBackendTests(unittest.TestCase):
             torch.testing.assert_close(torch.cat(outputs, dim=1), expected, rtol=1e-2, atol=5e-3)
             backends = tuple(adapter.cache_backends.values())
             self.assertEqual(len({id(backend) for backend in backends}), 1)
-            self.assertEqual(backends[0].nbytes, (64 << 20) + 4 * (4 * 8 + 2 + 2 * 8 * 16))
+            self.assertEqual(backends[0].nbytes, (64 << 20) + 8 * (4 * 8 + 2 + 2 * 8 * 16))
         self.assertEqual(backends[0].nbytes, 0)
 
 

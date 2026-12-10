@@ -22,7 +22,7 @@ class InferenceGraphAdmissionTests(unittest.TestCase):
         self.config = GPTConfig(vocab_size=32, hidden_size=8, num_heads=2,
                                 num_layers=2, intermediate_size=16, max_seq_len=16,
                                 bias=False)
-        self.cache_options = {"backend_options": {"flashinfer": {"decode_graph_batch_sizes": (1, 2)}}}
+        self.cache_options = {"decode_graph_batch_sizes": (1, 2)}
         self.enterContext(patch("tierweave.runtime.backends.graphs.prepare_cuda_graph",
                                 side_effect=AssertionError("Admission must not capture a graph")))
 
@@ -90,34 +90,67 @@ class InferenceGraphAdmissionTests(unittest.TestCase):
         adapters = []
         for _ in range(2):
             model = build_gpt(self.config, GPTComponents(attention="flashinfer")).eval()
-            adapter = self.adapter(model, head_graph_shapes=((1, 1),), **self.cache_options)
+            adapter = self.adapter(model, **self.cache_options)
             self.assertIsNone(adapter.parallel)
             self.assert_cache_graph_declared(adapter)
             adapters.append(adapter)
         self.assertIsNot(adapters[0].module, adapters[1].module)
-        for _ in range(2):
-            model = build_gpt(self.config, GPTComponents(attention="flashinfer", head="flashinfer_fp8")).eval()
-            adapter = self.adapter(model, compute_graph_rows=(1, 2), **self.cache_options)
-            self.assertIsNone(adapter.parallel)
-            self.assert_cache_graph_declared(adapter)
+        with self.assertRaisesRegex(ValueError, "component graphs"):
+            self.adapter(model, head_graph_shapes=((1, 1),), **self.cache_options)
 
-    def test_native_ep_admits_local_flashinfer_attention_graph_options(self):
+    def test_native_ep_and_basic_pp_preserve_ordinary_attention(self):
         for rank in (0, 1):
-            with self.subTest(rank=rank):
-                model = self.parallel_model("ep", rank=rank)
-                adapter = self.adapter(model, **self.cache_options)
-                self.assertEqual(adapter.parallel.rank, rank)
-                self.assertEqual(adapter.parallel.group.ranks, (0, 1))
-                self.assertTrue(all(spec.num_heads == self.config.num_heads for spec in adapter.cache_specs))
-                self.assert_cache_graph_declared(adapter)
+            ep = self.parallel_model("ep", rank=rank)
+            pp = self.pipeline_model(rank)
+            for model, adapt in ((ep, self.adapter), (pp, self.pipeline_adapter)):
+                with self.assertRaisesRegex(ValueError, "local dense GPT"):
+                    adapt(model, **self.cache_options)
+                adapter = adapt(model)
+                self.assertIsNotNone(adapter.parallel)
+                memory = adapter.memory_requirements(num_pages=8, page_size=2)
+                self.assertNotIn("decode_graph.payload", memory)
+                self.assertIn("cache.0.workspace", memory)
 
-    def test_basic_pp_admits_stage_local_flashinfer_attention_graph_options(self):
-        for rank in (0, 1):
-            with self.subTest(rank=rank):
-                adapter = self.pipeline_adapter(self.pipeline_model(rank), **self.cache_options)
-                self.assertEqual(adapter.parallel.pipeline.stage, rank)
-                self.assertEqual(tuple(spec.key for spec in adapter.cache_specs), (f"blocks.{rank}.attention",))
-                self.assert_cache_graph_declared(adapter)
+    def test_custom_forward_rng_declaration_cannot_authorize_model_replay(self):
+        from tierweave.core.module_effects import declare_forward_rng
+        from tierweave.modeling.gpt import build_gpt
+
+        model = build_gpt(self.config).eval()
+        original = model.forward
+        calls = []
+        def counted(*args, **kwargs):
+            calls.append(True)
+            return original(*args, **kwargs)
+        model.forward = counted
+        declare_forward_rng(model, False)
+        with self.assertRaisesRegex(ValueError, "unmodified local dense GPT"):
+            self.adapter(model, **self.cache_options)
+        self.assertFalse(calls)
+
+    def test_hook_and_mutating_embedding_decline_whole_model_capture(self):
+        from tierweave.modeling.gpt import build_gpt
+
+        model = build_gpt(self.config).eval()
+        handle = model.blocks[0].mlp.register_forward_hook(lambda *args: None)
+        with self.assertRaisesRegex(ValueError, "no hooks"):
+            self.adapter(model, **self.cache_options)
+        handle.remove()
+        model.embedding.token.max_norm = 1.
+        with self.assertRaisesRegex(ValueError, "unmodified local dense GPT"):
+            self.adapter(model, **self.cache_options)
+
+    def test_custom_cache_check_preserves_python_execution(self):
+        from tierweave.modeling.gpt import build_gpt
+
+        model = build_gpt(self.config).eval()
+        original = model.blocks[0]._check_cache_declaration
+        calls = []
+        def observed():
+            calls.append(True)
+            return original()
+        model.blocks[0]._check_cache_declaration = observed
+        with self.assertRaisesRegex(ValueError, "unmodified local dense GPT"):
+            self.adapter(model, **self.cache_options)
 
     def test_standard_tp_attention_has_no_flashinfer_cache_backend(self):
         for rank in (0, 1):
@@ -126,7 +159,7 @@ class InferenceGraphAdmissionTests(unittest.TestCase):
                 adapter = self.adapter(model)
                 self.assertEqual(adapter.parallel.rank, rank)
                 self.assertTrue(all(spec.num_heads == self.config.num_heads // 2 for spec in adapter.cache_specs))
-                with self.assertRaisesRegex(ValueError, "backend selected by the model"):
+                with self.assertRaisesRegex(ValueError, "local dense GPT"):
                     self.adapter(model, **self.cache_options)
 
     def test_tp_and_ep_still_reject_head_and_compute_graphs(self):

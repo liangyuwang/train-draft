@@ -1,5 +1,26 @@
 # Validation boundaries
 
+## Local dense GPT whole-model decode (2026-12-09)
+
+The full CPU suite ran 2,270 tests in 130.639 seconds on macOS ARM64 with
+PyTorch, including local Gloo tests. It completed with 44 skips and zero
+failures. Static validation checked 501 Python files and 222 project modules
+with zero errors. Changed documentation links and `git diff --check` passed.
+
+The [engine tests](../tests/test_inference_flashinfer_graph.py) exercise a
+two-layer GPT against a full-sequence reference. A native replay double verifies
+one token-to-logits calculation per admitted decode, including tied weights, a
+meta template, strided token slices, page growth, batch reordering and page reuse.
+The tests also cover ordinary batch sizes, failed replay and storage retirement
+following failed setup or close. [Cache tests](../tests/test_inference_cache.py)
+cover preparation before forward and the lifetime of a reservation's views.
+
+The [latency benchmark](../scripts/benchmark_decode_graph.py) reported
+`not_run` on this Apple Silicon host. GPU numerical parity, native replay and
+end-to-end decode latency remain unmeasured here. The
+[performance acceptance procedure](native_graphs.md#decode-latency-acceptance)
+compares completed eager and whole-model decode calls for identical token traces.
+
 ## Automatic FlashInfer Attention and bounded decode graphs (2026-12-09)
 
 The complete suite ran **2,264 tests with 44 skips and no failures** in

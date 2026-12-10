@@ -132,6 +132,8 @@ arbitrary task callback. Inputs default to private copies; explicit borrowed
 operands reuse stable owner-managed storage. Mutable native scratch is declared
 separately, with non-overlap and address checks. Outputs remain detached owned
 copies; shape/context misses permit caller-selected ordinary execution.
+Passing `allow_miss=True` checks the bindings once and returns `None` for a
+pre-submission miss. Native replay and completion errors propagate.
 Failed or closed instances raise. Capture occurs only at a quiescent setup
 boundary, with live-state policy owned by the adapter. Stream/event reuse and
 drained retirement preserve the existing task completion contract. No second

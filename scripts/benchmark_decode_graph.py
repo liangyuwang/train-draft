@@ -1,4 +1,4 @@
-"""Compare complete FlashInfer decode calls with and without native CUDA replay.
+"""Measure end-to-end dense GPT decode latency with eager and whole-model CUDA execution.
 
 Run from the repository root in an existing NVIDIA GPU / FlashInfer environment:
     python scripts/benchmark_decode_graph.py --batch-sizes 1 4 --histories 128 512
@@ -7,7 +7,7 @@ Both modes reuse identical random weights and CPU token traces. Timing covers
 InferenceEngine.decode through completed CPU logits, including host dispatch,
 page metadata/planning and transfers. Model construction, graph preparation,
 replay verification, prefill, warmup, validation and shutdown are outside the
-measured samples. Optional low-precision kernels are identical in both modes.
+measured samples. Both modes use the same FlashInfer Attention implementation.
 """
 from __future__ import annotations
 
@@ -44,15 +44,13 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--heads", type=int, default=12)
     parser.add_argument("--vocab-size", type=int, default=50304)
     parser.add_argument("--dtype", choices=("float16", "bfloat16"), default="bfloat16")
-    parser.add_argument("--compute-kernels", choices=("none", "fp8", "nvfp4"), default="none",
-                        help="Use matching FlashInfer GELU MLP/head kernels in both modes; graph mode also captures them")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--threads", type=int, help="Leave unset to retain PyTorch / OMP thread configuration")
     parser.add_argument("--rtol", type=float, default=0.02)
     parser.add_argument("--atol", type=float, default=0.02)
-    parser.add_argument("--min-speedup", type=float,
-                        help="Optional environment-specific median latency acceptance ratio (eager / graph)")
+    parser.add_argument("--min-speedup", type=float, default=1.0,
+                        help="Minimum median decode latency ratio (eager / whole-model graph) in each case")
     args = parser.parse_args(argv)
     for name in ("steps", "warmup", "repeats", "prefill_chunk_size", "page_size", "workspace_mib",
                  "layers", "hidden_size", "heads", "vocab_size"):
@@ -68,7 +66,7 @@ def arguments(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--threads must be positive")
     if any(not math.isfinite(value) or value < 0 for value in (args.rtol, args.atol)):
         parser.error("--rtol and --atol must be finite and nonnegative")
-    if args.min_speedup is not None and (not math.isfinite(args.min_speedup) or args.min_speedup <= 0):
+    if not math.isfinite(args.min_speedup) or args.min_speedup <= 0:
         parser.error("--min-speedup must be finite and positive")
     return args
 
@@ -85,7 +83,7 @@ def summarize(samples: list[float], batch_size: int) -> dict[str, Any]:
 
 
 def verify_replay(engine: Any, prompts: Any, token: Any, *, prefill_chunk_size: int,
-                  expected_calls: int) -> int:
+                  enabled: bool) -> int:
     """Probe a disposable request before timing; no instrumentation survives it."""
     from unittest.mock import patch
     from tierweave.runtime.backends.graphs import PreparedCUDAGraph
@@ -98,15 +96,22 @@ def verify_replay(engine: Any, prompts: Any, token: Any, *, prefill_chunk_size: 
     calls = 0
     native_call = PreparedCUDAGraph.__call__
 
-    def replay(graph, *operands):
+    def replay(graph, *operands, **kwargs):
         nonlocal calls
+        result = native_call(graph, *operands, **kwargs)
+        if result is None:
+            return None
         calls += 1
-        return native_call(graph, *operands)
+        if not any(value.dtype == token.dtype and value.shape == token.shape for value in operands):
+            raise AssertionError("Whole-model decode replay must consume token IDs")
+        if tuple(result.shape) != (*token.shape, engine.limits.vocab_size):
+            raise AssertionError("Whole-model decode replay must produce vocabulary logits")
+        return result
 
     with patch.object(PreparedCUDAGraph, "__call__", replay):
         engine.decode(ids, token)
-    if calls != expected_calls:
-        raise AssertionError(f"Decode replay probe expected {expected_calls} native calls, observed {calls}")
+    if calls != int(enabled):
+        raise AssertionError(f"Decode replay probe expected {int(enabled)} native calls, observed {calls}")
     for identifier in ids:
         engine.release(identifier)
     return calls
@@ -161,9 +166,7 @@ def benchmark(args: argparse.Namespace) -> dict[str, Any]:
     config = GPTConfig(vocab_size=args.vocab_size, max_seq_len=max_seq_len,
                        num_layers=args.layers, hidden_size=args.hidden_size, num_heads=args.heads,
                        dropout=0.0, bias=False)
-    components = (GPTComponents(attention="flashinfer") if args.compute_kernels == "none" else
-                  GPTComponents(attention="flashinfer", mlp=f"flashinfer_{args.compute_kernels}_gelu",
-                                head=f"flashinfer_{args.compute_kernels}"))
+    components = GPTComponents(attention="flashinfer")
     model = build_gpt(config, components).eval()
     weights = {name: value.detach() for name, value in model.named_parameters()}
     count = sum(value.numel() for value in weights.values())
@@ -181,8 +184,8 @@ def benchmark(args: argparse.Namespace) -> dict[str, Any]:
         flashinfer_version = "unknown"
     result = {"status": "completed", "revision": revision, "dirty": dirty,
               "torch": torch.__version__, "cuda": torch.version.cuda, "flashinfer": flashinfer_version,
-              "device": str(device), "device_family": "NVIDIA GPU", "dtype": args.dtype,
-              "components": asdict(components), "compute_kernels": args.compute_kernels,
+              "device": str(device), "device_name": torch.cuda.get_device_name(device), "dtype": args.dtype,
+              "components": asdict(components), "graph_scope": "model.forward",
               "threads": torch.get_num_threads(), "OMP_NUM_THREADS": os.environ.get("OMP_NUM_THREADS"),
               "model": asdict(config), "parameters_M": count / 1e6, "parameters_B": count / 1e9,
               "seed": args.seed, "repeats": args.repeats, "warmup": args.warmup, "steps": args.steps,
@@ -203,25 +206,20 @@ def benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 outputs = {}
                 # Alternate order to reduce systematic cache/thermal order bias.
                 for mode in (("eager", "graph") if repeat % 2 == 0 else ("graph", "eager")):
-                    options = {"workspace_bytes": args.workspace_mib << 20,
-                               "decode_graph_batch_sizes": (batch,) if mode == "graph" else ()}
                     torch.cuda.synchronize(device)
                     started = perf_counter()
-                    graph_options = ({"compute_graph_rows": (batch,)}
-                                     if mode == "graph" and args.compute_kernels != "none" else {})
-                    adapter = gpt_adapter(model, dtype=dtype, backend_options={"flashinfer": options},
-                                          **graph_options)
+                    adapter = gpt_adapter(model, dtype=dtype,
+                        backend_options={"flashinfer": {"workspace_bytes": args.workspace_mib << 20}},
+                        decode_graph_batch_sizes=(batch,) if mode == "graph" else ())
                     with InferenceEngine(adapter, device=device, num_pages=pages, page_size=args.page_size,
                                          max_batch_size=batch,
                                          max_batch_tokens=batch * min(max_seq_len, args.prefill_chunk_size),
                                          weight_values=weights) as engine:
                         torch.cuda.synchronize(device)
                         setup_seconds = perf_counter() - started
-                        expected_calls = (args.layers + (2 * args.layers + 1 if args.compute_kernels != "none" else 0)
-                                          if mode == "graph" else 0)
                         started = perf_counter()
                         probe_replays = verify_replay(engine, prompts, continuation[:, :1],
-                            prefill_chunk_size=args.prefill_chunk_size, expected_calls=expected_calls)
+                            prefill_chunk_size=args.prefill_chunk_size, enabled=mode == "graph")
                         probe_seconds = perf_counter() - started
                         torch.cuda.reset_peak_memory_stats(device)
                         metrics, outputs[mode] = run_trace(engine, prompts, continuation, warmup=args.warmup,
@@ -243,9 +241,8 @@ def benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 "measured_context_start": history + args.warmup,
                 "median_speedup": speedup, "max_abs_logit_error": max_error,
                 "argmax_differences": argmax_differences, "latency": summary, "trials": trials})
-    if args.min_speedup is not None:
-        result["min_speedup"] = args.min_speedup
-        result["accepted"] = all(case["median_speedup"] >= args.min_speedup for case in result["cases"])
+    result["min_speedup"] = args.min_speedup
+    result["accepted"] = all(case["median_speedup"] >= args.min_speedup for case in result["cases"])
     return result
 
 

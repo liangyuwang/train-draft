@@ -134,9 +134,9 @@ does not import FlashInfer; adapter preparation loads the selected backend and
 never silently falls back to SDPA. With `auto`, only setup admission can select
 SDPA; capture, planning and execution failures still propagate.
 
-Eligible local FlashInfer inference also enables bounded decode CUDA Graphs by
-default. `backend_options={"flashinfer": {"decode_graph_batch_sizes": ()}}`
-disables those graphs without disabling FlashInfer. Exact shapes, automatic
+Eligible local dense GPT models can replay the entire single-token decode
+forward once per batch. Pass `decode_graph_batch_sizes=()` to `gpt_adapter`
+for ordinary FlashInfer execution. Exact shapes, automatic
 capacity limits, memory accounting and parallel scope are specified in
 [native computation graphs](native_graphs.md#flashinfer-decode-and-prepared-computation).
 

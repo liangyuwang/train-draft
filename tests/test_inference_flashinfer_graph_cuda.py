@@ -26,21 +26,22 @@ class FlashInferDecodeGraphCUDA(unittest.TestCase):
         expected = None
         for enabled in (False, True):
             adapter = gpt_adapter(model, dtype=torch.float16,
-                backend_options=None if enabled else {"flashinfer": {"decode_graph_batch_sizes": ()}})
+                                  decode_graph_batch_sizes=None if enabled else ())
             with InferenceEngine(adapter, device="cuda", num_pages=8, page_size=4,
                                  max_batch_size=2, weight_values=weights) as engine:
-                backend = next(iter(adapter.cache_backends.values()))
-                self.assertEqual(backend._graph_batches, (1, 2) if enabled else ())
                 engine.create("a")
                 engine.prefill(("a",), torch.tensor([[1, 2]]))
                 replays = []
                 native = PreparedCUDAGraph.__call__
-                def replay(graph, *operands):
+                def replay(graph, *operands, **kwargs):
+                    logits = native(graph, *operands, **kwargs)
+                    self.assertIsNotNone(logits)
                     replays.append(graph)
-                    return native(graph, *operands)
+                    self.assertEqual(logits.shape, (1, 1, model.config.vocab_size))
+                    return logits
                 with patch.object(PreparedCUDAGraph, "__call__", replay):
                     output = engine.decode(("a",), torch.tensor([[3]]))
-                self.assertEqual(len(replays), 2 if enabled else 0)
+                self.assertEqual(len(replays), int(enabled))
                 if expected is None:
                     expected = output
                 else:
@@ -64,13 +65,14 @@ class FlashInferDecodeGraphCUDA(unittest.TestCase):
         native_call = PreparedCUDAGraph.__call__
         replays = []
 
-        def replay(graph, *operands):
-            replays.append(graph)
-            return native_call(graph, *operands)
+        def replay(graph, *operands, **kwargs):
+            result = native_call(graph, *operands, **kwargs)
+            if result is not None:
+                replays.append(graph)
+            return result
 
         def run(enabled):
-            options = {"decode_graph_batch_sizes": (1, 2) if enabled else ()}
-            adapter = gpt_adapter(model, dtype=torch.float16, backend_options={"flashinfer": options})
+            adapter = gpt_adapter(model, dtype=torch.float16, decode_graph_batch_sizes=(1, 2) if enabled else ())
             outputs = []
             with InferenceEngine(adapter, device="cuda", num_pages=16, page_size=4,
                                  max_batch_size=3, weight_values=weights) as engine:
@@ -82,11 +84,7 @@ class FlashInferDecodeGraphCUDA(unittest.TestCase):
                 engine.prefill(("b",), torch.tensor([[3, 4, 5, 6, 7]]))
                 with patch.object(PreparedCUDAGraph, "__call__", replay):
                     for values in ((8, 9), (10, 11), (12, 13)):
-                        if enabled:
-                            with patch.object(backend, "_append", side_effect=AssertionError("uncaptured KV append")):
-                                outputs.append(engine.decode(("a", "b"), torch.tensor(values)[:, None]))
-                        else:
-                            outputs.append(engine.decode(("a", "b"), torch.tensor(values)[:, None]))
+                        outputs.append(engine.decode(("a", "b"), torch.tensor(values)[:, None]))
                     saved = outputs[0].clone()
                     engine.prefill(("a",), torch.tensor([[14, 15]]))
                     outputs.append(engine.decode(("a",), torch.tensor([[16]])))
@@ -111,8 +109,7 @@ class FlashInferDecodeGraphCUDA(unittest.TestCase):
         expected = run(False)
         self.assertEqual(replays, [])
         actual = run(True)
-        self.assertEqual(len(replays), config.num_layers * 6,
-                         "Each prepared Attention must replay, not silently fall back")
+        self.assertEqual(len(replays), 6, "Each admitted decode must replay the full model once")
         for eager, graph in zip(expected, actual):
             self.assertEqual(graph.device.type, "cpu")
             torch.testing.assert_close(graph, eager, rtol=0.003, atol=0.003)

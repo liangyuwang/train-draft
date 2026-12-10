@@ -43,6 +43,10 @@ for budget scope, excluded storage and a preview example.
 Prefill and decode use the same execution path. Successful completion commits
 the entire append batch. Rollback and weight-reader release require confirmed
 runtime completion; otherwise the engine retains the affected resources.
+An adapter can prepare a decode calculation once the empty cache and the real
+weight lease are available together. Each call orders metadata updates on the
+compute lane before model execution and the existing distributed preparation
+agreement. Shutdown drains the adapter's calculations before returning KV pages.
 The [inference guide](../../../docs/inference_design.md) describes caller-owned
 groups, fixed model versions and supported layouts.
 

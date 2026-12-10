@@ -41,7 +41,7 @@ def _spec(tensor: Any, torch: Any) -> tuple[Any, ...]:
     if tensor.device.type != "cuda" or tensor.is_conj() or tensor.is_neg():
         raise ValueError("CUDA graph operands require ordinary CUDA tensor views")
     expected = 1
-    if tensor.numel():
+    if tensor.numel() and not tensor.is_contiguous():
         for stride, size in sorted(zip(tensor.stride(), tensor.shape)):
             if size > 1:
                 if stride != expected:
@@ -66,14 +66,15 @@ def _inputs(args: tuple[Any, ...], torch: Any, borrowed: frozenset[int] = frozen
     if not borrowed:
         if len(set(storage)) != len(storage):
             raise ValueError("CUDA graph operands must not share storage")
-    else:
-        seen = {}
-        for index, identity in enumerate(storage):
-            previous = seen.setdefault(identity, [])
-            if any((index not in borrowed or other not in borrowed)
-                   and _overlap(args[index], args[other]) for other in previous):
+    elif len(set(storage)) != len(storage):
+        # A captured model can borrow many read-only views of one weight arena.
+        # Only the operands copied at replay impose an overlap restriction.
+        for index, tensor in enumerate(args):
+            if index in borrowed:
+                continue
+            if any(other != index and identity == storage[index] and _overlap(tensor, args[other])
+                   for other, identity in enumerate(storage)):
                 raise ValueError("CUDA graph copied operands must not overlap other operands")
-            previous.append(index)
     return specs
 
 
@@ -193,11 +194,12 @@ class PreparedCUDAGraph:
                     self._failed = True
                     raise
 
-    def __call__(self, *args: Any) -> Any:
+    def __call__(self, *args: Any, allow_miss: bool = False) -> Any:
+        """Return None on an allowed pre-submission miss. Native failures propagate."""
         with self._lock:
-            if self._closed or self._failed:
-                raise RuntimeError("CUDA graph calculation is closed or failed")
             if not self.matches(args):
+                if allow_miss:
+                    return None
                 raise ValueError("CUDA graph operands or execution context changed; select another calculation")
             torch = self._torch
             with torch.cuda.device(self._device):

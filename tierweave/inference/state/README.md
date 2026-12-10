@@ -27,8 +27,17 @@ heads, EP with local Attention stores full KV, and PP stores only its stage's
 declared layer states. Placement is supplied by the adapter; the page ledger
 does not discover or implement a parallel strategy.
 
-Cache backends prepare against explicit stable physical KV tensor pairs after
-allocation. They must implement `prepare_cache`, `run` and idempotent `close`.
-Cache close retires their native graphs before returning KV storage to the pool;
-unconfirmed completion prevents release. Page ownership and append transactions
-remain the same for ordinary and native-graph computation.
+The cache gives each native backend its stable physical KV tensor pairs after
+allocation. Backends implement `prepare_cache`, `run` and idempotent `close`.
+A backend with per-batch planning implements `plan_metadata(batch)`. Preparing
+reservation views calls each distinct planner on the consuming lane before
+model forward. Layers sharing a backend use the same plan. Model positions
+belong to the invocation. Torch gather/scatter indices are prepared before the engine's
+distributed preparation vote whenever any state uses ordinary Torch or its
+backend has no explicit `requires_torch_indices = False` declaration. The engine drains any model graph borrowing
+the cache before returning the pages and retiring the cache backends.
+
+`prepared_batch(views)` recognizes the exact immutable view mapping of a live
+reservation in this cache by identity. Commit and rollback retire that identity
+with the reservation. Foreign and caller-created mappings retain their own
+model-facing computation semantics.

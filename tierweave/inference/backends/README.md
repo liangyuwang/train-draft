@@ -10,6 +10,7 @@ pools and completion reuse [runtime backends](../../runtime/backends/README.md).
 | --- | --- |
 | [torch.py](torch.py) | Runtime-backed KV storage, per-call tensor geometry, mutation guards and paged computation views |
 | [computation.py](computation.py) | `PreparedComputation`: selected component instances, weight-version binding and bounded native graph preparation/replay/retirement |
+| [decode.py](decode.py) | Whole-model decode variants over stable weights, metadata, workspace and KV pages |
 | [flashinfer.py](flashinfer.py) | Prepared optional FlashInfer workspace, wrappers and paged attention execution |
 | [distributed.py](distributed.py) | Borrowed Gloo/NCCL control binding, bounded leader command broadcast, all-rank call agreement and native TP/EP completion adaptation |
 | [pipeline.py](pipeline.py) | `PipelineTransport`: prepared stage-boundary payloads, shared P2P/broadcast operations and tracked runtime completion |
@@ -42,7 +43,7 @@ accounts bytes and retires them after completion. The adapter owns that prepared
 resource through its existing `prepare_compute` contract. See the
 [computation lifecycle](../../../docs/inference_design.md#internal-low-precision-computation).
 
-Native graph preparation belongs to `computation.py`, which delegates capture,
+Component graph preparation belongs to `computation.py`, which delegates capture,
 replay and actual stream retirement to runtime. It borrows admitted weight slots
 and uses modeling's existing call-scoped kernel binder without discovering model
 structure or changing its math. No native graph allocation occurs in the GPT
@@ -53,21 +54,24 @@ cache's page tables, lengths and execution phase, prepares their native plans
 and manages bounded metadata/workspace. Its model-facing component still owns
 QKV/output projections and consumes explicit computation state.
 
-`decode_graph_batch_sizes` selects exact bounded FlashInfer decode shapes. GPT
-adapters resolve omitted/`None` options to a bounded automatic selection when
-eligible; explicit `()` disables it. The lower-level backend constructor takes
-concrete shapes and retains its empty default. `prepare_cache(num_pages, page_size,
-tensors)` receives stable physical KV pairs keyed by cache identity. Graphs
-read stable metadata and append current K/V to explicitly mutable pages before
-Attention, never retaining a request reservation. Planning remains outside
-replay; compatible layers reuse the current plan. Exact cross-call plan reuse
-checks phase, wrapper, query length, sequence lengths and ordered pages. Host
-staging is bounded and cannot be refilled until its prior upload completes.
-Graph-to-eager transitions and batch changes preserve prior-use dependencies.
-Backends implement idempotent `close()`: the cache closes borrowing graphs before
-returning pages to runtime storage, and adapter shutdown retires remaining owners.
-See [native graphs](../../../docs/native_graphs.md) for setup, memory and latency
-acceptance, including failures before the first graph has been captured.
+`decode_graph_batch_sizes` configures fixed decode wrappers for the model graph
+shapes selected by the adapter. `prepare_cache(num_pages, page_size, tensors)`
+binds stable physical KV pairs keyed by cache identity. Each reservation calls
+`plan_metadata(batch)` before forward. It fills bounded staging, uploads the
+current page layout and append positions, and prepares the native wrapper once
+per compatible geometry. Exact plan reuse requires the same wrapper, phase,
+query length, sequence lengths and ordered pages. The host staging buffer is
+reusable after its previous upload completes. Ordinary and mixed-backend calls prepare Torch gather/scatter indices before
+the engine's distributed preparation vote. A cache whose every backend declares
+`requires_torch_indices = False` can skip those tensors.
+
+At setup, `prepare_decode(batch_size)` plans a synthetic append to unused pages.
+`decode_binding(state_key, batch_size)` supplies the model's capture with a
+device calculation over the stable wrapper, metadata, workspace and KV pages.
+The model graph owner orders subsequent metadata writes after prior replay and
+drains all graphs before releasing the borrowed cache. See
+[native graphs](../../../docs/native_graphs.md) for setup, memory and latency
+acceptance.
 
 `DistributedInferenceBackend` borrows the model's native group and binds the
 shared communication registry once. It checks the fixed WORLD generation and

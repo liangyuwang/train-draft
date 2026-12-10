@@ -4,8 +4,10 @@ from __future__ import annotations
 from typing import Any, Mapping, Sequence
 
 from ...core.communication import GroupSpec
+from ...core.module_effects import get_forward_rng_contract
 from ...core.parameter_sharding import collect_parameter_sharding
 from ...modeling.gpt.components.registry import get_component_binding
+from ...modeling.gpt.model import PagedDecodeGraph
 from ..backends.computation import PreparedComputation
 from ..contracts import DistributedExecution, ModelLimits
 from .functional import TorchModelAdapter
@@ -122,6 +124,7 @@ def gpt_adapter(model: Any, *, dtype: Any = None,
                 guard_attributes: Sequence[tuple[str, str]] = (),
                 head_graph_shapes: Sequence[tuple[int, int]] = (),
                 compute_graph_rows: Sequence[int] = (),
+                decode_graph_batch_sizes: tuple[int, ...] | None = None,
                 backend_options: Mapping[str, Mapping[str, Any]] | None = None) -> TorchModelAdapter:
     """Prepare GPT's explicit cache/precision declarations for inference.
 
@@ -137,6 +140,9 @@ def gpt_adapter(model: Any, *, dtype: Any = None,
     ``compute_graph_rows`` prepares FlashInfer Linear/MoE math for explicit
     flattened token counts after actual weights load. Current routing, scales
     and bias stay invocation inputs; prepared weights are borrowed by storage.
+    ``decode_graph_batch_sizes`` selects whole-model single-token decode for
+    the declared local dense composition. None selects bounded batches when
+    eligible; an empty tuple selects ordinary execution.
     """
     import torch
 
@@ -161,6 +167,12 @@ def gpt_adapter(model: Any, *, dtype: Any = None,
         if not isinstance(values, Mapping):
             raise TypeError("Backend options must be mappings of constructor arguments")
         options[name] = dict(values)
+    if "decode_graph_batch_sizes" in options.get("flashinfer", {}):
+        raise TypeError("decode_graph_batch_sizes is a model adapter option")
+    if decode_graph_batch_sizes is not None:
+        from ..backends.flashinfer import _graph_batches
+
+        _graph_batches(decode_graph_batch_sizes)
     specs = tuple(model.cache_specs())
     parameters = dict(model.named_parameters())
     canonical = {id(value): name for name, value in parameters.items()}
@@ -295,7 +307,7 @@ def gpt_adapter(model: Any, *, dtype: Any = None,
             raise ValueError("Prepared computation graphs currently require local inference")
 
     compiled = adapter._injection.has_compiled_call(tuple(module for _, module in adapter._guards.nodes))
-    if graph_rows or graph_shapes or options.get("flashinfer", {}).get("decode_graph_batch_sizes"):
+    if graph_rows or graph_shapes or decode_graph_batch_sizes:
         if compiled:
             raise ValueError("Native graph preparation requires uncompiled inference modules")
         for _, module in adapter._guards.nodes:
@@ -346,22 +358,42 @@ def gpt_adapter(model: Any, *, dtype: Any = None,
 
     if set(options) - (set(requests.values()) | ({"flashinfer"} if automatic else set())):
         raise ValueError("Backend options must target a backend selected by the model")
+    # The model owns this entire recipe. The original forward proof guards
+    # against pre-adaptation replacements of any nested forward or child.
+    # Dropout in the known recipe is disabled by eval, even when p is nonzero.
+    decode_recipe = getattr(model, "paged_decode_graph", None)
+    nodes = dict(adapter._guards.nodes)
+    decode_eligible = (
+        not compiled and not (graph_rows or graph_shapes) and adapter.parallel is None
+        and isinstance(decode_recipe, PagedDecodeGraph)
+        and model.cache_specs_static and all(block.cache_specs_static for block in blocks)
+        and (set(requests) | set(automatic)) == known.keys()
+        and adapter.output_width == model.config.vocab_size
+        and default_dtype == adapter.cache_dtype == adapter.output_dtype
+        and all(value == default_dtype for value in adapter.parameter_dtypes.values())
+        and not adapter._original_buffers and not adapter._packs and adapter._injection.slots is not None
+        and not adapter._guards.has_hooks
+        and get_forward_rng_contract(model) is decode_recipe.forward
+        and all(getattr(getattr(nodes[path], name, None), "__func__", None) is implementation
+                for path, name, implementation in decode_recipe.cache_checks)
+        and all(module.max_norm is None for _, module in adapter._guards.nodes if type(module) is torch.nn.Embedding)
+    )
+    if decode_graph_batch_sizes and not decode_eligible:
+        raise ValueError("Model decode graphs require the unmodified local dense GPT with paged attention "
+                         "and no hooks, compiled calls or component graphs")
+    if decode_eligible and decode_graph_batch_sizes != ():
+        adapter.bind_weight_residency = adapter._bind_weight_residency
+    resolved = False
     if requests or automatic:
         for _, module in adapter._guards.nodes:
             adapter._guards.add_attributes(module, ("_compiled_call_impl",))
         explicit_requests = dict(requests)
-        resolved = False
-        graph_option = options.get("flashinfer", {}).get("decode_graph_batch_sizes")
-        # None/omission requests bounded automatic shapes; () explicitly opts out.
-        if graph_option is not None:
-            from ..backends.flashinfer import _graph_batches
-
-            _graph_batches(graph_option)
-
         def resolve_execution(operations, *, num_pages, page_size, max_batch_size):
             from ..backends.flashinfer import supports_auto, default_decode_graph_batches, describe_memory
 
             nonlocal resolved
+            if decode_graph_batch_sizes and not adapter._all_resident:
+                raise ValueError("Model decode graphs require resident weight storage")
             selected = dict(explicit_requests)
             # Automatic substitution currently covers local engines and DP
             # replicas. Model-parallel stages retain explicit implementation
@@ -380,17 +412,23 @@ def gpt_adapter(model: Any, *, dtype: Any = None,
                     if query_dtype == adapter.cache_dtype and supported(key):
                         selected[key] = "flashinfer"
             selected_options = dict(options.get("flashinfer", {}))
-            if graph_option is None:
-                selected_options["decode_graph_batch_sizes"] = (
-                    default_decode_graph_batches(max_batch_size, num_pages)
-                    if selected and local and not compiled and all(supported(key) for key in selected) else ())
-            elif graph_option and not selected:
-                raise ValueError("Decode graph shapes require an eligible FlashInfer attention backend")
+            batches = ()
+            if decode_eligible and adapter._all_resident and local and selected.keys() == known.keys():
+                if decode_graph_batch_sizes is None:
+                    if all(supported(key) for key in selected):
+                        batches = default_decode_graph_batches(max_batch_size, num_pages)
+                else:
+                    batches = decode_graph_batch_sizes
+            elif decode_graph_batch_sizes:
+                raise ValueError("Model decode graphs require eligible FlashInfer attention for every layer")
+            if any(batch > max_batch_size for batch in batches):
+                raise ValueError("Decode graph batch exceeds the model batch capacity")
+            selected_options["decode_graph_batch_sizes"] = batches
             # Validate options even when auto declines, without imposing native
             # address limits on a cache that will execute through ordinary Torch.
             describe_memory(num_pages=num_pages if selected else 1, page_size=page_size if selected else 1,
-                spec=known[next(iter(selected or automatic))], dtype_bytes=adapter.cache_dtype.itemsize,
                 **selected_options)
+            adapter._decode_batches = batches
             requests.clear()
             requests.update(selected)
             options["flashinfer"] = selected_options
@@ -438,6 +476,16 @@ def gpt_adapter(model: Any, *, dtype: Any = None,
             result = {}
             if automatic and not resolved:
                 result["cache.auto"] = None
+            batches = adapter._decode_batches if resolved else decode_graph_batch_sizes
+            if batches:
+                if max(batches) > num_pages:
+                    raise ValueError("Decode graph batch exceeds the cache page capacity")
+                # Static token and position inputs plus the captured logits.
+                result["decode_graph.payload"] = sum(batches) * (
+                    16 + adapter.output_width * adapter.output_dtype.itemsize)
+                result["decode_graph.native_pool"] = None
+            elif not resolved and batches is None and decode_eligible and adapter._all_resident:
+                result["decode_graph.auto"] = None
             if graph_rows:
                 payload = 0
                 variants = set()
@@ -473,16 +521,9 @@ def gpt_adapter(model: Any, *, dtype: Any = None,
             if cache_geometries:
                 from ..backends.flashinfer import describe_memory as describe_cache_memory
 
-                for index, geometry in enumerate(cache_geometries):
-                    matching = tuple(spec for key, spec in known.items() if key in requests
-                                     and (spec.schema, spec.num_heads, spec.head_dim) == geometry)
-                    cache_options = dict(options.get("flashinfer", {}))
-                    if cache_options.get("decode_graph_batch_sizes") is None:
-                        cache_options["decode_graph_batch_sizes"] = ()
-                        result[f"cache.{index}.decode_graph.auto"] = None
+                for index in range(len(cache_geometries)):
                     declared = describe_cache_memory(num_pages=num_pages, page_size=page_size,
-                        spec=matching[0], dtype_bytes=adapter.cache_dtype.itemsize, state_count=len(matching),
-                        **cache_options)
+                        **options.get("flashinfer", {}))
                     result.update((f"host.cache.{index}.{name.removeprefix('host.')}" if name.startswith("host.")
                                    else f"cache.{index}.{name}", value) for name, value in declared.items())
             for index, request in enumerate(compute_instances):

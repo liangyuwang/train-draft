@@ -77,15 +77,21 @@ class PagedKVCache:
         if any(any(not callable(getattr(backend, name, None)) for name in ("run", "prepare_cache", "close"))
                for backend in self.backends.values() if backend is not None):
             raise TypeError("Cache kernel backends must implement prepare_cache, run and close")
+        self._requires_torch_indices = any(getattr(self.backends.get(spec.key), "requires_torch_indices", True)
+                                           is not False for spec in specs)
+        self._backend_instances = tuple({id(value): value for value in self.backends.values() if value is not None}.values())
+        self._metadata_planners = tuple(backend.plan_metadata for backend in self._backend_instances
+                                        if callable(getattr(backend, "plan_metadata", None)))
         self._model_version = model_version
         self._sequences: dict[str, _Sequence] = {}
         self._free_pages = list(reversed(range(num_pages)))
         self._reservations: set[CacheReservation] = set()
+        self._prepared_views: dict[int, CacheReservation] = {}
         self._closed = False
         self._lock = RLock()
         self._storage = allocate_kv_storage(specs, num_pages, page_size, dtype, self.device_operations)
         try:
-            for backend in {id(value): value for value in self.backends.values() if value is not None}.values():
+            for backend in self._backend_instances:
                 tensors = {key: (self._storage.tensors[key, "key"], self._storage.tensors[key, "value"])
                            for key, value in self.backends.items() if value is backend}
                 backend.prepare_cache(num_pages, page_size, tensors)
@@ -115,6 +121,14 @@ class PagedKVCache:
     def nbytes(self) -> int:
         with self._lock:
             return self._storage.pool.allocated_bytes
+
+    def prepared_batch(self, views: Mapping[str, AttentionState]) -> PreparedKVBatch | None:
+        """Recognize this cache's live canonical views without inspecting caller mappings."""
+        with self._lock:
+            reservation = self._prepared_views.get(id(views))
+            if reservation is not None and reservation._views is views:
+                return reservation._batch
+            return None
 
     def _ensure_open(self) -> None:
         if self._closed:
@@ -194,8 +208,8 @@ class PagedKVCache:
                 return
             if self._reservations:
                 raise RuntimeError("Cannot close a KV cache with active reservations")
-            # Retire native graphs borrowing pages before releasing the storage.
-            for backend in {id(value): value for value in self.backends.values() if value is not None}.values():
+            # Retire native wrappers borrowing pages before releasing their storage.
+            for backend in self._backend_instances:
                 backend.close()
             self._storage.release()
             self._sequences.clear()
@@ -249,14 +263,16 @@ class CacheReservation:
         cache = self._cache
         with cache._lock:
             self._ensure_live()
-            if self._batch is not None:
-                if self._batch.phase != phase:
-                    raise ValueError("Reservation views are already bound to another phase")
-                return self._views
-            batch = prepare_kv_batch(self._pages, self._lengths, self.query_length,
-                                     page_size=cache.page_size, phase=phase, device=cache.device)
-            views = {spec.key: PagedAttentionState(self, spec) for spec in cache.specs}
-            self._batch, self._views = batch, MappingProxyType(views)
+            if self._batch is None:
+                self._batch = prepare_kv_batch(self._pages, self._lengths, self.query_length,
+                                               page_size=cache.page_size, phase=phase, device=cache.device,
+                                               requires_torch_indices=cache._requires_torch_indices)
+                self._views = MappingProxyType({spec.key: PagedAttentionState(self, spec) for spec in cache.specs})
+            elif self._batch.phase != phase:
+                raise ValueError("Reservation views are already bound to another phase")
+            for plan_metadata in cache._metadata_planners:
+                plan_metadata(self._batch)
+            cache._prepared_views[id(self._views)] = self
             return self._views
 
     def commit(self) -> None:
@@ -280,6 +296,7 @@ class CacheReservation:
                     cache._free_pages.extend(new_pages)
                 sequence.reservation = None
             cache._reservations.remove(self)
+            cache._prepared_views.pop(id(self._views), None)
             self._active = False
             self._batch = self._views = None
 

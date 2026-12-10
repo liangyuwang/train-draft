@@ -156,10 +156,11 @@ class PreparedCudaGraphTests(unittest.TestCase):
             self.addCleanup(prepared.close)
             for args in ((source[:2],), (source.double(),), (source, source)):
                 self.assertFalse(prepared.matches(args))
+                self.assertIsNone(prepared(*args, allow_miss=True))
                 with self.assertRaisesRegex(ValueError, "execution context changed"):
                     prepared(*args)
             with torch.enable_grad():
-                self.assertFalse(prepared.matches((source,)))
+                self.assertIsNone(prepared(source, allow_miss=True))
             with self.assertRaisesRegex(ValueError, "share storage"):
                 prepare_cuda_graph(lambda x, y: x + y, (source, source[:]))
             self.assertFalse(any(item[0] == "replay" for item in native.log))
@@ -379,7 +380,7 @@ class PreparedCudaGraphTests(unittest.TestCase):
             prepared = prepare_cuda_graph(lambda x: x + 1, (source,))
             native.fail_replay = native.current.fail = True
             with self.assertRaisesRegex(RuntimeError, "native replay failed"):
-                prepared(source)
+                prepared(source, allow_miss=True)
             before = prepared.nbytes
             with self.assertRaisesRegex(RuntimeError, "native drain failed"):
                 prepared.close()
@@ -391,7 +392,7 @@ class PreparedCudaGraphTests(unittest.TestCase):
             prepared.close()
             self.assertEqual(prepared.nbytes, 0)
             with self.assertRaisesRegex(RuntimeError, "closed or failed"):
-                prepared(source)
+                prepared(source, allow_miss=True)
 
     def test_preparation_preserves_rng_and_does_not_retain_callable(self):
         with self.native() as (torch, native), torch.no_grad():
