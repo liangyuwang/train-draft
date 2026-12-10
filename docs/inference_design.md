@@ -908,6 +908,25 @@ The current allocator supports `attention.kv.nhd.v1`; accepting another model
 through `TorchModelAdapter` does not by itself add compressed or recurrent state
 storage support.
 
+### Proposed recovery of fast model checks
+
+In a future training/inference system, an explicit configuration change or a
+completed weight publication could give a previously eligible adapter an
+opportunity to resume lightweight checks. Once the affected adapter is idle,
+it would collect fresh evidence about its model bindings and validate the
+current model against the adapter's original contract. If validation succeeds
+and that evidence supports reliable per-call checks, the adapter would replace
+its single cached record and resume checking it on every call. A valid model
+without such evidence would continue with full checks. A contract violation
+would still reject the call before KV reservation.
+
+Restoring a parameter binding can advance its dictionary revision again.
+Revalidating the restored bindings gives the adapter the current revisions
+it needs. The weight store checks the requested weight version and tracks
+live readers. Each session's KV belongs to its model version. The adapter's
+[model guard documentation](../tierweave/inference/adapters/README.md#model-guards)
+describes the current behavior.
+
 Further distributed layouts, overlap scheduling, automatic model loading and production
 performance are separate work. See [package boundaries](package_structure.md),
 [GPT composition](gpt.md) and [validation evidence](validation.md).

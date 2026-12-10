@@ -222,6 +222,13 @@ KV. Parameter geometry is checked separately because a tensor can change
 shape without replacing its registry entry. Adapters with dynamic providers
 or without a dictionary revision facility use the regular checks.
 
+Each eligible adapter keeps one current set of binding checks. After ordinary
+parameter injection restores the original references, a successful full check
+records the new registry revisions. If the model passes validation but the
+adapter can no longer establish reliable revision checks, subsequent calls use
+full validation. The current call can still use its prepared decode graph if its
+operands match. See the [proposed recovery after a serving transition](../../../docs/inference_design.md#proposed-recovery-of-fast-model-checks).
+
 Static layout declarations reuse their prepared result while the declaration
 reference and absence of a provider remain valid. Dynamic providers are queried
 on every check. Empty registries and hook maps avoid temporary iterators, but
