@@ -59,8 +59,12 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
     Backward gradients are transient inputs to that accumulation buffer.
     """
 
+    supports_optimizer_task_merging = True
+
     def __init__(self, device: Any = "cuda", rank: int = 0, max_pinned_bytes: int = DEFAULT_MAX_PINNED_BYTES,
-                 *, optimizer_compile_options: Mapping[str, Any] | None = None) -> None:
+                 *, optimizer_compile_options: Mapping[str, Any] | None = None,
+                 optimizer_matrix_batch_bytes: int = 0) -> None:
+        self._set_optimizer_matrix_batch_bytes(optimizer_matrix_batch_bytes)
         self._optimizer_compile_options = (None if optimizer_compile_options is None else
                                            prepare_compile_options(optimizer_compile_options))
         self._replicated_optimizer_boundaries: frozenset[Any] = frozenset()
@@ -92,6 +96,11 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
         self._parameter_layout_index = ParameterLayoutIndex(())
         self._state_structure_generation = 0
         self._configure_optimizer_tasks(None)
+
+    def _set_optimizer_matrix_batch_bytes(self, budget: int) -> None:
+        if type(budget) is not int or budget < 0:
+            raise ValueError("optimizer_matrix_batch_bytes must be a nonnegative integer")
+        self._optimizer_matrix_batch_bytes = budget
 
     def _state_structure_changed(self) -> None:
         self._state_structure_generation += 1
@@ -150,6 +159,7 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
         communicator: Any = None,
         shared_memory_backends: Mapping[str, SharedMemoryBackend] | None = None,
         optimizer_compile_options: Mapping[str, Any] | None = None,
+        optimizer_matrix_batch_bytes: int = 0,
     ) -> ParameterStore:
         """Allocate final arenas once; the plan is authoritative for ownership.
 
@@ -220,6 +230,7 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
 
         failure = None
         try:
+            store._set_optimizer_matrix_batch_bytes(optimizer_matrix_batch_bytes)
             store._prepare_optimizer_compilation(plan, optimizer_compile_options)
             providers: dict[str, SharedMemoryBackend] = {"posix": PosixSharedMemoryBackend()}
             if shared_memory_backends is not None:

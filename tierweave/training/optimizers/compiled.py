@@ -12,7 +12,7 @@ import math
 from typing import Any, Mapping, Sequence
 
 from ...runtime.backends.compilation import compile_callable, prepare_compile_options
-from .base import Optimizer
+from .base import Optimizer, candidate_intervals, disjoint_candidates
 from .contracts import OptimizerPlan
 
 
@@ -287,27 +287,11 @@ class CompiledOptimizerMath:
                             destinations: Sequence[tuple[Any, Mapping[str, Any]]], coefficient: Any) -> None:
         # Cache only the most recent address geometry, never tensors or storage.
         # Reused slots avoid sorting, while every call checks current addresses.
-        intervals = []
-        inputs = (*gradients, *(value for state in states for value in state.values()),
-                  *((coefficient,) if coefficient is not None and coefficient.device == gradients[0].device else ()))
-        outputs = tuple(value for target, state in destinations for value in (target, *state.values()))
-        for writing, tensors in ((False, inputs), (True, outputs)):
-            for value in tensors:
-                if value.numel():
-                    start = value.data_ptr()
-                    span = 1 + sum((size - 1) * stride for size, stride in zip(value.shape, value.stride()))
-                    intervals.append((start, start + span * value.element_size(), writing))
-        current = tuple(intervals)
+        current = candidate_intervals(gradients, states, destinations, coefficient)
         if current == self._intervals:
             return
-        read_end = write_end = 0
-        for start, end, writing in sorted(intervals):
-            if start < write_end or (writing and start < read_end):
-                raise ValueError("Optimizer candidate destinations must not overlap inputs or one another")
-            if writing:
-                write_end = max(write_end, end)
-            else:
-                read_end = max(read_end, end)
+        if not disjoint_candidates(current):
+            raise ValueError("Optimizer candidate destinations must not overlap inputs or one another")
         self._intervals = current
 
 

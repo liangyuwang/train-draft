@@ -45,6 +45,28 @@ transfer tasks are absent on this path; CPU optimizer-state transfers and
 host-based publication routes remain explicit. Both component and managed
 optimizer task updates use the same publication choice.
 
+The compute action of each managed TP microgroup submits its complete
+rank-local gradients to the store after staging or assembly. The store
+selects eligible numerical batches. The graph owns the ordered collectives,
+copy tasks and window-slot retirement.
+
+Ordinary device-gradient buckets with CPU master and optimizer state can
+share a host staging task when their owner, placement, group and slot
+prerequisites agree. This applies in the initially open optimizer window.
+Each later slot waits for its own publication commit. Each bucket releases
+its packet after its own H2D completion. When acceptance is already known
+at D2H completion, the CPU apply task first retires device scratch. Finite-only
+speculative updates retain a separate retirement so scratch can be released
+while acceptance is pending.
+
+For a singleton optimizer subgroup publishing a resident weight from host
+staging, the CPU commit first releases its host packet after H2D completes.
+An intervening broadcast retains its independent completion and release.
+Managed optimizer groups with no local device master or device state to update
+retire directly on the CPU after the copy, reader releases and commit fences. Stores
+opt in on each concrete class via `supports_optimizer_task_merging` and
+provide `stage_optimizer_buckets` with per-packet release and failure rollback.
+
 When all requested weights are resident or cached for the step, a separate
 H2D-lane task acquires the reader directly from existing weight storage.
 Retained readers retire after backward and all readers must retire before

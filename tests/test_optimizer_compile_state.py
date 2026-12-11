@@ -3,6 +3,7 @@ from dataclasses import replace
 import importlib.util
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from tierweave.core import GroupSpec, Lane, Task, TaskContext, TaskGraph
 from tierweave.runtime import Executor, Residency, TorchBackend
@@ -32,7 +33,7 @@ class OptimizerCompileStateTests(unittest.TestCase):
             return compiled(*args)
         return run
 
-    def make_store(self, configurations, *, options, placements=None, planned=True):
+    def make_store(self, configurations, *, options, placements=None, planned=True, matrix_batch_bytes=0):
         torch = self.torch
         placements = placements or [(Residency.RESIDENT, "device", "device", "device")] * len(configurations)
         values, specs, declarations = {}, {}, []
@@ -48,7 +49,8 @@ class OptimizerCompileStateTests(unittest.TestCase):
             layout = plan_bucket_layout(declarations, (GroupSpec("replicas", "dense_dp", (0,)),),
                 rank_stages={0: 0}, rank_hosts={0: 0}, bucket_target_bytes=65536)
             store = ParameterStore.from_plan(layout, specs, values, device="cpu", max_pinned_bytes=1 << 20,
-                                              optimizer_compile_options=options)
+                                              optimizer_compile_options=options,
+                                              optimizer_matrix_batch_bytes=matrix_batch_bytes)
         else:
             store = ParameterStore("cpu", max_pinned_bytes=1 << 20, optimizer_compile_options=options)
             for key, spec in specs.items():
@@ -218,6 +220,82 @@ class OptimizerCompileStateTests(unittest.TestCase):
                     self.torch.testing.assert_close(value, expected["parameters"][key][field])
                 else:
                     self.assertEqual(value, expected["parameters"][key][field])
+
+    def test_matrix_batch_failure_retires_tentative_slots_before_publication(self):
+        config = self.config("muon")
+        for gradient, master, state in (("device", "cpu", "cpu"), ("cpu", "cpu", "cpu"),
+                                        ("device", "device", "cpu")):
+            with self.subTest(gradient=gradient, master=master):
+                store = self.make_store([config] * 2, options=None, matrix_batch_bytes=1 << 16,
+                    placements=[(Residency.RESIDENT, gradient, master, state)] * 2)
+                bucket, = store.bucket_order
+                store.begin_step(0)
+                before = {k: (e.master.clone(), e.optimizer_state["momentum"].clone()) for k, e in store.entries.items()}
+                if gradient == "cpu":
+                    packet = store.prepare_cpu_update(bucket)
+                    store.load_cpu_transform(packet, self.ctx)
+                    compute = lambda: store.compute_cpu_transform(packet, self.ctx)
+                elif master == "device":
+                    packet = store.stage_component_update(bucket)
+                    store.load_component_update(packet, self.ctx)
+                    compute = lambda: store.compute_component_update(packet, self.ctx)
+                else:
+                    host = store.stage_optimizer_bucket(bucket)
+                    packet = store.load_optimizer_bucket(host, self.ctx)
+                    host.release()
+                    compute = lambda: store.compute_bucket_update(bucket, packet, self.ctx)
+                with patch("torch.stack", side_effect=MemoryError("cannot pack matrices")) as stack:
+                    with self.assertRaisesRegex(MemoryError, "cannot pack matrices"):
+                        compute()
+                stack.assert_called_once()
+                self.assert_drained(store)
+                for key, entry in store.entries.items():
+                    self.torch.testing.assert_close(entry.master, before[key][0], rtol=0, atol=0)
+                    self.torch.testing.assert_close(entry.optimizer_state["momentum"], before[key][1], rtol=0, atol=0)
+                    self.assertEqual((entry.version, entry.master_version, entry.optimizer_step), (0, 0, 0))
+
+    def test_matrix_batch_unconfirmed_completion_keeps_leases_and_original_error(self):
+        from unittest.mock import Mock
+        config = self.config("muon")
+        store = self.make_store([config] * 2, options=None, matrix_batch_bytes=1 << 16)
+        bucket, = store.bucket_order
+        store.begin_step(0)
+        packet = store.stage_component_update(bucket)
+        store.load_component_update(packet, self.ctx)
+        complete = Mock(side_effect=RuntimeError("device not drained"))
+        with patch.object(store.weights, "device_operations", replace(store.device_operations,
+                          complete_external_event=complete)), patch("torch.stack", side_effect=MemoryError("cannot pack")):
+            with self.assertRaisesRegex(MemoryError, "cannot pack") as failure:
+                store.compute_component_update(packet, self.ctx)
+        self.assertIn("device not drained", str(failure.exception.__cause__))
+        resources = complete.call_args.kwargs["resources"]
+        self.assertTrue(any(resource is packet.device_output for resource in resources))
+        self.assertFalse(packet.device_output.released)
+        self.assertFalse(packet.computed)
+        # The injected event is simulated on CPU, where work has completed.
+        packet.device_output.release()
+        self.assert_drained(store)
+
+    def test_eager_muon_matrix_batches_preserve_offload_and_publication(self):
+        placements = [placement for placement in (
+            (Residency.RESIDENT, "device", "device", "device"),
+            (Residency.RESIDENT, "device", "device", "cpu"),
+            (Residency.STREAMED, "device", "cpu", "cpu"),
+            (Residency.STREAMED, "cpu", "cpu", "cpu"),
+        ) for _ in range(2)]
+        configs = [self.config("muon")] * len(placements)
+        reference = self.make_store(configs, options=None, placements=placements)
+        batched = self.make_store(configs, options=None, placements=placements, matrix_batch_bytes=1 << 16)
+        self.assertTrue(all(len(bucket.keys) == 2 for bucket in batched.buckets.values()))
+        for version, enabled in enumerate((True, False, True)):
+            for store in (reference, batched):
+                self.run_graph_step(store, version, enabled=enabled)
+            self.assert_states_equal(batched, reference)
+            actual = batched.state_dict()["parameters"]
+            expected = reference.state_dict()["parameters"]
+            for key in actual:
+                self.torch.testing.assert_close(actual[key]["backing"], expected[key]["backing"])
+                self.assertEqual(actual[key]["optimizer_step"], (1, 1, 2)[version])
 
     def test_legacy_single_and_bucket_candidates_match_eager_and_discard_without_mutation(self):
         for kind in ("adamw", "muon"):

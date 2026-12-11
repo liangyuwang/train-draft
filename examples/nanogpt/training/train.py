@@ -173,6 +173,9 @@ def run(args, model_options, config):
                     "compile_blocks": config.compile_blocks, "compile_backend": config.compile_backend,
                     "compile_optimizer": config.compile_optimizer,
                     "optimizer_compile_backend": config.optimizer_compile_backend,
+                    "bucket_target_bytes": config.bucket_target_bytes,
+                    "optimizer_group_bytes": config.optimizer_group_bytes,
+                    "optimizer_matrix_batch_bytes": config.optimizer_matrix_batch_bytes,
                     "checkpoint_mode": config.checkpoint_mode}), flush=True)
             for step in range(start, config.steps):
                 rate = learning_rate(config, step)

@@ -16,6 +16,11 @@ class MuonOptimizer(Optimizer):
     recipe = "tierweave.muon.v1"
     supports_independent_matrix_batches = True
 
+    def eager_matrix_batch_bytes_per_element(self, config: OptimizerConfig) -> int:
+        # Packed gradients/momenta, FP32 clipping and normalization, candidates
+        # and Newton–Schulz temporaries. Each Gram matrix fits in one payload.
+        return 16 * 4 if config.orthogonal_dtype == "float32" else 0
+
     def compile_dynamic_fields(self, config: OptimizerConfig) -> tuple[str, ...] | None:
         return (("lr", "weight_decay", "momentum", "eps", "beta1", "beta2")
                 if type(self) is MuonOptimizer else None)

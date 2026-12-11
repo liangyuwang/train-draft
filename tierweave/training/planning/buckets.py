@@ -17,6 +17,8 @@ from .profiles import InfeasiblePlacementError
 from .optimizer_tasks import prepare_optimizer_parameters, plan_optimizer_tasks
 
 
+DEFAULT_BUCKET_TARGET_BYTES = 256 << 20
+DEFAULT_OPTIMIZER_GROUP_BYTES = 256 << 20
 _DTYPE_WIDTH = {"bfloat16": 2, "float16": 2, "float32": 4}
 _PlacementDomain = tuple[int, str, str, str, str, str, str, str, str]
 _BucketCandidate = tuple[_PlacementDomain, tuple[ParameterLayoutSpec, ...], int | None]
@@ -341,7 +343,7 @@ def _plan_storage(
 
 def plan_bucket_layout(
     parameters: Sequence[ParameterLayoutSpec], groups: Sequence[GroupSpec], *,
-    rank_stages: Mapping[int, int | Sequence[int]], bucket_target_bytes: int,
+    rank_stages: Mapping[int, int | Sequence[int]], bucket_target_bytes: int = DEFAULT_BUCKET_TARGET_BYTES,
     state_memory_limits: Mapping[int, int] | None = None,
     balance_by: str = "state_bytes",
     rank_hosts: Mapping[int, int] | None = None,
@@ -351,7 +353,7 @@ def plan_bucket_layout(
     optimizer_parameter_shards: Sequence[OptimizerParameterShard] = (),
     optimizer_configs: Mapping[str, OptimizerConfig] | None = None,
     optimizer_unit_layouts: Mapping[str, OptimizerUnitLayout] | None = None,
-    optimizer_group_bytes: int = 64 << 20,
+    optimizer_group_bytes: int = DEFAULT_OPTIMIZER_GROUP_BYTES,
 ) -> BucketLayoutPlan:
     """Pack compatible whole parameters, assign whole buckets, then lay out arenas.
 

@@ -68,6 +68,17 @@ weight store after validating a drained committed state. See
 [component placement](../../../docs/cpu_offload.md).
 
 State does not depend on the engine or a checkpoint persistence subsystem.
+`optimizer_matrix_batch_bytes` reserves no persistent storage. A positive
+value permits bounded eager matrix calculations inside one ready bucket or
+among complete gradients hosted on this rank in one TP optimizer microgroup.
+Ordinary buckets use their existing candidate buffers. Managed TP tasks
+retain their individual directions and next-state tensors. Offload copies,
+authoritative commits and publication keep their original owners and
+completion boundaries. If candidate math or a result copy fails, the store
+retires the affected calculation's temporary slots after confirmed completion
+on its compute stream. An unconfirmed drain retains the leases and surfaces
+the original error. See [matrix batching](../../../docs/optimizers.md#eager-muon-matrix-batching).
+
 `state_dict()` and `load_state_dict()` require drained execution and matching
 ownership topology. Public `ParameterStore` and `ParameterSpec` imports remain
 available from both `tierweave.training` and `tierweave.training.state`.

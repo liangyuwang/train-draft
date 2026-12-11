@@ -24,6 +24,7 @@ def _worker(rank, rendezvous):
     from tierweave.training.adapters import gpt_invocations
     from tierweave.training.state.layout import ParameterLayoutSpec
     from tierweave.training.optimizers import get_optimizer
+    import tierweave.training.optimizers.eager as eager_math
     from tierweave.training.planning import plan_bucket_layout
 
     torch.set_num_threads(1)
@@ -34,8 +35,10 @@ def _worker(rank, rendezvous):
     # partition. Planning must refine it, without altering the topology input.
     topology = ResourceTopology(dict.fromkeys(range(4), 0), (MemoryDomain("shared", (0, 1, 2, 3)),))
 
-    def model():
+    def model(*, square=False):
         torch.manual_seed(207)
+        if square:
+            return torch.nn.Sequential(*(torch.nn.Linear(2, 2, bias=False) for _ in range(4)))
         return torch.nn.Sequential(torch.nn.Linear(2, 3, bias=False), torch.nn.Linear(3, 2, bias=False))
 
     def batch(member, step):
@@ -52,13 +55,15 @@ def _worker(rank, rendezvous):
         ("cpu", "device", "resident", "adamw", ((0,), (1,), (2,), (3,))),
         ("device", "cpu", "streamed", "adamw", ((0,), (1, 2, 3))),
         ("device", "device", "resident", "adamw", ((0,), (1,), (2,), (3,))),
+        ("device", "cpu", "resident", "muon", ((0, 1, 2, 3),)),
     )
     try:
         for case, (gradient_where, state_where, residency, algorithm, partitions) in enumerate(cases):
             print(f"rank={rank} case={case} setup", flush=True)
             config = OptimizerConfig(kind=algorithm, lr=0.012, weight_decay=0.03, orthogonal_dtype="float32")
             implementation = get_optimizer(config)
-            module, reference = model(), model()
+            batched_muon = len(partitions) == 1 and algorithm == "muon"
+            module, reference = model(square=batched_muon), model(square=batched_muon)
             initial = {key: value.detach().clone() for key, value in module.named_parameters()}
             declarations = tuple(ParameterLayoutSpec(
                 key, tuple(value.shape), 0, replica.name, dtype="float32", residency=residency,
@@ -70,7 +75,7 @@ def _worker(rank, rendezvous):
                              for index, ranks in enumerate(partitions))
             layout = plan_bucket_layout(
                 declarations, (replica,), rank_stages=dict.fromkeys(range(4), 0),
-                bucket_target_bytes=24, topology=topology,
+                bucket_target_bytes=32 if batched_muon else 24, topology=topology,
                 optimizer_shard_groups={replica.name: subgroups},
             )
             parallel = ParallelTopology(GroupRegistry(4, (replica, *layout.optimizer_groups)))
@@ -109,7 +114,7 @@ def _worker(rank, rendezvous):
                         else:
                             raise AssertionError("Divergent optimizer initialization was accepted")
                 store = ParameterStore.from_plan(layout, specs, initial, device="cpu", rank=rank,
-                                                  communicator=communicator)
+                    communicator=communicator, optimizer_matrix_batch_bytes=4096 if batched_muon else 0)
                 print(f"rank={rank} case={case} allocated", flush=True)
                 for key, entry in store.entries.items():
                     bucket = layout.bucket_for_parameter(key)
@@ -140,8 +145,16 @@ def _worker(rank, rendezvous):
                             implementation.apply_master_(value, direction, config)
                         value, target = batch(rank, step)
                         print(f"rank={rank} case={case} step={step} training", flush=True)
-                        result = engine.train_step([Microbatch(value, target)], loss, loss_scale=0.25,
-                                                   control_group=dist.group.WORLD)
+                        with ExitStack() as observed:
+                            if batched_muon:
+                                math = observed.enter_context(patch.object(
+                                    eager_math, "_write_batch", wraps=eager_math._write_batch))
+                            result = engine.train_step([Microbatch(value, target)], loss, loss_scale=0.25,
+                                                       control_group=dist.group.WORLD)
+                            if batched_muon:
+                                owned = [b for b in layout.buckets if rank in b.owner_ranks]
+                                batches = [len(args[0]) for args, _ in math.call_args_list]
+                                assert batches == [2] * len(owned), (rank, batches)
                         assert engine.coalescing_policy["selected"] == "off"
                         assert engine.coalescing_policy["batches"] == 0
                         print(f"rank={rank} case={case} step={step} trained", flush=True)
@@ -172,7 +185,7 @@ def _worker(rank, rendezvous):
                                                        rtol=3e-5, atol=3e-6)
                         store.load_state_dict(checkpoint)
                         print(f"rank={rank} case={case} step={step} restored", flush=True)
-                        if step == 0:
+                        if step == 0 and len(partitions) > 1:
                             corrupted = deepcopy(checkpoint)
                             bucket = layout.bucket_for_parameter("0.weight")
                             if rank == bucket.owner_ranks[-1]:

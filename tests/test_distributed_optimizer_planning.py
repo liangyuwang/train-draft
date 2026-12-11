@@ -78,6 +78,18 @@ class DistributedOptimizerPlanningTests(unittest.TestCase):
         self.assertEqual(len(result.optimizer_plan.microgroups), 2)
         self.assertTrue(all(len(group.tasks) == 1 and group.numel == 32 for group in result.optimizer_plan.microgroups))
 
+    def test_default_transport_target_counts_256_mib_of_full_fp32_gradients(self):
+        parameters, groups, bindings = fixture(units=("a", "b", "c"))
+        for i, binding in enumerate(bindings):
+            # Each full gradient is 128 MiB across its two TP shards.
+            shard = ParameterShard("weight", (8192, 4096), 0, ((4096 * binding.rank, 4096 * (binding.rank + 1)),))
+            parameters[i] = replace(parameters[i], shape=shard.local_shape)
+            bindings[i] = replace(binding, shard=shard)
+        default = plan(parameters, groups, bindings).optimizer_plan
+        small = plan(parameters, groups, bindings, optimizer_group_bytes=64 << 20).optimizer_plan
+        self.assertEqual([group.numel * 4 for group in default.microgroups], [256 << 20, 128 << 20])
+        self.assertEqual([group.numel * 4 for group in small.microgroups], [128 << 20] * 3)
+
     def test_task_routing_cannot_silently_swap_original_coordinates(self):
         parameters, groups, bindings = fixture()
         result = plan(parameters, groups, bindings)

@@ -3,6 +3,7 @@
 Direct store fixtures cover DP/HSDP owners, skipped and rejected updates, and
 assembly when matrix units cross TP shards, against independent dense updates.
 """
+from collections import Counter
 from contextlib import ExitStack
 from datetime import timedelta
 import importlib.util
@@ -29,8 +30,8 @@ def _store_worker(rank, world_size, rendezvous, mode, compile_optimizer):
     from tierweave.training import EngineConfig, Microbatch, OptimizerConfig, ParameterSpec, ParameterStore, TrainingEngine
     from tierweave.training.adapters.contracts import Invocation
     from tierweave.training.adapters.functional import FunctionalBlock
-    from tierweave.training.compilation.optimizer_tasks import collective_schedule
-    from tierweave.training.optimizers import OptimizerUnitLayout, get_optimizer
+    from tierweave.training.compilation.optimizer_tasks import collective_schedule, collective_token
+    from tierweave.training.optimizers import OptimizerUnitLayout, eager, get_optimizer
     from tierweave.training.optimizers.distributed import OptimizerParameterShard
     from tierweave.training.planning import plan_bucket_layout
     from tierweave.training.policy.step_behavior import StepBehavior
@@ -55,14 +56,21 @@ def _store_worker(rank, world_size, rendezvous, mode, compile_optimizer):
         # The fallback units cross every TP boundary: each rank stores only
         # four rows/columns of each declared eight-row/eight-column unit.
         head_dim = 8 if fallback else 2
-        shapes, axes = {"qkv": (24, 8), "out": (8, 8)}, {"qkv": 0, "out": 1}
+        # Two equal-shaped parameters per host, including when whole matrices
+        # are assembled by all-to-all and assigned across both TP ranks.
+        copies = 4 if fallback else 2
+        window = 2 if fallback else 1
+        shapes = {f"{kind}{index}": shape for kind, shape in (("qkv", (24, 8)), ("out", (8, 8)))
+                  for index in range(copies)}
+        axes = {name: 0 if name.startswith("qkv") else 1 for name in shapes}
         replicas = tuple(GroupSpec(f"dp/{member}", "replica", tuple(range(member, world_size, tp_degree)))
                          for member in range(tp_degree))
         tp_groups = tuple(GroupSpec(f"tp/{member}", "tp", tuple(range(tp_degree * member, tp_degree * (member + 1))))
                           for member in range(dp_size))
         # Different parameter owners deliberately cross the two model TP groups.
-        owners = ({("qkv", 0): 2, ("qkv", 1): 1, ("out", 0): 0, ("out", 1): 3} if world_size == 4 else
-                  {(name, member): member for name in shapes for member in range(tp_degree)})
+        dp_owners = {0: (2, 1), 1: (0, 3)} if world_size == 4 else {0: range(tp_degree), 1: range(tp_degree)}
+        owners = {(name, member): dp_owners[axes[name]][member]
+                  for name in shapes for member in range(tp_degree)}
         partitions = ({replica.name: tuple(GroupSpec(f"zero/{member}/{owner}", "optimizer_shard", (owner,))
                       for owner in replica.ranks) for member, replica in enumerate(replicas)} if hsdp else None)
         config = OptimizerConfig(kind="muon", lr=.015, weight_decay=.04, momentum=.8,
@@ -72,7 +80,7 @@ def _store_worker(rank, world_size, rendezvous, mode, compile_optimizer):
         def shard_for(name, member):
             width = 8 // tp_degree
             ranges = (tuple((base + member * width, base + (member + 1) * width) for base in (0, 8, 16))
-                      if name == "qkv" else ((member * width, (member + 1) * width),))
+                      if axes[name] == 0 else ((member * width, (member + 1) * width),))
             return ParameterShard(name, shapes[name], axes[name], ranges)
 
         def initial_value(name):
@@ -80,7 +88,7 @@ def _store_worker(rank, world_size, rendezvous, mode, compile_optimizer):
 
         def gradient(name, member, step):
             indices = torch.arange(math.prod(shapes[name]), dtype=torch.float32).reshape(shapes[name])
-            return torch.sin(indices * .17 + member * .31 + step * .13) * .2
+            return torch.sin(indices * .17 + member * .31 + step * .13 + int(name[-1]) * .47) * .2
 
         declarations, bindings = [], []
         for name in shapes:
@@ -97,15 +105,16 @@ def _store_worker(rank, world_size, rendezvous, mode, compile_optimizer):
                 (MemoryDomain("shared", tuple(range(world_size))),)),
             optimizer_parameter_shards=bindings, optimizer_configs=dict.fromkeys(shapes, config),
             optimizer_unit_layouts={name: OptimizerUnitLayout(axes[name], head_dim) for name in shapes},
+            optimizer_group_bytes=4 * 24 * 8 * 4,  # Four full QKV tensors in the first assembled group.
             optimizer_shard_groups=partitions)
         plan = layout.optimizer_plan
-        assert len(plan.tasks) == (2 if fallback else 2 * tp_degree * (2 if hsdp else 1))
+        assert len(plan.tasks) == len(shapes) * (1 if fallback else tp_degree * (2 if hsdp else 1))
         if fallback:
             assert all(not task.local and len(task.shards) == tp_degree for task in plan.tasks)
-            assert collective_schedule(plan, 1)
+            assert len(plan.microgroups) == 2
         else:
             assert all(task.local and task.host_rank == task.shards[0].owner_rank for task in plan.tasks)
-            assert collective_schedule(plan, 1) == ()
+            assert collective_schedule(plan, window) == ()
         if not hsdp and not fallback:
             assert all(task.host_rank == owners[task.unit_key, int(task.shards[0].key.rsplit("/", 1)[1])]
                        for task in plan.tasks)
@@ -139,7 +148,8 @@ def _store_worker(rank, world_size, rendezvous, mode, compile_optimizer):
         block = FunctionalBlock(module, names, activation_policy="recompute")
         def create(options):
             return ParameterStore.from_plan(layout, specs, initial, device="cpu", rank=rank,
-                communicator=communicator, max_pinned_bytes=1 << 20, optimizer_compile_options=options)
+                communicator=communicator, max_pinned_bytes=1 << 20, optimizer_compile_options=options,
+                optimizer_matrix_batch_bytes=1 << 16)
 
         exported = artifact_spies.enter_context(patch.object(native_compilation, "compile_artifact",
             wraps=native_compilation.compile_artifact))
@@ -171,7 +181,7 @@ def _store_worker(rank, world_size, rendezvous, mode, compile_optimizer):
         def engine_for(backend):
             result = TrainingEngine(store, (Invocation("objective", block, activation_bytes=1024),), Executor(backend),
                 communicator=communicator, parameter_groups={key: replicas[tp_rank].name for key in initial},
-                config=EngineConfig(check_finite=True, max_grad_norm=.35, prefetch_depth=1, optimizer_window=1))
+                config=EngineConfig(check_finite=True, max_grad_norm=.35, prefetch_depth=1, optimizer_window=window))
             result.register_phase("no_update", behavior=StepBehavior(update_parameters=False))
             return result
 
@@ -211,8 +221,8 @@ def _store_worker(rank, world_size, rendezvous, mode, compile_optimizer):
                     batch = Microbatch(coefficients, torch.zeros(()))
                     if protocol and step == 1:
                         frozen = persistent_snapshot()
-                        with patch.object(store, "compute_task",
-                                          side_effect=AssertionError("No-update phase executed head math")):
+                        with patch.object(store, "compute_task", side_effect=AssertionError("No-update math")), \
+                             patch.object(store, "compute_task_group", side_effect=AssertionError("No-update math")):
                             engine.train_step([batch], lambda output, target: output - target,
                                 loss_scale=1 / dp_size, control_group=dist.group.WORLD, phase="no_update")
                         version += 1
@@ -248,8 +258,22 @@ def _store_worker(rank, world_size, rendezvous, mode, compile_optimizer):
                             direction, states[name][index] = algorithm.update_direction(
                                 grad * coefficient, states[name][index], config, step + 1)
                             algorithm.apply_master_(unit, direction, config)
-                    result = engine.train_step([batch], lambda output, target: output - target,
-                                              loss_scale=1 / dp_size, control_group=dist.group.WORLD)
+                    with patch.object(eager, "_write_batch", wraps=eager._write_batch) as batches:
+                        result = engine.train_step([batch], lambda output, target: output - target,
+                                                  loss_scale=1 / dp_size, control_group=dist.group.WORLD)
+                    actual_batches = sorted((len(items), tuple(items[0][0][0].shape))
+                                            for (items, _, _), _ in batches.call_args_list)
+                    if hsdp:
+                        assert actual_batches == [], actual_batches
+                    else:
+                        # Both QKV and output head axes are present. Each input
+                        # to a stack must already contain every local or gathered head.
+                        expected_batches = []
+                        for group in plan.microgroups:
+                            hosted = Counter(task.math_shape for task in group.tasks if task.host_rank == rank)
+                            expected_batches.extend((count, shape) for shape, count in hosted.items() if count > 1)
+                        assert expected_batches and actual_batches == sorted(expected_batches), (
+                            rank, actual_batches, expected_batches)
                     version += 1
                     actual_loss = torch.tensor(result.local_loss)
                     dist.all_reduce(actual_loss)
@@ -294,7 +318,9 @@ def _store_worker(rank, world_size, rendezvous, mode, compile_optimizer):
                     else:
                         assert exported.call_count == loaded.call_count == 0
                 if fallback:
-                    assert assembly.call_count == 2 * len(collective_schedule(plan, 1))
+                    expected_order = [collective_token(group, phase) for group, phase in collective_schedule(plan, window)]
+                    actual_order = [call.args[0].task_id.split("/", 1)[1] for call in assembly.call_args_list]
+                    assert actual_order == expected_order * 2, actual_order
                 if hsdp:
                     task = plan.tasks[-1]
                     previous = None

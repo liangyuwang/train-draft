@@ -10,6 +10,8 @@ import json
 import math
 from pathlib import Path
 
+from tierweave.training.planning import DEFAULT_BUCKET_TARGET_BYTES, DEFAULT_OPTIMIZER_GROUP_BYTES
+
 
 @dataclass(frozen=True)
 class TrainConfig:
@@ -42,6 +44,9 @@ class TrainConfig:
     checkpoint_mode: str = "async"
     checkpoint_staging_mib: int = 0
     max_pinned_mib: int = 1024
+    bucket_target_bytes: int = DEFAULT_BUCKET_TARGET_BYTES
+    optimizer_group_bytes: int = DEFAULT_OPTIMIZER_GROUP_BYTES
+    optimizer_matrix_batch_bytes: int = 0
 
     def __post_init__(self):
         for name in ("compile_blocks", "compile_optimizer"):
@@ -51,8 +56,10 @@ class TrainConfig:
             value = getattr(self, name)
             if not isinstance(value, str) or not value or value.strip() != value:
                 raise ValueError(f"{name} must be a nonempty backend name")
-        positive = ("steps", "batch_size", "microbatches", "decay_steps", "eval_batches", "max_pinned_mib")
-        nonnegative = ("warmup_steps", "seed", "eval_interval", "save_interval", "checkpoint_staging_mib")
+        positive = ("steps", "batch_size", "microbatches", "decay_steps", "eval_batches", "max_pinned_mib",
+                    "bucket_target_bytes", "optimizer_group_bytes")
+        nonnegative = ("warmup_steps", "seed", "eval_interval", "save_interval", "checkpoint_staging_mib",
+                       "optimizer_matrix_batch_bytes")
         for name in (*positive, *nonnegative):
             value = getattr(self, name)
             if type(value) is not int or value < (1 if name in positive else 0):
@@ -96,10 +103,12 @@ def learning_rate(config: TrainConfig, step: int) -> float:
 
 
 def resume_contract(model, training: TrainConfig, dataset, world_size: int, device: str) -> dict:
-    # Persistence controls, logging cadence and the stopping step may change on resume.
+    # Storage budgets, persistence controls and the stopping step may change on resume.
+    # The store checkpoint descriptor checks the realized buckets and TP task plan.
     settings = asdict(training)
     for name in ("steps", "eval_interval", "eval_batches", "save_interval", "max_pinned_mib",
-                 "checkpoint_mode", "checkpoint_staging_mib"):
+                 "checkpoint_mode", "checkpoint_staging_mib", "optimizer_matrix_batch_bytes",
+                 "bucket_target_bytes", "optimizer_group_bytes"):
         settings.pop(name)
     return json.loads(json.dumps({"model": asdict(model), "training": settings,
         "dataset": dataset.signature, "world_size": world_size, "device_type": device.split(":")[0]}))

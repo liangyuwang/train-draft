@@ -26,6 +26,13 @@ def plan(parameters, *, target=32, groups=None, stages=None, limits=None, balanc
 
 
 class BucketOwnershipTests(unittest.TestCase):
+    def test_default_bucket_holds_256_mib_of_gradient_storage(self):
+        # Two 128 MiB FP32 gradients fit exactly. The BF16 compute weights
+        # and the optimizer state do not contribute to the target.
+        items = [parameter("a", shape=(1 << 25,)), parameter("b", shape=(1 << 25,)), parameter("c", shape=(1,))]
+        layout = plan_bucket_layout(items, (GroupSpec("replicas", "custom", (0,)),), rank_stages={0: 0})
+        self.assertEqual([bucket.keys for bucket in layout.buckets], [("a", "b"), ("c",)])
+
     def test_whole_buckets_are_owner_units_and_multiple_buckets_share_a_shard(self):
         result = plan([parameter(f"p{index}", ready_order=index) for index in range(6)])
         self.assertEqual([bucket.keys for bucket in result.buckets], [("p0", "p1"), ("p2", "p3"), ("p4", "p5")])

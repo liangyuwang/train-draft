@@ -3,6 +3,7 @@ from copy import deepcopy
 from dataclasses import replace
 import importlib.util
 import unittest
+from unittest.mock import Mock, patch
 
 from tierweave.core import GroupSpec, ParameterShard, TaskContext
 from tierweave.runtime import Residency
@@ -138,6 +139,103 @@ class OptimizerTaskStateTests(unittest.TestCase):
         self.assertEqual(before["optimizer_tasks"][task.id]["optimizer_step"], 0)
         torch.testing.assert_close(before["optimizer_tasks"][task.id]["states"]["momentum"],
                                    after["optimizer_tasks"][task.id]["states"]["momentum"])
+
+    def test_overridden_compute_task_owns_its_lock_and_observes_previous_candidates(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import torch
+        from tests.optimizer_task_fixtures import fixture, plan
+
+        params, groups, bindings = fixture(units=("a", "b", "c", "d"))
+        layout = plan(params, groups, bindings)
+        group, = layout.optimizer_plan.microgroups
+        specs = {item.key: ParameterSpec(item.key, dtype=item.dtype, optimizer=OptimizerConfig()) for item in params}
+        store = ParameterStore.from_plan(layout, specs, {item.key: torch.zeros(item.shape) for item in params},
+                                         rank=0, device="cpu", optimizer_matrix_batch_bytes=1 << 20)
+        self.addCleanup(store.close)
+        gradients = {task.id: torch.ones(task.shape) for task in group.tasks if task.host_rank == store.rank}
+        self.assertEqual(len(gradients), 2)
+        original, seen = store.compute_task, []
+
+        def inspect_store():
+            with store.lock:
+                return tuple(store._optimizer_task_candidates)
+
+        def custom(key, *args):
+            self.assertEqual(worker.submit(inspect_store).result(timeout=3), tuple(seen))
+            seen.append(key)
+            return original(key, *args)
+
+        with ThreadPoolExecutor(1) as worker, patch.object(store, "compute_task", custom):
+            candidates = store.compute_task_group(group.id, gradients, 1., 0, TaskContext("test", {}, None))
+        self.assertEqual(tuple(seen), tuple(gradients))
+        for candidate in candidates.values():
+            store.discard_task(candidate)
+
+    def test_failed_managed_matrix_chunk_preserves_other_microgroup_and_state(self):
+        import torch
+        from tests.optimizer_task_fixtures import fixture, plan
+        from tierweave.training.optimizers import eager
+
+        config = OptimizerConfig(orthogonal_dtype="float32")
+        units = tuple(f"weight{i}" for i in range(9))
+        params, groups, bindings = fixture(units=units)
+        matrix_numel = 8 * 4
+        layout = plan(params, groups, bindings, optimizer_configs=dict.fromkeys(units, config),
+                      optimizer_group_bytes=8 * matrix_numel * 4)
+        first, second = layout.optimizer_plan.microgroups
+        other, = second.tasks
+        specs = {item.key: ParameterSpec(item.key, dtype=item.dtype, optimizer=config) for item in params}
+        values = {item.key: torch.zeros(item.shape) for item in params}
+        # Four hosted tasks are admitted as two chunks. The second fails after
+        # the first chunk has already produced private directions and momentum.
+        store = ParameterStore.from_plan(layout, specs, values, rank=other.host_rank, device="cpu",
+                                         optimizer_matrix_batch_bytes=2 * matrix_numel * 64)
+        self.addCleanup(store.close)
+        ctx = TaskContext("test", {}, None)
+        gradients = {task.id: torch.ones(task.shape) for task in first.tasks if task.host_rank == store.rank}
+        self.assertEqual(len(gradients), 4)
+        hold = store.compute_task(other.id, torch.ones(other.shape), 1., 0, ctx)
+        original = eager._write_batch
+
+        def write(items, mode, coefficient):
+            if chunks.call_count == 2:
+                raise MemoryError("second chunk failed")
+            return original(items, mode, coefficient)
+
+        for confirmed in (True, False):
+            with self.subTest(confirmed=confirmed):
+                complete = Mock(side_effect=None if confirmed else RuntimeError("stream not drained"))
+                operations = replace(store.device_operations, complete_external_event=complete)
+                with patch.object(store.weights, "device_operations", operations), \
+                     patch.object(eager, "_write_batch", side_effect=write) as chunks:
+                    with self.assertRaisesRegex(MemoryError, "second chunk failed") as failure:
+                        store.compute_task_group(first.id, gradients, 1., 0, ctx)
+                self.assertEqual(chunks.call_count, 2)
+                complete.assert_called_once()
+                if not confirmed:
+                    self.assertIn("stream not drained", str(failure.exception.__cause__))
+                    self.assertTrue(any(resource is gradients for resource in complete.call_args.kwargs["resources"]))
+                self.assertEqual(set(store._optimizer_task_candidates), {other.id})
+                self.assertIs(store._optimizer_task_candidates[other.id], hold)
+                for state in store.optimizer_unit_states.values():
+                    self.assertEqual((state.version, state.optimizer_step), (0, 0))
+                    self.assertEqual(state.states["momentum"].count_nonzero().item(), 0)
+                self.assertEqual(store.pool.active_leases, 0)
+        # The scalar path registers each candidate immediately. A failure on
+        # the last gradient must retire those earlier candidates from this call.
+        invalid = dict(gradients)
+        invalid[next(reversed(invalid))] = torch.ones(1)
+        with patch.object(store, "_optimizer_matrix_batch_bytes", 0):
+            with self.assertRaisesRegex(ValueError, "complete gradient"):
+                store.compute_task_group(first.id, invalid, 1., 0, ctx)
+        self.assertEqual(set(store._optimizer_task_candidates), {other.id})
+        self.assertIs(store._optimizer_task_candidates[other.id], hold)
+        store.discard_task(hold)
+        candidates = store.compute_task_group(first.id, gradients, 1., 0, ctx)
+        self.assertEqual(candidates.keys(), gradients.keys())
+        for candidate in candidates.values():
+            store.discard_task(candidate)
+        store.state_dict()
 
     def test_factored_state_roundtrip_and_validation_before_writes(self):
         import torch

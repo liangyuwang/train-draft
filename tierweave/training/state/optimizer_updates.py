@@ -15,6 +15,7 @@ from ...core import TaskContext
 from ...runtime.memory import HostBatch
 from ..optimizers import get_optimizer
 from ..optimizers.base import Optimizer
+from ..optimizers.eager import eager_optimizer_math
 from ..optimizers.runtime import resolve_optimizer_config
 
 from .records import (
@@ -40,16 +41,11 @@ class _OptimizerUpdates:
                    if boundary in self._replicated_optimizer_boundaries
                    else self._optimizer_compile_options)
         if options is None:
-            def eager_results():
-                # Keep eager temporary outputs scoped to one parameter, as before.
-                for value, state, config, step in requests:
-                    algorithm = get_optimizer(config)
-                    if mode == "finish":
-                        yield algorithm.finish(value, config, step), {}
-                    else:
-                        calculate = algorithm.prepare if mode == "prepare" else algorithm.update_direction
-                        yield calculate(algorithm.scale_gradient(value, coefficient), state, config, step)
-            return eager_results()
+            # Replicated owners retain their common calculation regardless of
+            # the local scratch budget or other buckets ready on this rank.
+            budget = (0 if boundary in self._replicated_optimizer_boundaries
+                      else self._optimizer_matrix_batch_bytes)
+            return eager_optimizer_math(requests, mode, coefficient, destinations, budget)
 
         from ..optimizers.compiled import CompiledOptimizerMath, optimizer_math_signature
 
@@ -71,6 +67,43 @@ class _OptimizerUpdates:
             cache[key] = prepared
         values, states, configs, steps = zip(*requests)
         return prepared[1](values, states, configs, steps, coefficient=coefficient, destinations=destinations)
+
+    def _write_optimizer_candidates(self, bucket_id: str, requests: Any, targets: Any,
+                                    packet: DeviceOptimizerState | ComponentOptimizerUpdate | CpuOptimizerUpdate,
+                                    scratch: tuple[HostBatch | None, ...], *,
+                                    mode: str = "update", coefficient: Any = 1.0) -> None:
+        """Write tentative outputs and retire this calculation's leases if it fails."""
+        try:
+            results = self._optimizer_math(("bucket", bucket_id), tuple(requests), mode=mode,
+                                           coefficient=coefficient, destinations=tuple(targets))
+            for (target, state_targets), (direction, new_states) in zip(targets, results):
+                if target is not direction:
+                    target.copy_(direction)
+                for name, value in new_states.items():
+                    if state_targets[name] is not value:
+                        state_targets[name].copy_(value)
+        except BaseException as error:
+            try:
+                complete = self.device_operations.complete_external_event
+                if complete is not None:
+                    # The calculation lane already waited for input DMA. Never
+                    # recycle a packet if completion of this stream is unknown.
+                    complete(resources=(self, packet, *scratch, requests, targets))
+                for batch in scratch:
+                    if (batch is not None and batch.pool is not None
+                            and (batch.pool is self.pool or batch.pool is self.weights.device_pool)):
+                        batch.release()
+                if isinstance(packet, DeviceOptimizerState):
+                    if packet.buffers is not None and packet.buffers.released:
+                        packet.states = {}
+                else:
+                    packet.consumed = True
+                    if isinstance(packet, ComponentOptimizerUpdate):
+                        packet.inputs = {}
+                        packet.outputs = {}
+            except BaseException as cleanup_error:
+                raise error from cleanup_error
+            raise
 
     def _optimizer_bucket_recipe(self, bucket: Any) -> Any:
         """Compile transfer geometry, never values, for one stable state schema.
@@ -200,8 +233,8 @@ class _OptimizerUpdates:
         return update
 
     def compute_cpu_transform(self, update: CpuOptimizerUpdate, ctx: TaskContext) -> CpuOptimizerUpdate:
-        import torch
-
+        if update.consumed:
+            raise RuntimeError("CPU optimizer candidate was already consumed")
         if update.device_input is not None:
             recipe = self._optimizer_bucket_recipe(self.buckets[update.key])
             keys = tuple(update.device_input.tensors)
@@ -213,10 +246,8 @@ class _OptimizerUpdates:
             requests = tuple((value, {}, resolve_optimizer_config(self.entries[key].spec.optimizer, ctx), update.step)
                              for key, value in update.device_input.tensors.items())
             targets = tuple((update.device_output.tensors[key], {}) for key in keys)
-            results = self._optimizer_math(("bucket", update.key), requests, mode="finish", destinations=targets)
-            for (target, _), (direction, _) in zip(targets, results):
-                if target is not direction:
-                    target.copy_(direction)
+            self._write_optimizer_candidates(update.key, requests, targets, update,
+                (update.host_input, update.device_input, update.device_output), mode="finish")
         ctx.retain(update)
         return update
 
@@ -337,14 +368,8 @@ class _OptimizerUpdates:
                 requests.append((gradient, states, config, update.step))
                 targets.append((update.outputs[f"direction:{key}"],
                                 {name: update.outputs[f"state:{key}:{name}"] for name in entry.optimizer_state}))
-            results = self._optimizer_math(("bucket", update.key), tuple(requests),
-                                           coefficient=update.coefficient, destinations=tuple(targets))
-            for (target, state_targets), (direction, new_states) in zip(targets, results):
-                if target is not direction:
-                    target.copy_(direction)
-                for name, value in new_states.items():
-                    if state_targets[name] is not value:
-                        state_targets[name].copy_(value)
+            self._write_optimizer_candidates(update.key, requests, targets, update,
+                (update.host_input, update.device_input, update.device_output), coefficient=update.coefficient)
         update.computed = True
         ctx.retain(update)
         return update
@@ -549,13 +574,30 @@ class _OptimizerUpdates:
             # Only schema holes require initialization; complete fields are overwritten.
             host = self.pool.allocate(recipe.incoming,
                                       group="optimizer_in" if self.weights.slots_configured else None)
-            for name, tensor in host.tensors.items():
-                if name not in recipe.complete:
-                    tensor.zero_()
-            for region, targets, _ in self._optimizer_packet_views(host, recipe):
-                for name, target in targets.items():
-                    target.copy_(self.entries[region.key].optimizer_state[name])
-            return OptimizerStaging(bucket_id, next(iter(versions)), next(iter(steps)) + 1, host)
+            try:
+                for name, tensor in host.tensors.items():
+                    if name not in recipe.complete:
+                        tensor.zero_()
+                for region, targets, _ in self._optimizer_packet_views(host, recipe):
+                    for name, target in targets.items():
+                        target.copy_(self.entries[region.key].optimizer_state[name])
+                return OptimizerStaging(bucket_id, next(iter(versions)), next(iter(steps)) + 1, host)
+            except BaseException:
+                host.release()
+                raise
+
+    def stage_optimizer_buckets(self, bucket_ids: tuple[str, ...]) -> tuple[OptimizerStaging, ...]:
+        """Stage ready CPU packets together, retaining a separate lease for each DMA."""
+        packets = []
+        try:
+            for key in bucket_ids:
+                packets.append(self.stage_optimizer_bucket(key))
+            return tuple(packets)
+        except BaseException:
+            # No DMA can start until the complete staging action succeeds.
+            for packet in packets:
+                packet.release()
+            raise
 
     def load_optimizer_bucket(self, staging: OptimizerStaging, ctx: TaskContext) -> DeviceOptimizerState:
         if staging.host.released:
@@ -614,14 +656,8 @@ class _OptimizerUpdates:
             targets.append((tensors["direction"].narrow(0, region.offset_elements, region.numel).view(region.shape),
                             {name: states[name].narrow(0, region.offset_elements, region.numel).view(region.shape)
                              for name in entry.optimizer_state}))
-        results = self._optimizer_math(("bucket", bucket_id), tuple(requests),
-                                       coefficient=coefficient, destinations=tuple(targets))
-        for (target, state_targets), (direction, new_states) in zip(targets, results):
-            if target is not direction:
-                target.copy_(direction)
-            for name, value in new_states.items():
-                if state_targets[name] is not value:
-                    state_targets[name].copy_(value)
+        self._write_optimizer_candidates(bucket_id, requests, targets, loaded,
+                                         (loaded.buffers, buffers), coefficient=coefficient)
         result = DeviceUpdate(bucket_id, loaded.version, loaded.step, tensors["direction"], states, buffers)
         ctx.retain(loaded, result)
         return result

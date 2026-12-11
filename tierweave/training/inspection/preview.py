@@ -310,6 +310,8 @@ class _ParameterMetadata:
 
 @dataclass(frozen=True)
 class _StoreMetadata:
+    supports_optimizer_task_merging = True
+
     rank: int
     device: _DeviceMetadata
     pool: _PoolMetadata
@@ -321,6 +323,10 @@ class _StoreMetadata:
     def acquire_weights(self, keys: Sequence[str], version: int) -> Any:
         """Expose the same direct-reader capability as the runtime parameter store."""
         raise RuntimeError("Training previews must never acquire weights")
+
+    def stage_optimizer_buckets(self, bucket_ids: tuple[str, ...]) -> Any:
+        """Expose the store's independently releasable staging packets to the planner."""
+        raise RuntimeError("Training previews must never stage optimizer state")
 
 
 @dataclass(frozen=True)

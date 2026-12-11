@@ -49,6 +49,24 @@ units. MLP matrices retain whole-matrix Muon. `--muon-unit whole` selects whole
 attention matrices too. Head units preserve their mathematical boundaries when
 batched; they are a different update policy from whole-matrix Muon.
 
+The gradient bucket target defaults to 256 MiB. Use `--bucket-target-bytes`
+to override it. For example, `--bucket-target-bytes 4194304` reproduces the
+previous 4 MiB target when resuming an older layout. Larger realized buckets
+can require larger pinned staging slots. See the [bucket layout guide](../../../docs/bucket_layout.md).
+
+The TP optimizer microgroup also targets 256 MiB of FP32 gradients.
+`--optimizer-group-bytes 67108864` selects the previous 64 MiB target.
+Larger microgroups can reduce all-to-all calls and increase live buffer sizes.
+For checkpoint resume, reproduce the saved layout if either target changes
+the bucket boundaries, optimizer task hosts or transport groups.
+
+For eager Muon, `--optimizer-matrix-batch-bytes 16777216` gives each eligible
+calculation a 16 MiB tensor workspace budget for batching same-shape matrices
+on its compute device, including complete matrices hosted together in one TP
+optimizer microgroup. The default is zero. A resumed run can select a new
+budget. Keep the budget fixed when comparing numerical reproducibility.
+See the [batching rules](../../../docs/optimizers.md#eager-muon-matrix-batching).
+
 Both Muon and its accompanying AdamW parameters use the selected LR schedule;
 warmup and cosine decay are the default. `--lr-schedule constant` is also available.
 The schedule supplies the `optimizer.lr` step control through
@@ -175,10 +193,12 @@ corpus, select both the model and its training settings:
 python -m examples.nanogpt.training.train \
   --model-config examples/nanogpt/configs/gpt2.json \
   --config examples/nanogpt/training/configs/gpt2.json \
-  --data-dir /path/to/tokens --vocab-size 50257 \
+  --data-dir /path/to/tokens --vocab-size 50257 --max-pinned-mib 3072 \
   --device cuda --out-dir runs/nanogpt-gpt2
 ```
 
+With the 256 MiB bucket target, this single-rank BF16 AdamW layout requires
+about 3025 MiB of host staging slots, covered by the 3072 MiB budget above.
 The GPT-2 model configuration otherwise uses a
 padded vocabulary size of 50304. Every ID must be below the selected vocabulary
 size; an explicit size must agree with `meta.json` if it declares one. Tokenization

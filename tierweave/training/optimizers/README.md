@@ -12,6 +12,7 @@ Start at [base.py](base.py) when implementing an optimizer.
 | [config.py](config.py) | Validated algorithm configuration |
 | [runtime.py](runtime.py) | Static hyperparameter bindings, per-step resolution and admission against prepared math contracts |
 | [compiled.py](compiled.py) | Optional grouped phase calculation with dynamic scalar inputs; no state or scheduling ownership |
+| [eager.py](eager.py) | Eager optimizer calculations and byte-bounded independent matrix batches |
 | [registry.py](registry.py) | Algorithm registration and lookup |
 | [catalog.py](catalog.py) | Built-in algorithm declarations |
 | [adamw.py](adamw.py), [muon.py](muon.py) | Algorithm-specific phase math |
@@ -47,6 +48,12 @@ Plan/schema construction must not read the ambient step context. See
 The store owns optimizer tensors and commit versions. Update task scheduling
 lives in [compilation/updates.py](../compilation/updates.py). Keep mathematical
 state transformations here without importing the engine, inspection or store.
+
+Muon admits cross-parameter eager batching for its FP32 orthogonalization
+recipe. All operands and private candidate buffers share the same physical
+compute device. The calculation uses the live resolved settings and clips
+each gradient before the per-matrix phases. See the
+[eager matrix-batching contract](../../../docs/optimizers.md#eager-muon-matrix-batching).
 
 An optimizer may opt into prepared plan reuse with `plan_cache_key(config)`.
 Its hashable key must include every configuration field affecting phase/state

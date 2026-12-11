@@ -12,6 +12,7 @@ from types import MappingProxyType
 from typing import Any
 
 from ..optimizers import get_optimizer
+from ..optimizers.eager import can_stage_task_batch, eager_optimizer_math
 from ..optimizers.runtime import resolve_optimizer_config
 
 
@@ -74,6 +75,9 @@ class _OptimizerTasks:
         self.optimizer_tasks = MappingProxyType({} if plan is None else dict(plan.task_by_id))
         self.optimizer_task_keys = frozenset(
             shard.key for task in self.optimizer_tasks.values() for shard in task.shards)
+        self._hosted_microgroups = {} if plan is None else {
+            group.id: tuple(task.id for task in group.tasks if task.host_rank == self.rank)
+            for group in plan.microgroups}
         self.optimizer_unit_states = {}
         self._optimizer_task_candidates = {}
         self._optimizer_task_storage = {}
@@ -148,6 +152,48 @@ class _OptimizerTasks:
         if any(state.version != version for state in getattr(self, "optimizer_unit_states", {}).values()):
             raise RuntimeError("Optimizer task states have an unpublished training version")
 
+    @staticmethod
+    def _check_task_coefficient(coefficient: float) -> None:
+        if (isinstance(coefficient, bool) or not isinstance(coefficient, (int, float))
+                or not math.isfinite(coefficient) or coefficient < 0):
+            raise ValueError("Gradient coefficient must be finite and nonnegative")
+
+    def _task_request(self, task_id: str, full_gradient: Any, version: int, ctx: Any) -> tuple:
+        import torch
+
+        state = self.optimizer_unit_states.get(task_id)
+        if state is None:
+            raise RuntimeError("Only the declared optimizer task host may compute its update")
+        self._validate_task_state_storage(task_id)
+        task = state.task
+        if any(self.entries[shard.key].spec.optimizer != task.optimizer
+               for shard in task.shards if shard.key in self.entries):
+            raise ValueError("Optimizer task configuration changed; rebuild the plan and store")
+        if state.version != version or task_id in self._optimizer_task_candidates:
+            raise RuntimeError("Optimizer task has a stale version or an outstanding candidate")
+        if (not isinstance(full_gradient, torch.Tensor) or full_gradient.layout != torch.strided
+                or tuple(full_gradient.shape) != task.shape or full_gradient.device != self.device
+                or not full_gradient.is_floating_point()):
+            raise ValueError("Optimizer task requires its complete gradient on the compute device")
+        config = resolve_optimizer_config(task.optimizer, ctx)
+        algorithm = get_optimizer(config)
+        if task.unit_layout is not None and not algorithm.supports_independent_matrix_batches:
+            raise ValueError("Optimizer no longer declares independent matrix-batch semantics")
+        if algorithm.plan(task.math_shape, config).signature != task.math_plan.signature:
+            raise ValueError("Optimizer task math plan changed")
+        inputs = {name: value.to(device=self.device, non_blocking=True) for name, value in state.states.items()}
+        return _task_math_gradient(full_gradient, task), inputs, config, state.optimizer_step + 1
+
+    def _task_candidate(self, task_id: str, full_gradient: Any, version: int, request: tuple,
+                        result: tuple) -> OptimizerTaskCandidate:
+        _, inputs, _, step = request
+        direction, new_states = result
+        direction = _task_raw_direction(direction, self.optimizer_tasks[task_id])
+        # Custom phases can return an input state by identity.
+        new_states = {name: value.clone() if value is inputs.get(name) else value
+                      for name, value in new_states.items()}
+        return OptimizerTaskCandidate(task_id, version, step, direction, new_states, retained=[full_gradient, inputs])
+
     def compute_task(
         self, task_id: str, full_gradient: Any, coefficient: float,
         version: int, ctx: Any,
@@ -155,45 +201,80 @@ class _OptimizerTasks:
         """Create a candidate; persistent host state remains unchanged."""
         import torch
 
-        if (isinstance(coefficient, bool) or not isinstance(coefficient, (int, float))
-                or not math.isfinite(coefficient) or coefficient < 0):
-            raise ValueError("Gradient coefficient must be finite and nonnegative")
+        self._check_task_coefficient(coefficient)
         with self.lock, torch.no_grad():
-            state = self.optimizer_unit_states.get(task_id)
-            if state is None:
-                raise RuntimeError("Only the declared optimizer task host may compute its update")
-            self._validate_task_state_storage(task_id)
-            task = state.task
-            if any(self.entries[shard.key].spec.optimizer != task.optimizer
-                   for shard in task.shards if shard.key in self.entries):
-                raise ValueError("Optimizer task configuration changed; rebuild the plan and store")
-            if state.version != version or task_id in self._optimizer_task_candidates:
-                raise RuntimeError("Optimizer task has a stale version or an outstanding candidate")
-            if (not isinstance(full_gradient, torch.Tensor) or full_gradient.layout != torch.strided
-                    or tuple(full_gradient.shape) != task.shape or full_gradient.device != self.device
-                    or not full_gradient.is_floating_point()):
-                raise ValueError("Optimizer task requires its complete gradient on the compute device")
-            config = resolve_optimizer_config(task.optimizer, ctx)
-            algorithm = get_optimizer(config)
-            if task.unit_layout is not None and not algorithm.supports_independent_matrix_batches:
-                raise ValueError("Optimizer no longer declares independent matrix-batch semantics")
-            if algorithm.plan(task.math_shape, config).signature != task.math_plan.signature:
-                raise ValueError("Optimizer task math plan changed")
-            inputs = {name: value.to(device=self.device, non_blocking=True)
-                      for name, value in state.states.items()}
-            gradient = _task_math_gradient(full_gradient, task)
-            (direction, new_states), = self._optimizer_math(("task", task_id),
-                ((gradient, inputs, config, state.optimizer_step + 1),), coefficient=coefficient)
-            direction = _task_raw_direction(direction, task)
-            # Phase implementations are pure; cloning also separates an
-            # unchanged state returned by identity from persistent storage.
-            new_states = {name: value.clone() if value is inputs.get(name) else value
-                          for name, value in new_states.items()}
-            candidate = OptimizerTaskCandidate(task_id, version, state.optimizer_step + 1,
-                                               direction, new_states, retained=[full_gradient, inputs])
+            request = self._task_request(task_id, full_gradient, version, ctx)
+            result, = self._optimizer_math(("task", task_id), (request,), coefficient=coefficient)
+            candidate = self._task_candidate(task_id, full_gradient, version, request, result)
             self._optimizer_task_candidates[task_id] = candidate
-            ctx.retain(candidate, *inputs.values())
+            ctx.retain(candidate, *request[1].values())
             return candidate
+
+    def compute_task_group(
+        self, group_id: str, full_gradients: dict[str, Any], coefficient: float, version: int, ctx: Any,
+    ) -> dict[str, OptimizerTaskCandidate]:
+        """Consume the complete gradients already assembled for this rank's microgroup."""
+        import torch
+
+        hosted = self._hosted_microgroups.get(group_id)
+        if hosted is None or (tuple(full_gradients) != hosted and full_gradients.keys() != set(hosted)):
+            raise ValueError("Expected every local optimizer task gradient from one declared microgroup")
+        compute_task = self.compute_task
+        if getattr(compute_task, "__func__", None) is not _OptimizerTasks.compute_task:
+            # An extension owns its callback's synchronization and candidates.
+            return {key: compute_task(key, full_gradients[key], coefficient, version, ctx) for key in hosted}
+        budget = self._optimizer_matrix_batch_bytes
+        requests, targets, candidates, registered = [], [], {}, {}
+        try:
+            with self.lock, torch.no_grad():
+                if (budget and len(hosted) > 1 and self._optimizer_compile_options is None
+                        and type(coefficient) in (int, float)
+                        and all(key in self.optimizer_unit_states
+                                and ("task", key) not in self._replicated_optimizer_boundaries for key in hosted)
+                        and can_stage_task_batch((
+                            (full_gradients[key], self.optimizer_unit_states[key].states,
+                             self.optimizer_tasks[key].optimizer, self.optimizer_tasks[key].math_shape)
+                            for key in hosted), budget)):
+                    self._check_task_coefficient(coefficient)
+                    for key in hosted:
+                        requests.append(self._task_request(key, full_gradients[key], version, ctx))
+                    targets = [None] * len(requests)
+                    results = eager_optimizer_math(tuple(requests), "update", coefficient, targets, budget)
+                    for key, request, result in zip(hosted, requests, results, strict=True):
+                        candidates[key] = self._task_candidate(key, full_gradients[key], version, request, result)
+                    ctx.retain(*candidates.values())
+                    registered = candidates
+                    self._optimizer_task_candidates.update(candidates)
+                    return candidates
+
+            # Allow copy/commit on other lanes between ordinary task calls.
+            for key in hosted:
+                with self.lock:
+                    previous = self._optimizer_task_candidates.get(key)
+                    try:
+                        candidates[key] = self.compute_task(key, full_gradients[key], coefficient, version, ctx)
+                    finally:
+                        current = self._optimizer_task_candidates.get(key)
+                        if current is not None and current is not previous:
+                            registered[key] = current
+            return candidates
+        except BaseException as error:
+            with self.lock:
+                # A failed stack or copy can follow outstanding H2D or device
+                # math. Keep every source and private candidate alive through
+                # completion; none has been committed to an optimizer state.
+                complete = self.device_operations.complete_external_event
+                if complete is not None:
+                    sources = tuple(self.optimizer_unit_states.get(key) for key in hosted)
+                    try:
+                        complete(resources=(self, sources, ctx, full_gradients, requests, targets,
+                                            candidates, registered))
+                    except BaseException as completion_error:
+                        raise error from completion_error
+                for key, candidate in registered.items():
+                    if self._optimizer_task_candidates.get(key) is candidate:
+                        self.discard_task(candidate)
+            raise
 
     def _validate_task_commit(self, candidate: OptimizerTaskCandidate) -> OptimizerTaskState:
         state = self.optimizer_unit_states.get(candidate.task_id)

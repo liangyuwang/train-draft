@@ -26,7 +26,6 @@ layout = plan_bucket_layout(
     parameter_metadata,       # Sequence[ParameterLayoutSpec], one per unique key
     mesh.groups(),
     rank_stages={rank: mesh.coordinates(rank)[1] for rank in range(mesh.world_size)},
-    bucket_target_bytes=8 * 1024 * 1024,
     rank_hosts=mesh.rank_hosts,  # Compatibility form: one shared domain per host.
     # topology=resource_topology,  # Explicit sharing domains and transfer paths.
 )
@@ -35,13 +34,18 @@ store = ParameterStore.from_plan(
 )
 ```
 
-The target measures **gradient storage bytes** (FP32 by default) and is a soft maximum: an indivisible
-parameter may exceed it. Parameters are grouped by stage, actual replica group,
+The default `bucket_target_bytes` is **256 MiB** (268,435,456 bytes) of
+gradient storage (FP32 by default). A single indivisible parameter can exceed
+this target. Parameters are grouped by stage, actual replica group,
 compute dtype, weight/gradient/master/state residency and gradient storage dtype,
 ordered by declared `ready_order`, then placed in
 buckets. No parameter or Muon matrix is cut into element shards. Conflicting
 explicit owners force a bucket boundary. `ready_order` is an ordering hint, not
 permission to skip any runtime dependency.
+
+The TP optimizer planner has a separate `optimizer_group_bytes` target of
+256 MiB of complete FP32 gradients per microgroup. The two targets can be
+tuned independently. See [TP optimizer transport](optimizers.md#tp-task-execution).
 
 Owners are selected after buckets exist. Fixed owners and narrower replica
 groups are handled first. Dense and expert domains remain separate, while

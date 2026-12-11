@@ -10,7 +10,7 @@ from .placement import (
     partition_pipeline,
     search_pipeline_plans,
 )
-from .buckets import plan_bucket_layout
+from .buckets import DEFAULT_BUCKET_TARGET_BYTES, DEFAULT_OPTIMIZER_GROUP_BYTES, plan_bucket_layout
 from .virtual_pipeline import (
     PipelineRankMemory, PipelineSearchLimitError, VirtualPipelineConfig, VirtualPipelinePlan,
     evaluate_virtual_pipeline, partition_virtual_pipeline, search_virtual_pipeline_plans,
@@ -18,6 +18,8 @@ from .virtual_pipeline import (
 
 __all__ = [
     "BandwidthProfile",
+    "DEFAULT_BUCKET_TARGET_BYTES",
+    "DEFAULT_OPTIMIZER_GROUP_BYTES",
     "InfeasiblePlacementError",
     "InvocationProfile",
     "OwnerAssignment",

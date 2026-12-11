@@ -18,6 +18,34 @@ from .config import OptimizerConfig
 _EMPTY_STATE = MappingProxyType({})
 
 
+def candidate_intervals(gradients, states, destinations, coefficient):
+    """Address spans of inputs and candidate outputs on a single device."""
+    inputs = (*gradients, *(value for state in states for value in state.values()),
+              *((coefficient,) if coefficient is not None and coefficient.device == gradients[0].device else ()))
+    outputs = (value for target, state in destinations for value in (target, *state.values()))
+    intervals = []
+    for writing, tensors in ((False, inputs), (True, outputs)):
+        for value in tensors:
+            if value.numel():
+                start = value.data_ptr()
+                span = (value.numel() if value.is_contiguous() else
+                        1 + sum((size - 1) * stride for size, stride in zip(value.shape, value.stride())))
+                intervals.append((start, start + span * value.element_size(), writing))
+    return tuple(intervals)
+
+
+def disjoint_candidates(intervals) -> bool:
+    read_end = write_end = 0
+    for start, end, writing in sorted(intervals):
+        if start < write_end or (writing and start < read_end):
+            return False
+        if writing:
+            write_end = max(write_end, end)
+        else:
+            read_end = max(read_end, end)
+    return True
+
+
 class Optimizer(ABC):
     kind: str
     recipe: str
@@ -29,6 +57,15 @@ class Optimizer(ABC):
     # Scalar settings that may change between admitted steps without changing
     # persistent state, phase contracts, workspace or communication layouts.
     runtime_fields: frozenset[str] = frozenset()
+
+    def eager_matrix_batch_bytes_per_element(self, config: OptimizerConfig) -> int:
+        """Return the tensor scratch bound for one independent batch element.
+
+        The bound covers live tensor scratch, packing and candidate outputs.
+        Each state field must have the parameter shape. Native kernel workspace
+        is separate. Zero keeps per-parameter math.
+        """
+        return 0
 
     def compile_dynamic_fields(self, config: OptimizerConfig) -> tuple[str, ...] | None:
         """Opt into grouped phase compilation with explicit scalar inputs.

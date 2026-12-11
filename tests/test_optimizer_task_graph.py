@@ -52,19 +52,22 @@ def ancestors(graph, key, *, effective=True):
     return result
 
 
-def rank_graph(layout, topology, rank, *, window, concurrent, orders=None, scheduling=True):
+def rank_graph(layout, topology, rank, *, window, concurrent, orders=None, scheduling=True,
+               store_type=SimpleNamespace, max_in_flight=4):
     groups = {group.name: group for group in topology.groups()}
     local = tuple(bucket for bucket in layout.buckets if rank in groups[bucket.group].ranks)
     parameters = {item.key: item for item in layout.parameters}
     config = layout.optimizer_plan.tasks[0].optimizer
-    entries = {key: SimpleNamespace(spec=ParameterSpec(key, owner_rank=bucket.owner_for(rank), optimizer=config),
+    entries = {key: SimpleNamespace(spec=ParameterSpec(key, owner_rank=bucket.owner_for(rank), optimizer=config,
+                                   master_weight_residency=bucket.master_weight_residency,
+                                   optimizer_state_residency=bucket.optimizer_state_residency),
                                    backing=SimpleNamespace(shape=parameters[key].shape), optimizer_state={})
                for bucket in local for key in bucket.keys}
-    store = SimpleNamespace(rank=rank, device=SimpleNamespace(type="cpu"), entries=entries,
-                            buckets={bucket.id: bucket for bucket in local}, layout_plan=layout)
+    store = store_type(rank=rank, device=SimpleNamespace(type="cpu"), entries=entries,
+                       buckets={bucket.id: bucket for bucket in local}, layout_plan=layout)
     communicator = SimpleNamespace(groups=SimpleNamespace(resolve=lambda name: (groups[name], None)))
     graph = TaskGraph(communication_concurrency=concurrent,
-                      scheduling=SchedulingPolicy(max_in_flight=4) if scheduling else None)
+                      scheduling=SchedulingPolicy(max_in_flight=max_in_flight) if scheduling else None)
     graph.add(Task("begin", Lane.CPU, lambda _: None))
     graph.add(Task("backward", Lane.COMPUTE, lambda _: None, ("begin",)))
     graph.add(Task("readers_released", Lane.CPU, lambda _: None, ("backward",)))
@@ -79,7 +82,79 @@ def rank_graph(layout, topology, rank, *, window, concurrent, orders=None, sched
     return graph, updates
 
 
+class MergingStore(SimpleNamespace):
+    supports_optimizer_task_merging = True
+
+
 class OptimizerTaskGraphTests(unittest.TestCase):
+    def test_window_allows_independent_gather_math_and_offload_after_dp_reductions(self):
+        layout, topology = fixture()
+        first, second = (f"step0/optimizer_task/{group.id}" for group in layout.optimizer_plan.microgroups[:2])
+        for window in (1, 2):
+            graph, updates = rank_graph(layout, topology, 0, window=window, concurrent=True,
+                                        store_type=MergingStore, max_in_flight=64)
+            self.assertTrue(set(updates.reduction_ids.values()) <= ancestors(graph, first + "/pack"))
+            self.assertIn(updates.acceptance_id, ancestors(graph, first + "/compute"))
+            self.assertIn(first + "/scatter", ancestors(graph, first + "/copy"))
+            for earlier, later in ((first + "/compute", second + "/gather"),
+                                   (first + "/copy", second + "/compute")):
+                with self.subTest(window=window, earlier=earlier, later=later):
+                    self.assertEqual(earlier in ancestors(graph, later), window == 1)
+                    self.assertNotIn(later, ancestors(graph, earlier))
+
+    def test_cpu_retirement_inherits_empty_device_apply_fences_across_ranks(self):
+        layout, topology = fixture(local_units=(1, 3))
+        descriptions, manifests = {}, {}
+        for rank in range(4):
+            previous, baseline = rank_graph(layout, topology, rank, window=2, concurrent=True)
+            graph, updates = rank_graph(layout, topology, rank, window=2, concurrent=True, store_type=MergingStore)
+            descriptions[rank], manifests[rank] = describe_rank_graph(graph), updates.manifest
+            self.assertEqual(updates.manifest, baseline.manifest)
+            self.assertEqual(graph.communication_sequence(), previous.communication_sequence())
+            for key in updates.publication_ids:
+                self.assertIn(f"step0/publish/{key}/input_release", graph.tasks)
+                self.assertIn(f"step0/publish/{key}/broadcast", graph.tasks)
+            for group in layout.optimizer_plan.microgroups:
+                prefix = f"step0/optimizer_task/{group.id}"
+                apply_id = prefix + "/device_apply"
+                if apply_id not in previous.tasks:
+                    self.assertNotIn(prefix + "/retire", graph.tasks)
+                    continue
+                self.assertNotIn(apply_id, graph.tasks)
+                self.assertEqual(graph.tasks[prefix + "/retire"].dependencies, previous.tasks[apply_id].dependencies)
+                self.assertEqual(set(graph.tasks[prefix + "/retire"].dependencies),
+                                 {prefix + "/copy", "readers_released", "old_version_drained"})
+        validate_joint_graphs(topology, descriptions, manifests)
+
+    def test_singleton_publication_for_managed_and_component_updates(self):
+        tp, replica = GroupSpec("tp", "tp", (0,)), GroupSpec("replica", "replica", (0,))
+        topology = ParallelTopology(GroupRegistry(1, (tp, replica)))
+        shard = ParameterShard("w", (4, 4), 0, ((0, 4),))
+        binding = OptimizerParameterShard("w", "w", 0, tp, shard)
+        for master, state in (("cpu", "cpu"), ("device", "cpu"), ("cpu", "device")):
+            with self.subTest(master=master, state=state):
+                layout = plan_bucket_layout((
+                    ParameterLayoutSpec("w", (4, 4), 0, replica.name, master_weight_residency=master,
+                                        optimizer_state_residency=state),
+                    ParameterLayoutSpec("other", (4, 4), 0, replica.name, optimizer_state_residency="device")),
+                    (tp, replica), rank_stages={0: 0}, bucket_target_bytes=1024, optimizer_parameter_shards=(binding,),
+                    optimizer_configs={"w": OptimizerConfig()}, optimizer_unit_layouts={"w": OptimizerUnitLayout(0, 2)})
+                graph, updates = rank_graph(layout, topology, 0, window=2, concurrent=False, store_type=MergingStore)
+                managed = "step0/optimizer_task/" + layout.optimizer_plan.microgroups[0].id
+                self.assertEqual(managed + "/device_apply" in graph.tasks, "device" in (master, state))
+                for bucket in layout.buckets:
+                    prefix = f"step0/publish/{bucket.id}"
+                    if bucket.device_publication:
+                        self.assertEqual(graph.tasks[prefix + "/commit"].dependencies, (prefix + "/device",))
+                        continue
+                    self.assertNotIn(prefix + "/input_release", graph.tasks)
+                    self.assertEqual(graph.tasks[prefix + "/commit"].dependencies, (prefix + "/stage", prefix + "/load"))
+                    producer = (managed + "/retire" if "w" in bucket.keys else
+                                f"step0/optimizer/{bucket.id}/component_apply")
+                    self.assertTrue({producer, "readers_released", "old_version_drained"}
+                                    <= set(graph.tasks[prefix + "/stage"].dependencies))
+                self.assertFalse(any(call.operation == "broadcast" for call in updates.manifest))
+
     def test_local_units_keep_commits_and_publication_without_optimizer_collectives(self):
         layout, topology = fixture(local_units=range(4), group_bytes=1 << 20)
         self.assertEqual(collective_schedule(layout.optimizer_plan, 2), ())

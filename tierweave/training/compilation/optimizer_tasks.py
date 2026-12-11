@@ -85,7 +85,7 @@ def lower_optimizer_tasks(
     begin_id: str, reductions: Mapping[str, str], acceptance_id: str | None,
     reader_releases: Mapping[str, Sequence[str]], commit_dependencies: Sequence[str],
     optimizer_dependencies: Sequence[str], version: Callable[[TaskContext], int],
-    device_publication_keys: frozenset[str],
+    device_publication_keys: frozenset[str], merge_optimizer_tasks: bool,
 ) -> tuple[dict[str, str], tuple[str, ...], tuple[CommunicationCall, ...]]:
     """Return local shard commit prerequisites, retirement tasks and manifest.
 
@@ -99,6 +99,15 @@ def lower_optimizer_tasks(
     readers = tuple(dict.fromkeys(task for tasks in reader_releases.values() for task in tasks))
     base = tuple(dict.fromkeys((begin_id, *reductions.values(), *optimizer_dependencies,
                                *((acceptance_id,) if acceptance_id is not None else ()))))
+
+    def compute_hosted(ctx, group_id, hosted, gradients):
+        coefficient = ctx.get(acceptance_id) if acceptance_id is not None else 1.0
+        calculate_group = getattr(store, "compute_task_group", None)
+        if len(hosted) > 1 and callable(calculate_group):
+            return calculate_group(group_id, gradients, coefficient, version(ctx), ctx)
+        return {task.id: store.compute_task(task.id, gradients[task.id], coefficient, version(ctx), ctx)
+                for task in hosted}
+
     for index, group in enumerate(plan.microgroups):
         if rank not in group.group.ranks:
             continue
@@ -107,7 +116,6 @@ def lower_optimizer_tasks(
         hosted = tuple(task for task in group.tasks if task.host_rank == rank)
         if group.is_local and not hosted:
             continue
-        task_index = {task.id: task for task in hosted}
         shard_index = {(task.id, shard.key): shard.shard for task in group.tasks for shard in task.shards}
         outgoing = tuple(route for route in group.routes if route.host_rank == rank)
         # Windows count global groups; wait for every still-local predecessor
@@ -128,11 +136,8 @@ def lower_optimizer_tasks(
 
             staged = add(f"{prefix}/stage", Lane.H2D, stage_gradients, (*base, *slot))
 
-            def compute_local(ctx, source=staged, hosted=hosted):
-                gradients = ctx.get(source)
-                coefficient = ctx.get(acceptance_id) if acceptance_id is not None else 1.0
-                return {task.id: store.compute_task(task.id, gradients[task.id], coefficient, version(ctx), ctx)
-                        for task in hosted}
+            def compute_local(ctx, source=staged, group_id=group.id, hosted=hosted):
+                return compute_hosted(ctx, group_id, hosted, ctx.get(source))
 
             computed = add(f"{prefix}/compute", Lane.AUX_COMPUTE, compute_local,
                            (staged, *((acceptance_id,) if acceptance_id is not None else ())))
@@ -184,22 +189,18 @@ def lower_optimizer_tasks(
                            order=orders[collective_token(group, "gather")], communication_queue=group.group.name)
             calls.append(collective_call(group, "gather", rank, orders[collective_token(group, "gather")]))
 
-            def compute(ctx, source=gathered, hosted=hosted, routes=outgoing,
-                        task_index=task_index, shard_index=shard_index):
+            def compute(ctx, source=gathered, group_id=group.id, hosted=hosted, routes=outgoing,
+                        shard_index=shard_index):
                 import torch
 
                 payload = ctx.get(source)
                 full = {task.id: torch.empty(task.shape, dtype=torch.float32, device=store.device) for task in hosted}
+                ctx.retain(payload, *full.values())
                 for route in routes:
                     shard = shard_index[route.task_id, route.key]
                     local = payload.narrow(0, route.receive_offset, route.numel).view(shard.local_shape)
                     _copy_regions(full[route.task_id], local, shard, assembling=True)
-                coefficient = ctx.get(acceptance_id) if acceptance_id is not None else 1.0
-                candidates = {}
-                for task in hosted:
-                    candidates[task.id] = store.compute_task(task.id, full[task.id], coefficient, version(ctx), ctx)
-                ctx.retain(payload, *full.values())
-                return candidates
+                return compute_hosted(ctx, group_id, hosted, full)
 
             computed = add(f"{prefix}/compute", Lane.AUX_COMPUTE, compute,
                            (gathered, *((acceptance_id,) if acceptance_id is not None else ())))
@@ -263,16 +264,17 @@ def lower_optimizer_tasks(
             for task_id in states:
                 store.commit_task(inputs.candidates[task_id])
 
-        device_applied = add(f"{prefix}/device_apply", Lane.AUX_COMPUTE, apply_device,
-                             (copied, *readers, *commit_dependencies))
+        retire_deps = (copied, *readers, *commit_dependencies)
+        mirrored = None
+        if device_keys or device_states or not merge_optimizer_tasks:
+            device_applied = add(f"{prefix}/device_apply", Lane.AUX_COMPUTE, apply_device, retire_deps)
+            mirror_keys = tuple(key for key in device_keys if key not in device_publication_keys)
+            if mirror_keys:
+                def mirror_masters(ctx, keys=mirror_keys):
+                    return {key: store.copy_task_shard_master(key, version(ctx) + 1, ctx) for key in keys}
 
-        mirror_keys = tuple(key for key in device_keys if key not in device_publication_keys)
-
-        def mirror_masters(ctx, keys=mirror_keys):
-            return {key: store.copy_task_shard_master(key, version(ctx) + 1, ctx) for key in keys}
-
-        mirrored = (add(f"{prefix}/master_copy", Lane.D2H, mirror_masters, (device_applied,))
-                    if mirror_keys else None)
+                mirrored = add(f"{prefix}/master_copy", Lane.D2H, mirror_masters, (device_applied,))
+            retire_deps = (copied, mirrored or device_applied)
 
         def apply_cpu(ctx, source=copied, mirror_source=mirrored, keys=cpu_keys,
                       device_keys=device_keys, states=cpu_states):
@@ -289,7 +291,7 @@ def lower_optimizer_tasks(
                 inputs.host_directions.release()
                 inputs.host_directions = None
 
-        retired = add(f"{prefix}/retire", Lane.CPU, apply_cpu, (copied, mirrored or device_applied), priority=20)
+        retired = add(f"{prefix}/retire", Lane.CPU, apply_cpu, retire_deps, priority=20)
         completed[index] = retired
         applied.update((route.key, retired) for route in incoming)
     return applied, tuple(completed.values()), tuple(calls)

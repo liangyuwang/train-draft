@@ -17,6 +17,19 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class NanoGPTConfigTests(unittest.TestCase):
+    def test_matrix_batch_budget_round_trips_through_the_recipe(self):
+        from types import SimpleNamespace
+        from examples.nanogpt.model import NanoGPTConfig
+        from examples.nanogpt.training.config import resume_contract
+        from examples.nanogpt.training.train import parse_args
+
+        dataset = SimpleNamespace(signature={})
+        for args, budget in (([], 0), (["--optimizer-matrix-batch-bytes", "65536"], 65536)):
+            _, model, training = parse_args(args)
+            self.assertEqual(training.optimizer_matrix_batch_bytes, budget)
+            contract = resume_contract(NanoGPTConfig(**model), training, dataset, 1, "cpu")
+            self.assertNotIn("optimizer_matrix_batch_bytes", contract["training"])
+
     def test_model_and_training_files_are_independent(self):
         from examples.nanogpt.model import NanoGPTConfig
         from examples.nanogpt.training.train import parse_args
@@ -102,8 +115,13 @@ class NanoGPTCLITests(unittest.TestCase):
                 schedule = ("--optimizer", optimizer, "--warmup-steps", "1", "--decay-steps", "4",
                             "--save-interval", "1", "--checkpoint-staging-mib", "1")
                 full_log = self.run_train(complete, "--steps", "4", *schedule)
-                first_log = self.run_train(resumed, "--steps", "2", *schedule, "--checkpoint-mode", "sync")
+                first_log = self.run_train(resumed, "--steps", "2", *schedule, "--checkpoint-mode", "sync",
+                                           "--bucket-target-bytes", str(4 << 20), "--optimizer-group-bytes", str(64 << 20))
                 resumed_log = self.run_train(resumed, "--steps", "4", "--resume", str(resumed), *schedule)
+                self.assertEqual(first_log[0]["bucket_target_bytes"], 4 << 20)
+                self.assertEqual(resumed_log[0]["bucket_target_bytes"], 256 << 20)
+                self.assertEqual(first_log[0]["optimizer_group_bytes"], 64 << 20)
+                self.assertEqual(resumed_log[0]["optimizer_group_bytes"], 256 << 20)
                 self.assertEqual(resumed_log[0]["start_step"], 2)
                 self.assertEqual(full_log[0]["checkpoint_mode"], "async")
                 queued = [record for record in full_log if record["event"] == "checkpoint_queued"]
@@ -156,7 +174,8 @@ class NanoGPTCLITests(unittest.TestCase):
         self.assertEqual((sync.checkpoint_mode, sync.checkpoint_staging_mib), ("sync", 7))
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             parse_args(["--optimizer", "muon", "--lr-schedule", "invalid"])
-        for arguments in (["--checkpoint-mode", "invalid"], ["--checkpoint-staging-mib", "-1"]):
+        for arguments in (["--checkpoint-mode", "invalid"], ["--checkpoint-staging-mib", "-1"],
+                          ["--bucket-target-bytes", "0"], ["--optimizer-group-bytes", "0"]):
             with self.subTest(arguments=arguments), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 parse_args(arguments)
         with tempfile.TemporaryDirectory() as directory:

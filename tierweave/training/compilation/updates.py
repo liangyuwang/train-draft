@@ -150,6 +150,11 @@ class UpdateGraphBuilder:
         update_parameters: bool = True,
     ) -> None:
         self.store = store
+        # A subclass can override staging, release or publication callbacks.
+        # Only an explicit declaration on its own class preserves these joins.
+        store_type = type(store)
+        self.merge_optimizer_tasks = (type(store_type) is type
+                                      and vars(store_type).get("supports_optimizer_task_merging") is True)
         if isinstance(keys, (str, bytes)) or isinstance(parameter_order, (str, bytes)):
             raise ValueError("Parameter orders must be sequences of keys")
         self.keys = tuple(keys)
@@ -265,6 +270,29 @@ class UpdateGraphBuilder:
 
     def _version(self, ctx: TaskContext) -> int:
         return require_step_bindings(ctx).version if self.dynamic_step else self.version
+
+    def _ready_stages(self, add: Callable, begin: str, phase: str | None) -> dict[str, TaskValue]:
+        """Batch CPU staging with identical prerequisites inside the open slot window."""
+        if phase is None or not self.merge_optimizer_tasks:
+            return {}
+        groups: dict[tuple, list[str]] = {}
+        # Later buckets each await a different publication commit before
+        # obtaining a slot. Joining them would delay an otherwise ready DMA.
+        for bucket in self.buckets[:self.settings.optimizer_window]:
+            if (self.local_owners[bucket.id] != self.store.rank
+                    or bucket.gradient_residency != "device"
+                    or bucket.master_weight_residency != "cpu" or bucket.optimizer_state_residency != "cpu"
+                    or self.managed_keys.intersection(bucket.keys)):
+                continue
+            domain = (bucket.stage, bucket.group, self.update_groups[bucket.id], bucket.residency)
+            groups.setdefault(domain, []).append(bucket.id)
+        sources = {}
+        for keys in groups.values():
+            if len(keys) > 1:
+                source = add(f"optimizer/{keys[0]}/stage_batch", Lane.CPU,
+                             lambda ctx, keys=tuple(keys): self.store.stage_optimizer_buckets(keys), (begin, phase))
+                sources.update((key, TaskValue(source, index)) for index, key in enumerate(keys))
+        return sources
 
     def build(
         self, graph: TaskGraph, *, begin_id: str, last_backward: Mapping[str, str],
@@ -478,11 +506,13 @@ class UpdateGraphBuilder:
                 begin_id=begin_id, reductions=reductions, acceptance_id=acceptance_id,
                 reader_releases=releases, commit_dependencies=commit_dependencies,
                 optimizer_dependencies=optimizer_dependencies, version=self._version,
+                merge_optimizer_tasks=self.merge_optimizer_tasks,
                 device_publication_keys=frozenset(key for bucket in self.buckets
                                                  if bucket.device_publication for key in bucket.keys),
             )
             cleanup.extend(task_cleanup)
             manifest.extend(task_calls)
+        stage_sources = self._ready_stages(add, begin_id, optimizer_phase)
         previous_device_publication: str | None = None
         for position, bucket in enumerate(self.buckets):
             key = bucket.id
@@ -613,12 +643,15 @@ class UpdateGraphBuilder:
                     lambda ctx, key=key: self.store.commit_cpu_publication(key, self._version(ctx) + 1), publication_deps))
                 continue
             if self.update_parameters and not managed and not component_update and owner == self.store.rank:
-                staged = add(f"optimizer/{key}/stage", Lane.CPU,
-                             lambda ctx, key=key: self.store.stage_optimizer_bucket(key), slot_deps)
+                packet = stage_sources.get(key)
+                if packet is None:
+                    packet = TaskValue(add(f"optimizer/{key}/stage", Lane.CPU,
+                        lambda ctx, key=key: self.store.stage_optimizer_bucket(key), slot_deps))
+                staged = packet.source
                 loaded = add(f"optimizer/{key}/load", Lane.H2D,
-                             lambda ctx, source=staged: self.store.load_optimizer_bucket(ctx.get(source), ctx), (staged,))
+                             lambda ctx, packet=packet: self.store.load_optimizer_bucket(packet(ctx), ctx), (staged,))
                 input_release = add(f"optimizer/{key}/input_release", Lane.CPU,
-                                    lambda ctx, source=staged: ctx.get(source).release(),
+                                    lambda ctx, packet=packet: packet(ctx).release(),
                                     (loaded, staged), priority=20)
                 cleanup.append(input_release)
                 gpu_deps = [loaded, reductions[key]]
@@ -636,15 +669,32 @@ class UpdateGraphBuilder:
                 copied = add(f"optimizer/{key}/copy", Lane.D2H,
                              lambda ctx, source=computed: self.store.copy_bucket_update_to_cpu(ctx.get(source), ctx),
                              (computed, input_release))
-                device_release = add(f"optimizer/{key}/device_release", Lane.CPU,
-                    lambda ctx, update=computed, state=loaded: self.store.release_bucket_update(
-                        ctx.get(update), ctx.get(state)), (computed, loaded, copied), priority=20)
-                cleanup.append(device_release)
-                apply_deps = [copied, device_release, *bucket_releases, *commit_dependencies]
+
+                def retire(ctx: TaskContext, update=computed, state=loaded) -> None:
+                    self.store.release_bucket_update(ctx.get(update), ctx.get(state))
+
+                apply_deps = [copied, *bucket_releases, *commit_dependencies]
                 if acceptance_id is not None:
                     apply_deps.append(acceptance_id)
-                applied = add(f"optimizer/{key}/apply", Lane.CPU,
-                              lambda ctx, source=copied: self.store.apply_bucket_update(ctx.get(source), ctx=ctx), apply_deps)
+                # CPU-state staging waited for every reader and commit fence.
+                # Clipping also waited for acceptance in compute. Only the
+                # finite-only path can still be waiting after the copy ends.
+                if not self.merge_optimizer_tasks or (acceptance_id is not None and self.settings.max_grad_norm is None):
+                    device_release = add(f"optimizer/{key}/device_release", Lane.CPU, retire,
+                                         (computed, loaded, copied), priority=20)
+                    cleanup.append(device_release)
+                    apply_deps.append(device_release)
+                    retire = None
+                else:
+                    apply_deps.extend((computed, loaded))
+
+                def apply(ctx: TaskContext, source=copied, retire=retire) -> int:
+                    if retire is not None:
+                        retire(ctx)
+                    return self.store.apply_bucket_update(ctx.get(source), ctx=ctx)
+
+                applied = add(f"optimizer/{key}/apply", Lane.CPU, apply, apply_deps,
+                              priority=20 if retire is not None else 0)
                 update_deps = (applied,)
             elif self.update_parameters and not managed and not component_update and acceptance_id is not None:
                 update_deps = (*slot_deps, acceptance_id)
@@ -670,6 +720,18 @@ class UpdateGraphBuilder:
                 loaded_pub = add(f"publish/{key}/load", Lane.H2D,
                                  lambda ctx, source=staged_pub: self.store.load_publication_bucket(ctx.get(source), ctx),
                                  (staged_pub,))
+                if self.merge_optimizer_tasks and key in self.local_publications:
+                    # This bucket has no intervening broadcast or peer reads.
+                    # Both operations become eligible at the same H2D completion.
+                    def commit_local(ctx: TaskContext, key=key, staging=staged_pub, payload=loaded_pub) -> int:
+                        ctx.get(staging).release()
+                        return self.store.commit_local_bucket_publication(key, self._version(ctx) + 1, ctx.get(payload))
+
+                    committed = add(f"publish/{key}/commit", Lane.CPU, commit_local,
+                                    (staged_pub, loaded_pub), priority=20)
+                    publications[key] = committed
+                    commits.append(committed)
+                    continue
                 pub_release = add(f"publish/{key}/input_release", Lane.CPU,
                                   lambda ctx, source=staged_pub: ctx.get(source).release(),
                                   (staged_pub, loaded_pub), priority=20)

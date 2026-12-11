@@ -112,11 +112,12 @@ def make_session(model_config, config: TrainConfig, *, device="cpu", rank=0, wor
         state_names=get_optimizer(optimizers[key]).plan(tuple(value.shape), optimizers[key]).state_names)
         for key, value in initial.items()]
     plan = plan_bucket_layout(descriptions, (replica,), rank_stages=dict.fromkeys(replica.ranks, 0),
-        bucket_target_bytes=4 << 20, parameter_layouts=collect_parameter_layouts(calls),
+        bucket_target_bytes=config.bucket_target_bytes, parameter_layouts=collect_parameter_layouts(calls),
         optimizer_parameter_shards=bindings, optimizer_configs={key: optimizers[key] for key in unit_layouts},
-        optimizer_unit_layouts=unit_layouts)
+        optimizer_unit_layouts=unit_layouts, optimizer_group_bytes=config.optimizer_group_bytes)
     store = ParameterStore.from_plan(plan, specs, initial, device=device, rank=rank,
         communicator=communicator, max_pinned_bytes=config.max_pinned_mib << 20,
+        optimizer_matrix_batch_bytes=config.optimizer_matrix_batch_bytes,
         optimizer_compile_options={"backend": config.optimizer_compile_backend} if config.compile_optimizer else None)
     try:
         checkpoint_states = {"store": ParameterStoreState(store, parameter_shards={

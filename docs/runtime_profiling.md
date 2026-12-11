@@ -112,3 +112,63 @@ with profile_span("adapter.copy", "cpu_copy", bytes=payload_bytes):
 Hooks bind automatically to the current backend task, including CPU worker
 threads, and become no-ops outside a profiled task. Metadata must be JSON-safe;
 do not attach tensors or other objects that retain training storage.
+
+### Optimizer step comparisons
+
+The [optimizer benchmark](../scripts/benchmark_training_optimizer.py) times
+completed single-rank training steps with fixed seeds, eager FP32 math,
+resident weights, device gradients, CPU master weights and optimizer state.
+The `dense` workload runs a four-layer nanoGPT with per-head attention Muon.
+The `matrices` workload updates 64 independent 32×32 Muon parameters with two
+microbatches. `--bucket-matrices` selects how many share a storage bucket.
+Run the same script against each checkout. Use the original checkout with
+batching disabled, then run the updated checkout with both budget settings
+to measure the graph change and the math change separately.
+
+```sh
+python scripts/benchmark_training_optimizer.py --source-root /path/to/checkout \
+    --workload matrices --device cuda --bucket-matrices 4 --matrix-batch-mib 0 \
+    --warmup 4 --samples 11 --verify-dispatch --output /tmp/optimizer-step.json
+```
+
+Repeat with `--matrix-batch-mib 16` on the updated checkout and with
+`--workload dense`. Each JSON records elapsed samples, graph counts, the
+framework source digest and runtime versions. With `--verify-dispatch`, a
+separate fresh step reports the observed native submissions by lane and the
+matrix shapes entering Muon's orthogonalization phase. CUDA runs synchronize
+at each sample boundary. CPU runs include all training work on the fallback
+backend.
+
+The [distributed optimizer benchmark](../scripts/benchmark_tp_optimizer.py)
+runs the complete step with TP2. Four ranks add DP2, with alternating shard
+owners across replicas. Each input is projected by independent row-sharded
+matrices, and the loss sums squared errors over the resulting output shards.
+The whole-matrix workload assembles gradients and returns directions by
+all-to-all. `--layout heads` keeps complete four-way head units local. Both
+use two microbatches, gradient clipping, device gradients and CPU master and
+optimizer state. Each timed sample includes publication and reports the
+maximum elapsed time among ranks. Control barriers and the optional dispatch
+tracing run outside the timing interval.
+
+```sh
+torchrun --standalone --nproc-per-node=4 scripts/benchmark_tp_optimizer.py \
+    --device cuda --layout whole --group-mib 256 --matrix-batch-mib 16 \
+    --verify-dispatch --output /tmp/tp-optimizer.json
+```
+
+Compare with `--matrix-batch-mib 0` at the same group target, and repeat
+with `--layout heads`. To isolate the transport target, use two ranks,
+`--matrices 18 --shape 32 32768 --layout whole --matrix-batch-mib 0`
+and compare `--group-mib 64` and `256`. This gives 72 MiB of complete FP32
+gradients and changes the number of microgroups. Each JSON includes per-rank
+latencies, planned group sizes, host slot bytes and hashes of the final
+drained model and optimizer tensors. Dispatch diagnostics record the ordered
+all-to-all task IDs and the shapes entering Muon on each rank.
+
+Use the largest rank time for each step before taking the median and p95.
+Compare host slot bytes alongside latency when changing the transport target.
+The target describes complete FP32 gradients per microgroup. Several buffers
+and overlapping groups can be live together. To measure overlap on NVIDIA,
+collect a separate device timeline for the same configuration and inspect DP
+reduction, TP exchange and host transfers against the compute streams. Restore
+uninstrumented execution for the final step timing.

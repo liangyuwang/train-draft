@@ -7,6 +7,7 @@ gradient statistics, and versioned publication.
 
 Navigation: [contracts](#contracts-and-common-logic), [TP task execution](#tp-task-execution),
 [runtime hyperparameters](#runtime-hyperparameters),
+[eager matrix batching](#eager-muon-matrix-batching),
 [optional compilation](#optional-optimizer-computation-compilation),
 [independent matrix units](#independent-matrix-units-and-per-head-muon),
 [placement](#placement-and-offload), [extensions](#adding-an-algorithm),
@@ -117,6 +118,44 @@ Checkpoints preserve the baseline configuration, bindings and optimizer state.
 The caller saves scheduler state (or its deterministic recipe and step index)
 and supplies the next step's controls after restoring. The nanoGPT recipe does
 this for warmup/cosine schedules with both AdamW and Muon.
+
+## Eager Muon matrix batching
+
+`ParameterStore` and `ParameterStore.from_plan` accept
+`optimizer_matrix_batch_bytes`. A positive budget lets eager Muon process
+compatible matrices together inside one ready optimizer bucket or on one
+host rank inside one ready TP optimizer microgroup. Matrices
+separated by other built-in calculations can share a batch when the input
+and candidate buffer ranges allow the writes to move earlier. The store
+receives each candidate in the original parameter order.
+The default of zero selects per-parameter execution. Admission charges 64
+bytes per input element for packing and FP32 temporaries. For example, two
+2048×2048 matrices require a budget of at least 512 MiB. The budget applies
+to the explicit tensor workspace of each batched calculation. Native GEMM workspace,
+other live calculations and allocator overhead also contribute to device peak
+memory.
+
+The fast path uses FP32 orthogonalization at full matmul precision. BF16
+gradients can still enter through the usual FP32 gradient scaling.
+The matrices must have the same shape, dtype, physical compute device (including index),
+effective optimizer configuration and update count. Muon stacks them along a
+new leading dimension and normalizes and orthogonalizes each independently.
+The Newton–Schulz products use PyTorch batched matmul over the last two
+dimensions, so each batch member forms its own Gram matrix.
+Each parameter's candidate buffers receive its direction and momentum.
+The storage owner still controls acceptance, updates and publication. Matmul
+kernels can round differently when given a batch.
+
+CPU-offloaded Muon may batch the continuation of an ordinary bucket on its
+compute device after H2D. In a managed TP microgroup the graph first stages
+complete local units or gathers shards and assembles complete gradients on
+the assigned rank. The store stages the required optimizer state on that
+device and can then batch matching tasks. Head-wise Muon preserves both
+the task and head dimensions. Each task owns its candidate until the planned
+copy and commit. Replicated optimizer states (including multiple HSDP
+copies), compiled optimizer calls and custom calculations use their
+individual task boundaries. The [completed-step benchmark](runtime_profiling.md#optimizer-step-comparisons)
+compares scheduling and matrix batching independently.
 
 ## Optional optimizer computation compilation
 
@@ -269,10 +308,10 @@ local_bindings = collect_optimizer_parameter_shards(model, parameter_names)
 all_bindings = tuple(binding for packet in bindings_from_all_ranks for binding in packet)
 muon = OptimizerConfig(kind="muon", lr=0.02)
 plan = plan_bucket_layout(
-    global_parameter_descriptions, groups,
+    global_parameter_descriptions, groups, rank_stages=rank_stages,
     optimizer_parameter_shards=all_bindings,
     optimizer_configs={"attention.qkv.weight": muon, "attention.projection.weight": muon},
-    optimizer_group_bytes=64 << 20,
+    optimizer_group_bytes=256 << 20,
 )
 ```
 
@@ -291,16 +330,24 @@ Only task hosts allocate full state in `store.optimizer_unit_states`. Explicit
 optimizer subgroups retain one full task-state copy per subgroup copy. Persistent
 state limits include these tensors, with their actual shapes and CPU/device location.
 
-The graph preserves DP reduction, finite acceptance, global clipping, reader
-retirement and publication. It admits at most `optimizer_window` microgroups and
-can gather a following group while another group's optimizer math executes.
+Device-gradient DP reductions can start after each bucket's last contribution
+and overlap later backward work. Managed TP optimizer groups start after all
+rank-local bucket reductions, optimizer prerequisites and any global clipping
+or finite check. The graph admits at most `optimizer_window` microgroups.
+Within a window, a following gather can overlap the current group's math,
+and D2H from a previous group can overlap independent work. Each group's
+own math waits for its gather, and its output copy waits for its scatter.
+CPU-resident task state is staged on the optimizer compute lane before use.
+Actual overlap depends on queue availability, backend and hardware.
 Transport buffers and next-state candidates retire before reusing a window slot.
 Host transfer slots and known device payload are budgeted; kernel workspace remains
 explicitly unknown when the algorithm supplies no estimate. CPU-gradient/device-master
 publication mirrors have a longer, separately budgeted lifetime through publication.
-`optimizer_group_bytes` bounds fused gradient payload, not all scratch memory;
-an indivisible oversized unit forms its own group. No group concatenates independent
-matrices into one optimizer call.
+`optimizer_group_bytes` defaults to 256 MiB and targets the FP32 gradient
+payload per microgroup. An indivisible oversized task forms its own group.
+A larger target can reduce collective count, increase transfer and candidate
+storage per live group, and leave fewer groups to pipeline. The eager math
+workspace uses its own `optimizer_matrix_batch_bytes` limit.
 
 The execution machinery also supports registered algorithms with independently
 shaped FP32 state tensors. `initial_state_for_shape(shape, config, device=...)`

@@ -1,6 +1,7 @@
 """Packed-store numerical definitions for an existing torch environment only."""
 import importlib.util
 import unittest
+from unittest.mock import patch
 
 from tierweave.core import GroupSpec, TaskContext
 from tierweave.training.state.layout import ParameterLayoutSpec
@@ -48,6 +49,30 @@ class BucketStoreTests(unittest.TestCase):
         copied = store.copy_bucket_update_to_cpu(update, self.ctx)
         store.release_bucket_update(update, loaded)
         return store.apply_bucket_update(copied)
+
+    def test_ready_batch_returns_every_host_slot_if_a_later_packet_fails(self):
+        store, _, _, _ = self.make_store(target=24)
+        self.addCleanup(store.close)
+        store.configure_slots(1, 2, invocation_keys=(tuple(store.entries),))
+        keys = store.bucket_order
+        self.assertEqual(len(keys), 2)
+        packet_views = store._optimizer_packet_views
+
+        def fail_second(host, recipe):
+            if recipe.entries[0].spec.key in store.buckets[keys[1]].keys:
+                raise RuntimeError("second packet failed")
+            return packet_views(host, recipe)
+
+        with patch.object(store, "_optimizer_packet_views", side_effect=fail_second):
+            with self.assertRaisesRegex(RuntimeError, "second packet failed"):
+                store.stage_optimizer_buckets(keys)
+        self.assertEqual(store.pool.active_leases, 0)
+        first, second = store.stage_optimizer_buckets(keys)
+        second.release()
+        self.assertEqual(store.pool.active_leases, 1)
+        self.assertTrue(first.host.tensors)
+        self.assertFalse(second.host.tensors)
+        first.release()
 
     def publish_local(self, store, bucket_id, version):
         bucket = store.buckets[bucket_id]

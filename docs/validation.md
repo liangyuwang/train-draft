@@ -1,5 +1,135 @@
 # Validation boundaries
 
+## TP optimizer microgroup batching (2026-12-11)
+
+The distributed head-wise tests exercise complete QKV row units and
+output-projection column units, and compare updates with independently
+calculated dense head-wise Muon. Two Gloo ranks assemble split units in
+two microgroups with a window of two. Tracing the communicator checks
+gather 0, gather 1, scatter 0, scatter 1 on both steps. Four ranks exercise
+TP2 with sharded DP owners and with replicated optimizer states. The latter
+keep individual task calculations and check the copies for exact agreement.
+The tests also cover streamed weights, CPU master/state, clipping, skipped
+updates, nonfinite gradients, checkpoint restore and staging retirement.
+
+Effective graph dependencies in the four-rank CPU-state fixture require DP
+reductions and acceptance before TP math. With `max_in_flight=64` and
+`optimizer_window=2`, gather 1 and compute 0 have no completion dependency
+in either direction. The same is true for D2H 0 and compute 1. A window of
+one orders both pairs. This checks eligibility for overlap. A CUDA trace
+would be needed to measure physical copy, compute and communication overlap.
+
+The [TP benchmark](runtime_profiling.md#optimizer-step-comparisons) measured
+the slowest rank's completed training step on Apple M4 CPU, Gloo, PyTorch
+2.5.1, FP32, two microbatches, device gradients and CPU master/state. The
+32-matrix cases used 32×32 projections. Each of three rounds permuted the
+order of the previous implementation, the updated scalar path, and a 16 MiB
+matrix workspace. Each variant warmed up for four steps and measured eleven.
+The rows below give pooled p50 / p95 in milliseconds.
+
+| Workload | Before managed batching | Updated, 0 MiB | Updated, 16 MiB |
+| --- | ---: | ---: | ---: |
+| TP2×DP2, ZeRO shard owners, whole matrices assembled on their assigned hosts | 35.88 / 38.14 | 34.58 / 36.34 | 34.87 / 36.57 |
+| TP2, complete heads local to each rank | 18.75 / 19.49 | 18.92 / 19.65 | 16.41 / 17.38 |
+
+Local heads shortened the median step by 13.3% relative to zero workspace.
+Across TP2×DP2, eight orthogonalizations per rank became one, with mixed
+step-time results across rounds. The final change moved custom store
+dispatch outside the group lock. An additional 11 steps per configuration
+on that checkout gave 35.53 / 33.79 ms for assembled matrices and 19.05 /
+16.45 ms for local heads (p50, off / on). Final losses and per-rank hashes
+of weights, gradients and momentum matched across variants. The collective
+order, logical task counts and required host slots matched at a fixed
+transport target.
+
+With matrix batching disabled, 18 whole 32×32768 projections supplied
+72 MiB of FP32 gradients to two TP ranks. Four rounds alternated the 64
+and 256 MiB transport targets, with two warmup and five timed steps each.
+The larger target changed two microgroups into one, four all-to-all calls
+per rank into two, and host slot reservations from 136 to 152 MiB per rank.
+The p50 rose from 151.44 to 164.37 ms (+8.5%) and p95 went from 174.04 to
+170.93 ms. All four round medians favored the smaller target. This CPU
+comparison does not establish a latency benefit for a 256 MiB default on
+NVIDIA GPUs.
+
+Full unittest discovery on the final checkout ran 2,359 tests in 139.3
+seconds, with 45 skips and zero failures. This includes the real Gloo
+collective sequence, scalar and batched candidate rollback, and the
+lock/candidate visibility of custom store callbacks.
+
+## Training bucket default and Muon dispatch (2026-12-11)
+
+With the 256 MiB gradient target, two 128 MiB FP32 gradients fill a bucket
+exactly and the next parameter starts a new bucket. A ten-layer nanoGPT
+with width 128, FP32 per-head Muon, a 16 MiB matrix workspace and two
+microbatches ran two steps on Apple M4 CPU with both the old 4 MiB target
+and the new default. The layout went from 22 to 21 buckets and the planned
+host transfer slots from 80.14 to 107.33 MiB. Step losses and versions
+matched. The maximum absolute difference across 212 final weight and
+optimizer tensors was 1.20e-7 or less. Both stores retired their staging leases.
+
+On PyTorch 2.5.1 CPU, four independent 8×16 matrices with five Muon
+Newton–Schulz iterations produced 60 `aten::mm` calls on the individual
+path. In one batch, the profiler observed two stacks (gradients and momenta)
+and 15 `aten::bmm` calls. The existing four-head tensor input also used
+15 batched products, with no cross-parameter stacking.
+
+Full unittest discovery ran 2,355 tests in 140.9 seconds with 45 skips and
+zero failures. Gloo exercised four-rank TP2×DP2 and TP2×HSDP head ownership
+and the two-rank path that assembles a head split across TP shards.
+
+## Ready optimizer tasks and same-device Muon batches (2026-12-11)
+
+The [completed-step benchmark](runtime_profiling.md#optimizer-step-comparisons)
+compares the original graph at `74d0360` with the updated graph at two eager
+Muon workspace budgets, zero and 16 MiB. Runs used Apple M4 CPU, CPython
+3.11.10, PyTorch 2.5.1, one Torch thread and two executor CPU workers. Each
+round warmed up for four steps and measured 13 complete steps, including
+backward, clipping, optimizer updates and weight publication. Six rounds
+balanced the order of the three variants. All used FP32, resident weights,
+device-gradient placement, CPU master and optimizer state, and two microbatches.
+
+| Workload | Original step | Merged tasks, 0 MiB | Merged tasks, 16 MiB | Logical tasks before → after |
+| --- | ---: | ---: | ---: | ---: |
+| 64 independent 32×32 matrices, one per bucket (0.066M parameters) | 52.554 ms | 49.150 ms | 49.350 ms | 865 → 736 |
+| Same matrices, four per bucket | 27.681 ms | 26.687 ms | 20.288 ms | 241 → 208 |
+| Four-layer nanoGPT with width 128, sequence length 32, batch size 2 per microbatch (0.857M parameters) | 27.026 ms | 26.893 ms | 27.016 ms | 144 → 133 |
+
+These values are medians of the six round medians. Merging tasks shortened
+each matrix-bank step in all six paired rounds. For the four-matrix buckets,
+enabling Muon batching shortened the step by a further 20.4–27.8% across the
+six rounds. Single-matrix buckets had zero batched calls under both budgets.
+
+On dense GPT, merging tasks reduced actual backend submissions from 139 to
+128, with four of six rounds faster. Dispatch tracing confirmed that the
+eight MLP matrices now used two orthogonalization calls, each covering four
+matrices. The original per-head attention batches kept their geometry.
+Adding matrix batching slowed four of six dense GPT rounds. The completed
+step with both changes was within 0.01 ms of the original median, with no
+consistent latency improvement on this model.
+
+In separate deterministic two-step checks, both updated variants matched
+`74d0360` byte for byte after each step for the loss, gradients, master and
+published weights, backing and optimizer states (321 tensors per matrix-bank
+case and 147 for dense GPT). Versions and drained readers also matched.
+Deep-copying the registered algorithms preserved the same batch shapes.
+Replacing a calculation on the instance or class, or replacing its Python
+code in place, selected the ordinary calls with their original operands.
+
+Four Gloo ranks checked that only the unique owners computed batched directions
+and that loss, published weights, momentum and restored checkpoints matched the
+per-matrix reference. Graph tests compare collective order and reader and slot
+fences across ranks. Mixed-placement tests cover CPU gradients with a device
+continuation, resident and streamed weights, split master/state placement and
+a skipped update between two accepted steps. Injected allocation failures check
+that candidate writes leave authoritative state intact and that an unconfirmed
+device completion retains its leases. macOS CPU runs exercise the logical
+transfer boundaries. NCCL, physical H2D overlap, GPU peak memory and NVIDIA
+training-step latency remain unmeasured here.
+
+Full unittest discovery ran 2,354 tests in 141.4 seconds, with 45 skips
+and zero failures. The two-device CUDA isolation case was among the skips.
+
 ## Training recompute RNG and bound logical tasks (2026-12-11)
 
 On Apple M4 CPU, adding a sampling `__call__` wrapper or replacing the code
