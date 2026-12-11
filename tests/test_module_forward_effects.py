@@ -122,6 +122,79 @@ class ForwardEffectTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, 'changed'):
                     block.backward(record, torch.ones_like(record.output), lease, self.sink())
 
+    def test_recompute_after_rng_free_call_changes(self):
+        torch = self.torch
+        from tierweave.core.module_effects import declare_composed_forward_rng
+
+        for when in ('before_adapter', 'before_forward', 'after_forward'):
+            for mutation in ('call', 'forward_code'):
+                with self.subTest(when=when, mutation=mutation):
+                    class Scale(torch.nn.Module):
+                        def __init__(self):
+                            super().__init__()
+                            self.weight = torch.nn.Parameter(torch.ones(32))
+
+                        def forward(self, value):
+                            return value * self.weight
+
+                    def masked(self, value):
+                        return value * self.weight * value.new_empty(value.shape).uniform_()
+
+                    def mutate():
+                        if mutation == 'call':
+                            Scale.__call__ = masked
+                        else:
+                            Scale.forward.__code__ = masked.__code__
+
+                    child = self.declare(Scale(), False)
+                    module = declare_composed_forward_rng(torch.nn.Sequential(child), (child,))
+                    if when == 'before_adapter':
+                        mutate()
+                    block, lease = self.prepare(module)
+                    if when == 'before_forward':
+                        mutate()
+                    value = torch.ones(32)
+                    record = block.forward(value, lease, 0)
+                    torch.rand(5)
+                    rng = torch.get_rng_state().clone()
+                    sink = self.sink()
+                    sink.accumulate = Mock()
+                    if when == 'after_forward':
+                        mutate()
+                        with self.assertRaisesRegex(RuntimeError, 'changed'):
+                            block.backward(record, value, lease, sink)
+                        sink.accumulate.assert_not_called()
+                    else:
+                        gradient = block.backward(record, value, lease, sink)
+                        torch.testing.assert_close(gradient, record.output)
+                        sink.accumulate.assert_called_once()
+                        key, gradient = sink.accumulate.call_args.args
+                        self.assertEqual(key, '0.weight')
+                        torch.testing.assert_close(gradient, record.output)
+                    self.assertTrue(torch.equal(torch.get_rng_state(), rng))
+
+    def test_rng_free_forward_changed_to_opaque_callable_requires_rebuild(self):
+        torch = self.torch
+
+        class Identity(torch.nn.Identity):
+            pass
+
+        module = self.declare(Identity(), False)
+        block, lease = self.prepare(module)
+
+        class Random:
+            def __call__(self, value):
+                return value * torch.rand_like(value)
+
+        Identity.__call__ = Random()
+        with self.assertRaisesRegex(RuntimeError, 'opaque.*rebuild'):
+            block.forward(torch.ones(8), lease, 0)
+        block, lease = self.prepare(module)
+        value = torch.ones(8)
+        record = block.forward(value, lease, 0)
+        actual = block.backward(record, value, lease, self.sink())
+        torch.testing.assert_close(actual, record.output)
+
     def test_builtin_composition_requires_all_explicit_child_contracts(self):
         torch = self.torch
         from tierweave.core.module_effects import get_forward_rng_contract

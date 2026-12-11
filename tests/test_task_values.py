@@ -211,13 +211,13 @@ class TaskValueExecutionTests(unittest.TestCase):
 
     def test_warm_bound_runs_use_current_values_without_rebuilding_analysis(self):
         template = TaskGraph()
-        template.add(Task("source", Lane.CPU, lambda context: context.bindings.payload))
+        template.add(Task("source", Lane.CPU, lambda context: context.bindings))
         template.add(Task("value", Lane.CPU, TaskValue("source", item=0), ("source",)))
         plan = template.execution_plan()
         with ThreadBackend() as backend:
             executor = Executor(backend)
             for marker in (_Payload(), _Payload()):
-                bound = template.bind(SimpleNamespace(payload=(marker,)))
+                bound = template.bind((marker,))
                 self.assertIs(bound.execution_plan(), plan)
                 self.assertEqual(bound.execution_signature(), template.execution_signature())
                 with patch("tierweave.core.graph._topological_order", side_effect=AssertionError("repeated analysis")), \

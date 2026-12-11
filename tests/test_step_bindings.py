@@ -6,12 +6,13 @@ import unittest
 from unittest.mock import Mock, patch
 import weakref
 
-from tierweave.training.adapters.contracts import Invocation
-from tierweave.core import Lane, Task, TaskContext, TaskGraph
-from tierweave.runtime import Residency
+from tierweave.core import Lane, StepContext, Task, TaskContext, TaskGraph, TaskValue
+from tierweave.runtime import Executor, Residency, ThreadBackend
 from tierweave.training import ParameterSpec, UpdateGraphBuilder
+from tierweave.training.adapters.contracts import Invocation
 from tierweave.training.compilation.blocks import FunctionalStageLowerer
 from tierweave.training.compilation.bindings import StepBindings, bind_step_graph
+from tierweave.training.pipeline.common import communication_retirement_tasks
 
 
 class Payload:
@@ -23,6 +24,64 @@ def context(task, values=None, backend=None):
 
 
 class StepBindingsTests(unittest.TestCase):
+    def test_custom_context_lookup_runs_for_communication_retirement(self):
+        class Bindings:
+            def __init__(self):
+                self.reads = 0
+                self.context = StepContext(0, "training")
+
+            @property
+            def step_context(self):
+                self.reads += 1
+                return self.context
+
+        graph = TaskGraph()
+        graph.add(Task("broadcast", Lane.CPU_COMM, lambda ctx: None, communication_order=0))
+        joins = communication_retirement_tasks(graph, "phase")
+        graph.add(Task("result", Lane.CPU, lambda ctx: ctx.bindings.reads, joins))
+        bindings = Bindings()
+        with ThreadBackend(workers=1) as backend:
+            result = Executor(backend).run(graph.bind(bindings), outputs=("result",))
+        self.assertEqual(result.outputs["result"], 3)
+
+    def test_logical_join_validates_custom_step_context(self):
+        graph = TaskGraph()
+        graph.add(Task("join", Lane.CPU, TaskValue()))
+        with ThreadBackend() as backend, self.assertRaisesRegex(TypeError, "StepContext"):
+            Executor(backend).run(graph.bind(SimpleNamespace(step_context=7)))
+
+    def test_static_step_context_validation_uses_the_actual_type(self):
+        class PretendContext:
+            step_index = 0
+
+            @property
+            def __class__(self):
+                raise AssertionError("context validation invoked a custom attribute")
+
+        with self.assertRaisesRegex(TypeError, "StepContext"):
+            StepBindings(0, (), None, 1.0, step_context=PretendContext())
+
+        class CustomContext(StepContext):
+            pass
+
+        context = CustomContext(0, "training")
+        self.assertIs(StepBindings(0, (), None, 1.0, step_context=context).step_context, context)
+
+    def test_only_standard_step_bindings_elide_the_join_submission(self):
+        class CustomBindings(StepBindings):
+            pass
+
+        graph = TaskGraph()
+        graph.add(Task("join", Lane.CPU, TaskValue()))
+        with ThreadBackend() as backend:
+            executor = Executor(backend)
+            for kind, submissions in ((StepBindings, 0), (CustomBindings, 1), (StepBindings, 0)):
+                bindings = kind(0, (), None, 1.0, step_context=StepContext(0, "training"))
+                with self.subTest(kind=kind), patch.object(backend._pool, "submit", wraps=backend._pool.submit) as submit:
+                    result = executor.run(bind_step_graph(graph, bindings), outputs=("join",))
+                    self.assertIsNone(result.outputs["join"])
+                    self.assertEqual(submit.call_count, submissions)
+
     def test_binding_changes_only_actions_and_preserves_context_completion_tracking(self):
         marker = object()
 

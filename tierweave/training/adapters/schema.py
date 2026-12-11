@@ -6,11 +6,9 @@ Parameter injection is shared through runtime.backends.module.
 """
 from __future__ import annotations
 
-import sys
-from types import GetSetDescriptorType
 from typing import Any
 
-from ...core.module_effects import get_forward_rng_contract
+from ...core.module_effects import ForwardCallGuard, get_forward_rng_contract
 
 
 _ABSENT = object()
@@ -18,76 +16,12 @@ _FIELDS = ("_tierweave_component_info", "_tierweave_component_binding", "_tierwe
            "parallel_group", "parallel_process_group", "parallel_signature", "parallel_adapter",
            "parallel_communication", "parallel_routing",
            "_tierweave_forward_rng", "_tierweave_parameter_sharding_contract")
-_LOOKUP_FIELDS = ("__getattribute__", "__getattr__", "__dict__")
-
-
-class _AbsentMetadata:
-    """Prove a group of missing attributes still takes ordinary Torch lookup."""
-
-    def __init__(self, modules: tuple[Any, ...]) -> None:
-        # Metadata-only callers need not import Torch. A native nn.Module
-        # instance necessarily has its module runtime loaded already.
-        module_type = getattr(sys.modules.get("torch.nn"), "Module", None)
-        # Torch FX keeps the original method when it temporarily patches
-        # nn.Module.__getattr__. Use that independent reference when available.
-        torch_getattr = getattr(sys.modules.get("torch.fx._symbolic_trace"), "_orig_module_getattr", None)
-        self.classes = {}
-        bases = {}
-        if module_type is not None and torch_getattr is not None:
-            dictionary = vars(module_type).get("__dict__")
-            expected = (object.__getattribute__, torch_getattr, dictionary)
-            for child in modules:
-                cls = type(child)
-                if (type(cls) is not type or cls in self.classes or module_type not in cls.__mro__
-                        or type(dictionary) is not GetSetDescriptorType):
-                    continue
-                namespaces = tuple(vars(base) for base in cls.__mro__)
-                if any(next((ns[name] for ns in namespaces if name in ns), _ABSENT) is not original
-                       for name, original in zip(_LOOKUP_FIELDS, expected)):
-                    continue
-                if any(name in ns for ns in namespaces for name in _FIELDS):
-                    continue
-                self.classes[cls] = cls.__mro__
-                for base, ns in zip(cls.__mro__, namespaces):
-                    if base not in bases:
-                        names = (*_FIELDS, *_LOOKUP_FIELDS)
-                        absent = frozenset(name for name in names if name not in ns)
-                        present = tuple((name, ns[name]) for name in names if name in ns)
-                        bases[base] = (ns, ns.keys(), absent, present)
-        self.bases = tuple(bases.values())
-
-    def classes_current(self) -> bool:
-        for cls, mro in self.classes.items():
-            if cls.__mro__ is not mro:
-                return False
-        for namespace, keys, absent, present in self.bases:
-            if not keys.isdisjoint(absent):
-                return False
-            for name, previous in present:
-                if namespace.get(name, _ABSENT) is not previous:
-                    return False
-        return True
-
-    @staticmethod
-    def matches(module: Any, present: tuple[tuple[str, Any], ...], absent: frozenset[str]) -> bool:
-        namespace = module.__dict__
-        if type(namespace) is not dict or not namespace.keys().isdisjoint(absent):
-            return False
-        for name, original in present:
-            if namespace.get(name, _ABSENT) is not original:
-                return False
-        # nn.Module.__getattr__ consults each live registry on a Python miss.
-        for name in ("_parameters", "_buffers", "_modules"):
-            registry = namespace.get(name)
-            if type(registry) is not dict or not registry.keys().isdisjoint(absent):
-                return False
-        return True
 
 
 class ModuleSchema:
     """Cached topology, schema and explicit metadata; never cached tensor data."""
 
-    def __init__(self, module: Any, *, freeze_call: bool = False) -> None:
+    def __init__(self, module: Any, *, freeze_call: bool = False, recompute: bool = False) -> None:
         self.module = module
         named_modules = getattr(module, "named_modules", None)
         self.nodes = tuple(named_modules()) if callable(named_modules) else (("", module),)
@@ -97,17 +31,8 @@ class ModuleSchema:
                              and isinstance(getattr(child, "_buffers", None), dict) for child in self.modules)
         self._topology = tuple((child, tuple(child._modules.items()), frozenset(child._parameters),
                                 frozenset(child._buffers)) for child in self.modules) if self._standard else ()
-        self._absence = _AbsentMetadata(self.modules)
-        metadata = []
-        for child in self.modules:
-            fields = tuple((name, getattr(child, name, _ABSENT)) for name in _FIELDS)
-            present = tuple(item for item in fields if item[1] is not _ABSENT)
-            absent = frozenset(name for name, value in fields if value is _ABSENT)
-            cls = type(child)
-            if type(cls) is not type or cls not in self._absence.classes:
-                cls = None
-            metadata.append((child, cls, fields, present, absent))
-        self._metadata = tuple(metadata)
+        self._metadata = tuple((child, tuple(getattr(child, field, _ABSENT) for field in _FIELDS))
+                               for child in self.modules)
         self._rng_guards = tuple(
             (child.get_submodule(path) if path else child, name, value)
             for child in self.modules for contract in (get_forward_rng_contract(child),)
@@ -115,16 +40,23 @@ class ModuleSchema:
         )
         self._effect_hooks = ()
         self._effect_forwards = ()
+        self.replay_rng = True
+        contract = get_forward_rng_contract(module)
+        rng_free = contract is not None and not contract.uses_rng
+        declared = getattr(module, "_tierweave_forward_rng", None)
+        calls = contract.call_guard if contract is not None else None
+        if calls is None and (freeze_call or (recompute and declared is not None and not declared.uses_rng)):
+            calls = ForwardCallGuard.capture(self.modules)
+        self._frozen_calls = calls if freeze_call else None
+        self._recompute_calls = (calls if recompute and not freeze_call
+                                 and declared is not None and not declared.uses_rng else None)
         self._call_guards = tuple(
             (child, type(child), field, getattr(type(child), field, _ABSENT), child.__dict__.get(field, _ABSENT))
             for child in self.modules for field in (
                 "__call__", "_call_impl", "_wrapped_call_impl", "_compiled_call_impl",
                 "__getattr__", "__getattribute__", "__setattr__",
             )
-        ) if freeze_call else ()
-        self.replay_rng = True
-        contract = get_forward_rng_contract(module)
-        rng_free = contract is not None and not contract.uses_rng
+        ) if freeze_call and self._frozen_calls is None else ()
         if freeze_call or rng_free:
             import torch.nn.modules.module as module_runtime
 
@@ -144,10 +76,24 @@ class ModuleSchema:
                 ) + tuple((module_runtime, name, tuple(getattr(module_runtime, name).items()))
                           for name in global_names)
                 self.replay_rng = not rng_free or any(entries for _, _, entries in self._effect_hooks)
-                self._effect_forwards = tuple(
-                    (child, getattr(type(child), "forward", _ABSENT), child.__dict__.get("forward", _ABSENT))
-                    for child in self.modules
-                )
+                if self._frozen_calls is None:
+                    self._effect_forwards = tuple(
+                        (child, getattr(type(child), "forward", _ABSENT), child.__dict__.get("forward", _ABSENT))
+                        for child in self.modules
+                    )
+
+    def recompute_calls(self) -> ForwardCallGuard | None:
+        """Share call evidence across records while it describes the actual forward."""
+        calls = self._recompute_calls
+        if calls is not None and not calls.matches():
+            # The declaration belonged to the previous implementation. Snapshot
+            # RNG from this invocation onward, preserving older records' guards.
+            calls = ForwardCallGuard.capture(self.modules)
+            if calls is None:
+                raise RuntimeError("Forward call changed to an opaque implementation; rebuild the adapter")
+            self.replay_rng = True
+            self._recompute_calls = calls
+        return self._recompute_calls
 
     def check_topology(self) -> None:
         if not self._standard:
@@ -169,14 +115,8 @@ class ModuleSchema:
                 raise RuntimeError("Module topology or parameter layout declarations changed; rebuild the adapter")
 
     def check_metadata(self) -> None:
-        classes_current = self._absence.classes_current()
-        for child, cls, fields, present, absent in self._metadata:
-            if classes_current and type(child) is cls and self._absence.matches(child, present, absent):
-                continue
-            # A custom getter or equality comparison can change a later class.
-            # The original class evidence no longer covers this pass.
-            classes_current = False
-            for field, original in fields:
+        for child, values in self._metadata:
+            for field, original in zip(_FIELDS, values):
                 current = getattr(child, field, _ABSENT)
                 if field == "_tierweave_forward_rng" and current is not original:
                     raise RuntimeError("Forward RNG declaration changed; rebuild the adapter")
@@ -209,6 +149,8 @@ class ModuleSchema:
             if (type(child) is not owner_type or getattr(owner_type, field, _ABSENT) is not class_value
                     or child.__dict__.get(field, _ABSENT) is not instance_value):
                 raise RuntimeError("Module call implementation changed; rebuild the adapter")
+        if self._frozen_calls is not None and not self._frozen_calls.matches():
+            raise RuntimeError("Module call implementation changed; rebuild the adapter")
 
     def training(self) -> tuple[bool, ...]:
         return tuple(child.training for child in self.modules)

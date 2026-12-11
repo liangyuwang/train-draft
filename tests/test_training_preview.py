@@ -230,7 +230,7 @@ class TrainingPreviewTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "[Rr]etained"):
             compile_training_preview(model, config=EngineConfig(max_retained_bytes=223))
 
-    def test_resident_retain_preview_binds_reader_to_compute(self):
+    def test_resident_retain_preview_reuses_the_forward_reader_without_staging(self):
         model = description(2, microbatches=2)
         ranks = tuple(replace(rank, invocations=(rank.invocations[0],
             replace(rank.invocations[1], activation_policy="retain"))) for rank in model.ranks)
@@ -241,10 +241,13 @@ class TrainingPreviewTests(unittest.TestCase):
                 prefix = f"step0/mb{microbatch}"
                 self.assertIn(f"{prefix}/f0/stage", tasks)
                 self.assertIn(f"{prefix}/f0/load", tasks)
-                self.assertNotIn(f"{prefix}/f1/load", tasks)
+                reader = f"{prefix}/f1/load"
+                self.assertNotIn(f"{prefix}/f1/stage", tasks)
+                self.assertIn(reader, tasks[f"{prefix}/f1"]["effective_dependencies"])
+                self.assertIn(reader, tasks[f"{prefix}/b1"]["effective_dependencies"])
                 self.assertNotIn(f"{prefix}/b1/load", tasks)
-                self.assertIn(f"{prefix}/f1", tasks[f"{prefix}/b1/release"]["effective_dependencies"])
-                self.assertIn(f"{prefix}/b1", tasks[f"{prefix}/b1/release"]["effective_dependencies"])
+                release = tasks[f"{prefix}/b1/release"]["effective_dependencies"]
+                self.assertTrue({reader, f"{prefix}/f1", f"{prefix}/b1"}.issubset(release))
 
     def test_unknown_saved_state_is_explicit_and_cannot_pass_a_budget(self):
         model = description(1)

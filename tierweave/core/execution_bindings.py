@@ -13,6 +13,23 @@ from typing import Any
 from .step_context import run_with_step_context
 
 
+class StaticStepContextBindings:
+    """A direct binding subtype promises inert, validated step_context lookup.
+
+    Its step_context must remain None or a StepContext for the execution.
+    Subclasses of an opted-in type can introduce descriptors and use ordinary
+    task dispatch. Exact tuples have no context lookup hooks.
+    """
+
+    __slots__ = ()
+
+    @staticmethod
+    def allows_task_values(bindings: Any) -> bool:
+        kind = type(bindings)
+        return (bindings is None or kind is tuple
+                or (type(kind) is type and kind.__base__ is StaticStepContextBindings))
+
+
 @dataclass(frozen=True)
 class ExecutionAction:
     action: Any
@@ -68,4 +85,4 @@ class BoundTasks(MutableMapping[str, Any]):
         del self._tasks[key]
 
 
-__all__ = ("ExecutionAction", "BoundTasks", "prepare_execution_context")
+__all__ = ("ExecutionAction", "BoundTasks", "StaticStepContextBindings", "prepare_execution_context")

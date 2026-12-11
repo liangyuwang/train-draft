@@ -45,11 +45,8 @@ transfer tasks are absent on this path; CPU optimizer-state transfers and
 host-based publication routes remain explicit. Both component and managed
 optimizer task updates use the same publication choice.
 
-An ordinary retain forward whose weights are all resident acquires its reader
-inside the compute action and carries that lease with its forward record.
-Recompute, cached streamed weights and forwards with a communication contract
-keep a separate weight task. When all requested weights are resident or cached,
-this task acquires readers on the H2D lane without allocating transfer storage.
+When all requested weights are resident or cached for the step, a separate
+H2D-lane task acquires the reader directly from existing weight storage.
 Retained readers retire after backward and all readers must retire before
 publication. Retain lowers record cleanup followed by reader
 release into one CPU task, preserving their failure ordering and retirement

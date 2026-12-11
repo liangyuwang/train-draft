@@ -49,14 +49,8 @@ remain shared [communication operations](../../communication/collectives/moe_rou
 Follow [hot-path development](../../../docs/development/README.md): prepare
 module discovery, aliases, precision and resource bindings at construction;
 warm execution checks cached owners, live handles and current tensor metadata.
-`ModuleSchema` groups absent metadata names for each ordinary Torch module.
-It verifies present fields by identity in the current instance dictionary
-and checks the parameter, buffer and child registries for the missing names.
-This shortcut requires live class lookup to match the original module getter
-saved by Torch FX. If that reference is unavailable, the adapter uses normal
-Python lookup.
-When a module needs ordinary lookup or value comparison, subsequent modules
-in that check also use ordinary lookup because user code can change them.
+`ModuleSchema` reads each guarded metadata field with Python attribute lookup
+and compares it with the value observed at construction.
 `check_execution_contracts()` is the warm admission guard, while
 `validate_parameter_layouts()` performs full structural admission. Prepared
 parameter injection in [runtime](../../runtime/backends/module.py) keeps ordinary module hooks and restores parameters after
@@ -75,8 +69,15 @@ for options, cache ownership, diagnostics and component limitations.
 
 Forward RNG replay may be skipped only with an explicit
 `core.module_effects.ForwardRNGContract`. Unknown implementations and existing
-hooks retain replay. Changing declarations, guarded scalar configuration,
-forward implementations or hooks invalidates a prepared RNG-free adapter.
+hooks retain replay. If an eager module gains a Python `__call__` wrapper or
+its existing `forward` function's code changes, recompute saves the default
+generator state from the next forward onward. Each guarded forward keeps
+its own call evidence. Backward rejects a changed implementation before
+recomputing that record. Replacing the guarded `forward` attribute or
+installing an opaque call wrapper requires rebuilding the adapter. Compiled
+and graph-prepared calls retain their implementation guards. Changing
+declarations, guarded scalar configuration or hooks invalidates a prepared
+RNG-free adapter.
 Use `declare_forward_rng` / `declare_composed_forward_rng` to bind evidence to
 the owned implementation and explicit children. Evidence uses weak references;
 replaced children, changed forwards or copied declarations before adapter

@@ -1,6 +1,5 @@
 """Graphs without effective logical values avoid their execution bookkeeping."""
 from contextlib import contextmanager
-from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -20,7 +19,7 @@ def without_logical_state():
 
 def bound_graph(action):
     graph = TaskGraph()
-    graph.add(Task("source", Lane.COMPUTE, lambda context: context.bindings.value))
+    graph.add(Task("source", Lane.COMPUTE, lambda context: context.bindings[0]))
     graph.add(Task("result", Lane.D2H, action, ("source",)))
     return graph
 
@@ -42,7 +41,7 @@ class EmptyTaskValueExecutionTests(unittest.TestCase):
                 self.assertEqual(empty.outputs, {})
                 self.assertEqual(empty.spans, ())
                 for value in (3, 9):
-                    bound = graph.bind(SimpleNamespace(value=value))
+                    bound = graph.bind((value,))
                     self.assertIs(bound.execution_plan(), plan)
                     with patch("tierweave.core.graph._topological_order",
                                side_effect=AssertionError("warm topology rebuilt")):
@@ -63,7 +62,7 @@ class EmptyTaskValueExecutionTests(unittest.TestCase):
         self.assertIn("result", graph.execution_plan().task_values)
         with OrdinaryBackend() as backend, without_logical_state(), \
                 patch.object(backend._pool, "submit", wraps=backend._pool.submit) as submitted:
-            result = Executor(backend).run(graph.bind(SimpleNamespace(value=7)), outputs=("result",))
+            result = Executor(backend).run(graph.bind((7,)), outputs=("result",))
             self.assertEqual(result.outputs["result"], 7)
             self.assertEqual(submitted.call_count, 2)
             self.assertEqual(backend.capability_reads, 1)
@@ -74,14 +73,14 @@ class EmptyTaskValueExecutionTests(unittest.TestCase):
         with ThreadBackend() as backend:
             executor = Executor(backend, trace=False)
             with without_logical_state():
-                self.assertEqual(executor.run(graph.bind(SimpleNamespace(value=2)),
+                self.assertEqual(executor.run(graph.bind((2,)),
                                               outputs=("result",)).outputs["result"], 2)
             graph.tasks["result"] = graph.tasks["result"].with_action(TaskValue("source"))
             logical_plan = graph.execution_plan()
             self.assertIsNot(logical_plan, ordinary_plan)
             with patch.object(backend._pool, "submit", wraps=backend._pool.submit) as submitted:
                 for value in (5, 8):
-                    result = executor.run(graph.bind(SimpleNamespace(value=value)), outputs=("result",))
+                    result = executor.run(graph.bind((value,)), outputs=("result",))
                     self.assertEqual(result.outputs["result"], value)
                     self.assertEqual(result.spans, ())
                 self.assertEqual(submitted.call_count, 2)
@@ -89,7 +88,7 @@ class EmptyTaskValueExecutionTests(unittest.TestCase):
             self.assertIsNot(graph.execution_plan(), logical_plan)
             self.assertFalse(graph.execution_plan().task_values)
             with without_logical_state():
-                self.assertEqual(executor.run(graph.bind(SimpleNamespace(value=11)),
+                self.assertEqual(executor.run(graph.bind((11,)),
                                               outputs=("result",)).outputs["result"], 12)
 
     def test_backend_policy_can_disable_values_after_an_eligible_run(self):
@@ -98,12 +97,12 @@ class EmptyTaskValueExecutionTests(unittest.TestCase):
         backend, cuda, _ = backend_fixture()
         with backend:
             executor = Executor(backend)
-            result = executor.run(graph.bind(SimpleNamespace(value=4)), outputs=("result",))
+            result = executor.run(graph.bind((4,)), outputs=("result",))
             self.assertEqual(result.outputs["result"], 4)
             self.assertEqual(len(cuda.events), 1)
             graph.scheduling = None
             with without_logical_state():
-                result = executor.run(graph.bind(SimpleNamespace(value=6)), outputs=("result",))
+                result = executor.run(graph.bind((6,)), outputs=("result",))
             self.assertEqual(result.outputs["result"], 6)
             self.assertEqual(len(cuda.events), 3)
 

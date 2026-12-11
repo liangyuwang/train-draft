@@ -106,6 +106,12 @@ recursive polling. CPU joins still require actual completion. Reader management,
 cleanup and version publication remain executable actions. Custom backends keep
 normal callable execution unless they support this contract; CUDA eligibility
 and native dependency expansion belong to [the backend](backends/README.md).
+The executor checks the binding on each run. Unbound graphs, exact tuples
+and standard training `StepBindings` allow logical-value inlining. Custom
+bindings use ordinary submission so reads of `step_context` and their errors
+remain observable. A type can opt in by directly extending
+`StaticStepContextBindings` and guaranteeing an inert, validated context
+throughout execution. Its subclasses need ordinary submission again.
 Executions without eligible logical values use ordinary completion polling and
 submission, without logical waiter maps, a logical completion queue, candidate
 lookups or completion filtering. An empty prepared candidate table also skips

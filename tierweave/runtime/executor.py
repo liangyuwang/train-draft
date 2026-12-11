@@ -14,7 +14,7 @@ from types import MappingProxyType
 from typing import Any, Mapping, Sequence
 
 from ..core.graph import Backend, Completion, GraphExecutionPlan, Lane, Task, TaskContext, TaskGraph
-from ..core.execution_bindings import prepare_execution_context
+from ..core.execution_bindings import StaticStepContextBindings, prepare_execution_context
 from ..core.step_context import run_with_step_context
 from .fused import _ExecutionLease
 from .completion import _ValueCompletion
@@ -188,7 +188,8 @@ class Executor:
         poll_completed = getattr(self.backend, "_poll_completed", None)
         dependencies = plan.dependencies
         task_values = plan.task_values
-        has_task_values = bool(task_values) and getattr(self.backend, "supports_task_values", False) is True
+        has_task_values = (bool(task_values) and StaticStepContextBindings.allows_task_values(graph.execution_bindings)
+                           and getattr(self.backend, "supports_task_values", False) is True)
         consumers = dict(plan.consumer_counts)
         in_degree = dict(plan.in_degree)
         remaining = len(graph.tasks)

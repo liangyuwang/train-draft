@@ -1,5 +1,29 @@
 # Validation boundaries
 
+## Training recompute RNG and bound logical tasks (2026-12-11)
+
+On Apple M4 CPU, adding a sampling `__call__` wrapper or replacing the code
+of the existing `forward` function after preparing an RNG-free block used to
+produce incorrect input and parameter gradients and advance the default
+generator a second time. Both reproductions now match the mask from the
+original forward and preserve the caller's RNG state across backward. Two
+outstanding microbatches also matched when differentiated in reverse order.
+Changing the implementation after a recorded forward was rejected before any
+gradient reached the sink.
+
+A graph with a communication task, its retirement join and a consumer now
+reads a custom binding's `step_context` three times, up from two. A logical
+join alone also raises the expected error for an invalid context. Standard
+training bindings still elide the join submission. The 24-layer,
+32-microbatch resident retain probe matched `54b5ce6` on every lane, with
+3,738 logical tasks and 3,673 backend submissions. The two-step dense AdamW
+state comparison matched the same baseline byte for byte.
+
+Full unittest discovery on CPython 3.11.10 and PyTorch 2.5.1 ran 2,333
+tests in 140 seconds with 44 skips and zero failures. Four-rank Gloo
+training and checkpoint validation passed. The skipped cases require
+unavailable hardware, optional backends or native compilation support.
+
 ## Checked warm decode admission and completion polling (2026-12-10)
 
 On macOS ARM64, CPython 3.11.10 and PyTorch 2.5.1, two GPT adapters checked
@@ -29,10 +53,29 @@ reported `not_run` because this host has no NVIDIA GPU. End-to-end acceptance
 requires completed decode latency and greedy inter-token latency on the
 same NVIDIA workload as the baseline.
 
+## Training guard and reader rollback (2026-12-10)
+
+On Apple M4 CPU, the 24-layer, 32-microbatch identity-block probe produced
+3,738 logical tasks and 3,673 backend submissions, matching `54b5ce6` on
+each lane. In the two-step dense GPT check, loss and all 24 parameters'
+gradients, master and published weights, and both AdamW moments matched the
+parent after each step. All readers retired on both completed steps.
+
+Two guard regressions cover a change to the existing module getter's code
+and an unrelated registered child name with a custom hash. On the failure
+path, injecting an exception into the first CPU forward after reader
+acquisition left one reader outstanding at version zero. `ParameterStore.close()`
+then rejected the undrained store.
+
+Full unittest discovery ran 2,327 tests with 44 skips and zero failures,
+including four-rank Gloo training. This host had no NVIDIA GPU.
+
 ## Training graph and adapter overhead (2026-12-10)
 
-Compared with `54b5ce6` on Apple M4 CPU, using Python 3.11.10, PyTorch 2.5.1,
-one Torch intra-op thread and two backend CPU workers. Both checkouts ran the
+The measurements below compare `54b5ce6` with `e2b0704` on Apple M4 CPU.
+Training has since restored the separate resident reader task and per-field
+Python attribute lookup. Both checkouts used Python 3.11.10, PyTorch 2.5.1,
+one Torch intra-op thread and two backend CPU workers. They ran the
 [same training probe](../scripts/profile_python_overhead.py) with 24 layers,
 hidden size 16, 32 microbatches, batch size 2, sequence length 8, trace off,
 three warmups and 11 timed steps. Times are median drained step wall times.
@@ -55,12 +98,10 @@ contract check, down from 90.3 µs, with the same 1,536 worker checks per step.
 A deterministic two-step run used a two-layer dense GPT, three microbatches
 and resident AdamW. The loss and all 24 parameters' gradients, master weights,
 published weights and both optimizer moments matched byte for byte after each
-step, with no outstanding readers. NVIDIA training latency remains unmeasured.
-The full suite ran 2,290 tests with 44 skips and zero failures. The
-[reader tests](../tests/test_training_resident_acquire.py) cover the original
-lease, custom output access order, failure cleanup and communication boundaries.
-The [schema tests](../tests/test_training_module_guards.py) exercise both the
-ordinary lookup shortcut and changes that require Python attribute lookup.
+step, with no outstanding readers. This study measured training latency on CPU.
+At `e2b0704`, the full suite ran 2,290 tests with 44 skips and zero failures.
+It covered the original lease, custom output access order, failure cleanup,
+communication boundaries and both metadata lookup paths.
 
 ## Training task overhead on Apple M4 CPU (2026-12-10)
 

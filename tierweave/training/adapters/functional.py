@@ -14,6 +14,7 @@ from types import MappingProxyType
 from typing import Any, Mapping
 
 from ...core.weights import WeightView
+from ...core.module_effects import ForwardCallGuard
 from ...core.parameter_layout import ParameterPack, bind_parameter_views
 from ...core.parameter_execution import ParameterCheckPlan, bind_parameter_checks
 from ...core.parameter_sharding import collect_parameter_sharding
@@ -46,6 +47,7 @@ class ForwardRecord:
     input_version: int | None = None
     parameter_layouts: tuple[ParameterPack, ...] = ()
     step_context: StepContext | None = None
+    recompute_calls: ForwardCallGuard | None = None
 
     def release(self) -> None:
         """CPU cleanup task after backward completion and output consumption."""
@@ -60,6 +62,7 @@ class ForwardRecord:
         self.weight_lease = None
         self.parameter_layouts = ()
         self.step_context = None
+        self.recompute_calls = None
 
 
 class FunctionalBlock:
@@ -122,7 +125,8 @@ class FunctionalBlock:
         self._layout_bindings = state.packs
         self._layout_declarations = state.declarations
         self._direct_parameter_views = state.direct
-        self._schema = ModuleSchema(module, freeze_call=compile_options is not None)
+        self._schema = ModuleSchema(module, freeze_call=compile_options is not None,
+                                    recompute=activation_policy == "recompute")
         self._layout_guard = LayoutGuard(state.declarations)
         self._injection = ParameterInjection(module, self.parameter_names, modules=self._schema.modules)
         self._bound_layouts = tuple(binding.bound for binding in self._layout_bindings)
@@ -470,6 +474,7 @@ class FunctionalBlock:
         input_version = self._input_version(input)
         retain = self.activation_policy == "retain"
         parameters, unique, parameter_views, layouts = self._parameters(lease, grad=retain)
+        calls = None if retain else self._schema.recompute_calls()
         replay_rng = not retain and self._schema.replay_rng
         rng = self._rng_operations(lease, input.device) if replay_rng else None
         cpu_rng = rng.get_cpu_state() if rng is not None else None
@@ -500,6 +505,7 @@ class FunctionalBlock:
             input_version=input_version,
             parameter_layouts=layouts,
             step_context=step_context,
+            recompute_calls=calls,
         )
 
     def backward(
@@ -551,6 +557,8 @@ class FunctionalBlock:
                 raise RuntimeError(f"Parameter {key} was updated before all backward uses completed")
         self._check_input(record.input, record.input_version, "between forward and backward")
         retain = self.activation_policy == "retain"
+        if record.recompute_calls is not None and not record.recompute_calls.matches():
+            raise RuntimeError("Forward call implementation changed since the recorded forward; rebuild the adapter")
         if retain:
             if record.weight_lease is not lease or record.parameters is None or record.graph_output is None:
                 raise RuntimeError("Retained backward requires its original forward weight lease and graph")

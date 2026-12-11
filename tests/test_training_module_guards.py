@@ -1,6 +1,5 @@
 """Training guards retain normal Python lookup on mutable module metadata."""
 import importlib.util
-import sys
 import unittest
 from unittest.mock import patch
 
@@ -14,31 +13,43 @@ class TrainingModuleGuards(unittest.TestCase):
         self.nn = nn
         self.schema = ModuleSchema
 
-    def test_ordinary_block_skips_negative_lookups_but_observes_new_registrations(self):
-        from tierweave.training.adapters.schema import _FIELDS
-
+    def test_new_registration_changes_parallel_metadata(self):
         module = self.nn.Sequential(self.nn.Linear(2, 2), self.nn.Identity())
         schema = self.schema(module)
-        code = self.nn.Module.__getattr__.__code__
-        lookups = []
-
-        def observe(frame, event, arg):
-            if event == "call" and frame.f_code is code and frame.f_locals["name"] in _FIELDS:
-                lookups.append(frame.f_locals["name"])
-
-        previous = sys.getprofile()
-        try:
-            sys.setprofile(observe)
-            schema.check_metadata()
-        finally:
-            sys.setprofile(previous)
-        if getattr(sys.modules.get("torch.fx._symbolic_trace"), "_orig_module_getattr", None) is self.nn.Module.__getattr__:
-            self.assertEqual(lookups, [])
         module[1].parallel_group = self.nn.Identity()
         with self.assertRaisesRegex(RuntimeError, "parallel module declarations changed"):
             schema.check_metadata()
 
-    def test_class_shadowing_after_admission_falls_back_to_normal_lookup(self):
+    def test_in_place_getter_change_exposes_new_parallel_signature(self):
+        schema = self.schema(self.nn.Identity())
+
+        def changed_getattr(module, name):
+            if name == "parallel_signature":
+                return "new signature"
+            raise AttributeError(name)
+
+        getter = self.nn.Module.__getattr__
+        self.addCleanup(setattr, getter, "__code__", getter.__code__)
+        getter.__code__ = changed_getattr.__code__
+        with self.assertRaisesRegex(RuntimeError, "parallel module declarations changed"):
+            schema.check_metadata()
+
+    def test_metadata_lookup_leaves_unrelated_child_name_alone(self):
+        hashed = []
+
+        class Name(str):
+            def __hash__(self):
+                hashed.append(self)
+                return super().__hash__()
+
+        module = self.nn.Sequential()
+        module.add_module(Name("child"), self.nn.Identity())
+        schema = self.schema(module)
+        hashed.clear()
+        schema.check_metadata()
+        self.assertEqual(hashed, [])
+
+    def test_class_shadowing_after_admission_changes_parallel_metadata(self):
         class Base(self.nn.Identity):
             pass
 

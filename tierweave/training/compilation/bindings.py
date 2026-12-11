@@ -7,12 +7,12 @@ from types import MappingProxyType
 from typing import Any, Callable, Mapping
 
 from ...core.graph import TaskContext, TaskGraph
-from ...core.execution_bindings import ExecutionAction as _BoundAction
+from ...core.execution_bindings import ExecutionAction as _BoundAction, StaticStepContextBindings
 from ...core.step_context import StepContext
 
 
 @dataclass(frozen=True)
-class StepBindings:
+class StepBindings(StaticStepContextBindings):
     version: int
     batches: tuple[Any, ...]
     loss_fn: Callable[[Any, Any], Any] | None
@@ -32,7 +32,7 @@ class StepBindings:
         object.__setattr__(self, "batches", tuple(self.batches))
         object.__setattr__(self, "optimizer_configs", MappingProxyType(dict(self.optimizer_configs)))
         if self.step_context is not None:
-            if not isinstance(self.step_context, StepContext):
+            if not issubclass(type(self.step_context), StepContext):
                 raise TypeError("step_context must be a StepContext or None")
             if self.step_context.step_index != self.version:
                 raise ValueError("Step context index must match the bound parameter version")
