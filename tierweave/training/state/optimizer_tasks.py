@@ -12,7 +12,8 @@ from types import MappingProxyType
 from typing import Any
 
 from ..optimizers import get_optimizer
-from ..optimizers.eager import can_stage_task_batch, eager_optimizer_math
+from ..optimizers.eager import eager_optimizer_math
+from ..optimizers.matrix_batch import can_stage_task_batch, matrix_batch_chunks
 from ..optimizers.runtime import resolve_optimizer_config
 
 
@@ -158,7 +159,10 @@ class _OptimizerTasks:
                 or not math.isfinite(coefficient) or coefficient < 0):
             raise ValueError("Gradient coefficient must be finite and nonnegative")
 
-    def _task_request(self, task_id: str, full_gradient: Any, version: int, ctx: Any) -> tuple:
+    def _stage_task_states(self, states):
+        return {name: value.to(device=self.device, non_blocking=True) for name, value in states.items()}
+
+    def _task_request(self, task_id: str, full_gradient: Any, version: int, ctx: Any, *, stage: bool = True) -> tuple:
         import torch
 
         state = self.optimizer_unit_states.get(task_id)
@@ -181,7 +185,7 @@ class _OptimizerTasks:
             raise ValueError("Optimizer no longer declares independent matrix-batch semantics")
         if algorithm.plan(task.math_shape, config).signature != task.math_plan.signature:
             raise ValueError("Optimizer task math plan changed")
-        inputs = {name: value.to(device=self.device, non_blocking=True) for name, value in state.states.items()}
+        inputs = self._stage_task_states(state.states) if stage else state.states
         return _task_math_gradient(full_gradient, task), inputs, config, state.optimizer_step + 1
 
     def _task_candidate(self, task_id: str, full_gradient: Any, version: int, request: tuple,
@@ -225,9 +229,10 @@ class _OptimizerTasks:
             return {key: compute_task(key, full_gradients[key], coefficient, version, ctx) for key in hosted}
         budget = self._optimizer_matrix_batch_bytes
         requests, targets, candidates, registered = [], [], {}, {}
+        results = ()
         try:
             with self.lock, torch.no_grad():
-                if (budget and len(hosted) > 1 and self._optimizer_compile_options is None
+                if (budget and len(hosted) > 1
                         and type(coefficient) in (int, float)
                         and all(key in self.optimizer_unit_states
                                 and ("task", key) not in self._replicated_optimizer_boundaries for key in hosted)
@@ -236,16 +241,31 @@ class _OptimizerTasks:
                              self.optimizer_tasks[key].optimizer, self.optimizer_tasks[key].math_shape)
                             for key in hosted), budget)):
                     self._check_task_coefficient(coefficient)
-                    for key in hosted:
-                        requests.append(self._task_request(key, full_gradients[key], version, ctx))
-                    targets = [None] * len(requests)
-                    results = eager_optimizer_math(tuple(requests), "update", coefficient, targets, budget)
-                    for key, request, result in zip(hosted, requests, results, strict=True):
-                        candidates[key] = self._task_candidate(key, full_gradients[key], version, request, result)
-                    ctx.retain(*candidates.values())
-                    registered = candidates
-                    self._optimizer_task_candidates.update(candidates)
-                    return candidates
+                    compiled = self._optimizer_compile_options is not None
+                    inputs = tuple(self._task_request(key, full_gradients[key], version, ctx, stage=False)
+                                   for key in hosted)
+                    chunks = ()
+                    if compiled:
+                        # A declared microgroup has a single state residency.
+                        # Test its actual settings, steps and tensor geometry before H2D.
+                        cpu_state = self.optimizer_tasks[hosted[0]].state_residency == "cpu"
+                        chunks = matrix_batch_chunks(inputs, "update", coefficient, None, budget,
+                                                     cpu_state_inputs=cpu_state)
+                    if not compiled or chunks:
+                        for value, state, config, step in inputs:
+                            requests.append((value, self._stage_task_states(state), config, step))
+                        targets = [None] * len(requests)
+                        if chunks:
+                            results = self._optimizer_math(("microgroup", group_id), tuple(requests),
+                                coefficient=coefficient, matrix_batches=chunks, destinations=targets)
+                        else:
+                            results = eager_optimizer_math(tuple(requests), "update", coefficient, targets, budget)
+                        for key, request, result in zip(hosted, requests, results, strict=True):
+                            candidates[key] = self._task_candidate(key, full_gradients[key], version, request, result)
+                        ctx.retain(*candidates.values())
+                        registered = candidates
+                        self._optimizer_task_candidates.update(candidates)
+                        return candidates
 
             # Allow copy/commit on other lanes between ordinary task calls.
             for key in hosted:
@@ -267,7 +287,7 @@ class _OptimizerTasks:
                 if complete is not None:
                     sources = tuple(self.optimizer_unit_states.get(key) for key in hosted)
                     try:
-                        complete(resources=(self, sources, ctx, full_gradients, requests, targets,
+                        complete(resources=(self, sources, ctx, full_gradients, requests, targets, results,
                                             candidates, registered))
                     except BaseException as completion_error:
                         raise error from completion_error

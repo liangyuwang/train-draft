@@ -237,6 +237,83 @@ class OptimizerTaskStateTests(unittest.TestCase):
             store.discard_task(candidate)
         store.state_dict()
 
+    def test_compiled_microgroup_keeps_separate_candidates_and_task_boundary_fallback(self):
+        import torch
+        from tests.optimizer_task_fixtures import fixture, plan
+
+        config = OptimizerConfig(ns_steps=1)
+        units = ("a", "b", "c", "d")
+        params, groups, bindings = fixture(units=units)
+        layout = plan(params, groups, bindings, optimizer_configs=dict.fromkeys(units, config))
+        group, = layout.optimizer_plan.microgroups
+        fail = False
+        events = []
+
+        def backend(graph, inputs):
+            def execute(*args):
+                events.append("compute")
+                result = graph(*args)
+                if fail:
+                    raise RuntimeError("compiled optimizer failed")
+                return result
+            return execute
+
+        store = ParameterStore.from_plan(layout,
+            {item.key: ParameterSpec(item.key, dtype=item.dtype, optimizer=config) for item in params},
+            {item.key: torch.zeros(item.shape) for item in params}, rank=0, device="cpu",
+            optimizer_compile_options={"backend": backend}, optimizer_matrix_batch_bytes=1 << 16)
+        self.addCleanup(store.close)
+        gradients = {task.id: torch.ones(task.shape) for task in group.tasks if task.host_rank == store.rank}
+        first, second = gradients
+        ctx = TaskContext("test", {}, None)
+        stage_states = store._stage_task_states
+        owners = {id(state.states): key for key, state in store.optimizer_unit_states.items()}
+
+        def stage(states):
+            events.append(("stage", owners[id(states)], tuple(store._optimizer_task_candidates)))
+            return stage_states(states)
+
+        def run():
+            events.clear()
+            with patch.object(store, "_stage_task_states", stage):
+                return store.compute_task_group(group.id, gradients, .7, 0, ctx)
+
+        store.optimizer_unit_states[first].optimizer_step = 1
+        candidates = run()
+        self.assertEqual(events, [("stage", first, ()), "compute", ("stage", second, (first,)), "compute"])
+        self.assertEqual(set(store._compiled_optimizer_math),
+                         {(("task", key), "update") for key in gradients})
+        for candidate in candidates.values():
+            store.discard_task(candidate)
+        store.optimizer_unit_states[first].optimizer_step = 0
+
+        candidates = run()
+        self.assertEqual(events, [("stage", first, ()), ("stage", second, ()), "compute"])
+        self.assertIn((("microgroup", group.id), "update"), store._compiled_optimizer_math)
+        for value in (lambda candidate: candidate.direction, lambda candidate: candidate.states["momentum"]):
+            self.assertNotEqual(value(candidates[first]).untyped_storage().data_ptr(),
+                                value(candidates[second]).untyped_storage().data_ptr())
+        for candidate in candidates.values():
+            store.discard_task(candidate)
+
+        fail = True
+        complete = Mock(side_effect=RuntimeError("stream not drained"))
+        with patch.object(store.weights, "device_operations",
+                          replace(store.device_operations, complete_external_event=complete)):
+            with self.assertRaisesRegex(RuntimeError, "compiled optimizer failed") as failure:
+                store.compute_task_group(group.id, gradients, .7, 0, ctx)
+        self.assertIn("stream not drained", str(failure.exception.__cause__))
+        complete.assert_called_once()
+        resources = complete.call_args.kwargs["resources"]
+        self.assertTrue(any(resource is gradients for resource in resources))
+        self.assertTrue(any(type(items) is list and len(items) == len(gradients)
+                            and all(type(item) is tuple and len(item) == 2 for item in items)
+                            for items in resources))
+        self.assertFalse(store._optimizer_task_candidates)
+        for state in store.optimizer_unit_states.values():
+            self.assertEqual((state.version, state.optimizer_step), (0, 0))
+            self.assertEqual(state.states["momentum"].count_nonzero().item(), 0)
+
     def test_factored_state_roundtrip_and_validation_before_writes(self):
         import torch
 

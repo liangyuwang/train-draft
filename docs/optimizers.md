@@ -7,7 +7,7 @@ gradient statistics, and versioned publication.
 
 Navigation: [contracts](#contracts-and-common-logic), [TP task execution](#tp-task-execution),
 [runtime hyperparameters](#runtime-hyperparameters),
-[eager matrix batching](#eager-muon-matrix-batching),
+[Muon matrix batching](#muon-matrix-batching),
 [optional compilation](#optional-optimizer-computation-compilation),
 [independent matrix units](#independent-matrix-units-and-per-head-muon),
 [placement](#placement-and-offload), [extensions](#adding-an-algorithm),
@@ -119,16 +119,16 @@ The caller saves scheduler state (or its deterministic recipe and step index)
 and supplies the next step's controls after restoring. The nanoGPT recipe does
 this for warmup/cosine schedules with both AdamW and Muon.
 
-## Eager Muon matrix batching
+## Muon matrix batching
 
 `ParameterStore` and `ParameterStore.from_plan` accept
-`optimizer_matrix_batch_bytes`. A positive budget lets eager Muon process
+`optimizer_matrix_batch_bytes`. A positive budget lets eager and compiled Muon process
 compatible matrices together inside one ready optimizer bucket or on one
 host rank inside one ready TP optimizer microgroup. Matrices
 separated by other built-in calculations can share a batch when the input
 and candidate buffer ranges allow the writes to move earlier. The store
 receives each candidate in the original parameter order.
-The default of zero selects per-parameter execution. Admission charges 64
+The default of zero keeps the existing per-parameter matrix operations. Admission charges 64
 bytes per input element for packing and FP32 temporaries. For example, two
 2048×2048 matrices require a budget of at least 512 MiB. The budget applies
 to the explicit tensor workspace of each batched calculation. Native GEMM workspace,
@@ -153,8 +153,8 @@ the assigned rank. The store stages the required optimizer state on that
 device and can then batch matching tasks. Head-wise Muon preserves both
 the task and head dimensions. Each task owns its candidate until the planned
 copy and commit. Replicated optimizer states (including multiple HSDP
-copies), compiled optimizer calls and custom calculations use their
-individual task boundaries. The [completed-step benchmark](runtime_profiling.md#optimizer-step-comparisons)
+copies) keep their coordinated calculation on each owner. Custom optimizer
+callbacks retain their own calculation and ordering. The [completed-step benchmark](runtime_profiling.md#optimizer-step-comparisons)
 compares scheduling and matrix batching independently.
 
 ## Optional optimizer computation compilation
@@ -166,6 +166,7 @@ Enable this when constructing the store; the default `None` keeps eager math:
 store = ParameterStore.from_plan(
     layout, parameter_specs, initial_values, device=device,
     optimizer_compile_options={},  # Inductor, fullgraph=True
+    optimizer_matrix_batch_bytes=16 << 20,
 )
 # The direct ParameterStore constructor accepts the same keyword.
 ```
@@ -176,13 +177,15 @@ Preparation is lazy at the first use of each calculation region; warm it up
 before measuring steady-state performance. A requested unsupported capture
 reports an error rather than silently switching the whole region to eager.
 
-State supplies the parameters already ready in one existing bucket segment.
-One compiled call sees that group's candidate calculations and can fuse eligible
-elementwise work across parameters. Managed optimizer tasks retain their complete
-matrix batches. The implementation neither joins independent matrices into a
-larger matrix nor groups unrelated blocks just because their tensors share a
-device. CPU preparation and device continuation are separate compiled regions;
-per-block offload, optimizer windows and task readiness remain unchanged.
+For an ordinary bucket or one host's TP microgroup, the store checks the live
+batching conditions before selecting a compiled calculation. Each admitted
+chunk executes its stacked Newton–Schulz products in a compiled call. Separate
+calls bound the lifetime of packed temporaries when the matrices require more
+than one chunk. A bucket without a match keeps its grouped phase calculation.
+A TP microgroup without a match uses the compiled calculation of each hosted task.
+For CPU-resident TP state, the store checks the source layout and the resolved
+settings before upload. A miss stages and computes each task in its original order.
+CPU preparation and device continuation have separate compilation boundaries.
 
 Current gradients, optimizer state, clipping coefficient, update count and
 floating hyperparameters are inputs. Numeric host controls use fresh scalar
@@ -201,9 +204,8 @@ entry per declared boundary/mode and clears it on close; external compiler cache
 kernel workspaces remain backend costs rather than a known zero-byte allocation.
 
 The shared runtime helper disables Inductor CUDA graphs and parameter freezing.
-This path does not own persistent graph input/output addresses. Full-graph capture
-does not promise one kernel, a batched GEMM across parameters, or a particular
-speedup; matrix products and reductions may remain separate launches. Numerical
+Inductor selects the kernels for each region. Matrix products and reductions
+can use separate launches. Numerical
 and compilation tests are recorded in the [validation log](validation.md).
 
 ### Replicated optimizer calculations
@@ -346,8 +348,8 @@ publication mirrors have a longer, separately budgeted lifetime through publicat
 `optimizer_group_bytes` defaults to 256 MiB and targets the FP32 gradient
 payload per microgroup. An indivisible oversized task forms its own group.
 A larger target can reduce collective count, increase transfer and candidate
-storage per live group, and leave fewer groups to pipeline. The eager math
-workspace uses its own `optimizer_matrix_batch_bytes` limit.
+storage per live group, and leave fewer groups to pipeline. Eager and compiled
+calculations use a separate `optimizer_matrix_batch_bytes` workspace limit.
 
 The execution machinery also supports registered algorithms with independently
 shaped FP32 state tensors. `initial_state_for_shape(shape, config, device=...)`

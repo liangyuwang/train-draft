@@ -60,12 +60,12 @@ Larger microgroups can reduce all-to-all calls and increase live buffer sizes.
 For checkpoint resume, reproduce the saved layout if either target changes
 the bucket boundaries, optimizer task hosts or transport groups.
 
-For eager Muon, `--optimizer-matrix-batch-bytes 16777216` gives each eligible
+For Muon, `--optimizer-matrix-batch-bytes 16777216` gives each eligible
 calculation a 16 MiB tensor workspace budget for batching same-shape matrices
 on its compute device, including complete matrices hosted together in one TP
 optimizer microgroup. The default is zero. A resumed run can select a new
 budget. Keep the budget fixed when comparing numerical reproducibility.
-See the [batching rules](../../../docs/optimizers.md#eager-muon-matrix-batching).
+It also applies with `--compile-optimizer`. See the [batching rules](../../../docs/optimizers.md#muon-matrix-batching).
 
 Both Muon and its accompanying AdamW parameters use the selected LR schedule;
 warmup and cosine decay are the default. `--lr-schedule constant` is also available.
@@ -112,7 +112,9 @@ resuming a run. No automatic block merging or inference compilation is enabled.
 `--compile-optimizer` selects `torch.compile` for optimizer mathematics and is
 independent of `--compile-blocks`. Both default to disabled;
 `--no-compile-optimizer` overrides an enabled JSON setting. The implementation
-groups compatible calculations within each existing bucket or optimizer task.
+groups compatible calculations within each existing bucket. With a positive
+matrix budget it can also compile the batched products for complete matrices
+on one host of a TP optimizer microgroup.
 It preserves independent Muon matrix units, parameter ownership and per-block
 offload; it does not merge buckets or wait for unrelated blocks to become ready.
 Scheduling, transfers, candidate commit and weight publication remain outside
@@ -121,6 +123,7 @@ the compiled computation. See the [optimizer contract](../../../docs/optimizers.
 ```sh
 TORCH_LOGS=graph_breaks,recompiles python -m examples.nanogpt.training.train \
   --device cuda --dtype bfloat16 --optimizer muon --compile-optimizer \
+  --optimizer-matrix-batch-bytes 16777216 \
   --out-dir runs/nanogpt-compiled-optimizer
 ```
 

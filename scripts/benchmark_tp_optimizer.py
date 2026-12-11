@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import argparse
 from contextlib import ExitStack, contextmanager
-import hashlib
 import json
 import math
 import os
@@ -18,7 +17,7 @@ import platform
 import sys
 import time
 
-from benchmark_training_optimizer import verify_dispatch
+from benchmark_training_optimizer import compiled_graph_count, state_digest, verify_dispatch
 from profile_python_overhead import source_metadata, summarize
 
 
@@ -91,7 +90,8 @@ def workload(args, device, control):
         lifetime.callback(handles.close)
         comm = Communicator(handles)
         store = ParameterStore.from_plan(plan, specs, initial, device=device, rank=rank, communicator=comm,
-                                         optimizer_matrix_batch_bytes=args.matrix_batch_mib << 20)
+                                         optimizer_matrix_batch_bytes=args.matrix_batch_mib << 20,
+                                         optimizer_compile_options={"backend": "inductor"} if args.compile_optimizer else None)
         lifetime.callback(store.close)
         module.to("meta")
         del initial
@@ -110,29 +110,6 @@ def workload(args, device, control):
         yield engine, step
 
 
-def state_digest(store):
-    """Hash every local authoritative value and published weight at the drained boundary."""
-    import torch
-
-    digest = hashlib.sha256()
-
-    def add(key, tensor):
-        digest.update(key.encode() + b"\0")
-        digest.update(tensor.detach().cpu().contiguous().numpy().tobytes())
-
-    for key, entry in sorted(store.entries.items()):
-        if entry.gpu_version != entry.version or not torch.equal(entry.gpu_weight.cpu(), entry.backing):
-            raise RuntimeError(f"Resident publication disagrees with its CPU backing for {key}")
-        add(key + "/backing", entry.backing)
-        if entry.master is not None:
-            add(key + "/master", entry.master)
-            add(key + "/gradient", entry.gradient)
-    for key, state in sorted(store.optimizer_unit_states.items()):
-        for field, tensor in sorted(state.states.items()):
-            add(key + "/" + field, tensor)
-    return digest.hexdigest()
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-root", type=Path, default=Path(__file__).resolve().parents[1])
@@ -142,6 +119,8 @@ def main():
     parser.add_argument("--shape", type=int, nargs=2, metavar=("OUT", "IN"), default=(32, 32))
     parser.add_argument("--group-mib", type=int, default=256)
     parser.add_argument("--matrix-batch-mib", type=int, default=0)
+    parser.add_argument("--compile-optimizer", action="store_true", help="Run optimizer math with TorchInductor")
+    parser.add_argument("--save-state", type=Path, help="Directory for final per-rank tensors")
     parser.add_argument("--warmup", type=int, default=4)
     parser.add_argument("--samples", type=int, default=13)
     parser.add_argument("--verify-dispatch", action="store_true")
@@ -173,7 +152,7 @@ def main():
         def make_workload():
             return workload(args, device, control)
 
-        elapsed = []
+        elapsed, warm_graphs = [], None
         sync = torch.cuda.synchronize if device.type == "cuda" else lambda: None
         with make_workload() as (engine, step):
             for index in range(args.warmup + args.samples):
@@ -185,19 +164,24 @@ def main():
                 stop = time.perf_counter_ns()
                 if result.version != index + 1 or not math.isfinite(result.local_loss):
                     raise RuntimeError("Nonfinite loss or incomplete optimizer update")
+                if args.compile_optimizer and index + 1 == args.warmup:
+                    warm_graphs = compiled_graph_count()
                 if index >= args.warmup:
                     elapsed.append((stop - start) / 1e6)
             store = engine.store
             if (store._optimizer_task_candidates or store.pool.active_leases or store.weights.device_pool.active_leases
                     or any(e.active_leases or e.version != result.version for e in store.entries.values())):
                 raise RuntimeError("Training step left an outstanding candidate, weight or staging lease")
+            snapshot = None if args.save_state is None else args.save_state / f"rank{dist.get_rank()}.pt"
             per_rank = {"rank": dist.get_rank(), "step_ms": elapsed, "loss": result.local_loss,
-                        "state_sha256": state_digest(store), "host_slot_bytes": engine.required_staging_bytes(),
+                        "compiled_graphs_after_warmup": warm_graphs,
+                        "compiled_graphs_at_end": compiled_graph_count() if args.compile_optimizer else None,
+                        "state_sha256": state_digest(store, snapshot), "host_slot_bytes": engine.required_staging_bytes(),
                         "logical_tasks": len(next(reversed(engine._plan_cache.values())).template.graph.tasks)}
             microgroups = [dict(local=group.is_local, payload_bytes=group.numel * 4, tasks=len(group.tasks))
                            for group in store.optimizer_plan.microgroups]
         if args.verify_dispatch:
-            per_rank["dispatch"] = verify_dispatch(make_workload)
+            per_rank["dispatch"] = verify_dispatch(make_workload, args.compile_optimizer)
         ranks = [None] * dist.get_world_size()
         dist.all_gather_object(ranks, per_rank, group=control)
         if dist.get_rank() == 0:
@@ -208,6 +192,7 @@ def main():
                       "cuda": torch.version.cuda, "cpu_threads": 1, "cpu_workers": 2, "tp": 2, "dp": len(ranks) // 2,
                       "matrix_shape": list(args.shape), "matrices": args.matrices, "layout": args.layout,
                       "warmup": args.warmup, "matrix_batch_mib": args.matrix_batch_mib, "group_mib": args.group_mib,
+                      "optimizer_compile_backend": "inductor" if args.compile_optimizer else None,
                       "microgroups": microgroups, "step_ms": summarize(samples), "ranks": ranks}
             args.output.parent.mkdir(parents=True, exist_ok=True)
             args.output.write_text(json.dumps(record, indent=2) + "\n")

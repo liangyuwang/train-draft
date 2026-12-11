@@ -20,6 +20,7 @@ from unittest.mock import patch
 def _store_worker(rank, world_size, rendezvous, mode, compile_optimizer):
     """Exercise DP ownership, transaction gates and cross-TP unit assembly."""
     import math
+    import operator
     import torch
     import torch.distributed as dist
     from torch import nn
@@ -155,8 +156,7 @@ def _store_worker(rank, world_size, rendezvous, mode, compile_optimizer):
             wraps=native_compilation.compile_artifact))
         loaded = artifact_spies.enter_context(patch.object(native_compilation, "load_compile_artifact",
             wraps=native_compilation.load_compile_artifact))
-        if compile_optimizer:
-            assert hsdp
+        if compile_optimizer and hsdp:
             # These parameters have managed optimizer tasks: setup must compare
             # task hosts, rather than relying only on local entry state copies.
             victim = plan.tasks[-1].host_rank
@@ -166,7 +166,21 @@ def _store_worker(rank, world_size, rendezvous, mode, compile_optimizer):
                 assert "computation choices" in str(error), str(error)
             else:
                 raise AssertionError("Replicated optimizer tasks accepted different compilation choices")
-        store = create({"backend": "aot_eager"} if compile_optimizer else None)
+        compiled_stacks = []
+
+        def observe_graph(graph, inputs):
+            # The captured Newton–Schulz products must retain both the task
+            # and head dimensions. Record the operand shapes on each execution.
+            products = {tuple(node.args[0].meta["example_value"].shape[:-2])
+                        for node in graph.graph.nodes if node.op == "call_function" and node.target is operator.matmul}
+            stacked = [tuple(node.meta["example_value"].shape) for node in graph.graph.nodes
+                       if node.op == "call_function" and node.target is torch.stack]
+            def execute(*args):
+                compiled_stacks.extend(shape for shape in stacked if shape[:-2] in products)
+                return graph(*args)
+            return execute
+
+        store = create({"backend": "aot_eager" if hsdp else observe_graph} if compile_optimizer else None)
         source_tasks = {}
         for task in plan.tasks:
             previous = source_tasks.get(task.replica_key)
@@ -215,7 +229,8 @@ def _store_worker(rank, world_size, rendezvous, mode, compile_optimizer):
                                   side_effect=AssertionError("Complete head tasks only require DP communication")))
             with guard as assembly:
                 compiled_math = artifact_counts = None
-                for step in range(3 if compile_optimizer else 2):
+                steps = 3 if compile_optimizer and hsdp else 2
+                for step in range(steps):
                     coefficients = torch.cat([local_shard(gradient(name, dp_rank, step),
                         shard_for(name, tp_rank)).flatten() for name in shapes])
                     batch = Microbatch(coefficients, torch.zeros(()))
@@ -258,6 +273,7 @@ def _store_worker(rank, world_size, rendezvous, mode, compile_optimizer):
                             direction, states[name][index] = algorithm.update_direction(
                                 grad * coefficient, states[name][index], config, step + 1)
                             algorithm.apply_master_(unit, direction, config)
+                    compiled_stacks.clear()
                     with patch.object(eager, "_write_batch", wraps=eager._write_batch) as batches:
                         result = engine.train_step([batch], lambda output, target: output - target,
                                                   loss_scale=1 / dp_size, control_group=dist.group.WORLD)
@@ -272,8 +288,15 @@ def _store_worker(rank, world_size, rendezvous, mode, compile_optimizer):
                         for group in plan.microgroups:
                             hosted = Counter(task.math_shape for task in group.tasks if task.host_rank == rank)
                             expected_batches.extend((count, shape) for shape, count in hosted.items() if count > 1)
-                        assert expected_batches and actual_batches == sorted(expected_batches), (
-                            rank, actual_batches, expected_batches)
+                        if compile_optimizer:
+                            # One gradient stack and one momentum stack per batch.
+                            assert sorted(compiled_stacks) == sorted(
+                                (count, *shape) for count, shape in expected_batches for _ in range(2)), (
+                                    rank, compiled_stacks, expected_batches)
+                            assert not actual_batches
+                        else:
+                            assert expected_batches and actual_batches == sorted(expected_batches), (
+                                rank, actual_batches, expected_batches)
                     version += 1
                     actual_loss = torch.tensor(result.local_loss)
                     dist.all_reduce(actual_loss)
@@ -301,7 +324,7 @@ def _store_worker(rank, world_size, rendezvous, mode, compile_optimizer):
                     store.load_state_dict(store.state_dict())
                     if hsdp:
                         store.check_replicas()
-                    if compile_optimizer:
+                    if compile_optimizer and hsdp:
                         prepared = {key: id(value[1]) for key, value in store._compiled_optimizer_math.items()}
                         assert set(prepared) == {(("task", task_id), "update")
                                                  for task_id in store.optimizer_unit_states}
@@ -399,6 +422,12 @@ class HeadwiseOptimizerTrainingTests(unittest.TestCase):
 
     def test_units_crossing_tp_boundary_assemble_before_muon(self):
         self.run_worker(2, "fallback")
+
+    def test_compiled_muon_stacks_complete_local_heads_at_zero_owners(self):
+        self.run_worker(4, "dp", compile_optimizer=True)
+
+    def test_compiled_muon_stacks_complete_heads_after_all_to_all(self):
+        self.run_worker(2, "fallback", compile_optimizer=True)
 
 
 if __name__ == "__main__":

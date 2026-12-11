@@ -14,6 +14,8 @@ from typing import Any, Mapping, Sequence
 from ...runtime.backends.compilation import compile_callable, prepare_compile_options
 from .base import Optimizer, candidate_intervals, disjoint_candidates
 from .contracts import OptimizerPlan
+from .matrix_batch import matrix_batch_chunks
+from .registry import builtin_calculation
 
 
 _MODES = frozenset({"update", "prepare", "finish"})
@@ -126,16 +128,48 @@ def _calculate(algorithms, plans, phases, mode, gradients, states, configs, step
     return tuple(results)
 
 
+def _calculate_matrix_batch(calculate, gradients, states, configs, steps, coefficient, destinations):
+    """Stack and scatter inside the native graph; each destination has its own owner."""
+    import torch
+
+    packed = {name: torch.stack([state[name] for state in states]) for name in states[0]}
+    (direction, changes), = calculate((torch.stack(gradients),), (packed,), (configs[0],),
+                                      (steps[0],), coefficient, None)
+    for index, (target, state_targets) in enumerate(destinations):
+        target.copy_(direction[index])
+        for output, change in zip(state_targets, changes):
+            output.copy_(change[index])
+    return destinations
+
+
+def _segments(count, chunks):
+    """Place each admitted chunk at its first member; preserve intervening scalar order."""
+    members = {index for chunk in chunks for index in chunk}
+    leaders = {chunk[0]: chunk for chunk in chunks}
+    ordinary = []
+    for index in range(count):
+        if index in leaders:
+            if ordinary:
+                yield tuple(ordinary), False
+                ordinary.clear()
+            yield leaders[index], True
+        elif index not in members:
+            ordinary.append(index)
+    if ordinary:
+        yield tuple(ordinary), False
+
+
 class CompiledOptimizerMath:
     """One prepared calculation, without store, master or publication ownership.
 
     The caller bounds/caches instances by ``optimizer_math_signature`` and its
-    execution boundary. Group members retain their own phase and matrix shapes;
-    no parameter concatenation or scheduling boundary merge is performed.
+    execution boundary and admitted matrix chunks. Native calls write private
+    candidate buffers and preserve each member's mathematical shape.
     """
 
     def __init__(self, specifications: Sequence[tuple[Any, OptimizerPlan, Any]], *,
-                 mode: str, compile_options: Mapping[str, Any], shared_artifact: bool = False) -> None:
+                 mode: str, compile_options: Mapping[str, Any], shared_artifact: bool = False,
+                 matrix_batches: tuple[tuple[int, ...], ...] = ()) -> None:
         if type(shared_artifact) is not bool:
             raise TypeError("shared_artifact must be a bool")
         specifications = tuple(specifications)
@@ -163,7 +197,57 @@ class CompiledOptimizerMath:
         self.shared_artifact = shared_artifact
         self._compile_options = prepare_compile_options(compile_options)
         self._calculation = partial(_calculate, self.algorithms, self.plans, self._phases, mode)
-        self._call = None if shared_artifact else compile_callable(self._calculation, self._compile_options)
+        self.matrix_batches = matrix_batches
+        self._segments = ()
+        self._matrix_batch_bytes = 0
+        self._leaders = {}
+        self._call = None
+        if matrix_batches:
+            if shared_artifact or mode not in ("update", "finish"):
+                raise ValueError("Matrix batching requires independent update or finish calculations")
+            self._prepare_segments(specifications)
+        elif not shared_artifact:
+            self._call = compile_callable(self._calculation, self._compile_options)
+
+    def _prepare_segments(self, specifications):
+        count = len(specifications)
+        seen = set()
+        for chunk in self.matrix_batches:
+            if (len(chunk) < 2 or any(type(i) is not int or not 0 <= i < count for i in chunk)
+                    or tuple(sorted(set(chunk))) != chunk or seen.intersection(chunk)):
+                raise ValueError("Invalid compiled optimizer matrix batch members")
+            seen.update(chunk)
+            first = chunk[0]
+            self._leaders.update(dict.fromkeys(chunk[1:], first))
+            algorithm, plan, config = specifications[first]
+            builtin = builtin_calculation(config.kind)
+            if (builtin is None or algorithm is not builtin.algorithm or not builtin.matches()
+                    or not algorithm.eager_matrix_batch_bytes_per_element(config)
+                    or any(self.algorithms[i] is not algorithm or self.plans[i].signature != plan.signature
+                           for i in chunk)):
+                raise ValueError("Matrix batches require matching built-in independent matrix calculations")
+            # A minimal budget reproduces the admitted partition. It also
+            # guards a prepared calculation used directly with changed inputs.
+            size = len(chunk) * math.prod(plan.parameter_shape) * algorithm.eager_matrix_batch_bytes_per_element(config)
+            self._matrix_batch_bytes = max(self._matrix_batch_bytes, size)
+
+        segments, kernels = [], {}
+        for indices, batched in _segments(count, self.matrix_batches):
+            if batched:
+                first = indices[0]
+                key = self.signature[1][first], len(indices)
+                if key not in kernels:
+                    algorithm, plan, config = specifications[first]
+                    packed = algorithm.plan((len(indices), *plan.parameter_shape), config)
+                    phases = partial(_calculate, (algorithm,), (packed,), (self._phases[first],), self.mode)
+                    kernels[key] = compile_callable(partial(_calculate_matrix_batch, phases), self._compile_options)
+                kernel = kernels[key]
+            else:
+                phases = partial(_calculate, tuple(self.algorithms[i] for i in indices),
+                                 tuple(self.plans[i] for i in indices), tuple(self._phases[i] for i in indices), self.mode)
+                kernel = compile_callable(phases, self._compile_options)
+            segments.append((indices, kernel))
+        self._segments = tuple(segments)
 
     def export_artifact(self, gradients: Sequence[Any], states: Sequence[Mapping[str, Any]],
                         configs: Sequence[Any], steps: Sequence[int], coefficient: Any = 1.0,
@@ -194,13 +278,31 @@ class CompiledOptimizerMath:
     def __call__(self, gradients: Sequence[Any], states: Sequence[Mapping[str, Any]],
                  configs: Sequence[Any], steps: Sequence[int], coefficient: Any = 1.0,
                  destinations: Sequence[tuple[Any, Mapping[str, Any]]] | None = None) -> tuple[Any, ...]:
+        if self.matrix_batches:
+            requests = tuple(zip(gradients, states, configs, steps, strict=True))
+            chunks = matrix_batch_chunks(requests, self.mode, coefficient, destinations, self._matrix_batch_bytes)
+            if chunks != self.matrix_batches:
+                raise RuntimeError("Optimizer matrix batch operands changed; rebuild its calculation group")
+        return self.run_admitted(gradients, states, configs, steps, coefficient, destinations)
+
+    def run_admitted(self, gradients, states, configs, steps, coefficient=1.0, destinations=None):
+        """Execute after this invocation's matrix partition has been checked.
+
+        The store uses this entry after selecting its cached specialization
+        from the same live operands. All tensor/schema/alias checks still run.
+        """
         import torch
 
-        if self._call is None:
+        if not self.matrix_batches and self._call is None:
             raise RuntimeError("Shared optimizer calculation has no loaded owner artifact")
-        arguments = self._arguments(gradients, states, configs, steps, coefficient, destinations)
+        private = (self.matrix_batches and type(destinations) is list and len(destinations) == len(gradients)
+                   and all(target is None for target in destinations))
+        arguments = self._arguments(gradients, states, configs, steps, coefficient, None if private else destinations)
         with torch.no_grad():
-            calculated = self._call(*arguments)
+            if self.matrix_batches:
+                calculated = self._run_segments(arguments, destinations)
+            else:
+                calculated = self._call(*arguments)
         if not isinstance(calculated, tuple) or len(calculated) != len(self.algorithms):
             raise ValueError("Compiled optimizer returned an invalid group result")
         result = tuple((direction, dict(zip(plan.state_names, values)))
@@ -217,6 +319,33 @@ class CompiledOptimizerMath:
             else:
                 algorithm._validate_state(replacements, plan)
         return result if destinations is None else tuple(destinations)
+
+    def _run_segments(self, arguments, destinations):
+        import torch
+
+        gradients, states, configs, steps, coefficient, outputs = arguments
+        results = [None] * len(gradients)
+        for indices, kernel in self._segments:
+            if outputs is None:
+                # TP scatter/retirement owns separate buffers. Publish their
+                # references before submitting copies, including on failure.
+                targets = []
+                for i in indices:
+                    dtype = getattr(torch, self._phases[i][-1].output_dtype)
+                    direction = torch.empty_like(gradients[i], dtype=dtype)
+                    state = {name: torch.empty_like(value) for name, value in states[i].items()}
+                    if destinations is not None:
+                        destinations[i] = direction, state
+                    targets.append((direction, tuple(state[name] for name in self.plans[i].state_names)
+                                    if self.mode != "finish" else ()))
+            else:
+                targets = [outputs[i] for i in indices]
+            # Separate native calls bound the lifetime of stacks and BMM
+            # temporaries even when the backend schedules operations freely.
+            args = tuple(tuple(values[i] for i in indices) for values in (gradients, states, configs, steps))
+            for i, result in zip(indices, kernel(*args, coefficient, tuple(targets)), strict=True):
+                results[i] = result
+        return tuple(results)
 
     def _arguments(self, gradients: Sequence[Any], states: Sequence[Mapping[str, Any]],
                    configs: Sequence[Any], steps: Sequence[int], coefficient: Any,
@@ -276,12 +405,21 @@ class CompiledOptimizerMath:
                                 if self.mode != "finish" else ()))
             self._check_destinations(gradients, states, destinations, coefficient_input)
             outputs = tuple(outputs)
-        math_configs = []
-        for config, dynamic, static in zip(configs, self._dynamic, self._static):
-            values = {name: torch.tensor(getattr(config, name), dtype=torch.float64, device="cpu") for name in dynamic}
-            math_configs.append(dict(static, **values))
+        math_configs, math_steps = [], []
+        for i, (config, dynamic, static, step) in enumerate(zip(configs, self._dynamic, self._static, steps)):
+            if i in self._leaders:
+                # Admission established equal effective settings and update
+                # counts. Only one set of current scalar inputs enters the BMM.
+                leader = self._leaders[i]
+                math_configs.append(math_configs[leader])
+                math_steps.append(math_steps[leader])
+            else:
+                values = {name: torch.tensor(getattr(config, name), dtype=torch.float64, device="cpu")
+                          for name in dynamic}
+                math_configs.append(dict(static, **values))
+                math_steps.append(torch.tensor(step, dtype=torch.int64, device="cpu"))
         return (tuple(gradients), tuple(dict(state) for state in states), tuple(math_configs),
-                tuple(torch.tensor(step, dtype=torch.int64, device="cpu") for step in steps), coefficient, outputs)
+                tuple(math_steps), coefficient, outputs)
 
     def _check_destinations(self, gradients: Sequence[Any], states: Sequence[Mapping[str, Any]],
                             destinations: Sequence[tuple[Any, Mapping[str, Any]]], coefficient: Any) -> None:

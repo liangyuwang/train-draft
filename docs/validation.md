@@ -1,5 +1,69 @@
 # Validation boundaries
 
+## Compiled Muon matrix batches (2026-12-11)
+
+The compiled-math tests capture stack, batched products and per-parameter
+candidate writes in a full Torch graph. A warmed CPU profiler saw twelve
+`aten::bmm` calls for four matrices split into two chunks with two
+Newton–Schulz iterations. Both chunks reused one captured graph. Ordinary
+bucket tests change momentum and per-parameter update counts between calls,
+including transitions into and out of a batch. Placement tests compare
+resident and streamed weights, CPU preparation/device continuation,
+candidate commits and publication through an update, skip and update.
+
+Real Gloo tests exercise complete heads on ZeRO owners with TP2×DP2 and
+heads assembled across two TP ranks with two microgroups in flight. Captured
+graphs include both the task and head dimensions. Weight and momentum
+updates match a per-head reference. The two-rank communicator executes
+gather 0, gather 1, scatter 0, scatter 1. Managed candidates retain distinct
+storage, including strided output-projection heads, and a failure after
+native execution preserves the buffers until completion is confirmed.
+With matching shapes and different update counts, the TP test observes the
+first task's state staging and calculation before the second task is staged.
+Replicated-state protocol tests use different local matrix budgets and a
+serialized math test double to check agreement across four ranks.
+
+Full unittest discovery ran 2,365 tests in 151.2 seconds with 45 skips and
+zero failures. This machine has no NVIDIA GPU. The distributed execution
+tests used Gloo on CPU.
+
+The [completed-step benchmarks](runtime_profiling.md#optimizer-step-comparisons)
+ran FP32 Inductor on Apple M4, PyTorch 2.5.1 and Python 3.11.10. Each of three
+rounds rotated the parent commit `2991b68`, the new code with zero matrix
+budget, and the new code with 16 MiB. Each fresh process warmed four steps
+and timed eleven, including backward, clipping, optimizer computation and
+publication. The table reports pooled p50 / p95 in milliseconds, taking the
+slowest rank at each step. Graph counts stayed constant during timing.
+
+| Workload | Parent | New, 0 MiB | New, 16 MiB |
+| --- | ---: | ---: | ---: |
+| 64 matrices of 32×32, four per ordinary bucket | 15.90 / 16.77 | 15.87 / 19.38 | 15.87 / 17.38 |
+| Four-layer nanoGPT, width 128, two microbatches | 24.77 / 28.53 | 24.64 / 25.75 | 25.59 / 26.17 |
+| TP2, complete heads local | 17.74 / 18.63 | 17.95 / 21.14 | 16.62 / 22.39 |
+| TP2×DP2, whole matrices assembled after ZeRO reduction | 34.81 / 46.22 | 33.87 / 36.02 | 33.28 / 36.28 |
+
+Local-head p50 fell 7.4% with batching, with lower medians in every
+round and a higher pooled p95. Assembled-matrix p50 fell 1.8%, with two
+of three rounds faster. The ordinary bucket had essentially equal p50s.
+NanoGPT was slower in all three rounds (+3.9% pooled p50).
+The ordinary matrix bank used one executor CPU worker in all variants
+because concurrent cold Inductor tracing failed on the parent with this
+Torch build. The other workloads used two workers. All used one Torch thread.
+
+Separate warmed CPU diagnostics observed 640 `mm` and 320 `addmm` calls
+become 240 `bmm` calls per ordinary matrix-bank step. For TP2 local heads
+the count per rank changed from 480 to 15 `bmm` calls. On the matrix bank,
+the median cumulative time in the compiled callables fell from 2.63 to
+2.36 ms per step. Argument preparation fell from 1.47 to 0.84 ms and
+live matrix-batch admission took 0.89 ms. These diagnostic timings were
+collected separately from the end-to-end samples.
+
+At step 15 the zero-budget variants matched the parent's saved tensors bit
+for bit in all four workloads. With 16 MiB, the largest absolute differences
+were 1.79e-7 in published weights, 5.31e-8 in gradients and 4.31e-9 in Muon
+momentum. Local TP heads matched bit for bit. Logical task counts, host
+slot reservations and the per-rank all-to-all sequences matched the parent.
+
 ## TP optimizer microgroup batching (2026-12-11)
 
 The distributed head-wise tests exercise complete QKV row units and

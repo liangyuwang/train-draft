@@ -1,6 +1,7 @@
 """Compiled optimizer candidates preserve store commits, publication and retirement."""
 from dataclasses import replace
 import importlib.util
+import operator
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -179,6 +180,42 @@ class OptimizerCompileStateTests(unittest.TestCase):
         with TorchBackend("cpu", cpu_workers=2) as backend:
             Executor(backend).run(graph, outputs=result.commits)
 
+    def test_compiled_bucket_rechecks_batch_membership_with_live_controls_and_steps(self):
+        torch = self.torch
+        calls = []
+
+        def backend(graph, inputs):
+            batched = any(node.target in (operator.matmul, torch.matmul, torch.bmm)
+                          and node.meta["example_value"].ndim == 3 for node in graph.graph.nodes)
+
+            def run(*args):
+                calls.append(batched)
+                return graph(*args)
+            return run
+
+        config = self.config("muon")
+        store = self.make_store([config, config], options={"backend": backend}, matrix_batch_bytes=1 << 16)
+        bucket, = store.bucket_order
+        values = tuple(self.gradients(store, 0).values())
+        states = [{"momentum": value.mul(.3)} for value in values]
+        targets = tuple((torch.empty_like(value), {"momentum": torch.empty_like(value)}) for value in values)
+        # Equal controls may move together over time. A differing control or
+        # update count separates the members even if the cached shapes match.
+        for momenta, steps, expect_batch in (
+                ((.7, .7), (1, 1), True), ((.5, .5), (2, 2), True),
+                ((.6, .8), (3, 3), False), ((.7, .7), (3, 4), False),
+                ((.8, .8), (4, 4), True)):
+            requests = tuple((value, state, replace(config, momentum=momentum), step)
+                             for value, state, momentum, step in zip(values, states, momenta, steps))
+            with self.subTest(momenta=momenta, steps=steps):
+                calls.clear()
+                result = store._optimizer_math(("bucket", bucket), requests, coefficient=.625, destinations=targets)
+                self.assertTrue(calls)
+                self.assertEqual(any(calls), expect_batch)
+                for (value, state, current, step), (direction, replacements) in zip(requests, result):
+                    expected = get_optimizer(current).update_direction(value * .625, state, current, step)
+                    torch.testing.assert_close((direction, replacements), expected)
+
     def test_apply_skip_apply_matches_eager_for_mixed_component_and_cpu_transform_placements(self):
         placements = [
             (Residency.RESIDENT, "device", "device", "device"),
@@ -276,7 +313,7 @@ class OptimizerCompileStateTests(unittest.TestCase):
         packet.device_output.release()
         self.assert_drained(store)
 
-    def test_eager_muon_matrix_batches_preserve_offload_and_publication(self):
+    def test_muon_matrix_batches_preserve_offload_and_publication(self):
         placements = [placement for placement in (
             (Residency.RESIDENT, "device", "device", "device"),
             (Residency.RESIDENT, "device", "device", "cpu"),
@@ -286,16 +323,21 @@ class OptimizerCompileStateTests(unittest.TestCase):
         configs = [self.config("muon")] * len(placements)
         reference = self.make_store(configs, options=None, placements=placements)
         batched = self.make_store(configs, options=None, placements=placements, matrix_batch_bytes=1 << 16)
+        compiled = self.make_store(configs, options={"backend": self.aot_backend}, placements=placements,
+                                   matrix_batch_bytes=1 << 16)
         self.assertTrue(all(len(bucket.keys) == 2 for bucket in batched.buckets.values()))
         for version, enabled in enumerate((True, False, True)):
-            for store in (reference, batched):
+            self.run_graph_step(reference, version, enabled=enabled)
+            calls_before = len(self.compiled_calls)
+            for store in (batched, compiled):
                 self.run_graph_step(store, version, enabled=enabled)
-            self.assert_states_equal(batched, reference)
-            actual = batched.state_dict()["parameters"]
-            expected = reference.state_dict()["parameters"]
-            for key in actual:
-                self.torch.testing.assert_close(actual[key]["backing"], expected[key]["backing"])
-                self.assertEqual(actual[key]["optimizer_step"], (1, 1, 2)[version])
+                self.assert_states_equal(store, reference)
+                actual = store.state_dict()["parameters"]
+                expected = reference.state_dict()["parameters"]
+                for key in actual:
+                    self.torch.testing.assert_close(actual[key]["backing"], expected[key]["backing"])
+                    self.assertEqual(actual[key]["optimizer_step"], (1, 1, 2)[version])
+            self.assertEqual(len(self.compiled_calls) > calls_before, enabled)
 
     def test_legacy_single_and_bucket_candidates_match_eager_and_discard_without_mutation(self):
         for kind in ("adamw", "muon"):

@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from tierweave.training.optimizers import OptimizerConfig, get_optimizer
-from tierweave.training.optimizers import eager
+from tierweave.training.optimizers import eager, matrix_batch
 from tierweave.training.state.store import ParameterStore
 
 
@@ -82,7 +82,7 @@ class OptimizerMatrixBatchTests(unittest.TestCase):
 
     @staticmethod
     def admission(request, target, cap, coefficient):
-        return eager._request_spec(request, target, cap, coefficient, "update", {})
+        return matrix_batch._request_spec(request, target, cap, coefficient, "update", {})
 
     def test_mixed_devices_or_dtypes_are_never_packed_together(self):
         torch = self.torch
@@ -92,6 +92,9 @@ class OptimizerMatrixBatchTests(unittest.TestCase):
         cap = 1 << 20
         self.assertIsNone(self.admission((val, {"momentum": state["momentum"].to("meta")}, config, step),
                                            targets[0], cap, 1.))
+        self.assertEqual(matrix_batch.matrix_batch_chunks(
+            tuple((value, {"momentum": state["momentum"].to("meta")}, config, step)
+                  for value, state, config, step in requests), "update", 1., None, cap, cpu_state_inputs=True), ())
         self.assertIsNone(self.admission(requests[0], (target.to("meta"), state_target), cap, 1.))
         self.assertIsNone(self.admission(requests[0], targets[0], cap, torch.empty((), device="meta")))
         mixed = ((val.bfloat16(), state, config, step), requests[1])
@@ -271,6 +274,11 @@ class OptimizerMatrixBatchTests(unittest.TestCase):
         config = OptimizerConfig(orthogonal_dtype="float32")
         a, targets_a = self.requests((32, 8), config, 2, device="cuda:0")
         b, targets_b = self.requests((32, 8), config, 2, device="cuda:1")
+        for device, expected_chunks in (("cpu", ((0, 1),)), ("cuda:1", ())):
+            sources = tuple((value, {"momentum": state["momentum"].to(device)}, config, step)
+                            for value, state, config, step in a)
+            self.assertEqual(matrix_batch.matrix_batch_chunks(
+                sources, "update", 1., None, 1 << 20, cpu_state_inputs=True), expected_chunks)
         requests, targets = (*a, *b), (*targets_a, *targets_b)
         with patch.object(eager, "_write_batch", wraps=eager._write_batch) as write:
             result = tuple(eager.eager_optimizer_math(requests, "update", 1., targets, 1 << 20))

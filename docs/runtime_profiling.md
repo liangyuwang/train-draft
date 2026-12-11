@@ -116,7 +116,7 @@ do not attach tensors or other objects that retain training storage.
 ### Optimizer step comparisons
 
 The [optimizer benchmark](../scripts/benchmark_training_optimizer.py) times
-completed single-rank training steps with fixed seeds, eager FP32 math,
+completed single-rank training steps with fixed seeds, FP32 math,
 resident weights, device gradients, CPU master weights and optimizer state.
 The `dense` workload runs a four-layer nanoGPT with per-head attention Muon.
 The `matrices` workload updates 64 independent 32×32 Muon parameters with two
@@ -164,6 +164,17 @@ gradients and changes the number of microgroups. Each JSON includes per-rank
 latencies, planned group sizes, host slot bytes and hashes of the final
 drained model and optimizer tensors. Dispatch diagnostics record the ordered
 all-to-all task IDs and the shapes entering Muon on each rank.
+
+For a compiled comparison, add `--compile-optimizer` to both runs and vary
+only `--matrix-batch-mib`. Both scripts use Inductor for optimizer math.
+The ordinary matrix benchmark also accepts `--cpu-workers`. Match the
+worker count between variants. The JSON records the compiler graph count at
+the end of warmup and at the end of timing. Equal counts help verify that
+the samples covered warmed execution. On CPU, dispatch diagnostics count
+the observable native matrix-product calls during a separate warmed
+optimizer step. Other lowerings can implement products inside generated code.
+Use `--save-state` to keep final tensors for a numerical comparison across
+implementations when their hashes differ.
 
 Use the largest rank time for each step before taking the median and p95.
 Compare host slot bytes alongside latency when changing the transport target.

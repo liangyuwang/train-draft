@@ -16,6 +16,7 @@ from ...runtime.memory import HostBatch
 from ..optimizers import get_optimizer
 from ..optimizers.base import Optimizer
 from ..optimizers.eager import eager_optimizer_math
+from ..optimizers.matrix_batch import matrix_batch_chunks
 from ..optimizers.runtime import resolve_optimizer_config
 
 from .records import (
@@ -29,7 +30,8 @@ class _OptimizerUpdates:
 
     def _optimizer_math(self, boundary: Any, requests: tuple[Any, ...], *,
                         mode: str = "update", coefficient: Any = 1.0,
-                        destinations: tuple[Any, ...] | None = None) -> Any:
+                        destinations: tuple[Any, ...] | list[Any] | None = None,
+                        matrix_batches: tuple[tuple[int, ...], ...] = ()) -> Any:
         """Run one already-ready bucket/task segment, without owning its inputs.
 
         Requests are (gradient or prepared payload, state, effective config,
@@ -37,36 +39,39 @@ class _OptimizerUpdates:
         """
         if not requests:
             return ()
-        options = (self._replicated_optimizer_compile_options
-                   if boundary in self._replicated_optimizer_boundaries
-                   else self._optimizer_compile_options)
+        replicated = boundary in self._replicated_optimizer_boundaries
+        options = self._replicated_optimizer_compile_options if replicated else self._optimizer_compile_options
+        # Corresponding replicas must keep their agreed calculation and artifact.
+        budget = 0 if replicated else self._optimizer_matrix_batch_bytes
         if options is None:
-            # Replicated owners retain their common calculation regardless of
-            # the local scratch budget or other buckets ready on this rank.
-            budget = (0 if boundary in self._replicated_optimizer_boundaries
-                      else self._optimizer_matrix_batch_bytes)
             return eager_optimizer_math(requests, mode, coefficient, destinations, budget)
 
         from ..optimizers.compiled import CompiledOptimizerMath, optimizer_math_signature
 
+        if budget and destinations is not None and not matrix_batches:
+            matrix_batches = matrix_batch_chunks(requests, mode, coefficient, destinations, budget)
         specifications = tuple((algorithm, algorithm.plan(tuple(value.shape), config), config)
                                for value, state, config, step in requests
                                for algorithm in (get_optimizer(config),))
         signature = optimizer_math_signature(specifications, mode=mode)
+        if matrix_batches:
+            signature = (*signature, matrix_batches)
         key = boundary, mode
         cache = self._compiled_optimizer_math
         prepared = cache.get(key)
         if prepared is None or prepared[0] != signature:
-            if boundary in self._replicated_optimizer_boundaries:
+            if replicated:
                 raise RuntimeError("Replicated optimizer artifact is not prepared for this calculation; "
                                    "prepare at a coordinated drained boundary")
-            prepared = signature, CompiledOptimizerMath(specifications, mode=mode, compile_options=options)
+            prepared = signature, CompiledOptimizerMath(specifications, mode=mode, compile_options=options,
+                                                       matrix_batches=matrix_batches)
             # Keys come from this store's declared buckets/parameters/tasks;
             # keep one specialization per boundary instead of cycling a small
             # global limit and recompiling every step of a large model.
             cache[key] = prepared
         values, states, configs, steps = zip(*requests)
-        return prepared[1](values, states, configs, steps, coefficient=coefficient, destinations=destinations)
+        calculation = prepared[1].run_admitted if matrix_batches else prepared[1]
+        return calculation(values, states, configs, steps, coefficient=coefficient, destinations=destinations)
 
     def _write_optimizer_candidates(self, bucket_id: str, requests: Any, targets: Any,
                                     packet: DeviceOptimizerState | ComponentOptimizerUpdate | CpuOptimizerUpdate,

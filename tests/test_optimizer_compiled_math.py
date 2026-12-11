@@ -17,6 +17,8 @@ from tierweave.training.optimizers.adamw import AdamWOptimizer
 from tierweave.training.optimizers.compiled import CompiledOptimizerMath, optimizer_math_signature
 from tierweave.training.optimizers.config import OptimizerConfig
 from tierweave.training.optimizers.muon import MuonOptimizer
+from tierweave.training.optimizers.matrix_batch import matrix_batch_chunks
+from tierweave.training.optimizers.registry import get_optimizer
 from tierweave.training.optimizers.runtime import RuntimeOptimizerConfig
 
 
@@ -101,6 +103,78 @@ class CompiledOptimizerMathTests(unittest.TestCase):
             gradients = tuple(value + 0.1 for value in gradients)
         self.assertEqual(len(graphs), 1)
         self.assertEqual(len(executions), 3)
+
+    def test_batched_graphs_use_bmm_and_reuse_current_scalar_inputs(self):
+        compiled, executed = [], []
+
+        def backend(graph, inputs):
+            stacks = sum(node.target is torch.stack for node in graph.graph.nodes)
+            compiled.append(stacks)
+
+            def run(*args):
+                executed.append(stacks)
+                return graph.forward(*args)
+            return run
+
+        muon = OptimizerConfig(ns_steps=2)
+        adam = OptimizerConfig(kind="adamw")
+        configs = (muon, adam, muon, muon, muon)
+        gradients = tuple(torch.randn((4, 3) if cfg is muon else (4,)) for cfg in configs)
+        algorithms = tuple(map(get_optimizer, configs))
+        states = tuple(alg.initial_state(g, cfg) for alg, g, cfg in zip(algorithms, gradients, configs))
+        targets = tuple((torch.empty_like(g), {name: torch.empty_like(t) for name, t in st.items()})
+                        for g, st in zip(gradients, states))
+        specs = tuple((alg, alg.plan(g.shape, cfg), cfg) for alg, g, cfg in zip(algorithms, gradients, configs))
+        budget = 2 * 4 * 3 * 64
+        requests = tuple(zip(gradients, states, configs, (1,) * 5))
+        chunks = matrix_batch_chunks(requests, "update", .5, targets, budget)
+        self.assertEqual(chunks, ((0, 2), (3, 4)))
+        call = CompiledOptimizerMath(specs, mode="update", compile_options={"backend": backend}, matrix_batches=chunks)
+        for step in range(1, 4):
+            current = tuple(replace(cfg, momentum=.7 + .02 * step, beta1=.9 - .01 * step) for cfg in configs)
+            coefficient = .4 / step
+            expected = tuple(alg.update_direction(g * coefficient, st, cfg, step)
+                             for alg, g, st, cfg in zip(algorithms, gradients, states, current))
+            actual = call(gradients, states, current, (step,) * 5, coefficient, destinations=targets)
+            self.assert_result(actual, expected)
+            self.assertEqual([id(pair[0]) for pair in actual], [id(pair[0]) for pair in targets])
+        self.assertEqual(compiled, [2, 0])  # One native graph reused by both bounded chunks.
+        self.assertEqual(executed, [2, 0, 2] * 3)
+        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
+            call(gradients, states, configs, (3,) * 5, coefficient, destinations=targets)
+        counts = {event.key: event.count for event in profile.key_averages()}
+        self.assertEqual(counts.get("aten::bmm"), 2 * 3 * muon.ns_steps)
+        # Direct reuse must check every member before taking the leader's controls.
+        changed = (*configs[:2], replace(muon, momentum=.333), *configs[3:])
+        for config_values, step_values in ((changed, (3,) * 5), (configs, (1, 1, 2, 1, 1))):
+            with self.assertRaisesRegex(RuntimeError, "matrix batch operands changed"):
+                call(gradients, states, config_values, step_values, destinations=targets)
+
+    def test_private_strided_matrix_batch_outputs_own_storage_and_offload_finish(self):
+        config = OptimizerConfig(ns_steps=2)
+        algorithm = get_optimizer(config)
+        gradients = tuple(torch.randn(5, 2, 3).movedim(1, 0) for _ in range(2))
+        states = tuple({"momentum": torch.randn(*value.shape)} for value in gradients)
+        plan = algorithm.plan(gradients[0].shape, config)
+        for mode in ("update", "finish"):
+            coefficient = .7
+            if mode == "finish":
+                values = tuple(algorithm.prepare(v * coefficient, st, config, 2)[0]
+                               for v, st in zip(gradients, states))
+                state_inputs = ({}, {})
+                wanted = tuple((algorithm.finish(v, config, 2), {}) for v in values)
+            else:
+                values, state_inputs = gradients, states
+                wanted = tuple(algorithm.update_direction(v * coefficient, st, config, 2)
+                               for v, st in zip(gradients, states))
+            call = CompiledOptimizerMath(((algorithm, plan, config),) * 2, mode=mode,
+                                         compile_options={"backend": "aot_eager"}, matrix_batches=((0, 1),))
+            owned = [None, None]
+            actual = call(values, state_inputs, (config, config), (2, 2), coefficient, destinations=owned)
+            self.assert_result(actual, wanted)
+            tensors = [v for d, st in owned for v in (d, *st.values())]
+            self.assertEqual(len({v.untyped_storage().data_ptr() for v in tensors}), len(tensors))
+            self.assertEqual(owned[0][0].stride(), values[0].stride())
 
     def test_prepare_and_finish_keep_offload_boundary_and_do_not_clip_twice(self):
         algorithm = MuonOptimizer()

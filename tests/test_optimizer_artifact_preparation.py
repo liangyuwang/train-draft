@@ -103,7 +103,7 @@ def _placement_worker(rank, rendezvous, mode):
         cleanup.callback(dist.destroy_process_group)
         torch.manual_seed(731)
         mixed = mode != "placements"
-        module = (torch.nn.Sequential(*(torch.nn.Linear(2, 2, bias=False) for _ in range(3))) if mixed else
+        module = (torch.nn.Sequential(*(torch.nn.Linear(2, 2, bias=False) for _ in range(4))) if mixed else
                   torch.nn.Sequential(torch.nn.Linear(2, 3, bias=False), torch.nn.Linear(3, 2, bias=False)))
         initial = {key: value.detach().clone() for key, value in module.named_parameters()}
         config = RuntimeOptimizerConfig(kind="muon", lr=.03, momentum=.8, ns_steps=2,
@@ -135,7 +135,7 @@ def _placement_worker(rank, rendezvous, mode):
             optimizer_shard_groups={replica.name: subgroups})
         if mixed:
             assert len(layout.buckets) == 1
-            assert layout.buckets[0].keys == ("0.weight", "1.weight", "2.weight")
+            assert layout.buckets[0].keys == tuple(initial)
         groups = ProcessGroups.create(ParallelTopology(GroupRegistry(4, (replica, *layout.optimizer_groups))),
                                       backend="gloo", warmup=False)
         cleanup.callback(groups.close)
@@ -147,6 +147,8 @@ def _placement_worker(rank, rendezvous, mode):
         for compiled in (False, True):
             store = ParameterStore.from_plan(layout, specs, initial, device="cpu", rank=rank,
                 communicator=communicator, max_pinned_bytes=1 << 20,
+                # Both Muon matrices must keep their shared artifact on every replica.
+                optimizer_matrix_batch_bytes=0 if rank == 0 else 1 << 16,
                 optimizer_compile_options={"backend": "aot_eager"} if compiled else None)
             cleanup.callback(store.close)
             if mixed:
