@@ -1,5 +1,55 @@
 # Validation boundaries
 
+## TP microgroup device apply by rank (2026-12-11)
+
+Four-rank graph tests assign a device master shard to one rank and a
+device optimizer state in another microgroup to its task host. They check
+the copy, reader and commit dependencies on both the writing ranks and
+the ranks that retire directly. With CPU master and state, a two-slot
+window allows the second group's math to start independently of the first
+group's output copy. A one-slot window waits for retirement.
+
+Two CPU/Gloo ranks completed five FP32 Muon training steps with four
+512×256 matrices assembled across TP shards, CPU master and optimizer
+state, two microbatches and two 1 MiB optimizer microgroups. Both ranks
+finished with all candidates and leases retired. A separate dispatch
+trace recorded gather 0, gather 1, scatter 0, scatter 1 on both ranks.
+
+Full unittest discovery ran 2,364 tests in 135.5 seconds with 45 skips
+and zero failures. NVIDIA execution and overlap remain unmeasured.
+
+## Intermediate rollback with unconditional TP device apply (2026-12-11)
+
+The [completed-step benchmark](runtime_profiling.md#optimizer-step-comparisons)
+compared `ce2d2d1` with an intermediate graph that restored ordinary bucket
+tasks and unconditionally scheduled TP device apply on participating ranks.
+The timing predates the per-rank device-write check. The four-layer nanoGPT
+workload used 0.857M parameters, width 128, sequence length 32 and two
+microbatches of two. Both variants used FP32 eager Muon with a 16 MiB matrix
+budget, resident weights, device gradients and CPU master and optimizer state.
+Four paired rounds alternated execution order on Apple M4 CPU with
+PyTorch 2.5.1, one Torch thread and two executor CPU workers. Each process
+warmed four steps and measured eleven complete steps through publication.
+
+| | Merged tasks (`ce2d2d1`) | Intermediate rollback |
+| --- | ---: | ---: |
+| Median of four round medians (ms/step) | 26.74 | 26.54 |
+| Range of round medians (ms/step) | 25.67–27.51 | 26.01–26.80 |
+| Logical tasks per step | 133 | 144 |
+| Backend submissions in the separate diagnostic step | 128 | 139 |
+
+The intermediate graph was faster in two rounds and slower in two. Both
+graphs used nine buckets, reserved the same 48,088,064 host slot bytes
+and dispatched the same four Muon orthogonalization shapes. Final loss
+and the digest of published weights, master weights, gradients and
+optimizer state matched at step 15 in every pair.
+
+Full unittest discovery on the intermediate graph ran 2,364 tests with 45
+skips and zero failures. The TP graph tests covered collective order and
+unconditional device apply across consecutive microgroups. Distributed
+execution used CPU Gloo. NVIDIA step latency and communication overlap
+remain unmeasured.
+
 ## Compiled Muon matrix batches (2026-12-11)
 
 The compiled-math tests capture stack, batched products and per-parameter
@@ -29,9 +79,10 @@ tests used Gloo on CPU.
 
 The [completed-step benchmarks](runtime_profiling.md#optimizer-step-comparisons)
 ran FP32 Inductor on Apple M4, PyTorch 2.5.1 and Python 3.11.10. Each of three
-rounds rotated the parent commit `2991b68`, the new code with zero matrix
-budget, and the new code with 16 MiB. Each fresh process warmed four steps
-and timed eleven, including backward, clipping, optimizer computation and
+rounds rotated the parent commit `2991b68` and the compiled-batch implementation
+in `ce2d2d1` with zero and 16 MiB matrix budgets. Both revisions used merged
+optimizer tasks. Each fresh process warmed four steps and timed eleven,
+including backward, clipping, optimizer computation and
 publication. The table reports pooled p50 / p95 in milliseconds, taking the
 slowest rank at each step. Graph counts stayed constant during timing.
 
@@ -145,9 +196,10 @@ and the two-rank path that assembles a head split across TP shards.
 ## Ready optimizer tasks and same-device Muon batches (2026-12-11)
 
 The [completed-step benchmark](runtime_profiling.md#optimizer-step-comparisons)
-compares the original graph at `74d0360` with the updated graph at two eager
-Muon workspace budgets, zero and 16 MiB. Runs used Apple M4 CPU, CPython
-3.11.10, PyTorch 2.5.1, one Torch thread and two executor CPU workers. Each
+compared the original graph at `74d0360` with the merged-task graph introduced
+in `2991b68` at two eager Muon workspace budgets, zero and 16 MiB. Runs used
+Apple M4 CPU, CPython 3.11.10, PyTorch 2.5.1, one Torch thread and two
+executor CPU workers. Each
 round warmed up for four steps and measured 13 complete steps, including
 backward, clipping, optimizer updates and weight publication. Six rounds
 balanced the order of the three variants. All used FP32, resident weights,

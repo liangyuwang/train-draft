@@ -591,19 +591,6 @@ class _OptimizerUpdates:
                 host.release()
                 raise
 
-    def stage_optimizer_buckets(self, bucket_ids: tuple[str, ...]) -> tuple[OptimizerStaging, ...]:
-        """Stage ready CPU packets together, retaining a separate lease for each DMA."""
-        packets = []
-        try:
-            for key in bucket_ids:
-                packets.append(self.stage_optimizer_bucket(key))
-            return tuple(packets)
-        except BaseException:
-            # No DMA can start until the complete staging action succeeds.
-            for packet in packets:
-                packet.release()
-            raise
-
     def load_optimizer_bucket(self, staging: OptimizerStaging, ctx: TaskContext) -> DeviceOptimizerState:
         if staging.host.released:
             raise RuntimeError("Optimizer staging has already been released")

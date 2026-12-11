@@ -50,29 +50,21 @@ class BucketStoreTests(unittest.TestCase):
         store.release_bucket_update(update, loaded)
         return store.apply_bucket_update(copied)
 
-    def test_ready_batch_returns_every_host_slot_if_a_later_packet_fails(self):
+    def test_failed_staging_releases_only_its_own_host_slot(self):
         store, _, _, _ = self.make_store(target=24)
         self.addCleanup(store.close)
         store.configure_slots(1, 2, invocation_keys=(tuple(store.entries),))
-        keys = store.bucket_order
-        self.assertEqual(len(keys), 2)
-        packet_views = store._optimizer_packet_views
-
-        def fail_second(host, recipe):
-            if recipe.entries[0].spec.key in store.buckets[keys[1]].keys:
-                raise RuntimeError("second packet failed")
-            return packet_views(host, recipe)
-
-        with patch.object(store, "_optimizer_packet_views", side_effect=fail_second):
-            with self.assertRaisesRegex(RuntimeError, "second packet failed"):
-                store.stage_optimizer_buckets(keys)
-        self.assertEqual(store.pool.active_leases, 0)
-        first, second = store.stage_optimizer_buckets(keys)
-        second.release()
+        left, right = store.bucket_order
+        first = store.stage_optimizer_bucket(left)
+        with patch.object(store, "_optimizer_packet_views", side_effect=RuntimeError("packet failed")):
+            with self.assertRaisesRegex(RuntimeError, "packet failed"):
+                store.stage_optimizer_bucket(right)
         self.assertEqual(store.pool.active_leases, 1)
         self.assertTrue(first.host.tensors)
-        self.assertFalse(second.host.tensors)
+        second = store.stage_optimizer_bucket(right)
+        second.release()
         first.release()
+        self.assertEqual(store.pool.active_leases, 0)
 
     def publish_local(self, store, bucket_id, version):
         bucket = store.buckets[bucket_id]

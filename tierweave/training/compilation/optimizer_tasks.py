@@ -85,7 +85,7 @@ def lower_optimizer_tasks(
     begin_id: str, reductions: Mapping[str, str], acceptance_id: str | None,
     reader_releases: Mapping[str, Sequence[str]], commit_dependencies: Sequence[str],
     optimizer_dependencies: Sequence[str], version: Callable[[TaskContext], int],
-    device_publication_keys: frozenset[str], merge_optimizer_tasks: bool,
+    device_publication_keys: frozenset[str],
 ) -> tuple[dict[str, str], tuple[str, ...], tuple[CommunicationCall, ...]]:
     """Return local shard commit prerequisites, retirement tasks and manifest.
 
@@ -266,7 +266,7 @@ def lower_optimizer_tasks(
 
         retire_deps = (copied, *readers, *commit_dependencies)
         mirrored = None
-        if device_keys or device_states or not merge_optimizer_tasks:
+        if device_keys or device_states:
             device_applied = add(f"{prefix}/device_apply", Lane.AUX_COMPUTE, apply_device, retire_deps)
             mirror_keys = tuple(key for key in device_keys if key not in device_publication_keys)
             if mirror_keys:

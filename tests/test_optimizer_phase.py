@@ -1,11 +1,10 @@
 """CPU-offloaded state occupies device scratch only after local backward retires."""
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
 
 from tierweave.compiler import describe_rank_graph, validate_joint_graphs
 from tierweave.training.adapters.contracts import Invocation
-from tierweave.core import ParallelMesh, SchedulingPolicy, Task, TaskContext, Lane
+from tierweave.core import ParallelMesh, SchedulingPolicy, Task, Lane
 from tierweave.training import EngineConfig, Microbatch, TrainingEngine, UpdateGraphBuilder
 
 from test_component_updates import component_graph
@@ -25,88 +24,29 @@ def build(graph, store, ready, readers, *, window=2, finite=True, clipping=None,
             graph, begin_id="begin", last_backward=ready, reader_releases=readers, **kwargs)
 
 
-class ReadyStore(SimpleNamespace):
-    supports_optimizer_task_merging = True
-
-
 class OptimizerPhaseTests(unittest.TestCase):
-    def test_ready_stages_share_host_work_and_retire_each_dma_independently(self):
-        graph, store, ready, readers = graph_fixture(keys=("a", "b", "c", "d"))
-        store = ReadyStore(**vars(store))
-        packets = (Mock(), Mock())
-        store.stage_optimizer_buckets = Mock(return_value=packets)
-        store.load_optimizer_bucket = Mock(side_effect=lambda staging, ctx: staging)
+    def test_each_bucket_stages_and_releases_its_own_input_within_the_window(self):
+        keys = ("a", "b", "c", "d")
+        graph, store, ready, readers = graph_fixture(keys=keys)
         plan = build(graph, store, ready, readers, window=2, clipping=1.0)
-        staged = graph.tasks["step0/optimizer/a/stage_batch"]
-        self.assertEqual(staged.dependencies, ("begin", "step0/optimizer_phase_ready"))
-        self.assertEqual(staged.action(TaskContext(staged.id, {}, None)), packets)
-        store.stage_optimizer_buckets.assert_called_once_with(("a", "b"))
-        for index, key in enumerate(("a", "b")):
-            load = graph.tasks[f"step0/optimizer/{key}/load"]
-            self.assertEqual(load.dependencies, (staged.id,))
-            self.assertIs(load.action(TaskContext(load.id, {staged.id: packets}, None)), packets[index])
-        retire_b = graph.tasks["step0/optimizer/b/input_release"]
-        self.assertEqual(retire_b.dependencies, ("step0/optimizer/b/load", staged.id))
-        retire_b.action(TaskContext(retire_b.id, {staged.id: packets}, None))
-        packets[1].release.assert_called_once()
-        packets[0].release.assert_not_called()
-        for index, key in enumerate(("c", "d")):
-            self.assertEqual(graph.tasks[f"step0/optimizer/{key}/stage"].dependencies,
-                             (plan.commits[index], "step0/optimizer_phase_ready"))
+        for index, key in enumerate(keys):
+            prefix = f"step0/optimizer/{key}"
+            slot = "begin" if index < 2 else plan.commits[index - 2]
+            self.assertEqual(graph.tasks[prefix + "/stage"].dependencies, (slot, "step0/optimizer_phase_ready"))
+            self.assertEqual(graph.tasks[prefix + "/load"].dependencies, (prefix + "/stage",))
+            self.assertEqual(set(graph.tasks[prefix + "/input_release"].dependencies),
+                             {prefix + "/stage", prefix + "/load"})
 
-    def test_fused_retirement_precedes_apply_and_preserves_the_copy_fence(self):
-        graph, store, ready, readers = graph_fixture(keys=("a",))
-        store = ReadyStore(**vars(store))
-        build(graph, store, ready, readers, window=1, clipping=1.0)
-        apply = graph.tasks["step0/optimizer/a/apply"]
-        values = {name: object() for name in apply.dependencies}
-        ctx = TaskContext(apply.id, values, None)
-        effects = []
-        store.release_bucket_update = lambda update, loaded: effects.append("release")
-        store.apply_bucket_update = lambda update, *, ctx: effects.append("apply")
-        self.assertIn("step0/optimizer/a/copy", apply.dependencies)
-        self.assertTrue(set(readers["a"]).issubset(apply.dependencies))
-        apply.action(ctx)
-        self.assertEqual(effects, ["release", "apply"])
-        store.release_bucket_update = Mock(side_effect=RuntimeError("release failed"))
-        with self.assertRaisesRegex(RuntimeError, "release failed"):
-            apply.action(ctx)
-        self.assertEqual(effects, ["release", "apply"])
-        graph, store, ready, readers = graph_fixture(keys=("a",))
-        store = ReadyStore(**vars(store))
-        build(graph, store, ready, readers, window=1, finite=True)
-        release = graph.tasks["step0/optimizer/a/device_release"]
-        self.assertNotIn("step0/accept_gradients", release.dependencies)
-        self.assertIn(release.id, graph.tasks["step0/optimizer/a/apply"].dependencies)
-
-    def test_local_publication_retires_only_after_load_and_before_commit(self):
-        class CustomStore(ReadyStore):
-            pass
-
-        for kind in (ReadyStore, CustomStore):
-            graph, store, ready, readers = graph_fixture(keys=("a",))
-            store = kind(**vars(store))
-            UpdateGraphBuilder(store, ("a",), ("a",), settings(window=1), None, {}, 0).build(
-                graph, begin_id="begin", last_backward=ready, reader_releases=readers)
-            release_id = "step0/publish/a/input_release"
-            commit = graph.tasks["step0/publish/a/commit"]
-            if kind is CustomStore:
-                self.assertIn(release_id, commit.dependencies)
-                self.assertIn("step0/optimizer/a/device_release", graph.tasks)
-                continue
-            self.assertNotIn(release_id, graph.tasks)
-            stage, load = "step0/publish/a/stage", "step0/publish/a/load"
-            self.assertEqual(set(commit.dependencies), {stage, load})
-            packet, payload = Mock(), object()
-            ctx = TaskContext(commit.id, {stage: packet, load: payload}, None)
-            store.commit_local_bucket_publication = Mock(return_value=1)
-            packet.release.side_effect = RuntimeError("local release failed")
-            with self.assertRaisesRegex(RuntimeError, "local release failed"):
-                commit.action(ctx)
-            store.commit_local_bucket_publication.assert_not_called()
-            packet.release.side_effect = None
-            self.assertEqual(commit.action(ctx), 1)
-            store.commit_local_bucket_publication.assert_called_once_with("a", 1, payload)
+    def test_device_release_waits_for_copy_and_precedes_apply(self):
+        for clipping in (None, 1.0):
+            with self.subTest(clipping=clipping):
+                graph, store, ready, readers = graph_fixture(keys=("a",))
+                plan = build(graph, store, ready, readers, window=1, clipping=clipping)
+                prefix = "step0/optimizer/a"
+                release = graph.tasks[prefix + "/device_release"]
+                self.assertEqual(set(release.dependencies), {prefix + "/compute", prefix + "/load", prefix + "/copy"})
+                apply = graph.tasks[prefix + "/apply"]
+                self.assertTrue({release.id, plan.acceptance_id, *readers["a"]} <= set(apply.dependencies))
 
     def test_state_upload_waits_for_every_local_final_contribution_and_reader(self):
         for finite, clipping in ((False, None), (True, None), (False, 1.0), (True, 1.0)):

@@ -336,9 +336,13 @@ Device-gradient DP reductions can start after each bucket's last contribution
 and overlap later backward work. Managed TP optimizer groups start after all
 rank-local bucket reductions, optimizer prerequisites and any global clipping
 or finite check. The graph admits at most `optimizer_window` microgroups.
-Within a window, a following gather can overlap the current group's math,
-and D2H from a previous group can overlap independent work. Each group's
-own math waits for its gather, and its output copy waits for its scatter.
+Within a window, a following gather can overlap the current group's math.
+Each group's math waits for its gather, and its output copy waits for its
+scatter. For each microgroup, a rank schedules `device_apply` if it owns a
+device master shard to update or hosts optimizer state to commit on device.
+Otherwise its CPU `retire` task waits directly for the output copy, reader
+releases and commit dependencies. The optimizer compute lane can then start
+the next ready group's math while the previous group's output is copied.
 CPU-resident task state is staged on the optimizer compute lane before use.
 Actual overlap depends on queue availability, backend and hardware.
 Transport buffers and next-state candidates retire before reusing a window slot.

@@ -59,8 +59,6 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
     Backward gradients are transient inputs to that accumulation buffer.
     """
 
-    supports_optimizer_task_merging = True
-
     def __init__(self, device: Any = "cuda", rank: int = 0, max_pinned_bytes: int = DEFAULT_MAX_PINNED_BYTES,
                  *, optimizer_compile_options: Mapping[str, Any] | None = None,
                  optimizer_matrix_batch_bytes: int = 0) -> None:

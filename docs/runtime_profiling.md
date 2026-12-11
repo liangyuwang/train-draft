@@ -121,9 +121,9 @@ resident weights, device gradients, CPU master weights and optimizer state.
 The `dense` workload runs a four-layer nanoGPT with per-head attention Muon.
 The `matrices` workload updates 64 independent 32×32 Muon parameters with two
 microbatches. `--bucket-matrices` selects how many share a storage bucket.
-Run the same script against each checkout. Use the original checkout with
-batching disabled, then run the updated checkout with both budget settings
-to measure the graph change and the math change separately.
+To compare task scheduling, use the same script, bucket size and matrix
+budget on both checkouts. To measure Muon batching, vary only the matrix
+budget on a single checkout.
 
 ```sh
 python scripts/benchmark_training_optimizer.py --source-root /path/to/checkout \
@@ -131,7 +131,7 @@ python scripts/benchmark_training_optimizer.py --source-root /path/to/checkout \
     --warmup 4 --samples 11 --verify-dispatch --output /tmp/optimizer-step.json
 ```
 
-Repeat with `--matrix-batch-mib 16` on the updated checkout and with
+Repeat with `--matrix-batch-mib 16` on the same checkout and with
 `--workload dense`. Each JSON records elapsed samples, graph counts, the
 framework source digest and runtime versions. With `--verify-dispatch`, a
 separate fresh step reports the observed native submissions by lane and the
