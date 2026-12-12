@@ -48,7 +48,8 @@ class ComponentUpdateGraphTests(unittest.TestCase):
                     graph, plan, _ = component_graph("cpu", "cpu", gradient, owner=owner)
                     for key in ("a", "b"):
                         copy = f"step0/optimizer/{key}/gradient_to_cpu"
-                        apply = f"step0/optimizer/{key}/adamw_apply"
+                        apply = ("step0/optimizer_work/adamw/0/adamw_apply" if gradient == "cpu"
+                                 else f"step0/optimizer/{key}/adamw_apply")
                         self.assertEqual(copy in graph.tasks, owner == 0 and gradient == "device")
                         self.assertEqual(apply in graph.tasks, owner == 0)
                         if owner == 0:
@@ -61,8 +62,8 @@ class ComponentUpdateGraphTests(unittest.TestCase):
                                 self.assertIn(copy, deps)
                                 self.assertEqual(graph.tasks[copy].lane, Lane.D2H)
                                 self.assertIn(plan.reduction_ids[key], ancestors(graph, copy))
-                            if key == "b":
-                                self.assertIn(plan.commits[0], ancestors(graph, copy if gradient == "device" else apply))
+                            if key == "b" and gradient == "device":
+                                self.assertIn(plan.commits[0], ancestors(graph, copy))
                     graph.validate()
 
     def test_every_authoritative_device_commit_waits_for_global_acceptance_and_readers(self):

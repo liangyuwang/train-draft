@@ -1,11 +1,14 @@
 """CPU optimizer transfer windows follow declared tails, not algorithm names."""
 from dataclasses import replace
 import unittest
+from unittest.mock import patch
 
 from tierweave.training.state.layout import BucketLayout
-from tierweave.core import ParameterRegion
+from tierweave.core import GroupSpec, ParameterRegion
 from tierweave.training.optimizers import OptimizerConfig, get_optimizer
-from tierweave.training.state.buffers import buffer_slot_bytes, buffer_slot_layouts
+from tierweave.training.state.buffers import buffer_slot_bytes, buffer_slot_layouts, plan_buffer_slots
+from tierweave.training.state.optimizer_buckets import plan_cpu_optimizer_work
+from tierweave.training.state.ownership import OptimizerOwnership
 
 
 def bucket(identifier, items):
@@ -29,6 +32,72 @@ def layouts(parameters, plans, buckets, *, rank=0, window=2):
 
 
 class OptimizerTransferPlanTests(unittest.TestCase):
+    def test_builtin_and_extension_share_original_window_when_two_pools_do_not_fit(self):
+        from tierweave.training.optimizers import catalog, MuonOptimizer
+
+        class Extension(MuonOptimizer):
+            kind = "test.work_budget.custom"
+
+        with patch.dict(catalog._algorithms, {Extension.kind: Extension()}):
+            configs = {"builtin": OptimizerConfig(), "extension": OptimizerConfig(kind=Extension.kind)}
+            params, plans, buckets = {}, {}, []
+            for key, config in configs.items():
+                entries, algorithms, layout = bucket(key, ((key, 32, config),))
+                params.update(entries)
+                plans.update(algorithms)
+                buckets.append(layout)
+            host, device = layouts(params, plans, buckets)
+            budget = buffer_slot_bytes(host)
+            limited = plan_buffer_slots(params, buckets, 0, 1, 2, (), max_pinned_bytes=budget,
+                                        optimizer_configs=configs, optimizer_plans=plans)
+            self.assertEqual(limited.optimizer_work, ())
+            self.assertEqual(limited.layouts, (host, device))
+            roomy = plan_buffer_slots(params, buckets, 0, 1, 2, (), max_pinned_bytes=budget * 2,
+                                      optimizer_configs=configs, optimizer_plans=plans)
+            self.assertEqual([work.keys for work in roomy.optimizer_work], [("builtin",)])
+            self.assertIn("cpu_muon_in", roomy.layouts[0])
+
+    def test_work_target_counts_fp32_elements_and_keeps_oversized_matrices_whole(self):
+        config = OptimizerConfig()
+        _, _, source = bucket("gradient", tuple((key, n, config) for key, n in
+                              (("a", 4), ("b", 4), ("big", 12), ("c", 2))))
+        groups = plan_cpu_optimizer_work((source,), 0, lambda _: config, target_bytes=32)
+        self.assertEqual([g.keys for g in groups], [("a", "b"), ("big",), ("c",)])
+        self.assertEqual([g.numel for g in groups], [8, 12, 2])
+        self.assertEqual([r.offset_elements for g in groups for r in g.regions], [0, 4, 0, 0])
+        self.assertTrue(all(g.source_buckets == ("gradient",) for g in groups))
+
+    def test_overridden_muon_commit_keeps_the_source_update_order(self):
+        config = OptimizerConfig()
+        _, _, source = bucket("mixed", (("matrix", 4, config), ("bias", 2, OptimizerConfig(kind="adamw"))))
+        configs = {"matrix": config, "bias": OptimizerConfig(kind="adamw")}
+        muon = get_optimizer(config)
+        with patch.object(muon, "apply_master_", wraps=muon.apply_master_):
+            self.assertEqual(plan_cpu_optimizer_work((source,), 0, configs.get), ())
+
+    def test_work_respects_stage_group_and_owner_domain_and_leaves_custom_buckets_intact(self):
+        from tierweave.training.optimizers import catalog, MuonOptimizer
+
+        class CustomMuon(MuonOptimizer):
+            kind = "test.work_plan.custom"
+
+        config = OptimizerConfig()
+        replicas = tuple(OptimizerOwnership(GroupSpec(f"shard/{i}", "optimizer_shard", (i,)), i)
+                         for i in (0, 1))
+        def source(name, **placement):
+            _, _, layout = bucket(name, ((name, 4, config),))
+            return replace(layout, **placement)
+
+        _, _, custom = bucket("mixed", (("builtin", 4, config), ("extension", 4, config)))
+        sources = (source("first"), source("stage", stage=1), source("group", group="expert"),
+                   source("replicas", optimizer_owners=replicas), source("other_owner", owner_rank=1),
+                   custom, source("last"))
+        with patch.dict(catalog._algorithms, {CustomMuon.kind: CustomMuon()}):
+            extension = OptimizerConfig(kind=CustomMuon.kind)
+            result = plan_cpu_optimizer_work(sources, 0, lambda k: extension if k == "extension" else config)
+        self.assertEqual([(g.keys, g.replicated) for g in result], [
+            (("first", "last"), False), (("stage",), False), (("group",), False), (("replicas",), True)])
+
     def test_mixed_bucket_only_transfers_declared_tail_parameters(self):
         parameters, plans, descriptor = bucket("mixed", (
             ("bf16", 4, OptimizerConfig(orthogonal_dtype="bfloat16")),

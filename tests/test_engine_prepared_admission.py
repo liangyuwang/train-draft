@@ -20,7 +20,7 @@ class PreparedAdmissionTests(unittest.TestCase):
         forbidden = (
             "tierweave.training.engine.phases.resolve_invocation_precision",
             "tierweave.training.engine.admission.validate_invocation_layouts",
-            "tierweave.training.engine.phases.buffer_slot_layouts",
+            "tierweave.training.engine.phases.plan_buffer_slots",
             "tierweave.training.engine.phases.make_interleaved_1f1b_schedule",
             "tierweave.training.optimizers.base.Optimizer.plan",
             "tierweave.training.adapters.contracts.BlockPlan.__post_init__",

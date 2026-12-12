@@ -36,30 +36,35 @@ class StorageSignatures:
             self._keys = tuple(sorted(entries))
             self._records = {key: value for key, value in self._records.items() if key in entries}
         self._entries, self._entries_revision = entries, revision
-        algorithm_guards: dict[int, tuple[Any, ...]] = {}
-        cpu_adamw = builtin_calculation("adamw")
+        algorithm_guards: dict[tuple[int, bool], tuple[Any, ...]] = {}
         for key in self._keys:
             entry = entries[key]
             shape = tuple(entry.backing.shape)
             previous = self._records.get(key)
             algorithm = previous[4] if previous is not None and entry.spec is previous[0] else get_optimizer(entry.spec.optimizer)
-            guard = algorithm_guards.get(id(algorithm))
+            spec = entry.spec
+            cpu_route = (not compiled_optimizer and (spec.optimizer.kind == "adamw" or spec.gradient_residency == "cpu")
+                         and getattr(spec, "master_weight_residency", "cpu") == "cpu"
+                         and getattr(spec, "optimizer_state_residency", "cpu") == "cpu"
+                         and (optimizer_plan is None or key not in optimizer_plan.tasks_by_key))
+            guard_key = (id(algorithm), cpu_route)
+            guard = algorithm_guards.get(guard_key)
             if guard is None:
                 # This choice changes the host/device transfer slots as well as
                 # the graph. Check once per algorithm before reusing storage.
-                fused_route = not compiled_optimizer and algorithm is cpu_adamw.algorithm and cpu_adamw.matches()
-                guard = (fused_route, algorithm.recipe, algorithm.plan_generation,
+                rule = builtin_calculation(algorithm.kind, commit=True) if cpu_route else None
+                native = rule is not None and algorithm is rule.algorithm and rule.matches()
+                guard = (native, algorithm.recipe, algorithm.plan_generation,
                          algorithm.supports_independent_matrix_batches, algorithm.runtime_fields,
                          *(getattr(method, "__func__", method) for method in (
                              algorithm.plan_cache_key, algorithm.state_specs, algorithm.phases,
                              algorithm.cpu_offload_boundary, algorithm.workspace_bytes)))
-                algorithm_guards[id(algorithm)] = guard
+                algorithm_guards[guard_key] = guard
             if (previous is not None and type(entry.spec) is ParameterSpec
                     and entry.spec is previous[0] and shape == previous[1]
                     and entry.optimizer_state.keys() == previous[2]
                     and previous[6] and guard == previous[5]):
                 continue
-            spec = entry.spec
             tasks = () if optimizer_plan is None else optimizer_plan.tasks_by_key.get(key, ())
             if tasks and any(task.optimizer != spec.optimizer for task in tasks):
                 raise ValueError("Distributed optimizer configuration changed; rebuild its task plan and engine")
@@ -79,8 +84,7 @@ class StorageSignatures:
                 getattr(spec, "grad_storage_dtype", "float32"),
                 plan.signature,
                 tuple(entry.optimizer_state),
-                guard[0] and not tasks and getattr(spec, "master_weight_residency", "cpu") == "cpu"
-                and getattr(spec, "optimizer_state_residency", "cpu") == "cpu",
+                guard[0],
             )
             changed = changed or previous is None or descriptor != previous[3]
             cacheable = algorithm.plan_cache_key(spec.optimizer) is not None

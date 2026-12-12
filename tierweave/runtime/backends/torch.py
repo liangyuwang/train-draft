@@ -10,7 +10,7 @@ from collections.abc import Iterable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from threading import get_ident
 from types import MappingProxyType
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from ...core.graph import Completion, Lane, Task, TaskContext, TaskGraph
 from ...core.execution_bindings import prepare_execution_context
@@ -303,6 +303,9 @@ class TorchBackend:
         if index is not None:
             release_device(index, self)
             self._claimed_device = None
+
+    def retire_on_close(self, callback: Callable[[], None]) -> Callable[[], None]:
+        return self._execution_lease.retire_on_close(callback)
 
     def communication_capability(self, groups: Any) -> CommunicationCapability:
         if self.device.type != "cuda":
@@ -631,6 +634,7 @@ class TorchBackend:
             self._drain_error = drain_error
             raise drain_error
         self._release_device()
+        self._execution_lease.retire_after_drain()
         if first_error is not None:
             raise first_error
 

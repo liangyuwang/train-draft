@@ -25,6 +25,7 @@ from ..optimizers.distributed import DistributedOptimizerPlan
 from ...core.topology import MemoryDomain, ResourceTopology
 
 
+DEFAULT_OPTIMIZER_GROUP_BYTES = 256 << 20
 _DTYPE_BYTES = {"float16": 2, "bfloat16": 2, "float32": 4}
 _BUFFER_KINDS = {"backing", "gradient", "resident", "master", "state"}
 
@@ -459,11 +460,13 @@ class BucketLayoutPlan:
     rank_stages: Mapping[int, tuple[int, ...]] = field(default_factory=dict)
     parameter_layouts: tuple[ParameterPack, ...] = ()
     optimizer_plan: DistributedOptimizerPlan | None = None
+    optimizer_group_bytes: int = DEFAULT_OPTIMIZER_GROUP_BYTES
     _region_index: Mapping[tuple[str, str, str | None], tuple[PersistentBufferSpec, ParameterRegion]] = field(
         init=False, repr=False, compare=False)
     _bucket_index: Mapping[str, BucketLayout] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        _integer(self.optimizer_group_bytes, "optimizer_group_bytes", positive=True)
         fields = (("parameters", ParameterLayoutSpec), ("groups", GroupSpec),
                   ("buckets", BucketLayout), ("shards", OptimizerShardLayout),
                   ("buffers", PersistentBufferSpec))
@@ -957,6 +960,8 @@ class BucketLayoutPlan:
                                7 if any(bucket.optimizer_owners for bucket in self.buckets) else
                                6 if self.rank_stages else 5),
             "kind": "tierweave.bucket_layout", "offset_unit": "elements",
+            **({"optimizer_group_bytes": self.optimizer_group_bytes}
+               if self.optimizer_group_bytes != DEFAULT_OPTIMIZER_GROUP_BYTES else {}),
             **({"parameter_layouts": [layout.to_dict() for layout in self.parameter_layouts]}
                if self.parameter_layouts else {}),
             **({"optimizer_plan": self.optimizer_plan.to_dict()} if self.optimizer_plan is not None else {}),

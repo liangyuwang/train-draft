@@ -43,9 +43,10 @@ buckets. No parameter or Muon matrix is cut into element shards. Conflicting
 explicit owners force a bucket boundary. `ready_order` is an ordering hint, not
 permission to skip any runtime dependency.
 
-The TP optimizer planner has a separate `optimizer_group_bytes` target of
-256 MiB of complete FP32 gradients per microgroup. The two targets can be
-tuned independently. See [TP optimizer transport](optimizers.md#tp-task-execution).
+Optimizer planning uses a separate `optimizer_group_bytes` target of 256 MiB
+of complete FP32 gradients. It sizes TP transport microgroups and owner-local
+AdamW/Muon work buckets for CPU gradients, master and state. Changing this target
+leaves forward and backward bucket geometry intact. See [optimizer placement](optimizers.md#placement-and-offload).
 
 Owners are selected after buckets exist. Fixed owners and narrower replica
 groups are handled first. Dense and expert domains remain separate, while

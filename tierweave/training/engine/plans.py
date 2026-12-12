@@ -76,6 +76,7 @@ class _PlanOperations:
             loss_scale=loss_scale, capture_external_stream=capture_external_stream,
             dynamic_step=dynamic_step,
             update_parameters=selected.behavior.update_parameters,
+            cpu_optimizer_work=self._prepared_buffer_plan(phase=phase).optimizer_work,
         ))
 
     def _cached_step(

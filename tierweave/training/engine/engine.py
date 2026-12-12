@@ -320,7 +320,9 @@ class TrainingEngine(_PhaseOperations, _PlanOperations, _CommunicationOperations
         if (self.config.max_retained_bytes is not None
                 and retained_bytes > self.config.max_retained_bytes):
             raise ValueError("Retained streamed weights exceed max_retained_bytes before activation storage")
-        if hasattr(store, "configure_slots"):
+        if hasattr(store, "_install_buffer_plan"):
+            store._install_buffer_plan(self._prepared_buffer_plan(), self.retained_keys)
+        elif hasattr(store, "configure_slots"):
             store.configure_slots(self.config.prefetch_depth, self.config.optimizer_window,
                                   invocation_keys=tuple(call.block.parameter_keys for call in self.invocations),
                                   retained_keys=self.retained_keys, grad_transfer_window=self.config.grad_transfer_window)
@@ -438,7 +440,14 @@ class TrainingEngine(_PhaseOperations, _PlanOperations, _CommunicationOperations
                 fused, coalesced, queues, _ = plan.graph.execution_features()
                 if fused or coalesced or (plan.graph.communication_concurrency and queues):
                     plan.graph.fused_certificate = plan.graph.execution_signature()
-            execution = self.executor.run(plan.graph, outputs=(plan.result_id,))
+            try:
+                execution = self.executor.run(plan.graph, outputs=(plan.result_id,))
+            except BaseException as error:
+                try:
+                    self.store.abort_cpu_optimizer_work(bindings, self.executor.backend)
+                except BaseException as cleanup_error:
+                    raise error from cleanup_error
+                raise
             self.version += 1
             return StepResult(self.version, execution.outputs[plan.result_id], execution)
         except BaseException:

@@ -144,15 +144,15 @@ class HybridUpdateGraphTests(unittest.TestCase):
         self.assertTrue(all(call.domain == "cpu" for call in plan.manifest))
 
     def test_every_owner_update_policy_waits_for_full_gradient_and_acceptance(self):
-        variants = (("device", "cpu", "cpu", "compute"),
-                    ("cpu", "cpu", "cpu", "cpu_prepare"),
-                    ("device", "device", "device", "component_stage"),
-                    ("cpu", "cpu", "device", "component_stage"))
+        variants = (("device", "cpu", "cpu", "optimizer/packed/compute"),
+                    ("cpu", "cpu", "cpu", "optimizer_work/muon/0/cpu_prepare"),
+                    ("device", "device", "device", "optimizer/packed/component_stage"),
+                    ("cpu", "cpu", "device", "optimizer/packed/component_stage"))
         for gradient, master, state, step in variants:
             for rank in (0, 2):
                 with self.subTest(rank=rank, gradient=gradient, master=master, state=state):
                     graph, _, _, _, plan = fixture(rank, gradient=gradient, master=master, state=state)
-                    dependencies = graph.tasks[f"step0/optimizer/packed/{step}"].dependencies
+                    dependencies = graph.tasks[f"step0/{step}"].dependencies
                     self.assertIn(plan.reduction_ids["packed"], dependencies)
                     self.assertIn(plan.acceptance_id, dependencies)
                     statistic = graph.tasks[plan.local_statistics_ids["weight"]]

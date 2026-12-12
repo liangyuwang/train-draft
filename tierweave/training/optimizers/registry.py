@@ -101,11 +101,15 @@ class _BuiltinCalculation:
 
 
 _builtin_calculations = {}
+_builtin_commits = {}
 for _algorithm, _kernels in ((AdamWOptimizer(), ("adamw_moments", "adamw_direction")),
                              (MuonOptimizer(), ("muon_orthogonalize",))):
     register_optimizer(_algorithm)
-    _builtin_calculations[_algorithm.kind] = _BuiltinCalculation(_algorithm, _kernels, commit=_algorithm.kind == "adamw")
+    commit_guard = _BuiltinCalculation(_algorithm, _kernels, commit=True)
+    _builtin_commits[_algorithm.kind] = commit_guard
+    _builtin_calculations[_algorithm.kind] = (
+        commit_guard if _algorithm.kind == "adamw" else _BuiltinCalculation(_algorithm, _kernels))
 
 
-def builtin_calculation(kind: str) -> _BuiltinCalculation | None:
-    return _builtin_calculations.get(kind)
+def builtin_calculation(kind: str, *, commit: bool = False) -> _BuiltinCalculation | None:
+    return (_builtin_commits if commit else _builtin_calculations).get(kind)

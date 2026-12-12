@@ -10,7 +10,7 @@ from ...core.parameter_layout import ParameterPack
 from ..optimizers import OptimizerConfig
 from ..optimizers.units import OptimizerUnitLayout
 from ..optimizers.distributed import OptimizerParameterShard
-from ..state.layout import BucketHierarchy, BucketLayout, BucketLayoutPlan, OptimizerShardLayout, ParameterLayoutSpec, ParameterRegion, PersistentBufferSpec, validate_parameter_layouts
+from ..state.layout import DEFAULT_OPTIMIZER_GROUP_BYTES, BucketHierarchy, BucketLayout, BucketLayoutPlan, OptimizerShardLayout, ParameterLayoutSpec, ParameterRegion, PersistentBufferSpec, validate_parameter_layouts
 from ..state.ownership import OptimizerOwnership
 from ...core.topology import MemoryDomain, ResourceTopology
 from .profiles import InfeasiblePlacementError
@@ -18,7 +18,6 @@ from .optimizer_tasks import prepare_optimizer_parameters, plan_optimizer_tasks
 
 
 DEFAULT_BUCKET_TARGET_BYTES = 256 << 20
-DEFAULT_OPTIMIZER_GROUP_BYTES = 256 << 20
 _DTYPE_WIDTH = {"bfloat16": 2, "float16": 2, "float32": 4}
 _PlacementDomain = tuple[int, str, str, str, str, str, str, str, str]
 _BucketCandidate = tuple[_PlacementDomain, tuple[ParameterLayoutSpec, ...], int | None]
@@ -588,6 +587,7 @@ def plan_bucket_layout(
                      if any(len(stages_by_rank[rank]) > 1 for rank in ranks) else {}),
         parameter_layouts=parameter_layouts,
         optimizer_plan=optimizer_plan,
+        optimizer_group_bytes=optimizer_group_bytes,
     )
 
 

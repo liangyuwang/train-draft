@@ -468,8 +468,25 @@ the gradients to FP32, applies the accepted coefficient and updates the FP32 mas
 and moments. Keys with the same effective optimizer controls share a native call.
 The original accumulated gradient remains available for inspection.
 
-A mixed bucket keeps one reduction and publication. Its Muon or custom parameters
-use their declared calculation before its ordinary AdamW parameters commit.
+A mixed gradient bucket keeps its reduction and publication. With CPU gradients,
+master and state, the eager optimizer groups ordinary AdamW and Muon parameters
+independently. Work can span gradient buckets within the same stage, replica group
+and set of owners. `optimizer_group_bytes` bounds the FP32 gradient payload per work
+bucket, allowing a single larger parameter. AdamW uses the existing owner views.
+Muon packs its normalized inputs and returned directions into bounded staging slots.
+If the requested Muon bucket exceeds the rank's pinned staging budget, the planner
+reduces its size down to whole matrices and keeps the AdamW target. If independent
+Muon and custom optimizer windows still exceed the budget, the planner tests
+the original per-gradient-bucket update and shared transfer window.
+Once gradients and the clipping coefficient are ready, Muon's transfers and device
+calculation can overlap CPU AdamW. Each publication waits for the updates to all
+its members and the existing reader and communication fences. An interleaved
+collective schedule can split work further to keep earlier publications ready.
+Buckets containing a custom optimizer keep their declared calculation order.
+If the transform slots would exceed the pinned-memory budget, the planner
+reduces Muon work size while keeping AdamW groups intact. When separate
+windows for an extension and built-in Muon still do not fit, the two paths
+share the original per-gradient-bucket update window.
 Explicit optimizer compilation keeps the existing compiled math and replicated
 artifact protocol. An unavailable CPU kernel uses the FP32 phase implementation
 on CPU. A device master with CPU state keeps its component-update path.

@@ -19,7 +19,7 @@ from ...core.pipeline_layout import PipelineLayout
 from ...core.graph import Lane
 from ...core.fused import SchedulingPolicy
 from ..state.ownership import ParameterPlacement
-from ..state.layout import BucketLayout, BucketLayoutPlan, ParameterRegion
+from ..state.layout import DEFAULT_OPTIMIZER_GROUP_BYTES, BucketLayout, BucketLayoutPlan, ParameterRegion
 from ..state.optimizer_buckets import cpu_adamw_split
 from ..policy.contracts import AdapterPrecisionProfile, DEFAULT_GRAD_STORAGE_DTYPE, GRADIENT_ADD_DTYPE, GLOBAL_NORM_DTYPE, MASTER_WEIGHT_DTYPE, OPTIMIZER_ELEMENTWISE_DTYPE, OPTIMIZER_STATE_DTYPE, ParameterPrecision, ResolvedBlockPrecision
 from ...core.tensors import TensorSpec
@@ -695,6 +695,8 @@ def compile_training_preview(
         "bucket_layout": None if description.layout_plan is None else description.layout_plan.to_dict(),
         "bucket_layout_signature": None if description.layout_plan is None else description.layout_plan.signature,
         "optimizer_window_unit": "buckets",
+        "optimizer_execution_mode": "eager",
+        "optimizer_group_bytes": getattr(description.layout_plan, "optimizer_group_bytes", DEFAULT_OPTIMIZER_GROUP_BYTES),
         "parameters": [{**asdict(parameter.placement), "residency": parameter.residency.value,
                         "gradient_residency": parameter.gradient_residency,
                         "master_weight_residency": parameter.master_weight_residency,

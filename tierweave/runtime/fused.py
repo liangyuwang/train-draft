@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from threading import Lock, get_ident
 from typing import Callable, Iterator
 
@@ -19,6 +19,28 @@ class _ExecutionLease:
         self._submission_depth = 0
         self._failed = False
         self._closed = False
+        self._retirements: set[Callable[[], None]] | None = set()
+
+    def retire_on_close(self, callback: Callable[[], None]) -> Callable[[], None]:
+        """Arm a fallback for a lease normally released by a later graph task."""
+        with self._lock:
+            if self._retirements is None:
+                raise RuntimeError("Cannot register retirement on a drained backend")
+            self._retirements.add(callback)
+
+        def cancel() -> None:
+            with self._lock:
+                if self._retirements is not None:
+                    self._retirements.discard(callback)
+        return cancel
+
+    def retire_after_drain(self) -> None:
+        """Workers have exited and every recorded device completion is confirmed."""
+        with self._lock:
+            pending, self._retirements = self._retirements, None
+        with ExitStack() as cleanup:
+            for callback in pending or ():
+                cleanup.callback(callback)
 
     def acquire(self) -> None:
         with self._lock:

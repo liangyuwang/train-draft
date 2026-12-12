@@ -72,14 +72,17 @@ def matrices(device, bucket_matrices, matrix_batch_bytes, compile_optimizer=Fals
     model = MatrixBank()
     initial = {key: value.detach() for key, value in model.named_parameters()}
     block = FunctionalBlock(model, {key: key for key in initial}, activation_policy="retain")
-    config = OptimizerConfig(kind=optimizer, lr=.001)
-    specs = {key: ParameterSpec(key, optimizer=config, dtype="float32",
-                                gradient_residency=gradient_residency) for key in initial}
+    kinds = ("adamw", "muon") if optimizer == "mixed" else (optimizer,)
+    configs = {kind: OptimizerConfig(kind=kind, lr=.001) for kind in kinds}
+    specs = {key: ParameterSpec(key, optimizer=configs[kinds[i % len(kinds)]],
+                                dtype="float32", gradient_residency=gradient_residency)
+             for i, key in enumerate(initial)}
     group = GroupSpec("world", "dp", (0,))
-    state_names = get_optimizer(config).plan((width, width), config).state_names
+    state_names = {kind: get_optimizer(config).plan((width, width), config).state_names
+                   for kind, config in configs.items()}
     descriptions = [ParameterLayoutSpec(key, tuple(value.shape), 0, group.name,
                                         dtype="float32", gradient_residency=gradient_residency,
-                                        state_names=state_names)
+                                        state_names=state_names[specs[key].optimizer.kind])
                     for key, value in initial.items()]
     plan = plan_bucket_layout(descriptions, (group,), rank_stages={0: 0},
                               bucket_target_bytes=bucket_matrices * width * width * 4)
@@ -216,7 +219,8 @@ def main():
     parser.add_argument("--workload", choices=("dense", "matrices"), required=True)
     parser.add_argument("--bucket-matrices", type=int, default=4, help="Matrices per matrix-bank bucket")
     parser.add_argument("--matrix-width", type=int, default=32, help="Side length of each square matrix")
-    parser.add_argument("--optimizer", choices=("muon", "adamw"), default="muon", help="Matrix-bank optimizer")
+    parser.add_argument("--optimizer", choices=("muon", "adamw", "mixed"), default="muon",
+                        help="Matrix-bank optimizer; mixed alternates AdamW and Muon")
     parser.add_argument("--gradient-residency", choices=("cpu", "device"), default="device",
                         help="Matrix-bank gradient accumulation placement")
     parser.add_argument("--matrix-batch-mib", type=int, default=0, help="Opt-in optimizer matrix batching budget")
@@ -273,7 +277,7 @@ def main():
                 elapsed.append((stop - start) / 1e6)
         graph = next(reversed(engine._plan_cache.values())).template.graph
         optimizer_tasks = Counter(task.lane.value for key, task in graph.tasks.items()
-                                  if "/optimizer/" in key or "/optimizer_task/" in key)
+                                  if any(part in key for part in ("/optimizer/", "/optimizer_task/", "/optimizer_work/")))
         record = {"source": source_metadata(root), "workload": args.workload, "device": args.device,
                   "platform": platform.platform(), "python": platform.python_version(), "torch": str(torch.__version__),
                   "cuda_version": torch.version.cuda,

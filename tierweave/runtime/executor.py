@@ -11,7 +11,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from ..core.graph import Backend, Completion, GraphExecutionPlan, Lane, Task, TaskContext, TaskGraph
 from ..core.execution_bindings import StaticStepContextBindings, prepare_execution_context
@@ -498,6 +498,9 @@ class ThreadBackend:
             self._pending = [completion for completion in self._pending if not completion.done()]
         self._execution_lease.release(failed=failed)
 
+    def retire_on_close(self, callback: Callable[[], None]) -> Callable[[], None]:
+        return self._execution_lease.retire_on_close(callback)
+
     def begin_graph(self, graph: TaskGraph) -> None:
         self._execution_bindings = graph.execution_bindings
         self._graph_running = True
@@ -596,6 +599,7 @@ class ThreadBackend:
         self._pool.shutdown(wait=True, cancel_futures=False)
         self._communication_pool.shutdown(wait=True, cancel_futures=False)
         self._pending.clear()
+        self._execution_lease.retire_after_drain()
         if first_error is not None:
             raise first_error
 

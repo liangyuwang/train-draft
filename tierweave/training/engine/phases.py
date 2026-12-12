@@ -21,7 +21,8 @@ from ..policy.step_behavior import StepBehavior
 from ..compilation.validation import chunk_invocations, matches_block_plans, validate_chunk_invocations, validate_pipeline_registry, validate_precision_boundaries
 from ..policy.precision import resolve_invocation_precision
 from ..optimizers import get_optimizer
-from ..state.buffers import buffer_slot_bytes, buffer_slot_layouts
+from ..state.buffers import BufferSlotPlan, buffer_slot_bytes, plan_buffer_slots
+from ..state.layout import DEFAULT_OPTIMIZER_GROUP_BYTES
 from ..pipeline.schedules import make_interleaved_1f1b_schedule
 from ...runtime.weights import Residency
 from ...core.step_context import Scalar, StepContext
@@ -201,10 +202,10 @@ class _PhaseOperations:
         if self._current_storage_signature() != self._storage_signature:
             raise ValueError("Parameter placement or optimizer state schema changed; rebuild storage and engine")
         return tuple({name: (dict(capacities), count) for name, (capacities, count) in slots.items()}
-                     for slots in self._prepared_slot_layouts(phase=phase))
+                     for slots in self._prepared_buffer_plan(phase=phase).layouts)
 
-    def _prepared_slot_layouts(self, *, phase: str = "default") -> tuple[dict[str, Any], dict[str, Any]]:
-        """Engine-owned immutable-by-contract capacity; callers must not mutate it."""
+    def _prepared_buffer_plan(self, *, phase: str = "default") -> BufferSlotPlan:
+        """Cache admitted optimizer work with its staging geometry for this phase."""
         selected = self._phases[phase]
         cache = getattr(self, "_slot_layout_cache", None)
         if cache is None:
@@ -217,9 +218,11 @@ class _PhaseOperations:
                   tuple(entry.optimizer_state)) for key, entry in self.store.entries.items()
         }
         managed = () if self.optimizer_plan is None else tuple(self.optimizer_plan.tasks_by_key)
-        result = buffer_slot_layouts(
+        result = plan_buffer_slots(
             parameters, self.buckets, self.store.rank, selected.config.prefetch_depth,
             selected.config.optimizer_window, tuple(call.block.parameter_keys for call in selected.invocations),
+            max_pinned_bytes=self.store.pool.capacity_bytes,
+            installed_work=(self._prepared_buffer_plan().optimizer_work if phase != "default" else None),
             retained_keys=self.retained_keys,
             gradient_residencies={key: entry.spec.gradient_residency for key, entry in self.store.entries.items()},
             grad_transfer_window=selected.config.grad_transfer_window,
@@ -227,6 +230,7 @@ class _PhaseOperations:
                              for key, entry in self.store.entries.items() if key not in managed},
             optimizer_configs=({key: entry.spec.optimizer for key, entry in self.store.entries.items()}
                                if getattr(self.store, "_optimizer_compile_options", None) is None else None),
+            optimizer_group_bytes=getattr(self.layout_plan, "optimizer_group_bytes", DEFAULT_OPTIMIZER_GROUP_BYTES),
             parameter_layouts=getattr(self.store, "parameter_layouts", ()),
             optimizer_task_keys=managed,
             optimizer_task_plan=self.optimizer_plan,
@@ -235,7 +239,7 @@ class _PhaseOperations:
         return result
 
     def _retained_weight_bytes(self, *, phase: str = "default") -> int:
-        retained_slot = self._prepared_slot_layouts(phase=phase)[1].get("retained_weights")
+        retained_slot = self._prepared_buffer_plan(phase=phase).layouts[1].get("retained_weights")
         return 0 if retained_slot is None else buffer_slot_bytes({"retained_weights": retained_slot})
 
     def retained_memory(self, microbatches: int, *, phase: str = "default") -> dict[str, Any]:

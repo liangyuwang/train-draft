@@ -82,6 +82,8 @@ class CloseDrainTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "action failed"):
             completion.done()
         backend = self.backend(completion)
+        retire = mock.Mock()
+        backend.retire_on_close(retire)
 
         for _ in range(2):
             with self.assertRaisesRegex(RuntimeError, "event synchronization failed") as caught:
@@ -90,6 +92,7 @@ class CloseDrainTests(unittest.TestCase):
             self.assertEqual(backend._pending, [completion])
             self.assertEqual(len(retained), 1)
             backend._release_device.assert_not_called()
+            retire.assert_not_called()
         event.synchronize.assert_called_once()
         backend._pool.shutdown.assert_called_once_with(wait=True, cancel_futures=False)
 
@@ -110,12 +113,18 @@ class CloseDrainTests(unittest.TestCase):
         retained = [object()]
         completion = _CudaCompletion(_Event(), "cuda:0", None, retained, error=ValueError("action failed"))
         backend = self.backend(completion)
+        abandoned, committed = mock.Mock(), mock.Mock()
+        backend.retire_on_close(abandoned)
+        cancel = backend.retire_on_close(committed)
+        cancel()
         with self.assertRaisesRegex(ValueError, "action failed"):
             backend.close()
         self.assertEqual(retained, [])
         self.assertEqual(backend._pending, [])
         backend._release_device.assert_called_once()
         backend.close()
+        abandoned.assert_called_once_with()
+        committed.assert_not_called()
 
     def test_drain_failure_takes_precedence_and_keeps_only_unfinished_resources(self):
         future = Future()

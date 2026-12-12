@@ -58,18 +58,22 @@ def _worker(rank, rendezvous):
         ("device", "cpu", "resident", "muon", ((0, 1, 2, 3),)),
         ("device", "cpu", "streamed", "adamw", ((0,), (1,), (2,), (3,))),
         ("device", "cpu", "streamed", "adamw", ((0, 1, 2, 3),)),
+        ("cpu", "cpu", "streamed", "mixed", ((0,), (1,), (2,), (3,))),
+        ("cpu", "cpu", "streamed", "mixed", ((0, 1, 2, 3),)),
     )
     try:
         for case, (gradient_where, state_where, residency, algorithm, partitions) in enumerate(cases):
             print(f"rank={rank} case={case} setup", flush=True)
-            config = OptimizerConfig(kind=algorithm, lr=0.012, weight_decay=0.03, orthogonal_dtype="float32")
-            implementation = get_optimizer(config)
             batched_muon = len(partitions) == 1 and algorithm == "muon"
-            module, reference = model(square=batched_muon), model(square=batched_muon)
+            square = batched_muon or algorithm == "mixed"
+            module, reference = model(square=square), model(square=square)
             initial = {key: value.detach().clone() for key, value in module.named_parameters()}
+            kinds = ("adamw", "muon") if algorithm == "mixed" else (algorithm,)
+            configs = {key: OptimizerConfig(kind=kinds[i % len(kinds)], lr=0.012, weight_decay=0.03,
+                                            orthogonal_dtype="float32") for i, key in enumerate(initial)}
             declarations = tuple(ParameterLayoutSpec(
                 key, tuple(value.shape), 0, replica.name, dtype="float32", residency=residency,
-                state_names=implementation.plan(value.shape, config).state_names,
+                state_names=get_optimizer(configs[key]).plan(value.shape, configs[key]).state_names,
                 gradient_residency=gradient_where, master_weight_residency=state_where,
                 optimizer_state_residency=state_where,
             ) for key, value in initial.items())
@@ -77,14 +81,14 @@ def _worker(rank, rendezvous):
                              for index, ranks in enumerate(partitions))
             layout = plan_bucket_layout(
                 declarations, (replica,), rank_stages=dict.fromkeys(range(4), 0),
-                bucket_target_bytes=32 if batched_muon else 24, topology=topology,
+                bucket_target_bytes=32 if square else 24, topology=topology,
                 optimizer_shard_groups={replica.name: subgroups},
             )
             parallel = ParallelTopology(GroupRegistry(4, (replica, *layout.optimizer_groups)))
             groups = ProcessGroups.create(parallel, backend="gloo", warmup=False)
             communicator = Communicator(groups)
             specs = {key: ParameterSpec(
-                key, dtype="float32", residency=Residency(residency), optimizer=config,
+                key, dtype="float32", residency=Residency(residency), optimizer=configs[key],
                 gradient_residency=gradient_where, master_weight_residency=state_where,
                 optimizer_state_residency=state_where,
             ) for key in initial}
@@ -101,6 +105,7 @@ def _worker(rank, rendezvous):
                         assert "initial values or recipe" in str(error), str(error)
                     else:
                         raise AssertionError("Divergent initial optimizer replicas were accepted")
+                    implementation = get_optimizer(configs["0.weight"])
                     initialize = type(implementation).initialize_state_
 
                     def divergent(optimizer, master, state, settings):
@@ -125,7 +130,7 @@ def _worker(rank, rendezvous):
                         else:
                             raise AssertionError("DDP owners with different CPU AdamW kernels were accepted")
                 store = ParameterStore.from_plan(layout, specs, initial, device="cpu", rank=rank,
-                    communicator=communicator, optimizer_matrix_batch_bytes=4096 if batched_muon else 0)
+                    communicator=communicator, optimizer_matrix_batch_bytes=4096 if square else 0)
                 print(f"rank={rank} case={case} allocated", flush=True)
                 for key, entry in store.entries.items():
                     bucket = layout.bucket_for_parameter(key)
@@ -136,7 +141,7 @@ def _worker(rank, rendezvous):
                     for hierarchy in layout.hierarchies:
                         assert all(any(set(local.ranks) <= set(shard.ranks) for shard in subgroups)
                                    for local in hierarchy.local_groups)
-                states = {key: implementation.initial_state(value, config)
+                states = {key: get_optimizer(configs[key]).initial_state(value, configs[key])
                           for key, value in reference.named_parameters()}
                 with TorchBackend("cpu", cpu_workers=2) as backend:
                     engine = TrainingEngine(
@@ -152,6 +157,8 @@ def _worker(rank, rendezvous):
                         expected_loss.backward()
                         torch.nn.utils.clip_grad_norm_(reference.parameters(), 0.15)
                         for key, value in reference.named_parameters():
+                            config = configs[key]
+                            implementation = get_optimizer(config)
                             direction, states[key] = implementation.update_direction(value.grad, states[key], config, step + 1)
                             implementation.apply_master_(value, direction, config)
                         value, target = batch(rank, step)
@@ -167,8 +174,13 @@ def _worker(rank, rendezvous):
                             result = engine.train_step([Microbatch(value, target)], loss, loss_scale=0.25,
                                                        control_group=dist.group.WORLD)
                             owned = [b for b in layout.buckets if rank in b.owner_ranks]
-                            fused_buckets = owned if algorithm == "adamw" and state_where == "cpu" else []
-                            assert fused.call_count == len(fused_buckets), (rank, case, fused.call_count)
+                            fused_buckets = [b for b in owned if state_where == "cpu"
+                                             and any(configs[key].kind == "adamw" for key in b.keys)]
+                            fused_sizes = [len(call.args[0]) for call in fused.call_args_list]
+                            adamw_keys = [key for b in fused_buckets for key in b.keys if configs[key].kind == "adamw"]
+                            assert sum(fused_sizes) == len(adamw_keys), (rank, case, fused_sizes)
+                            if algorithm == "mixed" and len(partitions) == 4:
+                                assert fused_sizes == [2], (rank, fused_sizes)
                             expected_copies = [b.id for b in fused_buckets if gradient_where == "device"]
                             copies = [getattr(call.args[0], "id", call.args[0]) for call in copied.call_args_list]
                             assert sorted(copies) == sorted(expected_copies), (rank, case, copies)

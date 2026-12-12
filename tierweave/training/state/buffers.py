@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
 from ...core.parameter_layout import ParameterPack, parameter_transfer_blocks
-from .layout import BucketLayout
-from .optimizer_buckets import cpu_adamw_split
+from .layout import DEFAULT_OPTIMIZER_GROUP_BYTES, BucketLayout
+from .optimizer_buckets import CpuOptimizerBucket, cpu_adamw_split, plan_cpu_optimizer_work
 from ..optimizers.config import OptimizerConfig
 from ..optimizers.contracts import OptimizerPlan
 
@@ -16,6 +17,7 @@ from ..optimizers.contracts import OptimizerPlan
 TEMPORARY_DEVICE_SLOT_GROUPS = frozenset({
     "optimizer_in", "optimizer_out", "component_in", "component_out",
     "optimizer_transform_in", "optimizer_transform_out",
+    "cpu_muon_in", "cpu_muon_out",
     "optimizer_task_compute",
 })
 
@@ -29,6 +31,62 @@ def _transfer_sizes(
     return sizes
 
 
+SlotLayouts = tuple[dict[str, tuple[dict[str, int], int]], dict[str, tuple[dict[str, int], int]]]
+
+
+@dataclass(frozen=True)
+class BufferSlotPlan:
+    layouts: SlotLayouts
+    optimizer_work: tuple[CpuOptimizerBucket, ...]
+
+
+def plan_buffer_slots(
+    parameters: Mapping[str, tuple[int, str, str, tuple[str, ...]]],
+    buckets: Sequence[BucketLayout], rank: int, prefetch_depth: int, optimizer_window: int,
+    invocation_keys: Sequence[Sequence[str]], *, max_pinned_bytes: int,
+    optimizer_configs: Mapping[str, OptimizerConfig] | None,
+    optimizer_group_bytes: int = DEFAULT_OPTIMIZER_GROUP_BYTES,
+    installed_work: tuple[CpuOptimizerBucket, ...] | None = None, **options: Any,
+) -> BufferSlotPlan:
+    """Choose matching work and scratch layouts inside the hard pinned budget."""
+    def estimate(work: tuple[CpuOptimizerBucket, ...]) -> BufferSlotPlan:
+        layouts = buffer_slot_layouts(parameters, buckets, rank, prefetch_depth, optimizer_window,
+            invocation_keys, optimizer_configs=optimizer_configs, cpu_optimizer_work=work, **options)
+        return BufferSlotPlan(layouts, work)
+
+    if installed_work is not None:
+        return estimate(installed_work)
+    if optimizer_configs is None:
+        return estimate(())
+
+    def make_work(muon_limit: int) -> tuple[CpuOptimizerBucket, ...]:
+        return plan_cpu_optimizer_work(buckets, rank, optimizer_configs.get,
+            target_bytes=optimizer_group_bytes, muon_target_bytes=muon_limit)
+
+    plan = estimate(make_work(optimizer_group_bytes))
+    host = plan.layouts[0]
+    total = buffer_slot_bytes(host)
+    if total <= max_pinned_bytes or not any(work.kind == "muon" for work in plan.optimizer_work):
+        return plan
+
+    # Only Muon transform scratch grows with the eager work bucket. Leave
+    # forward/backward storage, publication, TP and extension windows intact.
+    group = "cpu_muon" if "cpu_muon_in" in host else "optimizer_transform"
+    scratch = {name: host[name] for name in (f"{group}_in", f"{group}_out")}
+    available = max_pinned_bytes - (total - buffer_slot_bytes(scratch))
+    # Each slot reserves per-dtype maxima across all work buckets. A whole
+    # matrix may exceed the target, so measure the exact resulting layout.
+    dtype_count = sum(len(capacities) for capacities, _ in scratch.values())
+    limit = max(1, min(optimizer_group_bytes, available // (optimizer_window * dtype_count)))
+    for target in dict.fromkeys((limit, 1)):
+        smaller = estimate(make_work(target))
+        if buffer_slot_bytes(smaller.layouts[0]) <= max_pinned_bytes:
+            return smaller
+    # An extension may need these same buffers. The original per-source
+    # pipeline serializes their use within one shared optimizer window.
+    return estimate(())
+
+
 def buffer_slot_layouts(
     parameters: Mapping[str, tuple[int, str, str, tuple[str, ...]]],
     buckets: Sequence[BucketLayout], rank: int, prefetch_depth: int, optimizer_window: int,
@@ -36,6 +94,8 @@ def buffer_slot_layouts(
     gradient_residencies: Mapping[str, str] | None = None, grad_transfer_window: int = 2,
     optimizer_plans: Mapping[str, OptimizerPlan] | None = None,
     optimizer_configs: Mapping[str, OptimizerConfig] | None = None,
+    optimizer_group_bytes: int = DEFAULT_OPTIMIZER_GROUP_BYTES,
+    cpu_optimizer_work: tuple[CpuOptimizerBucket, ...] | None = None,
     parameter_layouts: Sequence[ParameterPack] = (),
     optimizer_task_keys: Sequence[str] = (),
     optimizer_task_plan: Any = None,
@@ -123,6 +183,11 @@ def buffer_slot_layouts(
     owner_gradients: dict[str, int] = {}
     transform_in: dict[str, int] = {}
     transform_out: dict[str, int] = {}
+    work = cpu_optimizer_work
+    if work is None:
+        work = (plan_cpu_optimizer_work(buckets, rank, optimizer_configs.get, target_bytes=optimizer_group_bytes)
+                if optimizer_configs is not None else ())
+    work_sources = {source for group in work for source in group.source_buckets}
     component_in: dict[str, int] = {}
     component_host_out: dict[str, int] = {}
     component_device_out: dict[str, int] = {}
@@ -170,7 +235,7 @@ def buffer_slot_layouts(
                         raise ValueError(f"Optimizer plan state schema differs from local metadata: {key}")
                     if plan.parameter_shape != shapes[key]:
                         raise ValueError(f"Optimizer plan parameter shape differs from its bucket region: {key}")
-                    if plan.has_cpu_transform:
+                    if plan.has_cpu_transform and bucket.id not in work_sources:
                         numel = parameters[key][0]
                         source, destination = plan.transform_input_dtype, plan.transform_output_dtype
                         incoming[source] = incoming.get(source, 0) + numel
@@ -208,11 +273,30 @@ def buffer_slot_layouts(
         device["component_in"] = (component_in, optimizer_window)
         host["component_out"] = (component_host_out, optimizer_window)
         device["component_out"] = (component_device_out, optimizer_window)
-    if transform_in:
-        host["optimizer_transform_in"] = (transform_in, optimizer_window)
-        host["optimizer_transform_out"] = (transform_out, optimizer_window)
-        device["optimizer_transform_in"] = host["optimizer_transform_in"]
-        device["optimizer_transform_out"] = host["optimizer_transform_out"]
+    transform_groups = {"optimizer_transform": (transform_in, transform_out)} if transform_in else {}
+    muon_in, muon_out = {}, {}
+    for group in work:
+        if group.kind != "muon":
+            continue
+        incoming, outgoing = {}, {}
+        for key in group.keys:
+            plan = optimizer_plans[key]
+            if plan.has_cpu_transform:
+                numel = parameters[key][0]
+                src, dst = plan.transform_input_dtype, plan.transform_output_dtype
+                incoming[src] = incoming.get(src, 0) + numel
+                outgoing[dst] = outgoing.get(dst, 0) + numel
+        for dtype, numel in incoming.items():
+            muon_in[dtype] = max(muon_in.get(dtype, 0), numel)
+        for dtype, numel in outgoing.items():
+            muon_out[dtype] = max(muon_out.get(dtype, 0), numel)
+    if muon_in:
+        name = "cpu_muon" if transform_groups else "optimizer_transform"
+        transform_groups[name] = muon_in, muon_out
+    for name, (incoming, outgoing) in transform_groups.items():
+        for direction, sizes in (("in", incoming), ("out", outgoing)):
+            group_name = f"{name}_{direction}"
+            host[group_name] = device[group_name] = (sizes, optimizer_window)
     if gradient_receives:
         host["gradients"] = (gradient_receives, grad_transfer_window)
     if optimizer_task_plan is not None:

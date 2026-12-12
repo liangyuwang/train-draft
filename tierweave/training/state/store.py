@@ -19,7 +19,7 @@ from ...core import TaskContext
 from ...core.cache import VersionedDict
 from ...core.parameter_layout import ParameterLayoutIndex
 from ..optimizers.contracts import OptimizerPlan
-from .layout import BucketLayout, BucketLayoutPlan, ParameterRegion, PersistentBufferSpec
+from .layout import DEFAULT_OPTIMIZER_GROUP_BYTES, BucketLayout, BucketLayoutPlan, ParameterRegion, PersistentBufferSpec
 from ...runtime.memory import HostBatch, PinnedPool
 from ...runtime.profiling import profile_lock
 from ...runtime.backends.compilation import prepare_compile_options
@@ -28,7 +28,7 @@ from ...runtime.host_memory import PosixSharedMemoryBackend, SharedArena, Shared
 from ...runtime.weights import (
     DEFAULT_MAX_PINNED_BYTES, Residency, WeightEntry, WeightLease, WeightStaging, WeightStore,
 )
-from .buffers import TEMPORARY_DEVICE_SLOT_GROUPS, buffer_slot_bytes, buffer_slot_layouts
+from .buffers import BufferSlotPlan, TEMPORARY_DEVICE_SLOT_GROUPS, buffer_slot_bytes, plan_buffer_slots
 from ..optimizers import get_optimizer
 
 # Keep record aliases available to existing state.store callers; the private
@@ -84,6 +84,8 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
         self._bucket_residents: dict[str, Any] = {}
         self._publication_buffers: dict[str, HostBatch] = {}
         self._slot_signature: Any = None
+        self._live_cpu_optimizer_work: dict[int, tuple[Any, CpuOptimizerUpdate]] = {}
+        self._aborted_cpu_optimizer_bindings: Any = None
         self._host_arenas: dict[str, SharedArena] = {}
         self._gradient_arenas: dict[str, SharedArena] = VersionedDict()
         self._gradient_version = -1
@@ -456,14 +458,18 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
                     records, task_records, controls, failure = {}, {}, (), None
                     try:
                         from ..optimizers.adamw import has_fused_cpu_adamw
-                        from .optimizer_buckets import cpu_adamw_split
+                        from .optimizer_buckets import cpu_adamw_split, plan_cpu_optimizer_work
 
                         cpu_adamw = {}
+                        config_for_key = lambda key: specs[key].optimizer
+                        compiled = optimizer_compile_options is not None
+                        replicated_work = {key: work.kind for work in plan_cpu_optimizer_work(
+                            store.buckets.values(), rank, config_for_key, compiled=compiled,
+                            target_bytes=plan.optimizer_group_bytes) if work.replicated for key in work.keys}
                         for bucket in store.buckets.values():
                             if len(bucket.owner_ranks) < 2 or rank not in bucket.owner_ranks:
                                 continue
-                            selected, _ = cpu_adamw_split(bucket, lambda key: specs[key].optimizer,
-                                                          compiled=optimizer_compile_options is not None)
+                            selected, _ = cpu_adamw_split(bucket, config_for_key, compiled=compiled)
                             if selected is not None:
                                 recipe = ("cpu_adamw", has_fused_cpu_adamw())
                                 cpu_adamw.update(dict.fromkeys(selected.keys, recipe))
@@ -472,7 +478,8 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
                                 (name, _tensor_fingerprint(value))
                                 for name, value in sorted(entry.optimizer_state.items())),
                                 store._optimizer_compile_record(("parameter", key),
-                                    (entry.gradient, entry.master, *entry.optimizer_state.values())), cpu_adamw.get(key))
+                                    (entry.gradient, entry.master, *entry.optimizer_state.values())),
+                                cpu_adamw.get(key), replicated_work.get(key))
                             for key, entry in store.entries.items()
                             if entry.master is not None and plan.bucket_for_parameter(key).optimizer_owners
                         }
@@ -632,18 +639,19 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
                 arena.close()
             self._host_arenas.clear()
 
-    def _slot_layouts(
+    def _buffer_slot_plan(
         self, prefetch_depth: int, optimizer_window: int,
         invocation_keys: Sequence[Sequence[str]], *, retained_keys: Sequence[str] = (),
         grad_transfer_window: int = 2,
-    ) -> tuple[dict[str, tuple[dict[str, int], int]], dict[str, tuple[dict[str, int], int]]]:
+    ) -> BufferSlotPlan:
         parameters = {
             key: (entry.backing.numel(), entry.spec.dtype, entry.spec.residency.value,
                   tuple(entry.optimizer_state))
             for key, entry in self.entries.items()
         }
-        return buffer_slot_layouts(parameters, tuple(self.buckets.values()), self.rank,
+        return plan_buffer_slots(parameters, tuple(self.buckets.values()), self.rank,
                                    prefetch_depth, optimizer_window, invocation_keys,
+                                   max_pinned_bytes=self.pool.capacity_bytes,
                                    retained_keys=retained_keys, grad_transfer_window=grad_transfer_window,
                                    gradient_residencies={key: entry.spec.gradient_residency
                                                         for key, entry in self.entries.items()},
@@ -652,9 +660,14 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
                                        for key, entry in self.entries.items() if key not in self.optimizer_task_keys},
                                    optimizer_configs=({key: entry.spec.optimizer for key, entry in self.entries.items()}
                                                       if self._optimizer_compile_options is None else None),
+                                   optimizer_group_bytes=getattr(self.layout_plan, "optimizer_group_bytes",
+                                                                 DEFAULT_OPTIMIZER_GROUP_BYTES),
                                    parameter_layouts=self.parameter_layouts,
                                    optimizer_task_keys=self.optimizer_task_keys,
                                    optimizer_task_plan=self.optimizer_plan)
+
+    def _slot_layouts(self, *args, **kwargs):
+        return self._buffer_slot_plan(*args, **kwargs).layouts
 
     @staticmethod
     def _slot_bytes(layouts: Mapping[str, tuple[Mapping[str, int], int]]) -> int:
@@ -684,8 +697,14 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
         if isinstance(retained_keys, (str, bytes)):
             raise ValueError("Retained weight keys must be a sequence of parameter keys")
         retained_keys = tuple(dict.fromkeys(retained_keys))
-        host, device = self._slot_layouts(prefetch_depth, optimizer_window, invocation_keys,
-                                        retained_keys=retained_keys, grad_transfer_window=grad_transfer_window)
+        plan = self._buffer_slot_plan(prefetch_depth, optimizer_window, invocation_keys,
+                                     retained_keys=retained_keys, grad_transfer_window=grad_transfer_window)
+        self._install_buffer_plan(plan, retained_keys)
+
+    def _install_buffer_plan(self, plan: BufferSlotPlan, retained_keys: Sequence[str]) -> None:
+        """Install the very work geometry used to compile this rank's step."""
+        host, device = plan.layouts
+        retained_keys = tuple(retained_keys)
         signature = (host, device, retained_keys)
         with self.lock:
             self.weights.require_drained()
@@ -705,6 +724,7 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
             self.weights.configure_retained_weights(retained_keys)
             self.weights.slots_configured = True
             self._slot_signature = signature
+            self._cpu_optimizer_work = plan.optimizer_work
 
     def stage_weights(self, keys: Iterable[str], version: int) -> WeightStaging:
         keys = tuple(dict.fromkeys(keys))

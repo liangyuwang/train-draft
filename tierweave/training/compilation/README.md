@@ -9,6 +9,7 @@ This package lowers explicit training metadata into one task graph. Start at
 | [step.py](step.py) | `StepCompileRequest` and complete step graph assembly |
 | [blocks.py](blocks.py) | Block/chunk forward-backward lowering and staging lifetimes |
 | [updates.py](updates.py) | Reduction, statistics, optimizer and publication tasks |
+| [cpu_optimizer.py](cpu_optimizer.py) | Owner-local CPU optimizer work, transform scratch lifetimes and source publication dependencies |
 | [optimizer_tasks.py](optimizer_tasks.py) | Local unit math or fused gradient/update All-to-All, shared commit and bounded lifetimes |
 | [joint.py](joint.py) | Combined PP/block/DP communication order and manifests |
 | [resources.py](resources.py) | Declared topology resources bound to graph tasks |
@@ -44,6 +45,14 @@ and commit on the CPU after actual completion. Host weight mirrors and their
 transfer tasks are absent on this path; CPU optimizer-state transfers and
 host-based publication routes remain explicit. Both component and managed
 optimizer task updates use the same publication choice.
+
+With CPU gradients, master and optimizer state, ordinary eager AdamW and Muon
+use independent work buckets. Each work bucket waits for the final reductions
+of its source parameters and gradient acceptance when enabled. Muon's input
+and device scratch retire after the direction reaches the host. Its work slot
+becomes reusable after CPU apply releases the output. Each weight publication
+waits for every work bucket that updated one of its members. An interleaved
+collective schedule splits work at publication boundaries.
 
 The compute action of each managed TP microgroup submits its complete
 rank-local gradients to the store after staging or assembly. The store

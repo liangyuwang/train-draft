@@ -6,7 +6,7 @@ leases. They do not allocate stores, initialize process groups or execute math.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 from weakref import WeakMethod
 
 from ...core.precision import DEFAULT_WEIGHT_DTYPE
@@ -198,7 +198,7 @@ class GradientTransfer:
 class CpuOptimizerUpdate:
     key: str
     version: int
-    step: int
+    steps: dict[str, int]
     directions: dict[str, Any]
     states: dict[str, dict[str, Any]]
     host_input: HostBatch | None = None
@@ -206,6 +206,20 @@ class CpuOptimizerUpdate:
     device_output: HostBatch | None = None
     host_output: HostBatch | None = None
     consumed: bool = False
+    slot_group: str = "optimizer_transform"
+    cancel_retirement: Callable[[], None] | None = None
+
+    def discard(self) -> None:
+        """Release only after all device uses and output copies have completed."""
+        for batch in (self.host_input, self.device_input, self.device_output, self.host_output):
+            if batch is not None:
+                batch.release()
+        self.directions.clear()
+        self.states.clear()
+        self.consumed = True
+        if self.cancel_retirement is not None:
+            self.cancel_retirement()
+            self.cancel_retirement = None
 
 @dataclass
 class ComponentOptimizerUpdate:

@@ -18,14 +18,14 @@ from tierweave.training import (
 )
 
 
-def update_graph(*, optimizer="adamw", mixed=False, window=1):
-    keys = ("cpu", "gpu") if mixed else ("cpu",)
+def update_graph(*, optimizer="adamw", mixed=False, window=1, interleaved=False):
+    keys = ("cpu", "next") if interleaved else ("cpu", "gpu") if mixed else ("cpu",)
     graph = TaskGraph()
     graph.add(Task("begin", Lane.COMPUTE, lambda _: None))
     graph.add(Task("pp", Lane.COMM, lambda _: None, ("begin",), communication_order=0))
     entries, buckets, backward, readers = {}, {}, {}, {}
     for key in keys:
-        where = "cpu" if key == "cpu" else "device"
+        where = "device" if key == "gpu" else "cpu"
         spec = ParameterSpec(key, residency=Residency.STREAMED,
                              optimizer=OptimizerConfig(kind=optimizer), gradient_residency=where)
         entries[key] = SimpleNamespace(spec=spec, backing=SimpleNamespace(shape=(2, 3)))
@@ -39,10 +39,11 @@ def update_graph(*, optimizer="adamw", mixed=False, window=1):
                             buckets=buckets)
     orders = {"statistics": 10}
     for index, key in enumerate(keys):
-        orders[f"reduce/{key}"] = index + 1
-        orders[f"publish/{key}"] = index + 20
+        orders[f"reduce/{key}"] = 2 * index + 1 if interleaved else index + 1
+        orders[f"publish/{key}"] = 2 * index + 2 if interleaved else index + 20
     result = UpdateGraphBuilder(store, keys, keys,
-        EngineConfig(optimizer_window=window, max_grad_norm=1.0), None, {}, 0,
+        EngineConfig(optimizer_window=window, check_finite=not interleaved,
+                     max_grad_norm=None if interleaved else 1.0), None, {}, 0,
         communication_orders=orders).build(graph, begin_id="begin", last_backward=backward,
                                             reader_releases=readers)
     return graph, result
@@ -52,7 +53,7 @@ class CpuUpdateGraphTests(unittest.TestCase):
     def test_cpu_adamw_and_its_statistics_need_no_gpu_optimizer_or_empty_dma(self):
         graph, _ = update_graph()
         self.assertEqual(graph.tasks["step0/reduce/cpu"].lane, Lane.CPU_COMM)
-        self.assertEqual(graph.tasks["step0/optimizer/cpu/adamw_apply"].lane, Lane.CPU)
+        self.assertEqual(graph.tasks["step0/optimizer_work/adamw/0/adamw_apply"].lane, Lane.CPU)
         self.assertNotIn("step0/device_statistics_host", graph.tasks)
         self.assertFalse(any("/transform_" in task for task in graph.tasks))
         self.assertFalse(any(task.lane in {Lane.H2D, Lane.D2H, Lane.AUX_COMPUTE}
@@ -84,7 +85,7 @@ class CpuUpdateGraphTests(unittest.TestCase):
         self.assertEqual(graph.tasks["step0/merge_gradient_statistics"].dependencies,
                          ("step0/cpu_gradient_statistics", "step0/device_statistics_host"))
         self.assertIn("step0/accept_gradients", graph.tasks["step0/optimizer/gpu/gradient_to_cpu"].dependencies)
-        self.assertIn("step0/accept_gradients", graph.tasks["step0/optimizer/cpu/adamw_apply"].dependencies)
+        self.assertIn("step0/accept_gradients", graph.tasks["step0/optimizer_work/adamw/0/adamw_apply"].dependencies)
 
     def test_rank_without_local_cpu_gradients_still_uses_global_cpu_statistics_domain(self):
         from test_updates import graph_fixture, settings
@@ -122,12 +123,24 @@ class CpuUpdateGraphTests(unittest.TestCase):
 
     def test_muon_transfer_slots_retire_before_commit_and_old_reader_gates_apply(self):
         graph, _ = update_graph(optimizer="muon")
-        self.assertEqual(graph.tasks["step0/optimizer/cpu/transform_load"].lane, Lane.H2D)
-        self.assertEqual(graph.tasks["step0/optimizer/cpu/transform_compute"].lane, Lane.AUX_COMPUTE)
-        self.assertEqual(graph.tasks["step0/optimizer/cpu/transform_copy"].lane, Lane.D2H)
-        apply = graph.tasks["step0/optimizer/cpu/cpu_apply"]
-        self.assertIn("step0/optimizer/cpu/transform_retire", apply.dependencies)
+        prefix = "step0/optimizer_work/muon/0"
+        self.assertEqual(graph.tasks[f"{prefix}/transform_load"].lane, Lane.H2D)
+        self.assertEqual(graph.tasks[f"{prefix}/transform_compute"].lane, Lane.AUX_COMPUTE)
+        self.assertEqual(graph.tasks[f"{prefix}/transform_copy"].lane, Lane.D2H)
+        apply = graph.tasks[f"{prefix}/cpu_apply"]
+        self.assertIn(f"{prefix}/transform_retire", apply.dependencies)
         self.assertIn("reader/cpu", apply.dependencies)
+
+    def test_cross_bucket_batch_respects_interleaved_reduction_and_publication(self):
+        graph, plan = update_graph(interleaved=True)
+        self.assertEqual(graph.communication_sequences()["cpu"], (
+            plan.reduction_ids["cpu"], plan.publication_ids["cpu"],
+            plan.reduction_ids["next"], plan.publication_ids["next"]))
+        for phase, key in enumerate(("cpu", "next")):
+            apply = f"step0/optimizer_work/adamw/0/part{phase}/adamw_apply"
+            self.assertIn(plan.reduction_ids[key], graph.tasks[apply].dependencies)
+            self.assertIn(apply, graph.tasks[plan.publication_ids[key]].dependencies)
+        graph.validate()
 
     def test_singleton_preview_accepts_legacy_cpu_gradient_without_group_setup(self):
         description = TrainingDescription(
@@ -140,9 +153,63 @@ class CpuUpdateGraphTests(unittest.TestCase):
         self.assertEqual(result["metadata"]["communication_scope"], "local-no-collectives")
         self.assertEqual(result["metadata"]["resources"][0]["compute_gradient_bytes"], 0)
 
+    def test_pinned_budget_shrinks_only_muon_work_in_the_compiled_step(self):
+        keys = tuple(f"w{i}" for i in range(10))
+        description = TrainingDescription(ParallelMesh(1, 1), tuple(ParameterDescription(
+            ParameterPlacement(key, 0, "dense_dp/0", 0, (128, 128)), Residency.STREAMED,
+            OptimizerConfig(kind="muon" if i < 8 else "adamw", orthogonal_dtype="float32"), "cpu")
+            for i, key in enumerate(keys)), (RankDescription(0, tuple(
+                InvocationDescription(f"block{i}", (key,)) for i, key in enumerate(keys))),), ())
+        for budget, muon_groups in ((8 << 20, 1), (1 << 20, 3)):
+            result = compile_training_preview(description, max_pinned_bytes=budget).to_dict()
+            resources = result["metadata"]["resources"][0]
+            self.assertLessEqual(resources["compiler_required_staging_bytes"], budget)
+            tasks = [task["id"] for task in result["ranks"][0]["tasks"]]
+            self.assertEqual(sum(task.endswith("/cpu_prepare") for task in tasks), muon_groups)
+            self.assertEqual(sum(task.endswith("/adamw_apply") for task in tasks), 1)
+
 
 @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch is not installed; dependencies are never downloaded")
 class CpuOptimizerNumericalTests(unittest.TestCase):
+    def test_small_budget_executes_manual_registrations_and_reuses_slots_in_later_phase(self):
+        import torch
+        from tierweave.runtime import Executor, TorchBackend
+        from tierweave.training import Microbatch, ParameterStore, TrainingEngine
+        from tierweave.training.adapters.contracts import Invocation
+        from tierweave.training.adapters.functional import FunctionalBlock
+
+        store = ParameterStore("cpu", max_pinned_bytes=4096)
+        self.addCleanup(store.close)
+        calls = []
+        for i in range(8):
+            name = f"layer{i}"
+            layer = torch.nn.Linear(8, 8, bias=False)
+            config = OptimizerConfig(kind="muon", ns_steps=1, orthogonal_dtype="float32")
+            store.register(ParameterSpec(name, dtype="float32", optimizer=config, gradient_residency="cpu"),
+                           layer.weight.detach().clone())
+            calls.append(Invocation(name, FunctionalBlock(layer, {"weight": name})))
+        batch = Microbatch(torch.ones(1, 8), torch.zeros(1, 8))
+        settings = EngineConfig(prefetch_depth=1, grad_transfer_window=1, optimizer_window=2)
+        with TorchBackend("cpu", cpu_workers=1) as backend:
+            engine = TrainingEngine(store, tuple(calls), Executor(backend), config=settings)
+            partial = TaskGraph()
+            partial.add(Task("ready", Lane.CPU, lambda ctx: None))
+            subset = ("layer0", "layer4")
+            updates = UpdateGraphBuilder(store, subset, subset, settings, None, {}, 0).build(
+                partial, begin_id="ready", last_backward=dict.fromkeys(subset, "ready"),
+                reader_releases=dict.fromkeys(subset, ()))
+            self.assertEqual(set(updates.publication_ids), set(subset))
+            engine.register_phase("narrow", config=EngineConfig(
+                prefetch_depth=1, grad_transfer_window=1, optimizer_window=1))
+            def loss(out, target):
+                return (out - target).square().sum()
+            for phase in ("default", "narrow"):
+                compiled = engine.compile_step([batch], loss, phase=phase)
+                self.assertGreater(sum(key.endswith("/cpu_prepare") for key in compiled.graph.tasks), 1)
+                engine.train_step([batch], loss, phase=phase)
+                store.weights.require_drained()
+        self.assertTrue(all(entry.optimizer_step == 2 for entry in store.entries.values()))
+
     def test_cpu_adamw_fallback_preserves_noncontiguous_masters_and_large_steps(self):
         import torch
         from tierweave.training.optimizers import get_optimizer
@@ -162,7 +229,7 @@ class CpuOptimizerNumericalTests(unittest.TestCase):
                 direction, expected_state = algorithm.update_direction(gradient.float() * .25, state, config, step)
                 algorithm.apply_master_(expected, direction, config)
                 with patch.object(torch, "_fused_adamw_", side_effect=AssertionError("unsafe geometry or step")):
-                    apply_cpu_adamw_([(master, gradient, state, config)], step, .25,
+                    apply_cpu_adamw_([(master, gradient, state, config, step)], .25,
                                      algorithm=algorithm, builtin=True, prepare=transpose)
                 torch.testing.assert_close(master, expected)
                 torch.testing.assert_close(state, expected_state)

@@ -17,10 +17,11 @@ from ...runtime.weights import Residency
 from ...runtime.backends.device import device_operations_for
 from ...core.graph import Lane, Task, TaskContext, TaskGraph
 from ...core.task_values import TaskValue
-from ..state.layout import BucketLayout, ParameterRegion
-from ..state.optimizer_buckets import cpu_adamw_split
+from ..state.layout import DEFAULT_OPTIMIZER_GROUP_BYTES, BucketLayout, ParameterRegion
+from ..state.optimizer_buckets import CpuOptimizerBucket, cpu_adamw_split, plan_cpu_optimizer_work
 from ..state.store import ParameterStore
 from .bindings import require_step_bindings
+from .cpu_optimizer import lower_cpu_optimizer_work, lower_cpu_update, respect_publication_order
 from .optimizer_tasks import collective_schedule, collective_token, lower_optimizer_tasks
 from ..optimizers.norms import accepted_coefficient, finite_statistics, merge_statistics, squared_norm_statistics
 from ..optimizers import get_optimizer
@@ -149,6 +150,7 @@ class UpdateGraphBuilder:
         parameter_groups: Mapping[str, str], version: int, *, prefix: str = "step0",
         communication_orders: Mapping[str, int] | None = None, dynamic_step: bool = False,
         update_parameters: bool = True,
+        cpu_optimizer_work: tuple[CpuOptimizerBucket, ...] | None = None,
     ) -> None:
         self.store = store
         if isinstance(keys, (str, bytes)) or isinstance(parameter_order, (str, bytes)):
@@ -170,6 +172,15 @@ class UpdateGraphBuilder:
         if not isinstance(update_parameters, bool):
             raise TypeError("update_parameters must be a bool")
         self.update_parameters = update_parameters
+        self.cpu_optimizer_work = cpu_optimizer_work
+        installed = getattr(store, "_cpu_optimizer_work", None)
+        if cpu_optimizer_work is None and installed is not None:
+            # A directly constructed graph may select a subset of singleton
+            # registrations. Its scratch must still fit the installed slots.
+            active = frozenset(self.keys)
+            self.cpu_optimizer_work = tuple(
+                work if active.issuperset(work.keys) else work.subset(active, id=work.id)
+                for work in installed if not active.isdisjoint(work.keys))
         self.settings = _Settings.snapshot(config)
         self.communicator = communicator
         self.parameter_groups = MappingProxyType(dict(parameter_groups))
@@ -484,6 +495,26 @@ class UpdateGraphBuilder:
             )
             cleanup.extend(task_cleanup)
             manifest.extend(task_calls)
+        compiled = getattr(self.store, "_optimizer_compile_options", None) is not None
+
+        def config_for_key(key: str):
+            return getattr(self.store.entries[key].spec, "optimizer", None)
+
+        work_applied = {}
+        if optimizer_phase is not None:
+            work = self.cpu_optimizer_work
+            if work is None:
+                layout = getattr(self.store, "layout_plan", None)
+                work = plan_cpu_optimizer_work(self.buckets, self.store.rank, config_for_key, compiled=compiled,
+                    target_bytes=getattr(layout, "optimizer_group_bytes", DEFAULT_OPTIMIZER_GROUP_BYTES))
+            work = respect_publication_order(work,
+                {key: pending.tasks[task].communication_order for key, task in reductions.items()},
+                [order for token, order in self.orders.items() if token.startswith("publish/")])
+            work_applied = lower_cpu_optimizer_work(work, store=self.store, add=add,
+                phase=optimizer_phase, reductions=reductions, acceptance_id=acceptance_id,
+                reader_releases=releases, commit_dependencies=commit_dependencies,
+                window=self.settings.optimizer_window, version=self._version, cleanup=cleanup)
+
         previous_device_publication: str | None = None
         for position, bucket in enumerate(self.buckets):
             key = bucket.id
@@ -523,6 +554,8 @@ class UpdateGraphBuilder:
                     update_deps = (*slot_deps, *(task_applied[member] for member in bucket.keys))
                 elif acceptance_id is not None:
                     update_deps = (*slot_deps, acceptance_id)
+            elif key in work_applied:
+                update_deps = (*slot_deps, *work_applied[key])
             elif component_update:
                 if owner == self.store.rank:
                     def stage_component(ctx: TaskContext, key: str = key) -> Any:
@@ -549,43 +582,19 @@ class UpdateGraphBuilder:
                 elif acceptance_id is not None:
                     update_deps = (*slot_deps, acceptance_id)
             elif owner == self.store.rank:
-                adamw, remaining = cpu_adamw_split(bucket,
-                    lambda member: getattr(self.store.entries[member].spec, "optimizer", None),
-                    compiled=getattr(self.store, "_optimizer_compile_options", None) is not None)
+                adamw, remaining = cpu_adamw_split(bucket, config_for_key, compiled=compiled)
             elif acceptance_id is not None:
                 update_deps = (*slot_deps, acceptance_id)
             if remaining is not None and bucket.gradient_residency == "cpu":
                 prepare_deps = (*slot_deps, reductions[key],
                                 *((acceptance_id,) if acceptance_id is not None else ()))
 
-                def prepare_cpu(ctx: TaskContext, view: BucketLayout = remaining) -> Any:
-                    coefficient = ctx.get(acceptance_id) if acceptance_id is not None else 1.0
-                    return self.store.prepare_cpu_update(view, coefficient, ctx=ctx)
-
-                prepared = add(f"optimizer/{key}/cpu_prepare", Lane.CPU, prepare_cpu, prepare_deps)
-                source = prepared
                 has_transform = any(get_optimizer(entry.spec.optimizer).plan(
                     tuple(entry.backing.shape), entry.spec.optimizer).has_cpu_transform
                     for entry in (self.store.entries[member] for member in remaining.keys))
-                if has_transform:
-                    loaded = add(f"optimizer/{key}/transform_load", Lane.H2D,
-                        lambda ctx, src=prepared: self.store.load_cpu_transform(ctx.get(src), ctx), (prepared,))
-                    computed = add(f"optimizer/{key}/transform_compute", Lane.AUX_COMPUTE,
-                        lambda ctx, src=loaded, view=remaining: self.store.compute_cpu_transform(
-                            ctx.get(src), ctx, bucket=view), (loaded,))
-                    copied = add(f"optimizer/{key}/transform_copy", Lane.D2H,
-                        lambda ctx, src=computed: self.store.copy_cpu_transform(ctx.get(src), ctx), (computed,))
-                    retired = add(f"optimizer/{key}/transform_retire", Lane.CPU,
-                        lambda ctx, src=copied: self.store.retire_cpu_transform(ctx.get(src)), (copied,), priority=20)
-                    cleanup.append(retired)
-                    source = copied
-                    retire_deps = (retired,)
-                else:
-                    retire_deps = ()
-                applied = add(f"optimizer/{key}/cpu_apply", Lane.CPU,
-                    lambda ctx, src=source, view=remaining: self.store.apply_cpu_update(
-                        ctx.get(src), ctx=ctx, bucket=view),
-                    (source, *retire_deps, *bucket_releases, *commit_dependencies))
+                applied = lower_cpu_update(remaining, store=self.store, add=add, prefix=f"optimizer/{key}",
+                    has_transform=has_transform, ready=prepare_deps, commit=(*bucket_releases, *commit_dependencies),
+                    acceptance_id=acceptance_id, cleanup=cleanup)
                 update_deps = (applied,)
             elif remaining is not None:
                 staged = add(f"optimizer/{key}/stage", Lane.CPU,

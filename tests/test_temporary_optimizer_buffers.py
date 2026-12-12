@@ -8,7 +8,7 @@ from unittest.mock import patch
 import weakref
 
 from tierweave.runtime.memory import PinnedPool
-from tierweave.training.state.buffers import TEMPORARY_DEVICE_SLOT_GROUPS
+from tierweave.training.state.buffers import BufferSlotPlan, TEMPORARY_DEVICE_SLOT_GROUPS
 from tierweave.training.state.store import DeviceOptimizerState, DeviceUpdate, ParameterStore
 
 
@@ -169,7 +169,7 @@ class TemporaryOptimizerBufferTests(unittest.TestCase):
         store.weights = SimpleNamespace(lock=RLock(), device="cuda:0", pool=PinnedPool(128, pin=False),
                                         require_drained=lambda: None,
                                         configure_retained_weights=lambda keys: None)
-        store._slot_layouts = lambda *args, **kwargs: ({}, layout)
+        store._buffer_slot_plan = lambda *args, **kwargs: BufferSlotPlan(({}, layout), ())
         store.configure_slots(1, 2)
         pool = store.weights.device_pool
         self.assertEqual(pool.allocated_bytes, 16)

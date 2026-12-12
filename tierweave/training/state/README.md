@@ -12,7 +12,7 @@ This package owns training state over the runtime weight store. Start with
 | [store.py](store.py) | `ParameterStore` construction, allocation, registration and weight leases |
 | [gradients.py](gradients.py) | Accumulation epochs and device/CPU gradient transfers |
 | [optimizer_updates.py](optimizer_updates.py) | Optimizer staging, candidate computation and accepted commits |
-| [optimizer_buckets.py](optimizer_buckets.py) | Local AdamW and remaining-parameter views of the same communication bucket |
+| [optimizer_buckets.py](optimizer_buckets.py) | Owner-local eager CPU optimizer work buckets and device-gradient AdamW views |
 | [optimizer_compilation.py](optimizer_compilation.py) | Replica source selection and the coordinated `prepare_optimizer_artifacts()` state operation |
 | [optimizer_tasks.py](optimizer_tasks.py) | Complete matrix-batch state, tentative results and canonical TP master updates |
 | [publication.py](publication.py) | Weight publication, version transitions and retirement |

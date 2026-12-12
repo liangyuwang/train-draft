@@ -86,7 +86,12 @@ Task actions execute on their declared lane. CUDA actions register asynchronous
 work with `TaskContext.track_work` and retain transfer inputs through completion;
 CPU consumers wait for actual completion. Leases and resource reservations retire
 after their consumers finish. Backend ownership also covers failure cleanup:
-`close()` drains recorded work before releasing its resources. External kernels
+`close()` drains recorded work before releasing its resources. The CPU and
+PyTorch backends expose `retire_on_close(callback)` for transfer leases whose
+normal release belongs to a later graph task. The call returns a cancellation
+function for normal retirement. A failed step can leave armed callbacks, which
+run after every worker and device event has finished. An unconfirmed native
+completion keeps these leases and their storage alive. External kernels
 integrate through the [fused operation contract](../../docs/fused_operations.md).
 
 The executor can delegate completion polling to the backend using a snapshot

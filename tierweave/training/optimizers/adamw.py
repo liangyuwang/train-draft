@@ -56,18 +56,19 @@ def has_fused_cpu_adamw() -> bool:
         return False
 
 
-def apply_cpu_adamw_(requests: list[tuple], step: int, coefficient: float, *,
+def apply_cpu_adamw_(requests: list[tuple], coefficient: float, *,
                      algorithm: Optimizer, builtin: bool, prepare: bool) -> None:
     """Apply accepted AdamW updates with each parameter's logical shape and FP32 math."""
     import torch
 
-    if type(step) is not int or step < 1:
-        raise ValueError("Optimizer step numbering starts at one")
     # The CPU kernel walks contiguous pointers and reads its one-based step as
     # FP32. Select a fallback before any authoritative tensor is modified.
-    fused = step <= 2**24 and builtin and has_fused_cpu_adamw()
+    fused = builtin and has_fused_cpu_adamw()
     storage_ends = {}
-    for master, gradient, state, config in requests:
+    for master, gradient, state, config, step in requests:
+        if type(step) is not int or step < 1:
+            raise ValueError("Optimizer step numbering starts at one")
+        fused = fused and step <= 2**24
         if (config.kind != "adamw" or state.keys() != {"first_moment", "second_moment"}
                 or gradient.shape != master.shape or gradient.device.type != "cpu"
                 or gradient.dtype not in (torch.float32, torch.bfloat16)):
@@ -93,20 +94,22 @@ def apply_cpu_adamw_(requests: list[tuple], step: int, coefficient: float, *,
 
     if fused:
         groups = {}
-        for master, gradient, state, config in requests:
+        counters = {step: torch.tensor(step, dtype=torch.float32, device="cpu")
+                    for step in {request[-1] for request in requests}}
+        for master, gradient, state, config, step in requests:
             controls = (config.lr, config.beta1, config.beta2, config.weight_decay, config.eps)
             grad = algorithm.scale_gradient(gradient, coefficient)
-            groups.setdefault(controls, []).append((master, grad, state["first_moment"], state["second_moment"]))
-        counter = torch.tensor(step, dtype=torch.float32, device="cpu")
+            groups.setdefault(controls, []).append((
+                master, grad, state["first_moment"], state["second_moment"], counters[step]))
         for (lr, beta1, beta2, decay, eps), tensors in groups.items():
-            masters, grads, firsts, seconds = zip(*tensors)
-            torch._fused_adamw_(masters, grads, firsts, seconds, [], [counter] * len(tensors),
+            masters, grads, firsts, seconds, state_steps = zip(*tensors)
+            torch._fused_adamw_(masters, grads, firsts, seconds, [], state_steps,
                                 lr=lr, beta1=beta1, beta2=beta2, weight_decay=decay, eps=eps,
                                 amsgrad=False, maximize=False)
         return
 
     candidates = []
-    for master, gradient, state, config in requests:
+    for master, gradient, state, config, step in requests:
         if prepare and algorithm.plan(gradient.shape, config).has_cpu_transform:
             raise RuntimeError("CPU AdamW phase boundary changed; rebuild the optimizer plan")
         calculate = algorithm.prepare if prepare else algorithm.update_direction

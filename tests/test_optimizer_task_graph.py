@@ -16,7 +16,8 @@ from tierweave.training.planning import plan_bucket_layout
 from tierweave.training.state.layout import ParameterLayoutSpec
 
 
-def fixture(*, multiple_groups=False, group_bytes=1, local_units=(), device_master_keys=(), device_state_units=()):
+def fixture(*, multiple_groups=False, group_bytes=1, local_units=(), device_master_keys=(), device_state_units=(),
+            ordinary_cpu=False):
     world = GroupSpec("world", "world", (0, 1, 2, 3))
     tps = (GroupSpec("tp/0", "tp", (0, 1)), GroupSpec("tp/1", "tp", (2, 3)))
     dps = (GroupSpec("dp/0", "replica", (0, 2)), GroupSpec("dp/1", "replica", (1, 3)))
@@ -29,11 +30,19 @@ def fixture(*, multiple_groups=False, group_bytes=1, local_units=(), device_mast
             key = f"{unit}/part/{shard_index}"
             shard = ParameterShard("weight", (8, 4), 0, ((4 * shard_index, 4 * shard_index + 4),))
             parameters.append(ParameterLayoutSpec(key, shard.local_shape, 0, dp.name, owner_rank=owners[shard_index],
+                gradient_residency="cpu" if ordinary_cpu else "device",
                 master_weight_residency="device" if key in device_master_keys else "cpu",
                 optimizer_state_residency="device" if unit in device_state_units else "cpu"))
             for rank in dp.ranks:
                 declarations.append(OptimizerParameterShard(unit, key, rank, tps[rank // 2], shard))
+    if ordinary_cpu:
+        for dp in dps:
+            for kind in ("adamw", "muon"):
+                parameters.append(ParameterLayoutSpec(f"{dp.name}/{kind}", (4, 4), 0, dp.name,
+                    owner_rank=dp.ranks[0], gradient_residency="cpu",
+                    state_names=("first_moment", "second_moment") if kind == "adamw" else ("momentum",)))
     layout = plan_bucket_layout(parameters, (*tps, *dps, world), rank_stages=dict.fromkeys(range(4), 0),
+        rank_hosts=dict.fromkeys(range(4), 0) if ordinary_cpu else None,
         bucket_target_bytes=1 << 20, optimizer_parameter_shards=declarations,
         optimizer_configs={item.logical_key: config for item in declarations}, optimizer_group_bytes=group_bytes,
         optimizer_unit_layouts={f"matrix/{index}": OptimizerUnitLayout(0, 2) for index in local_units})
@@ -60,7 +69,9 @@ def rank_graph(layout, topology, rank, *, window, concurrent, orders=None, sched
     local = tuple(bucket for bucket in layout.buckets if rank in groups[bucket.group].ranks)
     parameters = {item.key: item for item in layout.parameters}
     config = layout.optimizer_plan.tasks[0].optimizer
-    entries = {key: SimpleNamespace(spec=ParameterSpec(key, owner_rank=bucket.owner_for(rank), optimizer=config,
+    entries = {key: SimpleNamespace(spec=ParameterSpec(key, owner_rank=bucket.owner_for(rank),
+                                   optimizer=OptimizerConfig(kind="adamw") if key.endswith("/adamw") else config,
+                                   gradient_residency=bucket.gradient_residency,
                                    master_weight_residency=bucket.master_weight_residency,
                                    optimizer_state_residency=bucket.optimizer_state_residency),
                                    backing=SimpleNamespace(shape=parameters[key].shape), optimizer_state={})
@@ -85,6 +96,28 @@ def rank_graph(layout, topology, rank, *, window, concurrent, orders=None, sched
 
 
 class OptimizerTaskGraphTests(unittest.TestCase):
+    def test_ordinary_cpu_work_with_tp_keeps_transport_order_and_separate_publication_fences(self):
+        layout, topology = fixture(ordinary_cpu=True, group_bytes=1 << 20)
+        for window in (1, 2):
+            descriptions, manifests = {}, {}
+            for rank in range(4):
+                graph, updates = rank_graph(layout, topology, rank, window=window, concurrent=True)
+                descriptions[rank], manifests[rank] = describe_rank_graph(graph), updates.manifest
+                calls = [call for call in updates.manifest if call.operation == "all_to_all"]
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(calls[0].input_splits, calls[1].output_splits)
+                self.assertEqual(calls[0].output_splits, calls[1].input_splits)
+                for bucket in layout.buckets:
+                    if bucket.id not in updates.publication_ids or rank not in bucket.owner_ranks:
+                        continue
+                    deps = ancestors(graph, updates.publication_ids[bucket.id])
+                    if bucket.optimizer_unit is not None:
+                        self.assertTrue(any("/optimizer_task/" in k and k.endswith("/retire") for k in deps))
+                    else:
+                        self.assertTrue({"step0/optimizer_work/adamw/0/adamw_apply",
+                                         "step0/optimizer_work/muon/0/cpu_apply"} <= deps)
+            validate_joint_graphs(topology, descriptions, manifests)
+
     def test_window_allows_independent_gather_math_and_offload_after_dp_reductions(self):
         layout, topology = fixture()
         first, second = (f"step0/optimizer_task/{group.id}" for group in layout.optimizer_plan.microgroups[:2])

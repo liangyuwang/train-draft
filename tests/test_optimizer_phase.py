@@ -99,9 +99,10 @@ class OptimizerPhaseTests(unittest.TestCase):
         self.assertIn("step0/optimizer_phase_ready", ancestors(graph, "step0/optimizer/a/component_load"))
         self.assertIn("release/b", ancestors(graph, "step0/optimizer/a/component_load"))
         graph, _ = update_graph(optimizer="muon", mixed=True, window=2)
-        deps = ancestors(graph, "step0/optimizer/cpu/transform_load")
+        prefix = "step0/optimizer_work/muon/0"
+        deps = ancestors(graph, prefix + "/transform_load")
         self.assertTrue({"step0/optimizer_phase_ready", "ready/cpu", "ready/gpu", "reader/gpu"} <= deps)
-        self.assertIn("step0/optimizer/cpu/transform_copy", ancestors(graph, "step0/optimizer/cpu/transform_retire"))
+        self.assertIn(prefix + "/transform_copy", ancestors(graph, prefix + "/transform_retire"))
 
     def test_nonowner_has_no_state_upload_or_muon_compute(self):
         graph, store, ready, readers = graph_fixture(owner=1)

@@ -34,7 +34,8 @@ class OptimizerCompileStateTests(unittest.TestCase):
             return compiled(*args)
         return run
 
-    def make_store(self, configurations, *, options, placements=None, planned=True, matrix_batch_bytes=0):
+    def make_store(self, configurations, *, options, placements=None, planned=True, matrix_batch_bytes=0,
+                   bucket_target_bytes=65536):
         torch = self.torch
         placements = placements or [(Residency.RESIDENT, "device", "device", "device")] * len(configurations)
         values, specs, declarations = {}, {}, []
@@ -48,7 +49,7 @@ class OptimizerCompileStateTests(unittest.TestCase):
                 gradient_residency=gradient, master_weight_residency=master, optimizer_state_residency=state))
         if planned:
             layout = plan_bucket_layout(declarations, (GroupSpec("replicas", "dense_dp", (0,)),),
-                rank_stages={0: 0}, rank_hosts={0: 0}, bucket_target_bytes=65536)
+                rank_stages={0: 0}, rank_hosts={0: 0}, bucket_target_bytes=bucket_target_bytes)
             store = ParameterStore.from_plan(layout, specs, values, device="cpu", max_pinned_bytes=1 << 20,
                                               optimizer_compile_options=options,
                                               optimizer_matrix_batch_bytes=matrix_batch_bytes)
@@ -174,11 +175,161 @@ class OptimizerCompileStateTests(unittest.TestCase):
         graph.add(Task("backward", Lane.CPU, contribute, ("begin",)))
         graph.add(Task("release", Lane.CPU, lambda ctx: None, ("backward",)))
         result = UpdateGraphBuilder(store, keys, keys, EngineConfig(check_finite=True, optimizer_window=1), None, {}, version,
-            update_parameters=enabled).build(graph, begin_id="begin",
+            update_parameters=enabled, prefix=f"step{version}").build(graph, begin_id="begin",
                 last_backward=dict.fromkeys(keys, "backward"),
                 reader_releases=dict.fromkeys(keys, ("release",)), optimizer_dependencies=("release",))
         with TorchBackend("cpu", cpu_workers=2) as backend:
             Executor(backend).run(graph, outputs=result.commits)
+        return graph, result
+
+    def make_mixed_cpu_store(self):
+        configs = [self.config(kind) for kind in ("adamw", "muon", "adamw", "muon")]
+        store = self.make_store(configs, options=None, matrix_batch_bytes=1 << 16, bucket_target_bytes=48,
+                                placements=[(Residency.STREAMED, "cpu", "cpu", "cpu")] * len(configs))
+        self.assertEqual([bucket.keys for bucket in store.buckets.values()],
+                         [("weight0", "weight1"), ("weight2", "weight3")])
+        return store
+
+    def test_mixed_cpu_updates_batch_across_gradient_buckets_and_publish_both_results(self):
+        from tests.test_component_updates import ancestors
+        from tierweave.training.optimizers import eager
+
+        store = self.make_mixed_cpu_store()
+        masters = {k: e.master.clone() for k, e in store.entries.items()}
+        states = {k: {n: t.clone() for n, t in e.optimizer_state.items()} for k, e in store.entries.items()}
+        step = 0
+        for version, enabled in enumerate((True, False, True)):
+            grads = self.gradients(store, version)
+            if enabled:
+                step += 1
+                for key, entry in store.entries.items():
+                    config = entry.spec.optimizer
+                    optimizer = get_optimizer(config)
+                    direction, states[key] = optimizer.update_direction(grads[key], states[key], config, step)
+                    optimizer.apply_master_(masters[key], direction, config)
+            with patch.object(self.torch, "_fused_adamw_", wraps=self.torch._fused_adamw_) as fused, \
+                 patch.object(eager, "_write_batch", wraps=eager._write_batch) as batched:
+                graph, update = self.run_graph_step(store, version, enabled=enabled)
+            self.assertEqual([len(c.args[0]) for c in fused.call_args_list], [2] if enabled else [])
+            self.assertEqual([len(c.args[0]) for c in batched.call_args_list if c.args[1] == "finish"],
+                             [2] if enabled else [])
+            if enabled:
+                adam = f"step{version}/optimizer_work/adamw/0/adamw_apply"
+                muon = f"step{version}/optimizer_work/muon/0/cpu_apply"
+                self.assertNotIn(adam, ancestors(graph, muon))
+                self.assertNotIn(muon, ancestors(graph, adam))
+                for apply in (adam, muon):
+                    self.assertTrue({"release", update.acceptance_id, *update.reduction_ids.values()}
+                                    <= ancestors(graph, apply))
+                for publication in update.publication_ids.values():
+                    self.assertTrue({adam, muon} <= ancestors(graph, publication))
+            for key, entry in store.entries.items():
+                self.torch.testing.assert_close(entry.master, masters[key])
+                self.torch.testing.assert_close(entry.backing, masters[key])
+                self.torch.testing.assert_close(dict(entry.optimizer_state), states[key])
+                self.torch.testing.assert_close(entry.gradient, grads[key], rtol=0, atol=0)
+                self.assertEqual((entry.version, entry.master_version, entry.optimizer_step),
+                                 (version + 1, version + 1, step))
+            self.assert_drained(store)
+
+    def test_failed_muon_batch_retires_transfers_without_publishing_either_mixed_bucket(self):
+        from tierweave.training.optimizers import eager
+
+        store = self.make_mixed_cpu_store()
+        before = {key: entry.backing.clone() for key, entry in store.entries.items()}
+        with patch.object(eager, "_write_batch", side_effect=MemoryError("cannot pack Muon work")) as transform:
+            with self.assertRaisesRegex(MemoryError, "cannot pack Muon work"):
+                self.run_graph_step(store, 0, enabled=True)
+        transform.assert_called_once()
+        for key, entry in store.entries.items():
+            self.assertEqual(entry.version, 0)
+            self.assertIsNone(entry.weight.pending_version)
+            self.torch.testing.assert_close(entry.backing, before[key], rtol=0, atol=0)
+            if entry.spec.optimizer.kind == "muon":
+                self.assertEqual((entry.master_version, entry.optimizer_step), (0, 0))
+                self.torch.testing.assert_close(entry.master, before[key], rtol=0, atol=0)
+        self.assert_drained(store)
+
+    def test_cross_bucket_work_preserves_each_restored_optimizer_step(self):
+        store = self.make_mixed_cpu_store()
+        self.run_graph_step(store, 0, enabled=True)
+        saved = store.state_dict()
+        for key in ("weight2", "weight3"):
+            record = saved["parameters"][key]
+            record["optimizer_step"] = 0
+            for state in record["optimizer_state"].values():
+                state.zero_()
+        store.load_state_dict(saved)
+        gradients = self.gradients(store, 1)
+        with patch.object(self.torch, "_fused_adamw_", wraps=self.torch._fused_adamw_) as fused:
+            self.run_graph_step(store, 1, enabled=True)
+        fused.assert_called_once()
+        self.assertEqual([s.item() for s in fused.call_args.args[5]], [2., 1.])
+        for key, entry in store.entries.items():
+            record = saved["parameters"][key]
+            config = entry.spec.optimizer
+            algorithm = get_optimizer(config)
+            step = record["optimizer_step"] + 1
+            direction, state = algorithm.update_direction(gradients[key], record["optimizer_state"], config, step)
+            master = record["master"].clone()
+            algorithm.apply_master_(master, direction, config)
+            self.torch.testing.assert_close(entry.master, master)
+            self.torch.testing.assert_close(dict(entry.optimizer_state), state)
+            self.assertEqual(entry.optimizer_step, step)
+        self.assert_drained(store)
+
+    def test_adamw_failure_drains_an_inflight_muon_transfer(self):
+        from threading import Event
+        from tierweave.training import Microbatch, TrainingEngine
+        from tierweave.training.adapters.contracts import Invocation
+        from tierweave.training.adapters.functional import FunctionalBlock
+
+        torch = self.torch
+        store = self.make_mixed_cpu_store()
+
+        class Block(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weights = torch.nn.ParameterList([
+                    torch.nn.Parameter(e.master.clone()) for e in store.entries.values()])
+
+            def forward(self, value):
+                return value @ sum(self.weights).T
+
+        call = Invocation("block", FunctionalBlock(Block(), {f"weights.{i}": key
+                          for i, key in enumerate(store.entries)}))
+        loaded, closing = Event(), Event()
+        leases = []
+        with TorchBackend("cpu", cpu_workers=2) as backend:
+            engine = TrainingEngine(store, (call,), Executor(backend),
+                config=EngineConfig(prefetch_depth=1, grad_transfer_window=1, optimizer_window=1))
+            transfer, close = store.load_cpu_transform, backend.close
+
+            def hold_transfer(update, ctx):
+                result = transfer(update, ctx)
+                leases.extend((result.host_input, result.device_input))
+                loaded.set()
+                self.assertTrue(closing.wait(5), "failed step did not drain its backend")
+                return result
+
+            def fail_adamw(*args, **kwargs):
+                self.assertTrue(loaded.wait(5), "independent Muon load never ran")
+                raise RuntimeError("injected AdamW failure")
+
+            def drain():
+                closing.set()
+                close()
+
+            with patch.object(store, "load_cpu_transform", hold_transfer), \
+                 patch.object(store, "apply_cpu_adamw", fail_adamw), patch.object(backend, "close", drain):
+                batch = Microbatch(torch.ones(1, 2), torch.zeros(1, 3))
+                with self.assertRaisesRegex(RuntimeError, "injected AdamW failure"):
+                    engine.train_step([batch], lambda out, target: (out - target).square().sum())
+                backend.close()
+        self.assertEqual(len(leases), 2)
+        self.assertTrue(all(lease.released for lease in leases))
+        self.assertTrue(all(e.version == e.master_version == e.optimizer_step == 0 for e in store.entries.values()))
+        self.assert_drained(store)
 
     def test_compiled_bucket_rechecks_batch_membership_with_live_controls_and_steps(self):
         torch = self.torch
