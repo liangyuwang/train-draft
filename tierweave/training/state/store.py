@@ -455,12 +455,24 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
                 if phase == "initialization" and replicated_optimizers:
                     records, task_records, controls, failure = {}, {}, (), None
                     try:
+                        from ..optimizers.adamw import has_fused_cpu_adamw
+                        from .optimizer_buckets import cpu_adamw_split
+
+                        cpu_adamw = {}
+                        for bucket in store.buckets.values():
+                            if len(bucket.owner_ranks) < 2 or rank not in bucket.owner_ranks:
+                                continue
+                            selected, _ = cpu_adamw_split(bucket, lambda key: specs[key].optimizer,
+                                                          compiled=optimizer_compile_options is not None)
+                            if selected is not None:
+                                recipe = ("cpu_adamw", has_fused_cpu_adamw())
+                                cpu_adamw.update(dict.fromkeys(selected.keys, recipe))
                         records = {
                             key: (_tensor_fingerprint(entry.master), tuple(
                                 (name, _tensor_fingerprint(value))
                                 for name, value in sorted(entry.optimizer_state.items())),
                                 store._optimizer_compile_record(("parameter", key),
-                                    (entry.gradient, entry.master, *entry.optimizer_state.values())))
+                                    (entry.gradient, entry.master, *entry.optimizer_state.values())), cpu_adamw.get(key))
                             for key, entry in store.entries.items()
                             if entry.master is not None and plan.bucket_for_parameter(key).optimizer_owners
                         }
@@ -481,7 +493,7 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
                                 states = [packets[owner][0][key] for owner in bucket.owner_ranks]
                                 if any(value[:2] != states[0][:2] for value in states[1:]):
                                     raise ValueError(f"Initialized optimizer state replicas disagree for {key}")
-                                if any(value[2] != states[0][2] for value in states[1:]):
+                                if any(value[2:] != states[0][2:] for value in states[1:]):
                                     raise ValueError(f"Replicated optimizer computation choices disagree for {key}")
                         if optimizer_plan is not None:
                             copies = {}
@@ -638,6 +650,8 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
                                    optimizer_plans={key: get_optimizer(entry.spec.optimizer).plan(
                                        tuple(entry.backing.shape), entry.spec.optimizer)
                                        for key, entry in self.entries.items() if key not in self.optimizer_task_keys},
+                                   optimizer_configs=({key: entry.spec.optimizer for key, entry in self.entries.items()}
+                                                      if self._optimizer_compile_options is None else None),
                                    parameter_layouts=self.parameter_layouts,
                                    optimizer_task_keys=self.optimizer_task_keys,
                                    optimizer_task_plan=self.optimizer_plan)

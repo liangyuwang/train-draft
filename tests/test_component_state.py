@@ -152,7 +152,7 @@ class ComponentStateTests(unittest.TestCase):
         self.publish(store, 1)
         store.weights.require_drained()
 
-    def test_cpu_authoritative_state_keeps_fp32_optimizer_packets_with_bfloat16_gradients(self):
+    def test_cpu_adamw_transfers_bfloat16_gradients_and_clips_in_fp32(self):
         torch = self.torch
         store = self.store("cpu", "cpu", storage="bfloat16")
         store.begin_step(0)
@@ -165,19 +165,18 @@ class ComponentStateTests(unittest.TestCase):
         reference.grad = stored.float() * 0.31
         optimizer.step()
         bucket = store.bucket_order[0]
-        staged = store.stage_optimizer_bucket(bucket)
-        self.assertTrue(all(value.dtype == torch.float32 for value in staged.host.tensors.values()))
-        loaded = store.load_optimizer_bucket(staged, self.ctx)
-        staged.release()
-        candidate = store.compute_bucket_update(bucket, loaded, self.ctx, coefficient=0.31)
-        host = store.copy_bucket_update_to_cpu(candidate, self.ctx)
-        store.release_bucket_update(candidate, loaded)
-        store.apply_bucket_update(host)
+        packet = store.copy_cpu_adamw_gradients(bucket, self.ctx)
+        self.assertEqual(set(packet.host.tensors), {"gradient"})
+        self.assertEqual(packet.host.tensors["gradient"].dtype, torch.bfloat16)
+        store.apply_cpu_adamw(bucket, 0, 0.31, self.ctx, gradients=packet)
+        self.assertTrue(packet.host.released)
         self.publish(store, 1)
         torch.testing.assert_close(store.entries["weight"].master, reference)
         torch.testing.assert_close(store.gradient("weight"), stored, rtol=0, atol=0)
         torch.testing.assert_close(store.entries["weight"].optimizer_state["first_moment"],
                                    optimizer.state[reference]["exp_avg"])
+        torch.testing.assert_close(store.entries["weight"].optimizer_state["second_moment"],
+                                   optimizer.state[reference]["exp_avg_sq"])
         store.weights.require_drained()
 
     def test_invalid_gradient_contributions_leave_the_accumulator_unchanged(self):

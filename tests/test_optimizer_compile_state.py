@@ -230,14 +230,16 @@ class OptimizerCompileStateTests(unittest.TestCase):
         for version, enabled in enumerate((True, False, True)):
             before = {key: (entry.master.clone(), {name: value.clone()
                        for name, value in entry.optimizer_state.items()}) for key, entry in compiled.entries.items()}
-            self.run_graph_step(eager, version, enabled=enabled)
+            with patch.object(self.torch, "_fused_adamw_", wraps=self.torch._fused_adamw_) as fused:
+                self.run_graph_step(eager, version, enabled=enabled)
+                self.assertEqual(fused.call_count, 2 if enabled else 0)
             calls_before = len(self.compiled_calls)
             if enabled:
-                self.run_graph_step(compiled, version, enabled=True)
+                with patch.object(self.torch, "_fused_adamw_", side_effect=AssertionError("bypassed compile")):
+                    self.run_graph_step(compiled, version, enabled=True)
                 self.assertGreater(len(self.compiled_calls), calls_before)
             else:
                 from contextlib import ExitStack
-                from unittest.mock import patch
                 with ExitStack() as guards:
                     for method in ("prepare_cpu_update", "compute_cpu_transform", "compute_component_update",
                                    "compute_bucket_update", "compute_update", "compute_task"):
@@ -257,6 +259,91 @@ class OptimizerCompileStateTests(unittest.TestCase):
                     self.torch.testing.assert_close(value, expected["parameters"][key][field])
                 else:
                     self.assertEqual(value, expected["parameters"][key][field])
+
+    def test_mixed_bucket_groups_cpu_adamw_by_effective_controls(self):
+        torch = self.torch
+        from tierweave.training.optimizers import AdamWOptimizer, catalog
+
+        class CustomAdamW(AdamWOptimizer):
+            kind = "test.cpu_adamw.custom"
+
+            def execute_phase(self, name, value, state, config, step):
+                output, changes = super().execute_phase(name, value, state, config, step)
+                return (output.neg() if name == "direction" else output), changes
+
+        registration = patch.dict(catalog._algorithms, {CustomAdamW.kind: CustomAdamW()})
+        registration.start()
+        self.addCleanup(registration.stop)
+        adam = self.config("adamw")
+        configs = (adam, self.config("muon"), replace(adam, lr=0., beta2=.6),
+                   replace(adam, kind=CustomAdamW.kind), adam)
+        for placement in ("cpu", "device"):
+            with self.subTest(gradient=placement):
+                store = self.make_store(configs, options=None,
+                    placements=[(Residency.STREAMED, placement, "cpu", "cpu")] * len(configs))
+                bucket, = store.buckets.values()
+                self.assertEqual(len(bucket.keys), len(configs))
+                masters = {key: entry.master.clone() for key, entry in store.entries.items()}
+                states = {key: {name: value.clone() for name, value in entry.optimizer_state.items()}
+                          for key, entry in store.entries.items()}
+                for version in range(2):
+                    gradients = self.gradients(store, version)
+                    for key, entry in store.entries.items():
+                        config = entry.spec.optimizer
+                        algorithm = get_optimizer(config)
+                        direction, states[key] = algorithm.update_direction(
+                            gradients[key], states[key], config, version + 1)
+                        algorithm.apply_master_(masters[key], direction, config)
+                    with patch.object(torch, "_fused_adamw_", wraps=torch._fused_adamw_) as fused:
+                        self.run_graph_step(store, version, enabled=True)
+                    self.assertEqual(sorted(len(call.args[0]) for call in fused.call_args_list), [1, 2])
+                    for key, entry in store.entries.items():
+                        torch.testing.assert_close(entry.master, masters[key])
+                        torch.testing.assert_close(dict(entry.optimizer_state), states[key])
+                        torch.testing.assert_close(entry.gradient, gradients[key], rtol=0, atol=0)
+                        self.assertEqual((entry.version, entry.optimizer_step), (version + 1, version + 1))
+                    self.assert_drained(store)
+
+    def test_cpu_adamw_validates_every_reader_before_writing_and_releases_gradient_slot(self):
+        torch = self.torch
+        base = RuntimeOptimizerConfig(kind="adamw", bindings={"lr": "optim.lr"})
+        store = self.make_store([base, base], options=None,
+                                placements=[(Residency.RESIDENT, "device", "cpu", "cpu")] * 2)
+        bucket, = store.bucket_order
+        store.begin_step(0)
+        values = self.gradients(store, 0)
+        for key, gradient in values.items():
+            store.gradient(key).copy_(gradient)
+        config = replace(base, lr=.081)
+        ctx = TaskContext("bound-update", {}, None, bindings=SimpleNamespace(optimizer_configs={id(base): config}))
+        initial = {k: e.master.clone() for k, e in store.entries.items()}
+        staged = store.stage_weights(("weight1",), 0)
+        reader = store.load_weights(staged, ctx)
+        staged.release()
+        packet = store.copy_cpu_adamw_gradients(bucket, ctx)
+        with self.assertRaisesRegex(RuntimeError, "readers"):
+            store.apply_cpu_adamw(bucket, 0, .25, ctx, gradients=packet)
+        self.assertTrue(packet.host.released)
+        for key, entry in store.entries.items():
+            torch.testing.assert_close(entry.master, initial[key], rtol=0, atol=0)
+            self.assertTrue(all(torch.count_nonzero(t) == 0 for t in entry.optimizer_state.values()))
+            self.assertEqual((entry.master_version, entry.optimizer_step), (0, 0))
+        store.release_weights(reader)
+        packet = store.copy_cpu_adamw_gradients(bucket, ctx)
+        with patch.object(torch, "_fused_adamw_", wraps=torch._fused_adamw_) as fused:
+            store.apply_cpu_adamw(bucket, 0, .25, ctx, gradients=packet)
+            self.assertEqual(fused.call_count, 1)
+            self.assertEqual(fused.call_args.kwargs["lr"], .081)
+        self.assertTrue(packet.host.released)
+        self.publish(store, 1, ctx)
+        self.assert_drained(store)
+        for key, entry in store.entries.items():
+            algorithm = get_optimizer(config)
+            direction, state = algorithm.update_direction(values[key] * .25,
+                algorithm.initial_state(initial[key], config), config, 1)
+            algorithm.apply_master_(initial[key], direction, config)
+            torch.testing.assert_close(entry.master, initial[key])
+            torch.testing.assert_close(dict(entry.optimizer_state), state)
 
     def test_matrix_batch_failure_retires_tentative_slots_before_publication(self):
         config = self.config("muon")
@@ -354,6 +441,11 @@ class OptimizerCompileStateTests(unittest.TestCase):
                             for key, gradient in self.gradients(store, version).items():
                                 store.gradient(key).copy_(gradient)
                             key = "weight0" if mode == "single" else store.bucket_order[0]
+                            if mode == "bucket" and kind == "adamw" and store is eager:
+                                gradients = store.copy_cpu_adamw_gradients(key, self.ctx)
+                                store.apply_cpu_adamw(key, version, 1., self.ctx, gradients=gradients)
+                                self.publish(store, version + 1)
+                                continue
                             stage = store.stage_optimizer if mode == "single" else store.stage_optimizer_bucket
                             load = store.load_optimizer if mode == "single" else store.load_optimizer_bucket
                             compute = store.compute_update if mode == "single" else store.compute_bucket_update

@@ -16,8 +16,15 @@ device-only authoritative master placement raises `ValueError`. Master weights
 and optimizer state otherwise choose CPU/device independently and retain their
 existing owner sharding.
 
-Selecting `optim_state` also sets the GPU temporary-storage lifetime: owner
-state transfers wait for local forward/backward completion, including final
+With ordinary eager AdamW, offloading both `master_weight` and `optim_state`
+places the update on CPU. A device-resident gradient is reduced on device and
+only its optimizer owner downloads it. DDP has one such owner per replica. With
+ZeRO-1 each owner receives only its assigned buckets. The host receive window
+is bounded by `optimizer_window`.
+
+For optimizers with device computation, selecting `optim_state` sets the GPU
+temporary-storage lifetime. Owner state transfers wait for local
+forward/backward completion, including final
 gradient accumulation and all shared uses. The engine registers device update
 slot capacities without allocating those slots during initialization. Each
 bucket leases only the typed storage it needs for the update, and releases it

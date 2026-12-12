@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 from tierweave.core import GroupSpec, TaskContext
 from tierweave.training.state.layout import ParameterLayoutSpec
+from tierweave.training.state.optimizer_buckets import cpu_adamw_split
 from tierweave.training.planning.buckets import plan_bucket_layout
 from tierweave.runtime import Residency
 from tierweave.training import OptimizerConfig, ParameterSpec, ParameterStore
@@ -17,7 +18,8 @@ class BucketStoreTests(unittest.TestCase):
         self.torch = torch
         self.ctx = TaskContext("cpu-test", {}, None)
 
-    def make_store(self, *, residency=Residency.STREAMED, rank=0, replicas=(0,), target=4096):
+    def make_store(self, *, residency=Residency.STREAMED, rank=0, replicas=(0,), target=4096,
+                   optimizer_compile_options=None):
         torch = self.torch
         values = {"matrix": torch.arange(6, dtype=torch.float32).reshape(2, 3) / 7 + 0.123456,
                   "vector": torch.tensor([0.234567, -0.345678, 0.456789])}
@@ -35,23 +37,29 @@ class BucketStoreTests(unittest.TestCase):
         ) for index, (key, value) in enumerate(values.items()))
         plan = plan_bucket_layout(metadata, (GroupSpec("replicas", "dense_dp", replicas),),
                                   rank_stages={member: 0 for member in replicas}, bucket_target_bytes=target)
-        store = ParameterStore.from_plan(plan, specs, values, device="cpu", rank=rank, max_pinned_bytes=16384)
+        store = ParameterStore.from_plan(plan, specs, values, device="cpu", rank=rank, max_pinned_bytes=16384,
+                                         optimizer_compile_options=optimizer_compile_options)
         return store, plan, specs, values
 
     def configure(self, store):
         store.configure_slots(1, 1, invocation_keys=(tuple(store.entries),))
 
     def update_bucket(self, store, bucket_id):
-        staging = store.stage_optimizer_bucket(bucket_id)
+        adamw, muon = cpu_adamw_split(store.buckets[bucket_id], lambda key: store.entries[key].spec.optimizer)
+        self.assertEqual((adamw.keys, muon.keys), (("vector",), ("matrix",)))
+        staging = store.stage_optimizer_bucket(muon)
         loaded = store.load_optimizer_bucket(staging, self.ctx)
         staging.release()  # CPU fallback transfers complete synchronously.
-        update = store.compute_bucket_update(bucket_id, loaded, self.ctx)
+        update = store.compute_bucket_update(muon, loaded, self.ctx)
         copied = store.copy_bucket_update_to_cpu(update, self.ctx)
         store.release_bucket_update(update, loaded)
-        return store.apply_bucket_update(copied)
+        store.apply_bucket_update(copied, bucket=muon)
+        gradients = store.copy_cpu_adamw_gradients(adamw, self.ctx)
+        store.apply_cpu_adamw(adamw, gradients.version, 1.0, self.ctx, gradients=gradients)
 
     def test_failed_staging_releases_only_its_own_host_slot(self):
-        store, _, _, _ = self.make_store(target=24)
+        # Explicit optimizer compilation stages both buckets' candidate state.
+        store, _, _, _ = self.make_store(target=24, optimizer_compile_options={"backend": "eager"})
         self.addCleanup(store.close)
         store.configure_slots(1, 2, invocation_keys=(tuple(store.entries),))
         left, right = store.bucket_order

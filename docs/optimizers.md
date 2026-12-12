@@ -18,6 +18,13 @@ Navigation: [contracts](#contracts-and-common-logic), [TP task execution](#tp-ta
 | AdamW | Elementwise moments → elementwise bias-corrected direction |
 | Muon | Elementwise momentum/Nesterov → normalization reduction → Newton–Schulz matrix products → elementwise shape scaling |
 
+In [adamw.py](../tierweave/training/optimizers/adamw.py), `adamw_moments`
+returns the two candidate moments and `adamw_direction` computes the direction
+from them using the parameter's update count. In
+[muon.py](../tierweave/training/optimizers/muon.py), `muon_orthogonalize`
+applies Newton–Schulz iterations to the last two dimensions of a normalized
+matrix or batch of matrices. Eager and compiled phases call the same functions.
+
 Phase kind describes data dependencies, not the required device. Matrix parameters
 can use AdamW; matrix phases can support CPU and CUDA. Muon preserves the final two
 matrix dimensions with independent batch dimensions such as `[experts, out, in]`.
@@ -451,8 +458,23 @@ uses bounded H2D → optimizer computation → D2H tasks on the selected compute
 Muon chooses the boundary after momentum and normalization, so only its normalized
 matrix and FP32 result cross it. AdamW has no continuation and completes this path on CPU.
 
-Device-gradient or device-component paths run the full phase sequence on the compute
-device with existing state/component transfers. Both paths validate device support.
+Ordinary eager AdamW updates a CPU master and its two CPU moments together with
+PyTorch's fused CPU AdamW kernel. CPU-gradient buckets use their reduced gradients
+in place. For device-gradient buckets the existing device collectives run first.
+After any owner-copy synchronization and global finite/norm acceptance, each
+optimizer owner downloads its AdamW gradients in their storage dtype into a bounded
+host slot. The CPU task waits for the download and old-weight readers, converts
+the gradients to FP32, applies the accepted coefficient and updates the FP32 master
+and moments. Keys with the same effective optimizer controls share a native call.
+The original accumulated gradient remains available for inspection.
+
+A mixed bucket keeps one reduction and publication. Its Muon or custom parameters
+use their declared calculation before its ordinary AdamW parameters commit.
+Explicit optimizer compilation keeps the existing compiled math and replicated
+artifact protocol. An unavailable CPU kernel uses the FP32 phase implementation
+on CPU. A device master with CPU state keeps its component-update path.
+Device-gradient Muon and device-component paths run their phase sequence on the
+compute device with the corresponding state/component transfers.
 A matrix phase or a state named `momentum` alone never requests a device continuation.
 
 `optimizer_transform_in/out` slots count only parameters needing a continuation,

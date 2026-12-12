@@ -41,6 +41,30 @@ def component_graph(master, state, gradient, dtype="float32", *, owner=0, finite
 
 
 class ComponentUpdateGraphTests(unittest.TestCase):
+    def test_cpu_master_and_moments_copy_only_owner_gradients_and_reuse_the_window(self):
+        for gradient in ("cpu", "device"):
+            for owner in (0, 1):
+                with self.subTest(gradient=gradient, owner=owner):
+                    graph, plan, _ = component_graph("cpu", "cpu", gradient, owner=owner)
+                    for key in ("a", "b"):
+                        copy = f"step0/optimizer/{key}/gradient_to_cpu"
+                        apply = f"step0/optimizer/{key}/adamw_apply"
+                        self.assertEqual(copy in graph.tasks, owner == 0 and gradient == "device")
+                        self.assertEqual(apply in graph.tasks, owner == 0)
+                        if owner == 0:
+                            deps = ancestors(graph, apply)
+                            self.assertTrue({f"release/{key}", "version_fence", plan.acceptance_id,
+                                             plan.reduction_ids[key]} <= deps)
+                            self.assertIn(apply, ancestors(graph, plan.publication_ids[key]))
+                            self.assertEqual(graph.tasks[apply].lane, Lane.CPU)
+                            if gradient == "device":
+                                self.assertIn(copy, deps)
+                                self.assertEqual(graph.tasks[copy].lane, Lane.D2H)
+                                self.assertIn(plan.reduction_ids[key], ancestors(graph, copy))
+                            if key == "b":
+                                self.assertIn(plan.commits[0], ancestors(graph, copy if gradient == "device" else apply))
+                    graph.validate()
+
     def test_every_authoritative_device_commit_waits_for_global_acceptance_and_readers(self):
         for master, state in (("device", "cpu"), ("cpu", "device"), ("device", "device")):
             for gradient, dtype in (("cpu", "float32"), ("device", "float32"), ("device", "bfloat16")):

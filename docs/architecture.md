@@ -158,7 +158,8 @@ runtime's shared-memory backend must implement the declared domain, so physical
 host identity alone is no longer the universal sharing boundary. See
 [resource topology](resource_topology.md).
 
-The default device-gradient path, with CPU master and optimizer state, is:
+With a device gradient, CPU master and CPU state, ordinary eager Muon follows
+this update sequence.
 
 ```text
 committed version t
@@ -172,8 +173,11 @@ committed version t
   -> publication commit -> committed version t+1
 ```
 
-Both weight-residency policies share this default update path. New GPU momentum returns
-to CPU and is committed with the master. CPU-gradient placement instead uses
+Ordinary eager AdamW uses the same reduction and publication boundaries. Each
+owner downloads its reduced gradient and updates its master and both moments
+together on CPU after acceptance. Both weight-residency policies support these
+routes. For Muon the new momentum returns to CPU for commit with the master.
+CPU-gradient placement uses
 bounded D2H accumulation, domain-representative CPU reduction and CPU optimizer
 preparation, retaining GPU orthogonalization for Muon; see [CPU offload](cpu_offload.md).
 When either authoritative component lives on device, a component update stages

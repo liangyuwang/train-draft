@@ -1,7 +1,7 @@
 """Compare completed single-rank training steps across TierWeave source checkouts.
 
-Both workloads use FP32, resident weights, device gradients, CPU master and
-optimizer state, two microbatches, and clipping. Data and starting weights
+Both workloads use FP32, resident weights, CPU master and optimizer state,
+two microbatches, and clipping. Data and starting weights
 are seeded. Timing includes admission, math, transfers and weight publication.
 """
 from __future__ import annotations
@@ -47,7 +47,8 @@ def dense(device, matrix_batch_bytes, compile_optimizer=False):
 
 
 @contextmanager
-def matrices(device, bucket_matrices, matrix_batch_bytes, compile_optimizer=False, cpu_workers=2):
+def matrices(device, bucket_matrices, matrix_batch_bytes, compile_optimizer=False, cpu_workers=2,
+             optimizer="muon", gradient_residency="device", width=32):
     import torch
     from tierweave.core import GroupSpec
     from tierweave.runtime import Executor, TorchBackend
@@ -55,12 +56,13 @@ def matrices(device, bucket_matrices, matrix_batch_bytes, compile_optimizer=Fals
                                     ParameterSpec, ParameterStore, TrainingEngine)
     from tierweave.training.adapters.contracts import Invocation
     from tierweave.training.adapters.functional import FunctionalBlock
+    from tierweave.training.optimizers import get_optimizer
     from tierweave.training.planning import plan_bucket_layout
 
     class MatrixBank(torch.nn.Module):
         def __init__(self):
             super().__init__()
-            self.weights = torch.nn.ParameterList(torch.nn.Parameter(torch.randn(32, 32) / math.sqrt(32))
+            self.weights = torch.nn.ParameterList(torch.nn.Parameter(torch.randn(width, width) / math.sqrt(width))
                                                   for _ in range(64))
 
         def forward(self, inputs):
@@ -70,14 +72,17 @@ def matrices(device, bucket_matrices, matrix_batch_bytes, compile_optimizer=Fals
     model = MatrixBank()
     initial = {key: value.detach() for key, value in model.named_parameters()}
     block = FunctionalBlock(model, {key: key for key in initial}, activation_policy="retain")
-    config = OptimizerConfig(kind="muon", lr=.001)
-    specs = {key: ParameterSpec(key, optimizer=config, dtype="float32") for key in initial}
+    config = OptimizerConfig(kind=optimizer, lr=.001)
+    specs = {key: ParameterSpec(key, optimizer=config, dtype="float32",
+                                gradient_residency=gradient_residency) for key in initial}
     group = GroupSpec("world", "dp", (0,))
+    state_names = get_optimizer(config).plan((width, width), config).state_names
     descriptions = [ParameterLayoutSpec(key, tuple(value.shape), 0, group.name,
-                                        dtype="float32", state_names=("momentum",))
+                                        dtype="float32", gradient_residency=gradient_residency,
+                                        state_names=state_names)
                     for key, value in initial.items()]
     plan = plan_bucket_layout(descriptions, (group,), rank_stages={0: 0},
-                              bucket_target_bytes=bucket_matrices * 32 * 32 * 4)
+                              bucket_target_bytes=bucket_matrices * width * width * 4)
     batch_options = {"optimizer_matrix_batch_bytes": matrix_batch_bytes} if matrix_batch_bytes else {}
     if compile_optimizer:
         batch_options["optimizer_compile_options"] = {"backend": "inductor"}
@@ -86,13 +91,13 @@ def matrices(device, bucket_matrices, matrix_batch_bytes, compile_optimizer=Fals
     try:
         model.to("meta")
         del initial
-        batches = tuple(Microbatch(torch.randn(8, 32), torch.randn(8, 32)) for _ in range(2))
+        batches = tuple(Microbatch(torch.randn(8, width), torch.randn(8, width)) for _ in range(2))
         with TorchBackend(device, cpu_workers=cpu_workers) as backend:
             engine = TrainingEngine(store, (Invocation("bank", block),), Executor(backend),
                                     config=EngineConfig(max_grad_norm=1.0))
             def loss(value, target):
                 return (value - target).square().sum()
-            yield engine, lambda: engine.train_step(batches, loss, loss_scale=1 / (len(batches) * 8 * 32))
+            yield engine, lambda: engine.train_step(batches, loss, loss_scale=1 / (len(batches) * 8 * width))
     finally:
         store.close()
 
@@ -152,6 +157,9 @@ def verify_dispatch(make_workload, compile_optimizer=False):
     active = False
 
     def observe(frame, event, arg):
+        if active and event == "c_call" and getattr(arg, "__name__", None) == "_fused_adamw_":
+            with lock:
+                products["cpu_fused_adamw"] += 1
         if active and compile_optimizer:
             depth = getattr(scopes, "optimizer", 0)
             if frame.f_code in compiled_calls:
@@ -191,6 +199,7 @@ def verify_dispatch(make_workload, compile_optimizer=False):
         sys.setprofile(caller)
         threading.setprofile(workers)
     return {"submissions_by_lane": dict(submissions), "all_to_all": exchanges,
+            "cpu_fused_adamw_calls": products.pop("cpu_fused_adamw", 0),
             "compiled_external_matmuls": dict(products), "muon_orthogonalize": [
         {"shape": list(shape), "calls": count} for shape, count in sorted(matrices.items())]}
 
@@ -205,7 +214,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-root", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--workload", choices=("dense", "matrices"), required=True)
-    parser.add_argument("--bucket-matrices", type=int, default=4, help="32x32 matrices per matrix-bank bucket")
+    parser.add_argument("--bucket-matrices", type=int, default=4, help="Matrices per matrix-bank bucket")
+    parser.add_argument("--matrix-width", type=int, default=32, help="Side length of each square matrix")
+    parser.add_argument("--optimizer", choices=("muon", "adamw"), default="muon", help="Matrix-bank optimizer")
+    parser.add_argument("--gradient-residency", choices=("cpu", "device"), default="device",
+                        help="Matrix-bank gradient accumulation placement")
     parser.add_argument("--matrix-batch-mib", type=int, default=0, help="Opt-in optimizer matrix batching budget")
     parser.add_argument("--compile-optimizer", action="store_true", help="Run optimizer math with TorchInductor")
     parser.add_argument("--cpu-workers", type=int, default=2, help="Ordinary runtime workers for the matrix-bank workload")
@@ -217,10 +230,12 @@ def main():
                         help="Record actual submissions and matrix shapes in a separate, untimed step")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    if min(args.samples, args.warmup, args.bucket_matrices, args.cpu_workers) < 1:
+    if min(args.samples, args.warmup, args.bucket_matrices, args.cpu_workers, args.matrix_width) < 1:
         parser.error("samples, warmup, bucket-matrices and cpu-workers must be positive")
     if args.workload == "dense" and args.cpu_workers != 2:
         parser.error("The dense training example uses two CPU workers")
+    if args.workload == "dense" and (args.matrix_width, args.optimizer, args.gradient_residency) != (32, "muon", "device"):
+        parser.error("matrix-width, optimizer and gradient-residency apply to the matrix-bank workload")
     if args.matrix_batch_mib < 0:
         parser.error("matrix-batch-mib must be nonnegative")
     root = args.source_root.resolve()
@@ -238,7 +253,8 @@ def main():
 
     def make_workload():
         return dense(args.device, batch_bytes, args.compile_optimizer) if args.workload == "dense" else matrices(
-            args.device, args.bucket_matrices, batch_bytes, args.compile_optimizer, args.cpu_workers)
+            args.device, args.bucket_matrices, batch_bytes, args.compile_optimizer, args.cpu_workers,
+            args.optimizer, args.gradient_residency, args.matrix_width)
 
     elapsed, warm_graphs = [], None
     with make_workload() as (engine, step):
@@ -276,6 +292,8 @@ def main():
                   "loss": result.local_loss, "version": result.version}
         if args.workload == "matrices":
             record["bucket_matrices"] = args.bucket_matrices
+            record.update(matrix_width=args.matrix_width, optimizer=args.optimizer,
+                          gradient_residency=args.gradient_residency)
     if args.verify_dispatch:
         record["diagnostic_dispatch"] = verify_dispatch(make_workload, args.compile_optimizer)
     args.output.parent.mkdir(parents=True, exist_ok=True)

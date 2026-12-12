@@ -115,7 +115,8 @@ class TrainingPreviewTests(unittest.TestCase):
                     self.assertIn("step0/mb0/b0/release", ids)
                     self.assertIn("step0/commit_fence", ids)
                     for parameter in model.parameters:
-                        apply_id = f"step0/optimizer/{parameter.placement.key}/apply"
+                        action = "adamw_apply" if parameter.optimizer.kind == "adamw" else "apply"
+                        apply_id = f"step0/optimizer/{parameter.placement.key}/{action}"
                         self.assertEqual(apply_id in ids, parameter.placement.owner_rank == rank["rank"])
                 pending = [payload]
                 while pending:
@@ -169,7 +170,7 @@ class TrainingPreviewTests(unittest.TestCase):
         self.assertEqual(owner["resident_compute_weight_bytes"], 32)
         self.assertEqual(owner["compute_gradient_bytes"], 128)
         self.assertEqual(owner["known_persistent_compute_bytes"], 160)
-        self.assertEqual(owner["compiler_required_staging_bytes"], 832)
+        self.assertEqual(owner["compiler_required_staging_bytes"], 704)
         self.assertEqual(replica["cpu_owner_master_bytes"], 0)
         self.assertEqual(replica["cpu_owner_optimizer_state_bytes"], 0)
         # Nonowners reserve weight/publication slots, never optimizer packets.
@@ -178,7 +179,7 @@ class TrainingPreviewTests(unittest.TestCase):
             self.assertEqual(resource["pinned_staging_budget_bytes"], 4096)
             self.assertTrue(all(value is None for value in resource["unknown_bytes"].values()))
         with self.assertRaisesRegex(ValueError, "Pinned staging budget"):
-            compile_training_preview(description(1), max_pinned_bytes=831)
+            compile_training_preview(description(1), max_pinned_bytes=703)
 
     def test_effective_configuration_is_reported_and_plan_identity_is_stable(self):
         model = description(2)

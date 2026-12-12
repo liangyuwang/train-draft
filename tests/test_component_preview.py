@@ -40,12 +40,14 @@ def description(*, master="cpu", state="cpu", gradient_dtype="float32", stages=1
 class ComponentPreviewTests(unittest.TestCase):
     def test_optimizer_capacity_is_distinct_from_preallocated_device_storage(self):
         owner, replica = compile_training_preview(description()).to_dict()["metadata"]["resources"]
-        # One four-element AdamW parameter: two FP32 state fields in, three
-        # FP32 result fields out, with two update slots. Only BF16 publication
-        # storage is preallocated on device; state packets are lease-scoped.
-        self.assertEqual(owner["temporary_device_transfer_slot_capacity_bytes"], 160)
+        # The owner receives four FP32 gradients per window slot. BF16
+        # publication is the only device staging allocation on either rank.
+        self.assertEqual(owner["transfer_slots"]["host"]["optimizer_gradient"]["element_capacity_by_dtype"],
+                         {"float32": 4})
+        self.assertNotIn("optimizer_gradient", replica["transfer_slots"]["host"])
+        self.assertEqual(owner["temporary_device_transfer_slot_capacity_bytes"], 0)
         self.assertEqual(owner["preallocated_device_transfer_slot_bytes"], 16)
-        self.assertEqual(owner["reserved_device_transfer_slot_bytes"], 176)
+        self.assertEqual(owner["reserved_device_transfer_slot_bytes"], 16)
         self.assertEqual(replica["temporary_device_transfer_slot_capacity_bytes"], 0)
         self.assertEqual(replica["preallocated_device_transfer_slot_bytes"], 16)
         for resource in (owner, replica):

@@ -20,6 +20,7 @@ from ...core.graph import Lane
 from ...core.fused import SchedulingPolicy
 from ..state.ownership import ParameterPlacement
 from ..state.layout import BucketLayout, BucketLayoutPlan, ParameterRegion
+from ..state.optimizer_buckets import cpu_adamw_split
 from ..policy.contracts import AdapterPrecisionProfile, DEFAULT_GRAD_STORAGE_DTYPE, GRADIENT_ADD_DTYPE, GLOBAL_NORM_DTYPE, MASTER_WEIGHT_DTYPE, OPTIMIZER_ELEMENTWISE_DTYPE, OPTIMIZER_STATE_DTYPE, ParameterPrecision, ResolvedBlockPrecision
 from ...core.tensors import TensorSpec
 from ...runtime.distributed import Communicator, ProcessGroups
@@ -345,10 +346,11 @@ def _loss_metadata(*args: Any) -> Any:
     raise RuntimeError("Training previews must never evaluate a loss")
 
 
-def _parameter_precision_report(parameter: ParameterPrecision, device: str) -> dict[str, Any]:
+def _parameter_precision_report(parameter: ParameterPrecision, device: str,
+                                cpu_adamw_keys: set[str]) -> dict[str, Any]:
     """Describe the implemented tensor paths without claiming kernel arithmetic."""
     location = lambda residency: "cpu" if residency == "cpu" else device
-    cpu_optimizer = (parameter.gradient_residency == "cpu"
+    cpu_optimizer = ((parameter.gradient_residency == "cpu" or parameter.key in cpu_adamw_keys)
                      and parameter.master_weight_residency == "cpu"
                      and parameter.optimizer_state_residency == "cpu")
     candidate_device = "cpu" if cpu_optimizer else device
@@ -415,7 +417,8 @@ def _parameter_precision_report(parameter: ParameterPrecision, device: str) -> d
     }}
 
 
-def _describe_invocation(call: InvocationDescription, resolved: Invocation, device: str) -> dict[str, Any]:
+def _describe_invocation(call: InvocationDescription, resolved: Invocation, device: str,
+                         cpu_adamw_keys: set[str]) -> dict[str, Any]:
     # Communication resource maps are immutable views, not deepcopy targets.
     communication = call.communication
     return {
@@ -423,7 +426,7 @@ def _describe_invocation(call: InvocationDescription, resolved: Invocation, devi
         "forward_seconds": call.forward_seconds, "backward_seconds": call.backward_seconds,
         "activation_policy": call.activation_policy, "activation_bytes": call.activation_bytes,
         "precision": {**resolved.precision.to_dict(),
-                      "parameters": [_parameter_precision_report(parameter, device)
+                      "parameters": [_parameter_precision_report(parameter, device, cpu_adamw_keys)
                                      for parameter in resolved.precision.parameters],
                       "math_scope": "tensor dtypes; kernel accumulation and backend math modes are adapter/backend contracts"},
         "communication": None if communication is None else {
@@ -620,6 +623,12 @@ def compile_training_preview(
         layout=description.pipeline_layout, stage_costs=description.stage_costs)
     stores = {rank.rank: _describe_store(description, rank.rank, max_pinned_bytes)
               for rank in description.ranks}
+    cpu_adamw_keys = set()
+    for store in stores.values():
+        for bucket in store.buckets.values():
+            adamw, _ = cpu_adamw_split(bucket, lambda key: store.entries[key].spec.optimizer)
+            if adamw is not None:
+                cpu_adamw_keys.update(adamw.keys)
     resolved_invocations = {}
     for rank in description.ranks:
         calls = tuple(Invocation(
@@ -693,7 +702,7 @@ def compile_training_preview(
                         "grad_storage_dtype": parameter.grad_storage_dtype,
                         "optimizer": asdict(parameter.optimizer)} for parameter in description.parameters],
         "invocations": [{"rank": rank.rank, "calls": [
-            _describe_invocation(call, resolved, description.device_type)
+            _describe_invocation(call, resolved, description.device_type, cpu_adamw_keys)
             for call, resolved in zip(rank.invocations, resolved_invocations[rank.rank])
         ]} for rank in description.ranks],
         "gradient_statistics": {

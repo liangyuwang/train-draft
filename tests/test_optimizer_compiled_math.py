@@ -13,6 +13,7 @@ try:
 except ImportError:
     torch = None
 
+from tierweave.training.optimizers import adamw, muon
 from tierweave.training.optimizers.adamw import AdamWOptimizer
 from tierweave.training.optimizers.compiled import CompiledOptimizerMath, optimizer_math_signature
 from tierweave.training.optimizers.config import OptimizerConfig
@@ -216,6 +217,28 @@ class CompiledOptimizerMathTests(unittest.TestCase):
                                              compile_options={"backend": "eager"})
             self.assert_result(rebuilt((gradient,), (state,), (changed,), (1,)),
                                (algorithm.update_direction(gradient, state, changed, 1),))
+
+    def test_rebinding_a_phase_kernel_invalidates_prepared_math(self):
+        for kind, module, name in (("adamw", adamw, "adamw_moments"), ("adamw", adamw, "adamw_direction"),
+                                   ("muon", muon, "muon_orthogonalize")):
+            with self.subTest(kernel=name):
+                config = OptimizerConfig(kind=kind)
+                algorithm = get_optimizer(config)
+                gradient = torch.randn(3, 4)
+                specs = ((algorithm, algorithm.plan(gradient.shape, config), config),)
+                state = algorithm.initial_state(gradient, config)
+                call = CompiledOptimizerMath(specs, mode="update", compile_options={"backend": "eager"})
+                kernel = getattr(module, name)
+                with patch.object(module, name, wraps=kernel):
+                    with self.assertRaisesRegex(RuntimeError, "structure changed"):
+                        call((gradient,), (state,), (config,), (1,))
+                defaults = kernel.__defaults__
+                try:
+                    kernel.__defaults__ = (1,)
+                    self.assertNotEqual(optimizer_math_signature(specs, mode="update"), call.signature)
+                finally:
+                    kernel.__defaults__ = defaults
+                self.assertEqual(optimizer_math_signature(specs, mode="update"), call.signature)
 
     def test_custom_algorithms_must_opt_in_and_cannot_bypass_lifecycle_overrides(self):
         class CustomAdam(AdamWOptimizer):

@@ -1,5 +1,54 @@
 # Validation boundaries
 
+## Owner-side fused CPU AdamW (2026-12-11)
+
+The completed-step benchmark compared the working tree immediately before the
+CPU routing change (including the extracted phase functions) against the new
+eager path. The framework source digests start with `34e9232e58d8` and
+`df88a7767832`, respectively. Apple M4, PyTorch 2.5.1, one Torch thread and two
+executor CPU workers ran 64 FP32 matrices of shape 128×128 in eight buckets,
+with two microbatches, a global norm limit of 1.0 and resident weight publication.
+Each of four rounds alternated checkout order. Each process warmed five steps
+and measured 21. The table gives pooled p50 / p95 over 84 completed steps per cell.
+
+| Accumulated gradient and setup | Previous (ms/step) | Fused CPU AdamW (ms/step) | Median reduction | Optimizer graph tasks per rank |
+| --- | ---: | ---: | ---: | ---: |
+| CPU | 15.73 / 16.55 | 12.00 / 12.74 | 23.7% | 16 → 8 |
+| Device placement on CPU backend | 20.48 / 22.14 | 11.73 / 13.15 | 42.7% | 56 → 16 |
+| Device placement, two Gloo ranks, DDP | 29.26 / 30.79 | 19.27 / 20.14 | 34.1% | 56 → 16 |
+| Device placement, two Gloo ranks, ZeRO-1 | 25.84 / 27.10 | 18.66 / 19.92 | 27.8% | 28 → 8 |
+
+An untimed single-rank step observed eight calls to PyTorch's native fused AdamW
+for each gradient placement. Host staging capacity remained 9 MiB for CPU gradients and
+fell from 7 to 3 MiB for device gradients. After 26 steps, all 320 tensors
+(published weights, masters, accumulated gradients and moments) matched the
+baseline within `rtol=3e-5, atol=1e-6`. The largest absolute difference was
+`7.53e-7` in both single-rank configurations.
+
+The two-rank measurements use the same workload dimensions and sampling protocol
+and take the slower rank for each completed step. Each DDP rank owned all eight
+buckets. ZeRO-1 assigned four to each rank. After 26 steps the maximum absolute
+master difference across versions was `1.85e-7` in both modes. Replicated DDP
+state matched exactly within each version. Four-rank Gloo regressions also
+verified owner selection and publication. Full discovery ran 2,372 tests with
+46 skips and zero failures. NVIDIA training latency, PCIe transfers and NCCL
+overlap remain unmeasured. See the [benchmark options](runtime_profiling.md#optimizer-step-comparisons).
+
+## Extracted AdamW and Muon phase functions (2026-12-11)
+
+Against `8f286df`, the AdamW functions matched the original results exactly
+for scalar, vector and matrix parameters with Python or tensor controls.
+Muon orthogonalization matched for tall, wide and batched matrices in FP32,
+BF16 and FP16. The input tensors retained their original values.
+
+The [completed-step benchmark](runtime_profiling.md#optimizer-step-comparisons)
+ran six CPU training steps with TorchInductor on Apple M4 using 64 FP32
+32×32 Muon matrices and four matrices per bucket. The two revisions produced
+identical loss and state digests at step six. On both revisions the diagnostic
+step issued 240 compiled `bmm` calls, and the graph count remained at 16 after
+warmup. Full unittest discovery ran 2,365 tests with 45 skips and zero
+failures. CUDA execution was not measured.
+
 ## TP microgroup device apply by rank (2026-12-11)
 
 Four-rank graph tests assign a device master shard to one rank and a

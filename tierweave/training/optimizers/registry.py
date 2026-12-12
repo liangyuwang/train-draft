@@ -35,13 +35,28 @@ _CALCULATION_FIELDS = (
     "phases", "workspace_bytes", "cpu_offload_boundary", "scale_gradient", "update_direction", "finish",
     "_validate_state", "_run", "_check_payload", "_device_key", "execute_phase",
 )
-_INSTANCE_FIELDS = frozenset(_CALCULATION_FIELDS) - {"_plan_cache"}
+
+
+class _KernelBindings:
+    """An identity key that never calls equality or hashing on a replacement."""
+
+    __slots__ = ("references",)
+
+    def __init__(self, references: tuple) -> None:
+        self.references = references
+
+    def __hash__(self) -> int:
+        return hash(tuple(map(id, self.references)))
+
+    def __eq__(self, other: object) -> bool:
+        return (type(other) is _KernelBindings and len(self.references) == len(other.references)
+                and all(a is b for a, b in zip(self.references, other.references)))
 
 
 class _BuiltinCalculation:
     """Registration-time evidence that a candidate calculation is still pure."""
 
-    def __init__(self, algorithm: Optimizer) -> None:
+    def __init__(self, algorithm: Optimizer, kernel_names: tuple[str, ...], *, commit: bool = False) -> None:
         self.algorithm = algorithm
         # Pure size hint for the cheap no-match test. Actual admission uses
         # the live recipe after checking this registered implementation.
@@ -49,11 +64,26 @@ class _BuiltinCalculation:
         self.mro = type(algorithm).__mro__
         # Keep live mapping proxies. Reading raw descriptors also detects new
         # overrides of an inherited target without invoking the replacement.
-        self.fields = tuple((ns, tuple((name, ns.get(name, _ABSENT)) for name in _CALCULATION_FIELDS))
+        names = (*_CALCULATION_FIELDS, "prepare", "apply_master_") if commit else _CALCULATION_FIELDS
+        self.instance_fields = frozenset(names) - {"_plan_cache"}
+        self.fields = tuple((ns, tuple((name, ns.get(name, _ABSENT)) for name in names))
                             for ns in map(vars, self.mro[:-1]))
+        self.kernel_globals = type(algorithm).execute_phase.__globals__
+        self.kernel_names = kernel_names
+        self.fields += ((self.kernel_globals, tuple((name, self.kernel_globals[name]) for name in kernel_names)),)
         self.methods = tuple((fn, fn.__code__, fn.__defaults__) for _, fields in self.fields for _, field in fields
                              for fn in (field.__func__ if type(field) is staticmethod else field,)
                              if type(fn) is FunctionType)
+
+    def kernel_bindings(self) -> _KernelBindings:
+        """Local implementation dependencies of this optimizer's phase functions."""
+        bindings = []
+        for name in self.kernel_names:
+            fn = self.kernel_globals.get(name, _ABSENT)
+            bindings.append(fn)
+            if type(fn) is FunctionType:
+                bindings.extend((fn.__code__, fn.__defaults__))
+        return _KernelBindings(tuple(bindings))
 
     def matches(self) -> bool:
         if type(self.algorithm).__mro__ is not self.mro:
@@ -66,14 +96,15 @@ class _BuiltinCalculation:
         # Arbitrary labels and Python introspection caches never affect these
         # calls. An actual instance override or dynamic plan cache can.
         fields = vars(self.algorithm)
-        return (_INSTANCE_FIELDS.isdisjoint(fields)
+        return (self.instance_fields.isdisjoint(fields)
                 and ("_plan_cache" not in fields or type(fields["_plan_cache"]) is OrderedDict))
 
 
 _builtin_calculations = {}
-for _algorithm in (AdamWOptimizer(), MuonOptimizer()):
+for _algorithm, _kernels in ((AdamWOptimizer(), ("adamw_moments", "adamw_direction")),
+                             (MuonOptimizer(), ("muon_orthogonalize",))):
     register_optimizer(_algorithm)
-    _builtin_calculations[_algorithm.kind] = _BuiltinCalculation(_algorithm)
+    _builtin_calculations[_algorithm.kind] = _BuiltinCalculation(_algorithm, _kernels, commit=_algorithm.kind == "adamw")
 
 
 def builtin_calculation(kind: str) -> _BuiltinCalculation | None:

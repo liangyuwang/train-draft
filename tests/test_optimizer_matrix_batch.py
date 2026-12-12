@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from tierweave.training.optimizers import OptimizerConfig, get_optimizer
-from tierweave.training.optimizers import eager, matrix_batch
+from tierweave.training.optimizers import adamw, eager, matrix_batch, muon
 from tierweave.training.state.store import ParameterStore
 
 
@@ -175,6 +175,17 @@ class OptimizerMatrixBatchTests(unittest.TestCase):
                     actual = tuple(eager.eager_optimizer_math(requests, mode, 1., targets, 1 << 20))
                     for before, after in zip(expected, actual):
                         torch.testing.assert_close(before, after, rtol=0, atol=0)
+
+        def center(matrix, ns_steps):
+            return matrix - matrix.mean()
+
+        for mutation in (patch.object(muon, "muon_orthogonalize", center),
+                         change_code(muon.muon_orthogonalize, center)):
+            with mutation, patch.object(eager, "_write_batch", side_effect=AssertionError("changed Muon kernel")):
+                expected = tuple(eager.eager_optimizer_math(requests, "update", 1., None, 0))
+                actual = tuple(eager.eager_optimizer_math(requests, "update", 1., targets, 1 << 20))
+                for got, want in zip(actual, expected):
+                    torch.testing.assert_close(got, want, rtol=0, atol=0)
         with patch.object(eager, "_write_batch", wraps=eager._write_batch) as write:
             tuple(eager.eager_optimizer_math(requests, "update", 1., targets, 1 << 20))
             write.assert_called_once()
@@ -211,13 +222,14 @@ class OptimizerMatrixBatchTests(unittest.TestCase):
         for got, wanted in zip(actual, expected):
             torch.testing.assert_close(got, wanted, rtol=1e-5, atol=1e-5)
 
-        original_adam = get_optimizer(adam).update_direction
-        with patch.object(get_optimizer(adam), "update_direction", wraps=original_adam) as call, \
-                patch.object(eager, "_write_batch", side_effect=AssertionError("opaque AdamW crossed")):
-            actual = tuple(eager.eager_optimizer_math(requests, "update", 1., targets, 1 << 20))
-            call.assert_called_once()
-        for got, wanted in zip(actual, expected):
-            torch.testing.assert_close(got, wanted, rtol=0, atol=0)
+        for owner, name in ((get_optimizer(adam), "update_direction"),
+                            (adamw, "adamw_moments"), (adamw, "adamw_direction")):
+            with self.subTest(name=name), patch.object(owner, name, wraps=getattr(owner, name)) as call, \
+                    patch.object(eager, "_write_batch", side_effect=AssertionError("opaque AdamW crossed")):
+                actual = tuple(eager.eager_optimizer_math(requests, "update", 1., targets, 1 << 20))
+                call.assert_called_once()
+            for got, wanted in zip(actual, expected):
+                torch.testing.assert_close(got, wanted, rtol=0, atol=0)
 
     def test_alias_with_intervening_adamw_prevents_early_candidate_write(self):
         torch = self.torch

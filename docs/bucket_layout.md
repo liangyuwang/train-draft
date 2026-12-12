@@ -203,9 +203,10 @@ Every bucket waits for all member parameters' final gradient contributions,
 including repeated uses. Its gradient range is SUM-reduced to the owner using
 its storage dtype. BF16 device storage therefore also selects BF16 communication;
 the local FP32 addition contract does not change the collective's precision.
-With the default CPU master/state placement, the owner stages optimizer state,
-computes complete-parameter directions on the device, and applies them to its
-CPU master. Device master/state components stay authoritative on the owner
+With CPU master/state placement, ordinary eager AdamW downloads the owner's
+reduced gradients and updates its FP32 master and moments on CPU. Muon stages
+optimizer state, computes complete-parameter directions on device, and applies
+them to its CPU master. Device master/state components stay authoritative on the owner
 device and use the component update path. All authoritative mutations and
 publication wait for old-version readers and global finite acceptance when enabled.
 

@@ -3,6 +3,7 @@ from dataclasses import replace
 import importlib.util
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from tierweave.core import TaskContext
 from tierweave.core.step_context import StepContext, bind_step_context
@@ -50,7 +51,11 @@ class RuntimeOptimizerStateTests(unittest.TestCase):
 
     def update(self, store, path, ctx):
         bucket = store.bucket_order[0]
-        if path == "cpu":
+        entry = store.entries["weight"]
+        if entry.spec.optimizer.kind == "adamw" and path in ("cpu", "bucket"):
+            packet = store.copy_cpu_adamw_gradients(bucket, ctx) if path == "bucket" else None
+            store.apply_cpu_adamw(bucket, entry.version, 1., ctx, gradients=packet)
+        elif path == "cpu":
             packet = store.prepare_cpu_update(bucket, ctx=ctx)
             if packet.host_input is not None:
                 store.load_cpu_transform(packet, ctx)
@@ -81,7 +86,7 @@ class RuntimeOptimizerStateTests(unittest.TestCase):
             else:
                 store.apply_bucket_update(packet, ctx=ctx)
 
-    def test_all_legacy_lanes_use_the_same_step_snapshot_across_updates(self):
+    def test_all_update_paths_use_the_same_step_snapshot_across_updates(self):
         import torch
 
         placements = (("cpu", "cpu", "cpu", "cpu"),
@@ -142,9 +147,32 @@ class RuntimeOptimizerStateTests(unittest.TestCase):
         algorithm.apply_master_(expected, direction, config)
         controls = {name: getattr(config, field) for field, name in base.bindings}
         with bind_step_context(StepContext(0, "train", controls)):
-            candidate = store.prepare_cpu_update("weight")
-            store.apply_cpu_update(candidate)
+            store.apply_cpu_adamw("weight", 0, 1.)
         torch.testing.assert_close(entry.master, expected)
+
+    def test_cpu_adamw_rebound_gradient_and_moment_overlap_uses_tentative_updates(self):
+        import torch
+
+        config = OptimizerConfig(kind="adamw")
+        store = ParameterStore("cpu")
+        self.addCleanup(store.close)
+        entry = store.register(ParameterSpec("weight", dtype="float32", optimizer=config,
+                                             gradient_residency="cpu"), torch.ones(3))
+        shared = torch.tensor([.2, -.3, .7, .8])
+        entry.gradient = shared[:3]
+        entry.optimizer_state["first_moment"] = shared[1:]
+        algorithm = get_optimizer(config)
+        direction, expected_state = algorithm.prepare(
+            entry.gradient.clone(), {name: value.clone() for name, value in entry.optimizer_state.items()},
+            config, 1)
+        expected = entry.master.clone()
+        algorithm.apply_master_(expected, direction, config)
+        with patch.object(torch, "_fused_adamw_", wraps=torch._fused_adamw_) as fused:
+            store.apply_cpu_adamw("weight", 0, 1.)
+            fused.assert_not_called()
+        torch.testing.assert_close(entry.master, expected)
+        for name, value in expected_state.items():
+            torch.testing.assert_close(entry.optimizer_state[name], value)
 
     def test_discarded_runtime_candidates_leave_master_state_and_step_unchanged(self):
         import torch

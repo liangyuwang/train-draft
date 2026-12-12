@@ -117,13 +117,19 @@ do not attach tensors or other objects that retain training storage.
 
 The [optimizer benchmark](../scripts/benchmark_training_optimizer.py) times
 completed single-rank training steps with fixed seeds, FP32 math,
-resident weights, device gradients, CPU master weights and optimizer state.
+resident weights, CPU master weights and optimizer state.
 The `dense` workload runs a four-layer nanoGPT with per-head attention Muon.
-The `matrices` workload updates 64 independent 32×32 Muon parameters with two
+By default the `matrices` workload updates 64 independent 32×32 Muon parameters with two
 microbatches. `--bucket-matrices` selects how many share a storage bucket.
 To compare task scheduling, use the same script, bucket size and matrix
 budget on both checkouts. To measure Muon batching, vary only the matrix
 budget on a single checkout.
+
+For offloaded AdamW, use `--workload matrices --optimizer adamw --matrix-width 128
+--bucket-matrices 8`. Compare each checkout with `--gradient-residency cpu` and
+`--gradient-residency device` independently. The diagnostic step counts native
+fused AdamW calls. Use `--save-state` to compare published weights, masters,
+gradients and moments to floating-point tolerances after the timed steps.
 
 ```sh
 python scripts/benchmark_training_optimizer.py --source-root /path/to/checkout \

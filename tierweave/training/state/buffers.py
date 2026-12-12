@@ -6,6 +6,8 @@ from typing import Any, Mapping, Sequence
 
 from ...core.parameter_layout import ParameterPack, parameter_transfer_blocks
 from .layout import BucketLayout
+from .optimizer_buckets import cpu_adamw_split
+from ..optimizers.config import OptimizerConfig
 from ..optimizers.contracts import OptimizerPlan
 
 
@@ -33,6 +35,7 @@ def buffer_slot_layouts(
     invocation_keys: Sequence[Sequence[str]] = (), *, retained_keys: Sequence[str] = (),
     gradient_residencies: Mapping[str, str] | None = None, grad_transfer_window: int = 2,
     optimizer_plans: Mapping[str, OptimizerPlan] | None = None,
+    optimizer_configs: Mapping[str, OptimizerConfig] | None = None,
     parameter_layouts: Sequence[ParameterPack] = (),
     optimizer_task_keys: Sequence[str] = (),
     optimizer_task_plan: Any = None,
@@ -117,6 +120,7 @@ def buffer_slot_layouts(
         for dtype, numel in gradient_sizes.items():
             gradient_receives[dtype] = max(gradient_receives.get(dtype, 0), numel)
     opt_in = opt_out = 0
+    owner_gradients: dict[str, int] = {}
     transform_in: dict[str, int] = {}
     transform_out: dict[str, int] = {}
     component_in: dict[str, int] = {}
@@ -140,7 +144,6 @@ def buffer_slot_layouts(
                 if plan is not None and any(
                         state.shape != plan.parameter_shape or state.dtype != "float32" for state in plan.states):
                     raise ValueError("Local optimizer transfer storage requires same-shape FP32 state")
-            names = set().union(*(parameters[key][3] for key in bucket.keys))
             if bucket.master_weight_residency == "device" or bucket.optimizer_state_residency == "device":
                 states = sum(parameters[key][0] * len(parameters[key][3]) for key in bucket.keys)
                 cpu_states = states if bucket.optimizer_state_residency == "cpu" else 0
@@ -177,8 +180,15 @@ def buffer_slot_layouts(
                 for dtype, numel in outgoing.items():
                     transform_out[dtype] = max(transform_out.get(dtype, 0), numel)
             else:
-                opt_in = max(opt_in, bucket.numel * len(names))
-                opt_out = max(opt_out, bucket.numel * (len(names) + 1))
+                fused, other = (cpu_adamw_split(bucket, optimizer_configs.get)
+                                if optimizer_configs is not None else (None, bucket))
+                if fused is not None:
+                    dtype = bucket.grad_storage_dtype
+                    owner_gradients[dtype] = max(owner_gradients.get(dtype, 0), fused.numel)
+                if other is not None:
+                    names = set().union(*(parameters[key][3] for key in other.keys))
+                    opt_in = max(opt_in, other.numel * len(names))
+                    opt_out = max(opt_out, other.numel * (len(names) + 1))
     host = {
         "weights": (weights, prefetch_depth),
         "optimizer_in": ({"float32": opt_in}, optimizer_window),
@@ -191,6 +201,8 @@ def buffer_slot_layouts(
     device = {name: value for name, value in host.items() if name != "publication_out"}
     device.pop("publication_in")
     device["publication"] = (publications_out, optimizer_window)
+    if owner_gradients:
+        host["optimizer_gradient"] = (owner_gradients, optimizer_window)
     if component_device_out:
         host["component_in"] = (component_in, optimizer_window)
         device["component_in"] = (component_in, optimizer_window)

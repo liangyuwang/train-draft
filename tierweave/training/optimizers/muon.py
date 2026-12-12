@@ -10,6 +10,18 @@ from .base import Optimizer
 from .config import OptimizerConfig
 
 
+def muon_orthogonalize(matrix: Any, ns_steps: int) -> Any:
+    """Apply Newton–Schulz iterations to normalized matrices over their last two axes."""
+    transpose = matrix.shape[-2] > matrix.shape[-1]
+    if transpose:
+        matrix = matrix.transpose(-2, -1)
+    for _ in range(ns_steps):
+        gram = matrix @ matrix.transpose(-2, -1)
+        polynomial = -4.775 * gram + 2.0315 * (gram @ gram)
+        matrix = 3.4445 * matrix + polynomial @ matrix
+    return matrix.transpose(-2, -1) if transpose else matrix
+
+
 class MuonOptimizer(Optimizer):
     runtime_fields = frozenset({"lr", "weight_decay", "momentum", "nesterov", "ns_steps", "eps"})
     kind = "muon"
@@ -66,13 +78,7 @@ class MuonOptimizer(Optimizer):
             matrix = matrix.to(getattr(torch, config.orthogonal_dtype))
             return (matrix.transpose(-2, -1) if transpose else matrix), {}
         if name == "orthogonalize":
-            transpose = value.shape[-2] > value.shape[-1]
-            matrix = value.transpose(-2, -1) if transpose else value
-            for _ in range(config.ns_steps):
-                gram = matrix @ matrix.transpose(-2, -1)
-                polynomial = -4.775 * gram + 2.0315 * (gram @ gram)
-                matrix = 3.4445 * matrix + polynomial @ matrix
-            return (matrix.transpose(-2, -1) if transpose else matrix), {}
+            return muon_orthogonalize(value, config.ns_steps), {}
         if name == "shape_scale":
             scale = math.sqrt(max(1.0, value.shape[-2] / value.shape[-1]))
             return value.float() * scale, {}

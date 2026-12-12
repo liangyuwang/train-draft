@@ -173,10 +173,14 @@ def _placement_worker(rank, rendezvous, mode):
                 engine.store.weights.require_drained()
                 assert engine.store.pool.used_bytes == 0
             expected, actual = (engine.store for engine in engines)
+            # Fused CPU AdamW rounds its elementwise arithmetic differently
+            # from the compiled phase formula. Subsequent gradients depend on
+            # those weights. check_replicas() above still compares exact bytes.
+            tolerances = dict(rtol=2e-6, atol=1e-7) if mode == "mixed_cpu" else dict(rtol=0, atol=0)
             for key, entry in actual.entries.items():
-                torch.testing.assert_close(entry.master, expected.entries[key].master, rtol=0, atol=0)
+                torch.testing.assert_close(entry.master, expected.entries[key].master, **tolerances)
                 torch.testing.assert_close(dict(entry.optimizer_state), dict(expected.entries[key].optimizer_state),
-                                           rtol=0, atol=0)
+                                           **tolerances)
             # Changing lr remains a live scalar input. Changing ns_steps changes
             # the static math once, at the coordinated preparation boundary.
             versions = 1 if step < 2 else 2

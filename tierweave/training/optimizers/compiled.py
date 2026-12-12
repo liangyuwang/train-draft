@@ -42,7 +42,7 @@ def optimizer_math_signature(specifications: Sequence[tuple[Any, OptimizerPlan, 
     """Small metadata key; excludes floating runtime values and update counts."""
     if mode not in _MODES:
         raise ValueError("Optimizer compilation mode must be update, prepare or finish")
-    result = []
+    result, kernel_bindings = [], {}
     for algorithm, plan, config in specifications:
         dynamic = algorithm.compile_dynamic_fields(config)
         if dynamic is None:
@@ -64,9 +64,13 @@ def optimizer_math_signature(specifications: Sequence[tuple[Any, OptimizerPlan, 
             raise ValueError("Optimizer has no declared CPU-offload continuation")
         if plan.algorithm != algorithm.kind or plan.recipe != algorithm.recipe:
             raise ValueError("Compiled optimizer plan belongs to another algorithm")
+        if algorithm.kind not in kernel_bindings:
+            builtin = builtin_calculation(algorithm.kind)
+            kernel_bindings[algorithm.kind] = builtin.kernel_bindings() if builtin is not None else None
         result.append((id(algorithm), algorithm.kind, algorithm.recipe, algorithm.plan_generation,
                        (_implementation(algorithm.execute_phase), _implementation(algorithm._check_payload),
-                        _implementation(algorithm._device_key)), _implementation(algorithm.scale_gradient),
+                        _implementation(algorithm._device_key), kernel_bindings[algorithm.kind]),
+                       _implementation(algorithm.scale_gradient),
                        _implementation(algorithm.compile_dynamic_fields), plan.signature,
                        type(config), dynamic, values))
     if not result:

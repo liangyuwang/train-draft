@@ -13,6 +13,7 @@ from typing import Any, Mapping, Sequence
 from ...core.cache import VersionedDict
 from ..adapters.layouts import validate_invocation_layouts
 from ..optimizers import get_optimizer
+from ..optimizers.registry import builtin_calculation
 from ..state.records import ParameterSpec
 
 
@@ -26,7 +27,8 @@ class StorageSignatures:
         self._entries: Any = None
         self._entries_revision: int | None = None
 
-    def read(self, entries: Mapping[str, Any], *, optimizer_plan: Any = None) -> tuple[Any, ...]:
+    def read(self, entries: Mapping[str, Any], *, optimizer_plan: Any = None,
+             compiled_optimizer: bool = False) -> tuple[Any, ...]:
         revision = entries.revision if isinstance(entries, VersionedDict) else None
         changed = ((entries is not self._entries or revision != self._entries_revision)
                    if revision is not None else entries.keys() != self._records.keys())
@@ -35,6 +37,7 @@ class StorageSignatures:
             self._records = {key: value for key, value in self._records.items() if key in entries}
         self._entries, self._entries_revision = entries, revision
         algorithm_guards: dict[int, tuple[Any, ...]] = {}
+        cpu_adamw = builtin_calculation("adamw")
         for key in self._keys:
             entry = entries[key]
             shape = tuple(entry.backing.shape)
@@ -42,8 +45,11 @@ class StorageSignatures:
             algorithm = previous[4] if previous is not None and entry.spec is previous[0] else get_optimizer(entry.spec.optimizer)
             guard = algorithm_guards.get(id(algorithm))
             if guard is None:
-                guard = (algorithm.recipe, algorithm.plan_generation, algorithm.supports_independent_matrix_batches,
-                         algorithm.runtime_fields,
+                # This choice changes the host/device transfer slots as well as
+                # the graph. Check once per algorithm before reusing storage.
+                fused_route = not compiled_optimizer and algorithm is cpu_adamw.algorithm and cpu_adamw.matches()
+                guard = (fused_route, algorithm.recipe, algorithm.plan_generation,
+                         algorithm.supports_independent_matrix_batches, algorithm.runtime_fields,
                          *(getattr(method, "__func__", method) for method in (
                              algorithm.plan_cache_key, algorithm.state_specs, algorithm.phases,
                              algorithm.cpu_offload_boundary, algorithm.workspace_bytes)))
@@ -73,6 +79,8 @@ class StorageSignatures:
                 getattr(spec, "grad_storage_dtype", "float32"),
                 plan.signature,
                 tuple(entry.optimizer_state),
+                guard[0] and not tasks and getattr(spec, "master_weight_residency", "cpu") == "cpu"
+                and getattr(spec, "optimizer_state_residency", "cpu") == "cpu",
             )
             changed = changed or previous is None or descriptor != previous[3]
             cacheable = algorithm.plan_cache_key(spec.optimizer) is not None

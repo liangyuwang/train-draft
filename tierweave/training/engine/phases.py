@@ -68,7 +68,8 @@ class _PhaseOperations:
         signatures = getattr(self, "_storage_admission", None)
         if signatures is None:
             signatures = self._storage_admission = StorageSignatures()
-        return signatures.read(self.store.entries, optimizer_plan=getattr(self, "optimizer_plan", None))
+        return signatures.read(self.store.entries, optimizer_plan=getattr(self, "optimizer_plan", None),
+                               compiled_optimizer=getattr(self.store, "_optimizer_compile_options", None) is not None)
 
     def _current_setup_signature(self) -> tuple[Any, ...]:
         if not isinstance(self.behavior, StepBehavior):
@@ -224,6 +225,8 @@ class _PhaseOperations:
             grad_transfer_window=selected.config.grad_transfer_window,
             optimizer_plans={key: get_optimizer(entry.spec.optimizer).plan(tuple(entry.backing.shape), entry.spec.optimizer)
                              for key, entry in self.store.entries.items() if key not in managed},
+            optimizer_configs=({key: entry.spec.optimizer for key, entry in self.store.entries.items()}
+                               if getattr(self.store, "_optimizer_compile_options", None) is None else None),
             parameter_layouts=getattr(self.store, "parameter_layouts", ()),
             optimizer_task_keys=managed,
             optimizer_task_plan=self.optimizer_plan,

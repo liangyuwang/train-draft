@@ -18,6 +18,7 @@ from ...runtime.backends.device import device_operations_for
 from ...core.graph import Lane, Task, TaskContext, TaskGraph
 from ...core.task_values import TaskValue
 from ..state.layout import BucketLayout, ParameterRegion
+from ..state.optimizer_buckets import cpu_adamw_split
 from ..state.store import ParameterStore
 from .bindings import require_step_bindings
 from .optimizer_tasks import collective_schedule, collective_token, lower_optimizer_tasks
@@ -502,6 +503,7 @@ class UpdateGraphBuilder:
             component_update = (bucket.master_weight_residency == "device"
                                 or bucket.optimizer_state_residency == "device")
             managed = bool(self.managed_keys.intersection(bucket.keys))
+            adamw = remaining = None
             if managed and not self.managed_keys.issuperset(bucket.keys):
                 raise ValueError("Distributed optimizer parameters require independent buckets")
             if not self.update_parameters:
@@ -546,41 +548,103 @@ class UpdateGraphBuilder:
                     update_deps = (applied,)
                 elif acceptance_id is not None:
                     update_deps = (*slot_deps, acceptance_id)
+            elif owner == self.store.rank:
+                adamw, remaining = cpu_adamw_split(bucket,
+                    lambda member: getattr(self.store.entries[member].spec, "optimizer", None),
+                    compiled=getattr(self.store, "_optimizer_compile_options", None) is not None)
+            elif acceptance_id is not None:
+                update_deps = (*slot_deps, acceptance_id)
+            if remaining is not None and bucket.gradient_residency == "cpu":
+                prepare_deps = (*slot_deps, reductions[key],
+                                *((acceptance_id,) if acceptance_id is not None else ()))
+
+                def prepare_cpu(ctx: TaskContext, view: BucketLayout = remaining) -> Any:
+                    coefficient = ctx.get(acceptance_id) if acceptance_id is not None else 1.0
+                    return self.store.prepare_cpu_update(view, coefficient, ctx=ctx)
+
+                prepared = add(f"optimizer/{key}/cpu_prepare", Lane.CPU, prepare_cpu, prepare_deps)
+                source = prepared
+                has_transform = any(get_optimizer(entry.spec.optimizer).plan(
+                    tuple(entry.backing.shape), entry.spec.optimizer).has_cpu_transform
+                    for entry in (self.store.entries[member] for member in remaining.keys))
+                if has_transform:
+                    loaded = add(f"optimizer/{key}/transform_load", Lane.H2D,
+                        lambda ctx, src=prepared: self.store.load_cpu_transform(ctx.get(src), ctx), (prepared,))
+                    computed = add(f"optimizer/{key}/transform_compute", Lane.AUX_COMPUTE,
+                        lambda ctx, src=loaded, view=remaining: self.store.compute_cpu_transform(
+                            ctx.get(src), ctx, bucket=view), (loaded,))
+                    copied = add(f"optimizer/{key}/transform_copy", Lane.D2H,
+                        lambda ctx, src=computed: self.store.copy_cpu_transform(ctx.get(src), ctx), (computed,))
+                    retired = add(f"optimizer/{key}/transform_retire", Lane.CPU,
+                        lambda ctx, src=copied: self.store.retire_cpu_transform(ctx.get(src)), (copied,), priority=20)
+                    cleanup.append(retired)
+                    source = copied
+                    retire_deps = (retired,)
+                else:
+                    retire_deps = ()
+                applied = add(f"optimizer/{key}/cpu_apply", Lane.CPU,
+                    lambda ctx, src=source, view=remaining: self.store.apply_cpu_update(
+                        ctx.get(src), ctx=ctx, bucket=view),
+                    (source, *retire_deps, *bucket_releases, *commit_dependencies))
+                update_deps = (applied,)
+            elif remaining is not None:
+                staged = add(f"optimizer/{key}/stage", Lane.CPU,
+                             lambda ctx, view=remaining: self.store.stage_optimizer_bucket(view), slot_deps)
+                loaded = add(f"optimizer/{key}/load", Lane.H2D,
+                             lambda ctx, source=staged: self.store.load_optimizer_bucket(ctx.get(source), ctx), (staged,))
+                input_release = add(f"optimizer/{key}/input_release", Lane.CPU,
+                                    lambda ctx, source=staged: ctx.get(source).release(),
+                                    (loaded, staged), priority=20)
+                cleanup.append(input_release)
+                gpu_deps = [loaded, reductions[key]]
+                if self.settings.max_grad_norm is not None and acceptance_id is not None:
+                    gpu_deps.append(acceptance_id)
+
+                def compute(ctx: TaskContext, view: BucketLayout = remaining, source: str = loaded) -> Any:
+                    coefficient = 1.0
+                    if self.settings.max_grad_norm is not None:
+                        coefficient = ctx.get(acceptance_id)
+                    return self.store.compute_bucket_update(view, ctx.get(source), ctx,
+                                                            coefficient=coefficient)
+
+                computed = add(f"optimizer/{key}/compute", Lane.AUX_COMPUTE, compute, gpu_deps)
+                copied = add(f"optimizer/{key}/copy", Lane.D2H,
+                             lambda ctx, source=computed: self.store.copy_bucket_update_to_cpu(ctx.get(source), ctx),
+                             (computed, input_release))
+                device_release = add(f"optimizer/{key}/device_release", Lane.CPU,
+                    lambda ctx, update=computed, state=loaded: self.store.release_bucket_update(
+                        ctx.get(update), ctx.get(state)), (computed, loaded, copied), priority=20)
+                cleanup.append(device_release)
+                apply_deps = [copied, device_release, *bucket_releases, *commit_dependencies]
+                if acceptance_id is not None:
+                    apply_deps.append(acceptance_id)
+                applied = add(f"optimizer/{key}/apply", Lane.CPU,
+                              lambda ctx, source=copied, view=remaining: self.store.apply_bucket_update(
+                                  ctx.get(source), ctx=ctx, bucket=view), apply_deps)
+                update_deps = (applied,)
+
+            if adamw is not None:
+                # In mixed buckets finish the sibling optimizer before acquiring
+                # an AdamW transfer slot or mutating authoritative CPU state.
+                accepted = (acceptance_id,) if acceptance_id is not None else ()
+                ready = (*update_deps, reductions[key], *accepted)
+                gradient_copy = None
+                if bucket.gradient_residency == "device":
+                    gradient_copy = add(f"optimizer/{key}/gradient_to_cpu", Lane.D2H,
+                        lambda ctx, view=adamw: self.store.copy_cpu_adamw_gradients(view, ctx), ready)
+                    ready = (gradient_copy, *accepted)
+
+                def apply_adamw(ctx: TaskContext, view: BucketLayout = adamw,
+                                source: str | None = gradient_copy) -> Any:
+                    coefficient = ctx.get(acceptance_id) if acceptance_id is not None else 1.0
+                    return self.store.apply_cpu_adamw(view, self._version(ctx), coefficient, ctx,
+                        gradients=ctx.get(source) if source is not None else None)
+
+                applied = add(f"optimizer/{key}/adamw_apply", Lane.CPU, apply_adamw,
+                    (*ready, *bucket_releases, *commit_dependencies))
+                update_deps = (applied,)
+
             if bucket.gradient_residency == "cpu":
-                if self.update_parameters and not managed and not component_update and owner == self.store.rank:
-                    prepare_deps = (*slot_deps, reductions[key],
-                                    *((acceptance_id,) if acceptance_id is not None else ()))
-
-                    def prepare_cpu(ctx: TaskContext, key: str = key) -> Any:
-                        coefficient = ctx.get(acceptance_id) if acceptance_id is not None else 1.0
-                        return self.store.prepare_cpu_update(key, coefficient, ctx=ctx)
-
-                    prepared = add(f"optimizer/{key}/cpu_prepare", Lane.CPU, prepare_cpu, prepare_deps)
-                    source = prepared
-                    has_transform = any(get_optimizer(entry.spec.optimizer).plan(
-                        tuple(entry.backing.shape), entry.spec.optimizer).has_cpu_transform
-                        for entry in (self.store.entries[member] for member in bucket.keys))
-                    if has_transform:
-                        loaded = add(f"optimizer/{key}/transform_load", Lane.H2D,
-                            lambda ctx, src=prepared: self.store.load_cpu_transform(ctx.get(src), ctx), (prepared,))
-                        computed = add(f"optimizer/{key}/transform_compute", Lane.AUX_COMPUTE,
-                            lambda ctx, src=loaded: self.store.compute_cpu_transform(ctx.get(src), ctx), (loaded,))
-                        copied = add(f"optimizer/{key}/transform_copy", Lane.D2H,
-                            lambda ctx, src=computed: self.store.copy_cpu_transform(ctx.get(src), ctx), (computed,))
-                        retired = add(f"optimizer/{key}/transform_retire", Lane.CPU,
-                            lambda ctx, src=copied: self.store.retire_cpu_transform(ctx.get(src)), (copied,), priority=20)
-                        cleanup.append(retired)
-                        source = copied
-                        retire_deps = (retired,)
-                    else:
-                        retire_deps = ()
-                    applied = add(f"optimizer/{key}/cpu_apply", Lane.CPU,
-                        lambda ctx, src=source: self.store.apply_cpu_update(ctx.get(src), ctx=ctx),
-                        (source, *retire_deps, *bucket_releases, *commit_dependencies))
-                    update_deps = (applied,)
-                elif self.update_parameters and not managed and not component_update and acceptance_id is not None:
-                    update_deps = (*slot_deps, acceptance_id)
-
                 def publish_cpu(ctx: TaskContext, key: str = key,
                                 route: str = bucket.cpu_route_for(self.store.rank)) -> Any:
                     tensor = self.store.bucket_backing(key)
@@ -612,42 +676,6 @@ class UpdateGraphBuilder:
                 commits.append(add(f"publish/{key}/commit", Lane.CPU,
                     lambda ctx, key=key: self.store.commit_cpu_publication(key, self._version(ctx) + 1), publication_deps))
                 continue
-            if self.update_parameters and not managed and not component_update and owner == self.store.rank:
-                staged = add(f"optimizer/{key}/stage", Lane.CPU,
-                             lambda ctx, key=key: self.store.stage_optimizer_bucket(key), slot_deps)
-                loaded = add(f"optimizer/{key}/load", Lane.H2D,
-                             lambda ctx, source=staged: self.store.load_optimizer_bucket(ctx.get(source), ctx), (staged,))
-                input_release = add(f"optimizer/{key}/input_release", Lane.CPU,
-                                    lambda ctx, source=staged: ctx.get(source).release(),
-                                    (loaded, staged), priority=20)
-                cleanup.append(input_release)
-                gpu_deps = [loaded, reductions[key]]
-                if self.settings.max_grad_norm is not None and acceptance_id is not None:
-                    gpu_deps.append(acceptance_id)
-
-                def compute(ctx: TaskContext, key: str = key, source: str = loaded) -> Any:
-                    coefficient = 1.0
-                    if self.settings.max_grad_norm is not None:
-                        coefficient = ctx.get(acceptance_id)
-                    return self.store.compute_bucket_update(key, ctx.get(source), ctx,
-                                                            coefficient=coefficient)
-
-                computed = add(f"optimizer/{key}/compute", Lane.AUX_COMPUTE, compute, gpu_deps)
-                copied = add(f"optimizer/{key}/copy", Lane.D2H,
-                             lambda ctx, source=computed: self.store.copy_bucket_update_to_cpu(ctx.get(source), ctx),
-                             (computed, input_release))
-                device_release = add(f"optimizer/{key}/device_release", Lane.CPU,
-                    lambda ctx, update=computed, state=loaded: self.store.release_bucket_update(
-                        ctx.get(update), ctx.get(state)), (computed, loaded, copied), priority=20)
-                cleanup.append(device_release)
-                apply_deps = [copied, device_release, *bucket_releases, *commit_dependencies]
-                if acceptance_id is not None:
-                    apply_deps.append(acceptance_id)
-                applied = add(f"optimizer/{key}/apply", Lane.CPU,
-                              lambda ctx, source=copied: self.store.apply_bucket_update(ctx.get(source), ctx=ctx), apply_deps)
-                update_deps = (applied,)
-            elif self.update_parameters and not managed and not component_update and acceptance_id is not None:
-                update_deps = (*slot_deps, acceptance_id)
 
             publication_deps = (*update_deps, *bucket_releases, *commit_dependencies)
             if key in self.local_publications and bucket.residency == Residency.STREAMED.value:

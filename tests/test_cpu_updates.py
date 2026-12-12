@@ -52,7 +52,7 @@ class CpuUpdateGraphTests(unittest.TestCase):
     def test_cpu_adamw_and_its_statistics_need_no_gpu_optimizer_or_empty_dma(self):
         graph, _ = update_graph()
         self.assertEqual(graph.tasks["step0/reduce/cpu"].lane, Lane.CPU_COMM)
-        self.assertEqual(graph.tasks["step0/optimizer/cpu/cpu_prepare"].lane, Lane.CPU)
+        self.assertEqual(graph.tasks["step0/optimizer/cpu/adamw_apply"].lane, Lane.CPU)
         self.assertNotIn("step0/device_statistics_host", graph.tasks)
         self.assertFalse(any("/transform_" in task for task in graph.tasks))
         self.assertFalse(any(task.lane in {Lane.H2D, Lane.D2H, Lane.AUX_COMPUTE}
@@ -83,8 +83,8 @@ class CpuUpdateGraphTests(unittest.TestCase):
         self.assertEqual(graph.tasks["step0/device_statistics_host"].dependencies, ("step0/gradient_statistics",))
         self.assertEqual(graph.tasks["step0/merge_gradient_statistics"].dependencies,
                          ("step0/cpu_gradient_statistics", "step0/device_statistics_host"))
-        self.assertIn("step0/accept_gradients", graph.tasks["step0/optimizer/gpu/compute"].dependencies)
-        self.assertIn("step0/accept_gradients", graph.tasks["step0/optimizer/cpu/cpu_prepare"].dependencies)
+        self.assertIn("step0/accept_gradients", graph.tasks["step0/optimizer/gpu/gradient_to_cpu"].dependencies)
+        self.assertIn("step0/accept_gradients", graph.tasks["step0/optimizer/cpu/adamw_apply"].dependencies)
 
     def test_rank_without_local_cpu_gradients_still_uses_global_cpu_statistics_domain(self):
         from test_updates import graph_fixture, settings
@@ -143,6 +143,30 @@ class CpuUpdateGraphTests(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch is not installed; dependencies are never downloaded")
 class CpuOptimizerNumericalTests(unittest.TestCase):
+    def test_cpu_adamw_fallback_preserves_noncontiguous_masters_and_large_steps(self):
+        import torch
+        from tierweave.training.optimizers import get_optimizer
+        from tierweave.training.optimizers.adamw import apply_cpu_adamw_
+
+        config = OptimizerConfig(kind="adamw", lr=.03, weight_decay=.1)
+        algorithm = get_optimizer(config)
+        for transpose, step in ((True, 2), (False, 2**24 + 1)):
+            with self.subTest(transpose=transpose, step=step):
+                storage = torch.arange(12, dtype=torch.float32).view(3, 4)
+                master = storage.T if transpose else storage
+                gradient = (master.sin() + .03).bfloat16()
+                state = algorithm.initial_state(master, config)
+                state["first_moment"].fill_(.1)
+                state["second_moment"].fill_(.4)
+                expected = master.clone()
+                direction, expected_state = algorithm.update_direction(gradient.float() * .25, state, config, step)
+                algorithm.apply_master_(expected, direction, config)
+                with patch.object(torch, "_fused_adamw_", side_effect=AssertionError("unsafe geometry or step")):
+                    apply_cpu_adamw_([(master, gradient, state, config)], step, .25,
+                                     algorithm=algorithm, builtin=True, prepare=transpose)
+                torch.testing.assert_close(master, expected)
+                torch.testing.assert_close(state, expected_state)
+
     def test_split_muon_preserves_complete_shapes_nesterov_and_configured_precision(self):
         import torch
         from tierweave.training.optimizers import get_optimizer
@@ -206,10 +230,8 @@ class CpuOptimizerNumericalTests(unittest.TestCase):
                                       betas=(config.beta1, config.beta2), eps=config.eps)
         reference.grad = expected_gradient
         optimizer.step()
-        update = store.prepare_cpu_update("weight")
-        self.assertIsNone(update.host_input)
         torch.testing.assert_close(store.entries["weight"].master, initial)
-        store.apply_cpu_update(update)
+        store.apply_cpu_adamw("weight", 0, 1., ctx)
         store.prepare_cpu_publication("weight", 1)
         store.commit_cpu_publication("weight", 1)
         torch.testing.assert_close(store.entries["weight"].master, reference)

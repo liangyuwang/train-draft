@@ -14,19 +14,116 @@ from typing import Any, Mapping
 from ...core import TaskContext
 from ...runtime.memory import HostBatch
 from ..optimizers import get_optimizer
+from ..optimizers.adamw import apply_cpu_adamw_
 from ..optimizers.base import Optimizer
 from ..optimizers.eager import eager_optimizer_math
 from ..optimizers.matrix_batch import matrix_batch_chunks
+from ..optimizers.registry import builtin_calculation
 from ..optimizers.runtime import resolve_optimizer_config
 
 from .records import (
-    OptimizerStaging, DeviceOptimizerState, DeviceUpdate, HostUpdate,
+    OptimizerStaging, DeviceOptimizerState, DeviceUpdate, HostUpdate, GradientTransfer,
     CpuOptimizerUpdate, ComponentOptimizerUpdate,
 )
+from .layout import BucketLayout
 
 
 class _OptimizerUpdates:
     """Private implementation fragment sharing the authoritative store state."""
+
+    def _update_bucket(self, bucket: str | BucketLayout) -> BucketLayout:
+        return self.buckets[bucket] if isinstance(bucket, str) else bucket
+
+    def copy_cpu_adamw_gradients(self, bucket_id: str | BucketLayout, ctx: TaskContext) -> GradientTransfer:
+        """D2H lane after reduction. Only this owner's selected regions cross the link."""
+        bucket = self._update_bucket(bucket_id)
+        if bucket.gradient_residency != "device":
+            raise ValueError("Gradient download requires a device-gradient bucket")
+        # The reduction and retirement edges protect this persistent gradient.
+        # Other buckets may concurrently run a fused CPU commit under the store lock.
+        versions = set()
+        for key in bucket.keys:
+            entry = self.entries[key]
+            self._require_owner(entry)
+            self._require_cpu_components(entry)
+            versions.add(entry.version)
+        if len(versions) != 1:
+            raise RuntimeError("CPU AdamW download has inconsistent versions")
+        source = self.bucket_gradient(bucket.id)
+        group = "optimizer_gradient" if self.weights.slots_configured else None
+        host = self.pool.allocate({"gradient": source[:bucket.numel]}, group=group)
+        packet = GradientTransfer(versions.pop(), bucket.keys, host)
+        try:
+            target = host.tensors["gradient"]
+            whole = self.buckets[bucket.id]
+            if bucket.keys == whole.keys:
+                target.copy_(source, non_blocking=True)
+            else:
+                regions = {region.key: region for region in whole.regions}
+                for region in bucket.regions:
+                    target.narrow(0, region.offset_elements, region.numel).copy_(
+                        source.narrow(0, regions[region.key].offset_elements, region.numel), non_blocking=True)
+            ctx.retain(source, packet)
+        except BaseException:
+            complete = self.device_operations.complete_external_event
+            if complete is not None:
+                complete(resources=(source, packet))
+            host.release()
+            raise
+        return packet
+
+    def apply_cpu_adamw(
+        self, bucket_id: str | BucketLayout, version: int, coefficient: float, ctx: TaskContext | None = None,
+        *, gradients: GradientTransfer | None = None,
+    ) -> int:
+        """CPU lane after acceptance, readers and any gradient DMA have completed."""
+        import torch
+
+        bucket = self._update_bucket(bucket_id)
+        if gradients is not None and (gradients.version != version or gradients.keys != bucket.keys
+                                      or gradients.host.released):
+            raise RuntimeError("CPU AdamW received a stale or mismatched gradient packet")
+        with self.lock, torch.no_grad():
+            try:
+                if (gradients is None) != (bucket.gradient_residency == "cpu"):
+                    raise ValueError("CPU AdamW gradient packet does not match the declared placement")
+                if (isinstance(coefficient, bool) or not isinstance(coefficient, (float, int))
+                        or not math.isfinite(coefficient) or coefficient < 0):
+                    raise ValueError("Gradient coefficient must be finite and nonnegative")
+                requests, steps = [], set()
+                for region in bucket.regions:
+                    entry = self.entries[region.key]
+                    self._require_owner(entry)
+                    self._require_cpu_components(entry)
+                    if (entry.active_leases or version != entry.version or entry.master_version != version
+                            or entry.weight.pending_version is not None
+                            or (gradients is not None and (entry.weight.backing_version != version
+                                or (bucket.residency == "resident" and entry.gpu_version != version)))):
+                        raise RuntimeError("CPU AdamW commit conflicts with readers or version ordering")
+                    if entry.master.shape != region.shape or entry.backing.shape != region.shape:
+                        raise ValueError("CPU AdamW master and backing must match the planned region")
+                    gradient = (entry.gradient if gradients is None else gradients.host.tensors["gradient"].narrow(
+                        0, region.offset_elements, region.numel).view(region.shape))
+                    requests.append((entry.master, gradient, entry.optimizer_state,
+                                     resolve_optimizer_config(entry.spec.optimizer, ctx)))
+                    steps.add(entry.optimizer_step + 1)
+                if len(steps) != 1:
+                    raise RuntimeError("CPU AdamW bucket has inconsistent optimizer steps")
+                step = steps.pop()
+                registered = builtin_calculation("adamw")
+                apply_cpu_adamw_(requests, step, coefficient, algorithm=registered.algorithm,
+                                 builtin=registered.matches(), prepare=gradients is None)
+                for key in bucket.keys:
+                    entry = self.entries[key]
+                    entry.optimizer_step = step
+                    entry.master_version = version + 1
+                    # CPU-gradient publication owns its shared backing reader fence.
+                    if gradients is not None:
+                        self.weights.prepare_publication(key, entry.master, version + 1)
+                return version + 1
+            finally:
+                if gradients is not None:
+                    gradients.host.release()
 
     def _optimizer_math(self, boundary: Any, requests: tuple[Any, ...], *,
                         mode: str = "update", coefficient: Any = 1.0,
@@ -187,12 +284,13 @@ class _OptimizerUpdates:
                 if pool is not None else build())
 
     def prepare_cpu_update(
-        self, bucket_id: str, coefficient: float = 1.0, *, ctx: TaskContext | None = None,
+        self, bucket_id: str | BucketLayout, coefficient: float = 1.0, *, ctx: TaskContext | None = None,
     ) -> CpuOptimizerUpdate:
         """Prepare a bounded owner update without mutating authoritative state."""
         import torch
 
-        bucket = self.buckets[bucket_id]
+        bucket = self._update_bucket(bucket_id)
+        bucket_id = bucket.id
         if bucket.gradient_residency != "cpu":
             raise ValueError("CPU update requires CPU gradient placement")
         directions, states, inputs = {}, {}, {}
@@ -237,11 +335,12 @@ class _OptimizerUpdates:
         ctx.retain(update)
         return update
 
-    def compute_cpu_transform(self, update: CpuOptimizerUpdate, ctx: TaskContext) -> CpuOptimizerUpdate:
+    def compute_cpu_transform(self, update: CpuOptimizerUpdate, ctx: TaskContext, *,
+                              bucket: BucketLayout | None = None) -> CpuOptimizerUpdate:
         if update.consumed:
             raise RuntimeError("CPU optimizer candidate was already consumed")
         if update.device_input is not None:
-            recipe = self._optimizer_bucket_recipe(self.buckets[update.key])
+            recipe = self._optimizer_bucket_recipe(bucket or self.buckets[update.key])
             keys = tuple(update.device_input.tensors)
             templates = recipe.transform_templates.get(keys)
             if templates is None:
@@ -272,13 +371,14 @@ class _OptimizerUpdates:
                 batch.release()
                 setattr(update, name, None)
 
-    def apply_cpu_update(self, update: CpuOptimizerUpdate, *, ctx: TaskContext | None = None) -> int:
+    def apply_cpu_update(self, update: CpuOptimizerUpdate, *, ctx: TaskContext | None = None,
+                         bucket: BucketLayout | None = None) -> int:
         import torch
 
         with self.lock, torch.no_grad():
             if update.consumed:
                 raise RuntimeError("CPU optimizer update was already consumed")
-            bucket = self.buckets[update.key]
+            bucket = bucket or self.buckets[update.key]
             for key in bucket.keys:
                 entry = self.entries[key]
                 self._require_owner(entry)
@@ -559,12 +659,13 @@ class _OptimizerUpdates:
             update.host.release()
             return entry.master_version if commit else entry.version
 
-    def stage_optimizer_bucket(self, bucket_id: str) -> OptimizerStaging:
+    def stage_optimizer_bucket(self, bucket_id: str | BucketLayout) -> OptimizerStaging:
         """Stage owner state into a reusable flat packet, preserving unit shapes."""
         import torch
 
         with self.lock:
-            bucket = self.buckets[bucket_id]
+            bucket = self._update_bucket(bucket_id)
+            bucket_id = bucket.id
             entries = [self.entries[key] for key in bucket.keys]
             for entry in entries:
                 self._require_owner(entry)
@@ -608,11 +709,12 @@ class _OptimizerUpdates:
         return result
 
     def compute_bucket_update(
-        self, bucket_id: str, loaded: DeviceOptimizerState, ctx: TaskContext, *, coefficient: Any = 1.0,
+        self, bucket_id: str | BucketLayout, loaded: DeviceOptimizerState, ctx: TaskContext, *, coefficient: Any = 1.0,
     ) -> DeviceUpdate:
         import torch
 
-        bucket = self.buckets[bucket_id]
+        bucket = self._update_bucket(bucket_id)
+        bucket_id = bucket.id
         if loaded.key != bucket_id:
             raise RuntimeError("Optimizer state belongs to another bucket")
         recipe = self._optimizer_bucket_recipe(bucket)
@@ -670,13 +772,14 @@ class _OptimizerUpdates:
 
     def apply_bucket_update(
         self, update: HostUpdate, *, commit: bool = True, ctx: TaskContext | None = None,
+        bucket: BucketLayout | None = None,
     ) -> int:
         import torch
 
         with self.lock, torch.no_grad():
             if update.consumed or update.host.released:
                 raise RuntimeError("Bucket update has already been consumed")
-            bucket = self.buckets[update.key]
+            bucket = bucket or self.buckets[update.key]
             for key in bucket.keys:
                 entry = self.entries[key]
                 self._require_owner(entry)

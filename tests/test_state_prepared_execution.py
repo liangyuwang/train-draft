@@ -38,7 +38,7 @@ class StatePreparedExecutionTests(unittest.TestCase):
         self.torch = torch
         self.pack = ParameterPack.from_shapes("ab", (("a", (2, 2)), ("b", (2, 2))), (2, 2, 2))
 
-    def make_store(self, *, cpu=False):
+    def make_store(self, *, cpu=False, optimizer_compile_options=None):
         from tierweave.core import GroupSpec
         from tierweave.training import OptimizerConfig, ParameterLayoutSpec, ParameterSpec, ParameterStore
         from tierweave.training.planning import plan_bucket_layout
@@ -54,7 +54,8 @@ class StatePreparedExecutionTests(unittest.TestCase):
         specs = {key: ParameterSpec(key, dtype="float32", residency=Residency.RESIDENT,
                                     gradient_residency=where, optimizer=OptimizerConfig(kind="adamw")) for key in self.pack.keys}
         store = ParameterStore.from_plan(plan, specs, {key: self.torch.ones(2, 2) for key in specs},
-                                        device="cpu", max_pinned_bytes=8192)
+                                        device="cpu", max_pinned_bytes=8192,
+                                        optimizer_compile_options=optimizer_compile_options)
         self.addCleanup(store.close)
         return store
 
@@ -201,7 +202,7 @@ class StatePreparedExecutionTests(unittest.TestCase):
 
     def test_optimizer_packet_schema_and_views_are_reused_and_values_refresh(self):
         from test_parameter_layout_runtime import operation_counts
-        store = self.make_store()
+        store = self.make_store(optimizer_compile_options={"backend": "eager"})
         store.configure_slots(1, 1, invocation_keys=(self.pack.keys,))
         bucket = store.buckets[store.bucket_order[0]]
         first = store.stage_optimizer_bucket(bucket.id)

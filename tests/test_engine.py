@@ -145,9 +145,10 @@ class EngineNumericsTests(unittest.TestCase):
                 if expected is None or not isinstance(error, expected):
                     raise
 
-    def make_engine(self, module, *, streamed=True, repeats=1, clip=None, capacity=1 << 16, gradients=None):
+    def make_engine(self, module, *, streamed=True, repeats=1, clip=None, capacity=1 << 16,
+                    gradients=None, device="cpu"):
         config = self.OptimizerConfig(kind="adamw", lr=0.01, weight_decay=0.02)
-        store = self.ParameterStore("cpu", max_pinned_bytes=capacity)
+        store = self.ParameterStore(device, max_pinned_bytes=capacity)
         names = {}
         for name, parameter in module.named_parameters():
             policy = self.Residency.STREAMED if streamed else self.Residency.RESIDENT
@@ -160,7 +161,7 @@ class EngineNumericsTests(unittest.TestCase):
                            parameter.detach().clone())
             names[name] = name
         block = self.FunctionalBlock(module, names)
-        backend = self.TorchBackend("cpu", cpu_workers=2)
+        backend = self.TorchBackend(device, cpu_workers=2)
         self.backends.append(backend)
         calls = [Invocation(f"call{index}", block, forward_seconds=0.01, backward_seconds=0.02)
                  for index in range(repeats)]
@@ -170,6 +171,16 @@ class EngineNumericsTests(unittest.TestCase):
     @staticmethod
     def loss(output, target):
         return (output - target).square().sum()
+
+    def test_changing_adamw_implementation_invalidates_prepared_transfer_slots(self):
+        from tierweave.training.optimizers import get_optimizer
+
+        engine, config = self.make_engine(self.torch.nn.Linear(3, 3))
+        algorithm = get_optimizer(config)
+        with patch.object(algorithm, "apply_master_", wraps=algorithm.apply_master_):
+            with self.assertRaisesRegex(ValueError, "rebuild storage and engine"):
+                engine.slot_layouts()
+        self.assertIn("optimizer_gradient", engine.slot_layouts()[0])
 
     def test_two_steps_resident_streamed_and_mixed_match(self):
         import copy
@@ -271,6 +282,44 @@ class EngineNumericsTests(unittest.TestCase):
             torch.testing.assert_close(entry.optimizer_state["first_moment"], optimizer.state[parameter]["exp_avg"])
             torch.testing.assert_close(entry.optimizer_state["second_moment"], optimizer.state[parameter]["exp_avg_sq"])
 
+    def test_cuda_reduced_bf16_gradient_reaches_fused_cpu_update_in_pinned_storage(self):
+        torch = self.torch
+        if not torch.cuda.is_available():
+            self.skipTest("requires CUDA for native asynchronous gradient D2H")
+        model = torch.nn.Linear(2, 2, bias=False)
+        engine, config = self.make_engine(model, device="cuda", clip=.25,
+                                          gradients={"weight": ("device", "bfloat16")})
+        self.addCleanup(engine.store.close)
+        weight = torch.nn.Parameter(model.weight.detach().clone())
+        reference = torch.optim.AdamW([weight], lr=config.lr, weight_decay=config.weight_decay,
+                                      betas=(config.beta1, config.beta2), eps=config.eps)
+        batch = self.Microbatch(torch.eye(2), torch.tensor([[0., 1.], [-1., .5]]))
+        transfers = []
+        copy_gradients = engine.store.copy_cpu_adamw_gradients
+
+        def record_copy(*args, **kwargs):
+            transfer = copy_gradients(*args, **kwargs)
+            self.assertTrue(all(tensor.is_pinned() for tensor in transfer.host.tensors.values()))
+            transfers.append(transfer)
+            return transfer
+
+        with patch.object(engine.store, "copy_cpu_adamw_gradients", side_effect=record_copy):
+            for step in range(2):
+                reference.zero_grad(set_to_none=True)
+                self.loss(batch.input @ weight.T, batch.target).backward()
+                gradient = weight.grad.bfloat16()
+                weight.grad = gradient.float()
+                torch.nn.utils.clip_grad_norm_([weight], .25)
+                reference.step()
+                engine.train_step([batch], self.loss)
+                entry = engine.store.entries["weight"]
+                torch.testing.assert_close(entry.gradient.cpu(), gradient, rtol=0, atol=0)
+                torch.testing.assert_close(entry.master, weight)
+                torch.testing.assert_close(entry.optimizer_state["first_moment"], reference.state[weight]["exp_avg"])
+                self.assertEqual(len(transfers), step + 1)
+                self.assertTrue(transfers[-1].host.released)
+                self.assertEqual(engine.store.pool.active_leases, 0)
+
     def test_cost_annotations_and_staging_validation(self):
         torch = self.torch
         engine, _ = self.make_engine(torch.nn.Linear(2, 2, bias=False))
@@ -285,10 +334,16 @@ class EngineNumericsTests(unittest.TestCase):
         engine, _ = self.make_engine(torch.nn.Linear(2, 2, bias=False))
         original = engine.store.entries["weight"].master.clone()
         batch = self.Microbatch(torch.full((1, 2), float("nan")), torch.zeros(1, 2))
-        with self.assertRaises(FloatingPointError):
-            engine.train_step([batch], self.loss)
+        with patch.object(torch, "_fused_adamw_", wraps=torch._fused_adamw_) as fused:
+            with self.assertRaises(FloatingPointError):
+                engine.train_step([batch], self.loss)
+            fused.assert_not_called()
         self.expected_backend_failures[engine.executor.backend] = FloatingPointError
         torch.testing.assert_close(engine.store.entries["weight"].master, original)
+        entry = engine.store.entries["weight"]
+        self.assertEqual((entry.optimizer_step, entry.master_version), (0, 0))
+        self.assertTrue(all(torch.count_nonzero(state) == 0 for state in entry.optimizer_state.values()))
+        self.assertEqual(engine.store.pool.active_leases, 0)
         self.assertEqual(engine.version, 0)
         with self.assertRaises(RuntimeError):
             engine.train_step([batch], self.loss)

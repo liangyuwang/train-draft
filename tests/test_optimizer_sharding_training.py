@@ -56,6 +56,8 @@ def _worker(rank, rendezvous):
         ("device", "cpu", "streamed", "adamw", ((0,), (1, 2, 3))),
         ("device", "device", "resident", "adamw", ((0,), (1,), (2,), (3,))),
         ("device", "cpu", "resident", "muon", ((0, 1, 2, 3),)),
+        ("device", "cpu", "streamed", "adamw", ((0,), (1,), (2,), (3,))),
+        ("device", "cpu", "streamed", "adamw", ((0, 1, 2, 3),)),
     )
     try:
         for case, (gradient_where, state_where, residency, algorithm, partitions) in enumerate(cases):
@@ -113,6 +115,15 @@ def _worker(rank, rendezvous):
                             assert "Initialized optimizer state replicas disagree" in str(error), str(error)
                         else:
                             raise AssertionError("Divergent optimizer initialization was accepted")
+                if algorithm == "adamw" and state_where == "cpu" and all(len(group) == 1 for group in partitions):
+                    with patch("tierweave.training.optimizers.adamw.has_fused_cpu_adamw", return_value=rank != 3):
+                        try:
+                            ParameterStore.from_plan(layout, specs, initial, device="cpu", rank=rank,
+                                                     communicator=communicator)
+                        except ValueError as error:
+                            assert "Replicated optimizer computation choices disagree" in str(error), str(error)
+                        else:
+                            raise AssertionError("DDP owners with different CPU AdamW kernels were accepted")
                 store = ParameterStore.from_plan(layout, specs, initial, device="cpu", rank=rank,
                     communicator=communicator, optimizer_matrix_batch_bytes=4096 if batched_muon else 0)
                 print(f"rank={rank} case={case} allocated", flush=True)
@@ -146,13 +157,22 @@ def _worker(rank, rendezvous):
                         value, target = batch(rank, step)
                         print(f"rank={rank} case={case} step={step} training", flush=True)
                         with ExitStack() as observed:
+                            copied = observed.enter_context(patch.object(store, "copy_cpu_adamw_gradients",
+                                wraps=store.copy_cpu_adamw_gradients))
+                            fused = observed.enter_context(patch.object(torch, "_fused_adamw_",
+                                wraps=torch._fused_adamw_))
                             if batched_muon:
                                 math = observed.enter_context(patch.object(
                                     eager_math, "_write_batch", wraps=eager_math._write_batch))
                             result = engine.train_step([Microbatch(value, target)], loss, loss_scale=0.25,
                                                        control_group=dist.group.WORLD)
+                            owned = [b for b in layout.buckets if rank in b.owner_ranks]
+                            fused_buckets = owned if algorithm == "adamw" and state_where == "cpu" else []
+                            assert fused.call_count == len(fused_buckets), (rank, case, fused.call_count)
+                            expected_copies = [b.id for b in fused_buckets if gradient_where == "device"]
+                            copies = [getattr(call.args[0], "id", call.args[0]) for call in copied.call_args_list]
+                            assert sorted(copies) == sorted(expected_copies), (rank, case, copies)
                             if batched_muon:
-                                owned = [b for b in layout.buckets if rank in b.owner_ranks]
                                 batches = [len(args[0]) for args, _ in math.call_args_list]
                                 assert batches == [2] * len(owned), (rank, batches)
                         assert engine.coalescing_policy["selected"] == "off"
