@@ -60,9 +60,14 @@ def _worker(rank, rendezvous):
         ("device", "cpu", "streamed", "adamw", ((0, 1, 2, 3),)),
         ("cpu", "cpu", "streamed", "mixed", ((0,), (1,), (2,), (3,))),
         ("cpu", "cpu", "streamed", "mixed", ((0, 1, 2, 3),)),
+        ("device", "cpu", "resident", "mixed", ((0,), (1,), (2,), (3,)), "cpu"),
+        ("device", "cpu", "streamed", "mixed", ((0, 1, 2, 3),), "cpu"),
+        ("device", "cpu", "streamed", "mixed", ((0, 2), (1, 3)), "cpu"),
+        ("device", "cpu", "resident", "mixed", ((0, 2), (1, 3)), "both_routes"),
     )
     try:
-        for case, (gradient_where, state_where, residency, algorithm, partitions) in enumerate(cases):
+        for case, (gradient_where, state_where, residency, algorithm, partitions, *route) in enumerate(cases):
+            reduction = route[0] if route else None
             print(f"rank={rank} case={case} setup", flush=True)
             batched_muon = len(partitions) == 1 and algorithm == "muon"
             square = batched_muon or algorithm == "mixed"
@@ -71,11 +76,13 @@ def _worker(rank, rendezvous):
             kinds = ("adamw", "muon") if algorithm == "mixed" else (algorithm,)
             configs = {key: OptimizerConfig(kind=kinds[i % len(kinds)], lr=0.012, weight_decay=0.03,
                                             orthogonal_dtype="float32") for i, key in enumerate(initial)}
+            routes = {key: ("cpu" if i < 2 else "device") if reduction == "both_routes" else reduction
+                      for i, key in enumerate(initial)}
             declarations = tuple(ParameterLayoutSpec(
                 key, tuple(value.shape), 0, replica.name, dtype="float32", residency=residency,
                 state_names=get_optimizer(configs[key]).plan(value.shape, configs[key]).state_names,
                 gradient_residency=gradient_where, master_weight_residency=state_where,
-                optimizer_state_residency=state_where,
+                optimizer_state_residency=state_where, gradient_reduction_device=routes[key],
             ) for key, value in initial.items())
             subgroups = tuple(GroupSpec(f"optimizer/shard{index}", "optimizer_shard", ranks)
                              for index, ranks in enumerate(partitions))
@@ -90,7 +97,7 @@ def _worker(rank, rendezvous):
             specs = {key: ParameterSpec(
                 key, dtype="float32", residency=Residency(residency), optimizer=configs[key],
                 gradient_residency=gradient_where, master_weight_residency=state_where,
-                optimizer_state_residency=state_where,
+                optimizer_state_residency=state_where, gradient_reduction_device=routes[key],
             ) for key in initial}
             store = None
             try:
@@ -147,14 +154,15 @@ def _worker(rank, rendezvous):
                     engine = TrainingEngine(
                         store, gpt_invocations(module, activation_policy="retain" if case % 2 else "recompute"),
                         Executor(backend), communicator=communicator,
-                        config=EngineConfig(max_grad_norm=0.15,
-                                            coalescing_mode=("off", "safe", "ready")[case % 3]),
+                        config=EngineConfig(max_grad_norm=0.15, coalescing_mode=("off", "safe", "ready")[case % 3],
+                                            **({"grad_transfer_window": 1} if reduction else {})),
                     )
                     for step in range(2):
                         reference.zero_grad(set_to_none=True)
                         expected_loss = sum(loss(reference(batch(member, step)[0]), batch(member, step)[1])
                                             for member in range(4)) / 4
                         expected_loss.backward()
+                        expected_grads = {key: p.grad.clone() for key, p in reference.named_parameters()} if reduction else {}
                         torch.nn.utils.clip_grad_norm_(reference.parameters(), 0.15)
                         for key, value in reference.named_parameters():
                             config = configs[key]
@@ -164,6 +172,8 @@ def _worker(rank, rendezvous):
                         value, target = batch(rank, step)
                         print(f"rank={rank} case={case} step={step} training", flush=True)
                         with ExitStack() as observed:
+                            staged = observed.enter_context(patch.object(store, "stage_gradient_reduction",
+                                wraps=store.stage_gradient_reduction))
                             copied = observed.enter_context(patch.object(store, "copy_cpu_adamw_gradients",
                                 wraps=store.copy_cpu_adamw_gradients))
                             fused = observed.enter_context(patch.object(torch, "_fused_adamw_",
@@ -171,9 +181,13 @@ def _worker(rank, rendezvous):
                             if batched_muon:
                                 math = observed.enter_context(patch.object(
                                     eager_math, "_write_batch", wraps=eager_math._write_batch))
-                            result = engine.train_step([Microbatch(value, target)], loss, loss_scale=0.25,
+                            # Two microbatches contribute to each local device gradient before D2H.
+                            microbatches = [Microbatch(value, target)] * (2 if reduction else 1)
+                            result = engine.train_step(microbatches, loss, loss_scale=0.25 / len(microbatches),
                                                        control_group=dist.group.WORLD)
                             owned = [b for b in layout.buckets if rank in b.owner_ranks]
+                            staged_ids = sorted(call.args[0] for call in staged.call_args_list)
+                            assert staged_ids == sorted(b.id for b in layout.buckets if b.host_gradient_reduction)
                             fused_buckets = [b for b in owned if state_where == "cpu"
                                              and any(configs[key].kind == "adamw" for key in b.keys)]
                             fused_sizes = [len(call.args[0]) for call in fused.call_args_list]
@@ -181,7 +195,7 @@ def _worker(rank, rendezvous):
                             assert sum(fused_sizes) == len(adamw_keys), (rank, case, fused_sizes)
                             if algorithm == "mixed" and len(partitions) == 4:
                                 assert fused_sizes == [2], (rank, fused_sizes)
-                            expected_copies = [b.id for b in fused_buckets if gradient_where == "device"]
+                            expected_copies = [b.id for b in fused_buckets if b.effective_gradient_reduction_device == "device"]
                             copies = [getattr(call.args[0], "id", call.args[0]) for call in copied.call_args_list]
                             assert sorted(copies) == sorted(expected_copies), (rank, case, copies)
                             if batched_muon:
@@ -204,6 +218,8 @@ def _worker(rank, rendezvous):
                             else:
                                 torch.testing.assert_close(entry.backing, expected, rtol=3e-5, atol=3e-6)
                             if entry.master is not None:
+                                if reduction:
+                                    torch.testing.assert_close(store.optimizer_gradient(key), expected_grads[key])
                                 torch.testing.assert_close(entry.master, expected, rtol=3e-5, atol=3e-6)
                                 for name, expected_state in states[key].items():
                                     torch.testing.assert_close(entry.optimizer_state[name], expected_state,

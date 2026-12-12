@@ -43,7 +43,8 @@ class StorageSignatures:
             previous = self._records.get(key)
             algorithm = previous[4] if previous is not None and entry.spec is previous[0] else get_optimizer(entry.spec.optimizer)
             spec = entry.spec
-            cpu_route = (not compiled_optimizer and (spec.optimizer.kind == "adamw" or spec.gradient_residency == "cpu")
+            cpu_route = (not compiled_optimizer and (spec.optimizer.kind == "adamw" or spec.gradient_residency == "cpu"
+                                                     or getattr(spec, "host_gradient_reduction", False))
                          and getattr(spec, "master_weight_residency", "cpu") == "cpu"
                          and getattr(spec, "optimizer_state_residency", "cpu") == "cpu"
                          and (optimizer_plan is None or key not in optimizer_plan.tasks_by_key))
@@ -77,7 +78,7 @@ class StorageSignatures:
             names = frozenset(entry.optimizer_state)
             descriptor = (
                 key, shape, spec.dtype, spec.owner_rank, spec.residency.value,
-                spec.gradient_residency, spec.optimizer.kind,
+                spec.gradient_residency, getattr(spec, "host_gradient_reduction", False), spec.optimizer.kind,
                 getattr(spec.optimizer, "bindings", ()),
                 getattr(spec, "master_weight_residency", "cpu"),
                 getattr(spec, "optimizer_state_residency", "cpu"),

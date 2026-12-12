@@ -175,6 +175,7 @@ def run(args, model_options, config):
                     "optimizer_compile_backend": config.optimizer_compile_backend,
                     "bucket_target_bytes": config.bucket_target_bytes,
                     "optimizer_group_bytes": config.optimizer_group_bytes,
+                    "gradient_reduction_device": config.gradient_reduction_device,
                     "optimizer_matrix_batch_bytes": config.optimizer_matrix_batch_bytes,
                     "checkpoint_mode": config.checkpoint_mode}), flush=True)
             for step in range(start, config.steps):

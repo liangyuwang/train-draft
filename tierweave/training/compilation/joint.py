@@ -233,7 +233,7 @@ def plan_joint_communication(
             or len({bucket.id for bucket in buckets}) != len(buckets)
             or tuple(key for bucket in buckets for key in bucket.keys) != parameter_order):
         raise ValueError("Buckets must cover the global parameter order exactly once")
-    host_statistics = host_statistics or any(bucket.gradient_residency == "cpu" for bucket in buckets)
+    host_statistics = host_statistics or any(bucket.effective_gradient_reduction_device == "cpu" for bucket in buckets)
     for bucket in buckets:
         for region in bucket.regions:
             placement = registry[region.key]
@@ -421,7 +421,8 @@ def plan_joint_communication(
     for bucket in buckets:
         key = bucket.id
         group = groups[bucket.group]
-        domain = "cpu" if bucket.gradient_residency == "cpu" else "device"
+        publication_domain = bucket.gradient_residency
+        domain = bucket.effective_gradient_reduction_device
         for rank in group.ranks:
             shard = bucket.optimizer_group_for(rank) or group
             manifests[rank].append(CommunicationCall(
@@ -432,8 +433,8 @@ def plan_joint_communication(
             if shard.size > 1 or bucket.gradient_residency == "cpu":
                 manifests[rank].append(CommunicationCall(
                     update_orders[f"publish/{key}"], shard.name, "broadcast",
-                    (bucket.numel,), bucket.dtype, root=bucket.owner_for(rank), domain=domain,
-                    communication_queue=shard.name if domain == "device" else None,
+                    (bucket.numel,), bucket.dtype, root=bucket.owner_for(rank), domain=publication_domain,
+                    communication_queue=shard.name if publication_domain == "device" else None,
                 ))
         owners = bucket.owner_group
         if owners is not None and owners.size > 1:

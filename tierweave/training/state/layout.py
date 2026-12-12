@@ -20,14 +20,14 @@ from ...core.storage import ParameterRegion, StorageArena
 from ...core.parameter_layout import ParameterPack
 from .ownership import OptimizerOwnership, ParameterPlacement, _OptimizerOwnershipView, _optimizer_owners
 from ...core.precision import DEFAULT_WEIGHT_DTYPE
-from ..policy.contracts import DEFAULT_GRAD_STORAGE_DTYPE
+from ..policy.contracts import DEFAULT_GRAD_STORAGE_DTYPE, _GradientReductionPlacement, validate_gradient_reduction_device
 from ..optimizers.distributed import DistributedOptimizerPlan
 from ...core.topology import MemoryDomain, ResourceTopology
 
 
 DEFAULT_OPTIMIZER_GROUP_BYTES = 256 << 20
 _DTYPE_BYTES = {"float16": 2, "bfloat16": 2, "float32": 4}
-_BUFFER_KINDS = {"backing", "gradient", "resident", "master", "state"}
+_BUFFER_KINDS = {"backing", "gradient", "reduced_gradient", "resident", "master", "state"}
 
 
 def _integer(value: Any, name: str, *, positive: bool = False) -> int:
@@ -98,7 +98,7 @@ def _seconds(value: Any) -> float | None:
 
 
 @dataclass(frozen=True)
-class ParameterLayoutSpec:
+class ParameterLayoutSpec(_GradientReductionPlacement):
     """One indivisible storage tensor; owner_rank optionally constrains it.
 
     State names describe local FP32 state tensors with this tensor's shape.
@@ -124,6 +124,7 @@ class ParameterLayoutSpec:
     optimizer_state_residency: str = "cpu"
     grad_storage_dtype: str = DEFAULT_GRAD_STORAGE_DTYPE
     optimizer_unit: str | None = None
+    gradient_reduction_device: str | None = None
 
     def __post_init__(self) -> None:
         _text(self.key, "parameter key")
@@ -148,6 +149,8 @@ class ParameterLayoutSpec:
         object.__setattr__(self, "residency", _residency(self.residency))
         object.__setattr__(self, "gradient_residency", _gradient_residency(self.gradient_residency))
         object.__setattr__(self, "optimizer_seconds", _seconds(self.optimizer_seconds))
+        validate_gradient_reduction_device(self.gradient_reduction_device, self.gradient_residency,
+                                           self.master_weight_residency, self.optimizer_state_residency)
         _component_storage(self.residency, self.gradient_residency, self.master_weight_residency,
                            self.optimizer_state_residency, self.grad_storage_dtype)
 
@@ -201,7 +204,8 @@ def validate_parameter_layouts(
             current = (parameter.stage, parameter.group, parameter.dtype, parameter.residency,
                        parameter.gradient_residency, parameter.master_weight_residency,
                        parameter.optimizer_state_residency, parameter.grad_storage_dtype,
-                       parameter.ready_order, parameter.optimizer_unit)
+                       parameter.ready_order, parameter.optimizer_unit,
+                       parameter.effective_gradient_reduction_device)
             if domain is not None and current != domain:
                 raise ValueError("Physical parameter layout members must share one placement domain "
                                  "and ready_order boundary")
@@ -249,6 +253,8 @@ class PersistentBufferSpec:
         if self.kind == "gradient" and (self.dtype not in {"float32", "bfloat16"}
                                         or (location == "cpu" and self.dtype != "float32")):
             raise ValueError("Gradient buffers require float32 storage on CPU or float32/bfloat16 on device")
+        if self.kind == "reduced_gradient" and self.dtype not in {"float32", "bfloat16"}:
+            raise ValueError("Owner reduced gradients require the FP32 or BF16 communication dtype")
         object.__setattr__(self, "ranks", storage.ranks)
         object.__setattr__(self, "regions", storage.regions)
         object.__setattr__(self, "location", storage.location)
@@ -273,7 +279,7 @@ class PersistentBufferSpec:
 
 
 @dataclass(frozen=True)
-class BucketLayout(_OptimizerOwnershipView):
+class BucketLayout(_OptimizerOwnershipView, _GradientReductionPlacement):
     """One complete-unit bucket with a canonical norm owner.
 
     Regions are relative to this bucket; persistent buffer regions use the
@@ -297,6 +303,7 @@ class BucketLayout(_OptimizerOwnershipView):
     grad_storage_dtype: str = DEFAULT_GRAD_STORAGE_DTYPE
     optimizer_owners: tuple[OptimizerOwnership, ...] = ()
     optimizer_unit: str | None = None
+    gradient_reduction_device: str | None = None
 
     def __post_init__(self) -> None:
         _text(self.id, "bucket id")
@@ -329,6 +336,8 @@ class BucketLayout(_OptimizerOwnershipView):
         object.__setattr__(self, "regions", regions)
         object.__setattr__(self, "residency", _residency(self.residency))
         object.__setattr__(self, "gradient_residency", _gradient_residency(self.gradient_residency))
+        validate_gradient_reduction_device(self.gradient_reduction_device, self.gradient_residency,
+                                           self.master_weight_residency, self.optimizer_state_residency)
         _component_storage(self.residency, self.gradient_residency, self.master_weight_residency,
                            self.optimizer_state_residency, self.grad_storage_dtype)
         object.__setattr__(self, "optimizer_owners", _optimizer_owners(self.optimizer_owners, self.owner_rank))
@@ -531,6 +540,8 @@ class BucketLayoutPlan:
                     bucket.master_weight_residency, bucket.optimizer_state_residency, bucket.grad_storage_dtype
                 ) or spec.owner_rank not in (None, bucket.owner_rank):
                     raise ValueError("Bucket differs from a parameter's placement or owner constraint")
+                if spec.effective_gradient_reduction_device != bucket.effective_gradient_reduction_device:
+                    raise ValueError("Bucket differs from its parameter gradient reduction device")
                 if spec.optimizer_unit != bucket.optimizer_unit:
                     raise ValueError("Buckets cannot mix distributed optimizer units")
                 owners[spec.key] = bucket.owner_ranks
@@ -568,8 +579,8 @@ class BucketLayoutPlan:
                 actual_regions.add(identity)
                 region_index[identity] = (buffer, region)
                 expected_dtype = (spec.dtype if buffer.kind in {"backing", "resident"} else
-                                  spec.grad_storage_dtype if buffer.kind == "gradient" else "float32")
-                expected_ranks = (owners[spec.key] if buffer.kind in {"master", "state"}
+                                  spec.grad_storage_dtype if buffer.kind in {"gradient", "reduced_gradient"} else "float32")
+                expected_ranks = (owners[spec.key] if buffer.kind in {"master", "state", "reduced_gradient"}
                                   else groups[spec.group].ranks)
                 expected_location = (spec.gradient_residency if buffer.kind == "gradient" else
                                      spec.master_weight_residency if buffer.kind == "master" else
@@ -584,6 +595,8 @@ class BucketLayoutPlan:
                 expected_regions.add((spec.key, kind, None))
             if spec.residency == "resident":
                 expected_regions.add((spec.key, "resident", None))
+            if spec.host_gradient_reduction:
+                expected_regions.add((spec.key, "reduced_gradient", None))
             expected_regions.update((spec.key, "state", name) for name in spec.state_names)
         if actual_regions != expected_regions:
             raise ValueError("Buffers must describe exactly the required persistent storage")
@@ -591,7 +604,8 @@ class BucketLayoutPlan:
         # Runtime narrows a bucket directly from the containing arena. Validate
         # that this is safe rather than merely checking each view in isolation.
         for bucket in self.buckets:
-            for kind in ("backing", "gradient", *(("resident",) if bucket.residency == "resident" else ())):
+            for kind in ("backing", "gradient", *(("resident",) if bucket.residency == "resident" else ()),
+                         *(("reduced_gradient",) if bucket.host_gradient_reduction else ())):
                 first_buffer, first_region = self.region(bucket.keys[0], kind)
                 for relative in bucket.regions:
                     buffer, absolute = self.region(relative.key, kind)
@@ -975,6 +989,8 @@ class BucketLayoutPlan:
                             "master_weight_residency": item.master_weight_residency,
                             "optimizer_state_residency": item.optimizer_state_residency,
                             "grad_storage_dtype": item.grad_storage_dtype,
+                            **({"gradient_reduction_device": item.gradient_reduction_device}
+                               if item.host_gradient_reduction else {}),
                             **({"optimizer_unit": item.optimizer_unit} if item.optimizer_unit is not None else {})}
                            for item in self.parameters],
             "groups": [{"name": item.name, "kind": item.kind, "ranks": list(item.ranks)} for item in self.groups],
@@ -985,6 +1001,8 @@ class BucketLayoutPlan:
                          "master_weight_residency": item.master_weight_residency,
                          "optimizer_state_residency": item.optimizer_state_residency,
                          "grad_storage_dtype": item.grad_storage_dtype,
+                            **({"gradient_reduction_device": item.gradient_reduction_device}
+                               if item.host_gradient_reduction else {}),
                          **({"optimizer_unit": item.optimizer_unit} if item.optimizer_unit is not None else {}),
                          **({"optimizer_owners": [{"group": {"name": value.group.name, "kind": value.group.kind,
                                                                "ranks": list(value.group.ranks)},

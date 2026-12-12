@@ -29,6 +29,7 @@ from ..optimizers import get_optimizer
 
 class UpdateConfig(Protocol):
     optimizer_window: int
+    grad_transfer_window: int
     check_finite: bool
     max_grad_norm: float | None
 
@@ -36,6 +37,7 @@ class UpdateConfig(Protocol):
 @dataclass(frozen=True)
 class _Settings:
     optimizer_window: int
+    grad_transfer_window: int
     check_finite: bool
     max_grad_norm: float | None
 
@@ -52,7 +54,10 @@ class _Settings:
             or not math.isfinite(maximum) or maximum <= 0
         ):
             raise ValueError("Gradient norm bound must be positive and finite")
-        return cls(window, config.check_finite, maximum)
+        transfer_window = getattr(config, "grad_transfer_window", 2)
+        if type(transfer_window) is not int or transfer_window < 1:
+            raise ValueError("Gradient transfer window must be a positive integer")
+        return cls(window, transfer_window, config.check_finite, maximum)
 
 
 @dataclass(frozen=True)
@@ -111,6 +116,7 @@ def describe_local_buckets(
             master_weight_residency=getattr(entry.spec, "master_weight_residency", "cpu"),
             optimizer_state_residency=getattr(entry.spec, "optimizer_state_residency", "cpu"),
             grad_storage_dtype=getattr(entry.spec, "grad_storage_dtype", "float32"),
+            gradient_reduction_device=getattr(entry.spec, "gradient_reduction_device", None),
         ))
     return tuple(result)
 
@@ -198,8 +204,9 @@ class UpdateGraphBuilder:
         if self.optimizer_plan is not None and self.optimizer_plan.groups and communicator is None:
             raise ValueError("Distributed optimizer tasks require a communicator")
         task_schedule = collective_schedule(self.optimizer_plan, self.settings.optimizer_window)
-        self.host_statistics = any(bucket.gradient_residency == "cpu" for bucket in (
-            layout.buckets if layout is not None else self.buckets))
+        self.host_statistics = any((getattr(bucket, "gradient_reduction_device", None)
+                                    or bucket.gradient_residency) == "cpu"
+                                   for bucket in (layout.buckets if layout is not None else self.buckets))
         self.bucket_order = layout.bucket_ids if layout is not None else self.parameter_order
         index = {key: position for position, key in enumerate(self.bucket_order)}
         self.local_owners = MappingProxyType({bucket.id: bucket.owner_for(store.rank)
@@ -323,11 +330,25 @@ class UpdateGraphBuilder:
         publications: dict[str, str] = {}
         cleanup: list[str] = []
         collective_inputs: dict[str, Callable[[TaskContext], Any]] = {}
+        # Reuse pinned D2H slots in declared subgroup reduction order. Waiting
+        # for owner_sync or global clipping here could stall a later subgroup.
+        staged_buckets = sorted((bucket.id for bucket in self.buckets if bucket.host_gradient_reduction),
+                                key=lambda key: self.orders[f"reduce/{key}"])
+        previous_copy = dict(zip(staged_buckets[self.settings.grad_transfer_window:], staged_buckets))
+        final_orders = {}
         for bucket in self.buckets:
             key = bucket.id
+            deps = (*(last_backward[member] for member in bucket.keys), *reduction_dependencies)
+            staged = None
+            if bucket.host_gradient_reduction:
+                if key in previous_copy:
+                    deps = (*deps, f"{self.prefix}/reduce/{previous_copy[key]}/host_retire")
+                staged = add(f"reduce/{key}/host_copy", Lane.D2H,
+                    lambda ctx, key=key: self.store.stage_gradient_reduction(key, ctx), deps, priority=10)
+                deps = (staged,)
 
-            def reduce(ctx: TaskContext, bucket: BucketLayout = bucket) -> Any:
-                gradient = self.store.bucket_gradient(bucket.id)
+            def reduce(ctx: TaskContext, bucket: BucketLayout = bucket, staged: str | None = staged) -> Any:
+                gradient = ctx.get(staged).tensor if staged is not None else self.store.bucket_gradient(bucket.id)
                 if self.communicator is not None:
                     if bucket.gradient_residency == "cpu":
                         return self.communicator.host_reduce(ctx, bucket.cpu_route_for(self.store.rank), gradient)
@@ -337,14 +358,17 @@ class UpdateGraphBuilder:
                 return gradient
 
             order = self.orders[f"reduce/{key}"]
-            cpu = bucket.gradient_residency == "cpu"
+            cpu = bucket.effective_gradient_reduction_device == "cpu"
             group = self.update_groups[key]
             owner = self.local_owners[key]
             reductions[key] = add(f"reduce/{key}", Lane.CPU_COMM if cpu else Lane.COMM, reduce,
-                                  (*(last_backward[member] for member in bucket.keys),
-                                   *reduction_dependencies), order=order, priority=10,
+                                  deps, order=order, priority=10,
                                   communication_queue=group if not cpu and self.communicator is not None else None)
             subgroup_reductions[key] = reductions[key]
+            if staged is not None:
+                reductions[key] = add(f"reduce/{key}/host_retire", Lane.CPU,
+                    lambda ctx, key=key, src=staged: self.store.finish_gradient_reduction(key, ctx.get(src), ctx),
+                    (reductions[key], staged), priority=20)
             if not cpu and self.communicator is not None:
                 collective_inputs[reductions[key]] = lambda ctx, key=key: self.store.bucket_gradient(key)
             if self.communicator is not None:
@@ -355,10 +379,10 @@ class UpdateGraphBuilder:
                 owner_group = self.owner_groups[key].name
 
                 def synchronize_owners(ctx: TaskContext, bucket: BucketLayout = bucket,
-                                       group: str = owner_group) -> Any:
-                    gradient = self.store.bucket_gradient(bucket.id)
-                    operation = (self.communicator.cpu_all_reduce if bucket.gradient_residency == "cpu"
-                                 else self.communicator.all_reduce)
+                                       group: str = owner_group, cpu: bool = cpu) -> Any:
+                    gradient = (self.store.owner_reduced_bucket(bucket.id) if bucket.host_gradient_reduction
+                                else self.store.bucket_gradient(bucket.id))
+                    operation = self.communicator.cpu_all_reduce if cpu else self.communicator.all_reduce
                     return operation(ctx, gradient, group=group, operation="sum")
 
                 order = self.orders[f"owner_sync/{key}"]
@@ -370,6 +394,7 @@ class UpdateGraphBuilder:
                 manifest.append(CommunicationCall(order, owner_group, "all_reduce_sum",
                     (bucket.numel,), bucket.grad_storage_dtype,
                     domain="cpu" if cpu else "device", communication_queue=None if cpu else owner_group))
+            final_orders[key] = order
 
         norm_id: str | None = None
         acceptance_id: str | None = None
@@ -397,14 +422,16 @@ class UpdateGraphBuilder:
                 by_ready: dict[str, list[str]] = {}
                 for key in bucket.keys:
                     by_ready.setdefault(last_backward[key], []).append(key)
-                cpu = bucket.gradient_residency == "cpu"
+                cpu = bucket.effective_gradient_reduction_device == "cpu"
                 device = "cpu" if cpu else self.store.device
                 for keys in by_ready.values():
                     entries = tuple(self.store.entries[key] for key in keys)
 
                     def statistics(ctx: TaskContext, entries=entries, device=device,
-                                   canonical: bool = bucket.owner_rank == self.store.rank) -> Any:
-                        gradients = (entry.gradient for entry in entries)
+                                   canonical: bool = bucket.owner_rank == self.store.rank,
+                                   host_keys: tuple[str, ...] = tuple(keys) if bucket.host_gradient_reduction else ()) -> Any:
+                        gradients = ((self.store.optimizer_gradient(key) for key in host_keys) if host_keys
+                                     else (entry.gradient for entry in entries))
                         if not clipping or canonical:
                             return calculation(gradients, device=device)
                         import torch
@@ -507,8 +534,7 @@ class UpdateGraphBuilder:
                 layout = getattr(self.store, "layout_plan", None)
                 work = plan_cpu_optimizer_work(self.buckets, self.store.rank, config_for_key, compiled=compiled,
                     target_bytes=getattr(layout, "optimizer_group_bytes", DEFAULT_OPTIMIZER_GROUP_BYTES))
-            work = respect_publication_order(work,
-                {key: pending.tasks[task].communication_order for key, task in reductions.items()},
+            work = respect_publication_order(work, final_orders,
                 [order for token, order in self.orders.items() if token.startswith("publish/")])
             work_applied = lower_cpu_optimizer_work(work, store=self.store, add=add,
                 phase=optimizer_phase, reductions=reductions, acceptance_id=acceptance_id,
@@ -585,7 +611,7 @@ class UpdateGraphBuilder:
                 adamw, remaining = cpu_adamw_split(bucket, config_for_key, compiled=compiled)
             elif acceptance_id is not None:
                 update_deps = (*slot_deps, acceptance_id)
-            if remaining is not None and bucket.gradient_residency == "cpu":
+            if remaining is not None and bucket.effective_gradient_reduction_device == "cpu":
                 prepare_deps = (*slot_deps, reductions[key],
                                 *((acceptance_id,) if acceptance_id is not None else ()))
 
@@ -638,7 +664,7 @@ class UpdateGraphBuilder:
                 accepted = (acceptance_id,) if acceptance_id is not None else ()
                 ready = (*update_deps, reductions[key], *accepted)
                 gradient_copy = None
-                if bucket.gradient_residency == "device":
+                if bucket.effective_gradient_reduction_device == "device":
                     gradient_copy = add(f"optimizer/{key}/gradient_to_cpu", Lane.D2H,
                         lambda ctx, view=adamw: self.store.copy_cpu_adamw_gradients(view, ctx), ready)
                     ready = (gradient_copy, *accepted)
@@ -686,7 +712,8 @@ class UpdateGraphBuilder:
                     lambda ctx, key=key: self.store.commit_cpu_publication(key, self._version(ctx) + 1), publication_deps))
                 continue
 
-            publication_deps = (*update_deps, *bucket_releases, *commit_dependencies)
+            publication_deps = (*update_deps, *bucket_releases, *commit_dependencies,
+                                *((reductions[key],) if bucket.host_gradient_reduction else ()))
             if key in self.local_publications and bucket.residency == Residency.STREAMED.value:
                 committed = add(f"publish/{key}/commit", Lane.CPU,
                                 lambda ctx, key=key: self.store.commit_local_bucket_publication(key, self._version(ctx) + 1),

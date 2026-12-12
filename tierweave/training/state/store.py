@@ -35,7 +35,7 @@ from ..optimizers import get_optimizer
 # lifecycle implementations import their records directly from records.py.
 from .records import (
     ParameterSpec, ParameterEntry, OptimizerStaging, DeviceOptimizerState,
-    DeviceUpdate, HostUpdate, GradientTransfer, CpuOptimizerUpdate, ComponentOptimizerUpdate,
+    DeviceUpdate, HostUpdate, GradientTransfer, GradientReductionTransfer, CpuOptimizerUpdate, ComponentOptimizerUpdate,
 )
 from .gradients import _GradientLifecycle
 from .optimizer_updates import _OptimizerUpdates
@@ -81,11 +81,13 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
         self.arenas: dict[str, Any] = {}
         self._bucket_backings: dict[str, Any] = {}
         self._bucket_gradients: dict[str, Any] = {}
+        self._owner_reduced_buckets: dict[str, Any] = {}
+        self._owner_reduced_gradients: dict[str, Any] = {}
         self._bucket_residents: dict[str, Any] = {}
         self._publication_buffers: dict[str, HostBatch] = {}
         self._slot_signature: Any = None
-        self._live_cpu_optimizer_work: dict[int, tuple[Any, CpuOptimizerUpdate]] = {}
-        self._aborted_cpu_optimizer_bindings: Any = None
+        self._live_cpu_transfers: dict[int, tuple[Any, CpuOptimizerUpdate | GradientReductionTransfer]] = {}
+        self._aborted_transfer_bindings: Any = None
         self._host_arenas: dict[str, SharedArena] = {}
         self._gradient_arenas: dict[str, SharedArena] = VersionedDict()
         self._gradient_version = -1
@@ -133,6 +135,26 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
             return None
         return (identity, getattr(self, "_state_structure_generation", 0), id(getattr(self, "parameter_layouts", ())),
                 id(self._gradient_arenas), arenas_revision)
+
+    def _check_transfer_bindings(self, ctx: TaskContext | None) -> None:
+        if (ctx is not None and ctx.bindings is not None and self._aborted_transfer_bindings is not None
+                and self._aborted_transfer_bindings() is ctx.bindings):
+            raise RuntimeError("Transfer belongs to a failed step")
+
+    def _arm_transfer_retirement(self, packet: CpuOptimizerUpdate | GradientReductionTransfer,
+                                 ctx: TaskContext | None) -> None:
+        """Under the store lock, retain the slot until completion or a confirmed drain."""
+        if ctx is None:
+            return
+        try:
+            register = getattr(ctx.backend, "retire_on_close", None)
+            if callable(register):
+                packet.cancel_retirement = register(packet.discard)
+            elif ctx.bindings is not None:
+                self._live_cpu_transfers[id(packet)] = (ctx.bindings, packet)
+        except BaseException:
+            packet.discard()
+            raise
 
     def _warn_bf16_gradients(self, keys: Iterable[str]) -> None:
         """Warn once during allocation setup, including callers without a policy."""
@@ -196,12 +218,13 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
                 plan.topology.cpu_locality(buffer.cpu_location(member)) is not None for member in buffer.ranks
             ) for buffer in plan.buffers
         )
-        cpu_setup = bool(cpu_buckets) or explicit_placement or replicated_optimizers or optimizer_plan is not None
+        host_reductions = tuple(bucket for bucket in plan.buckets if bucket.host_gradient_reduction)
+        cpu_setup = bool(cpu_buckets or host_reductions) or explicit_placement or replicated_optimizers or optimizer_plan is not None
         if cpu_setup and communicator is not None:
             communicator.groups.configure_cpu(plan.cpu_communication_plan())
-        if cpu_buckets and communicator is None and any(
+        if communicator is None and any(
                 len(group.ranks) > 1 for group in plan.groups
-                if group.name in {bucket.group for bucket in cpu_buckets}):
+                if group.name in {bucket.group for bucket in (*cpu_buckets, *host_reductions)}):
             raise ValueError("Distributed CPU gradients require communicator= during from_plan setup on all ranks")
         local_buffers = tuple(plan.buffers_for_rank(rank))
         local_keys = {region.key for buffer in local_buffers if buffer.kind == "backing"
@@ -292,6 +315,7 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
                     raise ValueError(f"Initial value must be a matching floating CPU tensor: {key}")
                 if (spec.dtype != bucket.dtype or spec.residency.value != bucket.residency
                         or spec.gradient_residency != bucket.gradient_residency
+                        or spec.host_gradient_reduction != bucket.host_gradient_reduction
                         or spec.master_weight_residency != bucket.master_weight_residency
                         or spec.optimizer_state_residency != bucket.optimizer_state_residency
                         or spec.grad_storage_dtype != bucket.grad_storage_dtype):
@@ -373,7 +397,7 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
                         store._gradient_arenas[region.key] = arena
             else:
                 store.arenas[buffer.id] = torch.empty(buffer.numel, dtype=getattr(torch, buffer.dtype), device=where)
-            if buffer.kind in {"gradient", "state"} and not shared:
+            if buffer.kind in {"gradient", "reduced_gradient", "state"} and not shared:
                 store.arenas[buffer.id].zero_()
 
         def initialize() -> None:
@@ -392,6 +416,8 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
                 weight = WeightEntry(spec.weight_spec(), backing, gpu_weight=resident)
                 master, states = None, {}
                 if spec.owner_rank == rank:
+                    if spec.host_gradient_reduction:
+                        store._owner_reduced_gradients[key] = view(key, "reduced_gradient")
                     master = view(key, "master")
                     master.copy_(initial)
                     if key not in store.optimizer_task_keys:
@@ -407,8 +433,11 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
                 store.buckets[bucket.id] = bucket
                 for kind, target in (("backing", store._bucket_backings),
                                      ("gradient", store._bucket_gradients),
+                                     ("reduced_gradient", store._owner_reduced_buckets),
                                      ("resident", store._bucket_residents)):
                     if kind == "resident" and bucket.residency != Residency.RESIDENT.value:
+                        continue
+                    if kind == "reduced_gradient" and (not bucket.host_gradient_reduction or rank not in bucket.owner_ranks):
                         continue
                     buffer, first = plan.region(bucket.keys[0], kind)
                     for relative in bucket.regions:
@@ -478,7 +507,7 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
                                 (name, _tensor_fingerprint(value))
                                 for name, value in sorted(entry.optimizer_state.items())),
                                 store._optimizer_compile_record(("parameter", key),
-                                    (entry.gradient, entry.master, *entry.optimizer_state.values())),
+                                    (store.optimizer_gradient(key), entry.master, *entry.optimizer_state.values())),
                                 cpu_adamw.get(key), replicated_work.get(key))
                             for key, entry in store.entries.items()
                             if entry.master is not None and plan.bucket_for_parameter(key).optimizer_owners
@@ -580,9 +609,14 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
                 master_weight_residency=spec.master_weight_residency,
                 optimizer_state_residency=spec.optimizer_state_residency,
                 grad_storage_dtype=spec.grad_storage_dtype,
+                gradient_reduction_device=spec.gradient_reduction_device,
             )
             self._bucket_backings[spec.key] = weight.backing.view(-1)
             self._bucket_gradients[spec.key] = gradient.view(-1)
+            if spec.host_gradient_reduction and spec.owner_rank == self.rank:
+                result = torch.zeros_like(gradient, device="cpu")
+                self._owner_reduced_gradients[spec.key] = result
+                self._owner_reduced_buckets[spec.key] = result.view(-1)
             if weight.gpu_weight is not None:
                 self._bucket_residents[spec.key] = weight.gpu_weight.view(-1)
             self.bucket_order = tuple(self.buckets)
@@ -627,6 +661,8 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
             self.weights.entries.clear()
             self._bucket_backings.clear()
             self._bucket_gradients.clear()
+            self._owner_reduced_buckets.clear()
+            self._owner_reduced_gradients.clear()
             self._bucket_residents.clear()
             self._gradient_arenas.clear()
             getattr(self, "_gradient_targets", {}).clear()

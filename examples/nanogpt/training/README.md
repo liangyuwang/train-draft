@@ -49,6 +49,9 @@ units. MLP matrices retain whole-matrix Muon. `--muon-unit whole` selects whole
 attention matrices too. Head units preserve their mathematical boundaries when
 batched; they are a different update policy from whole-matrix Muon.
 
+Use `--gradient-reduction-device cpu` to reduce device-accumulated gradients on the CPU.
+The example places master weights and optimizer state on CPU and defaults to device gradient reduction.
+
 The gradient bucket target defaults to 256 MiB. Use `--bucket-target-bytes`
 to override it. For example, `--bucket-target-bytes 4194304` reproduces the
 previous 4 MiB target when resuming an older layout. Larger realized buckets

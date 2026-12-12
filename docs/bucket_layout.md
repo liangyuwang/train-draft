@@ -90,8 +90,11 @@ kernel arithmetic and round back to BF16 after each contribution.
 `master_weight_residency` and `optimizer_state_residency` independently select
 owner-only CPU or device FP32 storage. Device master weights require resident
 compute weights. Multiple buckets occupy consecutive regions in final bucket order.
-Parameters and buckets are views into those arenas; gradient reduction uses the
-bucket view directly. Offset units are **elements of the containing buffer's
+Parameters and buckets are views into those arenas. By default, reduction uses the
+accumulator's bucket view directly. Setting `gradient_reduction_device="cpu"`
+with device accumulation allocates a private transfer slot and persistent
+`reduced_gradient` regions on the optimizer owners. Both use the accumulator
+dtype. Offset units are **elements of the containing buffer's
 dtype**, with explicit byte sizes available in plan metadata.
 
 For CPU-gradient buckets, the runtime uses one shared backing and accumulator
@@ -204,12 +207,17 @@ Every bucket waits for all member parameters' final gradient contributions,
 including repeated uses. Its gradient range is SUM-reduced to the owner using
 its storage dtype. BF16 device storage therefore also selects BF16 communication;
 the local FP32 addition contract does not change the collective's precision.
-With CPU master/state placement, ordinary eager AdamW downloads the owner's
+With device reduction and CPU master/state placement, ordinary eager AdamW downloads the owner's
 reduced gradients and updates its FP32 master and moments on CPU. Muon stages
 optimizer state, computes complete-parameter directions on device, and applies
 them to its CPU master. Device master/state components stay authoritative on the owner
 device and use the component update path. All authoritative mutations and
 publication wait for old-version readers and global finite acceptance when enabled.
+
+With device accumulation and explicit CPU reduction, each rank stages its whole
+local bucket after the last contribution. Owner synchronization and clipping use
+the CPU results. AdamW and ordinary Muon consume them through the CPU optimizer
+paths. Managed TP units use the same device gather and scatter schedule as before.
 
 CPU-gradient buckets reduce their shared host partial sums directly between CPU
 representatives. With CPU master/state, AdamW can complete its update on the owner CPU. Muon prepares

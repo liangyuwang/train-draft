@@ -102,6 +102,7 @@ class ParameterStoreState:
                 "gradient_reduction": None if shard is None else shard.gradient_reduction,
                 "weight_residency": entry.spec.residency.value,
                 "gradient_residency": entry.spec.gradient_residency,
+                **({"gradient_reduction_device": "cpu"} if entry.spec.host_gradient_reduction else {}),
                 "master_weight_residency": entry.spec.master_weight_residency,
                 "optimizer_state_residency": entry.spec.optimizer_state_residency,
                 "gradient_dtype": entry.spec.grad_storage_dtype,

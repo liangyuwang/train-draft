@@ -200,6 +200,8 @@ def validate_bucket_layout(
                 or placement.shape != tuple(entry.backing.shape)
                 or parameter_groups.get(key, placement.group) != placement.group
                 or bucket.gradient_residency != entry.spec.gradient_residency
+                or bucket.effective_gradient_reduction_device != getattr(
+                    entry.spec, "effective_gradient_reduction_device", entry.spec.gradient_residency)
                 or bucket.residency != entry.spec.residency.value
                 or bucket.master_weight_residency != getattr(entry.spec, "master_weight_residency", "cpu")
                 or bucket.optimizer_state_residency != getattr(entry.spec, "optimizer_state_residency", "cpu")

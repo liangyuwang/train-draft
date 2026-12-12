@@ -71,6 +71,7 @@ if candidate.valid:
 | `offload.master_weight` | `true` | CPU or device owner-only FP32 authority | CPU/device arithmetic can change rounding |
 | `offload.weight` | `false` | Resident or streamed | Conditional: no arithmetic/dtype change when versions and kernels match |
 | `offload.grad` | `false` | Device accumulation, or D2H into CPU FP32 accumulation | Changes accumulation/reduction grouping and backend |
+| `offload.gradient_reduction_device` | `null` (follow accumulator) | `cpu` or `device` for DP reduction. Reducing device gradients on CPU requires CPU master and state | Collective ordering and backend can change rounding |
 | `offload.optim_state` | `true` | CPU or device owner-only FP32 state | CPU/device arithmetic can change rounding |
 
 All controls have block scope and require coordinated store recreation and

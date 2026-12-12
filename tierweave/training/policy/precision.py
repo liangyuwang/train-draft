@@ -80,6 +80,7 @@ def resolve_parameter_precision(spec: ParameterSpec) -> ParameterPrecision:
         key=spec.key, weight_dtype=spec.dtype,
         grad_storage_dtype=getattr(spec, "grad_storage_dtype", DEFAULT_GRAD_STORAGE_DTYPE),
         weight_residency=residency, gradient_residency=spec.gradient_residency,
+        gradient_reduction_device=getattr(spec, "gradient_reduction_device", None),
         master_weight_residency=getattr(spec, "master_weight_residency", "cpu"),
         optimizer_state_residency=getattr(spec, "optimizer_state_residency", "cpu"),
         optimizer_kind=optimizer.kind,
@@ -199,6 +200,7 @@ def apply_block_config(
             overrides = {}
             if offload is not None:
                 overrides.update(gradient_residency="cpu" if offload.grad else "device",
+                                 gradient_reduction_device=offload.gradient_reduction_device,
                                  master_weight_residency="cpu" if offload.master_weight else "device",
                                  optimizer_state_residency="cpu" if offload.optim_state else "device")
             if grad_dtype is not None:
@@ -212,7 +214,8 @@ def apply_block_config(
             )
             new_spec = replace(spec, residency=residency, optimizer=optimizer, **overrides)
             new_layout = replace(layout, **overrides, **({"residency": residency.value} if offload is not None else {}))
-            for name in ("dtype", "gradient_residency", "master_weight_residency", "optimizer_state_residency", "grad_storage_dtype"):
+            for name in ("dtype", "gradient_residency", "effective_gradient_reduction_device",
+                         "master_weight_residency", "optimizer_state_residency", "grad_storage_dtype"):
                 if getattr(new_layout, name) != getattr(new_spec, name):
                     raise ValueError(f"Parameter {key!r} layout/store {name} disagree")
             if new_layout.residency != new_spec.residency.value:

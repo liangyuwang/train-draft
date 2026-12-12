@@ -21,7 +21,7 @@ from ...core.fused import SchedulingPolicy
 from ..state.ownership import ParameterPlacement
 from ..state.layout import DEFAULT_OPTIMIZER_GROUP_BYTES, BucketLayout, BucketLayoutPlan, ParameterRegion
 from ..state.optimizer_buckets import cpu_adamw_split
-from ..policy.contracts import AdapterPrecisionProfile, DEFAULT_GRAD_STORAGE_DTYPE, GRADIENT_ADD_DTYPE, GLOBAL_NORM_DTYPE, MASTER_WEIGHT_DTYPE, OPTIMIZER_ELEMENTWISE_DTYPE, OPTIMIZER_STATE_DTYPE, ParameterPrecision, ResolvedBlockPrecision
+from ..policy.contracts import AdapterPrecisionProfile, DEFAULT_GRAD_STORAGE_DTYPE, GRADIENT_ADD_DTYPE, GLOBAL_NORM_DTYPE, MASTER_WEIGHT_DTYPE, OPTIMIZER_ELEMENTWISE_DTYPE, OPTIMIZER_STATE_DTYPE, ParameterPrecision, ResolvedBlockPrecision, _GradientReductionPlacement
 from ...core.tensors import TensorSpec
 from ...runtime.distributed import Communicator, ProcessGroups
 from ...runtime.weights import DEFAULT_MAX_PINNED_BYTES, Residency
@@ -51,7 +51,7 @@ def _tuple(values: Any, name: str) -> tuple[Any, ...]:
 
 
 @dataclass(frozen=True)
-class ParameterDescription:
+class ParameterDescription(_GradientReductionPlacement):
     placement: ParameterPlacement
     residency: Residency = Residency.RESIDENT
     optimizer: OptimizerConfig = field(default_factory=OptimizerConfig)
@@ -59,6 +59,7 @@ class ParameterDescription:
     master_weight_residency: str = "cpu"
     optimizer_state_residency: str = "cpu"
     grad_storage_dtype: str = DEFAULT_GRAD_STORAGE_DTYPE
+    gradient_reduction_device: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.placement, ParameterPlacement):
@@ -75,7 +76,7 @@ class ParameterDescription:
                       gradient_residency=self.gradient_residency,
                       master_weight_residency=self.master_weight_residency,
                       optimizer_state_residency=self.optimizer_state_residency,
-                      grad_storage_dtype=self.grad_storage_dtype)
+                      grad_storage_dtype=self.grad_storage_dtype, gradient_reduction_device=self.gradient_reduction_device)
 
 
 @dataclass(frozen=True)
@@ -194,11 +195,11 @@ class TrainingDescription:
         if any(call.communication is not None for rank in ranks for call in rank.invocations) and self.scheduling is None:
             raise ValueError("Block communication requires an explicit SchedulingPolicy")
         local_cpu = (self.mesh.world_size == 1 and self.virtual_chunks == 1
-                     and any(parameter.gradient_residency == "cpu" for parameter in parameters)
+                     and any(parameter.effective_gradient_reduction_device == "cpu" for parameter in parameters)
                      and not any(call.communication is not None for rank in ranks for call in rank.invocations))
         if self.layout_plan is None and not local_cpu and any(
             parameter.master_weight_residency != "cpu" or parameter.optimizer_state_residency != "cpu"
-            or parameter.grad_storage_dtype != "float32" for parameter in parameters
+            or parameter.grad_storage_dtype != "float32" or parameter.host_gradient_reduction for parameter in parameters
         ):
             raise ValueError("Nondefault component placement or gradient storage requires an explicit "
                              "layout_plan (BucketLayoutPlan) for pipeline previews")
@@ -218,12 +219,17 @@ class TrainingDescription:
             if any(mesh_groups.get(name) != group for name, group in plan_groups.items()):
                 raise ValueError("Bucket layout groups differ from the training mesh")
             specifications = {spec.key: spec for spec in self.layout_plan.parameters}
+            tasks_by_key = self.layout_plan.optimizer_plan.tasks_by_key if self.layout_plan.optimizer_plan else {}
             for parameter in parameters:
                 spec = specifications[parameter.placement.key]
-                state_names = get_optimizer(parameter.optimizer).plan(parameter.placement.shape,
-                                                                      parameter.optimizer).state_names
+                tasks = tasks_by_key.get(spec.key, ())
+                if any(task.optimizer != parameter.optimizer for task in tasks):
+                    raise ValueError("Parameter description differs from the declared distributed optimizer")
+                state_names = () if tasks else get_optimizer(parameter.optimizer).plan(
+                    parameter.placement.shape, parameter.optimizer).state_names
                 if (spec.residency != parameter.residency.value or set(spec.state_names) != set(state_names)
                         or spec.gradient_residency != parameter.gradient_residency
+                        or spec.effective_gradient_reduction_device != parameter.effective_gradient_reduction_device
                         or spec.master_weight_residency != parameter.master_weight_residency
                         or spec.optimizer_state_residency != parameter.optimizer_state_residency
                         or spec.grad_storage_dtype != parameter.grad_storage_dtype):
@@ -347,12 +353,10 @@ def _loss_metadata(*args: Any) -> Any:
 
 
 def _parameter_precision_report(parameter: ParameterPrecision, device: str,
-                                cpu_adamw_keys: set[str]) -> dict[str, Any]:
+                                cpu_optimizer_keys: set[str]) -> dict[str, Any]:
     """Describe the implemented tensor paths without claiming kernel arithmetic."""
     location = lambda residency: "cpu" if residency == "cpu" else device
-    cpu_optimizer = ((parameter.gradient_residency == "cpu" or parameter.key in cpu_adamw_keys)
-                     and parameter.master_weight_residency == "cpu"
-                     and parameter.optimizer_state_residency == "cpu")
+    cpu_optimizer = parameter.key in cpu_optimizer_keys
     candidate_device = "cpu" if cpu_optimizer else device
     roles = {
         "weight": {
@@ -371,6 +375,7 @@ def _parameter_precision_report(parameter: ParameterPrecision, device: str,
                      "device": location(parameter.gradient_residency),
                      "produced_dtype": "adapter_defined"},
             "communication": {"wire_dtype": parameter.grad_storage_dtype,
+                              "device": location(parameter.effective_gradient_reduction_device),
                               "reduction_dtype": "backend_defined"},
             "control": "configurable_device_storage_fixed_cpu_float32",
         },
@@ -418,7 +423,7 @@ def _parameter_precision_report(parameter: ParameterPrecision, device: str,
 
 
 def _describe_invocation(call: InvocationDescription, resolved: Invocation, device: str,
-                         cpu_adamw_keys: set[str]) -> dict[str, Any]:
+                         cpu_optimizer_keys: set[str]) -> dict[str, Any]:
     # Communication resource maps are immutable views, not deepcopy targets.
     communication = call.communication
     return {
@@ -426,7 +431,7 @@ def _describe_invocation(call: InvocationDescription, resolved: Invocation, devi
         "forward_seconds": call.forward_seconds, "backward_seconds": call.backward_seconds,
         "activation_policy": call.activation_policy, "activation_bytes": call.activation_bytes,
         "precision": {**resolved.precision.to_dict(),
-                      "parameters": [_parameter_precision_report(parameter, device, cpu_adamw_keys)
+                      "parameters": [_parameter_precision_report(parameter, device, cpu_optimizer_keys)
                                      for parameter in resolved.precision.parameters],
                       "math_scope": "tensor dtypes; kernel accumulation and backend math modes are adapter/backend contracts"},
         "communication": None if communication is None else {
@@ -441,6 +446,8 @@ def _describe_invocation(call: InvocationDescription, resolved: Invocation, devi
 def _describe_store(description: TrainingDescription, rank: int, budget: int) -> _StoreMetadata:
     groups = {group.name: group for group in description.mesh.groups()}
     entries = {}
+    plan = description.layout_plan
+    managed = plan.optimizer_plan.tasks_by_key if plan is not None and plan.optimizer_plan is not None else ()
     for parameter in description.parameters:
         placement = parameter.placement
         if rank not in groups[placement.group].ranks:
@@ -451,15 +458,18 @@ def _describe_store(description: TrainingDescription, rank: int, budget: int) ->
                              gradient_residency=parameter.gradient_residency,
                              master_weight_residency=parameter.master_weight_residency,
                              optimizer_state_residency=parameter.optimizer_state_residency,
-                             grad_storage_dtype=parameter.grad_storage_dtype)
+                             grad_storage_dtype=parameter.grad_storage_dtype,
+                             gradient_reduction_device=parameter.gradient_reduction_device)
         backing = _TensorMetadata(placement.shape, placement.dtype)
         fp32 = _TensorMetadata(placement.shape, "float32")
         gradient = _TensorMetadata(placement.shape, parameter.grad_storage_dtype)
-        plan = get_optimizer(parameter.optimizer).plan(placement.shape, parameter.optimizer)
-        plan.validate_execution(description.device_type, cpu_offload=(parameter.gradient_residency == "cpu"
-            and parameter.master_weight_residency == "cpu" and parameter.optimizer_state_residency == "cpu"))
-        state = ({item.name: _TensorMetadata(item.shape, item.dtype) for item in plan.states}
-                 if rank == owner else {})
+        state = {}
+        if rank == owner and placement.key not in managed:
+            math_plan = get_optimizer(parameter.optimizer).plan(placement.shape, parameter.optimizer)
+            math_plan.validate_execution(description.device_type, cpu_offload=(
+                parameter.effective_gradient_reduction_device == "cpu" and parameter.master_weight_residency == "cpu"
+                and parameter.optimizer_state_residency == "cpu"))
+            state = {item.name: _TensorMetadata(item.shape, item.dtype) for item in math_plan.states}
         entries[placement.key] = _ParameterMetadata(
             spec, backing, gradient, MappingProxyType(state), fp32 if rank == owner else None,
         )
@@ -476,6 +486,7 @@ def _describe_store(description: TrainingDescription, rank: int, budget: int) ->
             master_weight_residency=entries[key].spec.master_weight_residency,
             optimizer_state_residency=entries[key].spec.optimizer_state_residency,
             grad_storage_dtype=entries[key].spec.grad_storage_dtype,
+            gradient_reduction_device=entries[key].spec.gradient_reduction_device,
             optimizer_owners=placements[key].optimizer_owners,
         ) for key in description.parameter_order if key in entries)
     return _StoreMetadata(rank, _DeviceMetadata(description.device_type), _PoolMetadata(budget),
@@ -505,6 +516,8 @@ def _resource_metadata(
                     if entry.spec.gradient_residency == "device")
     cpu_gradients = sum(entry.gradient.nbytes for entry in store.entries.values()
                        if entry.spec.gradient_residency == "cpu")
+    reduced_gradients = sum(entry.gradient.nbytes for entry in store.entries.values()
+                            if entry.spec.host_gradient_reduction and entry.master is not None)
     buffers = () if store.layout_plan is None else store.layout_plan.buffers_for_rank(store.rank)
     if store.layout_plan is not None:
         # Count allocated arena capacities, including any explicitly reserved
@@ -521,10 +534,15 @@ def _resource_metadata(
             sum(buffer.nbytes for buffer in buffers if buffer.kind == "state" and buffer.location == location)
             for location in ("cpu", "device")
         )
+        if store.layout_plan.optimizer_plan is not None:
+            hosted = store.layout_plan.optimizer_plan.tasks_by_host.get(store.rank, ())
+            cpu_states += sum(task.state_bytes for task in hosted if task.state_residency == "cpu")
+            device_states += sum(task.state_bytes for task in hosted if task.state_residency == "device")
         gradients = sum(buffer.nbytes for buffer in buffers
                         if buffer.kind == "gradient" and buffer.location == "device")
         cpu_gradients = sum(buffer.nbytes for buffer in buffers
                             if buffer.kind == "gradient" and buffer.location == "cpu")
+        reduced_gradients = sum(buffer.nbytes for buffer in buffers if buffer.kind == "reduced_gradient")
     shared = tuple(bucket for bucket in store.buckets.values() if bucket.gradient_residency == "cpu")
     attributed = tuple(bucket for bucket in shared if store.layout_plan is None or
                        store.layout_plan.hierarchy(bucket.id).representative(store.rank) == store.rank)
@@ -544,6 +562,7 @@ def _resource_metadata(
         "resident_compute_weight_bytes": resident,
         "compute_gradient_bytes": gradients,
         "cpu_gradient_visible_bytes": cpu_gradients,
+        "cpu_owner_reduced_gradient_bytes": reduced_gradients,
         "cpu_shared_bucket_bytes_attributed": sum(bucket.numel * (4 + widths[bucket.dtype])
                                                   for bucket in attributed),
         "cpu_shared_gradient_bytes_attributed": sum(bucket.numel * 4 for bucket in attributed),
@@ -623,12 +642,16 @@ def compile_training_preview(
         layout=description.pipeline_layout, stage_costs=description.stage_costs)
     stores = {rank.rank: _describe_store(description, rank.rank, max_pinned_bytes)
               for rank in description.ranks}
-    cpu_adamw_keys = set()
+    cpu_optimizer_keys = set()
     for store in stores.values():
         for bucket in store.buckets.values():
+            if (bucket.effective_gradient_reduction_device == "cpu" and bucket.optimizer_unit is None
+                    and bucket.master_weight_residency == bucket.optimizer_state_residency == "cpu"):
+                cpu_optimizer_keys.update(bucket.keys)
+                continue
             adamw, _ = cpu_adamw_split(bucket, lambda key: store.entries[key].spec.optimizer)
             if adamw is not None:
-                cpu_adamw_keys.update(adamw.keys)
+                cpu_optimizer_keys.update(adamw.keys)
     resolved_invocations = {}
     for rank in description.ranks:
         calls = tuple(Invocation(
@@ -647,13 +670,14 @@ def compile_training_preview(
     graphs, manifests, resources, coalescing_candidates = {}, {}, [], {}
     local_cpu = (mesh.world_size == 1 and description.virtual_chunks == 1
                  and description.layout_plan is None and block_plans is None
-                 and any(parameter.gradient_residency == "cpu" for parameter in description.parameters))
+                 and any(parameter.effective_gradient_reduction_device == "cpu" for parameter in description.parameters))
     for rank in description.ranks:
         store = stores[rank.rank]
         # ProcessGroups.__init__ stores metadata only. No create/preflight call,
         # process-group handle, communicator warmup or distributed I/O occurs.
         groups = ProcessGroups(mesh, rank.rank, {group.name: None for group in mesh.groups()}, backend)
-        if description.layout_plan is not None and description.layout_plan.hierarchies:
+        if description.layout_plan is not None and (description.layout_plan.hierarchies
+                or any(bucket.host_gradient_reduction for bucket in description.layout_plan.buckets)):
             groups.configure_cpu(description.layout_plan.cpu_communication_plan(), create=False)
         invocations = resolved_invocations[rank.rank]
         engine = TrainingEngine(store, invocations, _NoExecution(), config=config,
@@ -699,12 +723,13 @@ def compile_training_preview(
         "optimizer_group_bytes": getattr(description.layout_plan, "optimizer_group_bytes", DEFAULT_OPTIMIZER_GROUP_BYTES),
         "parameters": [{**asdict(parameter.placement), "residency": parameter.residency.value,
                         "gradient_residency": parameter.gradient_residency,
+                        "gradient_reduction_device": parameter.effective_gradient_reduction_device,
                         "master_weight_residency": parameter.master_weight_residency,
                         "optimizer_state_residency": parameter.optimizer_state_residency,
                         "grad_storage_dtype": parameter.grad_storage_dtype,
                         "optimizer": asdict(parameter.optimizer)} for parameter in description.parameters],
         "invocations": [{"rank": rank.rank, "calls": [
-            _describe_invocation(call, resolved, description.device_type, cpu_adamw_keys)
+            _describe_invocation(call, resolved, description.device_type, cpu_optimizer_keys)
             for call, resolved in zip(rank.invocations, resolved_invocations[rank.rank])
         ]} for rank in description.ranks],
         "gradient_statistics": {
@@ -716,7 +741,7 @@ def compile_training_preview(
             "check_finite": config.check_finite,
             "norm": "l2" if config.max_grad_norm is not None else None,
             "algorithm": "fp32_sum_of_squares" if config.max_grad_norm is not None else "finite_only",
-            "local_statistics": "on_gradient_storage_device_after_reduction",
+            "local_statistics": "on_reduced_gradient_device",
             "local_granularity": "bucket_and_final_contribution",
             "device_statistics_lane": Lane.AUX_COMPUTE.value,
             "partials_by_rank": [{
@@ -728,7 +753,7 @@ def compile_training_preview(
                 "task_ids": tuple(name for name in graph.tasks
                                   if name.startswith("step0/gradient_statistics/part")),
             } for rank, graph in sorted(graphs.items())],
-            "communication_domain": ("cpu" if any(parameter.gradient_residency == "cpu"
+            "communication_domain": ("cpu" if any(parameter.effective_gradient_reduction_device == "cpu"
                                                      for parameter in description.parameters) else "device"),
             "summary_fields": (["sum_of_squares", "nonfinite_flag"]
                                if config.max_grad_norm is not None else ["nonfinite_flag"]),

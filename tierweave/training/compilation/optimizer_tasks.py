@@ -129,7 +129,7 @@ def lower_optimizer_tasks(
 
                 gradients = {}
                 for task in hosted:
-                    gradient = store.entries[task.shards[0].key].gradient
+                    gradient = store.optimizer_gradient(task.shards[0].key)
                     gradients[task.id] = gradient.to(device=store.device, dtype=torch.float32, non_blocking=True)
                     ctx.retain(gradient, gradients[task.id])
                 return gradients
@@ -167,7 +167,7 @@ def lower_optimizer_tasks(
                 send = torch.empty(transfer.send_numel, dtype=torch.float32, device=store.device)
                 receive = torch.empty(transfer.receive_numel, dtype=torch.float32, device=store.device)
                 for route in routes:
-                    gradient = store.entries[route.key].gradient
+                    gradient = store.optimizer_gradient(route.key)
                     send.narrow(0, route.send_offset, route.numel).copy_(gradient.reshape(-1), non_blocking=True)
                     ctx.retain(gradient)
                 ctx.retain(send, receive)

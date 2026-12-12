@@ -47,6 +47,7 @@ class TrainConfig:
     bucket_target_bytes: int = DEFAULT_BUCKET_TARGET_BYTES
     optimizer_group_bytes: int = DEFAULT_OPTIMIZER_GROUP_BYTES
     optimizer_matrix_batch_bytes: int = 0
+    gradient_reduction_device: str = "device"
 
     def __post_init__(self):
         for name in ("compile_blocks", "compile_optimizer"):
@@ -66,6 +67,7 @@ class TrainConfig:
                 raise ValueError(f"{name} must be {'positive' if name in positive else 'nonnegative'}")
         choices = {"optimizer": ("adamw", "muon"), "muon_unit": ("head", "whole"),
                    "lr_schedule": ("constant", "cosine"), "dtype": ("float32", "bfloat16"),
+                   "gradient_reduction_device": ("device", "cpu"),
                    "residency": ("resident", "streamed"), "activation_policy": ("retain", "recompute"),
                    "attention": ("sdpa", "eager", "flash_attn", "flash_attn4"),
                    "checkpoint_mode": ("async", "sync")}
@@ -106,6 +108,8 @@ def resume_contract(model, training: TrainConfig, dataset, world_size: int, devi
     # Storage budgets, persistence controls and the stopping step may change on resume.
     # The store checkpoint descriptor checks the realized buckets and TP task plan.
     settings = asdict(training)
+    if training.gradient_reduction_device == "device":
+        settings.pop("gradient_reduction_device")
     for name in ("steps", "eval_interval", "eval_batches", "save_interval", "max_pinned_mib",
                  "checkpoint_mode", "checkpoint_staging_mib", "optimizer_matrix_batch_bytes",
                  "bucket_target_bytes", "optimizer_group_bytes"):

@@ -26,6 +26,17 @@ class BlockPrecisionConfigTests(unittest.TestCase):
         layout, specs = metadata or inputs()
         return apply_block_config(layout, specs, uses or {"block": ("weight",)}, configs, default=default)
 
+    def test_cpu_reduction_preserves_device_accumulator_precision_and_disagrees_across_aliases(self):
+        config = BlockConfig(offload=OffloadPolicy(gradient_reduction_device="cpu"),
+                             precision=PrecisionPolicy(grad_storage_dtype="bfloat16"))
+        result = self.apply({"block": config})
+        for record in (*result.parameters, result.parameter_specs["weight"], *result.precisions["block"].parameters):
+            self.assertEqual((record.gradient_residency, record.effective_gradient_reduction_device,
+                              record.grad_storage_dtype), ("device", "cpu", "bfloat16"))
+        with self.assertRaisesRegex(ValueError, "Shared parameter"):
+            self.apply({"block": config, "alias": replace(config, offload=OffloadPolicy())},
+                       uses={"block": ("weight",), "alias": ("weight",)})
+
     def test_defaults_inherit_and_results_are_immutable(self):
         layout, specs = inputs()
         result = self.apply({})

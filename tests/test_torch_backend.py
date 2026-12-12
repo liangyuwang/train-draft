@@ -4,7 +4,7 @@ import importlib.util
 import unittest
 from unittest import mock
 
-from tierweave.core import Lane, Task
+from tierweave.core import Lane, Task, TaskContext
 from tierweave.runtime.backends.torch import TorchBackend, _CudaCompletion, _FutureCompletion
 from tierweave.runtime.fused import _ExecutionLease
 
@@ -71,6 +71,44 @@ class CloseDrainTests(unittest.TestCase):
         backend._communication_pools = {"cpu": mock.Mock(), "device": mock.Mock()}
         backend._release_device = mock.Mock()
         return backend
+
+    def test_record_failure_after_a_transfer_keeps_the_stream_and_lease_until_drain(self):
+        from test_fused_runtime import backend_fixture
+
+        for failed_drain in (False, True):
+            with self.subTest(failed_drain=failed_drain):
+                backend, cuda, _ = backend_fixture()
+                stream = backend._streams[Lane.D2H]
+                stream.synchronize = mock.Mock(side_effect=RuntimeError("stream drain failed") if failed_drain else None)
+                event, retired, storage = mock.Mock(), mock.Mock(), object()
+                event.record.side_effect = RuntimeError("event record failed")
+                cuda.Event = lambda: event
+                backend._release_device = mock.Mock()
+
+                def launch(ctx):
+                    ctx.retain(storage)
+                    backend.retire_on_close(retired)
+
+                with self.assertRaisesRegex(RuntimeError, "event record failed"):
+                    backend.submit(Task("download", Lane.D2H, launch), {})
+                completion, = backend._pending
+                context = next(value for value in completion._retained if isinstance(value, TaskContext))
+                self.assertIn(storage, context.retained)
+                stream.synchronize.assert_not_called()
+                if failed_drain:
+                    with self.assertRaisesRegex(RuntimeError, "stream drain failed"):
+                        backend.close()
+                    self.assertEqual(backend._pending, [completion])
+                    self.assertIn(context, completion._retained)
+                    retired.assert_not_called()
+                    backend._release_device.assert_not_called()
+                else:
+                    backend.close()
+                    self.assertEqual(backend._pending, [])
+                    self.assertFalse(completion._retained)
+                    retired.assert_called_once()
+                stream.synchronize.assert_called_once()
+                event.synchronize.assert_not_called()
 
     def test_observed_action_failure_cannot_hide_new_event_drain_failure(self):
         action_error = ValueError("action failed")

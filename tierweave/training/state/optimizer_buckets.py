@@ -74,8 +74,8 @@ def plan_cpu_optimizer_work(
     eligible: dict[str, bool] = {}
     for bucket in buckets:
         if (rank not in bucket.owner_ranks or bucket.optimizer_unit is not None or
-                (bucket.gradient_residency, bucket.master_weight_residency, bucket.optimizer_state_residency)
-                != ("cpu", "cpu", "cpu")):
+                not (bucket.gradient_residency == "cpu" or bucket.host_gradient_reduction) or
+                (bucket.master_weight_residency, bucket.optimizer_state_residency) != ("cpu", "cpu")):
             continue
         kinds = []
         for key in bucket.keys:

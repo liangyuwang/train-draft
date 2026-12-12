@@ -51,14 +51,14 @@ class RecordingCommunicator:
         return tensor
 
 
-def fixture(rank, *, gradient="device", master="cpu", state="cpu", clipping=1.0,
+def fixture(rank, *, gradient="device", reduction=None, master="cpu", state="cpu", clipping=1.0,
             finite=True, custom_orders=None, canonical=0):
     subgroups = (GroupSpec("optimizer/a", "optimizer_shard", (0, 1)),
                  GroupSpec("optimizer/b", "optimizer_shard", (2, 3)))
     ownership = tuple(OptimizerOwnership(group, group.ranks[0]) for group in subgroups)
     bucket = BucketLayout("packed", ("weight",), "world", 0, canonical,
         "bfloat16", "resident", 2, (ParameterRegion("weight", 0, 2, (1, 2)),),
-        gradient_residency=gradient, master_weight_residency=master,
+        gradient_residency=gradient, gradient_reduction_device=reduction, master_weight_residency=master,
         optimizer_state_residency=state, optimizer_owners=ownership)
     group_specs = (GroupSpec("world", "world", (0, 1, 2, 3)), *subgroups, bucket.owner_group)
     communicator = RecordingCommunicator(rank, group_specs)
@@ -86,6 +86,54 @@ def fixture(rank, *, gradient="device", master="cpu", state="cpu", clipping=1.0,
 
 
 class HybridUpdateGraphTests(unittest.TestCase):
+    def test_host_reduction_of_device_accumulators_uses_private_subgroup_and_owner_buffers(self):
+        manifests = {}
+        for rank in range(4):
+            graph, store, comm, bucket, plan = fixture(rank, reduction="cpu")
+            manifests[rank] = plan.manifest
+            source = "step0/reduce/packed/host_copy"
+            retire = "step0/reduce/packed/host_retire"
+            reduce = graph.tasks[plan.subgroup_reduction_ids[bucket.id]]
+            self.assertEqual((graph.tasks[source].lane, graph.tasks[source].dependencies), (Lane.D2H, ("backward",)))
+            self.assertEqual((reduce.lane, reduce.dependencies), (Lane.CPU_COMM, (source,)))
+            self.assertIn(reduce.id, graph.tasks[retire].dependencies)
+            wire, owner = object(), object()
+            reduce.action(TaskContext(reduce.id, {source: SimpleNamespace(tensor=wire)}, None))
+            self.assertEqual(comm.calls[-1], ("reduce", bucket.optimizer_group_for(rank).name, bucket.owner_for(rank), wire))
+            ready = plan.reduction_ids[bucket.id]
+            if bucket.owner_for(rank) == rank:
+                store.owner_reduced_bucket = lambda _: owner
+                sync = graph.tasks[ready]
+                self.assertEqual((sync.lane, sync.dependencies), (Lane.CPU_COMM, (retire,)))
+                sync.action(TaskContext(sync.id, {}, None))
+                self.assertEqual(comm.calls[-1], ("cpu_all_reduce", bucket.owner_group.name, "sum", owner))
+                self.assertEqual(graph.tasks[plan.local_statistics_ids["weight"]].dependencies, (ready,))
+            else:
+                self.assertEqual(ready, retire)
+            publish = graph.tasks[plan.publication_ids[bucket.id]]
+            self.assertEqual((publish.lane, publish.communication_queue), (Lane.COMM, bucket.optimizer_group_for(rank).name))
+        validate_manifests(tuple(comm.specs.values()), manifests)
+
+    def test_host_staging_window_follows_declared_reduction_order_without_waiting_on_owner_sync(self):
+        _, store, comm, first, _ = fixture(0, reduction="cpu")
+        second = replace(first, id="second", keys=("other",), regions=(ParameterRegion("other", 0, 2, (1, 2)),))
+        store.entries["other"] = store.entries["weight"]
+        store.buckets[second.id] = second
+        store.layout_plan = SimpleNamespace(buckets=(first, second), bucket_ids=(first.id, second.id))
+        graph = TaskGraph()
+        graph.add(Task("ready", Lane.CPU, lambda _: None))
+        keys = ("weight", "other")
+        orders = {"reduce/second": 0, "reduce/packed": 1, "owner_sync/second": 2, "owner_sync/packed": 3,
+                  "publish/packed": 4, "publish/second": 5}
+        config = SimpleNamespace(optimizer_window=2, grad_transfer_window=1, check_finite=False, max_grad_norm=None)
+        builder = UpdateGraphBuilder(store, keys, keys, config, comm, dict.fromkeys(keys, "world"), 0,
+                                     communication_orders=orders)
+        builder.build(graph, begin_id="ready", last_backward=dict.fromkeys(keys, "ready"),
+                      reader_releases=dict.fromkeys(keys, ()))
+        self.assertIn("step0/reduce/second/host_retire", graph.tasks["step0/reduce/packed/host_copy"].dependencies)
+        self.assertNotIn("step0/owner_sync/second", graph.tasks["step0/reduce/packed/host_copy"].dependencies)
+        graph.validate()
+
     def test_manifests_reduce_and_publish_within_subgroups_and_sync_only_owners(self):
         manifests = {}
         for rank in range(4):

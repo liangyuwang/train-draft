@@ -17,7 +17,7 @@ from tierweave.training.state.layout import ParameterLayoutSpec
 
 
 def fixture(*, multiple_groups=False, group_bytes=1, local_units=(), device_master_keys=(), device_state_units=(),
-            ordinary_cpu=False):
+            ordinary_cpu=False, reduction_device=None):
     world = GroupSpec("world", "world", (0, 1, 2, 3))
     tps = (GroupSpec("tp/0", "tp", (0, 1)), GroupSpec("tp/1", "tp", (2, 3)))
     dps = (GroupSpec("dp/0", "replica", (0, 2)), GroupSpec("dp/1", "replica", (1, 3)))
@@ -30,7 +30,7 @@ def fixture(*, multiple_groups=False, group_bytes=1, local_units=(), device_mast
             key = f"{unit}/part/{shard_index}"
             shard = ParameterShard("weight", (8, 4), 0, ((4 * shard_index, 4 * shard_index + 4),))
             parameters.append(ParameterLayoutSpec(key, shard.local_shape, 0, dp.name, owner_rank=owners[shard_index],
-                gradient_residency="cpu" if ordinary_cpu else "device",
+                gradient_residency="cpu" if ordinary_cpu else "device", gradient_reduction_device=reduction_device,
                 master_weight_residency="device" if key in device_master_keys else "cpu",
                 optimizer_state_residency="device" if unit in device_state_units else "cpu"))
             for rank in dp.ranks:

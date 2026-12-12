@@ -15,7 +15,7 @@ from ...runtime.parameter_layout import (
     allocate_layout_batch, complete_layouts, copy_layout_tensors, packed_view, prepare_layout_transfer,
 )
 
-from .records import GradientTransfer
+from .records import GradientReductionTransfer, GradientTransfer
 
 
 class _GradientLifecycle:
@@ -70,7 +70,67 @@ class _GradientLifecycle:
         return self.entries[key].version
 
     def gradient(self, key: str) -> Any:
+        """Accumulation tensor on its configured device."""
         return self.entries[key].gradient
+
+    def optimizer_gradient(self, key: str) -> Any:
+        """Owner's optimizer input, valid after this step's reduction and owner sync."""
+        entry = self.entries[key]
+        self._require_owner(entry)
+        if entry.spec.host_gradient_reduction:
+            return self._owner_reduced_gradients[key]
+        return entry.gradient
+
+    def owner_reduced_bucket(self, bucket_id: str) -> Any:
+        return self._owner_reduced_buckets[bucket_id]
+
+    def stage_gradient_reduction(self, bucket_id: str, ctx: TaskContext) -> GradientReductionTransfer:
+        """D2H after the last contribution, into a private slot on every rank."""
+        bucket = self.buckets[bucket_id]
+        if not bucket.host_gradient_reduction:
+            raise ValueError("CPU reduction staging requires device accumulation and CPU reduction")
+        source = self.bucket_gradient(bucket_id)
+        with self.lock:
+            self._check_transfer_bindings(ctx)
+            version = self.entries[bucket.keys[0]].version
+            host = self.pool.allocate({"gradient": source}, group=(
+                "gradient_reduction" if self.weights.slots_configured else None))
+            packet = GradientReductionTransfer(bucket_id, version, host)
+            self._arm_transfer_retirement(packet, ctx)
+        ctx.retain(source, packet)
+        try:
+            packet.tensor.copy_(source.detach(), non_blocking=True)
+        except BaseException as error:
+            # The device may already have enqueued part of the copy.
+            try:
+                complete = self.device_operations.complete_external_event
+                if complete is not None:
+                    complete(resources=(self, source, packet))
+                with self.lock:
+                    packet.discard()
+                    self._live_cpu_transfers.pop(id(packet), None)
+            except BaseException as cleanup_error:
+                raise error from cleanup_error
+            raise
+        return packet
+
+    def finish_gradient_reduction(self, bucket_id: str, packet: GradientReductionTransfer,
+                                  ctx: TaskContext) -> Any:
+        """Release each rank's transfer slot before global norm acceptance."""
+        with self.lock:
+            bucket = self.buckets[bucket_id]
+            if packet.bucket_id != bucket_id or packet.host.pool is not self.pool or packet.host.released:
+                raise RuntimeError("CPU reduction received a stale or mismatched bucket")
+            try:
+                if packet.version != self.entries[bucket.keys[0]].version:
+                    raise RuntimeError("CPU reduction received a stale version")
+                target = self._owner_reduced_buckets.get(bucket_id)
+                if target is not None:
+                    target.copy_(packet.tensor)
+                return target
+            finally:
+                packet.discard()
+                self._live_cpu_transfers.pop(id(packet), None)
 
     def accumulate(self, key: str, gradient: Any) -> None:
         if self.entries[key].spec.gradient_residency == "cpu":

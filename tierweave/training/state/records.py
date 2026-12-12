@@ -11,14 +11,14 @@ from weakref import WeakMethod
 
 from ...core.precision import DEFAULT_WEIGHT_DTYPE
 from ...core.cache import VersionedDict
-from ..policy.contracts import DEFAULT_GRAD_STORAGE_DTYPE
+from ..policy.contracts import DEFAULT_GRAD_STORAGE_DTYPE, _GradientReductionPlacement, validate_gradient_reduction_device
 from ...runtime.memory import HostBatch
 from ...runtime.weights import Residency, WeightEntry, WeightSpec
 from ..optimizers import OptimizerConfig
 
 
 @dataclass(frozen=True)
-class ParameterSpec:
+class ParameterSpec(_GradientReductionPlacement):
     """One registered local parameter with this rank's master-weight owner.
 
     A block may register multiple parameters with different owners. Ownership
@@ -40,8 +40,11 @@ class ParameterSpec:
     master_weight_residency: str = "cpu"
     optimizer_state_residency: str = "cpu"
     grad_storage_dtype: str = DEFAULT_GRAD_STORAGE_DTYPE
+    gradient_reduction_device: str | None = None
 
     def __post_init__(self) -> None:
+        validate_gradient_reduction_device(self.gradient_reduction_device, self.gradient_residency,
+                                           self.master_weight_residency, self.optimizer_state_residency)
         WeightSpec(self.key, self.owner_rank, self.residency, self.dtype)
         if not isinstance(self.optimizer, OptimizerConfig):
             raise TypeError("optimizer must be an OptimizerConfig")
@@ -193,6 +196,25 @@ class GradientTransfer:
     keys: tuple[str, ...]
     host: HostBatch
     gradients: dict[str, Any] = field(default_factory=dict)
+
+@dataclass
+class GradientReductionTransfer:
+    """A rank-private receive slot held through CPU reduction completion."""
+
+    bucket_id: str
+    version: int
+    host: HostBatch
+    cancel_retirement: Callable[[], None] | None = None
+
+    @property
+    def tensor(self) -> Any:
+        return self.host.tensors["gradient"]
+
+    def discard(self) -> None:
+        self.host.release()
+        if self.cancel_retirement is not None:
+            self.cancel_retirement()
+            self.cancel_retirement = None
 
 @dataclass
 class CpuOptimizerUpdate:

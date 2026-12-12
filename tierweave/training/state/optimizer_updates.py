@@ -39,7 +39,7 @@ class _OptimizerUpdates:
     def copy_cpu_adamw_gradients(self, bucket_id: str | BucketLayout, ctx: TaskContext) -> GradientTransfer:
         """D2H lane after reduction. Only this owner's selected regions cross the link."""
         bucket = self._update_bucket(bucket_id)
-        if bucket.gradient_residency != "device":
+        if bucket.gradient_residency != "device" or bucket.host_gradient_reduction:
             raise ValueError("Gradient download requires a device-gradient bucket")
         # The reduction and retirement edges protect this persistent gradient.
         # Other buckets may concurrently run a fused CPU commit under the store lock.
@@ -88,7 +88,8 @@ class _OptimizerUpdates:
             raise RuntimeError("CPU AdamW received a stale or mismatched gradient packet")
         with self.lock, torch.no_grad():
             try:
-                cpu_gradient = isinstance(bucket, CpuOptimizerBucket) or bucket.gradient_residency == "cpu"
+                cpu_gradient = (isinstance(bucket, CpuOptimizerBucket) or bucket.gradient_residency == "cpu"
+                                or bucket.host_gradient_reduction)
                 if (gradients is None) != cpu_gradient:
                     raise ValueError("CPU AdamW gradient packet does not match the declared placement")
                 if (isinstance(coefficient, bool) or not isinstance(coefficient, (float, int))
@@ -99,16 +100,16 @@ class _OptimizerUpdates:
                     entry = self.entries[region.key]
                     self._require_owner(entry)
                     self._require_cpu_components(entry)
-                    if cpu_gradient != (entry.spec.gradient_residency == "cpu"):
+                    if cpu_gradient != (entry.spec.gradient_residency == "cpu" or entry.spec.host_gradient_reduction):
                         raise ValueError("CPU AdamW region differs from the declared gradient placement")
                     if (entry.active_leases or version != entry.version or entry.master_version != version
                             or entry.weight.pending_version is not None
-                            or (gradients is not None and (entry.weight.backing_version != version
-                                or (bucket.residency == "resident" and entry.gpu_version != version)))):
+                            or (entry.spec.gradient_residency == "device" and (entry.weight.backing_version != version
+                                or (entry.spec.residency.value == "resident" and entry.gpu_version != version)))):
                         raise RuntimeError("CPU AdamW commit conflicts with readers or version ordering")
                     if entry.master.shape != region.shape or entry.backing.shape != region.shape:
                         raise ValueError("CPU AdamW master and backing must match the planned region")
-                    gradient = (entry.gradient if gradients is None else gradients.host.tensors["gradient"].narrow(
+                    gradient = (self.optimizer_gradient(region.key) if gradients is None else gradients.host.tensors["gradient"].narrow(
                         0, region.offset_elements, region.numel).view(region.shape))
                     requests.append((entry.master, gradient, entry.optimizer_state,
                                      resolve_optimizer_config(entry.spec.optimizer, ctx), entry.optimizer_step + 1))
@@ -122,7 +123,7 @@ class _OptimizerUpdates:
                     entry.optimizer_step += 1
                     entry.master_version = version + 1
                     # CPU-gradient publication owns its shared backing reader fence.
-                    if gradients is not None:
+                    if entry.spec.gradient_residency == "device":
                         self.weights.prepare_publication(key, entry.master, version + 1)
                 return version + 1
             finally:
@@ -297,21 +298,17 @@ class _OptimizerUpdates:
         bucket = self.buckets[bucket_id] if isinstance(bucket_id, str) else bucket_id
         bucket_id = bucket.id
         work = isinstance(bucket, CpuOptimizerBucket)
-        bindings = ctx.bindings if ctx is not None else None
-        register_retirement = getattr(ctx.backend, "retire_on_close", None) if ctx is not None else None
         directions, states, inputs = {}, {}, {}
         versions, steps = set(), {}
         with self.lock, torch.no_grad():
-            if (bindings is not None and self._aborted_cpu_optimizer_bindings is not None
-                    and self._aborted_cpu_optimizer_bindings() is bindings):
-                raise RuntimeError("CPU optimizer work belongs to a failed step")
+            self._check_transfer_bindings(ctx)
             requests, transforms = [], []
             for key in bucket.keys:
                 entry = self.entries[key]
                 self._require_owner(entry)
                 self._require_cpu_components(entry)
-                if entry.spec.gradient_residency != "cpu":
-                    raise ValueError("CPU update requires CPU gradient placement")
+                if entry.spec.gradient_residency != "cpu" and not entry.spec.host_gradient_reduction:
+                    raise ValueError("CPU update requires a CPU reduced gradient")
                 if entry.master_version != entry.version or entry.weight.pending_version is not None:
                     raise RuntimeError("CPU optimizer input has an unpublished version")
                 versions.add(entry.version)
@@ -319,7 +316,7 @@ class _OptimizerUpdates:
                 config = resolve_optimizer_config(entry.spec.optimizer, ctx)
                 algorithm = get_optimizer(config)
                 plan = algorithm.plan(tuple(entry.backing.shape), config)
-                requests.append((entry.gradient, entry.optimizer_state, config, steps[key]))
+                requests.append((self.optimizer_gradient(key), entry.optimizer_state, config, steps[key]))
                 transforms.append(plan.has_cpu_transform)
             if len(versions) != 1 or (not work and len(set(steps.values())) != 1):
                 raise RuntimeError("CPU optimizer bucket has inconsistent versions/steps")
@@ -341,14 +338,8 @@ class _OptimizerUpdates:
                 group = f"{slot_group}_in" if self.weights.slots_configured else None
                 host = self.pool.allocate(inputs, copy=True, group=group)
             packet = CpuOptimizerUpdate(bucket_id, versions.pop(), steps, directions, states, host, slot_group=slot_group)
-            if host is not None and callable(register_retirement):
-                try:
-                    packet.cancel_retirement = register_retirement(packet.discard)
-                except BaseException:
-                    host.release()
-                    raise
-            elif host is not None and bindings is not None:
-                self._live_cpu_optimizer_work[id(packet)] = (bindings, packet)
+            if host is not None:
+                self._arm_transfer_retirement(packet, ctx)
             return packet
 
     def load_cpu_transform(self, update: CpuOptimizerUpdate, ctx: TaskContext) -> CpuOptimizerUpdate:
@@ -420,10 +411,12 @@ class _OptimizerUpdates:
                     state.copy_(update.states[key][name])
                 entry.optimizer_step = update.steps[key]
                 entry.master_version = update.version + 1
+                if entry.spec.host_gradient_reduction:
+                    self.weights.prepare_publication(key, entry.master, update.version + 1)
             # Shared backing is deliberately untouched until every local
             # replica has finished reading its old weights (host publication).
             update.discard()
-            self._live_cpu_optimizer_work.pop(id(update), None)
+            self._live_cpu_transfers.pop(id(update), None)
             return update.version + 1
 
     def abort_cpu_optimizer_work(self, bindings: Any, backend: Any) -> None:
@@ -433,14 +426,14 @@ class _OptimizerUpdates:
         with self.lock:
             # A submitted CPU prepare may still be queued when its sibling
             # fails. Prevent it from acquiring a lease after this inventory.
-            self._aborted_cpu_optimizer_bindings = weakref.ref(bindings)
-            packets = tuple(packet for owner, packet in self._live_cpu_optimizer_work.values() if owner is bindings)
+            self._aborted_transfer_bindings = weakref.ref(bindings)
+            packets = tuple(packet for owner, packet in self._live_cpu_transfers.values() if owner is bindings)
         if packets:
             backend.close()
             with self.lock:
                 for packet in packets:
                     packet.discard()
-                    self._live_cpu_optimizer_work.pop(id(packet), None)
+                    self._live_cpu_transfers.pop(id(packet), None)
 
     def stage_component_update(self, bucket_id: str, coefficient: float = 1.0) -> ComponentOptimizerUpdate:
         """CPU task: stage only CPU-resident optimizer inputs after reduction."""

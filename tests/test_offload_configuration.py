@@ -21,7 +21,7 @@ class OffloadConfigurationTests(unittest.TestCase):
         registry = get_offload_registry()
         result = registry.validate({})
         self.assertTrue(result.valid)
-        expected = dict(zip(COMPONENTS, (True, False, False, True)))
+        expected = dict(zip(COMPONENTS, (True, False, False, True)), gradient_reduction_device=None)
         self.assertEqual(asdict(OffloadPolicy()), expected)
         self.assertEqual(dict(result.resolved), {f"offload.{name}": value for name, value in expected.items()})
         signature = inspect.signature(OffloadPolicy)
@@ -45,8 +45,8 @@ class OffloadConfigurationTests(unittest.TestCase):
                 if supported:
                     with warnings.catch_warnings(record=True) as emitted:
                         warnings.simplefilter("always")
-                        self.assertEqual(asdict(OffloadPolicy(**values)), values)
-                        self.assertEqual(asdict(OffloadPolicy.from_components(selected)), values)
+                        self.assertEqual(asdict(OffloadPolicy(**values)), dict(values, gradient_reduction_device=None))
+                        self.assertEqual(asdict(OffloadPolicy.from_components(selected)), dict(values, gradient_reduction_device=None))
                     self.assertEqual(len(emitted), 2 if values["grad"] else 0)
                     self.assertTrue(all(item.category is RuntimeWarning for item in emitted))
                 else:
@@ -58,6 +58,19 @@ class OffloadConfigurationTests(unittest.TestCase):
                     self.assertEqual(result.warnings, ())
                     with self.assertRaises(ValueError):
                         OffloadPolicy(**values)
+
+    def test_cpu_reduction_of_device_gradients_is_explicit_and_requires_cpu_owner_components(self):
+        registry = get_offload_registry()
+        name = "offload.gradient_reduction_device"
+        for result in (registry.validate({name: "cpu"}), registry.parse_args([f"--{name}=cpu"])):
+            self.assertTrue(result.valid)
+            self.assertFalse(result.resolved["offload.grad"])
+            self.assertEqual(result.resolved[name], "cpu")
+        for settings in ({"master_weight": False}, {"optim_state": False}):
+            with self.subTest(settings=settings), self.assertRaisesRegex(ValueError, "requires CPU master"):
+                OffloadPolicy(gradient_reduction_device="cpu", **settings)
+        with self.assertRaisesRegex(ValueError, "CPU gradient accumulation"):
+            OffloadPolicy(grad=True, gradient_reduction_device="device")
 
     def test_complete_lists_and_empty_gpu_selection(self):
         fields = ("master_weight", "weight", "grad", "optim_state")
@@ -71,7 +84,7 @@ class OffloadConfigurationTests(unittest.TestCase):
                         OffloadPolicy.from_components(components)
                 else:
                     policy = OffloadPolicy.from_components(components)
-                    self.assertEqual(asdict(policy), values)
+                    self.assertEqual(asdict(policy), dict(values, gradient_reduction_device=None))
         self.assertEqual(OffloadPolicy.from_components([]),
                          OffloadPolicy(master_weight=False, optim_state=False))
 
@@ -83,7 +96,7 @@ class OffloadConfigurationTests(unittest.TestCase):
             self.assertTrue(result.valid)
             self.assertEqual(dict(result.resolved), {
                 "offload.master_weight": True, "offload.weight": False,
-                "offload.grad": True, "offload.optim_state": True,
+                "offload.grad": True, "offload.optim_state": True, "offload.gradient_reduction_device": None,
             })
 
     def test_cpu_accumulation_reports_rounding_warning_without_rejecting_equivalent_update(self):
@@ -143,7 +156,7 @@ class OffloadConfigurationTests(unittest.TestCase):
         registry = get_offload_registry()
         document = json.loads(registry.to_json())
         options = {option["name"]: option for option in document["options"]}
-        self.assertEqual(set(options), {f"offload.{name}" for name in COMPONENTS})
+        self.assertEqual(set(options), {f"offload.{name}" for name in (*COMPONENTS, "gradient_reduction_device")})
         numerics = {
             "master_weight": "changes", "weight": "conditional",
             "grad": "changes", "optim_state": "changes",

@@ -19,14 +19,14 @@ from .optimizer_tasks import prepare_optimizer_parameters, plan_optimizer_tasks
 
 DEFAULT_BUCKET_TARGET_BYTES = 256 << 20
 _DTYPE_WIDTH = {"bfloat16": 2, "float16": 2, "float32": 4}
-_PlacementDomain = tuple[int, str, str, str, str, str, str, str, str]
+_PlacementDomain = tuple[int, str, str, str, str, str, str, str, str, str]
 _BucketCandidate = tuple[_PlacementDomain, tuple[ParameterLayoutSpec, ...], int | None]
 
 
 def _placement_domain(item: ParameterLayoutSpec | BucketLayout) -> _PlacementDomain:
     return (item.stage, item.group, item.dtype, item.residency, item.gradient_residency,
             item.master_weight_residency, item.optimizer_state_residency, item.grad_storage_dtype,
-            item.optimizer_unit or "")
+            item.optimizer_unit or "", item.effective_gradient_reduction_device)
 
 
 def _integer(value: int, name: str, *, positive: bool = False) -> None:
@@ -44,14 +44,14 @@ def _regions(parameters: Sequence[ParameterLayoutSpec]) -> tuple[ParameterRegion
 
 def _round_trip_cost(
     topology: ResourceTopology | None, kind: str, source: int, target: int,
-    outbound_bytes: int, return_bytes: int,
+    outbound_bytes: int, return_bytes: int, *, return_kind: str | None = None,
 ) -> float | None:
     """Endpoint-transfer estimate; excludes local arithmetic and backend trees."""
     if source == target:
         return 0.0
     if topology is None:
         return None
-    forward, backward = topology.link(kind, source, target), topology.link(kind, target, source)
+    forward, backward = topology.link(kind, source, target), topology.link(return_kind or kind, target, source)
     if forward is None or backward is None:
         return None
     try:
@@ -194,8 +194,8 @@ def _assign_owners(
         for selected in sorted(selected_groups):
             if owner in selected:
                 continue
-            costs = [_round_trip_cost(topology, "cpu" if domain[4] == "cpu" else "device",
-                                      rank, owner, gradient_bytes, backing_bytes) for rank in selected]
+            costs = [_round_trip_cost(topology, domain[9], rank, owner, gradient_bytes, backing_bytes,
+                                      return_kind=domain[4]) for rank in selected]
             if any(cost is None for cost in costs):
                 return None
             total += min(costs)
@@ -206,7 +206,9 @@ def _assign_owners(
         members = used_groups[domain[1]].ranks
         possible = (constraint,) if constraint is not None else members
         required = sum(item.owner_state_bytes for item in items)
-        required_cpu = sum(item.owner_cpu_state_bytes for item in items)
+        required_cpu = sum(item.owner_cpu_state_bytes + (
+            item.numel * _DTYPE_WIDTH[item.grad_storage_dtype] if item.host_gradient_reduction else 0)
+            for item in items)
         elapsed = sum(item.optimizer_seconds for item in items if item.optimizer_seconds is not None)
         feasible = []
         for rank in possible:
@@ -322,6 +324,10 @@ def _plan_storage(
     by_bucket = {bucket.id: bucket for bucket in buckets}
     for shard in shards:
         items = [by_key[key] for identifier in shard.bucket_ids for key in by_bucket[identifier].keys]
+        for dtype in sorted({item.grad_storage_dtype for item in items if item.host_gradient_reduction}):
+            reduced = [item for item in items if item.host_gradient_reduction and item.grad_storage_dtype == dtype]
+            buffers.append(PersistentBufferSpec(f"{shard.id}/reduced_gradient/{dtype}", "reduced_gradient",
+                dtype, sum(item.numel for item in reduced), shard.owner_ranks, _regions(reduced), location="cpu"))
         master_locations = sorted({item.master_weight_residency for item in items})
         for location in master_locations:
             masters = [item for item in items if item.master_weight_residency == location]
@@ -566,6 +572,7 @@ def plan_bucket_layout(
         f"bucket{index}", tuple(item.key for item in items), domain[1], domain[0], owners[index],
         domain[2], domain[3], sum(item.numel for item in items), _regions(items),
         domain[4], domain[5], domain[6], domain[7], bindings[index], domain[8] or None,
+        gradient_reduction_device=domain[9] if domain[9] != domain[4] else None,
     ) for index, (domain, items, _) in enumerate(candidates))
 
     shards, buffers, hierarchies = _plan_storage(buckets, domains, used_groups, by_key, topology, cpu_ranks)

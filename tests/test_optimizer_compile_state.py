@@ -35,7 +35,8 @@ class OptimizerCompileStateTests(unittest.TestCase):
         return run
 
     def make_store(self, configurations, *, options, placements=None, planned=True, matrix_batch_bytes=0,
-                   bucket_target_bytes=65536):
+                   bucket_target_bytes=65536, gradient_reduction_device=None, grad_storage_dtype="float32",
+                   device="cpu"):
         torch = self.torch
         placements = placements or [(Residency.RESIDENT, "device", "device", "device")] * len(configurations)
         values, specs, declarations = {}, {}, []
@@ -43,18 +44,20 @@ class OptimizerCompileStateTests(unittest.TestCase):
             key = f"weight{index}"
             values[key] = torch.arange(6, dtype=torch.float32).reshape(3, 2) * .1 + index * .2
             specs[key] = ParameterSpec(key, dtype="float32", optimizer=config, residency=residency,
+                gradient_reduction_device=gradient_reduction_device, grad_storage_dtype=grad_storage_dtype,
                 gradient_residency=gradient, master_weight_residency=master, optimizer_state_residency=state)
             declarations.append(ParameterLayoutSpec(key, (3, 2), 0, "replicas", dtype="float32",
+                gradient_reduction_device=gradient_reduction_device, grad_storage_dtype=grad_storage_dtype,
                 residency=residency.value, state_names=get_optimizer(config).plan((3, 2), config).state_names,
                 gradient_residency=gradient, master_weight_residency=master, optimizer_state_residency=state))
         if planned:
             layout = plan_bucket_layout(declarations, (GroupSpec("replicas", "dense_dp", (0,)),),
                 rank_stages={0: 0}, rank_hosts={0: 0}, bucket_target_bytes=bucket_target_bytes)
-            store = ParameterStore.from_plan(layout, specs, values, device="cpu", max_pinned_bytes=1 << 20,
+            store = ParameterStore.from_plan(layout, specs, values, device=device, max_pinned_bytes=1 << 20,
                                               optimizer_compile_options=options,
                                               optimizer_matrix_batch_bytes=matrix_batch_bytes)
         else:
-            store = ParameterStore("cpu", max_pinned_bytes=1 << 20, optimizer_compile_options=options)
+            store = ParameterStore(device, max_pinned_bytes=1 << 20, optimizer_compile_options=options)
             for key, spec in specs.items():
                 store.register(spec, values[key])
         self.addCleanup(store.close)
@@ -181,6 +184,34 @@ class OptimizerCompileStateTests(unittest.TestCase):
         with TorchBackend("cpu", cpu_workers=2) as backend:
             Executor(backend).run(graph, outputs=result.commits)
         return graph, result
+
+    def test_host_reduced_bfloat16_inputs_use_cpu_optimizer_math_and_preserve_skipped_steps(self):
+        configs = [self.config(kind) for kind in ("adamw", "muon")]
+        stores = [self.make_store(configs, options=options, gradient_reduction_device="cpu",
+                                  grad_storage_dtype="bfloat16",
+                                  placements=[(Residency.RESIDENT, "device", "cpu", "cpu")] * 2)
+                  for options in (None, {"backend": self.aot_backend})]
+        masters = {key: entry.master.clone() for key, entry in stores[0].entries.items()}
+        states = {key: {name: tensor.clone() for name, tensor in entry.optimizer_state.items()}
+                  for key, entry in stores[0].entries.items()}
+        for version, enabled in enumerate((True, False, True)):
+            grads = self.gradients(stores[0], version)
+            count = 1 + int(version == 2)
+            if enabled:
+                for key, config in zip(masters, configs):
+                    algorithm = get_optimizer(config)
+                    quantized = grads[key].to(self.torch.bfloat16).float()
+                    direction, states[key] = algorithm.update_direction(quantized, states[key], config, count)
+                    algorithm.apply_master_(masters[key], direction, config)
+            for store in stores:
+                self.run_graph_step(store, version, enabled=enabled)
+                for key, entry in store.entries.items():
+                    self.torch.testing.assert_close(store.optimizer_gradient(key), grads[key].to(self.torch.bfloat16))
+                    self.torch.testing.assert_close(entry.master, masters[key])
+                    self.torch.testing.assert_close(entry.optimizer_state, states[key])
+                    self.assertEqual((entry.version, entry.optimizer_step), (version + 1, count))
+                self.assert_drained(store)
+        self.assertTrue(self.compiled_calls)
 
     def make_mixed_cpu_store(self):
         configs = [self.config(kind) for kind in ("adamw", "muon", "adamw", "muon")]
@@ -330,6 +361,67 @@ class OptimizerCompileStateTests(unittest.TestCase):
         self.assertTrue(all(lease.released for lease in leases))
         self.assertTrue(all(e.version == e.master_version == e.optimizer_step == 0 for e in store.entries.values()))
         self.assert_drained(store)
+
+    def test_cuda_host_reduction_reuses_one_pinned_slot_and_publishes_cpu_adamw(self):
+        from tierweave.training import Microbatch, TrainingEngine
+        from tierweave.training.adapters.contracts import Invocation
+        from tierweave.training.adapters.functional import FunctionalBlock
+
+        torch = self.torch
+        if not torch.cuda.is_available():
+            self.skipTest("Requires CUDA for pinned D2H and weight publication")
+        config = self.config("adamw")
+        store = self.make_store([config] * 3, options=None, device="cuda",
+            placements=[(Residency.RESIDENT, "device", "cpu", "cpu")] * 3,
+            bucket_target_bytes=24, gradient_reduction_device="cpu")
+        self.assertEqual(len(store.bucket_order), 3)
+
+        class Block(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weights = torch.nn.ParameterList(
+                    torch.nn.Parameter(entry.master.clone()) for entry in store.entries.values())
+
+            def forward(self, x):
+                return x @ sum(self.weights).T
+
+        reference = Block()
+        optimizer = torch.optim.AdamW(reference.parameters(), lr=config.lr, betas=(config.beta1, config.beta2),
+                                      eps=config.eps, weight_decay=config.weight_decay)
+        call = Invocation("block", FunctionalBlock(Block(), {f"weights.{i}": key
+                          for i, key in enumerate(store.entries)}))
+        inputs = torch.tensor([[1., 0.], [0., 1.]])
+        target = torch.tensor([[0., 1., 2.], [2., 0., 1.]])
+        batch = Microbatch(inputs.cuda(), target.cuda())
+        def loss(out, labels):
+            return (out - labels).square().sum()
+
+        slots = []
+        stage = store.stage_gradient_reduction
+        def observe_stage(bucket, ctx):
+            packet = stage(bucket, ctx)
+            self.assertTrue(packet.tensor.is_pinned())
+            slots.append(packet.tensor.data_ptr())
+            return packet
+
+        with TorchBackend("cuda", cpu_workers=2) as backend, patch.object(store, "stage_gradient_reduction", observe_stage):
+            engine = TrainingEngine(store, (call,), Executor(backend),
+                config=EngineConfig(prefetch_depth=1, grad_transfer_window=1, optimizer_window=1))
+            for version in (1, 2):
+                optimizer.zero_grad()
+                loss(reference(inputs), target).backward()
+                optimizer.step()
+                engine.train_step([batch], loss)
+                for (key, entry), parameter in zip(store.entries.items(), reference.weights):
+                    self.assertEqual((store.gradient(key).device.type, store.optimizer_gradient(key).device.type),
+                                     ("cuda", "cpu"))
+                    torch.testing.assert_close(store.optimizer_gradient(key), parameter.grad)
+                    torch.testing.assert_close(entry.master, parameter)
+                    torch.testing.assert_close(entry.gpu_weight.cpu(), parameter)
+                    self.assertEqual((entry.version, entry.master_version, entry.optimizer_step), (version,) * 3)
+                self.assert_drained(store)
+        self.assertEqual(len(slots), 6)
+        self.assertEqual(len(set(slots)), 1)
 
     def test_compiled_bucket_rechecks_batch_membership_with_live_controls_and_steps(self):
         torch = self.torch

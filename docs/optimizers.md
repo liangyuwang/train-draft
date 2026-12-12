@@ -460,13 +460,20 @@ matrix and FP32 result cross it. AdamW has no continuation and completes this pa
 
 Ordinary eager AdamW updates a CPU master and its two CPU moments together with
 PyTorch's fused CPU AdamW kernel. CPU-gradient buckets use their reduced gradients
-in place. For device-gradient buckets the existing device collectives run first.
+in place. With device accumulation and the default reduction policy, device collectives run first.
 After any owner-copy synchronization and global finite/norm acceptance, each
 optimizer owner downloads its AdamW gradients in their storage dtype into a bounded
 host slot. The CPU task waits for the download and old-weight readers, converts
 the gradients to FP32, applies the accepted coefficient and updates the FP32 master
 and moments. Keys with the same effective optimizer controls share a native call.
-The original accumulated gradient remains available for inspection.
+With explicit CPU reduction, each rank transfers its accumulated bucket once.
+The owner consumes the reduced CPU view directly for statistics and AdamW;
+ordinary Muon uses its CPU preparation and device orthogonalization. Managed TP
+tasks pack the owner's reduced view into the existing gather. The update uses
+the original publication order and compute-weight placement in both routes.
+For this policy, `store.gradient(key)` exposes the local device accumulator
+and `store.optimizer_gradient(key)` exposes the owner's reduced result after
+reduction. See [gradient placement](cpu_offload.md).
 
 A mixed gradient bucket keeps its reduction and publication. With CPU gradients,
 master and state, the eager optimizer groups ordinary AdamW and Muon parameters
@@ -490,7 +497,7 @@ share the original per-gradient-bucket update window.
 Explicit optimizer compilation keeps the existing compiled math and replicated
 artifact protocol. An unavailable CPU kernel uses the FP32 phase implementation
 on CPU. A device master with CPU state keeps its component-update path.
-Device-gradient Muon and device-component paths run their phase sequence on the
+Device-reduced Muon and device-component paths run their phase sequence on the
 compute device with the corresponding state/component transfers.
 A matrix phase or a state named `momentum` alone never requests a device continuation.
 

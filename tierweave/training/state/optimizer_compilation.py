@@ -240,8 +240,8 @@ class _OptimizerCompilation:
                 # The global layout fixes the production path on every rank.
                 first = members[0][1]
                 bucket = self._optimizer_artifact_buckets[first[1]] if first[0] == "bucket" else None
-                cpu = bucket is not None and bucket.gradient_residency == "cpu" and (
-                    bucket.master_weight_residency == bucket.optimizer_state_residency == "cpu")
+                cpu = (bucket is not None and (bucket.gradient_residency == "cpu" or bucket.host_gradient_reduction)
+                       and bucket.master_weight_residency == bucket.optimizer_state_residency == "cpu")
                 for mode in (("prepare", "finish") if cpu else ("update",)):
                     sample, failure = None, None
                     with ExitStack() as scratch:

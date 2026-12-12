@@ -18,6 +18,32 @@ GLOBAL_NORM_DTYPE = "float32"
 _ACCUMULATION_DTYPES = frozenset({"bfloat16", "float32"})
 
 
+class _GradientReductionPlacement:
+    """The local accumulator and the DP reduction can live on different devices."""
+
+    gradient_residency: str
+    gradient_reduction_device: str | None
+
+    @property
+    def effective_gradient_reduction_device(self) -> str:
+        return self.gradient_reduction_device or self.gradient_residency
+
+    @property
+    def host_gradient_reduction(self) -> bool:
+        return self.gradient_residency == "device" and self.gradient_reduction_device == "cpu"
+
+
+def validate_gradient_reduction_device(
+    device: str | None, gradient_residency: str, master_residency: str, state_residency: str,
+) -> None:
+    if device not in (None, "cpu", "device"):
+        raise ValueError("gradient_reduction_device must be None, 'cpu' or 'device'")
+    if gradient_residency == "cpu" and device == "device":
+        raise ValueError("CPU gradient accumulation requires CPU gradient reduction")
+    if gradient_residency == "device" and device == "cpu" and (master_residency, state_residency) != ("cpu", "cpu"):
+        raise ValueError("CPU reduction of device gradients requires CPU master weights and optimizer state")
+
+
 @dataclass(frozen=True)
 class PrecisionPolicy(_PrecisionMetadata):
     """Block-level overrides; None inherits the parameter's existing metadata."""
@@ -40,7 +66,7 @@ class PrecisionPolicy(_PrecisionMetadata):
 
 
 @dataclass(frozen=True)
-class ParameterPrecision(_PrecisionMetadata):
+class ParameterPrecision(_PrecisionMetadata, _GradientReductionPlacement):
     """Effective precision and placement of one complete local optimization unit.
 
     Master weights, optimizer states and local gradient adds are FP32.
@@ -60,6 +86,7 @@ class ParameterPrecision(_PrecisionMetadata):
     optimizer_recipe: str | None = None
     optimizer_phases: tuple[OptimizerPhaseSpec, ...] = ()
     optimizer_cpu_offload_boundary: int | None = None
+    gradient_reduction_device: str | None = None
 
     def __post_init__(self) -> None:
         _text(self.key, "parameter key")
@@ -68,6 +95,9 @@ class ParameterPrecision(_PrecisionMetadata):
         _choice(self.weight_residency, frozenset({"resident", "streamed"}), "weight_residency")
         for name in ("gradient_residency", "master_weight_residency", "optimizer_state_residency"):
             _choice(getattr(self, name), frozenset({"cpu", "device"}), name)
+        validate_gradient_reduction_device(self.gradient_reduction_device, self.gradient_residency,
+                                           self.master_weight_residency, self.optimizer_state_residency)
+        object.__setattr__(self, "gradient_reduction_device", self.effective_gradient_reduction_device)
         _text(self.optimizer_kind, "optimizer_kind")
         if self.gradient_residency == "cpu" and self.grad_storage_dtype != "float32":
             raise ValueError("CPU gradients require float32 storage")
@@ -101,6 +131,7 @@ class ParameterPrecision(_PrecisionMetadata):
             "key": self.key, "weight_dtype": self.weight_dtype,
             "grad_storage_dtype": self.grad_storage_dtype, "weight_residency": self.weight_residency,
             "gradient_residency": self.gradient_residency,
+            "gradient_reduction_device": self.effective_gradient_reduction_device,
             "master_weight_residency": self.master_weight_residency,
             "optimizer_state_residency": self.optimizer_state_residency,
             "optimizer_kind": self.optimizer_kind, "muon_orthogonal_dtype": self.muon_orthogonal_dtype,

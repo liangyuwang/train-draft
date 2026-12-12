@@ -207,8 +207,11 @@ def compile_training_step(request: StepCompileRequest) -> CompiledStep:
                    tuple(dict.fromkeys((*final_dependencies, *lowerer.loss_copies)))))
     bind_topology_resources(
         graph, rank=request.store.rank, mesh=distributed_mesh, layout=request.layout_plan, manifest=manifest,
-        cpu_buckets={task: bucket for identifiers in (updates.subgroup_reduction_ids, updates.publication_ids)
-                     for bucket, task in identifiers.items()}, device_type=request.store.device.type,
+        cpu_buckets={identifiers[bucket.id]: bucket.id
+                     for bucket in (request.layout_plan.buckets if request.layout_plan is not None else ())
+                     if bucket.gradient_residency == "cpu"
+                     for identifiers in (updates.subgroup_reduction_ids, updates.publication_ids)
+                     if bucket.id in identifiers}, device_type=request.store.device.type,
     )
     graph.validate()
     from ...compiler.coalescing import propose_collective_batches

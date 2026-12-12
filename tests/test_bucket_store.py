@@ -18,6 +18,52 @@ class BucketStoreTests(unittest.TestCase):
         self.torch = torch
         self.ctx = TaskContext("cpu-test", {}, None)
 
+    def test_host_reduction_recycles_one_slot_and_keeps_owner_results_in_wire_dtype(self):
+        torch = self.torch
+        group = GroupSpec("replicas", "dense_dp", (0,))
+        config = OptimizerConfig(kind="adamw")
+        initial = {key: torch.zeros(3) for key in ("left", "right")}
+        specs = {key: ParameterSpec(key, optimizer=config, grad_storage_dtype="bfloat16",
+                                    gradient_reduction_device="cpu") for key in initial}
+        descriptions = tuple(ParameterLayoutSpec(key, (3,), 0, group.name, grad_storage_dtype="bfloat16",
+            state_names=("first_moment", "second_moment"), gradient_reduction_device="cpu") for key in initial)
+        layout = plan_bucket_layout(descriptions, (group,), rank_stages={0: 0}, bucket_target_bytes=6)
+        store = ParameterStore.from_plan(layout, specs, initial, device="cpu", max_pinned_bytes=4096)
+        self.addCleanup(store.close)
+        store.configure_slots(1, 1, grad_transfer_window=1)
+        snapshot = store.state_dict()
+        self.assertEqual(sum(b.nbytes for b in layout.buffers if b.kind == "reduced_gradient"), 12)
+        for index, bucket in enumerate(layout.buckets, start=1):
+            key, = bucket.keys
+            store.gradient(key).fill_(index)
+            packet = store.stage_gradient_reduction(bucket.id, self.ctx)
+            self.assertEqual(packet.tensor.dtype, torch.bfloat16)
+            packet.tensor.add_(10)
+            store.finish_gradient_reduction(bucket.id, packet, self.ctx)
+            self.assertEqual(store.pool.active_leases, 0)
+            self.assertEqual(store.gradient(key).tolist(), [index] * 3)
+        for index, bucket in enumerate(layout.buckets, start=1):
+            key, = bucket.keys
+            self.assertEqual(store.optimizer_gradient(key).tolist(), [index + 10] * 3)
+        store.load_state_dict(snapshot)
+        self.assertTrue(all(store.optimizer_gradient(key).count_nonzero().item() == 0 for key in initial))
+
+    def test_abandoned_reduction_holds_host_slot_until_backend_drain(self):
+        from tierweave.runtime import TorchBackend
+        store = ParameterStore("cpu", max_pinned_bytes=4096)
+        self.addCleanup(store.close)
+        config = OptimizerConfig(kind="adamw")
+        store.register(ParameterSpec("w", optimizer=config, gradient_reduction_device="cpu"),
+                       self.torch.ones(3))
+        store.configure_slots(1, 1, grad_transfer_window=1)
+        store.gradient("w").fill_(3)
+        with TorchBackend("cpu") as backend:
+            packet = store.stage_gradient_reduction("w", TaskContext("d2h", {}, backend))
+            self.assertEqual(store.pool.active_leases, 1)
+        self.assertTrue(packet.host.released)
+        self.assertEqual(store.pool.active_leases, 0)
+        self.assertEqual(store.optimizer_gradient("w").tolist(), [0, 0, 0])
+
     def make_store(self, *, residency=Residency.STREAMED, rank=0, replicas=(0,), target=4096,
                    optimizer_compile_options=None):
         torch = self.torch

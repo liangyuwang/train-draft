@@ -31,7 +31,7 @@ def _tensor_schema(args):
         group = storages.setdefault(storage, len(storages))
         groups.append(group)
         offsets[group] = min(offsets.get(group, value.storage_offset()), value.storage_offset())
-    return tuple((tuple(value.shape), str(value.dtype), tuple(value.stride()), group,
+    return tuple((tuple(value.shape), str(value.dtype), value.device.type, tuple(value.stride()), group,
                   value.storage_offset() - offsets[group]) for value, group in zip(values, groups))
 
 
@@ -76,7 +76,7 @@ def _worker(rank, rendezvous, directory, mode):
         elif mode == "managed":
             from tests.test_headwise_optimizer_training import _store_worker
             _store_worker(rank, 4, rendezvous, "hsdp", True)
-        elif mode in ("placements", "mixed_cpu", "mixed_device"):
+        elif mode in ("placements", "mixed_cpu", "mixed_device", "mixed_cpu_reduction"):
             _placement_worker(rank, rendezvous, mode)
         else:
             raise ValueError(mode)
@@ -119,17 +119,21 @@ def _placement_worker(rank, rendezvous, mode):
         if mixed:
             placement = ((Residency.STREAMED, "cpu", "cpu", "cpu") if mode == "mixed_cpu" else
                          (Residency.RESIDENT, "device", "device", "device"))
+            if mode == "mixed_cpu_reduction":
+                placement = (Residency.RESIDENT, "device", "cpu", "cpu")
             placements = dict.fromkeys(initial, placement)
         specs, declarations = {}, []
+        reduced = (dict(gradient_reduction_device="cpu", grad_storage_dtype="bfloat16")
+                   if mode == "mixed_cpu_reduction" else {})
         for key, value in initial.items():
             residency, gradient, master, state = placements[key]
             config = configs[key]
             specs[key] = ParameterSpec(key, dtype="float32", optimizer=config, residency=residency,
-                gradient_residency=gradient, master_weight_residency=master, optimizer_state_residency=state)
+                gradient_residency=gradient, master_weight_residency=master, optimizer_state_residency=state, **reduced)
             declarations.append(ParameterLayoutSpec(key, tuple(value.shape), 0, replica.name,
                 dtype="float32", residency=residency.value,
                 state_names=get_optimizer(config).plan(value.shape, config).state_names,
-                gradient_residency=gradient, master_weight_residency=master, optimizer_state_residency=state))
+                gradient_residency=gradient, master_weight_residency=master, optimizer_state_residency=state, **reduced))
         layout = plan_bucket_layout(declarations, (replica,), rank_stages=dict.fromkeys(range(4), 0),
             rank_hosts={member: member for member in range(4)}, bucket_target_bytes=65536 if mixed else 24,
             optimizer_shard_groups={replica.name: subgroups})
@@ -176,7 +180,8 @@ def _placement_worker(rank, rendezvous, mode):
             # Fused CPU AdamW rounds its elementwise arithmetic differently
             # from the compiled phase formula. Subsequent gradients depend on
             # those weights. check_replicas() above still compares exact bytes.
-            tolerances = dict(rtol=2e-6, atol=1e-7) if mode == "mixed_cpu" else dict(rtol=0, atol=0)
+            cpu_math = mode in {"mixed_cpu", "mixed_cpu_reduction"}
+            tolerances = dict(rtol=2e-6, atol=1e-7) if cpu_math else dict(rtol=0, atol=0)
             for key, entry in actual.entries.items():
                 torch.testing.assert_close(entry.master, expected.entries[key].master, **tolerances)
                 torch.testing.assert_close(dict(entry.optimizer_state), dict(expected.entries[key].optimizer_state),
@@ -184,7 +189,7 @@ def _placement_worker(rank, rendezvous, mode):
             # Changing lr remains a live scalar input. Changing ns_steps changes
             # the static math once, at the coordinated preparation boundary.
             versions = 1 if step < 2 else 2
-            phases = ({"prepare", "finish"} if mode == "mixed_cpu" else {"update"} if mode == "mixed_device"
+            phases = ({"prepare", "finish"} if cpu_math else {"update"} if mode == "mixed_device"
                       else {"prepare", "finish", "update"})
             assert exported.call_count == (len(phases) * versions if rank == 0 else 0)
             assert loaded.call_count == len(phases) * versions
@@ -283,7 +288,7 @@ class OptimizerArtifactPreparationTests(unittest.TestCase):
         self.run_worker("placements")
 
     def test_mixed_algorithm_state_arenas_match_prepared_aliases(self):
-        for mode in ("mixed_cpu", "mixed_device"):
+        for mode in ("mixed_cpu", "mixed_device", "mixed_cpu_reduction"):
             with self.subTest(mode=mode):
                 self.run_worker(mode)
 

@@ -159,7 +159,10 @@ class _CudaCompletion:
 
     def wait(self) -> Any:
         if not self._completed:
-            self.event.synchronize()
+            # A failed record has no usable event. Its submission retains
+            # this precise native stream until close confirms completion.
+            fence = self.event if self.event is not None else self._stream
+            fence.synchronize()
             self._record_timing()
             self._retained.clear()
             self._completed = True
@@ -582,6 +585,7 @@ class TorchBackend:
                 start = torch.cuda.Event(enable_timing=True)
                 start.record(stream)
                 timing = (profiler, task.id, task.lane.value, start)
+            event = torch.cuda.Event(enable_timing=True) if timing is not None else torch.cuda.Event()
             # Finalization joins internal streams and remote completion before
             # the event that controls consumers, leases, and resource release.
             if profiler is None:
@@ -589,8 +593,14 @@ class TorchBackend:
             else:
                 with profile_task(profiler, task.id, task.lane.value):
                     result, error = _run_action(task, context, implementation)
-            event = torch.cuda.Event(enable_timing=True) if timing is not None else torch.cuda.Event()
-            event.record(stream)
+            try:
+                event.record(stream)
+            except BaseException as exc:
+                # The action may already have enqueued DMA. Keep its normal
+                # completion and references for close, which drains the lane.
+                event = timing = None
+                if error is None:
+                    error = exc
         # Pinned CPU output storage also needs protection until a D2H copy ends.
         retained.append(result)
         completion = _CudaCompletion(event, self.device, result, retained, error, timing, stream=stream)

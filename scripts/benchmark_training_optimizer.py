@@ -48,7 +48,7 @@ def dense(device, matrix_batch_bytes, compile_optimizer=False):
 
 @contextmanager
 def matrices(device, bucket_matrices, matrix_batch_bytes, compile_optimizer=False, cpu_workers=2,
-             optimizer="muon", gradient_residency="device", width=32):
+             optimizer="muon", gradient_residency="device", width=32, gradient_reduction_device=None):
     import torch
     from tierweave.core import GroupSpec
     from tierweave.runtime import Executor, TorchBackend
@@ -74,15 +74,16 @@ def matrices(device, bucket_matrices, matrix_batch_bytes, compile_optimizer=Fals
     block = FunctionalBlock(model, {key: key for key in initial}, activation_policy="retain")
     kinds = ("adamw", "muon") if optimizer == "mixed" else (optimizer,)
     configs = {kind: OptimizerConfig(kind=kind, lr=.001) for kind in kinds}
+    reduction = {"gradient_reduction_device": gradient_reduction_device} if gradient_reduction_device else {}
     specs = {key: ParameterSpec(key, optimizer=configs[kinds[i % len(kinds)]],
-                                dtype="float32", gradient_residency=gradient_residency)
+                                dtype="float32", gradient_residency=gradient_residency, **reduction)
              for i, key in enumerate(initial)}
     group = GroupSpec("world", "dp", (0,))
     state_names = {kind: get_optimizer(config).plan((width, width), config).state_names
                    for kind, config in configs.items()}
     descriptions = [ParameterLayoutSpec(key, tuple(value.shape), 0, group.name,
                                         dtype="float32", gradient_residency=gradient_residency,
-                                        state_names=state_names[specs[key].optimizer.kind])
+                                        state_names=state_names[specs[key].optimizer.kind], **reduction)
                     for key, value in initial.items()]
     plan = plan_bucket_layout(descriptions, (group,), rank_stages={0: 0},
                               bucket_target_bytes=bucket_matrices * width * width * 4)
@@ -125,7 +126,8 @@ def state_digest(store, snapshot=None):
         add(key + "/backing", entry.backing)
         if entry.master is not None:
             add(key + "/master", entry.master)
-            add(key + "/gradient", entry.gradient)
+            gradient = store.optimizer_gradient(key) if getattr(entry.spec, "host_gradient_reduction", False) else entry.gradient
+            add(key + "/gradient", gradient)
         for field, tensor in sorted(entry.optimizer_state.items()):
             add(key + "/" + field, tensor)
     for key, state in sorted(store.optimizer_unit_states.items()):
@@ -223,6 +225,8 @@ def main():
                         help="Matrix-bank optimizer; mixed alternates AdamW and Muon")
     parser.add_argument("--gradient-residency", choices=("cpu", "device"), default="device",
                         help="Matrix-bank gradient accumulation placement")
+    parser.add_argument("--gradient-reduction-device", choices=("cpu", "device"),
+                        help="Matrix-bank DP reduction placement (defaults to the accumulator)")
     parser.add_argument("--matrix-batch-mib", type=int, default=0, help="Opt-in optimizer matrix batching budget")
     parser.add_argument("--compile-optimizer", action="store_true", help="Run optimizer math with TorchInductor")
     parser.add_argument("--cpu-workers", type=int, default=2, help="Ordinary runtime workers for the matrix-bank workload")
@@ -238,8 +242,9 @@ def main():
         parser.error("samples, warmup, bucket-matrices and cpu-workers must be positive")
     if args.workload == "dense" and args.cpu_workers != 2:
         parser.error("The dense training example uses two CPU workers")
-    if args.workload == "dense" and (args.matrix_width, args.optimizer, args.gradient_residency) != (32, "muon", "device"):
-        parser.error("matrix-width, optimizer and gradient-residency apply to the matrix-bank workload")
+    if args.workload == "dense" and (args.matrix_width, args.optimizer, args.gradient_residency,
+                                     args.gradient_reduction_device) != (32, "muon", "device", None):
+        parser.error("matrix-width, optimizer and gradient placement apply to the matrix-bank workload")
     if args.matrix_batch_mib < 0:
         parser.error("matrix-batch-mib must be nonnegative")
     root = args.source_root.resolve()
@@ -258,7 +263,7 @@ def main():
     def make_workload():
         return dense(args.device, batch_bytes, args.compile_optimizer) if args.workload == "dense" else matrices(
             args.device, args.bucket_matrices, batch_bytes, args.compile_optimizer, args.cpu_workers,
-            args.optimizer, args.gradient_residency, args.matrix_width)
+            args.optimizer, args.gradient_residency, args.matrix_width, args.gradient_reduction_device)
 
     elapsed, warm_graphs = [], None
     with make_workload() as (engine, step):
@@ -297,7 +302,8 @@ def main():
         if args.workload == "matrices":
             record["bucket_matrices"] = args.bucket_matrices
             record.update(matrix_width=args.matrix_width, optimizer=args.optimizer,
-                          gradient_residency=args.gradient_residency)
+                          gradient_residency=args.gradient_residency,
+                          gradient_reduction_device=args.gradient_reduction_device or args.gradient_residency)
     if args.verify_dispatch:
         record["diagnostic_dispatch"] = verify_dispatch(make_workload, args.compile_optimizer)
     args.output.parent.mkdir(parents=True, exist_ok=True)

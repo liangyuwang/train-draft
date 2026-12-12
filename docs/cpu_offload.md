@@ -42,8 +42,22 @@ allocator-reserved bytes may remain cached and are not a promise of live tensor
 storage. Preview distinguishes preallocated device bytes from admitted temporary
 capacity. Optimizer kernel workspaces still require additional memory.
 
-Use `grad` alone to request CPU FP32 accumulation. There is no separate
-device-gradient/CPU-master-gradient mode.
+Use `grad` to request CPU FP32 accumulation. To accumulate microbatches on
+the device and reduce the finished bucket on CPU, use
+`OffloadPolicy(gradient_reduction_device="cpu")` with CPU master and optimizer
+state. Each rank transfers its local bucket once after its last contribution.
+The DP subgroup reduces those host gradients to its owner and replicated owners
+synchronize before clipping. The owner keeps the reduced gradient for optimizer
+math. Local accumulation and collective input retain the configured gradient
+storage dtype. The default reduction device follows the accumulator.
+
+The private CPU reduction uses one pinned receive slot per in-flight bucket,
+bounded by `grad_transfer_window`. After the subgroup reduce, each owner copies
+its result to an owner-only CPU buffer and returns the slot before owner
+synchronization and global clipping. Nonowners release their slot after the
+subgroup reduce. A packed bucket of N elements therefore uses an additional
+N elements of persistent CPU gradient storage per owner copy. Publication keeps
+the device-accumulation path's collective, and TP keeps its gather/scatter order.
 
 `BlockConfig(offload=...)` accepts either a component list or a typed
 `OffloadPolicy`. Lists are complete selections, order-independent, and reject
@@ -274,7 +288,7 @@ FP32 master update. Nesterov transfers the combined direction, not raw momentum.
 This does not change the configured algorithm precision or make BF16 gradient
 reduction implicit. Other owner placement combinations stage the required
 gradient/state into the update path and commit to the declared authoritative
-locations. Device-gradient buckets retain device reduction. Gradient storage
+locations. Device accumulation defaults to device reduction. Gradient storage
 precision does not implicitly change the configured optimizer-state dtype or
 Muon `orthogonal_dtype`.
 

@@ -305,6 +305,8 @@ class _StateSnapshots:
                 entry.optimizer_step = saved["optimizer_step"]
                 if key not in self._gradient_arenas:
                     entry.gradient.zero_()
+                if key in self._owner_reduced_gradients:
+                    self._owner_reduced_gradients[key].zero_()
             for task_id, state in self.optimizer_unit_states.items():
                 saved = checkpoint["optimizer_tasks"][task_id]
                 for name, target in state.states.items():

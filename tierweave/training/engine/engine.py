@@ -132,12 +132,14 @@ class TrainingEngine(_PhaseOperations, _PlanOperations, _CommunicationOperations
             (key, entry.spec.residency.value, entry.spec.gradient_residency,
              getattr(entry.spec, "master_weight_residency", "cpu"),
              getattr(entry.spec, "optimizer_state_residency", "cpu"),
-             getattr(entry.spec, "grad_storage_dtype", "float32"))
+             getattr(entry.spec, "grad_storage_dtype", "float32"),
+             getattr(entry.spec, "effective_gradient_reduction_device", entry.spec.gradient_residency))
             for key, entry in sorted(store.entries.items()))
         if communicator is not None and self.layout_plan is None and any(
             getattr(entry.spec, "master_weight_residency", "cpu") != "cpu"
             or getattr(entry.spec, "optimizer_state_residency", "cpu") != "cpu"
             or getattr(entry.spec, "grad_storage_dtype", "float32") != "float32"
+            or getattr(entry.spec, "host_gradient_reduction", False)
             for entry in store.entries.values()
         ):
             raise ValueError("Distributed component placement requires an explicit bucket layout")
@@ -252,7 +254,8 @@ class TrainingEngine(_PhaseOperations, _PlanOperations, _CommunicationOperations
             managed = self.optimizer_plan is not None and key in self.optimizer_plan.tasks_by_key
             if spec.owner_rank == store.rank and not managed:
                 plan = get_optimizer(spec.optimizer).plan(tuple(store.entries[key].backing.shape), spec.optimizer)
-                plan.validate_execution(store.device.type, cpu_offload=(spec.gradient_residency == "cpu"
+                plan.validate_execution(store.device.type, cpu_offload=(
+                    getattr(spec, "effective_gradient_reduction_device", spec.gradient_residency) == "cpu"
                     and getattr(spec, "master_weight_residency", "cpu") == "cpu"
                     and getattr(spec, "optimizer_state_residency", "cpu") == "cpu"))
         if self.optimizer_plan is not None:

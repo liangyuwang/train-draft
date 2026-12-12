@@ -26,6 +26,22 @@ def plan(parameters, *, target=32, groups=None, stages=None, limits=None, balanc
 
 
 class BucketOwnershipTests(unittest.TestCase):
+    def test_reduction_device_partitions_buckets_without_moving_device_accumulators(self):
+        original = tuple(parameter(key) for key in ("a", "b", "c"))
+        baseline = plan(original, target=1024)
+        selected = (original[0], replace(original[1], gradient_reduction_device="cpu"),
+                    replace(original[2], gradient_reduction_device="device"))
+        result = plan(selected, target=1024)
+        self.assertCountEqual([b.keys for b in result.buckets], [("a", "c"), ("b",)])
+        self.assertNotEqual(result.signature, baseline.signature)
+        for b in result.buckets:
+            self.assertEqual(b.host_gradient_reduction, b.keys == ("b",))
+            self.assertEqual(b.gradient_residency, "device")
+        self.assertFalse(result.hierarchies)
+        self.assertTrue(all(arena.location == "device" for arena in result.buffers if arena.kind == "gradient"))
+        self.assertEqual(plan(tuple(replace(p, gradient_reduction_device="device") for p in original),
+                              target=1024).signature, baseline.signature)
+
     def test_default_bucket_holds_256_mib_of_gradient_storage(self):
         # Two 128 MiB FP32 gradients fit exactly. The BF16 compute weights
         # and the optimizer state do not contribute to the target.

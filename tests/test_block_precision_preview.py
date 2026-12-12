@@ -54,6 +54,42 @@ class BlockPrecisionPreviewTests(unittest.TestCase):
         self.assertEqual(parameter["grad_storage_dtype"], "float32")
         self.assertIsNone(parameter["muon_orthogonal_dtype"])
 
+    def test_device_accumulation_and_cpu_reduction_report_independent_math_locations(self):
+        model = cpu_gradient_description(kind="muon")
+        parameter = replace(model.parameters[0], gradient_residency="device", gradient_reduction_device="cpu",
+                            grad_storage_dtype="bfloat16")
+        payload = compile_training_preview(replace(model, parameters=(parameter,)),
+                                           config=EngineConfig(max_grad_norm=1.)).to_dict()
+        metadata = payload["metadata"]
+        report = metadata["invocations"][0]["calls"][0]["precision"]["parameters"][0]
+        gradient = report["roles"]["gradient"]
+        self.assertEqual(gradient["storage"], {"device": "cuda", "dtype": "bfloat16"})
+        self.assertEqual(gradient["math"]["add_dtype"], "float32")
+        self.assertEqual((gradient["communication"]["device"], gradient["communication"]["wire_dtype"]),
+                         ("cpu", "bfloat16"))
+        self.assertEqual([phase["device"] for phase in report["optimizer_execution"]["phases"]],
+                         ["cpu", "cpu", "cuda", "cuda"])
+        self.assertEqual(metadata["gradient_statistics"]["communication_domain"], "cpu")
+
+    def test_tp_managed_optimizer_uses_device_math_after_cpu_dp_reduction(self):
+        from test_optimizer_task_graph import fixture
+
+        layout, topology = fixture(reduction_device="cpu")
+        groups = {g.name: g for g in topology.groups()}
+        parameters = tuple(ParameterDescription(p, gradient_reduction_device="cpu") for p in layout.placements)
+        ranks = tuple(RankDescription(rank, (InvocationDescription("tp",
+            tuple(p.key for p in layout.placements if rank in groups[p.group].ranks)),))
+            for rank in range(topology.world_size))
+        result = compile_training_preview(TrainingDescription(topology, parameters, ranks, (), layout_plan=layout))
+        metadata = result.to_dict()["metadata"]
+        for rank in range(topology.world_size):
+            local = metadata["invocations"][rank]["calls"][0]["precision"]["parameters"]
+            for item in local:
+                self.assertEqual(item["roles"]["gradient"]["communication"]["device"], "cpu")
+                self.assertEqual({p["device"] for p in item["optimizer_execution"]["phases"]}, {"cuda"})
+            task_states = sum(task.state_bytes for task in layout.optimizer_plan.tasks_by_host.get(rank, ()))
+            self.assertEqual(metadata["resources"][rank]["cpu_owner_optimizer_state_bytes"], task_states)
+
     def test_math_location_is_derived_from_whole_update_path(self):
         for kind in ("adamw", "muon"):
             for master, state in (("cpu", "cpu"), ("device", "cpu"), ("cpu", "device")):
@@ -147,7 +183,7 @@ class BlockPrecisionPreviewTests(unittest.TestCase):
                 report = payload["metadata"]["gradient_statistics"]
                 self.assertEqual(report["communication_domain"], "cpu")
                 self.assertEqual(report["parameter_counting"], "owner_only")
-                self.assertEqual(report["local_statistics"], "on_gradient_storage_device_after_reduction")
+                self.assertEqual(report["local_statistics"], "on_reduced_gradient_device")
                 self.assertEqual(report["summary_fields"], ["sum_of_squares", "nonfinite_flag"])
 
     def test_declared_pp_output_precision_must_match_boundary_wire(self):

@@ -21,11 +21,13 @@ class OffloadPolicy:
     weight: bool = offload_option_default("weight")
     grad: bool = offload_option_default("grad")
     optim_state: bool = offload_option_default("optim_state")
+    gradient_reduction_device: str | None = offload_option_default("gradient_reduction_device")
 
     def __post_init__(self) -> None:
         validate_offload_options({
             "master_weight": self.master_weight, "weight": self.weight,
             "grad": self.grad, "optim_state": self.optim_state,
+            "gradient_reduction_device": self.gradient_reduction_device,
         })
 
     @classmethod

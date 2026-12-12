@@ -108,9 +108,11 @@ def _worker(rank, world_size, rendezvous, hsdp=False):
 
     cases = (("streamed", "cpu", "device", "recompute"),
              ("resident", "device", "cpu", "retain")) if world_size == 2 else (
-             ("streamed", "cpu", "cpu", "recompute"),)
+             ("streamed", "cpu", "cpu", "recompute"),
+             ("streamed", "cpu", "device", "retain", "cpu"))
     try:
-        for case, (residency, state_where, gradient_where, activation) in enumerate(cases):
+        for case, (residency, state_where, gradient_where, activation, *route) in enumerate(cases):
+            reduction = route[0] if route else None
             print(f"rank={rank} case={case} preparing", flush=True)
             declarations = []
             bindings = []
@@ -123,6 +125,7 @@ def _worker(rank, world_size, rendezvous, hsdp=False):
                         residency=residency, state_names=(), owner_rank=None if hsdp else member,
                         gradient_residency=gradient_where, master_weight_residency=state_where,
                         optimizer_state_residency=state_where, optimizer_unit=name,
+                        gradient_reduction_device=reduction,
                     ))
                     for data_rank, group in enumerate(tp_groups):
                         bindings.append(OptimizerParameterShard(name, key, 2 * data_rank + member, group, shard))
@@ -148,7 +151,7 @@ def _worker(rank, world_size, rendezvous, hsdp=False):
             specs = {names[name]: ParameterSpec(
                 names[name], dtype="float32", residency=Residency(residency), optimizer=configs[name],
                 gradient_residency=gradient_where, master_weight_residency=state_where,
-                optimizer_state_residency=state_where,
+                optimizer_state_residency=state_where, gradient_reduction_device=reduction,
             ) for name in shapes}
             module.to("meta")
             block = FunctionalBlock(module, names, activation_policy=activation)
@@ -191,7 +194,7 @@ def _worker(rank, world_size, rendezvous, hsdp=False):
                             torch.testing.assert_close(entry.master, target, rtol=3e-5, atol=3e-6)
                             assert entry.optimizer_step == update_count
                             if gradients is not None:
-                                torch.testing.assert_close(entry.gradient,
+                                torch.testing.assert_close(store.optimizer_gradient(entry.spec.key) if route else entry.gradient,
                                     local(gradients[name], shard_for(name, tp_rank)), rtol=3e-5, atol=3e-6)
                         assert entry.version == version and entry.active_leases == 0
                         assert not entry.optimizer_state

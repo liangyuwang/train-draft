@@ -181,6 +181,7 @@ def buffer_slot_layouts(
             gradient_receives[dtype] = max(gradient_receives.get(dtype, 0), numel)
     opt_in = opt_out = 0
     owner_gradients: dict[str, int] = {}
+    reduction_receives: dict[str, int] = {}
     transform_in: dict[str, int] = {}
     transform_out: dict[str, int] = {}
     work = cpu_optimizer_work
@@ -195,6 +196,9 @@ def buffer_slot_layouts(
     publications_out: dict[str, int] = {}
     for bucket in buckets:
         cpu_gradient = bucket.gradient_residency == "cpu"
+        if bucket.host_gradient_reduction:
+            dtype = bucket.grad_storage_dtype
+            reduction_receives[dtype] = max(reduction_receives.get(dtype, 0), bucket.numel)
         if not bucket.device_publication and (not cpu_gradient or bucket.residency == "resident"):
             publications_in[bucket.dtype] = max(publications_in.get(bucket.dtype, 0), bucket.numel)
         if not cpu_gradient and not bucket.device_publication:
@@ -224,7 +228,7 @@ def buffer_slot_layouts(
                 for dtype, numel in device_out.items():
                     component_device_out[dtype] = max(component_device_out.get(dtype, 0), numel)
                 continue
-            if cpu_gradient:
+            if cpu_gradient or bucket.host_gradient_reduction:
                 incoming, outgoing = {}, {}
                 shapes = {region.key: region.shape for region in bucket.regions}
                 for key in bucket.keys:
@@ -266,6 +270,8 @@ def buffer_slot_layouts(
     device = {name: value for name, value in host.items() if name != "publication_out"}
     device.pop("publication_in")
     device["publication"] = (publications_out, optimizer_window)
+    if reduction_receives:
+        host["gradient_reduction"] = (reduction_receives, grad_transfer_window)
     if owner_gradients:
         host["optimizer_gradient"] = (owner_gradients, optimizer_window)
     if component_device_out:

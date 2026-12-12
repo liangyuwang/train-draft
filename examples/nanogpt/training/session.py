@@ -100,7 +100,8 @@ def make_session(model_config, config: TrainConfig, *, device="cpu", rank=0, wor
     bindings = tuple(OptimizerParameterShard(key, key, member, replica,
                      ParameterShard(key, tuple(initial[key].shape)))
                      for key in unit_layouts for member in replica.ranks)
-    specs = {key: ParameterSpec(key, dtype=config.dtype, residency=Residency(config.residency), optimizer=optimizer)
+    specs = {key: ParameterSpec(key, dtype=config.dtype, residency=Residency(config.residency), optimizer=optimizer,
+                                gradient_reduction_device=config.gradient_reduction_device)
              for key, optimizer in optimizers.items()}
     # The shared table is ready only after its earliest forward use has retired.
     ready = {}
@@ -109,6 +110,7 @@ def make_session(model_config, config: TrainConfig, *, device="cpu", rank=0, wor
             ready[key] = max(ready.get(key, 0), len(calls) - index - 1)
     descriptions = [ParameterLayoutSpec(key, tuple(value.shape), 0, replica.name,
         dtype=config.dtype, residency=config.residency, ready_order=ready[key],
+        gradient_reduction_device=config.gradient_reduction_device,
         state_names=get_optimizer(optimizers[key]).plan(tuple(value.shape), optimizers[key]).state_names)
         for key, value in initial.items()]
     plan = plan_bucket_layout(descriptions, (replica,), rank_stages=dict.fromkeys(replica.ranks, 0),

@@ -34,6 +34,21 @@ def registry(mesh):
 
 
 class JointScheduleTests(unittest.TestCase):
+    def test_cpu_reduction_option_changes_only_reduction_and_statistics_domains(self):
+        mesh = ParallelMesh(4, 2, 2)
+        params = registry(mesh)
+        buckets = tuple(BucketLayout(item.key, (item.key,), item.group, item.stage, item.owner_rank,
+            item.dtype, "streamed", 16, (ParameterRegion(item.key, 0, 16, item.shape),),
+            gradient_reduction_device="cpu" if item.stage == 1 else None) for item in params)
+        plan = plan_joint_communication(mesh, pipeline_metadata(mesh), params, microbatches=3,
+            parameter_order=tuple(item.key for item in params), buckets=buckets, statistics=True, clipping=True)
+        for calls in plan.manifests.values():
+            for call in calls:
+                expected = ("cpu" if call.order == plan.update_orders["statistics"]
+                            or call.order == plan.update_orders["reduce/stage1.weight"] else "device")
+                self.assertEqual(call.domain, expected)
+        validate_manifests(mesh.groups(), plan.manifests)
+
     def test_cpu_bucket_domains_do_not_reclassify_pp_or_device_buckets(self):
         mesh = ParallelMesh(4, 2, 2)
         parameters = registry(mesh)

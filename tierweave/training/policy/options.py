@@ -12,6 +12,7 @@ from typing import Any, Mapping
 
 from ...configuration import ConfigRegistry, ConstraintSpec, EffectSpec, OptionSpec, ValidationIssue
 from ...runtime.weights import DEFAULT_MAX_PINNED_BYTES
+from .contracts import validate_gradient_reduction_device
 
 
 _SCHEDULING_CONDITIONS = (
@@ -209,6 +210,16 @@ _OFFLOAD_OPTIONS = (
         ),
     ),
     OptionSpec(
+        "offload.gradient_reduction_device", str, None, nullable=True, choices=(None, "device", "cpu"),
+        description="DP gradient reduction device. The default follows local gradient accumulation.",
+        scope="block", change_timing="recreate_store_and_rebuild_engine_collectively",
+        effects=_offload_effects(
+            EffectSpec("numerics", "changes", "Collective algorithms and reduction order can change rounding."),
+            "CPU reduction of device gradients uses host staging and an owner-local reduced gradient.",
+            "Each participant transfers its completed local gradient once before the CPU collective.",
+        ),
+    ),
+    OptionSpec(
         "offload.optim_state", bool, True,
         description="Keep authoritative optimizer state on its owner's CPU, or on its device when false.",
         scope="block", change_timing="recreate_store_and_rebuild_engine_collectively",
@@ -228,6 +239,12 @@ def _offload_placement(values: Mapping[str, Any]) -> tuple[ValidationIssue, ...]
             "offload.weight", "offload_dependency",
             "Offloading weight requires offloading master_weight",
         ))
+    try:
+        validate_gradient_reduction_device(
+            values["offload.gradient_reduction_device"], "cpu" if values["offload.grad"] else "device",
+            "cpu" if values["offload.master_weight"] else "device", "cpu" if values["offload.optim_state"] else "device")
+    except ValueError as error:
+        issues.append(ValidationIssue("offload.gradient_reduction_device", "offload_dependency", str(error)))
     if issues:
         return tuple(issues)
     if values["offload.grad"]:
