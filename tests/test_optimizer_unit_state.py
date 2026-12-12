@@ -7,7 +7,9 @@ from unittest.mock import Mock, patch
 
 from tierweave.core import GroupSpec, ParameterShard, TaskContext
 from tierweave.runtime import Residency
+from tierweave.runtime.backends.device import DeviceCapabilities
 from tierweave.training import ParameterSpec, ParameterStore
+from tierweave.training.compilation.optimizer_tasks import collective_schedule, collective_token, lower_optimizer_tasks
 from tierweave.training.optimizers import OptimizerConfig, OptimizerUnitLayout, get_optimizer
 from tierweave.training.optimizers.distributed import OptimizerParameterShard
 from tierweave.training.planning import plan_bucket_layout
@@ -144,6 +146,45 @@ class OptimizerUnitStateTests(unittest.TestCase):
                     self.assertEqual(device["optimizer_task_compute"],
                                      ({"float32": task.numel * 5}, 1))
                     self.assertEqual(task.transient_bytes, task.numel * 16)
+
+    def test_cpu_masters_receive_local_and_scattered_directions_with_pageable_staging(self):
+        import torch
+
+        for split in (False, True):
+            with self.subTest(split=split):
+                stores, plan, _, _, _ = self.make_stores(split_units=split)
+                group = plan.microgroups[0]
+                self.assertEqual(group.is_local, not split)
+                task = group.tasks[0]
+                store = stores[task.host_rank]
+                shard = next(shard for shard in task.shards if shard.owner_rank == store.rank)
+                actions = {}
+
+                def add(name, lane, action, dependencies, **kwargs):
+                    actions[name] = action
+                    return name
+
+                orders = {collective_token(group, phase): i for i, (group, phase) in
+                          enumerate(collective_schedule(plan, 1))}
+                # Exercise a device with D2H and a pageable host pool using CPU tensors.
+                with patch("tierweave.runtime.backends.device._DEVICE_CAPABILITIES",
+                           {"cpu": DeviceCapabilities("cpu", False, ("h2d", "d2h"))}):
+                    lower_optimizer_tasks(plan, store=store, communicator=None, add=add, orders=orders, window=1,
+                        begin_id="begin", reductions={}, acceptance_id=None, reader_releases={},
+                        commit_dependencies=(), optimizer_dependencies=(), version=lambda ctx: 0,
+                        device_publication_keys=frozenset())
+                prefix = f"optimizer_task/{group.id}"
+                candidate = store.compute_task(task.id, torch.ones(task.shape), 1., 0, TaskContext("compute", {}, None))
+                direction = candidate.direction if group.is_local else self.local(candidate.direction, shard.shard)
+                values = {prefix + "/compute": {task.id: candidate}, prefix + "/scatter": direction.flatten()}
+                copied = actions[prefix + "/copy"](TaskContext("copy", values, None))
+                staged = copied.directions[shard.key]
+                self.assertEqual(copied.host_directions.slot_group, "optimizer_task_directions")
+                self.assertFalse(staged.is_pinned())
+                self.assertNotEqual(staged.data_ptr(), direction.data_ptr())
+                torch.testing.assert_close(staged, direction)
+                actions[prefix + "/retire"](TaskContext("retire", {prefix + "/copy": copied}, None))
+                self.assertEqual(store.pool.active_leases, 0)
 
     def test_revoked_batch_semantics_rejects_state_allocation_and_direct_compute(self):
         import torch

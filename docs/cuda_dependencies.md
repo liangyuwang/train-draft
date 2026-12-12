@@ -142,14 +142,10 @@ They are separate from direct CUDA API use. Keep component declarations in
 Preview and resource compilation consume the shared device/transport metadata;
 they must continue to work without importing Torch or probing hardware.
 
-One remaining CUDA-era assumption is in
-[compilation/optimizer_tasks.py](../tierweave/training/compilation/optimizer_tasks.py):
-`lower_optimizer_tasks` uses `device_operations_for(store).pin_host_memory` as
-`host_staging` to decide whether directions for CPU masters need a host copy.
-This matches the current CPU/CUDA cases. Before adding a device that needs a
-host transfer without pinned memory, separate the transfer/residency decision
-from the host allocation's pinning requirement. Generic tensor copies and
-optimizer math remain with their current owners.
+TP optimizer lowering stages update directions for CPU masters when the execution
+device declares a D2H path. The store's host pool selects pinned or pageable
+storage for that transfer. See [optimizer task lowering](../tierweave/training/compilation/optimizer_tasks.py)
+and [device capabilities](../tierweave/runtime/backends/device.py).
 
 ## Maintaining this map
 

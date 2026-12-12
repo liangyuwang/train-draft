@@ -22,6 +22,7 @@ from ..state.optimizer_buckets import CpuOptimizerBucket, cpu_adamw_split, plan_
 from ..state.store import ParameterStore
 from .bindings import require_step_bindings
 from .cpu_optimizer import lower_cpu_optimizer_work, lower_cpu_update, respect_publication_order
+from .joint import bucket_collective_call
 from .optimizer_tasks import collective_schedule, collective_token, lower_optimizer_tasks
 from ..optimizers.norms import accepted_coefficient, finite_statistics, merge_statistics, squared_norm_statistics
 from ..optimizers import get_optimizer
@@ -359,11 +360,14 @@ class UpdateGraphBuilder:
 
             order = self.orders[f"reduce/{key}"]
             cpu = bucket.effective_gradient_reduction_device == "cpu"
-            group = self.update_groups[key]
             owner = self.local_owners[key]
+            queue = None
+            if self.communicator is not None:
+                call = bucket_collective_call(bucket, "reduce", self.store.rank, order)
+                manifest.append(call)
+                queue = call.communication_queue
             reductions[key] = add(f"reduce/{key}", Lane.CPU_COMM if cpu else Lane.COMM, reduce,
-                                  deps, order=order, priority=10,
-                                  communication_queue=group if not cpu and self.communicator is not None else None)
+                                  deps, order=order, priority=10, communication_queue=queue)
             subgroup_reductions[key] = reductions[key]
             if staged is not None:
                 reductions[key] = add(f"reduce/{key}/host_retire", Lane.CPU,
@@ -371,29 +375,23 @@ class UpdateGraphBuilder:
                     (reductions[key], staged), priority=20)
             if not cpu and self.communicator is not None:
                 collective_inputs[reductions[key]] = lambda ctx, key=key: self.store.bucket_gradient(key)
-            if self.communicator is not None:
-                manifest.append(CommunicationCall(order, group, "reduce",
-                    (bucket.numel,), bucket.grad_storage_dtype, root=owner,
-                    domain="cpu" if cpu else "device", communication_queue=None if cpu else group))
             if key in self.owner_groups and owner == self.store.rank:
-                owner_group = self.owner_groups[key].name
+                order = self.orders[f"owner_sync/{key}"]
+                call = bucket_collective_call(bucket, "all_reduce_sum", self.store.rank, order)
+                manifest.append(call)
 
                 def synchronize_owners(ctx: TaskContext, bucket: BucketLayout = bucket,
-                                       group: str = owner_group, cpu: bool = cpu) -> Any:
+                                       group: str = call.group, cpu: bool = cpu) -> Any:
                     gradient = (self.store.owner_reduced_bucket(bucket.id) if bucket.host_gradient_reduction
                                 else self.store.bucket_gradient(bucket.id))
                     operation = self.communicator.cpu_all_reduce if cpu else self.communicator.all_reduce
                     return operation(ctx, gradient, group=group, operation="sum")
 
-                order = self.orders[f"owner_sync/{key}"]
                 reductions[key] = add(f"owner_sync/{key}", Lane.CPU_COMM if cpu else Lane.COMM,
                     synchronize_owners, (reductions[key],), order=order, priority=10,
-                    communication_queue=None if cpu else owner_group)
+                    communication_queue=call.communication_queue)
                 if not cpu:
                     collective_inputs[reductions[key]] = lambda ctx, key=key: self.store.bucket_gradient(key)
-                manifest.append(CommunicationCall(order, owner_group, "all_reduce_sum",
-                    (bucket.numel,), bucket.grad_storage_dtype,
-                    domain="cpu" if cpu else "device", communication_queue=None if cpu else owner_group))
             final_orders[key] = order
 
         norm_id: str | None = None
@@ -545,7 +543,6 @@ class UpdateGraphBuilder:
         for position, bucket in enumerate(self.buckets):
             key = bucket.id
             owner = self.local_owners[key]
-            group = self.update_groups[key]
             bucket_releases = tuple(dict.fromkeys(
                 task for member in bucket.keys for task in releases[member]
             ))
@@ -695,8 +692,7 @@ class UpdateGraphBuilder:
                     (*update_deps, reductions[key], *bucket_releases, *commit_dependencies), order=order)
                 publications[key] = published
                 if self.communicator is not None:
-                    manifest.append(CommunicationCall(order, group, "broadcast", (bucket.numel,), bucket.dtype,
-                                                      root=owner, domain="cpu"))
+                    manifest.append(bucket_collective_call(bucket, "broadcast", self.store.rank, order))
                 if bucket.residency == Residency.RESIDENT.value:
                     staged = add(f"publish/{key}/cpu_stage", Lane.CPU,
                         lambda ctx, key=key: self.store.stage_cpu_publication(key, self._version(ctx) + 1), (published,))
@@ -759,11 +755,12 @@ class UpdateGraphBuilder:
                 return tensor
 
             order = self.orders[f"publish/{key}"]
+            call = bucket_collective_call(bucket, "broadcast", self.store.rank, order)
             publication_order = (() if previous_device_publication is None
                                  else (previous_device_publication,))
             published = add(f"publish/{key}/broadcast", Lane.COMM, publish,
                             (loaded_pub, *publication_order), order=order,
-                            communication_queue=group if self.communicator is not None else None)
+                            communication_queue=call.communication_queue)
             publications[key] = published
             if self.communicator is not None:
                 collective_inputs[published] = lambda ctx, source=loaded_pub: ctx.get(source)
@@ -775,8 +772,7 @@ class UpdateGraphBuilder:
                 TaskValue(), (published,), priority=20)
             cleanup.append(previous_device_publication)
             if self.communicator is not None:
-                manifest.append(CommunicationCall(order, group, "broadcast",
-                    (bucket.numel,), bucket.dtype, root=owner, communication_queue=group))
+                manifest.append(call)
             if bucket.device_publication:
                 commits.append(add(f"publish/{key}/commit", Lane.CPU,
                     lambda ctx, key=key, source=published: self.store.commit_device_bucket_publication(

@@ -10,7 +10,7 @@ from dataclasses import dataclass, field, replace
 import math
 import re
 from types import MappingProxyType
-from typing import Mapping, Protocol, Sequence
+from typing import Literal, Mapping, Protocol, Sequence
 
 from ...core.communication import CommunicationCall, ParallelLayout, as_parallel_topology, validate_manifests
 from ..state.ownership import ParameterPlacement
@@ -34,6 +34,28 @@ class PipelinePlanMetadata(Protocol):
     manifests: Mapping[int, tuple[CommunicationCall, ...]]
     virtual_chunks: int
     layout: PipelineLayout | None
+
+
+def bucket_collective_call(
+    bucket: BucketLayout, operation: Literal["reduce", "all_reduce_sum", "broadcast"], rank: int, order: int,
+) -> CommunicationCall:
+    """Describe one admitted call. Publishing uses the weight dtype and can use a different domain from reduction."""
+    if operation == "all_reduce_sum":
+        owners = bucket.owner_group
+        if owners is None:
+            raise ValueError("Owner synchronization requires an optimizer-owner group")
+        group = owners.name
+        root = None
+    else:
+        shard = bucket.optimizer_group_for(rank)
+        group = bucket.group if shard is None else shard.name
+        root = bucket.owner_for(rank)
+    if operation == "broadcast":
+        domain, dtype = bucket.gradient_residency, bucket.dtype
+    else:
+        domain, dtype = bucket.effective_gradient_reduction_device, bucket.grad_storage_dtype
+    return CommunicationCall(order, group, operation, (bucket.numel,), dtype, root=root,
+                             domain=domain, communication_queue=group if domain == "device" else None)
 
 
 @dataclass(frozen=True)
@@ -421,29 +443,18 @@ def plan_joint_communication(
     for bucket in buckets:
         key = bucket.id
         group = groups[bucket.group]
-        publication_domain = bucket.gradient_residency
-        domain = bucket.effective_gradient_reduction_device
         for rank in group.ranks:
             shard = bucket.optimizer_group_for(rank) or group
-            manifests[rank].append(CommunicationCall(
-                update_orders[f"reduce/{key}"], shard.name, "reduce",
-                (bucket.numel,), bucket.grad_storage_dtype, root=bucket.owner_for(rank), domain=domain,
-                communication_queue=shard.name if domain == "device" else None,
-            ))
+            manifests[rank].append(bucket_collective_call(
+                bucket, "reduce", rank, update_orders[f"reduce/{key}"]))
             if shard.size > 1 or bucket.gradient_residency == "cpu":
-                manifests[rank].append(CommunicationCall(
-                    update_orders[f"publish/{key}"], shard.name, "broadcast",
-                    (bucket.numel,), bucket.dtype, root=bucket.owner_for(rank), domain=publication_domain,
-                    communication_queue=shard.name if publication_domain == "device" else None,
-                ))
+                manifests[rank].append(bucket_collective_call(
+                    bucket, "broadcast", rank, update_orders[f"publish/{key}"]))
         owners = bucket.owner_group
         if owners is not None and owners.size > 1:
             for rank in owners.ranks:
-                manifests[rank].append(CommunicationCall(
-                    update_orders[f"owner_sync/{key}"], owners.name, "all_reduce_sum",
-                    (bucket.numel,), bucket.grad_storage_dtype, domain=domain,
-                    communication_queue=owners.name if domain == "device" else None,
-                ))
+                manifests[rank].append(bucket_collective_call(
+                    bucket, "all_reduce_sum", rank, update_orders[f"owner_sync/{key}"]))
     for microgroup, phase in task_schedule:
         for rank in microgroup.group.ranks:
             manifests[rank].append(collective_call(

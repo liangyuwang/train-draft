@@ -192,6 +192,14 @@ class CpuOptimizerNumericalTests(unittest.TestCase):
         settings = EngineConfig(prefetch_depth=1, grad_transfer_window=1, optimizer_window=2)
         with TorchBackend("cpu", cpu_workers=1) as backend:
             engine = TrainingEngine(store, tuple(calls), Executor(backend), config=settings)
+            standalone = store._buffer_slot_plan(settings.prefetch_depth, settings.optimizer_window,
+                tuple(call.block.parameter_keys for call in calls), retained_keys=engine.retained_keys,
+                grad_transfer_window=settings.grad_transfer_window)
+            self.assertEqual(standalone.layouts, engine.slot_layouts())
+            self.assertEqual(tuple(key for work in standalone.optimizer_work for key in work.keys),
+                             store.bucket_order)
+            self.assertEqual(tuple(key for work in engine._prepared_buffer_plan().optimizer_work for key in work.keys),
+                             engine.parameter_order)
             partial = TaskGraph()
             partial.add(Task("ready", Lane.CPU, lambda ctx: None))
             subset = ("layer0", "layer4")

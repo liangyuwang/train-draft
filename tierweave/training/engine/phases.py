@@ -20,8 +20,7 @@ from ..policy.config import EngineConfig
 from ..policy.step_behavior import StepBehavior
 from ..compilation.validation import chunk_invocations, matches_block_plans, validate_chunk_invocations, validate_pipeline_registry, validate_precision_boundaries
 from ..policy.precision import resolve_invocation_precision
-from ..optimizers import get_optimizer
-from ..state.buffers import BufferSlotPlan, buffer_slot_bytes, plan_buffer_slots
+from ..state.buffers import BufferSlotPlan, buffer_plan_metadata, buffer_slot_bytes, plan_buffer_slots
 from ..state.layout import DEFAULT_OPTIMIZER_GROUP_BYTES
 from ..pipeline.schedules import make_interleaved_1f1b_schedule
 from ...runtime.weights import Residency
@@ -213,27 +212,17 @@ class _PhaseOperations:
         cached = cache.get(phase)
         if cached is not None and cached[0] is selected:
             return cached[1]
-        parameters = {
-            key: (entry.backing.numel(), entry.spec.dtype, entry.spec.residency.value,
-                  tuple(entry.optimizer_state)) for key, entry in self.store.entries.items()
-        }
-        managed = () if self.optimizer_plan is None else tuple(self.optimizer_plan.tasks_by_key)
         result = plan_buffer_slots(
-            parameters, self.buckets, self.store.rank, selected.config.prefetch_depth,
-            selected.config.optimizer_window, tuple(call.block.parameter_keys for call in selected.invocations),
+            buckets=self.buckets, rank=self.store.rank, prefetch_depth=selected.config.prefetch_depth,
+            optimizer_window=selected.config.optimizer_window,
+            invocation_keys=tuple(call.block.parameter_keys for call in selected.invocations),
             max_pinned_bytes=self.store.pool.capacity_bytes,
             installed_work=(self._prepared_buffer_plan().optimizer_work if phase != "default" else None),
-            retained_keys=self.retained_keys,
-            gradient_residencies={key: entry.spec.gradient_residency for key, entry in self.store.entries.items()},
-            grad_transfer_window=selected.config.grad_transfer_window,
-            optimizer_plans={key: get_optimizer(entry.spec.optimizer).plan(tuple(entry.backing.shape), entry.spec.optimizer)
-                             for key, entry in self.store.entries.items() if key not in managed},
-            optimizer_configs=({key: entry.spec.optimizer for key, entry in self.store.entries.items()}
-                               if getattr(self.store, "_optimizer_compile_options", None) is None else None),
+            retained_keys=self.retained_keys, grad_transfer_window=selected.config.grad_transfer_window,
             optimizer_group_bytes=getattr(self.layout_plan, "optimizer_group_bytes", DEFAULT_OPTIMIZER_GROUP_BYTES),
             parameter_layouts=getattr(self.store, "parameter_layouts", ()),
-            optimizer_task_keys=managed,
-            optimizer_task_plan=self.optimizer_plan,
+            **buffer_plan_metadata(self.store.entries, self.optimizer_plan,
+                                   compiled_optimizer=getattr(self.store, "_optimizer_compile_options", None) is not None),
         )
         cache[phase] = (selected, result)
         return result

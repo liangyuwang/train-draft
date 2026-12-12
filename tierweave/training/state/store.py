@@ -28,7 +28,7 @@ from ...runtime.host_memory import PosixSharedMemoryBackend, SharedArena, Shared
 from ...runtime.weights import (
     DEFAULT_MAX_PINNED_BYTES, Residency, WeightEntry, WeightLease, WeightStaging, WeightStore,
 )
-from .buffers import BufferSlotPlan, TEMPORARY_DEVICE_SLOT_GROUPS, buffer_slot_bytes, plan_buffer_slots
+from .buffers import BufferSlotPlan, TEMPORARY_DEVICE_SLOT_GROUPS, buffer_plan_metadata, buffer_slot_bytes, plan_buffer_slots
 from ..optimizers import get_optimizer
 
 # Keep record aliases available to existing state.store callers; the private
@@ -680,27 +680,15 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
         invocation_keys: Sequence[Sequence[str]], *, retained_keys: Sequence[str] = (),
         grad_transfer_window: int = 2,
     ) -> BufferSlotPlan:
-        parameters = {
-            key: (entry.backing.numel(), entry.spec.dtype, entry.spec.residency.value,
-                  tuple(entry.optimizer_state))
-            for key, entry in self.entries.items()
-        }
-        return plan_buffer_slots(parameters, tuple(self.buckets.values()), self.rank,
-                                   prefetch_depth, optimizer_window, invocation_keys,
-                                   max_pinned_bytes=self.pool.capacity_bytes,
-                                   retained_keys=retained_keys, grad_transfer_window=grad_transfer_window,
-                                   gradient_residencies={key: entry.spec.gradient_residency
-                                                        for key, entry in self.entries.items()},
-                                   optimizer_plans={key: get_optimizer(entry.spec.optimizer).plan(
-                                       tuple(entry.backing.shape), entry.spec.optimizer)
-                                       for key, entry in self.entries.items() if key not in self.optimizer_task_keys},
-                                   optimizer_configs=({key: entry.spec.optimizer for key, entry in self.entries.items()}
-                                                      if self._optimizer_compile_options is None else None),
-                                   optimizer_group_bytes=getattr(self.layout_plan, "optimizer_group_bytes",
-                                                                 DEFAULT_OPTIMIZER_GROUP_BYTES),
-                                   parameter_layouts=self.parameter_layouts,
-                                   optimizer_task_keys=self.optimizer_task_keys,
-                                   optimizer_task_plan=self.optimizer_plan)
+        return plan_buffer_slots(
+            buckets=tuple(self.buckets.values()), rank=self.rank, prefetch_depth=prefetch_depth,
+            optimizer_window=optimizer_window, invocation_keys=invocation_keys,
+            max_pinned_bytes=self.pool.capacity_bytes, retained_keys=retained_keys,
+            grad_transfer_window=grad_transfer_window, parameter_layouts=self.parameter_layouts,
+            optimizer_group_bytes=getattr(self.layout_plan, "optimizer_group_bytes", DEFAULT_OPTIMIZER_GROUP_BYTES),
+            **buffer_plan_metadata(self.entries, self.optimizer_plan,
+                                   compiled_optimizer=self._optimizer_compile_options is not None),
+        )
 
     def _slot_layouts(self, *args, **kwargs):
         return self._buffer_slot_plan(*args, **kwargs).layouts

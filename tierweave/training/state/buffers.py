@@ -10,6 +10,8 @@ from .layout import DEFAULT_OPTIMIZER_GROUP_BYTES, BucketLayout
 from .optimizer_buckets import CpuOptimizerBucket, cpu_adamw_split, plan_cpu_optimizer_work
 from ..optimizers.config import OptimizerConfig
 from ..optimizers.contracts import OptimizerPlan
+from ..optimizers.distributed import DistributedOptimizerPlan
+from ..optimizers.registry import get_optimizer
 
 
 # Optimizer scratch is scoped to completed transfer leases, not the lifetime
@@ -38,6 +40,31 @@ SlotLayouts = tuple[dict[str, tuple[dict[str, int], int]], dict[str, tuple[dict[
 class BufferSlotPlan:
     layouts: SlotLayouts
     optimizer_work: tuple[CpuOptimizerBucket, ...]
+
+
+def buffer_plan_metadata(
+    entries: Mapping[str, Any], optimizer_plan: DistributedOptimizerPlan | None, *, compiled_optimizer: bool,
+) -> dict[str, Any]:
+    """Project local entries and TP ownership into the slot planner's metadata."""
+    managed = () if optimizer_plan is None else optimizer_plan.tasks_by_key.keys()
+    parameters, gradient_residencies, optimizer_plans = {}, {}, {}
+    optimizer_configs = None if compiled_optimizer else {}
+    for key, entry in entries.items():
+        spec = entry.spec
+        parameters[key] = (entry.backing.numel(), spec.dtype, spec.residency.value, tuple(entry.optimizer_state))
+        gradient_residencies[key] = spec.gradient_residency
+        if key not in managed:
+            optimizer_plans[key] = get_optimizer(spec.optimizer).plan(tuple(entry.backing.shape), spec.optimizer)
+        if optimizer_configs is not None:
+            optimizer_configs[key] = spec.optimizer
+    return {
+        "parameters": parameters,
+        "gradient_residencies": gradient_residencies,
+        "optimizer_plans": optimizer_plans,
+        "optimizer_configs": optimizer_configs,
+        "optimizer_task_keys": managed,
+        "optimizer_task_plan": optimizer_plan,
+    }
 
 
 def plan_buffer_slots(

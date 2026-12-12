@@ -1,5 +1,30 @@
 # Validation boundaries
 
+## Training communication and buffer planning (2026-12-12)
+
+The [TP optimizer benchmark](../scripts/benchmark_tp_optimizer.py) compared
+`425ab2e` with the refactor (framework source digest `36c0a8f5a685`). Four
+Mac CPU/Gloo processes ran TP2 × DP2 with alternating shard owners, 32 FP32
+Muon matrices of shape 32×32, two microbatches, CPU master/state and a global
+norm limit of 1.0. Both versions used PyTorch 2.5.1 with one Torch thread and
+two executor CPU workers per rank, a 256 MiB microgroup target and a 16 MiB
+matrix batch budget. Each version ran first in two of the four pairs. Each process
+warmed up for eight steps and measured 41. Each sample includes publication
+and uses the slowest rank's completed-step time.
+
+| Version | Completed steps | p50 (ms) | p95 (ms) | Range of per-run medians (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| `425ab2e` | 164 | 34.12 | 45.13 | 33.49–35.58 |
+| Refactor | 164 | 33.87 | 37.42 | 33.44–34.17 |
+
+The per-run medians overlap. Every rank retained 296 logical tasks and
+136 KiB of host staging capacity. Final loss and state digests matched
+exactly per rank across all runs, and every step completed its publication.
+Separate comparisons matched 72 baseline graph and preview descriptions across
+PP, TP, optimizer ownership, gradient reduction domains and window sizes.
+Full test discovery ran 2,398 tests with 47 skips and zero failures.
+NVIDIA training-step latency and NCCL overlap remain unmeasured.
+
 ## Owner-side fused CPU AdamW (2026-12-11)
 
 The completed-step benchmark compared the working tree immediately before the
