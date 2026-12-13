@@ -76,8 +76,9 @@ and recovery requires healthy process groups. Application code controls request
 routing, rollout retirement and retries.
 
 The [GRPO recipe](../../examples/grpo/README.md)
-publishes a dense policy to separate rollout workers. With two rollout ranks,
-the plan partitions attention and MLP weights for TP inference. Each new
+publishes a dense policy to separate rollout workers. Each rollout replica
+has its own handoff group with the trainer and can receive a version independently.
+With two TP ranks per replica, the plan partitions attention and MLP weights. Each new
 rollout supplies the training worker with sampled actions and their behavior
 log-probabilities. The [distributed regression](../../tests/test_weight_handoff_distributed.py)
 also checks prefill and decode after transferring between different shard axes.

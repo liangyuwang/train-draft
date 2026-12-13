@@ -33,8 +33,10 @@ python -m examples.inference.generate --checkpoint /path/to/model.pt \
 
 ### GRPO
 
-Run one training process and two tensor-parallel rollout processes.
+Run one trainer and two independent rollout replicas. Choose
+`--mode sync`, `semi-async` or `async` to change when they wait for each other.
 
 ```sh
-torchrun --standalone --nproc-per-node=3 -m examples.grpo.train --device cpu --rounds 2
+torchrun --standalone --nproc-per-node=3 -m examples.grpo.train \
+  --device cpu --mode async --rollout-tp-size 1 --rounds 4
 ```

@@ -1,5 +1,25 @@
 # Validation boundaries
 
+## GRPO scheduling modes (2026-12-13)
+
+All three [schedules](../examples/grpo/README.md#scheduling) ran for 20 batches
+and 40 AdamW updates on CPU/Gloo with streamed trainer weights and two TP2
+rollout replicas (five processes). Each mode's saved weights reproduced its
+final fixed-seed TP evaluation in a dense inference engine. Sync admitted
+only current-version groups. Semi-async admitted one group two optimizer steps
+old in each batch after the first. In this async run, each replica supplied
+ten accepted batches and nine additional batches exceeded the lag limit.
+A separate async run with a zero-step limit admitted only current-version
+groups. Completion order and discard counts can vary between runs.
+
+Two tests control progress with process events. The
+[semi-async test](../tests/test_nanogpt_grpo_phased.py) holds a replica after
+prefill until the trainer finishes two optimizer steps. Its completed group
+then joins a fresh group in the next batch. The
+[async test](../tests/test_nanogpt_grpo_async.py) holds one replica through
+two updates from the other. The older batch is rejected and the idle replica
+receives fresh weights and resumes. CUDA/NCCL was unavailable on this host.
+
 ## LLM example entry points (2026-12-13)
 
 The reorganized [examples](../examples/README.md) passed full unittest
