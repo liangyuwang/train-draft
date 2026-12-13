@@ -7,7 +7,7 @@ The implementation captures independent CPU snapshots at drained step boundaries
 then persists them synchronously or through DCP's asynchronous save API. It uses a
 shared filesystem. Default restoration requires the same physical layout;
 explicit resharded restoration can change DP size and storage/optimizer ownership
-while preserving parameters, tensor partitions and optimizer mathematics.
+and repartition direct AdamW parameters and their elementwise moments.
 It uses the existing PyTorch 2.5+
 dependency without vendoring another library.
 
@@ -18,6 +18,7 @@ dependency without vendoring another library.
 | [lifecycle.py](lifecycle.py) | CheckpointSave completion handle and staging/backpressure measurements |
 | [dcp_backend.py](dcp_backend.py) | Public sync/async DCP API adapter, rank-local namespaces, owned-snapshot staging and isolated restore staging |
 | [filesystem.py](filesystem.py) | Small manifest/latest publication and DCP file integrity records |
+| [weights.py](weights.py) | `CheckpointManager.open_weights` projects a committed compute-weight layout and reads rank-local rectangles |
 | [store.py](store.py) | ParameterStore adapter and logical parameter/optimizer identity mapped to current placement |
 | [resharding/](resharding/README.md) | Region/plan contracts, source metadata validation, target planning and coordinated resharded restoration |
 | [tensor_references.py](tensor_references.py) | Immutable saved tensor references and rectangular read requests |
@@ -58,10 +59,10 @@ values stored as native DCP tensors. Container structure is separate, preserving
 tuples, lists and empty mappings without hiding tensor values in a single blob.
 Resharding indexes those namespaces without reading full rank payloads, matches
 global parameter/unit identities, validates saved replicas, and loads selected
-tensors into new rank allocations. Source and target parameter/unit partitions
-must match; TP-region conversion and save-time replica deduplication remain
-future work. The independent I/O layer also supports rectangular region reads
-for future planners that change partitions.
+rectangles into independent target staging. Direct AdamW backing, master and
+first/second moments follow the target parameter regions. A distributed optimizer task can keep its complete state when
+its parameter shards change axis or degree. The unit geometry and field shapes
+must match on both sides.
 
 Loading uses independent CPU staging allocated from saved DCP metadata. Only
 after local and distributed semantic checks pass does the store apply state.

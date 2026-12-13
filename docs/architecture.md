@@ -118,9 +118,10 @@ with separate logical and physical layout descriptions. Applications register
 their RNG, progress and scheduler/data state. Async persistence begins only after
 the independent CPU snapshot is complete, uses an isolated communication group,
 and retires before the next snapshot allocation. Explicit resharded restoration
-maps global parameter/optimizer identities into new DP ownership and storage
-layouts while preserving tensor partitions and optimizer mathematics. TP-region
-conversion and overlap of live-state staging remain future work.
+maps global parameter and optimizer identities into new ownership, storage and
+supported tensor partitions. It uses the same [rectangle planner](../tierweave/resharding/README.md)
+as inference weight loading. Training checks the [optimizer compatibility rules](checkpointing.md#resharded-restore)
+before binding the plan to checkpoint reads.
 
 Weight staging reserves source readers and destination slot/accounting before
 copying. The synchronous CPU copy runs outside the store and pool metadata

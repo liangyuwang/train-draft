@@ -36,7 +36,8 @@ READMEs locate code; feature documents explain its contracts; the
 | Topic | Contract or guide |
 | --- | --- |
 | Complete training step and integration boundaries | [Integrated training](integrated_training.md) |
-| Durable checkpoints, named-state resume and DP/owner resharding | [Checkpointing](checkpointing.md) |
+| Plan tensor copies across layouts | [Resharding](../tierweave/resharding/README.md) |
+| Durable checkpoints, named-state resume and optimizer-aware resharding | [Checkpointing](checkpointing.md) |
 | Phase admission and reusable execution templates | [Scheduling](scheduling.md) |
 | Periodic algorithm controls and explicit no-update steps | [Step-dependent behavior](step_behavior.md) |
 | Recompute, retain and saved-state budgets | [Activation policy](activation_policy.md) |

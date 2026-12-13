@@ -75,7 +75,7 @@ def _expect_rejected(call):
 def _equivalence(group, process_group, device):
     import torch
     import torch.distributed as dist
-    from tierweave.inference import GenerationRows, InferenceEngine, InferenceServing
+    from tierweave.inference import GenerationRows, InferenceEngine, InferenceServing, WeightSource
     from tierweave.inference.adapters.gpt import gpt_adapter
 
     for official, gated in ((False, False), (True, False), (False, True)):
@@ -85,6 +85,10 @@ def _equivalence(group, process_group, device):
         assert all(spec.num_heads == reference.config.num_heads // group.size for spec in adapter.cache_specs)
         assert sum(value.numel() for value in model.parameters()) < sum(
             value.numel() for value in reference.parameters())
+        # Load full canonical weights for the native gated model: the normal API
+        # uses declared rank-local QKV intervals and both matrix partition axes.
+        if gated:
+            values = WeightSource.from_full(dict(reference.named_parameters()))
         with InferenceEngine(adapter, device=device, weight_values=values,
                              num_pages=24, page_size=2, max_batch_size=3) as engine:
             _expect_rejected(lambda: InferenceServing(engine))
@@ -150,7 +154,7 @@ def _equivalence(group, process_group, device):
 
 def _admission(group, process_group, rank):
     import torch
-    from tierweave.inference import GenerationRows, InferenceEngine
+    from tierweave.inference import GenerationRows, InferenceEngine, WeightSource
     from tierweave.inference.adapters.gpt import gpt_adapter
 
     reference, model, values = _models(group, process_group)
@@ -159,6 +163,12 @@ def _admission(group, process_group, rank):
         name = next(iter(invalid))
         invalid[name] = invalid[name].reshape(-1)[:1]
     _expect_rejected(lambda: InferenceEngine(gpt_adapter(model), weight_values=invalid))
+    full = WeightSource.from_full(dict(reference.named_parameters()))
+    def read(slot, offset, extent):
+        if rank == 0:
+            raise OSError("unavailable checkpoint shard")
+        return full.read(slot, offset, extent)
+    _expect_rejected(lambda: InferenceEngine(gpt_adapter(model), weight_values=WeightSource(full.layout, read)))
     _expect_rejected(lambda: InferenceEngine(gpt_adapter(model), weight_values=values,
                                              max_batch_size=0 if rank == 0 else 3))
     # Equal model dimensions do not make different physical precision recipes

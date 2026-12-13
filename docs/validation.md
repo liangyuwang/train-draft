@@ -1,5 +1,54 @@
 # Validation boundaries
 
+## Shared reshard planner, training resume and inference loading (2026-12-13)
+
+Validation used arm64 macOS, Python 3.11.10 and PyTorch 2.5.1. A separate
+seeded coordinate check (seed 20261213) compared 400 randomly generated pairs
+of one- through four-dimensional layouts, including reordered local pieces and
+replicas. All 4,288 copies reproduced the reference values at 27,485 target
+elements with exact coverage. The [planner tests](../tests/test_resharding.py)
+also cover scalars, incomplete source coverage, overlapping rectangles and
+determinism under replica reordering.
+
+- [Distributed DCP resume](../tests/test_checkpoint_reshard_distributed.py)
+  restored direct AdamW from two interleaved row partitions to three uneven
+  column partitions. The whole-matrix Muon case changed axes over a 2→4→2
+  process sequence and compared subsequent updates to a full-matrix reference.
+  The tests used real local Gloo processes and shared-filesystem DCP reads.
+- [Placement and continuation](../tests/test_checkpoint_weights.py) exercised
+  14 supported combinations of compute residency, master and optimizer-state
+  placement, gradient residency and reduction placement on the CPU backend.
+  An AdamW update was saved, restored into different placements and local keys,
+  and continued. Restored tensors and counters matched exactly. The next
+  update matched uninterrupted training within FP32 tolerances.
+- [Checkpoint-to-inference loading](../tests/test_checkpoint_weights_distributed.py)
+  read a column-partitioned checkpoint into a two-rank TP model with three
+  disjoint QKV row ranges per rank. Local weights matched the dense reference
+  exactly. Prefill and decode logits matched within the test tolerances. A
+  separate checkpoint with divergent source replicas failed admission.
+  Single-process tests exercised an older committed generation after a later
+  update and validated tied nanoGPT logits after AdamW and Muon training.
+- [TP](../tests/test_inference_tp.py), [EP](../tests/test_inference_ep.py) and
+  [PP](../tests/test_inference_pipeline.py) exercised full canonical weights
+  through the shared planner on their supported distributed model paths.
+- A seeded DCP round trip (seed 121326) saved 24 two- to four-dimensional
+  tensors in 80 physical slots, including 12 same-rank replicas. Restore
+  changed the partition axis and checked the backing, master and both AdamW
+  moments in all 62 destination slots against dense reference tensors. Both
+  inferred and explicit inference layouts reproduced the selected regions
+  exactly after conversion to FP32, BF16 or FP16.
+- The [checkpoint validation tests](../tests/test_checkpoint_weights.py)
+  exercise rectangle reads after the checkpoint manager closes. A checkpoint
+  with a misshapen backing fails in both consumers. A misshapen AdamW moment
+  fails before restore applies state, while inference can still read the
+  compute weights. The [target layout test](../tests/test_inference_weights.py)
+  also checks the number of layout constructions during loading.
+
+Full unittest discovery ran 2,435 tests in 154.1 seconds with 48 skips and
+zero failures. The structure check passed for 526 Python files.
+The placement matrix also has a CUDA variant, and the TP test includes an
+opt-in two-GPU NCCL run. This host had no CUDA devices or NCCL backend.
+
 ## Overlap of device-reduced owner updates (2026-12-12)
 
 The [completed-step benchmark](../scripts/benchmark_training_optimizer.py) compared

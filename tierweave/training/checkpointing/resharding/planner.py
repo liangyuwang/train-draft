@@ -3,8 +3,8 @@
 Symbol index:
     plan_store_reshard  Validate sources, choose replicas and map target state.
 
-The current policy preserves parameter and optimizer-unit partitions while
-changing replicas, owners, task hosts, store keys and physical allocation.
+Direct AdamW moments follow changed parameter partitions. Explicit optimizer
+tasks can move independently while preserving mathematical-unit partitions.
 Metadata validation and plan contracts live in their sibling modules; restore.py
 coordinates reads and distributed validation before the manager applies state.
 """
@@ -13,12 +13,13 @@ from __future__ import annotations
 from dataclasses import asdict
 from typing import Any, Mapping, Sequence
 
+from ...optimizers.adamw import AdamWOptimizer
 from ..contracts import metadata_digest
-from ..tensor_references import TensorReference
 from .contracts import ReplicaCheck, StoreReshardPlan, TensorRegion
+from .transfers import changed_partitions, parameter_transfers
 from .metadata import (
-    catalogue_stores, catalogue_tasks, optimizer_unit_region, saved_optimizer_plan,
-    validate_partitions, validate_source_snapshot,
+    catalogue_stores, catalogue_tasks, checked_tensor, checkpoint_backings, optimizer_unit_region, saved_optimizer_plan,
+    validate_source_snapshot,
 )
 
 
@@ -34,13 +35,6 @@ def _equal(values: Sequence[Any], label: str) -> Any:
     return values[0]
 
 
-def _tensor(value: Any, *, rank: int, shape: tuple[int, ...], dtype: str, label: str) -> TensorReference:
-    if (not isinstance(value, TensorReference) or value.rank != rank
-            or value.shape != shape or value.dtype != dtype):
-        raise ValueError(f"Checkpoint {label} tensor shape, dtype or source rank differs from its descriptor")
-    return value
-
-
 def plan_store_reshard(
     source_records: Sequence[Mapping[str, Any]], target: Any,
     target_descriptors: Sequence[Mapping[str, Any]],
@@ -54,30 +48,24 @@ def plan_store_reshard(
     source_parameters, source_units, source_ranks = catalogue_stores(
         [record["descriptor"] for record in source_records])
     target_parameters, target_units, target_ranks = catalogue_stores(target_descriptors)
-    if source_parameters.keys() != target_parameters.keys():
-        raise ValueError("Resharding phase one requires unchanged global parameters and TP/EP shard regions")
-    validate_partitions(source_parameters)
-    if source_parameters != target_parameters:
-        raise ValueError("Resharding cannot change parameter dtype, optimizer mathematics, device type or gradient precision")
+    changed = changed_partitions(source_parameters, target_parameters, source_ranks, target_ranks)
     if metadata_digest(source_units) != metadata_digest(target_units):
         raise ValueError("Resharding cannot change optimizer mathematics or whole/head unit definitions")
     source_tasks, source_partition = catalogue_tasks(source_ranks, source_units)
     target_tasks, target_partition = catalogue_tasks(target_ranks, target_units)
     if source_partition != target_partition:
-        raise ValueError("Resharding phase one requires unchanged optimizer unit partitions and state shapes")
+        raise ValueError("Resharding requires unchanged optimizer unit partitions and state shapes")
     rank = target.store.rank
     if rank not in target_ranks or metadata_digest(target.descriptor().as_dict()) != metadata_digest(target_ranks[rank][2]):
         raise ValueError("Resharding target descriptor changed during planning")
 
+    ranked_records = ((r["descriptor"]["layout"]["rank"], r) for r in source_records)
+    backings = {marker: field for marker, field, _ in checkpoint_backings(ranked_records, source_ranks)}
     saved_parameters, saved_tasks, source_plans = {}, {}, {}
     for record in source_records:
         descriptor, state = record["descriptor"], record["state"]
         source_rank = descriptor["layout"]["rank"]
         entries, mappings, _ = source_ranks[source_rank]
-        if state.get("rank") != source_rank or state.get("format_version") not in (1, 2, 3):
-            raise ValueError("Checkpoint source state rank or format is invalid")
-        if set(state["parameters"]) != set(entries):
-            raise ValueError("Checkpoint source parameter keys differ from its descriptor")
         physical = descriptor["layout"].get("plan")
         raw_plan = None if physical is None else physical.get("optimizer_plan")
         digest = metadata_digest(raw_plan)
@@ -91,27 +79,24 @@ def plan_store_reshard(
             saved = state["parameters"][key]
             if saved["owner_rank"] != mapping["owner_rank"]:
                 raise ValueError("Checkpoint source parameter owner differs from its descriptor")
-            for field in ("version", "optimizer_step"):
-                _counter(saved[field], field)
+            _counter(saved["optimizer_step"], "optimizer_step")
             optimizer = (source_units[definition["optimizer_unit"]] if "optimizer_unit" in definition
                          else definition["optimizer"])
             if metadata_digest(saved["optimizer"]) != metadata_digest(optimizer["config"]):
                 raise ValueError("Checkpoint source optimizer configuration differs from its logical definition")
-            _tensor(saved["backing"], rank=source_rank, shape=marker[1].local_shape,
-                    dtype=definition["dtype"], label="parameter backing")
             if (saved["master"] is not None) != mapping["master_present"]:
                 raise ValueError("Checkpoint source master ownership differs from its descriptor")
             if set(saved["optimizer_state"]) != set(mapping["local_state_names"]):
                 raise ValueError("Checkpoint source optimizer state names differ from its descriptor")
             if saved["master"] is not None:
-                _tensor(saved["master"], rank=source_rank, shape=marker[1].local_shape,
+                checked_tensor(saved["master"], rank=source_rank, shape=marker[1].local_shape,
                         dtype="float32", label="master weight")
                 expected = {} if "optimizer_unit" in definition else {
                     item["name"]: item for item in optimizer["states"]}
                 if set(saved["optimizer_state"]) != set(expected):
                     raise ValueError("Checkpoint source authoritative optimizer state is incomplete")
                 for name, spec in expected.items():
-                    _tensor(saved["optimizer_state"][name], rank=source_rank,
+                    checked_tensor(saved["optimizer_state"][name], rank=source_rank,
                             shape=tuple(spec["shape"]), dtype=spec["dtype"], label=f"optimizer {name}")
             elif saved["optimizer_state"]:
                 raise ValueError("Checkpoint source nonowner contains optimizer state")
@@ -128,18 +113,16 @@ def plan_store_reshard(
             if set(saved["states"]) != set(state_specs):
                 raise ValueError("Checkpoint source optimizer task state schema differs from its recipe")
             for name, value in saved["states"].items():
-                _tensor(value, rank=source_rank, shape=tuple(mapping["state_shapes"][name]),
+                checked_tensor(value, rank=source_rank, shape=tuple(mapping["state_shapes"][name]),
                         dtype=state_specs[name]["dtype"], label=f"optimizer task {name}")
             saved_tasks.setdefault(marker, []).append(saved)
 
-    checks, selected_parameters, selected_tasks = [], {}, {}
+    checks, selected_parameters, selected_tasks = list(backings.values()), {}, {}
 
-    def choose(identity: tuple[str, ...], region: TensorRegion, values: Sequence[TensorReference]) -> TensorReference:
-        ordered = tuple(sorted(set(values), key=lambda ref: (ref.rank, ref.slot)))
-        if not ordered or any((value.shape, value.dtype) != (ordered[0].shape, ordered[0].dtype) for value in ordered):
-            raise ValueError("Checkpoint source replicas disagree on tensor metadata")
-        checks.append(ReplicaCheck(identity, region, ordered))
-        return ordered[0]
+    def candidates(identity, region, refs):
+        check = ReplicaCheck(identity, region, refs)
+        checks.append(check)
+        return check
 
     for marker, copies in saved_parameters.items():
         identity, region = marker
@@ -149,26 +132,34 @@ def plan_store_reshard(
         version = _equal([item["version"] for item in copies], f"parameter version {identity}")
         step = _equal([item["optimizer_step"] for item in owners], f"optimizer step {identity}")
         values = {"version": version, "optimizer_step": step,
-                  "backing": choose(("parameter", identity, "backing"), region, [item["backing"] for item in copies]),
-                  "master": choose(("parameter", identity, "master"), region, [item["master"] for item in owners]),
+                  "backing": backings[marker],
+                  "master": candidates(("master_weight", identity), region, [item["master"] for item in owners]),
                   "optimizer_state": {}}
         names = _equal([tuple(sorted(item["optimizer_state"])) for item in owners], f"optimizer state names {identity}")
         for name in names:
             refs = [item["optimizer_state"][name] for item in owners]
-            # Direct optimizer states belong to this declared mathematical local
-            # parameter unit. Factored/scalar states must never inherit guessed
-            # parameter slicing rules when TP support is expanded later.
-            values["optimizer_state"][name] = choose(
-                ("parameter_optimizer", identity, repr(region), name), TensorRegion(refs[0].shape), refs)
+            if identity in changed:
+                tensor_id = ("optimizer_state", identity, AdamWOptimizer.recipe, name)
+                field = candidates(tensor_id, region, refs)
+            else:
+                # Factored or scalar fields occupy their own mathematical tensor.
+                tensor_id = ("parameter_optimizer", identity, repr(region), name)
+                field = candidates(tensor_id, TensorRegion(refs[0].shape), refs).references[0]
+            values["optimizer_state"][name] = field
         selected_parameters[marker] = values
+    task_markers = {tid: (task["logical_unit"], optimizer_unit_region(target_units[task["logical_unit"]], task))
+                    for tid, task in target_ranks[rank][1].items() if task["host_rank"] == rank}
     for marker, copies in saved_tasks.items():
         identity, region = marker
         version = _equal([item["version"] for item in copies], f"optimizer task version {identity}")
         step = _equal([item["optimizer_step"] for item in copies], f"optimizer task step {identity}")
         names = _equal([tuple(sorted(item["states"])) for item in copies], f"optimizer task states {identity}")
-        selected_tasks[marker] = {"version": version, "optimizer_step": step, "states": {
-            name: choose(("optimizer_unit", identity, repr(region), name), TensorRegion(copies[0]["states"][name].shape),
-                         [item["states"][name] for item in copies]) for name in names}}
+        fields = {}
+        for name in names:
+            refs = [item["states"][name] for item in copies]
+            tensor_id = ("optimizer_unit", identity, repr(region), name)
+            fields[name] = candidates(tensor_id, TensorRegion(refs[0].shape), refs).references[0]
+        selected_tasks[marker] = {"version": version, "optimizer_step": step, "states": fields}
     if selected_tasks.keys() != source_partition.keys():
         raise ValueError("Checkpoint source is missing optimizer unit states")
     # An optimizer host may be distinct from every master owner. Cross-check
@@ -183,6 +174,7 @@ def plan_store_reshard(
             if (parameter["version"], parameter["optimizer_step"]) != (saved["version"], saved["optimizer_step"]):
                 raise ValueError("Checkpoint optimizer unit and master versions/steps disagree")
 
+    local_parameters = parameter_transfers(selected_parameters, target_ranks[rank][0], changed, rank)
     store = target.store
     with store.lock:
         store.weights.require_drained()
@@ -192,23 +184,12 @@ def plan_store_reshard(
                     "rank": rank, "parameters": {}}
         if ownership:
             template["optimizer_ownership"] = ownership
-        entries, task_mappings, _ = target_ranks[rank]
         for key, entry in store.entries.items():
-            saved = selected_parameters[entries[key][0]]
-            template["parameters"][key] = {
-                "owner_rank": entry.spec.owner_rank, "optimizer": asdict(entry.spec.optimizer),
-                "optimizer_plan_signature": store._parameter_optimizer_signature(key),
-                "version": saved["version"], "optimizer_step": saved["optimizer_step"],
-                "backing": saved["backing"], "master": saved["master"] if entry.master is not None else None,
-                "optimizer_state": {name: saved["optimizer_state"][name] for name in entry.optimizer_state},
-            }
+            template["parameters"][key] = dict(local_parameters[key], owner_rank=entry.spec.owner_rank,
+                optimizer=asdict(entry.spec.optimizer), optimizer_plan_signature=store._parameter_optimizer_signature(key))
         if store.optimizer_plan is not None:
             template["optimizer_task_plan"] = store.optimizer_plan.signature
-            template["optimizer_tasks"] = {}
-            for task_id in store.optimizer_unit_states:
-                mapping = task_mappings[task_id]
-                identity = mapping["logical_unit"]
-                template["optimizer_tasks"][task_id] = selected_tasks[identity, optimizer_unit_region(target_units[identity], mapping)]
+            template["optimizer_tasks"] = {tid: selected_tasks[task_markers[tid]] for tid in store.optimizer_unit_states}
     return StoreReshardPlan(template, tuple(checks))
 
 

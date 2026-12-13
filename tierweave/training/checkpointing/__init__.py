@@ -4,6 +4,7 @@ from .manager import CheckpointManager
 from .lifecycle import CheckpointSave
 from .states import MappingState, RNGState, StatefulState
 from .store import ParameterStoreState
+from .weights import CheckpointWeights
 
-__all__ = ("CheckpointManager", "CheckpointSave", "CheckpointError", "CheckpointInfo", "CheckpointState", "StateDescriptor",
+__all__ = ("CheckpointManager", "CheckpointSave", "CheckpointError", "CheckpointInfo", "CheckpointState", "StateDescriptor", "CheckpointWeights",
            "MappingState", "RNGState", "StatefulState", "ParameterStoreState")

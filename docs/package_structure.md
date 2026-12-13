@@ -37,6 +37,10 @@ tierweave/
     collectives.py         Workload-independent shared CPU communication routes
     pipeline_layout.py     Immutable logical chunks and physical-rank mapping
     precision.py           Compute, communication and single-phase precision metadata
+  resharding/
+    geometry.py            Multidimensional rectangle intersection
+    layout.py              Logical tensors, participant slots and local/global rectangles
+    planner.py             Pure source-to-target copy planning and coverage checks
   communication/
     contracts.py           Correlated operation/backend applicability and completion declarations
     registry.py            Metadata listing and explicit implementation selection
@@ -108,6 +112,7 @@ tierweave/
   inference/
     contracts.py           Model-independent execution adapter and token/sequence limits
     weights.py             Canonical compute-weight loading into a fresh WeightStore
+    weight_source.py       Bind shared reshard plans to rank-local inference tensors
     engine/
       execution.py         InferenceEngine, weight readers and cache execution transactions
       resources.py         Allocation-free local resource plans, budget admission and execution preview
@@ -158,14 +163,15 @@ the feature-level rules below. Standard-library imports are omitted.
 | Layer | Other package layers it may import | Responsibility |
 | --- | --- | --- |
 | `core` | None | Shared protocols, descriptors and pure contract validation |
+| `resharding` | `core` | Plan rectangular copies between logical tensor layouts |
 | `communication` | `core` | Register communication operations, bind implementations and adapt external transports |
 | `runtime` | `core`, `communication` | Execute graphs, own communication lifetimes and manage weight storage |
 | `compiler` | `core` | Validate graph composition without executing actions |
 | `configuration` | `core` | Describe/validate options and capabilities without runtime probes |
 | `modeling` | `core`, `communication` | Model computation and component construction |
 | `profiling` | `core` | Store measured costs and simulate core graphs |
-| `training` | `core`, `communication`, `runtime`, `compiler`, `modeling`, `configuration` | Own training contracts, adapters, planning, state and execution policy |
-| `inference` | `core`, `communication`, `runtime`, `compiler`, `modeling`, `configuration` | Own compute-weight loading, sequence/cache state, request scheduling and cached execution policy |
+| `training` | `core`, `resharding`, `communication`, `runtime`, `compiler`, `modeling`, `configuration` | Own training contracts, adapters, planning, state and execution policy |
+| `inference` | `core`, `resharding`, `communication`, `runtime`, `compiler`, `modeling`, `configuration` | Own compute-weight loading, sequence/cache state, request scheduling and cached execution policy |
 
 Within inference, only `adapters` discover models and admit components.
 `backends.computation` may import native implementations from `modeling/backends`
@@ -218,7 +224,7 @@ keep dependencies visible. PyTorch imports are deferred to methods that use
 tensor execution; importing a public package does not initialize a backend or
 distributed state.
 
-Ordinary imports of `core`, `communication`, `runtime`, `compiler`, `configuration`, `profiling`
+Ordinary imports of `core`, `resharding`, `communication`, `runtime`, `compiler`, `configuration`, `profiling`
 and `modeling` do not load `training`, `inference` or PyTorch. Importing inference
 also leaves Torch, optional kernels and training unloaded. Training contracts, adapters
 and planners are imported from their training-owned modules. The structure

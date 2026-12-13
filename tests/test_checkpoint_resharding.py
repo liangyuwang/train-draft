@@ -76,6 +76,7 @@ class CheckpointReshardingTests(unittest.TestCase):
 
     def test_owner_key_and_replica_count_change_preserves_authoritative_step(self):
         import torch
+        from tierweave.training.checkpointing.resharding import transfers
 
         sources = [self.store(rank, 0) for rank in range(2)]
         for provider in sources:
@@ -84,8 +85,17 @@ class CheckpointReshardingTests(unittest.TestCase):
         targets = [self.store(rank, 2, "renamed") for rank in range(3)]
         descriptors = [provider.descriptor().as_dict() for provider in targets]
         for target in targets:
-            with patch.object(target, "state_dict", side_effect=AssertionError("Must not copy target tensors")):
-                plan = plan_store_reshard(records, target, descriptors)
+            with (
+                patch.object(target, "state_dict", side_effect=AssertionError("Must not copy target tensors")),
+                patch.object(transfers, "plan_reshard", wraps=transfers.plan_reshard) as planner,
+            ):
+                # Descriptor iteration order may differ from participant order.
+                plan = plan_store_reshard(records[::-1], target, descriptors[::-1])
+            planner.assert_called_once()
+            source_layout = planner.call_args.args[0]
+            for tensor in source_layout.tensors:
+                for shard in tensor.shards:
+                    self.assertEqual(len(shard.slots), 1)
             state = plan.materialize({ref: tensors[ref] for ref in plan.references})
             target.validate_state_dict(state)
             self.assertEqual(state["parameters"]["renamed"]["optimizer_step"], 5)
@@ -96,8 +106,11 @@ class CheckpointReshardingTests(unittest.TestCase):
             torch.testing.assert_close(entry.backing, torch.arange(6, dtype=torch.float32).reshape(2, 3))
             if entry.master is not None:
                 torch.testing.assert_close(entry.master, sources[0].store.entries["w"].master)
-            backing = next(item for item in plan.checks if item.identity[-1] == "backing")
-            self.assertEqual(len(backing.references), 2)
+            backing = next(item for item in plan.checks if item.identity == ("weight", "model.weight"))
+            candidates = tuple(record["state"]["parameters"]["w"]["backing"] for record in records)
+            self.assertEqual(backing.references, candidates)
+            self.assertIn(candidates[0], plan.references)
+            self.assertNotIn(candidates[1], plan.references)
             self.assertEqual(backing.region, TensorRegion((2, 3)))
 
     def test_bucket_and_physical_pack_changes_keep_canonical_values(self):
@@ -165,7 +178,7 @@ class CheckpointReshardingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "authoritative master"):
             plan_store_reshard(incomplete, target, descriptors)
 
-    def test_mixed_versions_and_changed_tp_partitions_are_rejected(self):
+    def test_mixed_versions_and_changed_global_shape_are_rejected(self):
         sources = [self.store(rank, 0) for rank in range(2)]
         records, _ = self.sources(sources)
         records[1]["state"]["parameters"]["w"]["version"] = 1
@@ -179,6 +192,60 @@ class CheckpointReshardingTests(unittest.TestCase):
             global_shape=[4, 3], axis=0, ranges=[[0, 2]])
         with self.assertRaisesRegex(ValueError, "TP/EP shard regions"):
             plan_store_reshard([source], target, [target.descriptor().as_dict()])
+
+    def test_partition_conversion_rejects_incompatible_epochs_and_local_matrix_mathematics(self):
+        import torch
+
+        for kind, message in (("adamw", "optimizer steps disagree"), ("muon", "elementwise AdamW")):
+            with self.subTest(kind=kind):
+                config = OptimizerConfig(kind=kind)
+                sources = []
+                for rank in range(2):
+                    provider = self.store(rank, rank, config=config)
+                    shard = ParameterShard("model.weight", (4, 3), 0, ((2 * rank, 2 * rank + 2),))
+                    sources.append(ParameterStoreState(provider.store, parameter_shards={"w": shard}))
+                records, _ = self.sources(sources)
+                records[1]["state"]["parameters"]["w"]["optimizer_step"] = 1
+                store = ParameterStore("cpu")
+                self.addCleanup(store.close)
+                store.register(ParameterSpec("full", dtype="float32", optimizer=config), torch.ones(4, 3))
+                target = ParameterStoreState(store, parameter_shards={"full": ParameterShard("model.weight", (4, 3))})
+                with self.assertRaisesRegex(ValueError, message):
+                    plan_store_reshard(records, target, [target.descriptor().as_dict()])
+
+    def test_explicit_unit_math_partitions_and_representations_must_survive_a_parameter_move(self):
+        import torch
+        from tests.optimizer_task_fixtures import fixture, plan
+        from tierweave.training.optimizers.units import OptimizerUnitLayout
+
+        def providers(axis, mode):
+            parameters, groups, bindings = fixture(axis=axis)
+            parameters = [replace(item, dtype="float32") for item in parameters]
+            units = {"w": OptimizerUnitLayout(0, 2)} if mode == "heads" else {}
+            layout = plan(parameters, groups, bindings, optimizer_unit_layouts=units)
+            values = {item.store_key: torch.ones(item.shard.local_shape) for item in bindings}
+            result = []
+            for item in bindings:
+                key, rank = item.store_key, item.rank
+                spec = ParameterSpec(key, dtype="float32", owner_rank=rank)
+                if mode == "direct":
+                    store = ParameterStore("cpu", rank=rank)
+                    store.register(spec, values[key])
+                    provider = ParameterStoreState(store, parameter_shards={key: replace(item.shard, key="w")})
+                else:
+                    store = ParameterStore.from_plan(layout, {key: spec}, {key: values[key]}, device="cpu", rank=rank)
+                    provider = ParameterStoreState(store)
+                self.addCleanup(store.close)
+                result.append(provider)
+            return result
+
+        heads = providers(0, "heads")
+        records, _ = self.sources(heads)
+        for targets, message in ((providers(1, "heads"), "optimizer unit partitions"),
+                                 (providers(1, "whole"), "whole/head unit definitions"),
+                                 (providers(0, "direct"), "optimizer mathematics")):
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                plan_store_reshard(records, targets[0], [p.descriptor().as_dict() for p in targets])
 
     def test_saved_optimizer_signatures_are_validated_before_target_rewriting(self):
         provider = self.store(0, 0)

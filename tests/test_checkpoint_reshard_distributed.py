@@ -14,6 +14,58 @@ import unittest
 from unittest.mock import patch
 
 
+def _adamw_axis_worker(rank, world, rendezvous, directory, phase):
+    import torch
+    import torch.distributed as dist
+    from tierweave.core import ParameterShard
+    from tierweave.training import OptimizerConfig, ParameterSpec, ParameterStore
+    from tierweave.training.checkpointing import CheckpointManager, ParameterStoreState
+
+    torch.set_num_threads(1)
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=world,
+                            timeout=timedelta(seconds=60))
+    shape = (6, 8)
+    # The source ranks each own three disjoint rows. Target ranks own uneven
+    # contiguous column bands. Both layouts cover one logical model weight.
+    axis = 0 if phase == "save" else 1
+    ranges = (tuple((i, i + 1) for i in range(rank, shape[0], world)) if phase == "save"
+              else ((shape[1] * rank // world, shape[1] * (rank + 1) // world),))
+    shard = ParameterShard("matrix", shape, axis, ranges)
+    key = f"{phase}.{rank}"
+    store = ParameterStore("cpu", rank=rank)
+    try:
+        global_value = torch.arange(48, dtype=torch.float32).reshape(shape)
+        indices = torch.tensor([i for start, stop in ranges for i in range(start, stop)])
+        value = global_value.index_select(axis, indices)
+        config = OptimizerConfig(kind="adamw", lr=.01)
+        store.register(ParameterSpec(key, owner_rank=rank, dtype="float32", optimizer=config),
+                       torch.zeros_like(value))
+        provider = ParameterStoreState(store, parameter_shards={key: shard})
+        with CheckpointManager(directory, rank=rank, world_size=world, control_group=dist.group.WORLD,
+                               max_staging_bytes=4 * value.numel() * value.element_size()) as manager:
+            if phase == "save":
+                snapshot = provider.state_dict()
+                saved = snapshot["parameters"][key]
+                saved["version"], saved["optimizer_step"] = 7, 5
+                saved["backing"].copy_(value)
+                saved["master"].copy_(value + .25)
+                saved["optimizer_state"]["first_moment"].copy_(value + 1)
+                saved["optimizer_state"]["second_moment"].copy_(value + 2)
+                provider.load_state_dict(snapshot)
+                manager.save(step=7, states={"store": provider}, compatibility={})
+            else:
+                manager.load(states={"store": provider}, expected_compatibility={}, reshard=True)
+                restored = provider.state_dict()["parameters"][key]
+                assert (restored["version"], restored["optimizer_step"]) == (7, 5)
+                for actual, delta in ((restored["backing"], 0), (restored["master"], .25),
+                                      (restored["optimizer_state"]["first_moment"], 1),
+                                      (restored["optimizer_state"]["second_moment"], 2)):
+                    torch.testing.assert_close(actual, value + delta, rtol=0, atol=0)
+    finally:
+        store.close()
+        dist.destroy_process_group()
+
+
 def _worker(rank, world_size, rendezvous, directory, mode, phase):
     import torch
     import torch.distributed as dist
@@ -40,8 +92,10 @@ def _worker(rank, world_size, rendezvous, directory, mode, phase):
                             timeout=timedelta(seconds=60))
     store = groups = None
     try:
-        muon, expanded = mode == "muon", phase == "expand"
+        muon, expanded = mode in {"muon", "whole_axes"}, phase == "expand"
         names = ("whole", "heads") if muon else ("first", "second")
+        if mode == "whole_axes":
+            names = ("whole",)
         shape = (8, 4) if muon else (4, 4)
         tp_degree = 2 if muon else 1
         tp_rank, dp_rank = rank % tp_degree, rank // tp_degree
@@ -69,12 +123,15 @@ def _worker(rank, world_size, rendezvous, directory, mode, phase):
                 values["beta1"] = .6 if version == 3 else .8
             return {f"optim.{field}": value for field, value in values.items()}
 
+        axis = 1 if mode == "whole_axes" and expanded else 0
+        width = shape[axis] // tp_degree
+
         def shard_for(name, member):
-            return (ParameterShard(f"model.{name}", shape, 0, ((4 * member, 4 * member + 4),))
+            return (ParameterShard(f"model.{name}", shape, axis, ((width * member, width * (member + 1)),))
                     if muon else ParameterShard(f"model.{name}", shape))
 
         def local_value(value, member=tp_rank):
-            return value[4 * member:4 * member + 4] if muon else value
+            return value.narrow(axis, width * member, width) if muon else value
 
         def initial_value(name):
             offset = names.index(name) * .25
@@ -127,7 +184,7 @@ def _worker(rank, world_size, rendezvous, directory, mode, phase):
             parameter_layouts=block.parameter_layouts, optimizer_shard_groups=partitions,
             optimizer_parameter_shards=bindings,
             optimizer_configs={f"model.{name}": config for name in names} if muon else None,
-            optimizer_unit_layouts={"model.heads": OptimizerUnitLayout(0, 2)} if muon else None)
+            optimizer_unit_layouts={"model.heads": OptimizerUnitLayout(0, 2)} if "heads" in names else None)
         registry = {group.name: group for group in (*replicas, *tp_groups, *plan.optimizer_groups)}
         groups = ProcessGroups.create(ParallelTopology(GroupRegistry(world_size, tuple(registry.values()))),
                                       backend="gloo", warmup=False)
@@ -324,8 +381,17 @@ class DistributedReshardingTests(unittest.TestCase):
             for phase, world in (("save", 2), ("expand", 4), ("shrink", 2)):
                 self._run_world(root, mode, phase, world)
 
+    def test_adamw_disjoint_rows_to_uneven_columns_across_worlds(self):
+        with tempfile.TemporaryDirectory(prefix="tierweave-reshard-axes-") as directory:
+            root = Path(directory)
+            self._run_world(root, "adamw_axes", "save", 2)
+            self._run_world(root, "adamw_axes", "restore", 3)
+
     def test_adamw_dp_owner_hsdp_copy_bucket_and_pack_changes_preserve_next_update(self):
         self._roundtrip("adamw")
+
+    def test_whole_muon_resume_changes_parameter_axis_and_preserves_next_global_update(self):
+        self._roundtrip("whole_axes")
 
     def test_fixed_tp_whole_and_headwise_muon_tasks_redistribute_across_dp_copies(self):
         self._roundtrip("muon")
@@ -333,6 +399,9 @@ class DistributedReshardingTests(unittest.TestCase):
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "worker":
+        if sys.argv[6] == "adamw_axes":
+            _adamw_axis_worker(int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], sys.argv[5], sys.argv[7])
+            sys.exit(0)
         _worker(int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], sys.argv[5], sys.argv[6], sys.argv[7])
     else:
         unittest.main()

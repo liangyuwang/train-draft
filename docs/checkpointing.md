@@ -9,8 +9,9 @@ filesystem. The source map is in its
 
 Loading defaults to exact-layout resume. Explicit `reshard=True` supports
 DP/world-size changes, ZeRO/HSDP owner/copy changes, store-key remapping and
-bucket/pack reorganization while preserving parameter partitions and optimizer
-mathematics. See [resharded restore](#resharded-restore).
+bucket/pack reorganization. It can repartition direct AdamW parameters and their
+first and second moments across declared TP layouts. Distributed optimizer tasks
+can retain their complete state while their parameter shards move. See [resharded restore](#resharded-restore).
 
 DCP owns distributed tensor reads/writes, storage metadata and read/write plans.
 TierWeave owns logical state identity, physical placement contracts, drained-step
@@ -273,7 +274,9 @@ IDs in it deliberately prevents a changed-topology load.
 | DP world size, parameter owner, ZeRO/HSDP scope or copy count | Reuse canonical parameter/master/optimizer state; validate saved copies before choosing one. |
 | Buckets, packs, store keys and allocation placement within the same device type | Build a snapshot using target keys/signatures, then run normal store validation. Bucket members must still have compatible optimizer steps. |
 | Whole/head Muon task IDs and hosts | Match logical optimizer units and their unit ranges, then move state to new hosts/copies. |
-| Parameter or optimizer-unit partition changes | Rejected. Existing TP partitions can stay fixed while DP or ownership changes. |
+| Direct AdamW parameter partition changes | The backing, master and both elementwise moments follow declared global coordinates. All shards contributing to a target entry must agree on version and optimizer step. |
+| Parameters managed by distributed optimizer tasks | Backing and master follow the new layout. Whole-matrix Muon and other tasks retain their logical unit, unit partitions and state shapes, so their fields can move intact to new hosts. |
+| Other direct optimizer fields | The original parameter partition and math definition must match. |
 | Dtype, optimizer configuration/recipe, whole-matrix versus headwise mathematics | Rejected; these require explicit semantic conversion. |
 
 Resharding preserves `RuntimeOptimizerConfig` baseline settings and field-to-control
@@ -329,8 +332,9 @@ The logical/layout provider descriptors remain distinct from this storage
 representation. The reshard reader indexes existing rank namespaces without
 rewriting the save format. TierWeave resolves logical IDs and regions; DCP reads
 selected tensors or rectangular regions through its load planner. Region reads
-are available in the I/O layer, while the first store policy deliberately
-requires unchanged parameter and optimizer-unit partitions.
+fill disjoint slices of the independent CPU target buffers in the same DCP load.
+Direct AdamW can use different source and target axes, uneven partitions and
+multiple ordered ranges per local shard.
 
 ## Publication and restoration
 

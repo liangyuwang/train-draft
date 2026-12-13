@@ -108,6 +108,149 @@ class InferenceWeightTests(unittest.TestCase):
         with self.assertRaises((ValueError, TypeError)):
             self.load(self.path)
 
+    def test_reshard_cross_axis_reads_only_requested_rows_and_converts_dtype(self):
+        from tierweave.core.parameter_sharding import ParameterShard
+        from tierweave.inference import WeightSource, load_weights
+        from tierweave.resharding import Layout, Shard, Slot, TensorLayout
+
+        torch = self.torch
+        matrix = torch.arange(42, dtype=torch.float64).reshape(7, 6)
+        local_name, identity = "local_qkv", ("weight", "qkv")
+        def partition(axis, ranges, slot):
+            return Shard.from_parameter_shard(ParameterShard("qkv", (7, 6), axis, ranges), (slot,))
+
+        left, right = Slot(0, "matrix"), Slot(1, "matrix")
+        source_layout = Layout((TensorLayout(identity, (7, 6), "float64", (
+            partition(1, ((0, 2),), left), partition(1, ((2, 6),), right))),))
+        source = WeightSource.from_mapping(source_layout, {left: matrix[:, :2], right: matrix[:, 2:]})
+        ranges = ((1, 3), (5, 7))
+        target = Layout((TensorLayout(identity, (7, 6), "bfloat16", (
+            partition(0, ranges, Slot(0, local_name)), partition(0, ((0, 1), (3, 5)), Slot(1, local_name)))),))
+        adapter = SimpleNamespace(parameters={local_name: torch.empty(4, 6)},
+            parameter_names={local_name: "storage"}, parameter_dtypes={local_name: torch.bfloat16},
+            parameter_keys=("storage",), check=lambda: None)
+        calls = []
+        def read(slot, offset, extent):
+            calls.append((slot, offset, extent))
+            return source.read(slot, offset, extent)
+
+        store = load_weights(adapter, SimpleNamespace(layout=source.layout, read=read), target_layout=target)
+        expected = torch.cat((matrix[1:3], matrix[5:7])).to(torch.bfloat16)
+        torch.testing.assert_close(store.entries["storage"].backing, expected, rtol=0, atol=0)
+        self.assertCountEqual(calls, [(slot, (row, 0), (2, width))
+            for slot, width in ((left, 2), (right, 4)) for row in (1, 5)])
+        store.require_version(0)
+
+    def test_tied_alias_shard_loads_one_canonical_tensor(self):
+        from tierweave.core.communication import GroupSpec
+        from tierweave.core.model_state import KVCacheSpec
+        from tierweave.core.parameter_sharding import ParameterShard, ParameterShardingContract, declare_parameter_sharding
+        from tierweave.inference import ModelLimits, TorchModelAdapter, WeightSource, load_weights
+
+        torch = self.torch
+        model = torch.nn.Module()
+        model.first = torch.nn.Linear(4, 2, bias=False)
+        model.second = torch.nn.Linear(4, 2, bias=False)
+        model.second.weight = model.first.weight
+        declaration = ParameterShardingContract(GroupSpec("tp", "tp", (0, 1)), 1,
+            (ParameterShard("weight", (4, 4), 0, ((2, 4),)),))
+        declare_parameter_sharding(model.second, declaration)
+        adapter = TorchModelAdapter(model.eval(), limits=ModelLimits(4, 8),
+            cache_specs=(KVCacheSpec("cache", 1, 2),), parameter_names={"first.weight": "resident"})
+        value = torch.arange(16, dtype=torch.float32).reshape(4, 4)
+        store = load_weights(adapter, WeightSource.from_full({"first.weight": value}))
+        self.assertEqual(tuple(store.entries), ("resident",))
+        torch.testing.assert_close(store.entries["resident"].backing, value[2:])
+
+    def test_target_tiling_respects_declared_global_partition(self):
+        from tierweave.core.parameter_sharding import ParameterShard
+        from tierweave.inference import WeightSource, load_weights
+        from tierweave.resharding import Layout, Piece, Shard, Slot, TensorLayout
+
+        torch = self.torch
+        whole = torch.arange(20, dtype=torch.float32).reshape(5, 4)
+        name = "proj"
+        declared = ParameterShard(name, (5, 4), 0, ((2, 4),))
+        adapter = SimpleNamespace(parameters={name: torch.empty(2, 4)}, parameter_names={name: name},
+            parameter_keys=(name,), parameter_dtypes={name: torch.float32}, check=lambda: None,
+            parameter_sharding={name: (None, declared)})
+        source = WeightSource.from_full({name: whole})
+        def tiled(first_row):
+            pieces = tuple(Piece((first_row, start), (0, start), (2, 2)) for start in (0, 2))
+            shard = Shard((2, 4), pieces, (Slot(0, name),))
+            return Layout((TensorLayout(("weight", name), (5, 4), "float32", (shard,)),))
+
+        for target in (None, tiled(2)):
+            # A load may reuse an existing layout or build each target record once.
+            with (
+                self.subTest(explicit=target is not None),
+                patch.object(Layout, "__post_init__", autospec=True, side_effect=Layout.__post_init__) as layouts,
+                patch.object(TensorLayout, "__post_init__", autospec=True,
+                             side_effect=TensorLayout.__post_init__) as tensors,
+            ):
+                store = load_weights(adapter, source, target_layout=target)
+                self.assertLessEqual(layouts.call_count, 1)
+                self.assertLessEqual(tensors.call_count, 1)
+                torch.testing.assert_close(store.entries[name].backing, whole[2:4])
+        with patch("tierweave.inference.weights.WeightStore", side_effect=AssertionError("allocated")):
+            with self.assertRaisesRegex(ValueError, "declared partition"):
+                load_weights(adapter, source, target_layout=tiled(0))
+
+    def test_explicit_target_reads_full_weights_only_file_and_preserves_raw_scalar(self):
+        from tierweave.inference import load_weights
+        from tierweave.resharding import Layout, Piece, Shard, Slot, TensorLayout
+
+        torch = self.torch
+        matrix = torch.arange(12, dtype=torch.uint8).reshape(3, 4)
+        scale = torch.tensor(3.25)
+        torch.save({"matrix": matrix, "scale": scale}, self.path)
+        target = Layout((
+            TensorLayout(("weight", "matrix"), (3, 4), "uint8",
+                         (Shard((2, 2), (Piece((1, 1), (0, 0), (2, 2)),), (Slot(4, "packed"),)),)),
+            TensorLayout(("weight", "scale"), (), "float32", (Shard.full((), (Slot(4, "scale"),)),))))
+        parameters = {"packed": torch.empty(2, 2, dtype=torch.uint8), "scale": torch.empty(())}
+        adapter = SimpleNamespace(parameters=parameters, parameter_names={key: key for key in parameters},
+            parameter_keys=tuple(parameters), parameter_dtypes={key: value.dtype for key, value in parameters.items()},
+            check=lambda: None)
+        store = load_weights(adapter, self.path, target_layout=target, target_participant=4)
+        torch.testing.assert_close(store.entries["packed"].backing, matrix[1:, 1:3])
+        torch.testing.assert_close(store.entries["scale"].backing, scale)
+        with patch("tierweave.inference.weights.WeightStore", side_effect=AssertionError("allocated")):
+            with self.assertRaisesRegex(ValueError, "Missing target"):
+                load_weights(adapter, self.path, target_layout=target, target_participant=2)
+            with self.assertRaisesRegex(ValueError, "dtype"):
+                load_weights(adapter, {"matrix": matrix.float(), "scale": scale},
+                             target_layout=target, target_participant=4)
+
+    def test_rectangle_reader_failure_drops_private_store(self):
+        from tierweave.inference import WeightSource, load_weights
+        from tierweave.runtime.weights import WeightStore
+
+        source = WeightSource.from_full(self.values())
+        for bad_result in ("short", "dtype", "exception"):
+            with self.subTest(bad_result=bad_result):
+                calls, stores = [], []
+                def read(slot, offset, extent):
+                    part = source.read(slot, offset, extent)
+                    calls.append(slot)
+                    if len(calls) == 2:
+                        if bad_result == "short":
+                            return part.flatten()[:1]
+                        if bad_result == "dtype":
+                            return part.to(self.torch.float64)
+                        raise OSError("read failed")
+                    return part
+
+                def allocate(**kwargs):
+                    stores.append(WeightStore(**kwargs))
+                    return stores[-1]
+
+                with patch("tierweave.inference.weights.WeightStore", side_effect=allocate):
+                    with self.assertRaises((ValueError, OSError)):
+                        load_weights(self.adapter(), WeightSource(source.layout, read))
+                self.assertEqual(len(stores), 1)
+                self.assertEqual(stores[0].entries, {})
+
     def test_pickle_objects_have_no_unrestricted_load_fallback(self):
         self.torch.save(_UnsafeCheckpoint(), self.path)
         with self.assertRaises(pickle.UnpicklingError):

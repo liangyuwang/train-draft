@@ -11,7 +11,7 @@ There is no dependency on training.
 | [adapters](adapters/README.md) | Prepared model admission, parameter injection and GPT adaptation |
 | [backends](backends/README.md) | Prepared component/native graph resources, paged tensor access, cache-specific kernels/workspaces and native distributed control adaptation |
 | [backends/connection.py](backends/connection.py) | `ServingClient` / `serve_connection`: serving endpoints over a caller-established trusted connection |
-| [weights.py](weights.py) | Canonical compute-weight validation and loading into a fresh runtime `WeightStore` |
+| [weights.py](weights.py), [weight_source.py](weight_source.py) | Validate compute weights, bind source rectangles to the shared reshard plan and load a fresh runtime `WeightStore` |
 | [engine](engine/README.md) | `InferenceEngine`: resource preparation, cached execution transactions and lifecycle; graph construction and communication certification |
 | [state](state/README.md) | `PagedKVCache`: bounded pages, sequence lengths and transactional append reservations |
 | [serving](serving/README.md) | Generation handles, leader-owned scheduling, retained sessions, distributed workers and DP replica routing |
@@ -148,24 +148,48 @@ future work.
 
 ## Computation weights
 
-For weight loading, start with `load_weights(adapter, source, device="cpu")` in
-[weights.py](weights.py): canonical parameter tensors or a plain weights-only
-Torch file initialize a caller-owned `WeightStore`. `InferenceEngine(weight_values=...)`
-owns its new store; `weights=store` borrows an existing one. Model recipes own
-format/configuration interpretation and tied-source normalization; buffers remain
-adapter-owned. Each physical parameter has its own dtype: dense floating sources
-may be converted, while raw FP8/int8/uint8 payloads must match exactly. Checkpoint
-scales are ordinary declared parameter slots and share weight leases and versions.
-Logits and KV storage use independent adapter dtype declarations. See the
-[loading contract](../../docs/inference_design.md#loading-compute-weights)
-for exact source validation, dtype, ownership and version rules. Loading reuses
-runtime storage without depending on training checkpointing, and does not provide
-online updates or cross-layout resharding.
-For TP, EP and PP, sources must contain each rank's exact local parameter tensors
-and its replicated parameters. EP expert paths retain global expert IDs; PP
-paths retain global block IDs. The loader does not partition a full checkpoint or infer
-a shard layout from source shapes. Model recipes can construct these local
-inputs from the explicit shared parameter-sharding declarations.
+Pass a canonical tensor mapping or weights-only Torch file to
+`load_weights(adapter, source, device="cpu")` to load exact rank-local weights.
+`InferenceEngine(adapter, weight_values=source)` owns the newly loaded version-zero
+store. `weights=store` borrows a store at the specified version. Each physical
+parameter declares its dtype. Dense floating sources can convert to FP32, FP16 or
+BF16. Raw FP8 and integer slots require the exact target dtype. Format conversion,
+model configuration, buffers and tied aliases belong to the model recipe.
+
+For full canonical weights and a tensor- or pipeline-parallel target, declare the
+source once and use the same engine entry point on each rank.
+
+```python
+from tierweave.inference import InferenceEngine, WeightSource
+
+source = WeightSource.from_full(canonical_weights_or_file)
+with InferenceEngine(local_adapter, weight_values=source) as engine:
+    ...
+```
+
+The loader maps logical identities `("weight", canonical_parameter_name)` into
+the adapter's local model names. Torch adapters expose declared parameter shards,
+including disjoint fused QKV ranges. Other local parameters take their complete
+declared model shape. EP names contain global expert IDs and PP names contain
+global block IDs. A source may include parameters belonging only to other ranks.
+A plain file is loaded into CPU memory. For sharded or large sources, supply
+a `WeightReader` with a `layout` attribute and `read` method, or wrap them as
+`WeightSource(layout, read)`. `CheckpointManager.open_weights()` returns such a
+reader directly. The loader requests only the needed regions. The synchronous
+`read(slot, offset, extent)` returns a dense CPU tensor of the declared source
+dtype. All reads must see one immutable source generation. Slots grouped as
+replicas declare equal values. The loader takes the first ordered replica.
+`WeightSource.from_mapping(layout, {slot: tensor, ...})` binds CPU shards already
+in memory. See the [shared layout contracts](../resharding/README.md).
+
+Custom adapters can pass `target_layout` and `target_participant` to
+`load_weights` or `InferenceEngine`. Target slot keys identify local canonical
+model names, and tensor IDs identify the source's logical weights. The participant
+defaults to the distributed adapter's global rank, or zero on a single rank.
+A target may describe all participants or just this rank. When one source
+rectangle covers a local parameter, registration copies it directly. Otherwise
+the loader assembles the local parameter from its planned rectangles. All
+copies must succeed before the caller receives the fresh store. A fresh engine starts with empty KV state.
 
 See the [parent source map](../README.md) and
 [development rules](../../docs/development/README.md) before extending this layer.

@@ -306,7 +306,8 @@ class _ReadStaging:
     requests: Mapping[str, TensorRead]
 
 
-def prepare_reads(catalogue: _CatalogueStaging, requests: Mapping[str, TensorRead]) -> _ReadStaging:
+def prepare_reads(catalogue: _CatalogueStaging, requests: Mapping[str, TensorRead], *,
+                  destinations: Mapping[str, Any] | None = None) -> _ReadStaging:
     """Allocate only requested CPU rectangles, validating every source first.
 
     Preparation is noncollective so a manager can exchange errors before DCP
@@ -326,17 +327,52 @@ def prepare_reads(catalogue: _CatalogueStaging, requests: Mapping[str, TensorRea
             raise ValueError("Checkpoint tensor reference is not in the source catalogue")
         if not isinstance(getattr(torch, request.reference.dtype, None), torch.dtype):
             raise ValueError("Checkpoint tensor reference has an unsupported dtype")
-    state = {key: torch.empty(request.lengths, dtype=getattr(torch, request.reference.dtype), device="cpu")
-             for key, request in requests.items()}
+    # A multi-source restore owns an independent target buffer and binds
+    # disjoint views of it so fragmented reads need no second payload buffer.
+    state = dict(destinations or {})
+    if not state.keys() <= requests.keys():
+        raise ValueError("Checkpoint read destination has no request")
+    for key, view in state.items():
+        request = requests[key]
+        if (not isinstance(view, torch.Tensor) or view.device.type != "cpu" or view.layout != torch.strided
+                or view.dtype != getattr(torch, request.reference.dtype) or tuple(view.shape) != request.lengths):
+            raise ValueError("Checkpoint read destination geometry or dtype differs from its request")
+    for key, request in requests.items():
+        if key not in state:
+            state[key] = torch.empty(request.lengths, dtype=getattr(torch, request.reference.dtype), device="cpu")
     return _ReadStaging(catalogue.reader, state, MappingProxyType(requests))
+
+
+def _read_item(key: str, request: TensorRead) -> Any:
+    import torch
+    from torch.distributed.checkpoint.metadata import MetadataIndex
+    from torch.distributed.checkpoint.planner import LoadItemType, ReadItem
+
+    ref = request.reference
+    zeros = (0,) * len(ref.shape)
+    return ReadItem(type=LoadItemType.TENSOR, dest_index=MetadataIndex(key),
+                    dest_offsets=torch.Size(zeros), storage_index=MetadataIndex(ref.fqn, zeros, 0),
+                    storage_offsets=torch.Size(request.offsets), lengths=torch.Size(request.lengths))
+
+
+def read_local(catalogue: _CatalogueStaging, request: TensorRead) -> Any:
+    """Read one CPU rectangle independently after collective catalogue admission."""
+    import torch.distributed.checkpoint as dcp
+    from torch.distributed.checkpoint.planner import LoadPlan
+
+    staging = prepare_reads(catalogue, {"value": request})
+    planner = dcp.DefaultLoadPlanner(flatten_state_dict=False, flatten_sharded_tensors=False)
+    planner.set_up_planner(staging.state)
+    # load_catalogue has bound the immutable generation's storage metadata.
+    # Local inference ranks can ask for different rectangles in any order.
+    staging.reader.read_data(LoadPlan([_read_item("value", request)]), planner).wait()
+    return staging.state["value"]
 
 
 def _read_planner(requests: Mapping[str, TensorRead]) -> Any:
     """Use public DCP read items to map source rectangles to independent targets."""
-    import torch
     import torch.distributed.checkpoint as dcp
-    from torch.distributed.checkpoint.metadata import MetadataIndex
-    from torch.distributed.checkpoint.planner import LoadItemType, LoadPlan, ReadItem
+    from torch.distributed.checkpoint.planner import LoadPlan
 
     class SelectivePlanner(dcp.DefaultLoadPlanner):
         def __init__(self):
@@ -353,12 +389,7 @@ def _read_planner(requests: Mapping[str, TensorRead]) -> Any:
                     checked[ref.rank] = _rank_references(self.metadata, ref.rank)
                 if checked[ref.rank].get(ref.slot) != ref:
                     raise ValueError("Checkpoint tensor metadata changed after catalogue preparation")
-                zeros = (0,) * len(ref.shape)
-                items.append(ReadItem(
-                    type=LoadItemType.TENSOR, dest_index=MetadataIndex(key),
-                    dest_offsets=torch.Size(zeros), storage_index=MetadataIndex(ref.fqn, zeros, 0),
-                    storage_offsets=torch.Size(request.offsets), lengths=torch.Size(request.lengths),
-                ))
+                items.append(_read_item(key, request))
             return LoadPlan(items)
 
         def resolve_tensor(self, read_item):
@@ -380,4 +411,4 @@ def load_reads(staging: _ReadStaging, *, process_group: Any = None) -> dict[str,
 
 
 __all__ = ("save", "async_save", "wait_save", "prepare_load", "load", "prepare_catalogue",
-           "load_catalogue", "prepare_reads", "load_reads")
+           "load_catalogue", "prepare_reads", "load_reads", "read_local")

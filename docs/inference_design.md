@@ -260,9 +260,9 @@ finally:
     dist.destroy_process_group()
 ```
 
-This example initializes a random TP model. Loading a real checkpoint requires
-the rank-local tensors described below; equal seeds do not partition an existing
-full-model checkpoint.
+This example initializes a random TP model. To run it with saved weights, use
+a rank-local mapping or a global weight source as described under
+[loading compute weights](#loading-compute-weights).
 
 ## Expert-parallel cached execution
 
@@ -369,12 +369,12 @@ hide pipeline bubbles or overlap stage compute with other requests.
 
 `inference.load_weights(adapter, source, device="cpu")` validates canonical
 parameter tensors and returns a new runtime `WeightStore` at version zero.
-`source` is a mapping from the adapter's unique model parameter names to dense,
+For direct rank-local loading, `source` is a mapping from the adapter's unique model parameter names to dense,
 nonempty CPU tensors, or a path to a Torch file containing exactly that
 mapping. File loading uses `weights_only=True` and `map_location="cpu"`, with no
 unrestricted-pickle fallback or automatic checkpoint-envelope detection.
 
-The source must contain exactly the names in `adapter.parameters`, with matching
+A direct rank-local mapping must contain exactly the names in `adapter.parameters`, with matching
 physical shapes. `adapter.parameter_names` maps those names to runtime storage
 keys; `adapter.parameter_dtypes` declares every slot's storage dtype. All schema
 and source-dtype validation precedes target store allocation. Ordinary floating
@@ -383,9 +383,8 @@ targets require the exact source dtype: loading never quantizes, repacks or
 guesses scale semantics. Payloads and scales are separate real parameters and
 receive the same versioned leases as other weights. The caller must keep source
 tensors stable during loading; runtime makes independent backing/device copies.
-Checkpoint-envelope/name/encoding conversion remains in the format adapter;
-cross-layout resharding is not implemented. Components may use prequantized slots
-or prepare derived copies from floating weights; see
+The format adapter owns checkpoint envelopes, canonical names and encodings.
+Components may use prequantized slots or prepare derived copies from floating weights. See
 [low-precision computation](#internal-low-precision-computation).
 
 For engine-owned loading, pass the normalized mapping directly:
@@ -409,7 +408,7 @@ borrowing an existing store retains the explicit `model_version` contract above.
 Loading is a setup operation and adds no file reads, schema discovery or source
 validation to prefill/decode.
 
-The input is deliberately not an arbitrary Torch `state_dict`. A model recipe or
+For a direct rank-local load, a model recipe or
 format adapter owns architecture/configuration, external parameter names, QKV
 transforms and consistency checks on saved tied aliases. It emits one canonical
 entry per unique parameter; the computation adapter preserves the target ties.
@@ -419,24 +418,66 @@ or envelope keys are rejected, not silently discarded. Explicit values can load
 a meta parameter template when its computation buffers permit preparation. The
 template's parameters, gradients, mode and storage are unchanged by loading.
 
-For distributed inference, canonical values are the rank's local computation
-weights, including complete replicas. The loader does not slice a full model
-checkpoint. Model recipes may use the explicit
-[`ParameterShardingContract`](../tierweave/core/parameter_sharding.py) coordinates
-to construct those local tensors, including QKV's disjoint row ranges. This is
-separate from online training-to-inference transfer or general cross-layout
-checkpoint resharding.
+### Loading across layouts
 
-Shared mechanisms already live in sibling `core` and `runtime` packages. Training
-and inference each consume `WeightStore`; they may own different instances in
-different processes or device groups. Reuse does not require shared physical
-weight memory. Training checkpointing keeps master/optimizer state, RNG, progress,
-snapshot admission and distributed restoration. This loader does not import it
-or read its DCP envelope. A future training export or online transfer can target
-canonical computation weights, but stable source snapshots, cross-job identity,
-layout conversion and coordinated version activation are not implemented here.
-Current engines and KV caches remain bound to one fixed model version; this API
-does not replace weights in a live engine or migrate existing sessions.
+Use `WeightSource.from_full(canonical_mapping_or_file)` to load complete global tensors
+into a rank-local adapter. Each TP rank requests its declared global coordinates,
+including the disjoint QKV intervals. EP uses global expert IDs and PP uses
+global block IDs in canonical model names. Each rank loads complete local replicas.
+The plain-file helper materializes its CPU mapping. A sharded source can instead
+bind CPU tensors by slot with `WeightSource.from_mapping(layout, slot_values)`,
+or read only the requested rectangles through any `WeightReader` exposing `layout` and `read(slot, offset, extent)`.
+Tensors use the logical identity `("weight", canonical_model_name)`.
+
+The optional `target_layout` and `target_participant` arguments to `load_weights`
+and `InferenceEngine` support custom partitions and named target slots. The
+participant defaults to the distributed adapter's global rank or zero for local
+execution. Each destination slot key is a unique parameter name on that adapter.
+Its logical ID refers to a source tensor. An explicit target can also accompany a
+plain mapping or file of global tensors. The shared plan covers the selected
+destinations before the loader allocates the private weight store. Only complete,
+validated local weights become available to callers. During setup, include CPU memory
+for one destination-local parameter and the source reader’s scratch space in
+addition to permanent weight storage.
+
+### Loading a training checkpoint
+
+A TierWeave DCP checkpoint provides a source of published compute weights.
+Construct the inference model from its recipe and use the checkpoint provider
+to bind the source layout and reader. This example opens the latest committed
+generation in a single-process application.
+
+```python
+import torch
+from tierweave.inference import InferenceEngine
+from tierweave.training.checkpointing import CheckpointManager
+
+with CheckpointManager(checkpoint_directory) as manager:
+    saved = manager.open_weights(provider="store")
+    with InferenceEngine(local_adapter, device="cpu", weight_values=saved) as engine:
+        engine.create("loaded")
+        logits = engine.prefill(("loaded",), torch.tensor([[1, 2, 3]], dtype=torch.long))
+```
+
+Pass an explicit checkpoint path and optionally `expected_compatibility` to
+`open_weights` to select and validate a particular generation. In a distributed
+job give the manager the target global rank, world size and a world-sized Gloo
+control group. All manager ranks open the same committed manifest together,
+then each inference rank reads the source rectangles it needs. The loader places
+the saved compute weights into a fresh version-zero store. `saved.step` identifies
+the training step. Inference KV starts empty. The checkpoint binding owns DCP
+I/O and source replica checks, so importing inference stays independent of training.
+The manager's optional `max_staging_bytes` applies to the checkpoint replica
+audit and to the result of each rectangle read. A rectangle larger than that
+budget is rejected. Filesystem reader scratch, inference's local parameter
+assembly and the destination `WeightStore` have separate memory costs.
+
+With a custom `WeightReader`, the caller pins one immutable source generation
+across all participants and declares equal-valued source replicas. The reader
+is synchronous and local to the target process. The engine's distributed setup
+propagates rank-local load failures before returning an engine. Its normal setup
+agreement checks the execution schema and model version. The running engine
+and its KV cache stay bound to that version.
 
 ## In-process concurrent serving
 

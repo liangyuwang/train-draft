@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+from functools import cached_property
 from types import MappingProxyType
 from typing import Any, Callable, Mapping, Sequence
 
@@ -9,6 +10,7 @@ from ...core.model_state import KVCacheSpec
 from ...core.weights import WEIGHT_STORAGE_DTYPES
 from ...core.parameter_execution import ParameterCheckPlan, bind_parameter_checks
 from ...core.parameter_layout import bind_parameter_views
+from ...core.parameter_sharding import collect_parameter_sharding
 from ...runtime.backends.module import ParameterInjection
 from ...runtime.parameter_layout import packed_view
 from ..contracts import ModelLimits, DistributedExecution
@@ -170,6 +172,13 @@ class TorchModelAdapter:
                 occupied.update(binding.values())
                 self._packs.append((id(child), pack.name, pack.bind(binding, name=prefix + pack.name)))
         self._parameter_checks = MappingProxyType(checks)
+
+    @cached_property
+    def parameter_sharding(self):
+        """Declared global coordinates by canonical model name, including tied aliases."""
+        declarations = collect_parameter_sharding(self.module)
+        canonical = {slot: name for name, slot in self.parameter_names.items()}
+        return MappingProxyType({canonical[self._aliases[path]]: value for path, value in declarations.items()})
 
     def _bind_weight_residency(self, *, all_resident: bool) -> None:
         """Bind the supplied store's stable-storage capability before selection."""

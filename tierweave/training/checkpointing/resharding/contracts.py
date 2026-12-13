@@ -3,6 +3,7 @@
 Symbol index:
     TensorRegion       Global full or concatenated-axis tensor coordinates.
     ReplicaCheck       Saved copies that must agree before restore writes.
+    TensorAssembly     DCP source rectangles and target-local offsets.
     StoreReshardPlan   Target snapshot template and staging materialization.
 """
 from __future__ import annotations
@@ -11,27 +12,19 @@ from dataclasses import dataclass
 from typing import Any, Mapping
 
 from ....core.parameter_sharding import ParameterShard
-from ..tensor_references import TensorReference
+from ....resharding.layout import Shard
+from ..tensor_references import TensorRead, TensorReference
 
 
-@dataclass(frozen=True)
-class TensorRegion:
-    global_shape: tuple[int, ...]
-    axis: int | None = None
-    ranges: tuple[tuple[int, int], ...] = ()
+@dataclass(frozen=True, init=False)
+class TensorRegion(ParameterShard):
+    """Checkpoint coordinates, independent of a particular field or optimizer."""
 
-    def __post_init__(self) -> None:
-        checked = ParameterShard("checkpoint.region", self.global_shape, self.axis, self.ranges)
-        object.__setattr__(self, "global_shape", checked.global_shape)
-        object.__setattr__(self, "ranges", checked.ranges)
+    def __init__(self, global_shape, axis=None, ranges=()):
+        super().__init__("checkpoint.region", global_shape, axis, ranges)
 
-    @property
-    def local_shape(self) -> tuple[int, ...]:
-        if self.axis is None:
-            return self.global_shape
-        shape = list(self.global_shape)
-        shape[self.axis] = sum(stop - start for start, stop in self.ranges)
-        return tuple(shape)
+    def as_shard(self, slots):
+        return Shard.from_parameter_shard(self, tuple(slots))
 
 
 @dataclass(frozen=True)
@@ -40,12 +33,32 @@ class ReplicaCheck:
     region: TensorRegion
     references: tuple[TensorReference, ...]
 
+    def __post_init__(self):
+        refs = tuple(sorted(set(self.references), key=lambda ref: (ref.rank, ref.slot)))
+        if not refs or any((r.shape, r.dtype) != (refs[0].shape, refs[0].dtype) for r in refs):
+            raise ValueError("Checkpoint source replicas disagree on tensor metadata")
+        object.__setattr__(self, "references", refs)
 
-def _references(value: Any) -> tuple[TensorReference, ...]:
+
+@dataclass(frozen=True)
+class TensorAssembly:
+    """Verified DCP source rectangles that fill one independent CPU target."""
+
+    shape: tuple[int, ...]
+    dtype: str
+    fragments: tuple[tuple[TensorRead, tuple[int, ...]], ...]
+
+    @property
+    def nbytes(self) -> int:
+        # The shared planner proves disjoint, exact destination coverage.
+        return sum(read.nbytes for read, _ in self.fragments)
+
+
+def _references(value: Any) -> tuple[TensorReference | TensorAssembly, ...]:
     found = {}
 
     def visit(item: Any) -> None:
-        if isinstance(item, TensorReference):
+        if isinstance(item, (TensorReference, TensorAssembly)):
             found[item] = None
         elif isinstance(item, Mapping):
             for child in item.values():
@@ -64,15 +77,15 @@ class StoreReshardPlan:
     checks: tuple[ReplicaCheck, ...]
 
     @property
-    def references(self) -> tuple[TensorReference, ...]:
+    def references(self) -> tuple[TensorReference | TensorAssembly, ...]:
         return _references(self.template)
 
-    def materialize(self, loaded: Mapping[TensorReference, Any]) -> dict[str, Any]:
+    def materialize(self, loaded: Mapping[TensorReference | TensorAssembly, Any]) -> dict[str, Any]:
         """Build independent restore containers; tensor buffers remain in staging."""
         import torch
 
         def visit(value: Any) -> Any:
-            if isinstance(value, TensorReference):
+            if isinstance(value, (TensorReference, TensorAssembly)):
                 tensor = loaded[value]
                 if (not isinstance(tensor, torch.Tensor) or tensor.device.type != "cpu"
                         or tuple(tensor.shape) != value.shape
@@ -90,4 +103,4 @@ class StoreReshardPlan:
         return visit(self.template)
 
 
-__all__ = ("TensorRegion", "ReplicaCheck", "StoreReshardPlan")
+__all__ = ("TensorRegion", "ReplicaCheck", "TensorAssembly", "StoreReshardPlan")

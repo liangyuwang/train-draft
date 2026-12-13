@@ -30,7 +30,7 @@ class LayerBoundaryTests(unittest.TestCase):
                         raise AssertionError('Shared import attempted: ' + fullname)
 
             sys.meta_path.insert(0, ForbiddenImports())
-            for name in ('tierweave', 'tierweave.core', 'tierweave.runtime',
+            for name in ('tierweave', 'tierweave.core', 'tierweave.resharding', 'tierweave.runtime',
                          'tierweave.compiler', 'tierweave.configuration',
                          'tierweave.profiling', 'tierweave.modeling',
                          'tierweave.modeling.gpt', 'tierweave.modeling.gpt.components'):

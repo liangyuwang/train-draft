@@ -9,8 +9,9 @@ manager. Public usage and supported layout changes are documented in the
 | File | Responsibility |
 | --- | --- |
 | [contracts.py](contracts.py) | Logical tensor coordinates, replica-check records and target snapshot plans; materializes an independent state tree from validated staging tensors |
-| [metadata.py](metadata.py) | Indexes descriptor identities and regions, validates partition coverage, reconstructs saved optimizer configurations/plans (including runtime bindings) and checks source snapshot signatures |
-| [planner.py](planner.py) | Matches source and target semantics, selects authoritative tensor references, emits replica checks and builds the target snapshot template |
+| [metadata.py](metadata.py) | Indexes store descriptors, checks global coverage and groups saved backing references by logical weight and region. Both `open_weights` and resume use these groups. Also validates saved optimizer declarations and signatures. |
+| [planner.py](planner.py) | Matches source and target training semantics, collects replica checks for master weights and optimizer state, and builds the target snapshot template. |
+| [transfers.py](transfers.py) | Builds the source layout from saved reference groups and binds the resume plan to DCP reads and target-local offsets. |
 | [restore.py](restore.py) | Coordinates admission, application-state source policies, replica audits, tensor staging and provider validation across target ranks |
 
 Import internal types and functions directly from their owning modules.
@@ -36,14 +37,16 @@ and rectangular reads; [dcp_backend.py](../dcp_backend.py) executes I/O. The las
 two stay in the parent package because storage references and DCP requests are
 shared I/O concepts. The planner does not own DCP storage layout or group lifetime.
 
-The current policy supports DP/world-size changes, optimizer owner/copy changes,
-task relocation and store-key/packing changes. Global identities, parameter
-partitions, optimizer-unit partitions, dtype and optimizer mathematics must stay
-compatible. Whole expert tensors can move by global identity, but arbitrary
-TP/EP-degree conversion is not implemented. Whole-matrix and headwise Muon are
-different mathematical definitions and cannot be silently converted.
+The restore supports DP/world-size changes, optimizer owner/copy changes,
+task relocation and store-key/packing changes. Direct AdamW parameters have an
+explicit rule covering their backing, FP32 master, first moment and second
+moment. Each follows the parameter's declared global coordinates. All source
+shards contributing to one target entry must agree on optimizer step and version.
+The shared planner handles differing cut axes, uneven shards and concatenated
+ranges. DCP writes the rectangles directly into independent CPU target buffers.
 
-Future partition conversion belongs in the region contracts, metadata checks
-and planning policy. It can reuse the existing rectangular I/O requests and the
-coordinator's validation-before-apply boundary. This directory reorganization
-does not add conversion behavior or change the checkpoint format.
+Other direct fields preserve their original parameter partitions. Distributed
+optimizer tasks can retain whole-unit state while backing and master tensors
+change partition. Task unit definitions, unit ranges and per-field state shapes
+must match, including for factored and scalar fields. Whole expert tensors may move by global identity. Whole-matrix and
+headwise Muon have different update rules and require distinct declarations.

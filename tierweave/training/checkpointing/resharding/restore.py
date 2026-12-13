@@ -13,6 +13,7 @@ from .. import dcp_backend
 from ..contracts import metadata_digest
 from ..store import ParameterStoreState
 from ..tensor_references import TensorRead, TensorReference
+from .contracts import TensorAssembly
 
 
 def _references(tree: Any) -> tuple[TensorReference, ...]:
@@ -42,27 +43,42 @@ def _materialize(tree: Any, tensors: Mapping[TensorReference, Any]) -> Any:
     return tree
 
 
-def _check_budget(manager: Any, references: tuple[TensorReference, ...]) -> None:
+def _check_budget(manager: Any, references: tuple[TensorReference | TensorAssembly, ...]) -> None:
     size = sum(reference.nbytes for reference in references)
     if manager.max_staging_bytes is not None and size > manager.max_staging_bytes:
         raise ValueError(f"Checkpoint restore staging budget exceeded: {size} > {manager.max_staging_bytes} bytes")
 
 
-def _read(manager: Any, catalogue: Any, references: tuple[TensorReference, ...],
-          agreement: Any, phase: str) -> dict[TensorReference, Any]:
+def _read(manager: Any, catalogue: Any, references: tuple[TensorReference | TensorAssembly, ...],
+          agreement: Any, phase: str) -> dict[TensorReference | TensorAssembly, Any]:
+    import torch
+
     failure = None
     try:
         _check_budget(manager, references)
-        keys = {reference: f"tensor{index:08d}" for index, reference in enumerate(references)}
-        staging = dcp_backend.prepare_reads(catalogue,
-            {key: TensorRead(reference) for reference, key in keys.items()})
+        requests, destinations, result = {}, {}, {}
+        for index, reference in enumerate(references):
+            key = f"tensor{index:08d}"
+            if isinstance(reference, TensorAssembly):
+                output = torch.empty(reference.shape, dtype=getattr(torch, reference.dtype), device="cpu")
+                result[reference] = output
+                for part, (read, origin) in enumerate(reference.fragments):
+                    part_key = f"{key}_{part}"
+                    requests[part_key] = read
+                    slices = tuple(slice(start, start + size) for start, size in zip(origin, read.lengths))
+                    destinations[part_key] = output[slices]
+            else:
+                requests[key] = TensorRead(reference)
+        staging = dcp_backend.prepare_reads(catalogue, requests, destinations=destinations)
     except Exception as error:
         failure = error
     manager._coordinate(f"{phase} preparation", failure, agreement=agreement)
     failure = None
     try:
         values = dcp_backend.load_reads(staging, process_group=manager.control_group)
-        result = {reference: values[key] for reference, key in keys.items()}
+        for index, reference in enumerate(references):
+            if isinstance(reference, TensorReference):
+                result[reference] = values[f"tensor{index:08d}"]
     except Exception as error:
         failure = error
     manager._coordinate(f"{phase} read", failure, agreement=agreement)
@@ -127,6 +143,33 @@ def _audit_replicas(manager: Any, catalogue: Any, checks: tuple[Any, ...],
     manager._coordinate("source replica validation", failure, agreement=agreement)
 
 
+def read_source_catalogue(manager, directory, manifest, provider_names, agreement):
+    """Load and verify all rank envelopes before interpreting provider-specific state."""
+    failure = None
+    try:
+        catalogue = dcp_backend.prepare_catalogue(directory / "data", world_size=manifest["world_size"])
+    except Exception as error:
+        failure = error
+    manager._coordinate("source catalogue preparation", failure, agreement=agreement)
+    failure = None
+    try:
+        payloads = dcp_backend.load_catalogue(catalogue, process_group=manager.control_group)
+        for rank, payload in payloads.items():
+            if (not isinstance(payload, dict)
+                    or set(payload) != {"format", "format_version", "rank", "step", "states"}
+                    or payload["format"] != manifest["format"]
+                    or type(payload["format_version"]) is not int
+                    or payload["format_version"] != manifest["format_version"]
+                    or type(payload["rank"]) is not int or payload["rank"] != rank
+                    or type(payload["step"]) is not int or payload["step"] != manifest["step"]
+                    or not isinstance(payload["states"], dict) or set(payload["states"]) != set(provider_names)):
+                raise ValueError("Checkpoint source rank payload differs from its manifest")
+    except Exception as error:
+        failure = error
+    manager._coordinate("source catalogue validation", failure, agreement=agreement)
+    return catalogue, payloads
+
+
 def read_resharded(manager: Any, directory: Any, manifest: dict, providers: dict,
                    descriptors: dict, agreement: Any,
                    state_sources: Mapping[str, int | None] | None) -> tuple[dict, dict]:
@@ -157,28 +200,7 @@ def read_resharded(manager: Any, directory: Any, manifest: dict, providers: dict
     packets = manager._coordinate("reshard target admission", failure, agreement=(agreement, active),
         record={"descriptors": descriptors, "budget": manager.max_staging_bytes})
     selected = {name: providers[name] for name in active}
-    failure = None
-    try:
-        catalogue = dcp_backend.prepare_catalogue(directory / "data", world_size=manifest["world_size"])
-    except Exception as error:
-        failure = error
-    manager._coordinate("source catalogue preparation", failure, agreement=agreement)
-    failure = None
-    try:
-        payloads = dcp_backend.load_catalogue(catalogue, process_group=manager.control_group)
-        for rank, payload in payloads.items():
-            if (not isinstance(payload, dict)
-                    or set(payload) != {"format", "format_version", "rank", "step", "states"}
-                    or payload["format"] != manifest["format"]
-                    or type(payload["format_version"]) is not int
-                    or payload["format_version"] != manifest["format_version"]
-                    or type(payload["rank"]) is not int or payload["rank"] != rank
-                    or type(payload["step"]) is not int or payload["step"] != manifest["step"]
-                    or not isinstance(payload["states"], dict) or set(payload["states"]) != set(providers)):
-                raise ValueError("Checkpoint source rank payload differs from its manifest")
-    except Exception as error:
-        failure = error
-    manager._coordinate("source catalogue validation", failure, agreement=agreement)
+    catalogue, payloads = read_source_catalogue(manager, directory, manifest, providers, agreement)
     failure, signature = None, None
     plans, trees, checks, references = {}, {}, [], {}
     try:

@@ -45,14 +45,15 @@ def _models(rank, size):
     return reference, stage, values
 
 
-def _engine(rank, size):
+def _engine(rank, size, *, full_weights=False):
     import torch.distributed as dist
-    from tierweave.inference import InferenceEngine
+    from tierweave.inference import InferenceEngine, WeightSource
     from tierweave.inference.adapters.pipeline import gpt_pipeline_adapter
 
     reference, stage, values = _models(rank, size)
     adapter = gpt_pipeline_adapter(stage, process_group=dist.group.WORLD)
-    engine = InferenceEngine(adapter, weight_values=values, page_size=2, num_pages=64, max_batch_size=3)
+    source = WeightSource.from_full(dict(reference.named_parameters())) if full_weights else values
+    engine = InferenceEngine(adapter, weight_values=source, page_size=2, num_pages=64, max_batch_size=3)
     assert set(engine.weights.entries) == set(values)
     assert engine.parallel.pipeline.stage == rank
     assert set(spec.key for spec in engine.cache.specs) == set(spec.key for spec in stage.cache_specs())
@@ -72,7 +73,7 @@ def _execution(rank, size):
     import torch
     from tierweave.inference.contracts import GenerationRows
 
-    reference, engine = _engine(rank, size)
+    reference, engine = _engine(rank, size, full_weights=True)
     history = {"agent": [], "other": []}
     with engine:
         for identity in history:

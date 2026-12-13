@@ -20,6 +20,7 @@ multi-turn sessions. RL is not implemented.
 | Locate a package or source file | [TierWeave source map](tierweave/README.md) |
 | Build a model, choose a kernel or add a component | [Modeling README](tierweave/modeling/README.md) |
 | Work on graph execution, memory, streams or communication | [Runtime README](tierweave/runtime/README.md) |
+| Plan a tensor redistribution or load compute weights across layouts | [Resharding README](tierweave/resharding/README.md) |
 | Run or change training, placement, optimizer state or scheduling | [Training README](tierweave/training/README.md) |
 | Run cached generation or concurrent in-process serving | [Inference guide](docs/inference_design.md) |
 | Run a complete model recipe | [Model examples](examples/README.md) |

@@ -202,6 +202,47 @@ class ReshardManagerTests(unittest.TestCase):
         self.assert_restored()
         self.assertEqual(self.progress, {"step": -1})
 
+    def test_one_rank_uneven_shards_use_rectangular_reads_and_preserve_adamw_fields(self):
+        torch = self.torch
+        shape = (3, 4)
+        value = torch.arange(12, dtype=torch.float32).reshape(shape)
+        providers = []
+        for axis, cuts in ((0, (0, 1, 3)), (1, (0, 1, 4))):
+            store = ParameterStore("cpu")
+            self.addCleanup(store.close)
+            shards = {}
+            for i, (start, stop) in enumerate(zip(cuts, cuts[1:])):
+                key = f"local.{i}"
+                shard = ParameterShard("model.matrix", shape, axis, ((start, stop),))
+                store.register(ParameterSpec(key, dtype="float32", optimizer=OptimizerConfig(kind="adamw")),
+                               torch.zeros(shard.local_shape))
+                shards[key] = shard
+            providers.append(ParameterStoreState(store, parameter_shards=shards))
+        source, target = providers
+        state = source.state_dict()
+        for key, saved in state["parameters"].items():
+            start, stop = source.parameter_shards[key].ranges[0]
+            piece = value[start:stop]
+            saved["version"], saved["optimizer_step"] = 4, 2
+            for buf, delta in ((saved["backing"], 0), (saved["master"], .5),
+                               (saved["optimizer_state"]["first_moment"], 1),
+                               (saved["optimizer_state"]["second_moment"], 2)):
+                buf.copy_(piece + delta)
+        source.load_state_dict(state)
+        self.manager.save(step=4, states={"store": source}, compatibility={})
+        with patch.object(dcp_backend, "prepare_reads", wraps=dcp_backend.prepare_reads) as prepare:
+            self.manager.load(states={"store": target}, expected_compatibility={}, reshard=True)
+        reads = [read for call in prepare.call_args_list for read in call.args[1].values()]
+        self.assertTrue(reads and all(read.lengths != read.reference.shape for read in reads))
+        for key, saved in target.state_dict()["parameters"].items():
+            start, stop = target.parameter_shards[key].ranges[0]
+            piece = value[:, start:stop]
+            self.assertEqual((saved["version"], saved["optimizer_step"]), (4, 2))
+            for buf, delta in ((saved["backing"], 0), (saved["master"], .5),
+                               (saved["optimizer_state"]["first_moment"], 1),
+                               (saved["optimizer_state"]["second_moment"], 2)):
+                torch.testing.assert_close(buf, piece + delta, rtol=0, atol=0)
+
     def test_late_application_validation_failure_keeps_every_live_provider_unchanged(self):
         self.save()
 

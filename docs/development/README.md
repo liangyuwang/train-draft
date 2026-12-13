@@ -221,10 +221,10 @@ and remain part of its frozen execution state. The weight loader consumes the
 adapter's canonical unique parameter names, not an arbitrary model `state_dict`
 containing aliases or buffers. Training checkpoint resume separately owns master
 weights, optimizer state, RNG and progress. Neither side imports the other's
-state-management code. Distributed loading consumes each rank's exact local
-parameter shapes, including replicated parameters. Full-checkpoint partitioning,
-cross-layout resharding and online weight synchronization require separate
-explicit mechanisms; loading must not guess a global layout from tensor shapes.
+state-management code. Distributed loading consumes rank-local weights directly.
+Cross-layout loading uses the [shared reshard planner](../../tierweave/resharding/README.md)
+with declared global identities and coordinates. Online publication also
+requires source-version stability and coordinated activation on the target.
 
 Reuse existing `core` contracts and `runtime` storage, transfer and completion
 mechanisms. Shared implementation does not require training and inference to

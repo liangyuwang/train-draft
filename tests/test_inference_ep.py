@@ -72,7 +72,7 @@ def _models(group, handle, *, tp=False, num_experts=4):
 def _equivalence(group, handle, rank):
     import torch
     import torch.distributed as dist
-    from tierweave.inference import InferenceEngine, gpt_adapter
+    from tierweave.inference import WeightSource, InferenceEngine, gpt_adapter
     from tests.test_inference_tp import _expect_rejected, _reference
 
     for tp in (False, True):
@@ -83,6 +83,8 @@ def _equivalence(group, handle, rank):
         adapter = gpt_adapter(model)
         assert adapter.parallel.schema is not None
         assert sum(p.numel() for p in model.parameters()) < sum(p.numel() for p in reference.parameters())
+        if tp:
+            values = WeightSource.from_full(dict(reference.named_parameters()))
         with InferenceEngine(adapter, weight_values=values, num_pages=32, page_size=2,
                              max_batch_size=3) as engine:
             histories = {"one": [], "two": []}

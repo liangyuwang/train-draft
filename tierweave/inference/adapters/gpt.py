@@ -5,7 +5,6 @@ from typing import Any, Mapping, Sequence
 
 from ...core.communication import GroupSpec
 from ...core.module_effects import get_forward_rng_contract
-from ...core.parameter_sharding import collect_parameter_sharding
 from ...modeling.gpt.components.registry import get_component_binding
 from ...modeling.gpt.model import PagedDecodeGraph
 from ..backends.computation import PreparedComputation
@@ -26,7 +25,7 @@ def _parallel_execution(adapter, modules):
     handle = modules[0][1].parallel_process_group
     if any(getattr(module, "parallel_token_layout", None) != "replicated" for _, module in modules):
         raise ValueError("Cached TP/EP inference requires replicated tokens (SP disabled, CP=1)")
-    declarations = collect_parameter_sharding(adapter.module)
+    declarations = adapter.parameter_sharding
     ranks = {contract.rank for contract, _ in declarations.values()}
     ranks.update(module.parallel_expert_rank for _, module in modules if hasattr(module, "parallel_expert_rank"))
     if len(ranks) != 1:

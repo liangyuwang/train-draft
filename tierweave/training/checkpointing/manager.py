@@ -19,6 +19,8 @@ from .contracts import (CheckpointError, CheckpointInfo, CheckpointState, StateD
                         json_record, metadata_digest, state_tensor_bytes, validate_state_tree)
 from .lifecycle import CheckpointSave
 
+from .weights import CheckpointWeights, open_checkpoint_weights
+
 
 FORMAT = "tierweave.training.checkpoint"
 FORMAT_VERSION = 2
@@ -321,9 +323,9 @@ class CheckpointManager:
     def __exit__(self, exc_type, exc, traceback) -> None:
         self.close()
 
-    def _read_manifest(self, path: str | Path | None, expected_compatibility: Mapping,
+    def _read_manifest(self, path: str | Path | None, expected_compatibility: Mapping | None,
                        *, reshard: bool = False) -> tuple[Path, dict]:
-        if not isinstance(expected_compatibility, Mapping):
+        if expected_compatibility is not None and not isinstance(expected_compatibility, Mapping):
             raise TypeError("Expected checkpoint compatibility must be a JSON mapping")
         directory = self.directory if path is None else Path(path).resolve()
         latest = None
@@ -350,7 +352,8 @@ class CheckpointManager:
             raise ValueError("Checkpoint latest pointer and manifest disagree")
         if not isinstance(manifest["metadata"], dict) or not isinstance(manifest["compatibility"], dict):
             raise ValueError("Checkpoint metadata and compatibility must be objects")
-        if metadata_digest(manifest["compatibility"]) != metadata_digest(expected_compatibility):
+        if (expected_compatibility is not None
+                and metadata_digest(manifest["compatibility"]) != metadata_digest(expected_compatibility)):
             raise ValueError("Checkpoint compatibility contract differs")
         records = manifest["files"]
         if not isinstance(records, list) or not records:
@@ -373,14 +376,27 @@ class CheckpointManager:
                 raise ValueError("Checkpoint DCP file size or checksum differs")
         return directory, manifest
 
+    def open_weights(self, path: str | Path | None = None, *, provider: str = "store",
+                     expected_compatibility: Mapping[str, Any] | None = None) -> CheckpointWeights:
+        """Open committed compute weights by global identity without restoring a training store.
+
+        All ranks in this manager open the same generation together. Subsequent
+        rectangular reads use the shared filesystem independently on each rank.
+        """
+        self._begin()
+        try:
+            return open_checkpoint_weights(self, path, provider, expected_compatibility)
+        finally:
+            self._running = False
+
     def load(self, path: str | Path | None = None, *, states: Mapping[str, CheckpointState],
              expected_compatibility: Mapping[str, Any], reshard: bool = False,
              state_sources: Mapping[str, int | None] | None = None) -> CheckpointInfo:
         """Restore at a drained boundary, before constructing the training engine.
 
         ``reshard=True`` remaps explicitly global parameter/optimizer identities
-        across DP ownership and storage layouts, preserving TP regions and
-        optimizer mathematics. With a changed world size, every other provider
+        across supported parameter partitions, ownership and storage layouts
+        while preserving optimizer mathematics. With a changed world size, every other provider
         needs an explicit ``state_sources`` entry: an old rank to restore or
         ``None`` to keep its caller-initialized state. Selected application
         states still require matching descriptors. No RNG/data policy is inferred.
@@ -391,6 +407,8 @@ class CheckpointManager:
             try:
                 if type(reshard) is not bool:
                     raise TypeError("reshard must be a bool")
+                if not isinstance(expected_compatibility, Mapping):
+                    raise TypeError("Expected checkpoint compatibility must be a JSON mapping")
                 if state_sources is not None and not reshard:
                     raise ValueError("state_sources requires reshard=True")
                 providers, descriptors, registry = self._providers(states)

@@ -8,6 +8,7 @@ from .adapters.pipeline import gpt_pipeline_adapter
 from .engine.execution import InferenceEngine
 from .engine.resources import InferencePlan, plan_inference
 from .weights import load_weights
+from .weight_source import WeightReader, WeightSource
 from .serving.generation import GenerationHandle, GenerationResult, SamplingParams, TokenEvent
 from .serving.scheduler import InferenceServing
 from .serving.worker import run_serving_worker
@@ -16,6 +17,6 @@ from .backends.connection import ServingClient, serve_connection
 
 __all__ = ("InferenceAdapter", "ModelLimits", "DistributedExecution", "PipelineExecution", "TorchModelAdapter",
            "gpt_adapter", "gpt_pipeline_adapter",
-           "PagedKVCache", "InferenceEngine", "InferencePlan", "plan_inference", "load_weights", "InferenceServing", "SamplingParams",
+           "PagedKVCache", "InferenceEngine", "InferencePlan", "plan_inference", "load_weights", "WeightReader", "WeightSource", "InferenceServing", "SamplingParams",
            "GenerationHandle", "GenerationResult", "GenerationRows", "TokenEvent", "run_serving_worker", "InferenceRouter",
            "ServingClient", "serve_connection")

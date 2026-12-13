@@ -155,7 +155,8 @@ which records subgroup membership, state owners and canonical owners.
 Direct `ParameterStore.load_state_dict` requires the same ownership topology.
 The [checkpoint manager's explicit reshard mode](checkpointing.md#resharded-restore)
 can translate declared global parameter/unit state into new DP/ZeRO/HSDP owners,
-copies and packs while preserving tensor partitions and optimizer mathematics.
+copies and packs. Compatible tensor partitions can change under the restore
+rules for direct AdamW and explicitly declared optimizer units.
 Replicated layouts restore collectively across all world
 ranks. Before writing tensors, restore validates versions, backing fingerprints
 across parameter replicas, and master/state/optimizer-step fingerprints across

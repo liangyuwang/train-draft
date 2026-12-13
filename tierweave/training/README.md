@@ -66,9 +66,10 @@ store/application/RNG states. Staging captures an independent CPU snapshot befor
 training resumes; background I/O uses an isolated Gloo group and one in-flight
 request. TierWeave retains logical/layout contracts and validation before live
 writes. Explicit resharded restore supports DP/world-size and ownership changes
-while preserving parameter and optimizer-unit partitions. TP/EP partition
-conversion and overlap of live-state staging remain future capabilities; see
-the [checkpointing source map](checkpointing/README.md).
+and repartition direct AdamW parameters and elementwise moments by global
+coordinates. Distributed optimizer tasks preserve their own mathematical-unit
+partitions as the parameter shards move.
+See the [checkpointing source map](checkpointing/README.md).
 
 See [package dependency rules](../../docs/package_structure.md) and
 [runtime architecture](../../docs/architecture.md) for the broader contracts.

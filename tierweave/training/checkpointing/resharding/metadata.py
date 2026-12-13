@@ -5,6 +5,7 @@ Symbol index:
     optimizer_unit_region     Decode whole-matrix or independent-unit coordinates.
     catalogue_stores          Index parameter semantics and per-rank storage maps.
     catalogue_tasks           Index optimizer tasks and their unit partitions.
+    checkpoint_backings       Validate saved compute-weight identities, versions and storage references.
     validate_partitions       Require complete, nonoverlapping shard coverage.
     saved_optimizer_plan      Rebuild source optimizer plans from saved metadata.
     validate_source_snapshot  Check saved signatures against their source layout.
@@ -27,7 +28,8 @@ from ...optimizers.units import OptimizerUnitLayout
 from ...optimizers.registry import get_optimizer
 from ...optimizers.runtime import RuntimeOptimizerConfig
 from ..contracts import metadata_digest
-from .contracts import TensorRegion
+from ..tensor_references import TensorReference
+from .contracts import ReplicaCheck, TensorRegion
 
 
 def parameter_region(value: Mapping[str, Any]) -> TensorRegion:
@@ -49,6 +51,17 @@ def _unique(records: Sequence[Mapping[str, Any]], key: str, label: str) -> dict[
     return result
 
 
+def _parameter_definitions(parameters):
+    # A rank may host several uneven shards of the same logical parameter.
+    # Direct optimizers describe local mathematical shapes in the descriptor.
+    groups = {}
+    for record in parameters:
+        shape = tuple(record["optimizer"]["math_shape"]) if "optimizer" in record else None
+        groups.setdefault(shape, []).append(record)
+    return {(name, shape): record for shape, records in groups.items()
+            for name, record in _unique(records, "id", "parameter").items()}
+
+
 def catalogue_stores(descriptors: Sequence[Mapping[str, Any]]) -> tuple[dict, dict, dict]:
     parameters, units, ranks = {}, {}, {}
     for descriptor in descriptors:
@@ -58,17 +71,19 @@ def catalogue_stores(descriptors: Sequence[Mapping[str, Any]]) -> tuple[dict, di
         rank = layout["rank"]
         if type(rank) is not int or rank < 0 or rank in ranks:
             raise ValueError("Checkpoint store descriptors require unique nonnegative ranks")
-        by_id = _unique(logical["parameters"], "id", "parameter")
+        definitions = _parameter_definitions(logical["parameters"])
         by_key = _unique(layout["parameters"], "store_key", "store key")
         if len(by_key) != len(layout["parameters"]):
             raise ValueError("Checkpoint descriptor repeats a local store key")
-        if set(by_id) != {value["logical"]["id"] for value in by_key.values()}:
-            raise ValueError("Checkpoint logical parameters and storage mappings differ")
-        entries = {}
+        entries, used_definitions = {}, set()
         for key, mapping in by_key.items():
             identity = mapping["logical"]["id"]
             region = parameter_region(mapping["logical"])
-            definition = by_id[identity]
+            candidates = [key for key in ((identity, region.local_shape), (identity, None)) if key in definitions]
+            if len(candidates) != 1:
+                raise ValueError("Checkpoint logical parameter geometry differs from its storage mapping")
+            definition = definitions[candidates[0]]
+            used_definitions.add(candidates[0])
             if (definition.get("identity_scope") != "global"
                     or tuple(definition.get("global_shape", ())) != region.global_shape):
                 raise ValueError("Checkpoint parameter identity differs from its region")
@@ -81,6 +96,8 @@ def catalogue_stores(descriptors: Sequence[Mapping[str, Any]]) -> tuple[dict, di
             if previous != signature:
                 raise ValueError(f"Checkpoint replicas disagree on parameter semantics for {identity!r}")
             entries[key] = (marker, definition, mapping)
+        if used_definitions != definitions.keys():
+            raise ValueError("Checkpoint logical parameters and storage mappings differ")
         unit_definitions = _unique(logical["optimizer_units"], "id", "optimizer unit")
         task_mappings = _unique(layout["optimizer_tasks"], "task_id", "optimizer task")
         if len(task_mappings) != len(layout["optimizer_tasks"]):
@@ -93,6 +110,7 @@ def catalogue_stores(descriptors: Sequence[Mapping[str, Any]]) -> tuple[dict, di
             if mapping["logical_unit"] not in unit_definitions:
                 raise ValueError("Checkpoint task has no logical optimizer unit")
         ranks[rank] = (entries, task_mappings, descriptor)
+    validate_partitions(parameters)
     return parameters, units, ranks
 
 
@@ -112,7 +130,37 @@ def validate_partitions(parameters: Mapping[tuple[str, TensorRegion], Any]) -> N
                 raise ValueError(f"Checkpoint parameter {identity!r} has overlapping or missing shards")
             position = stop
         if position != shape[axis]:
-            raise ValueError(f"Checkpoint parameter {identity!r} has missing shards")
+            raise ValueError(f"Checkpoint parameter {identity!r} has missing TP/EP shard regions")
+
+
+def checked_tensor(value, *, rank, shape, dtype, label):
+    if (not isinstance(value, TensorReference) or value.rank != rank
+            or value.shape != shape or value.dtype != dtype):
+        raise ValueError(f"Checkpoint {label} tensor shape, dtype or source rank differs from its descriptor")
+    return value
+
+
+def checkpoint_backings(rank_records, ranks, *, step=None):
+    """Validate backing payloads once and retain every candidate for each logical region."""
+    groups, dtypes = {}, {}
+    for rank, record in rank_records:
+        state = record["state"]
+        entries = ranks[rank][0]
+        if (record["descriptor"]["layout"]["rank"] != rank or type(state["rank"]) is not int or state["rank"] != rank
+                or type(state["format_version"]) is not int or state["format_version"] not in (1, 2, 3)
+                or set(state["parameters"]) != set(entries)):
+            raise ValueError("Checkpoint weight keys, format or rank differ from the saved descriptor")
+        for key, (marker, definition, _) in entries.items():
+            name, region = marker
+            saved = state["parameters"][key]
+            dtype = dtypes.setdefault(name, definition["dtype"])
+            if (dtype != definition["dtype"] or type(saved["version"]) is not int or saved["version"] < 0
+                    or (step is not None and saved["version"] != step)):
+                raise ValueError(f"Checkpoint compute weight {name!r} differs from its declared version or layout")
+            ref = checked_tensor(saved["backing"], rank=rank, shape=region.local_shape, dtype=dtype, label="backing")
+            groups.setdefault(marker, {})[ref] = key
+    for marker, names in groups.items():
+        yield marker, ReplicaCheck(("weight", marker[0]), marker[1], tuple(names)), names
 
 
 def optimizer_unit_region(unit: Mapping[str, Any], mapping: Mapping[str, Any]) -> TensorRegion:

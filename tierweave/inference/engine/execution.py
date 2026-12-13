@@ -7,9 +7,11 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from functools import partial
+from os import PathLike
 from threading import Lock
 from typing import Any, Mapping, Sequence
 
+from ...resharding.layout import Layout
 from ...runtime.backends.device import IncompleteNativeCompletion, prepare_device_operations
 from ...runtime.backends.torch import TorchBackend
 from ...runtime.executor import Executor
@@ -18,6 +20,7 @@ from ..state.cache import PagedKVCache
 from ..backends.generation import generation_output
 from ..contracts import GenerationRows, InferenceAdapter
 from ..weights import load_weights
+from ..weight_source import WeightReader
 from .graph import build_execution_graph
 from .resources import plan_inference
 
@@ -43,7 +46,9 @@ class InferenceEngine:
                  num_pages: int = 256, page_size: int = 16, max_batch_size: int = 16,
                  max_batch_tokens: int | None = None, memory_budget_bytes: int | None = None,
                  reserve_bytes: int = 0,
-                 weights: WeightStore | None = None, weight_values: Mapping[str, Any] | None = None,
+                 weights: WeightStore | None = None,
+                 weight_values: WeightReader | Mapping[str, Any] | str | PathLike[str] | None = None,
+                 target_layout: Layout | None = None, target_participant: int | None = None,
                  model_version: int = 0) -> None:
         operations = prepare_device_operations(device)
         self.adapter, self.limits = adapter, adapter.limits
@@ -78,8 +83,10 @@ class InferenceEngine:
             try:
                 if weights is not None and weight_values is not None:
                     raise ValueError("weights and weight_values are mutually exclusive")
-                if weight_values is not None and not isinstance(weight_values, Mapping):
-                    raise TypeError("weight_values must be a canonical parameter mapping")
+                if weight_values is not None and not isinstance(weight_values, (Mapping, str, PathLike, WeightReader)):
+                    raise TypeError("weight_values must be a canonical parameter mapping, file or weight rectangle reader")
+                if weight_values is None and (target_layout is not None or target_participant is not None):
+                    raise ValueError("Explicit target layout options require weight_values")
                 if type(max_batch_size) is not int or max_batch_size < 1:
                     raise ValueError("max_batch_size must be a positive integer")
                 if type(model_version) is not int or model_version < 0:
@@ -128,7 +135,8 @@ class InferenceEngine:
                 if self._owns_weights:
                     values = (weight_values if weight_values is not None else
                               {name: value.detach().cpu() for name, value in adapter.parameters.items()})
-                    self.weights = load_weights(adapter, values, device=self.device)
+                    self.weights = load_weights(adapter, values, device=self.device,
+                                                target_layout=target_layout, target_participant=target_participant)
                 self._validate_weights()
                 probe = self.weights.acquire_weights(self._keys, model_version)
                 prepare_weights = getattr(adapter, "prepare_weights", None)
