@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from tierweave.core.module_effects import declare_composed_forward_rng
-from tierweave.modeling.gpt import GPTComponents, GPTConfig, build_gpt
+from tierweave.modeling.gpt import ComponentFactory, GPTComponents, GPTConfig, build_gpt
 
 
 @dataclass(frozen=True)
@@ -39,6 +39,11 @@ class NanoGPTConfig:
             raise TypeError("tie_weights must be a bool")
         self.to_gpt_config()
 
+    @property
+    def max_seq_len(self) -> int:
+        """Context limit consumed by the shared GPT inference adapter."""
+        return self.block_size
+
     @classmethod
     def from_json(cls, path: str | Path, **overrides: Any) -> NanoGPTConfig:
         """Read model fields and validate after applying explicit overrides."""
@@ -57,7 +62,8 @@ class NanoGPTConfig:
         )
 
 
-def build_model(config: NanoGPTConfig, *, attention: str = "sdpa") -> Any:
+def build_model(config: NanoGPTConfig, *, attention: str | ComponentFactory = "sdpa",
+                mlp: str | ComponentFactory = "gelu") -> Any:
     """Build on CPU; callers own dtype/device placement and training adapters.
 
     ``model.config`` is NanoGPTConfig; ``model.gpt_config`` is its shared-component
@@ -115,7 +121,7 @@ def build_model(config: NanoGPTConfig, *, attention: str = "sdpa") -> Any:
         model = NanoGPT()
         return declare_composed_forward_rng(model, (model.embedding, *model.blocks, model.head))
 
-    model = build_gpt(config.to_gpt_config(), GPTComponents(attention=attention, norm="rms_norm", mlp="gelu"),
+    model = build_gpt(config.to_gpt_config(), GPTComponents(attention=attention, norm="rms_norm", mlp=mlp),
                       model_factory=compose)
     # Initialize the tied table once. RMSNorm's unit scales remain unchanged.
     initialized = set()

@@ -1,5 +1,27 @@
 # Validation boundaries
 
+## Online nanoGPT GRPO (2026-12-13)
+
+The [recipe](../examples/nanogpt/README.md#online-grpo) ran on CPU/Gloo with
+one dense training rank and two tensor-parallel rollout ranks. With seed 42,
+100 rounds and two AdamW updates per round, the fixed-seed evaluation's mean
+copy reward went from 0.4883 to 0.9336 and token accuracy from 11.46% to 73.96%.
+Reloading the saved canonical weights into a single-rank inference engine
+reproduced both final scores. A separate evaluation drew 64 three-token prompts
+with seed 20261213, eight answers per prompt and three tokens per answer. On
+that sample, mean reward went from 0.5148 to 0.8818 and token accuracy from
+13.67% to 57.03%. These measurements describe the eight-token copying task.
+
+The [end-to-end test](../tests/test_nanogpt_grpo.py) checks the first update's
+policy ratio against the probabilities recorded by TP rollout, the second
+update's drift on the same answers, KL against the initial policy, and the
+versions evaluated before and after training. Separate runs exercised dense
+rollout and a TP3 rollout with an untied vocabulary head and single-token
+responses. A 20-round streamed-weight TP2 run
+produced the same evaluation reward and token accuracy as resident weights.
+Full unittest discovery ran 2,455 tests with 50 skips and zero failures.
+CUDA/NCCL was unavailable on this host.
+
 ## Live weight handoff across disjoint groups (2026-12-13)
 
 The [four-worker regression](../tests/test_weight_handoff_distributed.py) ran

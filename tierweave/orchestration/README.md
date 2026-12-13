@@ -75,5 +75,9 @@ failure invalidates the link. Unconfirmed native work retains its buffers,
 and recovery requires healthy process groups. Application code controls request
 routing, rollout retirement and retries.
 
-The [distributed regression](../../tests/test_weight_handoff_distributed.py) checks
-prefill and decode after transferring between different shard axes.
+The [nanoGPT GRPO recipe](../../examples/nanogpt/README.md#online-grpo)
+publishes a dense policy to separate rollout workers. With two rollout ranks,
+the plan partitions attention and MLP weights for TP inference. Each new
+rollout supplies the training worker with sampled actions and their behavior
+log-probabilities. The [distributed regression](../../tests/test_weight_handoff_distributed.py)
+also checks prefill and decode after transferring between different shard axes.

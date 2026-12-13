@@ -10,7 +10,7 @@ virtual pipeline schedules, and declared fused compute/communication backends.
 The reference GPT organizes attention, FFN, RMSNorm, embeddings and output heads
 by mathematical family. Initial inference supports paged KV state, chunked
 prefill, incremental decode and in-process concurrent serving with retained
-multi-turn sessions. RL is not implemented.
+multi-turn sessions.
 
 ## Read by task
 
@@ -42,7 +42,8 @@ python -m examples.nanogpt.training.train --device cpu --steps 2 --out-dir runs/
 ```
 
 The [nanoGPT recipe](examples/nanogpt/README.md) includes its RMSNorm architecture,
-data preparation, CPU/GPU launch scripts and checkpoint resume. Backend compatibility
+data preparation, CPU/GPU launch scripts, checkpoint resume and
+[online GRPO with separate rollout workers](examples/nanogpt/README.md#online-grpo). Backend compatibility
 and measured validation are recorded in the [validation guide](docs/validation.md).
 
 ## Development

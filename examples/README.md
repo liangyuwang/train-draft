@@ -10,7 +10,7 @@ Framework implementation maps: [modeling](../tierweave/modeling/README.md),
 
 | Model | Directory | Included workflow |
 | --- | --- | --- |
-| nanoGPT with RMSNorm | [nanogpt](nanogpt/README.md) | Single-worker/dense-DP training, AdamW/Muon, evaluation/resume; known RMSNorm checkpoint import, cached generation/continuation and local text-only Chat Completions bridge |
+| nanoGPT with RMSNorm | [nanogpt](nanogpt/README.md) | Single-worker/dense-DP training, AdamW/Muon, evaluation/resume, checkpoint import, cached generation, text-only Chat Completions and [online GRPO with separate training and rollout workers](nanogpt/README.md#online-grpo) |
 
 Run from the repository root in an existing PyTorch environment:
 
