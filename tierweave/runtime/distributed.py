@@ -28,12 +28,12 @@ from .coalescing import (
 _RUNTIME_OPERATIONS = ("reduce", "broadcast", "all_reduce", "all_to_all", "p2p", "barrier")
 
 
-def _agree_group_creation(dist: Any, world_size: int, manifest: Any, error: str | None) -> None:
+def _agree_group_creation(dist: Any, world_size: int, manifest: Any, error: str | None, group: Any) -> None:
     """Reject divergent setup before native subgroup names/store keys are allocated."""
     packet = (manifest, error)
     packets = [packet] if world_size == 1 else [None] * world_size
     if world_size > 1:
-        dist.all_gather_object(packets, packet, group=dist.group.WORLD)
+        dist.all_gather_object(packets, packet, group=group)
     failures = [f"rank {rank}: {item[1]}" for rank, item in enumerate(packets) if item[1] is not None]
     if failures:
         raise ValueError("Process group setup failed before subgroup creation: " + "; ".join(failures))
@@ -74,6 +74,7 @@ class ProcessGroups:
         self._cpu_routing_revision = 0
         self.cpu_specs = {}
         self.cpu_handles = {}
+        self.parent_group = None
         self._cpu_configured = False
         self._closed = False
         self._communication_capability = CommunicationCapability(False, "Externally supplied process groups have unknown initialization settings")
@@ -138,11 +139,15 @@ class ProcessGroups:
     def create(
         cls, mesh: ParallelLayout, *, backend: str = "nccl", warmup: bool = True,
         timeout: timedelta | None = None,
-        group_backends: Mapping[str, str] | None = None,
+        group_backends: Mapping[str, str] | None = None, parent_group: Any = None,
     ) -> ProcessGroups:
         """Caller initializes torch.distributed and binds the CUDA device first.
 
-        All world ranks collectively validate the complete group registry and
+        With parent_group, only its members create groups and it becomes the
+        runtime world. The trainer currently uses global ranks 0..N-1. All its
+        members visit subgroups in the same order. The caller owns parent_group.
+
+        All participating ranks collectively validate the complete group registry and
         settings before any subgroup is created. A rank-local registry is not
         sufficient, even when separate TP groups use disjoint ranks.
         Warmup barriers occur only at setup. They initialize NCCL communicators
@@ -152,11 +157,16 @@ class ProcessGroups:
 
         if not dist.is_initialized():
             raise RuntimeError("Initialize torch.distributed explicitly before creating groups")
-        world_size = dist.get_world_size()
+        world = dist.group.WORLD if parent_group is None else parent_group
+        world_size = dist.get_world_size() if parent_group is None else dist.get_world_size(parent_group)
         rank = dist.get_rank()
+        if world_size < 1:
+            raise ValueError("Only members may create process groups inside a parent group")
         manifest, error = None, None
         try:
             parallel = as_parallel_topology(mesh)
+            if parent_group is not None and tuple(dist.get_process_group_ranks(parent_group)) != tuple(range(world_size)):
+                raise ValueError("The parent group must use consecutive global ranks starting at zero")
             requested = dict(group_backends or {})
             if set(requested) - {spec.name for spec in parallel.groups()}:
                 raise ValueError("Backend selections reference unknown communication groups")
@@ -168,7 +178,7 @@ class ProcessGroups:
                 raise TypeError("warmup must be a bool")
             if timeout is not None and not isinstance(timeout, timedelta):
                 raise TypeError("timeout must be a timedelta or None")
-            actual_world = str(dist.get_backend(dist.group.WORLD)).lower() if hasattr(dist, "get_backend") else None
+            actual_world = str(dist.get_backend(world)).lower() if hasattr(dist, "get_backend") else None
             if "world" in requested and actual_world != requested["world"].lower():
                 raise ValueError("Existing WORLD backend differs from its explicit selection")
             selected = {spec.name: requested.get(spec.name, backend)
@@ -188,17 +198,17 @@ class ProcessGroups:
                               for spec in parallel.groups()), warmup, timeout)
         except Exception as failure:
             error = f"{type(failure).__name__}: {failure}"
-        _agree_group_creation(dist, world_size, manifest, error)
-        handles: dict[str, Any] = {"world": dist.group.WORLD}
+        _agree_group_creation(dist, world_size, manifest, error, world)
+        handles: dict[str, Any] = {"world": world}
         try:
             for spec in parallel.groups():
                 if spec.name == "world":
                     continue
-                # Every global rank participates, including nonmembers. Never set
-                # use_local_synchronization=True for overlapping groups here.
                 handles[spec.name] = create_group(ranks=spec.ranks, backend=selected[spec.name],
-                                                timeout=timeout, dist_module=dist)
+                                                timeout=timeout, dist_module=dist,
+                                                local_synchronization=parent_group is not None)
             instance = cls(mesh, rank, handles, backend, group_backends=requested)
+            instance.parent_group = parent_group
             actual = dict(selected)
             if actual_world is not None:
                 actual["world"] = actual_world
@@ -297,7 +307,8 @@ class ProcessGroups:
 
         # Creating only this fixed group before comparing signatures avoids
         # entering different subgroup creation sequences on different ranks.
-        world = create_group(ranks=self.specs["world"].ranks, backend="gloo", dist_module=dist)
+        world = create_group(ranks=self.specs["world"].ranks, backend="gloo", dist_module=dist,
+                             local_synchronization=self.parent_group is not None)
         self.cpu_handles = {"world": world}
         signatures: list[Any] = [None] * self.parallel.world_size
         dist.all_gather_object(signatures, layout.signature, group=world)
@@ -305,7 +316,8 @@ class ProcessGroups:
             raise ValueError("CPU hierarchy layouts differ across ranks")
         for name, spec in self.cpu_specs.items():
             if name != "world":
-                self.cpu_handles[name] = create_group(ranks=spec.ranks, backend="gloo", dist_module=dist)
+                self.cpu_handles[name] = create_group(ranks=spec.ranks, backend="gloo", dist_module=dist,
+                                                      local_synchronization=self.parent_group is not None)
         self._cpu_configured = True
 
     def cpu_local(self, bucket_id: str) -> tuple[GroupSpec, Any]:

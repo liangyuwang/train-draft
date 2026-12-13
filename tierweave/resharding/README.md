@@ -31,6 +31,10 @@ of every row. The middle intersection gives source offset `(2, 2)`, target
 offset `(4, 0)`, and extent `(2, 2)`. Other source shards supply the missing
 rows. Offsets and extents use elements in the respective local tensors.
 
+`merge_layouts` combines participant-local layouts after callers assign
+distinct storage slots. Pass `merge_replicas=True` to group source shards
+that map the same local positions to the same global elements.
+
 Planning uses metadata only. Callers bind physical tensors or saved references,
 check source version and replica guarantees, schedule transfers, and publish
 completed target state. Dtype conversions, reductions, quantization and physical

@@ -79,11 +79,14 @@ def validate_group_backend(backend: str, *, dist_module: Any = None) -> str:
     return selected
 
 
-def create_group(*, ranks: Sequence[int], backend: str, timeout: Any = None, dist_module: Any = None) -> Any:
+def create_group(*, ranks: Sequence[int], backend: str, timeout: Any = None, dist_module: Any = None,
+                 local_synchronization: bool = False) -> Any:
     dist = distributed(dist_module)
     kwargs = {"ranks": list(ranks), "backend": backend}
     if timeout is not None:
         kwargs["timeout"] = timeout
+    if local_synchronization:
+        kwargs["use_local_synchronization"] = True
     return dist.new_group(**kwargs)
 
 

@@ -4,16 +4,20 @@ from __future__ import annotations
 from typing import Any
 
 from ...communication.binding import bind_communication
+from ...core.communication import GroupSpec
 from ...core.pipeline_layout import PipelineLayout
 from ..contracts import DistributedExecution, PipelineExecution
 from .functional import TorchModelAdapter
 from .gpt import gpt_adapter
 
 
-def gpt_pipeline_adapter(model: Any, *, process_group: Any, **options: Any) -> TorchModelAdapter:
+def gpt_pipeline_adapter(model: Any, *, process_group: Any, group: GroupSpec | None = None,
+                         **options: Any) -> TorchModelAdapter:
     """Admit the local model built by ``build_pipeline_gpt``.
 
     The caller supplies the existing process group named by its PipelineLayout.
+    An explicit group maps stages of a replica-local layout onto global ranks
+    in the group's declared order.
     Each stage owns complete local blocks and cache states; TP/EP within stages,
     virtual chunks, cross-stage shared state and custom block composition are
     outside this initial forward-only pipeline contract. Ordinary GPT component
@@ -22,14 +26,17 @@ def gpt_pipeline_adapter(model: Any, *, process_group: Any, **options: Any) -> T
     layout = getattr(model, "pipeline_layout", None)
     if not isinstance(layout, PipelineLayout) or not layout.chunks:
         raise ValueError("Pipeline adaptation requires an explicit stage-local GPT layout")
+    if group is not None and not isinstance(group, GroupSpec):
+        raise TypeError("Pipeline group must be a GroupSpec")
     rank, stage = model.pipeline_rank, model.pipeline_stage
-    execution = PipelineExecution(layout, stage, model.config.hidden_size)
+    execution = PipelineExecution(layout, stage, model.config.hidden_size, None if group is None else group.ranks)
     path, = layout.topology.pipeline_paths
     if path.group is None:
         raise ValueError("Pipeline inference requires an explicit process group")
-    group = layout.topology.registry.resolve(path.group)
-    if stage != layout.topology.stage_of(rank) or path.ranks != group.ranks:
+    logical_group = layout.topology.registry.resolve(path.group)
+    if stage != layout.topology.stage_of(rank) or path.ranks != logical_group.ranks:
         raise ValueError("Pipeline stage order must match its native group rank order")
+    group = logical_group if group is None else group
     if getattr(model, "pipeline_default_blocks", False) is not True:
         raise ValueError("Pipeline inference requires the default GPT block composition")
     selections = tuple((choice.embedding, choice.attention, choice.mlp, choice.norm, choice.head)
@@ -50,7 +57,7 @@ def gpt_pipeline_adapter(model: Any, *, process_group: Any, **options: Any) -> T
             or any(spec.num_heads != model.config.num_heads
                    or spec.head_dim != model.config.hidden_size // model.config.num_heads for spec in specs)):
         raise ValueError("Pipeline cache states must belong exactly to the local complete blocks")
-    binding = bind_communication(process_group, group_spec=group, operations=(), global_rank=rank)
+    binding = bind_communication(process_group, group_spec=group, operations=(), global_rank=group.ranks[stage])
     if binding.local_rank != stage:
         raise ValueError("Local pipeline stage differs from the observed group rank")
     if "output_width" in options:

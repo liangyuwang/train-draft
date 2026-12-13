@@ -24,6 +24,7 @@ replicated-token recipes; their boundaries are explicit below.
 | EP MoE | Independent local tokens, `[N,H]` or `[B,S,H]`; output has the same shape. Token counts may differ or be zero. | Router copies share one replica group. Each expert is a complete parameter set present only on its owner lane and any actual expert-DP replicas. |
 | Replicated EP MoE | Identical `[N,H]` or `[B,S,H]` on all ranks; partition rows before dispatch, restore replicated output. Forward-only prefill/decode. | Same complete-expert ownership; replicated router. No expert matrix sharding. |
 | CP Attention | Already-sharded `[B,S_local,H]`; equal-length, contiguous sequence intervals in group-rank order. Output contains the same local query positions. | Complete QKV and output-projection parameters are replicated over the sequence partitions and any actual DP replicas. |
+| Joint TP and CP Attention | A CP row owns a contiguous context interval. TP lanes within it share that interval, or divide it into equal contiguous subintervals with SP. Output follows the input layout. | QKV rows and output-projection columns are sharded by head. Each shard has copies across CP rows and data replicas. |
 | TE CP Attention | Already-sharded `[B,S_local,H]` using DualChunkSwap: rank `r` owns global chunks `r` and `2P-1-r` out of `2P` chunks. Local length must be even. | Same complete replicated QKV/projection parameters; local gradient contributions are SUM-reduced once. |
 | TP Attention with SP, native or PyTorch DTensor | Equal contiguous `[B,S_local,H]` sequence shards; gather before QKV, reduce-scatter after O. | QKV rows and O columns are complementary shards. O bias is replicated and its local token gradients need SUM. |
 
@@ -80,8 +81,8 @@ reference or `build_torch_tensor_parallel_attention` (`torch_tensor_parallel`)
 for the official PyTorch TP implementation. Both factories take the same explicit
 group, process group and optional `input_spec`, and default `sequence_parallel=True`.
 They use causal SDPA MHA with `dropout=0` and complete heads per rank; `num_heads`
-must be divisible by the TP size. Neither adds GQA, Gated DeltaNet TP,
-CP+TP composition, packed masks or incremental decode. The native backend uses
+must be divisible by the TP size. For joint TP and CP, use the native
+`build_tensor_context_parallel_attention` factory described below. The native TP backend uses
 NCCL all-gather/reduce-scatter and emulates Gloo reduce-scatter using all-reduce
 and slicing. The official backend delegates projection collectives and their
 autograd rules to PyTorch DTensor and `ColwiseParallel`/`RowwiseParallel`.
@@ -162,6 +163,17 @@ Muon updates and host states through the model's joint communication plan. GPU/N
 execution and performance still require hardware validation.
 
 ## Context-parallel sequence layout
+
+For joint TP and CP, pass the enclosing mesh as `group` and `process_group`
+to `build_tensor_context_parallel_attention`, plus the rank's `tp_group`,
+`tp_process_group`, `cp_group` and `cp_process_group`. In a TP=4, CP=2
+mesh the TP rows are (0, 1, 2, 3) and (4, 5, 6, 7). CP columns pair
+matching head shards, e.g. (0, 4). Queries stay within the local context
+interval. Each column gathers its own heads' K/V, and backward sums the
+K/V contributions from every query interval back to the owning rank.
+Within each row, TP combines the partial output projections. Use
+`dropout=0`, a head count divisible by TP and a sequence length divisible
+by CP (by CP × TP with SP). The relative sizes of TP and CP are unrestricted.
 
 **The caller supplies the sequence shards. Attention does not scatter its input.**
 The input pipeline or an explicit layout transition performs slicing. CP

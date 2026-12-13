@@ -1,13 +1,13 @@
 # Attention components
 
 This directory implements the `attention` slot in the
-[component registry](../README.md). Its two files represent different
+[component registry](../README.md). The factory files represent different
 mathematical families; equivalence comparisons stay within a family and use
 matching configurations, weights and logical input layouts.
 
 | File | Main entries and responsibility |
 | --- | --- |
-| [softmax.py](softmax.py) | `auto_attention`, `eager_attention`, `sdpa_attention`, adapted `flashinfer_attention`, `flashinfer_{fp8,nvfp4}_attention` and corresponding `_quantized_attention` factories, FlashAttention factories, native CP/TP, official PyTorch TP/SP and Transformer Engine CP |
+| [softmax.py](softmax.py) | `auto_attention`, `eager_attention`, `sdpa_attention`, adapted `flashinfer_attention`, `flashinfer_{fp8,nvfp4}_attention` and corresponding `_quantized_attention` factories, FlashAttention factories, native TP, CP and joint TP × CP, official PyTorch TP/SP and Transformer Engine CP |
 | [gated_delta.py](gated_delta.py) | `gated_delta_attention` reference recurrence and `fla_gated_delta_attention` chunk-kernel implementation |
 | [__init__.py](__init__.py) | Public attention factories |
 
@@ -16,6 +16,18 @@ output. Parallel implementations declare parameter and activation layouts;
 callers provide process groups and partition CP/SP inputs. Local FlashAttention
 factories do not provide CP. Consult the file's implementation index and each
 registration for the selected mode, precision and group requirements.
+
+Select `build_tensor_context_parallel_attention` for joint TP × CP. Supply
+the stage-local participant group in CP-major, TP-minor order and the local
+TP row and CP column. The training invocation declares the full rectangle.
+Each TP rank owns complete heads, three disjoint Q/K/V row intervals, and the
+corresponding output-projection columns. It gathers K/V only for those heads
+across its CP column. The query's global position includes its CP chunk offset.
+TP rows sum the output projection. With `sequence_parallel=True`, each TP row
+first gathers its CP chunk from consecutive sequence intervals, then
+reduce-scatters the output back to those intervals. Inputs must have the same
+nonempty local shape on every participant. Parameter gradients accumulate
+across CP replicas through the caller's replica declarations.
 
 SDPA/eager accept explicit `positions` and the shared `AttentionState` computation
 protocol in eval/no-grad calls. They append K/V, read valid history and compute

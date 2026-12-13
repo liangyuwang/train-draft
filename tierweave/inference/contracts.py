@@ -15,6 +15,7 @@ class PipelineExecution:
     layout: PipelineLayout
     stage: int
     hidden_size: int
+    native_ranks: tuple[int, ...] | None = None
 
     def __post_init__(self) -> None:
         if (not isinstance(self.layout, PipelineLayout) or self.layout.virtual_chunks != 1
@@ -24,6 +25,11 @@ class PipelineExecution:
             raise ValueError("Pipeline stage is outside its layout")
         if type(self.hidden_size) is not int or self.hidden_size < 1:
             raise ValueError("Pipeline hidden size must be a positive integer")
+        if self.native_ranks is not None and (
+                type(self.native_ranks) is not tuple or len(self.native_ranks) != self.layout.physical_stages
+                or any(type(rank) is not int or rank < 0 for rank in self.native_ranks)
+                or len(set(self.native_ranks)) != len(self.native_ranks)):
+            raise ValueError("Pipeline native_ranks must identify one distinct global rank per stage")
 
 
 @dataclass(frozen=True)
@@ -60,7 +66,8 @@ class DistributedExecution:
             if not isinstance(self.pipeline, PipelineExecution):
                 raise TypeError("pipeline must be a PipelineExecution")
             path, = self.pipeline.layout.topology.pipeline_paths
-            if path.ranks != self.group.ranks or self.pipeline.stage != self.rank:
+            ranks = self.pipeline.native_ranks if self.pipeline.native_ranks is not None else path.ranks
+            if ranks != self.group.ranks or self.pipeline.stage != self.rank:
                 raise ValueError("Pipeline stages must follow the complete execution group in order")
 
 

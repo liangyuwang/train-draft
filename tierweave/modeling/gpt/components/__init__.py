@@ -33,7 +33,7 @@ from .registry import (
 from .contracts import ComponentContract, ComponentCommunication, BoundComponentContract
 from .attention import (
     build_context_parallel_attention, build_transformer_engine_attention, build_tensor_parallel_attention, eager_attention,
-    build_torch_tensor_parallel_attention,
+    build_tensor_context_parallel_attention, build_torch_tensor_parallel_attention,
     auto_attention, flash_attention, flash_attention4, flashinfer_attention, sdpa_attention,
     flashinfer_fp8_attention, flashinfer_nvfp4_attention,
     flashinfer_fp8_quantized_attention, flashinfer_nvfp4_quantized_attention,
@@ -68,7 +68,7 @@ __all__ = ("ComponentFactory", "COMPONENT_MODES", "ComponentInfo", "register_com
            "flashinfer_fp8_quantized_gelu_mlp", "flashinfer_fp8_quantized_swiglu_mlp",
            "flashinfer_nvfp4_quantized_gelu_mlp", "flashinfer_nvfp4_quantized_swiglu_mlp",
            "liger_rms_norm", "linear_head", "build_context_parallel_attention", "build_tensor_parallel_attention",
-           "build_torch_tensor_parallel_attention",
+           "build_tensor_context_parallel_attention", "build_torch_tensor_parallel_attention",
            "tensor_parallel_gelu_mlp", "tensor_parallel_swiglu_mlp",
            "build_expert_parallel_moe", "build_replicated_expert_parallel_moe", "build_scattermoe", "build_transformer_engine_attention",
            "build_sonicmoe", "build_deep_ep_deepgemm_moe", "build_flash_comm_moe", "flashinfer_fp8_moe", "flashinfer_nvfp4_moe",

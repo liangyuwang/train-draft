@@ -199,3 +199,36 @@ class Layout:
                         raise ValueError(f"Duplicate slot {slot!r} in layout")
                     slots.add(slot)
         object.__setattr__(self, "tensors", tuple(sorted(tensors, key=lambda tensor: tensor.id)))
+
+
+def merge_layouts(layouts, *, merge_replicas: bool = False) -> Layout:
+    """Combine participant layouts with distinct slot identities.
+
+    With merge_replicas=True, equal global-to-local mappings declare equivalent
+    copies. Destination slots can request overlapping regions independently.
+    """
+    from collections import defaultdict
+
+    metadata, placements, candidates = {}, defaultdict(list), defaultdict(list)
+    for layout in layouts:
+        for tensor in layout.tensors:
+            schema = tensor.global_shape, tensor.dtype
+            if metadata.setdefault(tensor.id, schema) != schema:
+                raise ValueError(f"Conflicting shape or dtype for {tensor.id!r}")
+            for shard in tensor.shards:
+                if merge_replicas:
+                    origin = next(piece.global_offset for piece in shard.pieces if not any(piece.local_offset))
+                    bucket = candidates[tensor.id, shard.local_shape, origin]
+                    for existing, slots in bucket:
+                        if shard.same_mapping(existing):
+                            slots.extend(shard.slots)
+                            break
+                    else:
+                        entry = shard, list(shard.slots)
+                        bucket.append(entry)
+                        placements[tensor.id].append(entry)
+                else:
+                    placements[tensor.id].append((shard, shard.slots))
+    return Layout(tuple(TensorLayout(identity, *schema, tuple(
+        Shard(shard.local_shape, shard.pieces, tuple(slots)) for shard, slots in placements[identity]))
+        for identity, schema in metadata.items()))

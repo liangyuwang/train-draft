@@ -32,6 +32,8 @@ Implementation index (slot: attention; names are registry selections):
         PyTorch SDPA; QKV heads/O columns sharded; SP on by default;
         CPU/Gloo or CUDA/NCCL; explicit TP group/handle; training/prefill/decode;
         explicit head-sharded attention state without SP; dropout=0.
+    tensor_context_parallel -> build_tensor_context_parallel_attention
+        Native TP-sharded heads with CP K/V exchange and optional SP on each TP row.
     torch_tensor_parallel -> build_torch_tensor_parallel_attention
         Official PyTorch DTensor Colwise/RowwiseParallel and SDPA; same local
         parameters and canonical shards; CPU/Gloo or CUDA/NCCL; explicit TP
@@ -46,7 +48,8 @@ Implementation index (slot: attention; names are registry selections):
 
 Helpers: _attention shares auto/SDPA/eager construction; _check_flash_attention_input
 and _check_flash_attention_tensor guard FA inputs; _check_flash_attention4_tensor
-adds FA4 checks. Group helpers live in ../utils.py; native TE preparation and
+adds FA4 checks. _causal_context_attention exchanges K/V for CP and joint TP × CP;
+_AttentionMesh validates and binds the TP rows and CP columns. Native TE preparation and
 execution live in modeling/backends/transformer_engine.py. Training communication
 binding lives in training/adapters/parallel.py and transformer_engine.py.
 
@@ -62,6 +65,7 @@ its stricter query/cache dtype requirement; quantized projections do not imply F
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from functools import partial
 from typing import Any, Callable, Mapping
 
@@ -72,7 +76,7 @@ from .....core.parameter_layout import declare_parameter_layout
 from .....core.module_effects import declare_forward_rng
 from .....core.communication import GroupSpec
 from .....core.tensors import TensorSpec
-from .....communication.binding import bind_communication
+from .....communication.binding import BoundCommunication, bind_communication
 from .....communication.backends.torch_distributed import group_device
 from ..contracts import ComponentCommunication
 from ..precision_recipes import _channel, _matching_contracts
@@ -439,6 +443,29 @@ def flash_attention(config: GPTConfig) -> Any:
     return declare_parameter_layout(FlashAttention(), "attention.qkv_projection.direct.v1")
 
 
+def _causal_context_attention(q, k, v, communication):
+    """Attend local queries to the globally ordered K/V of this CP column."""
+    import torch
+    from torch.nn import functional as F
+
+    size = communication.group_spec.size
+    # Packing K and V keeps their backwards in one collective on every rank.
+    packed = torch.stack((k, v))
+    if communication.backend == "gloo":
+        # Gloo's all_gather backward in PyTorch 2.5 assumes subgroup-local
+        # scatter roots are global. Native all-to-all works on strided columns;
+        # the reverse exchange and expand's backward sum remote contributions.
+        repeated = packed.unsqueeze(0).expand(size, *packed.shape).contiguous()
+        gathered = communication.functional_all_to_all_single(torch.empty_like(repeated), repeated).unbind(0)
+    else:
+        gathered = communication.functional_all_gather(packed)
+    keys, values = torch.cat(gathered, dim=3).unbind(0)
+    length = q.shape[2]
+    queries = communication.local_rank * length + torch.arange(length, device=q.device)
+    history = torch.arange(size * length, device=q.device)
+    return F.scaled_dot_product_attention(q, keys, values, attn_mask=history[None, :] <= queries[:, None])
+
+
 @register_component(
     "attention", "context_parallel", modes=("training", "prefill"), backend="torch",
     contracts=_matching_contracts(
@@ -489,8 +516,6 @@ def build_context_parallel_attention(
     import torch
     import torch.distributed as dist
     from torch import nn
-    from torch.nn import functional as F
-
     backend = dist.get_backend(process_group)
     exchange = "differentiable_all_to_all" if backend == "gloo" else "differentiable_all_gather"
     communication = bind_communication(process_group, group_spec=group,
@@ -542,25 +567,7 @@ def build_context_parallel_attention(
             q, k, v = self.qkv(hidden).reshape(
                 batch, length, 3, config.num_heads, head_size,
             ).permute(2, 0, 3, 1, 4).unbind(0)
-            # One autograd collective keeps the backward communication order
-            # identical for K and V on every participant.
-            packed = torch.stack((k, v))
-            if backend == "gloo":
-                # PyTorch 2.5's Gloo all_gather backward uses a scatter fallback
-                # whose src assumes local ranks are global ranks. A native
-                # differentiable all_to_all_single supports arbitrary subgroups
-                # and sums the expanded input's gradients on the owning rank.
-                repeated = packed.unsqueeze(0).expand(group.size, *packed.shape).contiguous()
-                gathered = communication.functional_all_to_all_single(
-                    torch.empty_like(repeated), repeated,
-                ).unbind(0)
-            else:
-                gathered = communication.functional_all_gather(packed)
-            keys, values = torch.cat(gathered, dim=3).unbind(0)
-            queries = dist.get_rank(process_group) * length + torch.arange(length, device=hidden.device)
-            history = torch.arange(group.size * length, device=hidden.device)
-            visible = history.unsqueeze(0) <= queries.unsqueeze(1)
-            attended = F.scaled_dot_product_attention(q, keys, values, attn_mask=visible, dropout_p=0.0)
+            attended = _causal_context_attention(q, k, v, communication)
             return self.projection(attended.transpose(1, 2).reshape(batch, length, width))
 
     return declare_parameter_layout(ContextParallelAttention(), "attention.qkv_projection.direct.v1")
@@ -639,6 +646,121 @@ def build_tensor_parallel_attention(
     )
 
 
+def _tensor_collectives(backend, sequence_parallel):
+    if not sequence_parallel:
+        return ("all_reduce",), {}
+    # Gloo emulates sequence gather/scatter with equivalent registered operations.
+    defaults = ({"all_gather_into_tensor": "torch_all_gather_concat", "reduce_scatter": "torch_all_reduce_slice"}
+                if backend == "gloo" else {})
+    return ("all_gather_into_tensor", "reduce_scatter"), defaults
+
+
+@dataclass(frozen=True)
+class _AttentionMesh:
+    participants: BoundCommunication
+    tensor: BoundCommunication
+    context: BoundCommunication
+    signature: tuple
+
+    @classmethod
+    def prepare(cls, config: GPTConfig, group: GroupSpec, process_group: Any,
+                tp_group: GroupSpec, tp_process_group: Any, cp_group: GroupSpec,
+                cp_process_group: Any, sequence_parallel: bool) -> _AttentionMesh:
+        """Agree on actual native rows and columns before entering either axis."""
+        import torch.distributed as dist
+
+        handle = dist.group.WORLD if process_group is None else process_group
+        if not dist.is_initialized() or not isinstance(handle, dist.ProcessGroup):
+            raise ValueError("TP × CP requires an initialized native participant group on this rank")
+        try:
+            _validate_process_group(group, handle)
+            participants = bind_communication(handle, group_spec=group, operations=("all_gather",))
+            backend = participants.backend
+            tp_handle = _validate_process_group(tp_group, tp_process_group)
+            cp_handle = _validate_process_group(cp_group, cp_process_group)
+            if any(dist.get_backend(axis) != backend for axis in (tp_handle, cp_handle)):
+                raise ValueError("TP and CP must use the participant group's backend")
+            if tp_group.size < 2 or cp_group.size < 2 or group.size != tp_group.size * cp_group.size:
+                raise ValueError("TP × CP requires an orthogonal rectangle of nontrivial groups")
+            row, column = divmod(dist.get_rank(handle), tp_group.size)
+            if (tp_group.ranks != group.ranks[row * tp_group.size:(row + 1) * tp_group.size]
+                    or cp_group.ranks != group.ranks[column::tp_group.size]):
+                raise ValueError("TP rows and CP columns must match the CP-major participant group")
+            if not isinstance(config, GPTConfig) or type(sequence_parallel) is not bool:
+                raise ValueError("TP × CP requires a GPTConfig and boolean sequence_parallel")
+            if config.num_heads % tp_group.size or config.dropout != 0:
+                raise ValueError("TP × CP requires num_heads divisible by TP size and dropout=0")
+            operations, selections = _tensor_collectives(backend, sequence_parallel)
+            tensor = bind_communication(tp_handle, group_spec=tp_group, operations=operations,
+                                        implementations=selections)
+            exchange = "differentiable_all_to_all" if backend == "gloo" else "differentiable_all_gather"
+            context = bind_communication(cp_handle, group_spec=cp_group, operations=(exchange,))
+            declaration = (participants.signature, config.hidden_size, config.num_heads, config.bias, sequence_parallel,
+                           tp_group.size, cp_group.size)
+            record = (declaration, (tensor.signature, tp_handle.group_name), (context.signature, cp_handle.group_name))
+        except (TypeError, ValueError, RuntimeError, AttributeError) as exc:
+            record = str(exc)
+        records = [None] * dist.get_world_size(handle)
+        dist.all_gather_object(records, record, group=handle)
+        for entry in records:
+            if isinstance(entry, str):
+                raise ValueError(f"Invalid TP × CP binding: {entry}")
+        if any(entry[0] != records[0][0] for entry in records):
+            raise ValueError("TP × CP declarations must agree across the participant group")
+        rows = tuple(entry[1] for entry in records[::tp_group.size])
+        columns = tuple(entry[2] for entry in records[:tp_group.size])
+        if any(entry[1:] != (rows[i // tp_group.size], columns[i % tp_group.size]) for i, entry in enumerate(records)):
+            raise ValueError("Members of each TP row and CP column must bind the same group and native handle")
+        signature = (participants.signature, tuple(binding for binding, _ in rows),
+                     tuple(binding for binding, _ in columns))
+        return cls(participants, tensor, context, signature)
+
+
+@register_component(
+    "attention", "tensor_context_parallel", modes=("training", "prefill"), backend="torch",
+    contracts=_matching_contracts(
+        "tierweave.attention.tensor_context_parallel", modes=("training", "prefill"),
+        forward_guarantees={"attention_arithmetic": "backend_defined", "projection_arithmetic": "backend_defined"},
+        backward_guarantees={"arithmetic": "backend_defined"},
+        communication=lambda dtype: (ComponentCommunication(
+            implementation="tierweave.communication", group="tp_cp", adapter="native",
+            operations=("all_gather", "all_reduce", "all_gather_into_tensor", "reduce_scatter",
+                        "differentiable_all_to_all", "differentiable_all_gather"),
+            forward_protocol="tierweave.parallel.forward.v1", backward_protocol="tierweave.parallel.backward.v1",
+            backends=("gloo", "nccl"),
+            forward=(_channel("shape_metadata", "int64"), _channel("sequence_inputs", dtype),
+                     _channel("key_value", dtype), _channel("projection_partials", dtype, reduction="sum")),
+            backward=(_channel("output_gradients", dtype), _channel("key_value_gradient", dtype, reduction="sum"),
+                      _channel("input_gradients", dtype, reduction="sum")),
+            constraints=("The whole-block participant group covers every TP row and CP column.",
+                         "K/V exchange and its adjoint run along CP columns for each TP head shard.",
+                         "TP rows reduce projection outputs and input gradients, with optional sequence sharding."),
+        ),)),
+    dependencies=("torch",), devices=("cpu", "cuda"),
+    constraints=("Equal contiguous CP chunks and dropout=0; num_heads divisible by TP size.",
+                 "Full-sequence causal attention; parameter replica reductions are caller-declared."),
+    parameter_schema="attention.qkv_projection.v1",
+    parameter_layout_kind="direct", parameter_layout_recipe="attention.qkv_projection.direct.v1",
+)
+def build_tensor_context_parallel_attention(
+    config: GPTConfig, *, group: GroupSpec, process_group: Any, tp_group: GroupSpec, tp_process_group: Any,
+    cp_group: GroupSpec, cp_process_group: Any, sequence_parallel: bool = False,
+) -> Any:
+    """Shard heads on TP rows and attend across contiguous chunks on CP columns.
+
+    Supply one participant rectangle in CP-major, TP-minor order and both
+    existing native axis groups for this rank. Construction is collective on
+    the rectangle. Each forward checks inputs there before exchanging payloads.
+    With SP, each row first gathers its CP chunk from consecutive TP subchunks.
+    Without SP, the chunk and its output cotangent are replicated across TP.
+    All TP-local weight gradients need the CP replica SUM outside the block.
+    """
+    mesh = _AttentionMesh.prepare(config, group, process_group, tp_group, tp_process_group,
+                                  cp_group, cp_process_group, sequence_parallel)
+    return _build_tensor_parallel_attention(config, tp_group, tp_process_group, sequence_parallel=sequence_parallel,
+                                            input_spec=None, mesh=mesh)
+
+
 @register_component(
     "attention", "torch_tensor_parallel", modes=("training", "prefill", "decode"), backend="torch",
     contracts=_matching_contracts(
@@ -689,7 +811,7 @@ def build_torch_tensor_parallel_attention(
 
 def _build_tensor_parallel_attention(
     config: GPTConfig, group: GroupSpec, process_group: Any, *, sequence_parallel: bool,
-    input_spec: TensorSpec | None, torch_parallel: bool = False,
+    input_spec: TensorSpec | None, torch_parallel: bool = False, mesh: _AttentionMesh | None = None,
     communication_implementations: Mapping[str, str] | None = None,
     communication_topology: str = "unknown",
 ) -> Any:
@@ -722,37 +844,35 @@ def _build_tensor_parallel_attention(
     local_heads = config.num_heads // group.size
     head_size = config.hidden_size // config.num_heads
     backend = dist.get_backend(process_group)
-    operations = ("all_gather",)
-    selections = dict(communication_implementations or {})
-    if not torch_parallel:
-        if sequence_parallel:
-            operations += ("all_gather_into_tensor", "reduce_scatter")
-            # These are explicit, inspectable implementations of the same
-            # sequence collectives, preserving the established Gloo formulas.
-            if backend == "gloo":
-                selections.setdefault("all_gather_into_tensor", "torch_all_gather_concat")
-                selections.setdefault("reduce_scatter", "torch_all_reduce_slice")
-        else:
-            operations += ("all_reduce",)
-    communication = bind_communication(process_group, group_spec=group,
-        operations=operations, implementations=selections, topology=communication_topology)
-    execution_device = None
+    if mesh is None:
+        operations, selections = ((), {}) if torch_parallel else _tensor_collectives(backend, sequence_parallel)
+        selections.update(communication_implementations or {})
+        communication = bind_communication(process_group, group_spec=group,
+            operations=("all_gather", *operations), implementations=selections, topology=communication_topology)
+    else:
+        communication = mesh.tensor
+    participant_group = group if mesh is None else mesh.participants.group_spec
+    participant_handle = process_group if mesh is None else mesh.participants.group
+    metadata_communication = communication if mesh is None else mesh.participants
+    binding = communication if mesh is None else mesh
+    execution_device = group_device(backend, torch_module=torch) if mesh is not None or torch_parallel else None
     if torch_parallel:
         from torch.distributed.tensor import DTensor
-
-        execution_device = group_device(backend, torch_module=torch)
     dtypes = (torch.float16, torch.bfloat16, torch.float32, torch.float64)
     prepared_device = None
     native_group = isinstance(process_group, dist.ProcessGroup)
     prepared_world = dist.group.WORLD if native_group else None
 
-    def check_metadata(shape, dtype, strided, device):
-        packet = torch.tensor((*shape, dtype, int(strided), int(sequence_parallel),
-                               config.hidden_size, config.num_heads, int(config.bias), int(config.dropout == 0)),
+    def check_metadata(shape, dtype, strided, device, cache_requested=False):
+        cache_flags = (int(cache_requested),) if mesh is not None else ()
+        packet = torch.tensor((*shape, dtype, int(strided), int(sequence_parallel), config.hidden_size,
+                               config.num_heads, int(config.bias), int(config.dropout == 0), *cache_flags),
                               device=device, dtype=torch.int64)
-        packets = [torch.empty_like(packet) for _ in range(group.size)]
-        communication.all_gather(packets, packet)
+        packets = [torch.empty_like(packet) for _ in range(participant_group.size)]
+        metadata_communication.all_gather(packets, packet)
         metadata = [tuple(value.tolist()) for value in packets]
+        if mesh is not None and any(item[-1] for item in metadata):
+            raise ValueError("TP × CP attention requires a full-sequence call without a KV cache")
         if any(item != metadata[0] for item in metadata[1:]):
             raise ValueError("TP attention requires equal input shapes, dtypes and attention/SP configuration across ranks")
         batch, length, width, dtype, strided = metadata[0][:5]
@@ -812,7 +932,7 @@ def _build_tensor_parallel_attention(
     copy_to_parallel, reduce_from_parallel = make_tensor_parallel_reductions(communication, group.size)
 
     class TensorParallelAttention(nn.Module):
-        cache_spec_static = True
+        cache_spec_static = mesh is None
 
         def __init__(self):
             super().__init__()
@@ -825,30 +945,39 @@ def _build_tensor_parallel_attention(
             else:
                 self.qkv = nn.Linear(config.hidden_size, 3 * local_width, bias=config.bias)
                 self.projection = nn.Linear(local_width, config.hidden_size, bias=config.bias)
-            self.parallel_group = group
-            self.parallel_process_group = process_group
-            self.parallel_communication = communication
-            self.parallel_token_layout = "sequence_sharded" if sequence_parallel else "replicated"
+            self.parallel_group = participant_group
+            self.parallel_process_group = participant_handle
+            self.parallel_communication = binding
+            self.parallel_token_layout = "sequence_sharded" if sequence_parallel or mesh is not None else "replicated"
             self.parallel_cache_global_heads = config.num_heads
             self.parallel_cache_head_range = (rank * local_heads, (rank + 1) * local_heads)
-            self.parallel_signature = (
-                f"tp_attention.v1;hidden={config.hidden_size};heads={config.num_heads};"
-                f"bias={config.bias};dropout=0;sp={sequence_parallel};backend={backend};"
-                "qkv=head-sharded;projection=column-sharded;projection-bias=replicated;"
-                f"input_spec={input_spec!r};communication={communication.signature!r}"
-            )
+            if mesh is not None:
+                self.parallel_signature = repr(("tp_cp_attention.v1", config.hidden_size, config.num_heads,
+                    config.bias, sequence_parallel, mesh.signature,
+                    "mesh:metadata;tp:input;cp:causal_kv;tp:projection;backward:adjoints"))
+            else:
+                self.parallel_signature = (
+                    f"tp_attention.v1;hidden={config.hidden_size};heads={config.num_heads};"
+                    f"bias={config.bias};dropout=0;sp={sequence_parallel};backend={backend};"
+                    "qkv=head-sharded;projection=column-sharded;projection-bias=replicated;"
+                    f"input_spec={input_spec!r};communication={communication.signature!r}"
+                )
             if torch_parallel:
                 self.parallel_signature += f";implementation=torch_dtensor;torch={torch.__version__}"
 
         def cache_spec(self, key):
             # Geometry discovery also runs while composing training-only SP
             # models. Cached-call admission separately rejects that layout.
+            if mesh is not None:
+                raise ValueError("TP × CP attention requires a full-sequence call without a KV cache")
             return KVCacheSpec(key, local_heads, head_size)
 
-        def _check_input(self, hidden):
-            if self.parallel_communication is not communication:
+        def _check_input(self, hidden, cache_requested):
+            if self.parallel_communication is not binding:
                 raise RuntimeError("TP communication binding changed; rebuild the component")
-            if not isinstance(hidden, torch.Tensor):
+            if not isinstance(hidden, torch.Tensor) or hidden.is_nested:
+                if mesh is not None:
+                    return check_metadata((-1, -1, -1), -1, False, execution_device, cache_requested)
                 raise TypeError("TP attention expects a Tensor")
             if torch_parallel and isinstance(hidden, DTensor):
                 raise TypeError("Official TP attention expects an ordinary local Tensor, not a DTensor")
@@ -869,14 +998,14 @@ def _build_tensor_parallel_attention(
             shape = tuple(hidden.shape) if hidden.ndim == 3 else (-1, -1, -1)
             dtype = dtypes.index(hidden.dtype) if hidden.dtype in dtypes else -1
             strided = hidden.layout == torch.strided
-            if torch_parallel:
-                # DTensor.from_local can silently move tensors to the mesh
-                # device. Validate collectively before entering its hooks.
-                return check_metadata(shape, dtype, strided and hidden.device == execution_device, execution_device)
+            if torch_parallel or mesh is not None:
+                # Validate device collectively before entering an axis-specific payload collective.
+                return check_metadata(shape, dtype, strided and hidden.device == execution_device,
+                                      execution_device, cache_requested)
             return check_metadata(shape, dtype, strided, hidden.device)
 
         def forward(self, hidden, *, positions=None, cache=None):
-            if cache is not None:
+            if mesh is None and cache is not None:
                 if sequence_parallel:
                     raise ValueError("Cached TP attention requires sequence_parallel=False")
                 _check_cache_call(self, hidden, positions, cache, config, num_heads=local_heads)
@@ -890,7 +1019,7 @@ def _build_tensor_parallel_attention(
             return self._forward(hidden, positions=positions, cache=cache)
 
         def _forward(self, hidden, *, positions, cache):
-            batch, length = self._check_input(hidden)
+            batch, length = self._check_input(hidden, cache_requested=cache is not None)
             if torch_parallel:
                 projected_input = hidden
             else:
@@ -900,7 +1029,9 @@ def _build_tensor_parallel_attention(
             q, k, v = self.qkv(projected_input).reshape(
                 batch, full_length, 3, local_heads, head_size,
             ).permute(2, 0, 3, 1, 4).unbind(0)
-            if cache is None:
+            if mesh is not None:
+                attended = _causal_context_attention(q, k, v, mesh.context)
+            elif cache is None:
                 attended = F.scaled_dot_product_attention(q, k, v, is_causal=True, dropout_p=0.0)
             else:
                 cache.append(k.transpose(1, 2), v.transpose(1, 2))

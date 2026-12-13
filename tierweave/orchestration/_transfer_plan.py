@@ -2,22 +2,22 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import product
 from math import prod
 from typing import Any
 
 from ..core.weights import validate_weight_conversion
-from ..resharding.layout import Layout, Shard, Slot, TensorLayout
+from ..resharding.layout import Layout, Slot, merge_layouts
 from ..resharding.planner import plan_reshard
 
 
 def _layout(reports, role, sources=None):
-    metadata, shards = {}, defaultdict(list)
-    replica_groups = defaultdict(list)
+    layouts = []
     for rank, kind, local in reports:
         if kind != role:
             continue
+        tensors = []
         for tensor in local.tensors:
             dtype = tensor.dtype
             if sources is not None:
@@ -25,30 +25,11 @@ def _layout(reports, role, sources=None):
                     raise ValueError(f"Missing source tensor {tensor.id!r}")
                 validate_weight_conversion(sources[tensor.id], dtype)
                 dtype = sources[tensor.id]
-            declaration = tensor.global_shape, dtype
-            if metadata.setdefault(tensor.id, declaration) != declaration:
-                raise ValueError(f"Conflicting {role} shape or dtype for {tensor.id!r}")
-            for shard in tensor.shards:
-                slots = tuple(Slot(rank, slot.key) for slot in shard.slots)
-                parts = shards[tensor.id]
-                # Equal source mappings across processes are declared replicas.
-                # Targets can request overlapping regions independently.
-                if role == "source":
-                    origin = next(piece.global_offset for piece in shard.pieces if not any(piece.local_offset))
-                    candidates = replica_groups[tensor.id, shard.local_shape, origin]
-                    for existing, replicas in candidates:
-                        if shard.same_mapping(existing):
-                            replicas.extend(slots)
-                            break
-                    else:
-                        group = shard, list(slots)
-                        candidates.append(group)
-                        parts.append(group)
-                else:
-                    parts.append((shard, slots))
-    return Layout(tuple(TensorLayout(identity, *metadata[identity], tuple(
-        Shard(shard.local_shape, shard.pieces, tuple(slots)) for shard, slots in parts))
-        for identity, parts in shards.items()))
+            shards = tuple(replace(shard, slots=tuple(Slot(rank, slot.key) for slot in shard.slots))
+                           for shard in tensor.shards)
+            tensors.append(replace(tensor, dtype=dtype, shards=shards))
+        layouts.append(Layout(tuple(tensors)))
+    return merge_layouts(layouts, merge_replicas=(role == "source"))
 
 
 def _tiles(shape, limit):

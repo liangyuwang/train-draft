@@ -443,6 +443,7 @@ No tensor value, native handle or dynamic quantization scale is serialized.
 | --- | --- | --- | --- |
 | `context_parallel` | `cp` | `native` | Gloo, NCCL |
 | `tensor_parallel`, `torch_tensor_parallel` | `tp` | `native` | Gloo, NCCL |
+| `tensor_context_parallel` | `tp_cp` (TP rows and CP columns) | `native` | Gloo, NCCL |
 | `expert_parallel`, `replicated_expert_parallel` | `ep` | `native` | Gloo, NCCL |
 | `te_context_parallel` | `cp` | `transformer_engine` | NCCL |
 | `deep_ep_deepgemm` | `ep` | `deep_ep` | NCCL |
@@ -503,7 +504,7 @@ The catalogue contains:
 | --- | --- | --- |
 | Embedding | `learned` | training, prefill, decode |
 | Automatic/reference Attention | `auto`, `sdpa`, `eager` | training, prefill, decode |
-| Full-sequence Attention | `flash_attn`, `flash_attn4`, `context_parallel` | training, prefill |
+| Full-sequence Attention | `flash_attn`, `flash_attn4`, `context_parallel`, `tensor_context_parallel` | training, prefill |
 | TP Attention | `tensor_parallel`, `torch_tensor_parallel` | training, prefill, decode (cached calls require SP disabled) |
 | Cached/low-precision Attention | `flashinfer`, `flashinfer_fp8`, `flashinfer_nvfp4` | prefill, decode |
 | Prequantized Attention | `flashinfer_fp8_quantized`, `flashinfer_nvfp4_quantized` | prefill, decode |
