@@ -1,5 +1,28 @@
 # Validation boundaries
 
+## Live weight handoff across disjoint groups (2026-12-13)
+
+The [four-worker regression](../tests/test_weight_handoff_distributed.py) ran
+with PyTorch 2.5.1 on CPU/Gloo. Training ranks 0 and 2 published versions 0
+and 2 to TP inference ranks 1 and 3 through a 256-byte staging budget. Streamed
+column shards of fused QKV became three row ranges on each receiver. The case
+also exercised stale host mirrors on resident source weights, BF16-to-FP32
+conversion, renamed store keys and equal source replicas. Prefill and decode
+matched the dense reference for both generations.
+
+A version disagreement and a single receiver's finalization failure rejected
+the candidate on every rank. The next attempt succeeded on the same link.
+A simulated Work error following a real P2P transfer invalidated the link.
+A request using the previously published version continued decoding correctly
+after the failed transfer.
+
+The opt-in NCCL test requires four CUDA devices. This host had no CUDA
+devices or NCCL backend.
+A separate three-process Gloo check sent a byte tensor and a scalar from rank 2
+to rank 0 using a seven-byte wire buffer while rank 1 stayed outside the bridge.
+Full unittest discovery ran 2,448 tests in 155.2 seconds with 50 skips and
+zero failures.
+
 ## Shared reshard planner, training resume and inference loading (2026-12-13)
 
 Validation used arm64 macOS, Python 3.11.10 and PyTorch 2.5.1. A separate

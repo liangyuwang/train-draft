@@ -145,7 +145,7 @@ class InferenceWeightTests(unittest.TestCase):
         from tierweave.core.communication import GroupSpec
         from tierweave.core.model_state import KVCacheSpec
         from tierweave.core.parameter_sharding import ParameterShard, ParameterShardingContract, declare_parameter_sharding
-        from tierweave.inference import ModelLimits, TorchModelAdapter, WeightSource, load_weights
+        from tierweave.inference import ModelLimits, TorchModelAdapter, WeightSource, load_weights, weight_target
 
         torch = self.torch
         model = torch.nn.Module()
@@ -157,10 +157,54 @@ class InferenceWeightTests(unittest.TestCase):
         declare_parameter_sharding(model.second, declaration)
         adapter = TorchModelAdapter(model.eval(), limits=ModelLimits(4, 8),
             cache_specs=(KVCacheSpec("cache", 1, 2),), parameter_names={"first.weight": "resident"})
+        target = weight_target(adapter)
+        self.assertEqual(tuple(target.specs), ("first.weight",))
+        self.assertEqual(target.specs["first.weight"].key, "resident")
+        self.assertEqual(target.layout.tensors[0].global_shape, (4, 4))
         value = torch.arange(16, dtype=torch.float32).reshape(4, 4)
         store = load_weights(adapter, WeightSource.from_full({"first.weight": value}))
         self.assertEqual(tuple(store.entries), ("resident",))
         torch.testing.assert_close(store.entries["resident"].backing, value[2:])
+
+    def test_handoff_target_projects_global_rank_and_binds_physical_weight_specs(self):
+        from tierweave.core.communication import GroupSpec
+        from tierweave.core.parameter_sharding import ParameterShard
+        from tierweave.inference import weight_target
+        from tierweave.resharding import Layout, Shard, Slot, TensorLayout
+        from tierweave.runtime.weights import WeightSpec
+
+        torch = self.torch
+        group = GroupSpec("target.tp", "tp", (3, 7))
+        qkv = ParameterShard("qkv", (12, 4), 0, ((2, 4), (6, 8), (10, 12)))
+        adapter = SimpleNamespace(
+            parameters={"qkv": torch.empty(6, 4, device="meta"), "packed": torch.empty(2, device="meta")},
+            parameter_names={"qkv": "store/qkv", "packed": "store/packed"},
+            parameter_dtypes={"qkv": torch.bfloat16, "packed": torch.uint8},
+            parameter_keys=("store/qkv", "store/packed"), parameter_sharding={"qkv": (None, qkv)},
+            parallel=SimpleNamespace(group=group, rank=1), check=lambda: None)
+        target = weight_target(adapter)
+        self.assertEqual(str(target.device), "cpu")
+        qkv_shard = Shard.from_parameter_shard(qkv, (Slot(7, "qkv"),))
+        packed_shard = Shard.full((2,), (Slot(7, "packed"),))
+        self.assertEqual(target.layout, Layout((
+            TensorLayout(("weight", "qkv"), (12, 4), "bfloat16", (qkv_shard,)),
+            TensorLayout(("weight", "packed"), (2,), "uint8", (packed_shard,)))))
+        self.assertEqual(target.specs, {"qkv": WeightSpec("store/qkv", owner_rank=7, dtype="bfloat16"),
+                                       "packed": WeightSpec("store/packed", owner_rank=7, dtype="uint8")})
+
+        parts = []
+        for tensor in target.layout.tensors:
+            name = tensor.id[-1]
+            local, = tensor.shards
+            replicas = Shard(local.local_shape, local.pieces, (Slot(1, name), Slot(9, name)))
+            parts.append(TensorLayout(("checkpoint", name), tensor.global_shape, tensor.dtype, (replicas,)))
+        explicit = Layout(tuple(parts))
+        bound = weight_target(adapter, target_layout=explicit, target_participant=1)
+        for tensor in bound.layout.tensors:
+            self.assertEqual(tensor.id[0], "checkpoint")
+            self.assertEqual(tensor.shards[0].slots, (Slot(1, tensor.id[-1]),))
+        with self.assertRaisesRegex(ValueError, "Missing target"):
+            weight_target(adapter, target_layout=explicit)
 
     def test_target_tiling_respects_declared_global_partition(self):
         from tierweave.core.parameter_sharding import ParameterShard

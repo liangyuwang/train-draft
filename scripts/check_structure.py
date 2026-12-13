@@ -25,10 +25,11 @@ LAYERS = {
     "resharding": frozenset({"core", "resharding"}),
     "communication": frozenset({"core", "communication"}),
     "runtime": frozenset({"core", "communication", "runtime"}),
+    "orchestration": frozenset({"core", "communication", "resharding", "runtime", "orchestration"}),
     "compiler": frozenset({"core", "compiler"}),
     "modeling": frozenset({"core", "communication", "modeling"}),
-    "inference": frozenset({"core", "resharding", "communication", "runtime", "compiler", "modeling", "inference", "configuration"}),
-    "training": frozenset({"core", "resharding", "communication", "runtime", "compiler", "modeling", "training", "configuration"}),
+    "inference": frozenset({"core", "resharding", "communication", "runtime", "orchestration", "compiler", "modeling", "inference", "configuration"}),
+    "training": frozenset({"core", "resharding", "communication", "runtime", "orchestration", "compiler", "modeling", "training", "configuration"}),
     "profiling": frozenset({"core", "profiling"}),
     "configuration": frozenset({"core", "configuration"}),
 }

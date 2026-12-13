@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from os import PathLike
 from typing import Any, Protocol, runtime_checkable
 
+from ..core.weights import validate_weight_conversion
 from ..resharding.layout import Layout, Shard, Slot, TensorLayout
 from ..resharding.planner import plan_reshard
 
@@ -18,15 +19,6 @@ def _cpu_tensor(value: Any) -> None:
     if (not isinstance(value, torch.Tensor) or value.is_nested or value.layout != torch.strided
             or value.device.type != "cpu" or value.is_quantized or value.numel() == 0):
         raise ValueError("A compute weight must be a nonempty dense CPU tensor")
-
-
-def _check_conversion(source_dtype: str, target_dtype: str) -> None:
-    if target_dtype in ("float16", "bfloat16", "float32"):
-        if source_dtype in ("float16", "bfloat16", "float32", "float64"):
-            return
-    elif source_dtype == target_dtype:
-        return
-    raise ValueError(f"Weight source dtype {source_dtype!r} cannot load into {target_dtype!r}")
 
 
 def _region(value, offset, extent):
@@ -105,8 +97,17 @@ class WeightSource:
         return cls(Layout(tuple(tensors)), lambda slot, offset, extent: _region(slots[slot], offset, extent))
 
 
-def _target_layout(adapter, source_dtypes, layout, participant):
-    """Bind this adapter's parameters to target regions in the source dtype."""
+def _resolve_participant(adapter, participant):
+    if participant is None:
+        parallel = getattr(adapter, "parallel", None)
+        participant = 0 if parallel is None else parallel.group.ranks[parallel.rank]
+    if type(participant) is not int or participant < 0:
+        raise ValueError("target_participant must be a nonnegative integer")
+    return participant
+
+
+def _target_layout(adapter, layout, participant, source_dtypes=None):
+    """Bind local weight storage, optionally planning copies in a reader's source dtype."""
     declarations = getattr(adapter, "parameter_sharding", {})
     explicit = {}
     if layout is not None:
@@ -148,12 +149,13 @@ def _target_layout(adapter, source_dtypes, layout, participant):
             shard = declared_shard if declared_shard is not None else Shard.full(shape, (slot,))
         if shard.local_shape != shape:
             raise ValueError(f"Target weight {name!r} differs from the model parameter shape")
-        if identity not in source_dtypes:
-            raise ValueError(f"Missing source tensor {identity!r}")
-        source_dtype = source_dtypes[identity]
-        _check_conversion(source_dtype, dtype)
+        if source_dtypes is not None:
+            if identity not in source_dtypes:
+                raise ValueError(f"Missing source tensor {identity!r}")
+            validate_weight_conversion(source_dtypes[identity], dtype)
+            dtype = source_dtypes[identity]
         if slot == shard.slots[0]:  # Check each local replica and emit its shard once.
-            placements[identity, global_shape, source_dtype].append(shard)
+            placements[identity, global_shape, dtype].append(shard)
 
     return Layout(tuple(TensorLayout(identity, shape, dtype, tuple(shards))
                         for (identity, shape, dtype), shards in placements.items()))
@@ -166,13 +168,9 @@ def planned_values(adapter, source, target_layout, participant):
     source_layout, read_region = source.layout, source.read
     if not isinstance(source_layout, Layout) or not callable(read_region):
         raise TypeError("A weight reader must provide a Layout and callable read")
-    if participant is None:
-        parallel = getattr(adapter, "parallel", None)
-        participant = 0 if parallel is None else parallel.group.ranks[parallel.rank]
-    if type(participant) is not int or participant < 0:
-        raise ValueError("target_participant must be a nonnegative integer")
+    participant = _resolve_participant(adapter, participant)
     source_dtypes = {tensor.id: tensor.dtype for tensor in source_layout.tensors}
-    target = _target_layout(adapter, source_dtypes, target_layout, participant)
+    target = _target_layout(adapter, target_layout, participant, source_dtypes)
     plan = plan_reshard(source_layout, target)
     copies = defaultdict(list)
     for copy in plan.copies:

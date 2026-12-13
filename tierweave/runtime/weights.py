@@ -6,6 +6,7 @@ and waits for transfer completion before CPU reads, releases and commits.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
 from threading import RLock
@@ -229,6 +230,7 @@ class WeightStore:
         self.device = self.device_operations.device
         self.rank = rank
         self.entries: dict[str, WeightEntry] = {}
+        self._receiving: dict[str, WeightEntry] = {}
         self.pool = PinnedPool(max_pinned_bytes, pin=self.device_operations.pin_host_memory)
         self.device_pool: PinnedPool | None = None
         self.slots_configured = False
@@ -287,6 +289,8 @@ class WeightStore:
         with self.lock, torch.no_grad():
             if not isinstance(spec, WeightSpec):
                 raise TypeError("spec must be a WeightSpec")
+            if self._receiving:
+                raise RuntimeError("Cannot register weights while receiving a new store")
             if spec.key in self.entries:
                 raise ValueError(f"Duplicate weight identity: {spec.key}")
             _validate_source(initial, spec)
@@ -298,9 +302,87 @@ class WeightStore:
             self.entries[spec.key] = entry
             return entry
 
+    def allocate_received(self, spec: WeightSpec, shape: Iterable[int], version: int) -> Any:
+        """Allocate a writable tensor in a private generation. Finish after all writes complete."""
+        import torch
+
+        if not isinstance(spec, WeightSpec):
+            raise TypeError("spec must be a WeightSpec")
+        if type(version) is not int or version < 0:
+            raise ValueError("Received weight version must be a nonnegative integer")
+        shape = tuple(shape)
+        if any(type(n) is not int or n < 1 for n in shape):
+            raise ValueError("Received weight shape must have positive integer dimensions")
+        with self.lock:
+            if self.entries or spec.key in self._receiving:
+                raise RuntimeError("Receive requires a fresh store and distinct weight keys")
+            if self._receiving and next(iter(self._receiving.values())).version != version:
+                raise ValueError("All received weights must belong to the same version")
+            dtype = getattr(torch, spec.dtype)
+            resident = spec.residency is Residency.RESIDENT
+            # A later CUDA generation can start with this store's zero-initialized
+            # v0 mirror; materialize_backing refreshes it only on a host read.
+            stale = resident and self.device.type == "cuda" and version > 0
+            backing = (torch.zeros if stale else torch.empty)(shape, dtype=dtype, device="cpu")
+            target = torch.empty(shape, dtype=dtype, device=self.device) if resident else backing
+            self._receiving[spec.key] = WeightEntry(
+                spec, backing, version=version, backing_version=0 if stale else version,
+                gpu_weight=target if resident else None, gpu_version=version if resident else 0)
+            return target
+
+    def finish_received(self) -> None:
+        """Install all receive tensors together after the caller confirms transport completion."""
+        import torch
+
+        with self.lock, torch.no_grad():
+            if self.entries or not self._receiving:
+                raise RuntimeError("No private generation is ready to finish")
+            for entry in self._receiving.values():
+                if entry.gpu_weight is not None and entry.backing_version == entry.version:
+                    entry.backing.copy_(entry.gpu_weight)
+            self.entries.update(self._receiving)
+            self._receiving.clear()
+
+    @contextmanager
+    def export_weights(self, keys: Iterable[str], version: int):
+        """Lease published compute tensors, in place, until the last synchronous transfer returns.
+
+        Call between completed steps on all producers, including ranks sharing
+        CPU backing arenas. Streamed keys use backing even when temporarily cached.
+        """
+        if type(version) is not int or version < 0:
+            raise ValueError("Export version must be a nonnegative integer")
+        if isinstance(keys, (str, bytes)):
+            raise TypeError("Export keys must be a sequence of weight keys")
+        keys = tuple(dict.fromkeys(keys))
+        with self.lock:
+            tensors = {}
+            for key in keys:
+                entry = self.entries[key]
+                resident = entry.spec.residency is Residency.RESIDENT
+                source_version = entry.gpu_version if resident else entry.backing_version
+                if (entry.version != version or source_version != version
+                        or not 0 <= entry.backing_version <= version or entry.pending_version is not None):
+                    raise RuntimeError(f"Cannot export uncommitted weight {key!r} at version {version}")
+                value = entry.gpu_weight if resident else entry.backing
+                _validate_source(value, entry.spec, entry.backing.shape,
+                                 device=self.device if resident else None, exact=True)
+                tensors[key] = value
+            for key in keys:
+                self.entries[key].active_leases += 1
+        try:
+            yield tensors
+        finally:
+            with self.lock:
+                for key in keys:
+                    self.entries[key].active_leases -= 1
+                tensors.clear()
+
     def require_version(self, version: int) -> None:
         """Require an idle, published weight version before starting new work."""
         with self.lock:
+            if self._receiving:
+                raise RuntimeError("Received weights have not been published")
             for entry in self.entries.values():
                 source_version = entry.gpu_version if entry.spec.residency is Residency.RESIDENT else entry.backing_version
                 if (entry.version != version or source_version != version or not 0 <= entry.backing_version <= version

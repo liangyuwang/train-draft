@@ -90,7 +90,18 @@ class GenerationRows(NamedTuple):
             raise ValueError("Greedy and sampling rows must be disjoint")
 
 
-class InferenceAdapter(Protocol):
+class WeightAdapter(Protocol):
+    """Canonical model weights, their storage bindings and validation at setup."""
+
+    parameters: Mapping[str, Any]
+    parameter_dtypes: Mapping[str, Any]
+    parameter_names: Mapping[str, str]
+    parameter_keys: tuple[str, ...]
+
+    def check(self) -> None: ...
+
+
+class InferenceAdapter(WeightAdapter, Protocol):
     """Prepared model binding consumed by the engine, not implemented by models.
 
     Parameter/schema discovery and model capability admission belong to the
@@ -120,10 +131,6 @@ class InferenceAdapter(Protocol):
     limits: ModelLimits
     output_dtype: Any
     cache_dtype: Any
-    parameters: Mapping[str, Any]
-    parameter_dtypes: Mapping[str, Any]
-    parameter_names: Mapping[str, str]
-    parameter_keys: tuple[str, ...]
     cache_specs: tuple[Any, ...]
     cache_backends: Mapping[str, Any]
     parallel: DistributedExecution | None
@@ -132,9 +139,8 @@ class InferenceAdapter(Protocol):
         """Persistent bytes by name; host. names declare CPU placement, None is unknown."""
         ...
     def prepare(self, device_operations: Any) -> None: ...
-    def check(self) -> None: ...
     def forward(self, tokens: Any, lease: Any, *, positions: Any, cache: Mapping[str, Any]) -> Any: ...
     def close(self) -> None: ...
 
 
-__all__ = ("InferenceAdapter", "ModelLimits", "DistributedExecution", "PipelineExecution", "GenerationRows")
+__all__ = ("WeightAdapter", "InferenceAdapter", "ModelLimits", "DistributedExecution", "PipelineExecution", "GenerationRows")

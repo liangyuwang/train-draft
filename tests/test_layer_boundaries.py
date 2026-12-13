@@ -26,11 +26,13 @@ class LayerBoundaryTests(unittest.TestCase):
             class ForbiddenImports:
                 def find_spec(self, fullname, path=None, target=None):
                     if (fullname == 'tierweave.training' or fullname.startswith('tierweave.training.')
+                            or fullname == 'tierweave.inference' or fullname.startswith('tierweave.inference.')
                             or fullname == 'torch' or fullname.startswith('torch.')):
                         raise AssertionError('Shared import attempted: ' + fullname)
 
             sys.meta_path.insert(0, ForbiddenImports())
             for name in ('tierweave', 'tierweave.core', 'tierweave.resharding', 'tierweave.runtime',
+                         'tierweave.orchestration.weight_handoff',
                          'tierweave.compiler', 'tierweave.configuration',
                          'tierweave.profiling', 'tierweave.modeling',
                          'tierweave.modeling.gpt', 'tierweave.modeling.gpt.components'):

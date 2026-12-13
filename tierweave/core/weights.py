@@ -11,6 +11,16 @@ WEIGHT_STORAGE_DTYPES = frozenset({
 })
 
 
+def validate_weight_conversion(source_dtype: str, target_dtype: str) -> None:
+    """Allow dense floating conversion and require exact dtype for encoded weight slots."""
+    if target_dtype in ("float16", "bfloat16", "float32"):
+        if source_dtype in ("float16", "bfloat16", "float32", "float64"):
+            return
+    elif source_dtype == target_dtype and target_dtype in WEIGHT_STORAGE_DTYPES:
+        return
+    raise ValueError(f"Weight source dtype {source_dtype!r} cannot load into {target_dtype!r}")
+
+
 class WeightView(Protocol):
     """Read-only view of a weight lease supplied by the execution owner.
 
@@ -36,4 +46,4 @@ class WeightView(Protocol):
     def released(self) -> bool: ...
 
 
-__all__ = ("WEIGHT_STORAGE_DTYPES", "WeightView")
+__all__ = ("WEIGHT_STORAGE_DTYPES", "WeightView", "validate_weight_conversion")

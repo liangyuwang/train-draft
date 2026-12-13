@@ -120,7 +120,9 @@ the independent CPU snapshot is complete, uses an isolated communication group,
 and retires before the next snapshot allocation. Explicit resharded restoration
 maps global parameter and optimizer identities into new ownership, storage and
 supported tensor partitions. It uses the same [rectangle planner](../tierweave/resharding/README.md)
-as inference weight loading. Training checks the [optimizer compatibility rules](checkpointing.md#resharded-restore)
+as inference weight loading and [live weight handoff](../tierweave/orchestration/README.md).
+Handoff uses the published training compute tensors, bounded peer-to-peer transfers
+and a fresh destination store. Training checks the [optimizer compatibility rules](checkpointing.md#resharded-restore)
 before binding the plan to checkpoint reads.
 
 Weight staging reserves source readers and destination slot/accounting before

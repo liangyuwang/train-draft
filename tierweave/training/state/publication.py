@@ -111,9 +111,14 @@ class _PublicationLifecycle:
                 if entry.spec.master_weight_residency == "device":
                     if mirror is None:
                         raise RuntimeError("Device master publication requires its completed CPU mirror")
-                    entry.backing.copy_(mirror[1].tensors[f"backing:{key}"])
+                    source = mirror[1].tensors[f"backing:{key}"]
                 else:
-                    entry.backing.copy_(entry.master)
+                    source = entry.master
+                # Shared host transport may run after this lock is released.
+                # Consumers of raw compute storage must not lease these new
+                # bytes at the previous version during that interval.
+                entry.weight.pending_version = version
+                entry.backing.copy_(source)
             if mirror is not None:
                 mirror[1].release()
                 del self._cpu_publication_mirrors[bucket_id]

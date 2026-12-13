@@ -41,6 +41,9 @@ tierweave/
     geometry.py            Multidimensional rectangle intersection
     layout.py              Logical tensors, participant slots and local/global rectangles
     planner.py             Pure source-to-target copy planning and coverage checks
+  orchestration/
+    weight_handoff.py      Collective binding, version agreement and weight delivery
+    _transfer_plan.py      Local layout assembly, replica selection and bounded P2P batches
   communication/
     contracts.py           Correlated operation/backend applicability and completion declarations
     registry.py            Metadata listing and explicit implementation selection
@@ -164,14 +167,15 @@ the feature-level rules below. Standard-library imports are omitted.
 | --- | --- | --- |
 | `core` | None | Shared protocols, descriptors and pure contract validation |
 | `resharding` | `core` | Plan rectangular copies between logical tensor layouts |
+| `orchestration` | `core`, `resharding`, `communication`, `runtime` | Coordinate versioned weight handoff across participating ranks |
 | `communication` | `core` | Register communication operations, bind implementations and adapt external transports |
 | `runtime` | `core`, `communication` | Execute graphs, own communication lifetimes and manage weight storage |
 | `compiler` | `core` | Validate graph composition without executing actions |
 | `configuration` | `core` | Describe/validate options and capabilities without runtime probes |
 | `modeling` | `core`, `communication` | Model computation and component construction |
 | `profiling` | `core` | Store measured costs and simulate core graphs |
-| `training` | `core`, `resharding`, `communication`, `runtime`, `compiler`, `modeling`, `configuration` | Own training contracts, adapters, planning, state and execution policy |
-| `inference` | `core`, `resharding`, `communication`, `runtime`, `compiler`, `modeling`, `configuration` | Own compute-weight loading, sequence/cache state, request scheduling and cached execution policy |
+| `training` | `core`, `resharding`, `orchestration`, `communication`, `runtime`, `compiler`, `modeling`, `configuration` | Own training contracts, adapters, planning, state and execution policy |
+| `inference` | `core`, `resharding`, `orchestration`, `communication`, `runtime`, `compiler`, `modeling`, `configuration` | Own compute-weight loading, sequence/cache state, request scheduling and cached execution policy |
 
 Within inference, only `adapters` discover models and admit components.
 `backends.computation` may import native implementations from `modeling/backends`
@@ -224,7 +228,7 @@ keep dependencies visible. PyTorch imports are deferred to methods that use
 tensor execution; importing a public package does not initialize a backend or
 distributed state.
 
-Ordinary imports of `core`, `resharding`, `communication`, `runtime`, `compiler`, `configuration`, `profiling`
+Ordinary imports of `core`, `resharding`, `orchestration`, `communication`, `runtime`, `compiler`, `configuration`, `profiling`
 and `modeling` do not load `training`, `inference` or PyTorch. Importing inference
 also leaves Torch, optional kernels and training unloaded. Training contracts, adapters
 and planners are imported from their training-owned modules. The structure
@@ -400,8 +404,8 @@ model recipes own external format/configuration interpretation and tied-source
 normalization. Training retains complete checkpoint restore semantics. Both
 consume the existing `core` and `runtime` layers; independent `WeightStore`
 instances permit separate physical storage without a new shared checkpoint
-hierarchy. This loading path does not add DCP import, partition conversion or
-cross-job synchronization. The [loading contract](inference_design.md#loading-compute-weights)
+hierarchy. [Live weight handoff](../tierweave/orchestration/README.md) connects
+training and inference groups within a distributed world. The [loading contract](inference_design.md#loading-compute-weights)
 defines source validation, frozen buffers, ownership and version limits.
 
 CPU gradient offload keeps the same boundaries: `training.policy.offload` resolves

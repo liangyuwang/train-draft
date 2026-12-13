@@ -25,6 +25,7 @@ from .policy.step_behavior import StepBehavior, StepField
 from .pipeline.config import PipelineConfig
 from .engine.engine import TrainingEngine, suggested_parameter_order
 from .state.store import ParameterSpec, ParameterStore
+from .engine.weight_source import weight_source
 from .optimizers import (
     Optimizer,
     AdamWOptimizer,
@@ -88,6 +89,7 @@ __all__ = [
     "suggested_parameter_order",
     "ParameterSpec",
     "ParameterStore",
+    "weight_source",
     "OptimizerConfig",
     "RuntimeOptimizerConfig",
     "OptimizerRuntimeAdmission",

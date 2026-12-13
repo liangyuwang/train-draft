@@ -633,7 +633,8 @@ replicas backed by TP, EP or PP. Attention-DP coupled to EP, nested parallel
 groups and cached SP/CP still need their own computation and scheduling
 contracts. Training and inference
 share group/transport/execution mechanisms while keeping their state and policies
-separate. No online weight synchronization or rollout coordination is added.
+separate. [Weight handoff](../tierweave/orchestration/README.md) delivers a
+complete store for a new engine. The application owns changes to live routing.
 
 ## Retained sessions for agent turns
 
@@ -976,15 +977,14 @@ resources and actual completion before reuse or retirement.
 
 Keep the single `tierweave` namespace. Training, inference and modeling remain
 peers, sharing computation and execution mechanisms while owning their respective
-state and policies. A future upper-layer coordinator may arrange training and
-inference, but no joint engine, version-switch API or placeholder lifecycle API
-is introduced now. Leaving room means preserving explicit ownership and
-replaceable contracts, not adding unused methods.
+state and policies. The orchestration layer coordinates blocking weight
+publication across disjoint groups. Scheduling training steps, managing
+rollouts and admitting requests to a particular engine remain application decisions.
 
 The current `WeightStore` publication mechanism holds one published version, not
-multiple concurrently addressable snapshots. Future alternation must use safe
-publication points; simultaneous old-policy rollout and new-policy training
-would need additional snapshot or buffering support. Shared Torch parameter
+multiple concurrently addressable snapshots. Live handoff creates an independent
+destination store at a completed training step. Training can continue after
+publication while a rollout keeps its own generation. Shared Torch parameter
 injection temporarily replaces module tensor references: the same mutable
 `nn.Module` cannot concurrently train and infer. Separate model templates and
 adapters may share the appropriate compute-weight mechanisms. Master weights,

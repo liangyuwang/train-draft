@@ -8,6 +8,7 @@ For project scope, see the [repository overview](../README.md).
 | --- | --- | --- |
 | Define shared graph, tensor, layout or communication contracts | [core](core/README.md) | Runtime-independent descriptors, protocols and pure validation |
 | Map tensor regions between participant layouts | [resharding](resharding/README.md) | Plan source and destination rectangles for checkpoint recovery and inference loading |
+| Publish a compute-weight version across groups | [orchestration](orchestration/README.md) | Execute a bounded transfer plan and deliver complete local stores to inference ranks |
 | Register or bind a collective or transport implementation | [communication](communication/README.md) | Communication semantics, applicability, backend adapters and prepared operations |
 | Execute tasks or manage streams, storage and completion | [runtime](runtime/README.md) | Execution mechanisms, process groups and resource lifetimes |
 | Validate, preview or rewrite a generic task graph | [compiler](compiler/README.md) | Action-free graph certification, descriptions and coalescing proposals |

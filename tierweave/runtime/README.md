@@ -82,6 +82,13 @@ drained host-read boundary. Ordinary weight acquisition never refreshes a CPU
 mirror implicitly. Training owns update sources, communication and snapshot
 timing; runtime owns these physical copies and their version checks.
 
+`export_weights(keys, version)` leases each resident tensor or streamed CPU
+backing in place through an online handoff. The transfer must finish before
+the context exits. A private destination store collects writable tensors with
+`allocate_received`. After all writes complete, `finish_received()` publishes
+the entire local generation together. A newly received positive CUDA version
+can keep its zero-initialized version-zero host mirror until materialization.
+
 Task actions execute on their declared lane. CUDA actions register asynchronous
 work with `TaskContext.track_work` and retain transfer inputs through completion;
 CPU consumers wait for actual completion. Leases and resource reservations retire

@@ -191,5 +191,12 @@ rectangle covers a local parameter, registration copies it directly. Otherwise
 the loader assembles the local parameter from its planned rectangles. All
 copies must succeed before the caller receives the fresh store. A fresh engine starts with empty KV state.
 
+For an in-memory weight handoff, `weight_target(adapter, device=...)` describes
+this participant's destination layout and resident storage specs. Pass
+`target_layout` and `target_participant` to select explicit coordinates. Target
+slots use canonical model names and their specs carry the runtime storage keys.
+Open the resulting store with `InferenceEngine(adapter, device=..., weights=store,
+model_version=published_version)` to prepare the model and a fresh KV cache.
+
 See the [parent source map](../README.md) and
 [development rules](../../docs/development/README.md) before extending this layer.

@@ -10,14 +10,51 @@ from collections.abc import Mapping
 from os import PathLike
 from typing import Any
 
-from ..core.weights import WEIGHT_STORAGE_DTYPES
+from ..core.weights import WEIGHT_STORAGE_DTYPES, validate_weight_conversion
+from ..orchestration.weight_handoff import Target
 from ..resharding.layout import Layout
 from ..runtime.weights import WeightSpec, WeightStore
-from .contracts import InferenceAdapter
-from .weight_source import WeightReader, WeightSource, _check_conversion, _cpu_tensor, planned_values
+from .contracts import WeightAdapter
+from .weight_source import (
+    WeightReader, WeightSource, _cpu_tensor, _resolve_participant, _target_layout, planned_values,
+)
 
 
-def load_weights(adapter: InferenceAdapter, source: WeightReader | Mapping[str, Any] | str | PathLike[str],
+def _weight_specs(adapter, participant):
+    import torch
+
+    adapter.check()
+    parameters, names = dict(adapter.parameters), dict(adapter.parameter_names)
+    dtypes = dict(adapter.parameter_dtypes)
+    keys = tuple(adapter.parameter_keys)
+    if (not parameters or set(names) != set(parameters) or set(dtypes) != set(parameters)
+            or any(type(name) is not str or not name or name.strip() != name
+                   for name in (*parameters, *names.values()))
+            or len(set(names.values())) != len(names)
+            or len(keys) != len(names) or set(keys) != set(names.values())):
+        raise ValueError("Adapter must map unique parameter names to distinct weight keys")
+    if any(not isinstance(value, torch.dtype) or str(value).removeprefix("torch.") not in WEIGHT_STORAGE_DTYPES
+           for value in dtypes.values()):
+        raise ValueError("Unsupported parameter storage dtype")
+    return {name: WeightSpec(key, owner_rank=participant, dtype=str(dtypes[name]).removeprefix("torch."))
+            for name, key in names.items()}
+
+
+def weight_target(adapter: WeightAdapter, *, device: Any = "cpu", target_layout: Layout | None = None,
+                  target_participant: int | None = None) -> Target:
+    """Describe resident compute weights on this inference participant for a handoff.
+
+    Target slots use canonical model parameter names. Their specs map those names
+    to physical WeightStore keys and storage dtypes. The default participant is
+    the distributed adapter's global rank or zero for a single-rank model.
+    A handoff can later bind a fresh engine to the published store and version.
+    """
+    participant = _resolve_participant(adapter, target_participant)
+    specs = _weight_specs(adapter, participant)
+    return Target(_target_layout(adapter, target_layout, participant), specs, device)
+
+
+def load_weights(adapter: WeightAdapter, source: WeightReader | Mapping[str, Any] | str | PathLike[str],
                  *, device: Any = "cpu", target_layout: Layout | None = None,
                  target_participant: int | None = None) -> WeightStore:
     """Validate all parameters, then allocate an independent version-zero store.
@@ -42,19 +79,7 @@ def load_weights(adapter: InferenceAdapter, source: WeightReader | Mapping[str, 
     """
     import torch
 
-    adapter.check()
-    parameters, names = dict(adapter.parameters), dict(adapter.parameter_names)
-    dtypes = dict(adapter.parameter_dtypes)
-    keys = tuple(adapter.parameter_keys)
-    if (not parameters or set(names) != set(parameters) or set(dtypes) != set(parameters)
-            or any(type(name) is not str or not name or name.strip() != name
-                   for name in (*parameters, *names.values()))
-            or len(set(names.values())) != len(names)
-            or len(keys) != len(names) or set(keys) != set(names.values())):
-        raise ValueError("Adapter must map unique parameter names to distinct weight keys")
-    if any(not isinstance(value, torch.dtype) or str(value).removeprefix("torch.") not in WEIGHT_STORAGE_DTYPES
-           for value in dtypes.values()):
-        raise ValueError("Unsupported parameter storage dtype")
+    specs = _weight_specs(adapter, 0)
     reader = source if isinstance(source, WeightReader) else None
     if reader is None and target_layout is not None:
         reader = WeightSource.from_full(source)
@@ -70,20 +95,20 @@ def load_weights(adapter: InferenceAdapter, source: WeightReader | Mapping[str, 
         values = dict(source)
         if any(type(name) is not str for name in values):
             raise TypeError("Weight names must be strings")
-        if values.keys() != parameters.keys():
-            missing, unexpected = sorted(parameters.keys() - values.keys()), sorted(values.keys() - parameters.keys())
+        if values.keys() != specs.keys():
+            missing, unexpected = sorted(specs.keys() - values.keys()), sorted(values.keys() - specs.keys())
             raise ValueError(f"Weight names differ from canonical parameters: missing={missing}, unexpected={unexpected}")
         for name, value in values.items():
             _cpu_tensor(value)
-            _check_conversion(str(value.dtype).removeprefix("torch."), str(dtypes[name]).removeprefix("torch."))
-            if tuple(value.shape) != tuple(parameters[name].shape):
+            validate_weight_conversion(str(value.dtype).removeprefix("torch."), specs[name].dtype)
+            if tuple(value.shape) != tuple(adapter.parameters[name].shape):
                 raise ValueError(f"Weight {name!r} shape differs from the model parameter")
         items = values.items()
     # No target allocation occurs until the entire input schema has passed.
     store = WeightStore(device=device)
     try:
         for name, value in items:
-            store.register(WeightSpec(names[name], dtype=str(dtypes[name]).removeprefix("torch.")), value.detach())
+            store.register(specs[name], value.detach())
             del value  # Drop any assembled local tensor before requesting the next one.
         return store
     except BaseException:
@@ -92,4 +117,4 @@ def load_weights(adapter: InferenceAdapter, source: WeightReader | Mapping[str, 
         raise
 
 
-__all__ = ("load_weights",)
+__all__ = ("load_weights", "weight_target")
