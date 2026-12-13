@@ -7,6 +7,7 @@ compiling. The same lowering is used by a local block sequence and by PP stages.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import cache
 import math
 from types import MappingProxyType
 from typing import Any, Callable, Mapping, Protocol, Sequence
@@ -26,6 +27,11 @@ from .joint import bucket_collective_call
 from .optimizer_tasks import collective_schedule, collective_token, lower_optimizer_tasks
 from ..optimizers.norms import accepted_coefficient, finite_statistics, merge_statistics, squared_norm_statistics
 from ..optimizers import get_optimizer
+from ..optimizers.registry import independent_optimizer_commit
+
+
+class RejectedGradientStatistics(FloatingPointError):
+    """The acceptance task rejected the completed world statistics."""
 
 
 class UpdateConfig(Protocol):
@@ -490,11 +496,12 @@ class UpdateGraphBuilder:
                 lambda ctx, source=norm_id: copy_statistics(ctx, source), (norm_id,))
 
             def accept(ctx: TaskContext) -> float:
-                if not clipping:
-                    return accepted_coefficient(ctx.get(host_stats).item())
-                squared_norm, bad = ctx.get(host_stats).tolist()
-                return accepted_coefficient(bad, maximum=self.settings.max_grad_norm,
-                                            squared_norm=squared_norm)
+                summary = ctx.get(host_stats)
+                squared_norm, bad = summary.tolist() if clipping else (0.0, summary.item())
+                try:
+                    return accepted_coefficient(bad, maximum=self.settings.max_grad_norm, squared_norm=squared_norm)
+                except FloatingPointError as error:
+                    raise RejectedGradientStatistics(str(error)) from error
 
             acceptance_id = add("accept_gradients", Lane.CPU, accept, (host_stats,))
 
@@ -540,16 +547,18 @@ class UpdateGraphBuilder:
                 window=self.settings.optimizer_window, version=self._version, cleanup=cleanup)
 
         previous_device_publication: str | None = None
+        independent_commit = cache(independent_optimizer_commit)
         for position, bucket in enumerate(self.buckets):
             key = bucket.id
             owner = self.local_owners[key]
             bucket_releases = tuple(dict.fromkeys(
                 task for member in bucket.keys for task in releases[member]
             ))
-            slot_deps = (
+            window_deps = (
                 (commits[position - self.settings.optimizer_window],)
                 if position >= self.settings.optimizer_window else (begin_id,)
             )
+            slot_deps = window_deps
             if (owner == self.store.rank and bucket.optimizer_state_residency == "cpu"
                     and optimizer_phase is not None):
                 slot_deps = (*slot_deps, optimizer_phase)
@@ -621,7 +630,7 @@ class UpdateGraphBuilder:
                 update_deps = (applied,)
             elif remaining is not None:
                 staged = add(f"optimizer/{key}/stage", Lane.CPU,
-                             lambda ctx, view=remaining: self.store.stage_optimizer_bucket(view), slot_deps)
+                             lambda ctx, view=remaining: self.store.stage_optimizer_bucket(view, ctx=ctx), slot_deps)
                 loaded = add(f"optimizer/{key}/load", Lane.H2D,
                              lambda ctx, source=staged: self.store.load_optimizer_bucket(ctx.get(source), ctx), (staged,))
                 input_release = add(f"optimizer/{key}/input_release", Lane.CPU,
@@ -656,15 +665,24 @@ class UpdateGraphBuilder:
                 update_deps = (applied,)
 
             if adamw is not None:
-                # In mixed buckets finish the sibling optimizer before acquiring
-                # an AdamW transfer slot or mutating authoritative CPU state.
                 accepted = (acceptance_id,) if acceptance_id is not None else ()
                 ready = (*update_deps, reductions[key], *accepted)
                 gradient_copy = None
+                sibling_commits = ()
                 if bucket.effective_gradient_reduction_device == "device":
+                    # The owner can snapshot a reduced gradient while the CPU
+                    # coefficient or a disjoint update is pending. Keep opaque
+                    # callbacks ahead of both the snapshot and the commit.
+                    storage_check = getattr(self.store, "optimizer_branches_disjoint", None)
+                    independent = remaining is None or (storage_check is not None
+                        and all(independent_commit(getattr(config_for_key(member), "kind", ""))
+                                for member in remaining.keys) and storage_check(bucket))
+                    copy_deps = (*window_deps, reductions[key]) if independent else ready
                     gradient_copy = add(f"optimizer/{key}/gradient_to_cpu", Lane.D2H,
-                        lambda ctx, view=adamw: self.store.copy_cpu_adamw_gradients(view, ctx), ready)
-                    ready = (gradient_copy, *accepted)
+                        lambda ctx, view=adamw: self.store.copy_cpu_adamw_gradients(view, ctx), copy_deps)
+                    ready = (gradient_copy, *slot_deps, *accepted)
+                    if independent and remaining is not None:
+                        sibling_commits = update_deps
 
                 def apply_adamw(ctx: TaskContext, view: BucketLayout = adamw,
                                 source: str | None = gradient_copy) -> Any:
@@ -674,7 +692,7 @@ class UpdateGraphBuilder:
 
                 applied = add(f"optimizer/{key}/adamw_apply", Lane.CPU, apply_adamw,
                     (*ready, *bucket_releases, *commit_dependencies))
-                update_deps = (applied,)
+                update_deps = (*sibling_commits, applied)
 
             if bucket.gradient_residency == "cpu":
                 def publish_cpu(ctx: TaskContext, key: str = key,

@@ -113,3 +113,9 @@ for _algorithm, _kernels in ((AdamWOptimizer(), ("adamw_moments", "adamw_directi
 
 def builtin_calculation(kind: str, *, commit: bool = False) -> _BuiltinCalculation | None:
     return (_builtin_commits if commit else _builtin_calculations).get(kind)
+
+
+def independent_optimizer_commit(kind: str) -> bool:
+    """Whether this registered optimizer still has the built-in per-key effects."""
+    rule = builtin_calculation(kind, commit=True)
+    return rule is not None and find_algorithm(kind) is rule.algorithm and rule.matches()

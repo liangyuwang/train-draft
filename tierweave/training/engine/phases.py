@@ -66,10 +66,12 @@ class _PhaseOperations:
         # Runtime optimizer scalars (notably LR) do not change graph structure.
         # Changing the state schema or placement requires new storage.
         signatures = getattr(self, "_storage_admission", None)
+        compiled = getattr(self.store, "_optimizer_compile_options", None) is not None
         if signatures is None:
-            signatures = self._storage_admission = StorageSignatures()
+            signatures = self._storage_admission = StorageSignatures(
+                self.store.entries, self.buckets, self.store.rank, compiled_optimizer=compiled)
         return signatures.read(self.store.entries, optimizer_plan=getattr(self, "optimizer_plan", None),
-                               compiled_optimizer=getattr(self.store, "_optimizer_compile_options", None) is not None)
+                               compiled_optimizer=compiled)
 
     def _current_setup_signature(self) -> tuple[Any, ...]:
         if not isinstance(self.behavior, StepBehavior):

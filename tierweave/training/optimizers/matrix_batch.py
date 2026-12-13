@@ -10,7 +10,7 @@ from ...core.step_context import scalar_signature
 from .base import candidate_intervals, disjoint_candidates
 from .config import OptimizerConfig
 from .registry import builtin_calculation
-from .runtime import RuntimeOptimizerConfig
+from .runtime import RuntimeOptimizerConfig, plain_optimizer_settings
 
 
 _CONFIG_FIELDS = tuple(OptimizerConfig.__dataclass_fields__)
@@ -119,8 +119,7 @@ def can_stage_task_batch(operands, byte_limit):
     checked, shapes = {}, set()
     repeated = False
     for gradient, state, config, math_shape in operands:
-        if (type(config) not in (OptimizerConfig, RuntimeOptimizerConfig)
-                or any(type(getattr(config, name)) not in (bool, int, float, str) for name in _CONFIG_FIELDS)
+        if (not plain_optimizer_settings(config)
                 or type(state) is not dict or any(type(name) is not str for name in state)
                 or any(type(value) is not torch.Tensor for value in (gradient, *state.values()))):
             return False

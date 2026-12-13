@@ -72,6 +72,13 @@ class RuntimeOptimizerConfig(OptimizerConfig):
         super().__post_init__()
 
 
+def plain_optimizer_settings(config: OptimizerConfig) -> bool:
+    """Reading these settings cannot invoke user-defined optimizer controls."""
+    return (type(config) in (OptimizerConfig, RuntimeOptimizerConfig)
+            and all(type(getattr(config, name)) in (bool, int, float, str)
+                    for name in OptimizerConfig.__dataclass_fields__))
+
+
 def _resolve_values(config: RuntimeOptimizerConfig, context: StepContext,
                     types: Mapping[str, type] | None = None) -> RuntimeOptimizerConfig:
     if not isinstance(context, StepContext):

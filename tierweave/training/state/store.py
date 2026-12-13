@@ -13,12 +13,13 @@ from __future__ import annotations
 from dataclasses import asdict, replace
 import traceback
 import warnings
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Protocol, Sequence
 
 from ...core import TaskContext
 from ...core.cache import VersionedDict
 from ...core.parameter_layout import ParameterLayoutIndex
 from ..optimizers.contracts import OptimizerPlan
+from ..policy.contracts import cpu_optimizer_inputs
 from .layout import DEFAULT_OPTIMIZER_GROUP_BYTES, BucketLayout, BucketLayoutPlan, ParameterRegion, PersistentBufferSpec
 from ...runtime.memory import HostBatch, PinnedPool
 from ...runtime.profiling import profile_lock
@@ -43,6 +44,12 @@ from .optimizer_compilation import _OptimizerCompilation
 from .optimizer_tasks import _OptimizerTasks
 from .publication import _PublicationLifecycle
 from .snapshots import _StateSnapshots, _tensor_fingerprint
+
+
+class _TransferRetirement(Protocol):
+    cancel_retirement: Callable[[], None] | None
+
+    def discard(self) -> None: ...
 
 
 class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilation, _OptimizerTasks,
@@ -73,6 +80,7 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
         self._optimizer_artifact_key: Any = None
         self._optimizer_artifact_buckets: dict[str, Any] = {}
         self._compiled_optimizer_math: dict[Any, Any] = {}
+        self._optimizer_branch_storage: dict[str, tuple[Any, ...]] = {}
         self.weights = WeightStore(device=device, rank=rank, max_pinned_bytes=max_pinned_bytes)
         self.entries: dict[str, ParameterEntry] = VersionedDict()
         self.layout_plan: BucketLayoutPlan | None = None
@@ -86,7 +94,7 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
         self._bucket_residents: dict[str, Any] = {}
         self._publication_buffers: dict[str, HostBatch] = {}
         self._slot_signature: Any = None
-        self._live_cpu_transfers: dict[int, tuple[Any, CpuOptimizerUpdate | GradientReductionTransfer]] = {}
+        self._live_cpu_transfers: dict[int, tuple[Any, _TransferRetirement]] = {}
         self._aborted_transfer_bindings: Any = None
         self._host_arenas: dict[str, SharedArena] = {}
         self._gradient_arenas: dict[str, SharedArena] = VersionedDict()
@@ -141,17 +149,21 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
                 and self._aborted_transfer_bindings() is ctx.bindings):
             raise RuntimeError("Transfer belongs to a failed step")
 
-    def _arm_transfer_retirement(self, packet: CpuOptimizerUpdate | GradientReductionTransfer,
-                                 ctx: TaskContext | None) -> None:
-        """Under the store lock, retain the slot until completion or a confirmed drain."""
+    def _arm_transfer_retirement(self, packet: _TransferRetirement, ctx: TaskContext | None) -> bool:
+        """Retain a transfer through its last consumer or a confirmed backend drain."""
         if ctx is None:
-            return
+            return False
         try:
             register = getattr(ctx.backend, "retire_on_close", None)
             if callable(register):
                 packet.cancel_retirement = register(packet.discard)
             elif ctx.bindings is not None:
-                self._live_cpu_transfers[id(packet)] = (ctx.bindings, packet)
+                with self.lock:
+                    self._check_transfer_bindings(ctx)
+                    self._live_cpu_transfers[id(packet)] = (ctx.bindings, packet)
+            else:
+                return False
+            return True
         except BaseException:
             packet.discard()
             raise
@@ -668,6 +680,7 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
             getattr(self, "_gradient_targets", {}).clear()
             getattr(self, "_gradient_recipes", {}).clear()
             getattr(self, "_optimizer_recipes", {}).clear()
+            getattr(self, "_optimizer_branch_storage", {}).clear()
             getattr(self, "_compiled_optimizer_math", {}).clear()
             self._optimizer_artifact_key = None
             self.arenas.clear()
@@ -794,9 +807,7 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
         plan = get_optimizer(spec.optimizer).plan(shape, spec.optimizer)
         if any(state.shape != shape or state.dtype != "float32" for state in plan.states):
             raise ValueError("Local optimizer storage requires same-shape FP32 state; use an optimizer task")
-        cpu_offload = (spec.gradient_residency == "cpu" and spec.master_weight_residency == "cpu"
-                       and spec.optimizer_state_residency == "cpu")
-        plan.validate_execution(self.device.type, cpu_offload=cpu_offload)
+        plan.validate_execution(self.device.type, cpu_offload=cpu_optimizer_inputs(spec))
         return plan
 
     @staticmethod

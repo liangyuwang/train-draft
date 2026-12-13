@@ -1,7 +1,8 @@
 """Packed-store numerical definitions for an existing torch environment only."""
 import importlib.util
 import unittest
-from unittest.mock import patch
+from dataclasses import replace
+from unittest.mock import Mock, patch
 
 from tierweave.core import GroupSpec, TaskContext
 from tierweave.training.state.layout import ParameterLayoutSpec
@@ -102,6 +103,69 @@ class BucketStoreTests(unittest.TestCase):
         store.apply_bucket_update(copied, bucket=muon)
         gradients = store.copy_cpu_adamw_gradients(adamw, self.ctx)
         store.apply_cpu_adamw(adamw, gradients.version, 1.0, self.ctx, gradients=gradients)
+
+    def test_failed_owner_gradient_copy_holds_slot_until_confirmed_drain(self):
+        from tierweave.runtime import TorchBackend
+
+        store, _, _, _ = self.make_store()
+        self.addCleanup(store.close)
+        self.configure(store)
+        bucket, = store.buckets.values()
+        adamw, _ = cpu_adamw_split(bucket, lambda key: store.entries[key].spec.optimizer)
+        copy = self.torch.Tensor.copy_
+        def fail_after_copy(target, source, **kwargs):
+            copy(target, source, **kwargs)
+            raise RuntimeError("partial copy")
+
+        complete = Mock(side_effect=RuntimeError("completion unknown"))
+        with TorchBackend("cpu") as backend:
+            with patch.object(self.torch.Tensor, "copy_", fail_after_copy), patch.object(
+                    store.weights, "device_operations", replace(store.device_operations, complete_external_event=complete)):
+                with self.assertRaisesRegex(RuntimeError, "partial copy") as error:
+                    store.copy_cpu_adamw_gradients(adamw, TaskContext("d2h", {}, backend))
+            self.assertEqual(str(error.exception.__cause__), "completion unknown")
+            self.assertEqual(store.pool.active_leases, 1)
+        self.assertEqual(store.pool.active_leases, 0)
+        self.assertEqual(store.entries["vector"].optimizer_step, 0)
+
+    def test_abandoned_mixed_optimizer_branches_retire_only_after_backend_drain(self):
+        class Bindings:
+            pass
+
+        store, _, _, _ = self.make_store()
+        self.addCleanup(store.close)
+        self.configure(store)
+        bucket, = store.buckets.values()
+        adamw, muon = cpu_adamw_split(bucket, lambda key: store.entries[key].spec.optimizer)
+        backend = Mock(spec=["close"])
+        ctx = TaskContext("optimizer", {}, backend, bindings=Bindings())
+        gradient = store.copy_cpu_adamw_gradients(adamw, ctx)
+        staging = store.stage_optimizer_bucket(muon, ctx=ctx)
+        loaded = store.load_optimizer_bucket(staging, ctx)
+        staging.release()
+        update = store.compute_bucket_update(muon, loaded, ctx)
+        # An exception can arrive after allocating the output slot but before
+        # returning a HostUpdate to the graph.
+        with patch.object(self.torch.Tensor, "copy_", side_effect=RuntimeError("output DMA failed")):
+            with self.assertRaisesRegex(RuntimeError, "output DMA failed"):
+                store.copy_bucket_update_to_cpu(update, ctx)
+
+        def check_live_during_drain():
+            self.assertEqual((store.pool.active_leases, store.weights.device_pool.active_leases), (2, 2))
+            self.assertFalse(gradient.host.released)
+        backend.close.side_effect = check_live_during_drain
+        store.abort_cpu_optimizer_work(ctx.bindings, backend)
+        backend.close.assert_called_once_with()
+        self.assertEqual((store.pool.active_leases, store.weights.device_pool.active_leases), (0, 0))
+        self.assertFalse(loaded.states)
+        self.assertIsNone(update.direction)
+        self.assertFalse(store._live_cpu_transfers)
+        for entry in store.entries.values():
+            self.assertEqual((entry.master_version, entry.optimizer_step), (0, 0))
+        # A queued owner copy from the failed step cannot open a new slot.
+        with self.assertRaisesRegex(RuntimeError, "failed step"):
+            store.copy_cpu_adamw_gradients(adamw, ctx)
+        self.assertEqual(store.pool.active_leases, 0)
 
     def test_failed_staging_releases_only_its_own_host_slot(self):
         # Explicit optimizer compilation stages both buckets' candidate state.

@@ -16,14 +16,14 @@ from ...core import TaskContext
 from ...runtime.memory import HostBatch
 from ..optimizers import get_optimizer
 from ..optimizers.adamw import apply_cpu_adamw_
-from ..optimizers.base import Optimizer
+from ..optimizers.base import Optimizer, tensor_byte_interval
 from ..optimizers.eager import eager_optimizer_math
 from ..optimizers.matrix_batch import matrix_batch_chunks
 from ..optimizers.registry import builtin_calculation
-from ..optimizers.runtime import resolve_optimizer_config
+from ..optimizers.runtime import plain_optimizer_settings, resolve_optimizer_config
 
 from .records import (
-    OptimizerStaging, DeviceOptimizerState, DeviceUpdate, HostUpdate, GradientTransfer,
+    OptimizerStaging, BucketUpdateRetirement, DeviceOptimizerState, DeviceUpdate, HostUpdate, GradientReductionTransfer,
     CpuOptimizerUpdate, ComponentOptimizerUpdate,
 )
 from .layout import BucketLayout
@@ -36,7 +36,50 @@ class _OptimizerUpdates:
     def _update_bucket(self, bucket: str | BucketLayout) -> BucketLayout:
         return self.buckets[bucket] if isinstance(bucket, str) else bucket
 
-    def copy_cpu_adamw_gradients(self, bucket_id: str | BucketLayout, ctx: TaskContext) -> GradientTransfer:
+    def optimizer_branches_disjoint(self, bucket: BucketLayout) -> bool:
+        """Prove that the CPU AdamW branch and its sibling use separate storage."""
+        source = self.bucket_gradient(bucket.id)
+        generation = self._state_cache_token()
+        revisions = tuple(getattr(self.entries[key].optimizer_state, "revision", None) for key in bucket.keys)
+        token = (generation, revisions)
+        cached = self._optimizer_branch_storage.get(bucket.id)
+        if (generation is not None and None not in revisions and cached is not None
+                and cached[0] is bucket and cached[1] is source and cached[2] == token):
+            return cached[3]
+        disjoint = self._check_optimizer_branch_storage(bucket, source)
+        self._optimizer_branch_storage[bucket.id] = (bucket, source, token, disjoint)
+        return disjoint
+
+    def _check_optimizer_branch_storage(self, bucket: BucketLayout, source: Any) -> bool:
+        import torch
+
+        types = (torch.Tensor, torch.nn.Parameter)
+        if type(source) not in types or source.layout != torch.strided or source.device.type == "meta":
+            return False
+        intervals = {}
+        for region in bucket.regions:
+            entry = self.entries[region.key]
+            if not plain_optimizer_settings(entry.spec.optimizer):
+                return False
+            adamw = entry.spec.optimizer.kind == "adamw"
+            gradient = source.narrow(0, region.offset_elements, region.numel) if adamw else entry.gradient
+            for tensor in (gradient, entry.master, entry.backing, *entry.optimizer_state.values()):
+                if type(tensor) not in types or tensor.layout != torch.strided or tensor.device.type == "meta":
+                    return False
+                if tensor.numel():
+                    start, end = tensor_byte_interval(tensor)
+                    if not start:
+                        return False
+                    intervals.setdefault(tensor.device, []).append((start, end, adamw))
+        for spans in intervals.values():
+            active_end, active_branch = 0, None
+            for start, end, adamw in sorted(spans):
+                if start < active_end and adamw != active_branch:
+                    return False
+                active_end, active_branch = max(active_end, end), adamw
+        return True
+
+    def copy_cpu_adamw_gradients(self, bucket_id: str | BucketLayout, ctx: TaskContext) -> GradientReductionTransfer:
         """D2H lane after reduction. Only this owner's selected regions cross the link."""
         bucket = self._update_bucket(bucket_id)
         if bucket.gradient_residency != "device" or bucket.host_gradient_reduction:
@@ -54,9 +97,11 @@ class _OptimizerUpdates:
         source = self.bucket_gradient(bucket.id)
         group = "optimizer_gradient" if self.weights.slots_configured else None
         host = self.pool.allocate({"gradient": source[:bucket.numel]}, group=group)
-        packet = GradientTransfer(versions.pop(), bucket.keys, host)
+        packet = GradientReductionTransfer(bucket.id, versions.pop(), host, keys=bucket.keys)
+        self._arm_transfer_retirement(packet, ctx)
         try:
-            target = host.tensors["gradient"]
+            ctx.retain(source, packet)
+            target = packet.tensor
             whole = self.buckets[bucket.id]
             if bucket.keys == whole.keys:
                 target.copy_(source, non_blocking=True)
@@ -65,25 +110,30 @@ class _OptimizerUpdates:
                 for region in bucket.regions:
                     target.narrow(0, region.offset_elements, region.numel).copy_(
                         source.narrow(0, regions[region.key].offset_elements, region.numel), non_blocking=True)
-            ctx.retain(source, packet)
-        except BaseException:
-            complete = self.device_operations.complete_external_event
-            if complete is not None:
-                complete(resources=(source, packet))
-            host.release()
+        except BaseException as error:
+            try:
+                complete = self.device_operations.complete_external_event
+                if complete is not None:
+                    complete(resources=(self, source, packet))
+                with self.lock:
+                    packet.discard()
+                    self._live_cpu_transfers.pop(id(packet), None)
+            except BaseException as cleanup_error:
+                raise error from cleanup_error
             raise
         return packet
 
     def apply_cpu_adamw(
         self, bucket_id: str | BucketLayout | CpuOptimizerBucket, version: int, coefficient: float,
         ctx: TaskContext | None = None,
-        *, gradients: GradientTransfer | None = None,
+        *, gradients: GradientReductionTransfer | None = None,
     ) -> int:
         """CPU lane after acceptance, readers and any gradient DMA have completed."""
         import torch
 
         bucket = self.buckets[bucket_id] if isinstance(bucket_id, str) else bucket_id
-        if gradients is not None and (gradients.version != version or gradients.keys != bucket.keys
+        if gradients is not None and (gradients.bucket_id != bucket.id or gradients.version != version
+                                      or gradients.keys != bucket.keys or gradients.host.pool is not self.pool
                                       or gradients.host.released):
             raise RuntimeError("CPU AdamW received a stale or mismatched gradient packet")
         with self.lock, torch.no_grad():
@@ -109,7 +159,7 @@ class _OptimizerUpdates:
                         raise RuntimeError("CPU AdamW commit conflicts with readers or version ordering")
                     if entry.master.shape != region.shape or entry.backing.shape != region.shape:
                         raise ValueError("CPU AdamW master and backing must match the planned region")
-                    gradient = (self.optimizer_gradient(region.key) if gradients is None else gradients.host.tensors["gradient"].narrow(
+                    gradient = (self.optimizer_gradient(region.key) if gradients is None else gradients.tensor.narrow(
                         0, region.offset_elements, region.numel).view(region.shape))
                     requests.append((entry.master, gradient, entry.optimizer_state,
                                      resolve_optimizer_config(entry.spec.optimizer, ctx), entry.optimizer_step + 1))
@@ -128,7 +178,8 @@ class _OptimizerUpdates:
                 return version + 1
             finally:
                 if gradients is not None:
-                    gradients.host.release()
+                    gradients.discard()
+                    self._live_cpu_transfers.pop(id(gradients), None)
 
     def _optimizer_math(self, boundary: Any, requests: tuple[Any, ...], *,
                         mode: str = "update", coefficient: Any = 1.0,
@@ -419,9 +470,16 @@ class _OptimizerUpdates:
             self._live_cpu_transfers.pop(id(update), None)
             return update.version + 1
 
-    def abort_cpu_optimizer_work(self, bindings: Any, backend: Any) -> None:
-        """Fallback for external backends with no post-drain retirement hook."""
+    def abort_cpu_optimizer_work(self, bindings: Any, backend: Any, *, globally_rejected: bool = False) -> None:
+        """Retire speculative slots only after submitted work has drained."""
         if callable(getattr(backend, "retire_on_close", None)):
+            # Global acceptance has reached the same fail-stop decision on every
+            # rank. Close can now drain speculative transfers before returning.
+            close = getattr(backend, "close", None)
+            if (globally_rejected and self._slot_signature is not None
+                    and "optimizer_gradient" in self._slot_signature[0]
+                    and callable(getattr(backend, "release_execution", None)) and callable(close)):
+                close()
             return
         with self.lock:
             # A submitted CPU prepare may still be queued when its sibling
@@ -690,11 +748,12 @@ class _OptimizerUpdates:
             update.host.release()
             return entry.master_version if commit else entry.version
 
-    def stage_optimizer_bucket(self, bucket_id: str | BucketLayout) -> OptimizerStaging:
+    def stage_optimizer_bucket(self, bucket_id: str | BucketLayout, *, ctx: TaskContext | None = None) -> OptimizerStaging:
         """Stage owner state into a reusable flat packet, preserving unit shapes."""
         import torch
 
         with self.lock:
+            self._check_transfer_bindings(ctx)
             bucket = self._update_bucket(bucket_id)
             bucket_id = bucket.id
             entries = [self.entries[key] for key in bucket.keys]
@@ -718,7 +777,12 @@ class _OptimizerUpdates:
                 for region, targets, _ in self._optimizer_packet_views(host, recipe):
                     for name, target in targets.items():
                         target.copy_(self.entries[region.key].optimizer_state[name])
-                return OptimizerStaging(bucket_id, next(iter(versions)), next(iter(steps)) + 1, host)
+                staging = OptimizerStaging(bucket_id, next(iter(versions)), next(iter(steps)) + 1, host)
+                if ctx is not None:
+                    retirement = BucketUpdateRetirement([host.release])
+                    if self._arm_transfer_retirement(retirement, ctx):
+                        staging.retirement = retirement
+                return staging
             except BaseException:
                 host.release()
                 raise
@@ -726,16 +790,17 @@ class _OptimizerUpdates:
     def load_optimizer_bucket(self, staging: OptimizerStaging, ctx: TaskContext) -> DeviceOptimizerState:
         if staging.host.released:
             raise RuntimeError("Optimizer staging has already been released")
-        buffers = None
+        result = DeviceOptimizerState(staging.key, staging.version, staging.step, {}, retirement=staging.retirement)
+        if result.retirement is not None:
+            result.retirement.releases.append(result.release)
         if self.weights.device_pool is not None:
-            buffers = self.weights.device_pool.allocate(staging.host.tensors, group="optimizer_in")
-            states = dict(buffers.tensors)
-            for name, tensor in states.items():
+            result.buffers = self.weights.device_pool.allocate(staging.host.tensors, group="optimizer_in")
+            result.states = dict(result.buffers.tensors)
+            for name, tensor in result.states.items():
                 tensor.copy_(staging.host.tensors[name], non_blocking=True)
         else:
-            states = {name: tensor.to(self.device, non_blocking=True, copy=True)
-                      for name, tensor in staging.host.tensors.items()}
-        result = DeviceOptimizerState(staging.key, staging.version, staging.step, states, buffers)
+            for name, tensor in staging.host.tensors.items():
+                result.states[name] = tensor.to(self.device, non_blocking=True, copy=True)
         ctx.retain(staging, result)
         return result
 
@@ -752,13 +817,16 @@ class _OptimizerUpdates:
         if loaded.states.keys() != set(recipe.names):
             raise ValueError("Optimizer packet fields differ from the bucket state schema")
         templates = recipe.outgoing
-        buffers = None
+        result = DeviceUpdate(bucket_id, loaded.version, loaded.step, None, {}, retirement=loaded.retirement)
+        if result.retirement is not None:
+            result.retirement.releases.append(result.release)
         if self.weights.device_pool is not None:
-            buffers = self.weights.device_pool.allocate(templates, group="optimizer_out")
-            tensors = buffers.tensors
+            result.buffers = self.weights.device_pool.allocate(templates, group="optimizer_out")
+            tensors = result.buffers.tensors
         else:
             tensors = {name: torch.empty_like(template, device=self.device) for name, template in templates.items()}
         states = {name: tensors[f"state:{name}"] for name in loaded.states}
+        result.direction, result.states = tensors["direction"], states
         # The generic phase runner returns every input state. Custom overrides
         # may return partial state, so preserve their deterministic zero holes.
         complete = recipe.complete if all(
@@ -782,17 +850,18 @@ class _OptimizerUpdates:
                             {name: states[name].narrow(0, region.offset_elements, region.numel).view(region.shape)
                              for name in entry.optimizer_state}))
         self._write_optimizer_candidates(("bucket", bucket_id), requests, targets, loaded,
-                                         (loaded.buffers, buffers), coefficient=coefficient)
-        result = DeviceUpdate(bucket_id, loaded.version, loaded.step, tensors["direction"], states, buffers)
+                                         (loaded.buffers, result.buffers), coefficient=coefficient)
         ctx.retain(loaded, result)
         return result
 
     def copy_bucket_update_to_cpu(self, update: DeviceUpdate, ctx: TaskContext) -> HostUpdate:
         templates = {"direction": update.direction, **{f"state:{name}": tensor for name, tensor in update.states.items()}}
         host = self.pool.allocate(templates, group="optimizer_out" if self.weights.slots_configured else None)
+        if update.retirement is not None:
+            update.retirement.releases.append(host.release)
         for name, tensor in templates.items():
             host.tensors[name].copy_(tensor, non_blocking=True)
-        result = HostUpdate(update.key, update.version, update.step, host)
+        result = HostUpdate(update.key, update.version, update.step, host, retirement=update.retirement)
         ctx.retain(update, result)
         return result
 
@@ -832,4 +901,7 @@ class _OptimizerUpdates:
                     self.weights.prepare_publication(region.key, entry.master, entry.master_version)
             update.host.release()
             update.consumed = True
+            if update.retirement is not None:
+                update.retirement.disarm()
+                self._live_cpu_transfers.pop(id(update.retirement), None)
             return update.version + int(commit)

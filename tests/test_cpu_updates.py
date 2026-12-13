@@ -84,7 +84,8 @@ class CpuUpdateGraphTests(unittest.TestCase):
         self.assertEqual(graph.tasks["step0/device_statistics_host"].dependencies, ("step0/gradient_statistics",))
         self.assertEqual(graph.tasks["step0/merge_gradient_statistics"].dependencies,
                          ("step0/cpu_gradient_statistics", "step0/device_statistics_host"))
-        self.assertIn("step0/accept_gradients", graph.tasks["step0/optimizer/gpu/gradient_to_cpu"].dependencies)
+        self.assertNotIn("step0/accept_gradients", graph.tasks["step0/optimizer/gpu/gradient_to_cpu"].dependencies)
+        self.assertIn("step0/accept_gradients", graph.tasks["step0/optimizer/gpu/adamw_apply"].dependencies)
         self.assertIn("step0/accept_gradients", graph.tasks["step0/optimizer_work/adamw/0/adamw_apply"].dependencies)
 
     def test_rank_without_local_cpu_gradients_still_uses_global_cpu_statistics_domain(self):

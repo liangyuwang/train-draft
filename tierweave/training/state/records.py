@@ -143,11 +143,30 @@ class ParameterEntry:
         self.weight.active_leases = value
 
 @dataclass
+class BucketUpdateRetirement:
+    """One fallback per candidate bucket, shared by its transfer stages."""
+
+    releases: list[Callable[[], None]]
+    cancel_retirement: Callable[[], None] | None = None
+
+    def discard(self) -> None:
+        for release in self.releases:
+            release()
+        self.disarm()
+
+    def disarm(self) -> None:
+        self.releases.clear()
+        if self.cancel_retirement is not None:
+            self.cancel_retirement()
+            self.cancel_retirement = None
+
+@dataclass
 class OptimizerStaging:
     key: str
     version: int
     step: int
     host: HostBatch
+    retirement: BucketUpdateRetirement | None = None
 
     def release(self) -> None:
         self.host.release()
@@ -159,6 +178,7 @@ class DeviceOptimizerState:
     step: int
     states: dict[str, Any]
     buffers: HostBatch | None = None
+    retirement: BucketUpdateRetirement | None = None
 
     def release(self) -> None:
         """CPU cleanup after the optimizer kernel no longer uses these states."""
@@ -174,6 +194,7 @@ class DeviceUpdate:
     direction: Any
     states: dict[str, Any]
     buffers: HostBatch | None = None
+    retirement: BucketUpdateRetirement | None = None
 
     def release(self) -> None:
         """CPU cleanup after D2H copies finish."""
@@ -189,6 +210,7 @@ class HostUpdate:
     step: int
     host: HostBatch
     consumed: bool = False
+    retirement: BucketUpdateRetirement | None = None
 
 @dataclass
 class GradientTransfer:
@@ -199,12 +221,13 @@ class GradientTransfer:
 
 @dataclass
 class GradientReductionTransfer:
-    """A rank-private receive slot held through CPU reduction completion."""
+    """A private download held through host reduction or owner update."""
 
     bucket_id: str
     version: int
     host: HostBatch
     cancel_retirement: Callable[[], None] | None = None
+    keys: tuple[str, ...] = ()
 
     @property
     def tensor(self) -> Any:

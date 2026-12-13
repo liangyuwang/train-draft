@@ -19,8 +19,11 @@ existing owner sharding.
 With ordinary eager AdamW, offloading both `master_weight` and `optim_state`
 places the update on CPU. A device-resident gradient is reduced on device and
 only its optimizer owner downloads it. DDP has one such owner per replica. With
-ZeRO-1 each owner receives only its assigned buckets. The host receive window
-is bounded by `optimizer_window`.
+ZeRO-1 each owner receives only its assigned buckets. A built-in AdamW download
+can start once the owner's reduction finishes and a host slot is available, even
+while clipping or another independent optimizer update is in flight. The host
+receive window is bounded by `optimizer_window`. Authoritative updates wait for
+gradient acceptance and reader retirement.
 
 For optimizers with device computation, selecting `optim_state` sets the GPU
 temporary-storage lifetime. Owner state transfers wait for local

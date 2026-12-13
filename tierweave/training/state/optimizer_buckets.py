@@ -4,9 +4,11 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, replace
+from functools import cache
 
 from ..optimizers.config import OptimizerConfig
-from ..optimizers.registry import builtin_calculation, get_optimizer
+from ..optimizers.registry import builtin_calculation, independent_optimizer_commit
+from ..policy.contracts import cpu_optimizer_inputs
 from .layout import DEFAULT_OPTIMIZER_GROUP_BYTES, BucketLayout, ParameterRegion
 
 
@@ -71,11 +73,9 @@ def plan_cpu_optimizer_work(
     if compiled:
         return ()
     domains: dict[tuple, list[tuple[str, ParameterRegion]]] = {}
-    eligible: dict[str, bool] = {}
+    eligible = cache(independent_optimizer_commit)
     for bucket in buckets:
-        if (rank not in bucket.owner_ranks or bucket.optimizer_unit is not None or
-                not (bucket.gradient_residency == "cpu" or bucket.host_gradient_reduction) or
-                (bucket.master_weight_residency, bucket.optimizer_state_residency) != ("cpu", "cpu")):
+        if rank not in bucket.owner_ranks or bucket.optimizer_unit is not None or not cpu_optimizer_inputs(bucket):
             continue
         kinds = []
         for key in bucket.keys:
@@ -83,10 +83,7 @@ def plan_cpu_optimizer_work(
             if config is None:
                 break
             kind = config.kind
-            if kind not in eligible:
-                rule = builtin_calculation(kind, commit=True)
-                eligible[kind] = rule is not None and get_optimizer(config) is rule.algorithm and rule.matches()
-            if not eligible[kind]:
+            if not eligible(kind):
                 break
             kinds.append(kind)
         else:

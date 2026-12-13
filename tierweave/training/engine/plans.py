@@ -87,7 +87,12 @@ class _PlanOperations:
 
         # A registered phase owns its immutable behavior schema and structure.
         # Runtime control values belong solely to fresh StepBindings.
-        key = (phase, len(batches), loss_fn is not None,
+        conflicts = ()
+        if selected.behavior.update_parameters and self._storage_admission.mixed_device_buckets:
+            disjoint = getattr(self.store, "optimizer_branches_disjoint", None)
+            conflicts = tuple(bucket.id for bucket in self._storage_admission.mixed_device_buckets
+                              if disjoint is None or not disjoint(bucket))
+        key = (phase, len(batches), loss_fn is not None, conflicts,
                tuple((_payload_descriptor(batch.input), _payload_descriptor(batch.target)) for batch in batches))
         cached = self._plan_cache.get(key)
         if cached is None:

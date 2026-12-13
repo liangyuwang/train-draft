@@ -33,6 +33,13 @@ class _GradientReductionPlacement:
         return self.gradient_residency == "device" and self.gradient_reduction_device == "cpu"
 
 
+def cpu_optimizer_inputs(placement: _GradientReductionPlacement) -> bool:
+    """Check where the reduced gradient, master and state enter ordinary optimizer phases."""
+    return (getattr(placement, "effective_gradient_reduction_device", placement.gradient_residency) == "cpu"
+            and getattr(placement, "master_weight_residency", "cpu") == "cpu"
+            and getattr(placement, "optimizer_state_residency", "cpu") == "cpu")
+
+
 def validate_gradient_reduction_device(
     device: str | None, gradient_residency: str, master_residency: str, state_residency: str,
 ) -> None:

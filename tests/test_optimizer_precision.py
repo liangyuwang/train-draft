@@ -1,12 +1,13 @@
 """Registered algorithms drive precision, preview and cache identity."""
 from dataclasses import replace
+from types import SimpleNamespace
 import unittest
 
 from tierweave.training.optimizers.contracts import OptimizerPhaseSpec, OptimizerStateSpec
 from tierweave.training import EngineConfig, TrainingEngine, compile_training_preview
 from tierweave.training.optimizers import Optimizer, OptimizerConfig, register_optimizer
 from tierweave.training.policy.precision import resolve_parameter_precision
-from tierweave.training.state.store import ParameterSpec
+from tierweave.training.state.store import ParameterSpec, ParameterStore
 
 from test_block_precision_preview import cpu_gradient_description
 from test_training_plan_cache import metadata_engine
@@ -57,6 +58,22 @@ class OptimizerPrecisionTests(unittest.TestCase):
         parameter = replace(model.parameters[0], gradient_residency="device")
         with self.assertRaisesRegex(ValueError, "does not support.*cuda"):
             compile_training_preview(replace(model, parameters=(parameter,)))
+
+    def test_store_and_preview_admit_cpu_only_phases_after_device_gradients_reduce_on_cpu(self):
+        model = cpu_gradient_description(kind=_MomentumOnly.kind)
+        parameter = replace(model.parameters[0], gradient_residency="device", gradient_reduction_device="cpu")
+        preview = compile_training_preview(replace(model, parameters=(parameter,))).to_dict()
+        precision = preview["metadata"]["invocations"][0]["calls"][0]["precision"]["parameters"][0]
+        self.assertEqual(precision["optimizer_execution"]["phases"][0]["device"], "cpu")
+
+        # Exercise the store's preallocation check with the same execution-device metadata.
+        store = SimpleNamespace(device=SimpleNamespace(type=model.device_type))
+        spec = ParameterSpec(parameter.placement.key, optimizer=parameter.optimizer,
+                             gradient_residency="device", gradient_reduction_device="cpu")
+        ParameterStore._optimizer_plan(store, spec, parameter.placement.shape)
+        with self.assertRaisesRegex(ValueError, "does not support.*cuda"):
+            ParameterStore._optimizer_plan(store, replace(spec, gradient_reduction_device=None),
+                                           parameter.placement.shape)
 
     def test_custom_algorithm_composes_with_vpp_replica_groups_and_module_communication(self):
         model = vpp_description(cpu_grad=True, communicating=True, retain=True)

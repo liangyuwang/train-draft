@@ -461,10 +461,18 @@ matrix and FP32 result cross it. AdamW has no continuation and completes this pa
 Ordinary eager AdamW updates a CPU master and its two CPU moments together with
 PyTorch's fused CPU AdamW kernel. CPU-gradient buckets use their reduced gradients
 in place. With device accumulation and the default reduction policy, device collectives run first.
-After any owner-copy synchronization and global finite/norm acceptance, each
-optimizer owner downloads its AdamW gradients in their storage dtype into a bounded
-host slot. The CPU task waits for the download and old-weight readers, converts
-the gradients to FP32, applies the accepted coefficient and updates the FP32 master
+Once its final reduction (including owner-copy synchronization) and transfer slot
+are ready, each optimizer owner can download its AdamW gradients in their storage
+dtype. A read-only download can overlap the global finite/norm check. In a mixed
+bucket of independent built-in updates, CPU AdamW can run alongside the sibling's
+device calculation and transfers. Publication waits for both commits. A custom
+callback, custom optimizer controls or overlapping storage keeps the sibling
+ahead of the download. Replacing a master or moment at a drained boundary also
+updates this decision on the next step. On global gradient rejection, a failed
+backend with outstanding owner transfers must drain before their slots can be
+reused. The CPU AdamW task
+waits for the download, optimizer phase, gradient acceptance and old-weight readers.
+It converts the gradients to FP32, applies the accepted coefficient and updates the FP32 master
 and moments. Keys with the same effective optimizer controls share a native call.
 With explicit CPU reduction, each rank transfers its accumulated bucket once.
 The owner consumes the reduced CPU view directly for statistics and AdamW;

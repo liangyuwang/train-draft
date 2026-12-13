@@ -7,9 +7,12 @@ from unittest.mock import Mock, patch
 import weakref
 
 from tierweave.training.adapters.contracts import Invocation
-from tierweave.core import TaskContext
+from tierweave.core import GroupSpec, TaskContext
 from tierweave.runtime import ExecutionResult, Residency
 from tierweave.training import EngineConfig, Microbatch, ParameterSpec, TrainingEngine
+from tierweave.training.optimizers import OptimizerConfig, get_optimizer
+from tierweave.training.planning import plan_bucket_layout
+from tierweave.training.state.layout import ParameterLayoutSpec
 
 
 class TensorMetadata:
@@ -201,6 +204,69 @@ class TrainingTemplateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "parameter keys changed"):
             engine.train_step((Microbatch(TensorMetadata()),), lambda *_: None)
         self.assertEqual(engine.executor.run.call_count, 1)
+
+    def device_reduced_engine(self, *kinds):
+        initial, store, calls = metadata_engine(keys=kinds, residency=Residency.RESIDENT)
+        declarations = []
+        for kind, entry in store.entries.items():
+            config = OptimizerConfig(kind=kind)
+            entry.spec = replace(entry.spec, optimizer=config)
+            state_names = get_optimizer(config).plan(entry.backing.shape, config).state_names
+            entry.optimizer_state = {name: TensorMetadata() for name in state_names}
+            declarations.append(ParameterLayoutSpec(kind, entry.backing.shape, 0, "replicas",
+                                                    dtype="float32", state_names=state_names))
+        store.layout_plan = plan_bucket_layout(declarations, (GroupSpec("replicas", "dense_dp", (0,)),),
+                                              rank_stages={0: 0}, rank_hosts={0: 0})
+        bucket, = store.layout_plan.buckets
+        store.buckets = {bucket.id: bucket}
+        store.prepare_optimizer_artifacts = Mock()
+        store.optimizer_branches_disjoint = Mock(return_value=True)
+        return TrainingEngine(store, calls, initial.executor), bucket
+
+    def test_warm_mixed_owner_bucket_rejects_new_muon_commit_callback(self):
+        from tests.test_component_updates import ancestors
+
+        engine, bucket = self.device_reduced_engine("adamw", "muon")
+        batches = (Microbatch(TensorMetadata()),)
+        loss = lambda *_: None
+        engine.train_step(batches, loss)
+        native = engine.executor.run.call_args.args[0]
+        prefix = f"step/optimizer/{bucket.id}"
+        self.assertIn(prefix + "/apply", native.tasks)
+        self.assertNotIn(prefix + "/apply", ancestors(native, prefix + "/gradient_to_cpu"))
+        self.assertNotIn(prefix + "/apply", ancestors(native, prefix + "/adamw_apply"))
+        muon = get_optimizer(engine.store.entries["muon"].spec.optimizer)
+        with patch.object(muon, "apply_master_", wraps=muon.apply_master_):
+            with self.assertRaisesRegex(ValueError, "rebuild storage and engine"):
+                engine.train_step(batches, loss)
+        self.assertEqual(engine.executor.run.call_count, 1)
+
+    def test_pure_muon_owner_bucket_reuses_template_after_commit_callback_changes(self):
+        engine, _ = self.device_reduced_engine("muon")
+        batches = (Microbatch(TensorMetadata()),)
+        muon = get_optimizer(engine.store.entries["muon"].spec.optimizer)
+        engine.train_step(batches, lambda *_: None)
+        native = engine.executor.run.call_args.args[0].execution_plan()
+        with patch.object(muon, "apply_master_", wraps=muon.apply_master_):
+            engine.train_step(batches, lambda *_: None)
+        self.assertIs(engine.executor.run.call_args.args[0].execution_plan(), native)
+        engine.store.optimizer_branches_disjoint.assert_not_called()
+
+    def test_mixed_bucket_reselects_template_when_storage_aliases_change(self):
+        from tests.test_component_updates import ancestors
+
+        engine, bucket = self.device_reduced_engine("adamw", "muon")
+        batches = (Microbatch(TensorMetadata()),)
+        prefix = f"step/optimizer/{bucket.id}"
+        plans = []
+        for disjoint in (True, False, True):
+            engine.store.optimizer_branches_disjoint.return_value = disjoint
+            engine.train_step(batches, lambda *_: None)
+            graph = engine.executor.run.call_args.args[0]
+            self.assertEqual(prefix + "/apply" in ancestors(graph, prefix + "/gradient_to_cpu"), not disjoint)
+            plans.append(graph.execution_plan())
+        self.assertIsNot(plans[0], plans[1])
+        self.assertIs(plans[0], plans[2])
 
     def test_backend_validation_is_not_skipped_on_cache_hit(self):
         engine, _, _ = metadata_engine()

@@ -167,7 +167,7 @@ class OptimizerCompileStateTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 store.apply_component_update(packet, ctx=ctx)
 
-    def run_graph_step(self, store, version, *, enabled):
+    def run_graph_step(self, store, version, *, enabled, max_grad_norm=None):
         keys = tuple(store.entries)
         gradients = self.gradients(store, version)
         graph = TaskGraph()
@@ -177,7 +177,8 @@ class OptimizerCompileStateTests(unittest.TestCase):
                 store.gradient(key).copy_(gradient)
         graph.add(Task("backward", Lane.CPU, contribute, ("begin",)))
         graph.add(Task("release", Lane.CPU, lambda ctx: None, ("backward",)))
-        result = UpdateGraphBuilder(store, keys, keys, EngineConfig(check_finite=True, optimizer_window=1), None, {}, version,
+        config = EngineConfig(check_finite=True, max_grad_norm=max_grad_norm, optimizer_window=1)
+        result = UpdateGraphBuilder(store, keys, keys, config, None, {}, version,
             update_parameters=enabled, prefix=f"step{version}").build(graph, begin_id="begin",
                 last_backward=dict.fromkeys(keys, "backward"),
                 reader_releases=dict.fromkeys(keys, ("release",)), optimizer_dependencies=("release",))
@@ -213,13 +214,126 @@ class OptimizerCompileStateTests(unittest.TestCase):
                 self.assert_drained(store)
         self.assertTrue(self.compiled_calls)
 
-    def make_mixed_cpu_store(self):
+    def make_mixed_cpu_store(self, *, gradient="cpu"):
         configs = [self.config(kind) for kind in ("adamw", "muon", "adamw", "muon")]
         store = self.make_store(configs, options=None, matrix_batch_bytes=1 << 16, bucket_target_bytes=48,
-                                placements=[(Residency.STREAMED, "cpu", "cpu", "cpu")] * len(configs))
+                                placements=[(Residency.STREAMED, gradient, "cpu", "cpu")] * len(configs))
         self.assertEqual([bucket.keys for bucket in store.buckets.values()],
                          [("weight0", "weight1"), ("weight2", "weight3")])
         return store
+
+    def test_device_reduction_mixed_owner_updates_join_at_publication(self):
+        from tests.test_component_updates import ancestors
+
+        store = self.make_mixed_cpu_store(gradient="device")
+        reference = self.make_mixed_cpu_store(gradient="cpu")
+        self.run_graph_step(reference, 0, enabled=True, max_grad_norm=.5)
+        graph, plan = self.run_graph_step(store, 0, enabled=True, max_grad_norm=.5)
+        for bucket in store.buckets.values():
+            prefix = f"step0/optimizer/{bucket.id}"
+            copy = prefix + "/gradient_to_cpu"
+            adamw, sibling = prefix + "/adamw_apply", prefix + "/apply"
+            self.assertIn(plan.reduction_ids[bucket.id], ancestors(graph, copy))
+            self.assertIn(copy, ancestors(graph, adamw))
+            self.assertNotIn(adamw, ancestors(graph, sibling))
+            self.assertNotIn(sibling, ancestors(graph, adamw))
+            for task in (adamw, sibling):
+                self.assertTrue({plan.acceptance_id, "release"} <= ancestors(graph, task))
+                self.assertIn(task, ancestors(graph, plan.publication_ids[bucket.id]))
+        first, second = store.bucket_order
+        first_copy = ancestors(graph, f"step0/optimizer/{first}/gradient_to_cpu")
+        self.assertTrue({plan.acceptance_id, "release"}.isdisjoint(first_copy))
+        self.assertIn(f"step0/optimizer/{first}/adamw_apply",
+                      ancestors(graph, f"step0/optimizer/{second}/gradient_to_cpu"))
+        self.assert_states_equal(store, reference)
+        for key, entry in store.entries.items():
+            self.torch.testing.assert_close(entry.backing, reference.entries[key].backing)
+
+    def test_rejected_gradients_retire_an_early_owner_download(self):
+        from threading import Event
+        from tierweave.training.optimizers.norms import accepted_coefficient
+
+        store = self.make_store([self.config("adamw")], options=None,
+                                placements=[(Residency.RESIDENT, "device", "cpu", "cpu")])
+        gradients = self.gradients(store, 0)
+        gradients["weight0"].fill_(float("nan"))
+        transfer = store.copy_cpu_adamw_gradients
+        downloaded, leases = Event(), []
+
+        def record_download(*args):
+            packet = transfer(*args)
+            leases.append(packet.host)
+            downloaded.set()
+            return packet
+
+        def accept(*args, **kwargs):
+            self.assertTrue(downloaded.wait(5), "owner gradient did not download before acceptance")
+            return accepted_coefficient(*args, **kwargs)
+
+        with patch.object(self, "gradients", return_value=gradients), \
+             patch.object(store, "copy_cpu_adamw_gradients", record_download), \
+             patch("tierweave.training.compilation.updates.accepted_coefficient", accept):
+            with self.assertRaisesRegex(FloatingPointError, "Nonfinite global gradients"):
+                self.run_graph_step(store, 0, enabled=True)
+        self.assertEqual(len(leases), 1)
+        self.assertTrue(leases[0].released)
+        entry = store.entries["weight0"]
+        self.assertEqual((entry.version, entry.master_version, entry.optimizer_step), (0, 0, 0))
+        self.assert_drained(store)
+
+    def test_mixed_owner_alias_preserves_snapshot_and_serial_commit_order(self):
+        from tests.test_component_updates import ancestors
+
+        store = self.make_mixed_cpu_store(gradient="device")
+        bucket = store.buckets[store.bucket_order[0]]
+        adam, muon = (store.entries[key] for key in bucket.keys)
+        class CustomSettings(OptimizerConfig):
+            pass
+
+        original_spec = muon.spec
+        muon.spec = replace(original_spec, optimizer=CustomSettings(kind="muon"))
+        self.assertFalse(store.optimizer_branches_disjoint(bucket))
+        muon.spec = original_spec
+        with patch.object(store, "_check_optimizer_branch_storage",
+                          wraps=store._check_optimizer_branch_storage) as check:
+            self.assertTrue(store.optimizer_branches_disjoint(bucket))
+            self.assertTrue(store.optimizer_branches_disjoint(bucket))
+            self.assertEqual(check.call_count, 1)
+            original = muon.optimizer_state["momentum"]
+            muon.optimizer_state["momentum"] = adam.master.view_as(original)
+            self.assertFalse(store.optimizer_branches_disjoint(bucket))
+            muon.optimizer_state["momentum"] = original
+            self.assertTrue(store.optimizer_branches_disjoint(bucket))
+            self.assertEqual(check.call_count, 3)
+
+        backing = muon.backing
+        muon.backing = adam.master
+        self.assertFalse(store.optimizer_branches_disjoint(bucket))
+        muon.backing = backing
+        # AdamW downloads its flat reduction region even if the entry view changes.
+        gradient = adam.gradient
+        adam.gradient = gradient.clone()
+        muon.master = gradient
+        self.assertFalse(store.optimizer_branches_disjoint(bucket))
+        adam.gradient = gradient
+
+        # Two different tensor objects with partially overlapping master regions.
+        shared = self.torch.linspace(0, 1, 9)
+        expected = shared.clone()
+        adam.master, muon.master = shared[:6].view_as(adam.master), shared[3:].view_as(muon.master)
+        gradients = self.gradients(store, 0)
+        for entry, master in ((muon, expected[3:]), (adam, expected[:6])):
+            config = entry.spec.optimizer
+            algorithm = get_optimizer(config)
+            direction, _ = algorithm.update_direction(gradients[entry.spec.key], entry.optimizer_state, config, 1)
+            algorithm.apply_master_(master.view_as(entry.master), direction, config)
+
+        graph, _ = self.run_graph_step(store, 0, enabled=True)
+        prefix = f"step0/optimizer/{bucket.id}/"
+        self.assertIn(prefix + "apply", ancestors(graph, prefix + "gradient_to_cpu"))
+        self.assertIn(prefix + "apply", ancestors(graph, prefix + "adamw_apply"))
+        self.torch.testing.assert_close(shared, expected)
+        self.assert_drained(store)
 
     def test_mixed_cpu_updates_batch_across_gradient_buckets_and_publish_both_results(self):
         from tests.test_component_updates import ancestors
@@ -505,6 +619,7 @@ class OptimizerCompileStateTests(unittest.TestCase):
 
     def test_mixed_bucket_groups_cpu_adamw_by_effective_controls(self):
         torch = self.torch
+        from tests.test_component_updates import ancestors
         from tierweave.training.optimizers import AdamWOptimizer, catalog
 
         class CustomAdamW(AdamWOptimizer):
@@ -538,7 +653,12 @@ class OptimizerCompileStateTests(unittest.TestCase):
                             gradients[key], states[key], config, version + 1)
                         algorithm.apply_master_(masters[key], direction, config)
                     with patch.object(torch, "_fused_adamw_", wraps=torch._fused_adamw_) as fused:
-                        self.run_graph_step(store, version, enabled=True)
+                        graph, _ = self.run_graph_step(store, version, enabled=True)
+                    prefix = f"step{version}/optimizer/{bucket.id}/"
+                    sibling = prefix + ("cpu_apply" if placement == "cpu" else "apply")
+                    self.assertIn(sibling, ancestors(graph, prefix + "adamw_apply"))
+                    if placement == "device":
+                        self.assertIn(sibling, ancestors(graph, prefix + "gradient_to_cpu"))
                     self.assertEqual(sorted(len(call.args[0]) for call in fused.call_args_list), [1, 2])
                     for key, entry in store.entries.items():
                         torch.testing.assert_close(entry.master, masters[key])

@@ -18,6 +18,14 @@ from .config import OptimizerConfig
 _EMPTY_STATE = MappingProxyType({})
 
 
+def tensor_byte_interval(value) -> tuple[int, int]:
+    """Bounding byte interval for a nonempty, dense strided tensor."""
+    start = value.data_ptr()
+    span = (value.numel() if value.is_contiguous() else
+            1 + sum((size - 1) * stride for size, stride in zip(value.shape, value.stride())))
+    return start, start + span * value.element_size()
+
+
 def candidate_intervals(gradients, states, destinations, coefficient):
     """Address spans of inputs and candidate outputs on a single device."""
     inputs = (*gradients, *(value for state in states for value in state.values()),
@@ -27,10 +35,7 @@ def candidate_intervals(gradients, states, destinations, coefficient):
     for writing, tensors in ((False, inputs), (True, outputs)):
         for value in tensors:
             if value.numel():
-                start = value.data_ptr()
-                span = (value.numel() if value.is_contiguous() else
-                        1 + sum((size - 1) * stride for size, stride in zip(value.shape, value.stride())))
-                intervals.append((start, start + span * value.element_size(), writing))
+                intervals.append((*tensor_byte_interval(value), writing))
     return tuple(intervals)
 
 

@@ -21,7 +21,8 @@ from ...core.fused import SchedulingPolicy
 from ..state.ownership import ParameterPlacement
 from ..state.layout import DEFAULT_OPTIMIZER_GROUP_BYTES, BucketLayout, BucketLayoutPlan, ParameterRegion
 from ..state.optimizer_buckets import cpu_adamw_split
-from ..policy.contracts import AdapterPrecisionProfile, DEFAULT_GRAD_STORAGE_DTYPE, GRADIENT_ADD_DTYPE, GLOBAL_NORM_DTYPE, MASTER_WEIGHT_DTYPE, OPTIMIZER_ELEMENTWISE_DTYPE, OPTIMIZER_STATE_DTYPE, ParameterPrecision, ResolvedBlockPrecision, _GradientReductionPlacement
+from ..optimizers.runtime import plain_optimizer_settings
+from ..policy.contracts import AdapterPrecisionProfile, DEFAULT_GRAD_STORAGE_DTYPE, GRADIENT_ADD_DTYPE, GLOBAL_NORM_DTYPE, MASTER_WEIGHT_DTYPE, OPTIMIZER_ELEMENTWISE_DTYPE, OPTIMIZER_STATE_DTYPE, ParameterPrecision, ResolvedBlockPrecision, _GradientReductionPlacement, cpu_optimizer_inputs
 from ...core.tensors import TensorSpec
 from ...runtime.distributed import Communicator, ProcessGroups
 from ...runtime.weights import DEFAULT_MAX_PINNED_BYTES, Residency
@@ -325,6 +326,10 @@ class _StoreMetadata:
     bucket_order: tuple[str, ...]
     layout_plan: BucketLayoutPlan | None = None
 
+    def optimizer_branches_disjoint(self, bucket: BucketLayout) -> bool:
+        """The planned allocator assigns separate regions to distinct keys."""
+        return all(plain_optimizer_settings(self.entries[key].spec.optimizer) for key in bucket.keys)
+
     def acquire_weights(self, keys: Sequence[str], version: int) -> Any:
         """Expose the same direct-reader capability as the runtime parameter store."""
         raise RuntimeError("Training previews must never acquire weights")
@@ -466,9 +471,7 @@ def _describe_store(description: TrainingDescription, rank: int, budget: int) ->
         state = {}
         if rank == owner and placement.key not in managed:
             math_plan = get_optimizer(parameter.optimizer).plan(placement.shape, parameter.optimizer)
-            math_plan.validate_execution(description.device_type, cpu_offload=(
-                parameter.effective_gradient_reduction_device == "cpu" and parameter.master_weight_residency == "cpu"
-                and parameter.optimizer_state_residency == "cpu"))
+            math_plan.validate_execution(description.device_type, cpu_offload=cpu_optimizer_inputs(spec))
             state = {item.name: _TensorMetadata(item.shape, item.dtype) for item in math_plan.states}
         entries[placement.key] = _ParameterMetadata(
             spec, backing, gradient, MappingProxyType(state), fp32 if rank == owner else None,
@@ -645,8 +648,7 @@ def compile_training_preview(
     cpu_optimizer_keys = set()
     for store in stores.values():
         for bucket in store.buckets.values():
-            if (bucket.effective_gradient_reduction_device == "cpu" and bucket.optimizer_unit is None
-                    and bucket.master_weight_residency == bucket.optimizer_state_residency == "cpu"):
+            if bucket.optimizer_unit is None and cpu_optimizer_inputs(bucket):
                 cpu_optimizer_keys.update(bucket.keys)
                 continue
             adamw, _ = cpu_adamw_split(bucket, lambda key: store.entries[key].spec.optimizer)

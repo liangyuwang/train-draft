@@ -348,6 +348,19 @@ class EngineNumericsTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             engine.train_step([batch], self.loss)
 
+    def test_rank_local_numeric_rejection_does_not_close_the_backend(self):
+        from tierweave.training.optimizers.norms import accepted_coefficient
+
+        engine, _ = self.make_engine(self.torch.nn.Linear(2, 2, bias=False))
+        batch = self.Microbatch(self.torch.ones(1, 2), self.torch.zeros(1, 2))
+        backend = engine.executor.backend
+        with patch.object(backend, "close", wraps=backend.close) as close:
+            with self.assertRaises(FloatingPointError) as error:
+                engine.train_step([batch], lambda *_: accepted_coefficient(1.0))
+            self.assertIs(type(error.exception), FloatingPointError)
+            close.assert_not_called()
+        self.expected_backend_failures[backend] = FloatingPointError
+
     def test_stale_compiled_step_is_rejected(self):
         torch = self.torch
         engine, _ = self.make_engine(torch.nn.Linear(2, 2, bias=False))

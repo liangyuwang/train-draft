@@ -1,5 +1,36 @@
 # Validation boundaries
 
+## Overlap of device-reduced owner updates (2026-12-12)
+
+The [completed-step benchmark](../scripts/benchmark_training_optimizer.py) compared
+`53741cb` and framework source digest `ff54c5e09ac4` on an arm64 Mac using
+PyTorch 2.5.1, one Torch thread and two executor CPU workers. One rank trained
+64 FP32 matrices of shape 64×64 (0.262M elements) in eight mixed AdamW/Muon
+buckets with two microbatches, device-designated gradient reduction, CPU master
+and state, resident compute weights, a norm limit of 1.0 and a 16 MiB matrix
+batch budget. Four alternating pairs each ran eight warmup and 31 timed steps
+per version. Each sample ends after weight publication.
+
+| Version | Completed steps | p50 (ms) | p95 (ms) | Range of per-run medians (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| `53741cb` | 124 | 15.29 | 15.83 | 15.19–15.36 |
+| Independent owner updates | 124 | 15.34 | 16.40 | 15.13–15.75 |
+
+Final loss and state digests matched exactly. Both graphs had 153 logical tasks
+and 1.125 MiB of host staging capacity. A separate diagnostic step on each run
+confirmed eight fused CPU AdamW calls and eight batched Muon orthogonalizations.
+The CPU results show no end-to-end speedup. NVIDIA transfer/compute overlap and
+GPU step latency still require device measurements.
+
+A four-rank Gloo comparison exercised 28 blocks with 14 combinations of
+weight, gradient, master, state and reduction placement. DDP and ZeRO-1 each
+completed two clipped training steps. Per-rank checks compared weights, owner
+gradients and optimizer state with a reference and verified checkpoint restore
+and slot retirement. Graph regressions also cover final owner synchronization,
+window reuse, publication joins, custom callbacks, storage aliasing and
+rejection of nonfinite gradients with a download in flight. Full test discovery
+ran 2,409 tests with 47 skips and zero failures.
+
 ## Training communication and buffer planning (2026-12-12)
 
 The [TP optimizer benchmark](../scripts/benchmark_tp_optimizer.py) compared

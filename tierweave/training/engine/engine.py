@@ -21,10 +21,11 @@ from ...runtime.distributed import Communicator
 from ...runtime.executor import Executor
 from ...runtime.backends.device import device_operations_for
 from ..state.store import ParameterStore
-from ..compilation.updates import describe_local_buckets
+from ..compilation.updates import RejectedGradientStatistics, describe_local_buckets
 from ..compilation.joint import normalize_block_plans
 from ..compilation.contracts import Microbatch, StepResult
 from ..policy.config import EngineConfig
+from ..policy.contracts import cpu_optimizer_inputs
 from ..policy.step_behavior import StepBehavior
 from ..pipeline.config import PipelineConfig
 from ..compilation.validation import matches_block_plans, validate_bucket_layout
@@ -254,10 +255,7 @@ class TrainingEngine(_PhaseOperations, _PlanOperations, _CommunicationOperations
             managed = self.optimizer_plan is not None and key in self.optimizer_plan.tasks_by_key
             if spec.owner_rank == store.rank and not managed:
                 plan = get_optimizer(spec.optimizer).plan(tuple(store.entries[key].backing.shape), spec.optimizer)
-                plan.validate_execution(store.device.type, cpu_offload=(
-                    getattr(spec, "effective_gradient_reduction_device", spec.gradient_residency) == "cpu"
-                    and getattr(spec, "master_weight_residency", "cpu") == "cpu"
-                    and getattr(spec, "optimizer_state_residency", "cpu") == "cpu"))
+                plan.validate_execution(store.device.type, cpu_offload=cpu_optimizer_inputs(spec))
         if self.optimizer_plan is not None:
             if self.optimizer_plan.groups and communicator is None:
                 raise ValueError("Distributed optimizer tasks require a communicator")
@@ -447,9 +445,11 @@ class TrainingEngine(_PhaseOperations, _PlanOperations, _CommunicationOperations
                 execution = self.executor.run(plan.graph, outputs=(plan.result_id,))
             except BaseException as error:
                 try:
-                    self.store.abort_cpu_optimizer_work(bindings, self.executor.backend)
+                    self.store.abort_cpu_optimizer_work(bindings, self.executor.backend,
+                        globally_rejected=isinstance(error, RejectedGradientStatistics))
                 except BaseException as cleanup_error:
-                    raise error from cleanup_error
+                    if cleanup_error is not error:
+                        raise error from cleanup_error
                 raise
             self.version += 1
             return StepResult(self.version, execution.outputs[plan.result_id], execution)

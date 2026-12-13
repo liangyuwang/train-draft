@@ -13,19 +13,38 @@ from typing import Any, Mapping, Sequence
 from ...core.cache import VersionedDict
 from ..adapters.layouts import validate_invocation_layouts
 from ..optimizers import get_optimizer
-from ..optimizers.registry import builtin_calculation
+from ..optimizers.registry import builtin_calculation, independent_optimizer_commit
+from ..state.layout import BucketLayout
+from ..state.optimizer_buckets import cpu_adamw_split
 from ..state.records import ParameterSpec
 
 
 class StorageSignatures:
     """Reuse immutable storage descriptions without rebuilding optimizer plans."""
 
-    def __init__(self) -> None:
+    def __init__(self, entries: Mapping[str, Any], buckets: Sequence[BucketLayout], rank: int,
+                 *, compiled_optimizer: bool) -> None:
         self._records: dict[str, tuple[Any, ...]] = {}
         self._keys: tuple[str, ...] = ()
         self._signature: tuple[Any, ...] = ()
         self._entries: Any = None
         self._entries_revision: int | None = None
+        # Only split owner buckets can change dependency order when a sibling's
+        # commit callback or its underlying storage changes.
+        mixed = []
+        if not compiled_optimizer:
+            for bucket in buckets:
+                if (len(bucket.keys) < 2 or rank not in bucket.owner_ranks
+                        or bucket.effective_gradient_reduction_device != "device"):
+                    continue
+                adamw, sibling = cpu_adamw_split(bucket, lambda key: entries[key].spec.optimizer)
+                if adamw is None or sibling is None:
+                    continue
+                if all(builtin_calculation(entries[key].spec.optimizer.kind, commit=True) is not None
+                       for key in sibling.keys):
+                    mixed.append(bucket)
+        self.mixed_device_buckets = tuple(mixed)
+        self._mixed_device_keys = frozenset(key for bucket in mixed for key in bucket.keys)
 
     def read(self, entries: Mapping[str, Any], *, optimizer_plan: Any = None,
              compiled_optimizer: bool = False) -> tuple[Any, ...]:
@@ -36,25 +55,25 @@ class StorageSignatures:
             self._keys = tuple(sorted(entries))
             self._records = {key: value for key, value in self._records.items() if key in entries}
         self._entries, self._entries_revision = entries, revision
-        algorithm_guards: dict[tuple[int, bool], tuple[Any, ...]] = {}
+        algorithm_guards: dict[tuple[str, bool], tuple[Any, ...]] = {}
         for key in self._keys:
             entry = entries[key]
             shape = tuple(entry.backing.shape)
             previous = self._records.get(key)
             algorithm = previous[4] if previous is not None and entry.spec is previous[0] else get_optimizer(entry.spec.optimizer)
             spec = entry.spec
-            cpu_route = (not compiled_optimizer and (spec.optimizer.kind == "adamw" or spec.gradient_residency == "cpu"
-                                                     or getattr(spec, "host_gradient_reduction", False))
+            cpu_route = (not compiled_optimizer
+                         and (spec.optimizer.kind == "adamw" or spec.gradient_residency == "cpu"
+                              or getattr(spec, "host_gradient_reduction", False) or key in self._mixed_device_keys)
                          and getattr(spec, "master_weight_residency", "cpu") == "cpu"
                          and getattr(spec, "optimizer_state_residency", "cpu") == "cpu"
                          and (optimizer_plan is None or key not in optimizer_plan.tasks_by_key))
-            guard_key = (id(algorithm), cpu_route)
+            guard_key = (spec.optimizer.kind, cpu_route)
             guard = algorithm_guards.get(guard_key)
             if guard is None:
                 # This choice changes the host/device transfer slots as well as
                 # the graph. Check once per algorithm before reusing storage.
-                rule = builtin_calculation(algorithm.kind, commit=True) if cpu_route else None
-                native = rule is not None and algorithm is rule.algorithm and rule.matches()
+                native = cpu_route and independent_optimizer_commit(spec.optimizer.kind)
                 guard = (native, algorithm.recipe, algorithm.plan_generation,
                          algorithm.supports_independent_matrix_batches, algorithm.runtime_fields,
                          *(getattr(method, "__func__", method) for method in (

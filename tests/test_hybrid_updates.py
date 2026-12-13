@@ -52,7 +52,7 @@ class RecordingCommunicator:
 
 
 def fixture(rank, *, gradient="device", reduction=None, master="cpu", state="cpu", clipping=1.0,
-            finite=True, custom_orders=None, canonical=0):
+            finite=True, custom_orders=None, canonical=0, optimizer="muon"):
     subgroups = (GroupSpec("optimizer/a", "optimizer_shard", (0, 1)),
                  GroupSpec("optimizer/b", "optimizer_shard", (2, 3)))
     ownership = tuple(OptimizerOwnership(group, group.ranks[0]) for group in subgroups)
@@ -66,7 +66,7 @@ def fixture(rank, *, gradient="device", reduction=None, master="cpu", state="cpu
         rank=rank, device=SimpleNamespace(type="cpu"),
         entries={"weight": SimpleNamespace(
             spec=SimpleNamespace(owner_rank=bucket.owner_for(rank), dtype="bfloat16",
-                                 residency=Residency.RESIDENT, optimizer=OptimizerConfig()),
+                                 residency=Residency.RESIDENT, optimizer=OptimizerConfig(kind=optimizer)),
             backing=SimpleNamespace(shape=(1, 2)), gradient=object())},
         buckets={bucket.id: bucket},
         layout_plan=SimpleNamespace(bucket_ids=(bucket.id,), buckets=(bucket,)),
@@ -86,6 +86,25 @@ def fixture(rank, *, gradient="device", reduction=None, master="cpu", state="cpu
 
 
 class HybridUpdateGraphTests(unittest.TestCase):
+    def test_only_owners_download_adamw_gradients_after_cohort_sync(self):
+        from tests.test_component_updates import ancestors
+
+        manifests = {}
+        for rank in range(4):
+            graph, _, comm, bucket, plan = fixture(rank, optimizer="adamw")
+            manifests[rank] = plan.manifest
+            copy = "step0/optimizer/packed/gradient_to_cpu"
+            if rank in bucket.owner_ranks:
+                ready = plan.reduction_ids[bucket.id]
+                self.assertEqual(ready, "step0/owner_sync/packed")
+                deps = ancestors(graph, copy)
+                self.assertIn(ready, deps)
+                self.assertTrue({"release", plan.acceptance_id}.isdisjoint(deps))
+            else:
+                self.assertNotIn(copy, graph.tasks)
+            graph.validate()
+        validate_manifests(tuple(comm.specs.values()), manifests)
+
     def test_host_reduction_of_device_accumulators_uses_private_subgroup_and_owner_buffers(self):
         manifests = {}
         for rank in range(4):
