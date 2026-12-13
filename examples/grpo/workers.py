@@ -4,53 +4,54 @@ from __future__ import annotations
 from dataclasses import dataclass
 from functools import partial
 
-from tierweave.core import GroupSpec
-from tierweave.inference import weight_target
+from examples.inference.parallel import replica_adapter, replica_target
 from tierweave.orchestration import weight_handoff
-from tierweave.training import weight_source
 
-from .rollout import Rollout, rollout_adapter, sample_rollout
+from .rollout import Rollout, sample_rollout
 
 
 @dataclass
 class Replica:
     leader: int
+    trainer_leader: int
     control: object
     adapter: object
     link: object
 
     def command(self, value=None):
-        """Only the trainer and this TP replica participate."""
+        """All trainer ranks and this rollout replica participate."""
         import torch.distributed as dist
 
         packet = [value]
-        dist.broadcast_object_list(packet, src=0, group=self.control)
+        dist.broadcast_object_list(packet, src=self.trainer_leader, group=self.control)
         return packet[0]
 
 
-def bind_replicas(config, device, tp_size, engine):
+def bind_replicas(config, device, placement, source):
+    import torch
     import torch.distributed as dist
 
-    # Gloo point-to-point traffic here is independent of weight and TP collectives.
-    messages = dist.group.WORLD if device.type == "cpu" else dist.new_group(backend="gloo")
-    rank, world = dist.get_rank(), dist.get_world_size()
-    local = []
-    for leader in range(1, world, tp_size):
-        ranks = tuple(range(leader, leader + tp_size))
-        bridge = [0, *ranks]
-        data = dist.new_group(bridge)
+    rank, local = dist.get_rank(), []
+    backend = "nccl" if device.type == "cuda" else "gloo"
+    for ranks in placement.replicas:
+        handle = dist.new_group(list(ranks), backend=backend) if len(ranks) > 1 else None
+        adapter = partial(replica_adapter, config, placement.inference, ranks=ranks, process_group=handle,
+                          dtype=getattr(torch, placement.inference_dtype))
+        if placement.colocated:
+            if rank in ranks:
+                local.append(Replica(ranks[0], placement.trainers[0], None, adapter, None))
+            continue
+        bridge = sorted((*placement.trainers, *ranks))
+        data = dist.new_group(bridge, backend=backend)
         control = data if device.type == "cpu" else dist.new_group(bridge, backend="gloo")
-        tp = GroupSpec(f"rollout-{leader}", "tp", ranks) if tp_size > 1 else None
-        handle = dist.new_group(list(ranks)) if tp else None
         if rank in bridge:
-            adapter = partial(rollout_adapter, config, group=tp, process_group=handle)
             def endpoint():
-                if rank == 0:
-                    return weight_source(engine)
-                return weight_target(adapter(), device=device, target_participant=rank)
+                if source is not None:
+                    return source
+                return replica_target(adapter(), config, device=device, target_participant=rank)
             link = weight_handoff.bind(group=data, control_group=control, endpoint=endpoint)
-            local.append(Replica(leader, control, adapter, link))
-    return local, messages
+            local.append(Replica(ranks[0], placement.trainers[0], control, adapter, link))
+    return local
 
 
 def serve_replica(replica, messages, args):
@@ -70,13 +71,14 @@ def serve_replica(replica, messages, args):
         seed, count = command
         batch = sample_rollout(replica.adapter(), published, seed=seed, num_prompts=count,
                                group_size=args.group_size, prompt_length=args.prompt_length,
-                               response_length=args.response_length)
+                               response_length=args.response_length, runtime=args.rollout_runtime,
+                               tp_size=args.rollout_parallel.tp)
         if batch is not None:
             # The trainer chooses a ready leader before receiving its payload.
             header = torch.tensor([len(batch.prompts), batch.version, batch.rollout_tp_size], dtype=torch.long)
-            dist.send(header, dst=0, group=messages, tag=1)
+            dist.send(header, dst=replica.trainer_leader, group=messages, tag=1)
             for tensor in (batch.prompts, batch.responses, batch.old_log_probs, batch.rewards):
-                dist.send(tensor.contiguous(), dst=0, group=messages, tag=2)
+                dist.send(tensor.contiguous(), dst=replica.trainer_leader, group=messages, tag=2)
             del batch
 
 
@@ -105,16 +107,26 @@ class RolloutPool:
         self.replicas[replica].command((seed, num_prompts))
 
     def receive(self, replica=None):
-        import torch
         import torch.distributed as dist
 
         if not self.pending or (replica is not None and replica not in self.pending):
             raise RuntimeError("No matching rollout in flight")
+        packet = [self._receive_payload(replica) if self.trainer.primary else None]
+        if self.trainer.control is not None:
+            dist.broadcast_object_list(packet, src=self.replicas[0].trainer_leader, group=self.trainer.control)
+        index, rollout = packet[0]
+        del self.pending[index]
+        return index, rollout
+
+    def _receive_payload(self, replica):
+        import torch
+        import torch.distributed as dist
+
         source = None if replica is None else self.replicas[replica].leader
         header = torch.empty(3, dtype=torch.long)
         leader = dist.recv(header, src=source, group=self.messages, tag=1)
         replica = self.by_leader[leader]
-        count = self.pending.pop(replica)
+        count = self.pending[replica]
         received_count, version, tp_size = header.tolist()
         if received_count != count or version != self.versions[replica]:
             raise RuntimeError("Trajectory did not match its dispatched prompt count and weight version")

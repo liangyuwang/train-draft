@@ -13,7 +13,8 @@ class NanoGPTConfigurationTests(unittest.TestCase):
         self.assertEqual(config.to_gpt_config().intermediate_size, 32)
         for changes in ({"vocab_size": 0}, {"block_size": True}, {"n_layer": 0},
                         {"n_head": 3}, {"n_embd": 0}, {"dropout": float("nan")},
-                        {"dropout": 1.0}, {"bias": 1}, {"tie_weights": 1}, {"norm_eps": 0}):
+                        {"dropout": 1.0}, {"bias": 1}, {"tie_weights": 1}, {"norm_eps": 0},
+                        {"num_experts": -1}, {"num_experts": True}, {"num_experts": 2, "top_k": 3}, {"top_k": 2}):
             with self.subTest(changes=changes), self.assertRaises((ValueError, TypeError)):
                 replace(config, **changes)
 

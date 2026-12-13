@@ -5,11 +5,13 @@ this example; configuration files contain data, never executable Python.
 """
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 import json
 import math
 from pathlib import Path
 
+from examples.parallel import ParallelConfig, load_role_config
+from tierweave.training.policy.offload import OffloadPolicy
 from tierweave.training.planning import DEFAULT_BUCKET_TARGET_BYTES, DEFAULT_OPTIMIZER_GROUP_BYTES
 
 
@@ -49,7 +51,26 @@ class TrainConfig:
     optimizer_matrix_batch_bytes: int = 0
     gradient_reduction_device: str = "device"
 
+    parallel: ParallelConfig | None = None
+    offload: tuple[str, ...] | None = None
+    block_offload: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    optimizer_shard_size: int | None = None
+
     def __post_init__(self):
+        if isinstance(self.parallel, dict):
+            object.__setattr__(self, "parallel", ParallelConfig.from_dict(self.parallel))
+        if self.parallel is not None and not isinstance(self.parallel, ParallelConfig):
+            raise ValueError("parallel must describe the training rank layout")
+        if self.optimizer_shard_size is not None and (type(self.optimizer_shard_size) is not int or self.optimizer_shard_size < 1):
+            raise ValueError("optimizer_shard_size must be a positive integer")
+        if not isinstance(self.block_offload, dict):
+            raise ValueError("block_offload must map execution block names to component lists")
+        selections = ([] if self.offload is None else [self.offload]) + list(self.block_offload.values())
+        for selection in selections:
+            OffloadPolicy.from_components(selection)
+        if self.offload is not None:
+            object.__setattr__(self, "offload", tuple(self.offload))
+        object.__setattr__(self, "block_offload", {k: tuple(v) for k, v in self.block_offload.items()})
         for name in ("compile_blocks", "compile_optimizer"):
             if type(getattr(self, name)) is not bool:
                 raise TypeError(f"{name} must be a bool")
@@ -83,12 +104,24 @@ class TrainConfig:
         if self.lr_schedule == "cosine" and self.decay_steps <= self.warmup_steps:
             raise ValueError("decay_steps must exceed warmup_steps")
 
+    def placement(self, parameter_key, *, block=None):
+        if block is None:
+            block = ".".join(parameter_key.split(".")[:2]) if parameter_key.startswith("blocks.") else parameter_key.split(".")[0]
+        selection = self.block_offload.get(block, self.offload)
+        if selection is None:
+            policy = OffloadPolicy(weight=self.residency == "streamed")
+        else:
+            policy = OffloadPolicy.from_components(selection)
+        return dict(residency="streamed" if policy.weight else "resident",
+                    gradient_residency="cpu" if policy.grad else "device",
+                    master_weight_residency="cpu" if policy.master_weight else "device",
+                    optimizer_state_residency="cpu" if policy.optim_state else "device",
+                    gradient_reduction_device="cpu" if policy.grad else self.gradient_reduction_device)
+
     @classmethod
     def from_json(cls, path: str | Path, **overrides) -> TrainConfig:
         """Read training fields and validate after applying CLI overrides."""
-        values = json.loads(Path(path).read_text(encoding="utf-8"))
-        if not isinstance(values, dict):
-            raise ValueError("Training configuration must be a JSON object")
+        values = load_role_config(path, "training")
         return cls(**{**values, **overrides})
 
 
@@ -110,11 +143,19 @@ def resume_contract(model, training: TrainConfig, dataset, world_size: int, devi
     settings = asdict(training)
     if training.gradient_reduction_device == "device":
         settings.pop("gradient_reduction_device")
+    for name in ("parallel", "offload", "block_offload", "optimizer_shard_size"):
+        if settings[name] is None or settings[name] == {}:
+            settings.pop(name)
     for name in ("steps", "eval_interval", "eval_batches", "save_interval", "max_pinned_mib",
                  "checkpoint_mode", "checkpoint_staging_mib", "optimizer_matrix_batch_bytes",
                  "bucket_target_bytes", "optimizer_group_bytes"):
         settings.pop(name)
-    return json.loads(json.dumps({"model": asdict(model), "training": settings,
+    geometry = asdict(model)
+    if model.num_experts == 0:
+        # Keep the existing dense-model resume signature for saved training runs.
+        geometry.pop("num_experts")
+        geometry.pop("top_k")
+    return json.loads(json.dumps({"model": geometry, "training": settings,
         "dataset": dataset.signature, "world_size": world_size, "device_type": device.split(":")[0]}))
 
 

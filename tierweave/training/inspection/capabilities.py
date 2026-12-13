@@ -198,7 +198,7 @@ _CAPABILITIES = CapabilityCatalog((
                    conditions=("Explicit process groups, equal nonempty chunks and dropout=0.",
                                "Joint TP × CP shards heads on TP rows and exchanges their K/V on CP columns."),
                    limitations=("The native path materializes global K/V for its local heads; cached decode is unsupported.",),
-                   evidence=_tests("tests/test_parallel_attention.py")),
+                   evidence=_tests("tests/test_parallel_attention.py") + _tests("tests/test_nanogpt_joint_tp_cp.py")),
     CapabilitySpec("parallel.sp", "implemented", "Native attention TP defaults to equal contiguous sequence shards.",
                    conditions=("Explicit groups, dropout=0 and globally normalized local token losses.",),
                    limitations=("Parameter replica gradients require explicit SUM placement; no generic SP rewrite.",
@@ -208,7 +208,7 @@ _CAPABILITIES = CapabilityCatalog((
                    conditions=("Head count divisible by TP size; explicit native groups; dropout=0.",),
                    limitations=("Attention requires complete local heads. Matrix optimization requires an explicit complete-unit task plan.",
                                 "Joint TP × CP checks dynamic inputs across the participant grid. Fixed input_spec is available for TP-only attention."),
-                   evidence=_tests("tests/test_tensor_parallel_attention.py")),
+                   evidence=_tests("tests/test_tensor_parallel_attention.py") + _tests("tests/test_nanogpt_joint_tp_cp.py")),
     CapabilitySpec("tuning.automatic", "unsupported", "Automatic calibration, experiment selection and tuning loops are not implemented."),
 ), name="tierweave.training").freeze()
 

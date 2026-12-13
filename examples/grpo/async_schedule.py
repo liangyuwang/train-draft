@@ -20,8 +20,9 @@ def run_async(pool, trainer, args):
         replica, batch = pool.receive()
         lag = trainer.version - batch.version
         if lag > args.max_staleness:
-            print(json.dumps(dict(event="async_discard", replica=replica, behavior_version=batch.version,
-                                  trainer_version=trainer.version, policy_lag=lag)), flush=True)
+            if trainer.primary:
+                print(json.dumps(dict(event="async_discard", replica=replica, behavior_version=batch.version,
+                                      trainer_version=trainer.version, policy_lag=lag)), flush=True)
             dispatch(replica)
             continue
 

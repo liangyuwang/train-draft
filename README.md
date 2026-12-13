@@ -44,7 +44,9 @@ python -m examples.training.train --device cpu --steps 2 --out-dir runs/nanogpt-
 The [examples](examples/README.md) use one [RMSNorm nanoGPT model](examples/model/nanogpt/README.md)
 for [training and checkpoint resume](examples/training/README.md),
 [cached inference and serving](examples/inference/README.md) and
-[online GRPO with separate rollout workers](examples/grpo/README.md).
+[online GRPO with disjoint or colocated workers](examples/grpo/README.md).
+The [parallel configuration guide](examples/README.md#parallel-configurations)
+shows the same DP and TP layout used through all three entry points.
 See the [validation guide](docs/validation.md) for measured coverage.
 
 ## Development

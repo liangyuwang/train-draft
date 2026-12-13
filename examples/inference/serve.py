@@ -225,43 +225,23 @@ def main(argv=None):
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--model-id", default="nanogpt")
     parser.add_argument("--max-new-tokens", type=int, default=64)
-    parser.add_argument("--threads", type=int, default=1)
-    parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
-    parser.add_argument("--dtype", choices=("float32", "float16", "bfloat16"), default="float32")
-    parser.add_argument("--num-pages", type=int, default=64)
-    parser.add_argument("--page-size", type=int, default=16)
-    parser.add_argument("--max-batch-size", type=int, default=4)
-    parser.add_argument("--prefill-chunk-size", type=int, default=32)
-    args = parser.parse_args(argv)
-    if args.threads < 1:
-        parser.error("--threads must be positive")
-    import torch
-    from examples.model.nanogpt import NanoGPTConfig, build_model
-    from examples.model.nanogpt.checkpoint import read_checkpoint
-    from .generate import load_tokenizer, make_engine
+    from .launch import open_service
+    from .generate import load_tokenizer
 
-    torch.set_num_threads(args.threads)
-    model_config = NanoGPTConfig.from_json(args.model_config) if args.model_config is not None else None
-    config, weight_values = read_checkpoint(args.checkpoint, model_config=model_config)
-    with torch.device("meta"):
-        model = build_model(config).eval()
-    tokenizer = load_tokenizer()
-    with make_engine(model, device=args.device, dtype=args.dtype, num_pages=args.num_pages,
-                     page_size=args.page_size, max_batch_size=args.max_batch_size,
-                     output_vocab_size=tokenizer.n_vocab, weight_values=weight_values) as engine:
-        del weight_values
-        with InferenceServing(engine, prefill_chunk_size=args.prefill_chunk_size) as service:
-            server = make_server(service, tokenizer, host=args.host, port=args.port,
-                                 model_id=args.model_id, max_new_tokens=args.max_new_tokens)
-            print(json.dumps({"event": "listening", "base_url": f"http://{args.host}:{server.server_port}/v1",
-                              "model": args.model_id, "context_length": engine.limits.max_seq_len,
-                              "tools": False}), flush=True)
-            try:
-                server.serve_forever()
-            except KeyboardInterrupt:
-                pass
-            finally:
-                server.server_close()
+    with open_service(parser, argv, load_tokenizer) as (args, service, tokenizer):
+        if service is None:
+            return
+        server = make_server(service, tokenizer, host=args.host, port=args.port,
+                             model_id=args.model_id, max_new_tokens=args.max_new_tokens)
+        print(json.dumps({"event": "listening", "base_url": f"http://{args.host}:{server.server_port}/v1",
+                          "model": args.model_id, "context_length": service.limits.max_seq_len,
+                          "replicas": args.parallel.dp, "tools": False}), flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.server_close()
 
 
 if __name__ == "__main__":

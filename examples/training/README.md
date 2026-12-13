@@ -15,6 +15,8 @@ implementation owners.
 | [__init__.py](__init__.py) | Package description |
 | [config.py](config.py) | Validated training settings, JSON loading, LR schedule and resume compatibility |
 | [train.py](train.py) | CLI overrides, distributed setup, training/evaluation loop and checkpoint cadence |
+| [distribution.py](distribution.py) | Data, tensor, sequence, context and expert layouts, gradient ownership and optimizer groups |
+| [pipeline.py](pipeline.py) | Stage-local training and evaluation for PP and virtual chunks |
 | [session.py](session.py) | TierWeave block adapter, optimizer policy, parameter ownership and evaluation |
 | [data.py](data.py) | Read-only token files and repeatable synthetic token batches |
 | [prepare.py](prepare.py) | Convert local UTF-8 text into character tokens and vocabulary metadata |
@@ -32,10 +34,7 @@ not install libraries or download datasets.
 
 `--model-config` selects a flat model JSON file, read through
 `NanoGPTConfig.from_json()` in the shared [model.py](../model/nanogpt/model.py).
-`--config` selects a separate flat training settings file. Both default to their
-respective `smoke.json`; choosing one does not automatically select the other.
-Individual CLI flags override file values. The former combined `model`/`training`
-recipe format is not accepted.
+`--config` selects training settings, either directly or in the `training` section of a shared role configuration. Both configuration paths default to their respective `smoke.json`. Individual CLI flags override file values.
 
 AdamW is the default optimizer, with warmup followed by cosine LR decay. The
 first warmup update has a positive LR. Weight decay applies to matrix parameters;
@@ -233,19 +232,57 @@ PYTHON=/path/to/python NPROC_PER_NODE=4 bash examples/training/launch.sh \
   --data-dir data/local-text --out-dir runs/nanogpt-text-gpu
 ```
 
-These workers use dense data parallelism, with TierWeave's planned optimizer
-owners, gradient reduction and parameter publication. This recipe does not enable
-TP, PP or EP. Each worker samples independent batches; `--microbatches` controls
-gradient accumulation before one optimizer update. Tokens per global update are:
+Without a parallel configuration the launcher uses every worker for dense data
+parallelism. With explicit degrees, launch `dp * tp * cp * pp` workers. The
+global optimizer batch contains `dp * batch_size * microbatches * block_size`
+tokens. Members of each model-parallel replica process the same sampled sequence.
 
-```text
-world_size * batch_size * microbatches * block_size
+| Layout | Input, parameters and restrictions |
+| --- | --- |
+| DP | Each data replica samples independent batches. The default assigns a whole bucket's optimizer state to one owner across its replica group. `--optimizer-shard-size 1` replicates this state on each rank. Larger subgroup sizes must divide the parameter replica group when they partition it. |
+| TP | `--tp 2` shards QKV rows, attention output columns and dense FFN matrices. Each lane receives the same tokens. One lane contributes gradients of already-replicated parameters. The head count must divide evenly across TP ranks. Native TP uses SDPA with zero dropout. |
+| TP with SP | Add `--sequence-parallel`. Every lane receives an equal contiguous token interval with its global position offset. Attention gathers sequence shards before QKV and reduce-scatters projection outputs. The ordinary dense FFN operates on local tokens with replicated weights. |
+| CP | `--cp 2` partitions each sequence into contiguous intervals. Native SDPA exchanges K/V and computes the causal result for each local query interval. Use zero dropout and a block size divisible by CP. |
+| Joint TP × CP | `--tp 4 --cp 2` runs a single attention layer on eight ranks. Each group of four owns half the sequence and splits its heads four ways. Ranks with the same heads exchange K/V across the two halves. Each TP shard sums gradients across its CP and DP replicas. Adding `--sequence-parallel` splits each local context across TP lanes as well and requires a block size divisible by TP × CP. |
+| EP | Select a MoE model, e.g. `--num-experts 4 --top-k 2 --dp 2 --ep 2`. EP groups partition existing independent token lanes. Each expert rank owns complete experts, and only copies of an identical expert reduce their gradients. The expert count and worker count must divide evenly by EP. TP together with EP requires SP. |
+| PP / interleaved PP | `--pp 2 --no-tie-weights` partitions complete blocks across stages. DP may replicate whole pipelines. Each logical stage needs a block. `--virtual-chunks 2` places multiple stages on each physical rank and requires a microbatch count divisible by PP. Each pipeline stage uses the same TP, CP and EP component/replica rules as a single-stage run. Data replicas process independent batches. |
+
+These launches use the small model and synthetic tokens.
+
+```sh
+NPROC_PER_NODE=4 bash examples/training/launch.sh --dp 2 --tp 2 --steps 2 --out-dir runs/train-dp2-tp2
+
+NPROC_PER_NODE=8 bash examples/training/launch.sh --tp 4 --cp 2 --steps 2 --out-dir runs/train-tp4-cp2
+
+NPROC_PER_NODE=4 bash examples/training/launch.sh --dp 2 --tp 2 --sequence-parallel \
+  --ep 4 --num-experts 4 --top-k 2 --steps 2 --out-dir runs/train-tp2-ep4
 ```
 
-Loss and gradients are normalized over that global token count. Choose
-`--residency resident|streamed` and `--activation-policy retain|recompute` for weight
-and activation placement. GPU/BF16 execution requires compatible hardware and
-runtime support; the launch command itself is not a performance claim.
+Model-parallel workers initialize from a common seeded full CPU model and retain
+only their local parameter slices in the training store. This requires host
+memory for a full initialization model on each worker.
+
+`training.offload` selects a complete list of components for CPU placement.
+`master_weight` and `optim_state` place authoritative owner state on CPU.
+`weight` streams compute weights and requires `master_weight`. `grad` accumulates
+FP32 gradients on CPU and performs CPU reduction. With device accumulation,
+`gradient_reduction_device: "cpu"` instead stages each completed gradient bucket
+for CPU reduction, requiring CPU master and optimizer state. An empty list keeps
+all four components on the compute device. `block_offload` overrides a complete
+selection for `embedding`, `blocks.N` or `head`. Tied parameters require matching
+placement on all their uses. The activation setting independently selects
+`retain` or `recompute`.
+
+```json
+{
+  "training": {
+    "parallel": {"dp": 2, "tp": 2},
+    "offload": ["master_weight", "optim_state"],
+    "block_offload": {"blocks.0": ["weight", "master_weight", "optim_state"]},
+    "activation_policy": "recompute"
+  }
+}
+```
 
 For multiple hosts, run the launcher on every host with identical arguments and
 `NNODES`, a distinct `NODE_RANK`, and common `MASTER_ADDR`/`MASTER_PORT` (default

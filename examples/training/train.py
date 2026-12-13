@@ -1,4 +1,4 @@
-"""Train the RMSNorm nanoGPT recipe with TierWeave, on one worker or dense DP.
+"""Train the RMSNorm nanoGPT recipe with TierWeave, with declared model and data parallelism.
 
 examples.model.nanogpt defines the model. config.py validates training settings,
 session.py builds the engine, and data.py samples tokens.
@@ -10,12 +10,15 @@ from __future__ import annotations
 import argparse
 from dataclasses import asdict, fields
 import json
+import math
 import os
 from pathlib import Path
 from time import perf_counter
 
 from examples.model.nanogpt import NanoGPTConfig
+from examples.parallel import ParallelConfig, load_role_config
 from .config import TrainConfig, learning_rate, resume_contract
+from .distribution import resolve_parallel, training_topology
 
 
 def parse_args(argv=None):
@@ -30,14 +33,22 @@ def parse_args(argv=None):
     parser.add_argument("--out-dir", type=Path, default=Path("runs/nanogpt"))
     parser.add_argument("--resume", type=Path, help="Checkpoint step directory, or an output directory containing latest.json")
     defaults = TrainConfig()
+    structured = {"parallel", "offload", "block_offload", "optimizer_shard_size"}
+    for name in ("dp", "tp", "pp", "cp", "ep", "virtual_chunks"):
+        parser.add_argument(f"--{name.replace('_', '-')}", type=int)
+    parser.add_argument("--sequence-parallel", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--offload", nargs="*", choices=("master_weight", "weight", "grad", "optim_state"))
+    parser.add_argument("--optimizer-shard-size", type=int)
     for field in fields(TrainConfig):
+        if field.name in structured:
+            continue
         value = getattr(defaults, field.name)
         argument = "--" + field.name.replace("_", "-")
         if type(value) is bool:
             parser.add_argument(argument, action=argparse.BooleanOptionalAction, default=None)
         else:
             parser.add_argument(argument, type=type(value), default=None)
-    for name in ("vocab_size", "block_size", "n_layer", "n_head", "n_embd"):
+    for name in ("vocab_size", "block_size", "n_layer", "n_head", "n_embd", "num_experts", "top_k"):
         parser.add_argument("--" + name.replace("_", "-"), type=int, default=None)
     parser.add_argument("--dropout", type=float, default=None)
     parser.add_argument("--bias", action=argparse.BooleanOptionalAction, default=None)
@@ -45,11 +56,15 @@ def parse_args(argv=None):
     args = parser.parse_args(argv)
     try:
         training = {field.name: getattr(args, field.name) for field in fields(TrainConfig)
-                    if getattr(args, field.name) is not None}
+                    if field.name not in {"parallel", "block_offload"} and getattr(args, field.name) is not None}
+        options = {f.name: getattr(args, f.name) for f in fields(ParallelConfig) if getattr(args, f.name) is not None}
+        file_settings = load_role_config(args.config, "training")
+        if options:
+            training["parallel"] = {**file_settings.get("parallel", {}), **options}
         model = {name: getattr(args, name) for name in
-                 ("vocab_size", "block_size", "n_layer", "n_head", "n_embd", "dropout", "bias", "tie_weights")
+                 ("vocab_size", "block_size", "n_layer", "n_head", "n_embd", "num_experts", "top_k", "dropout", "bias", "tie_weights")
                  if getattr(args, name) is not None}
-        settings = TrainConfig.from_json(args.config, **training)
+        settings = TrainConfig(**{**file_settings, **training})
         model = asdict(NanoGPTConfig.from_json(args.model_config, **model))
     except (ValueError, TypeError, OSError) as error:
         parser.error(str(error))
@@ -74,16 +89,18 @@ def agree_run(args, config, contract, *, world_size, control_group):
 def run(args, model_options, config):
     import torch
     import torch.distributed as dist
-    from tierweave.core import GroupRegistry, GroupSpec, ParallelTopology
     from tierweave.runtime import Communicator, ProcessGroups, prepare_nccl_environment
     from tierweave.training import Microbatch
     from tierweave.training.checkpointing import CheckpointManager, RNGState
     from .data import SyntheticTokens, TokenDataset
-    from .session import causal_loss_sum, evaluate, make_session, progress_state, propagate_error
+    from .session import evaluate, make_session, progress_state, propagate_error
 
     world_size, rank = int(os.environ.get("WORLD_SIZE", "1")), int(os.environ.get("RANK", "0"))
     if world_size < 1 or not 0 <= rank < world_size:
         raise ValueError("Invalid WORLD_SIZE/RANK")
+    parallel = resolve_parallel(config, world_size)
+    topology = training_topology(parallel)
+    data_rank = rank // (parallel.tp * parallel.cp * parallel.pp)
     device = "cpu"
     if args.device == "cuda":
         local_rank = int(os.environ.get("LOCAL_RANK", "0"))
@@ -131,16 +148,15 @@ def run(args, model_options, config):
         if any(errors):
             raise ValueError("Dataset/model setup failed: " + "; ".join(error for error in errors if error))
         if world_size > 1:
-            topology = ParallelTopology(GroupRegistry(world_size, (GroupSpec("dp", "replica", tuple(range(world_size))),)))
             groups = ProcessGroups.create(topology, backend="nccl" if args.device == "cuda" else "gloo")
         communicator = None if groups is None else Communicator(groups)
         contract = resume_contract(model_config, config, dataset, world_size, device)
         agree_run(args, config, contract, world_size=world_size, control_group=control)
-        train_rng = torch.Generator().manual_seed(config.seed + 1000 + rank)
-        eval_rng = torch.Generator().manual_seed(config.seed + 2000 + rank)
+        train_rng = torch.Generator().manual_seed(config.seed + 1000 + data_rank)
+        eval_rng = torch.Generator().manual_seed(config.seed + 2000 + data_rank)
         manager = CheckpointManager(args.out_dir, rank=rank, world_size=world_size, control_group=control,
             max_staging_bytes=(config.checkpoint_staging_mib << 20) if config.checkpoint_staging_mib else None)
-        tokens_per_step = world_size * config.microbatches * config.batch_size * model_config.block_size
+        tokens_per_step = parallel.dp * config.microbatches * config.batch_size * model_config.block_size
         progress = {"step": 0, "consumed_tokens": 0}
         providers = {
             "rng": RNGState({"train": train_rng, "eval": eval_rng},
@@ -148,7 +164,7 @@ def run(args, model_options, config):
             "progress": progress_state(progress, tokens_per_step=tokens_per_step),
         }
         with make_session(model_config, config, device=device, rank=rank, world_size=world_size,
-                          communicator=communicator, checkpoint_manager=manager, resume=args.resume,
+                          communicator=communicator, control_group=control, checkpoint_manager=manager, resume=args.resume,
                           compatibility=contract, state_providers=providers) as session:
             start = session.engine.version
             if start >= config.steps:
@@ -167,9 +183,10 @@ def run(args, model_options, config):
                     output_error = error
             propagate_error(output_error, world_size=world_size, control_group=control, operation="Output configuration")
             if rank == 0:
-                print(json.dumps({"event": "setup", "model": "nanogpt-rms", "parameters": sum(
-                    entry.backing.numel() for entry in session.store.entries.values()),
-                    "world_size": world_size, "tokens_per_step": tokens_per_step,
+                print(json.dumps({"event": "setup", "model": "nanogpt-rms",
+                    "parameters": sum(math.prod(item.shape) for item in session.store.layout_plan.parameters),
+                    "local_parameters": sum(entry.backing.numel() for entry in session.store.entries.values()),
+                    "world_size": world_size, "parallel": asdict(parallel), "tokens_per_step": tokens_per_step,
                     "optimizer": config.optimizer, "muon_unit": config.muon_unit, "start_step": start,
                     "compile_blocks": config.compile_blocks, "compile_backend": config.compile_backend,
                     "compile_optimizer": config.compile_optimizer,
@@ -181,15 +198,16 @@ def run(args, model_options, config):
                     "checkpoint_mode": config.checkpoint_mode}), flush=True)
             for step in range(start, config.steps):
                 rate = learning_rate(config, step)
-                batches = [Microbatch(*dataset.batch("train", config.batch_size, train_rng))
+                batches = [Microbatch(*session.local_batch(*dataset.batch("train", config.batch_size, train_rng)))
                            for _ in range(config.microbatches)]
-                result = session.engine.train_step(batches, causal_loss_sum,
+                result = session.engine.train_step(batches, session.loss_fn,
                     loss_scale=1 / tokens_per_step, control_group=control,
                     controls={"optimizer.lr": rate})
                 progress.update(step=result.version, consumed_tokens=result.version * tokens_per_step)
                 loss = torch.tensor(result.local_loss, dtype=torch.float64)
                 if world_size > 1:
                     dist.all_reduce(loss, group=control)
+                loss /= session.loss_replication
                 if rank == 0:
                     print(json.dumps({"event": "train", "step": result.version, "loss": float(loss),
                         "lr": rate, "seconds": result.execution.elapsed_seconds}), flush=True)

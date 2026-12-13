@@ -1,5 +1,60 @@
 # Validation boundaries
 
+## Joint tensor- and context-parallel attention (2026-12-13)
+
+Eight CPU/Gloo training ranks used TP=4 and CP=2 in each attention layer.
+Both comparisons used FP32, two microbatches per update, and two AdamW
+updates. The reference ran ordinary PyTorch autograd on a single CPU
+over the same complete sequences. The table gives the largest elementwise
+absolute difference over all parameters and both updates.
+
+| Workflow | Optimizer input gradient | Updated weight | Loss |
+| --- | ---: | ---: | ---: |
+| Standalone language-model training | 4.47e-8 | 4.48e-7 | 2.38e-7 |
+| GRPO actor with a separate dense rollout rank | 5.96e-8 | 5.28e-7 | 2.24e-8 |
+
+The standalone test reconstructs each logical tensor from the optimizer
+owners and checks identical parameter copies, including the tied embedding.
+It enables CPU placement for compute weights, gradients, master weights and
+optimizer state. GRPO compares both actors on the same online responses
+through two weight publications. Their six-position causal input splits
+the four response actions 1:3 across the context ranks. An eight-rank
+training checkpoint also loaded into a single dense inference rank.
+Prefill and cached decode logits agreed with the independently updated
+dense model to 1.49e-8. Separate TP=2, CP=2 runs exercised sequence
+parallelism with activation recomputation, and a two-stage pipeline.
+These runs used PyTorch 2.5.1. Full unittest discovery ran 2,484 tests
+with 51 skips and zero failures. CUDA/NCCL parity requires GPU hardware.
+[Standalone comparison](../tests/test_nanogpt_joint_tp_cp.py) ·
+[GRPO comparison](../tests/test_nanogpt_grpo_tp_cp.py) ·
+[Sequence-parallel comparison](../tests/test_nanogpt_training_parallel.py)
+
+To reproduce the standalone comparison and print per-step errors, run
+`TIERWEAVE_REPORT_NUMERICS=1 python -m unittest tests.test_nanogpt_joint_tp_cp -v`.
+With eight visible CUDA devices and NCCL, this also compares the eight-GPU
+layout against the dense reference on GPU 0.
+
+## Parallel LLM examples (2026-12-13)
+
+The same [DP2/TP2 configuration](../examples/configs/dp2-tp2.json) ran through
+standalone training on four CPU/Gloo ranks, semi-async GRPO on eight ranks and
+standalone generation on four ranks. GRPO published four optimizer updates.
+The generation CLI loaded its canonical export and completed both requests.
+
+Training comparisons checked parameter updates and global loss against a
+single model, including DP2 × PP2 × TP2, PP2 × CP2, interleaved PP and
+expert-parallel MoE. A PP2 × TP2 run offloaded compute weights, gradients,
+master weights and optimizer state, saved a checkpoint and resumed to the
+next update. Inference comparisons covered prefill and decode with TP, PP
+and EP, and requests to two serving replicas. Colocated and disjoint GRPO
+comparisons checked exported parameters against a single-rank trainer.
+These runs used one host and PyTorch 2.5.1. Full unittest discovery ran
+2,480 tests with 50 skips and zero failures. CUDA/NCCL was unavailable.
+[Training](../tests/test_nanogpt_training_parallel.py) ·
+[Pipelines](../tests/test_nanogpt_pipeline_training.py) ·
+[Inference](../tests/test_example_inference_parallel.py) ·
+[GRPO](../tests/test_nanogpt_grpo_placement.py)
+
 ## GRPO scheduling modes (2026-12-13)
 
 All three [schedules](../examples/grpo/README.md#scheduling) ran for 20 batches

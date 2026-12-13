@@ -1,0 +1,29 @@
+{
+  "training": {
+    "parallel": {
+      "dp": 2,
+      "tp": 2,
+      "pp": 1,
+      "cp": 1,
+      "ep": 1,
+      "sequence_parallel": false,
+      "virtual_chunks": 1
+    },
+    "offload": ["master_weight", "optim_state"]
+  },
+  "inference": {
+    "parallel": {
+      "dp": 2,
+      "tp": 2,
+      "pp": 1,
+      "cp": 1,
+      "ep": 1,
+      "sequence_parallel": false,
+      "virtual_chunks": 1
+    }
+  },
+  "grpo": {
+    "placement": {"trainer_ranks": [0, 1, 2, 3], "rollout_ranks": [4, 5, 6, 7]},
+    "mode": "semi-async"
+  }
+}

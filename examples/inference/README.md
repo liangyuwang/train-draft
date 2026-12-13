@@ -12,7 +12,8 @@ and [inference source map](../../tierweave/inference/README.md).
 | File | Responsibility |
 | --- | --- |
 | [__init__.py](__init__.py) | Package description |
-| [generate.py](generate.py) | Explicit model adapter, optional tokenizers and cached generation with retained-session continuation |
+| [generate.py](generate.py) | Tokenizers and cached generation with retained-session continuation |
+| [launch.py](launch.py), [parallel.py](parallel.py) | Role configuration, rank-local models, checkpoint loading, workers and replica routing |
 | [nanoGPT checkpoint reader](../model/nanogpt/checkpoint.py) | Read the known RMSNorm checkpoint into configuration and canonical CPU FP32 parameters |
 | [serve.py](serve.py) | Loopback text-only Chat Completions/SSE bridge over the existing inference service |
 | [nanoGPT model](../model/nanogpt/model.py) | Shared model dimensions, component composition, tied embeddings and initialization |
@@ -24,40 +25,20 @@ lookup may download tokenizer data.
 
 ## Cached text generation
 
-`examples.model.nanogpt.checkpoint.read_checkpoint(path)` reads exactly `model` and `model_args` using
-`torch.load(weights_only=True, map_location="cpu")`. It validates parameter names,
-FP32 shapes and tied token/output weights, handles one `_orig_mod.` prefix without
-hiding collisions, and returns `(NanoGPTConfig, weight_values)`. The mapping
-contains each unique model parameter once; the checked tied output head uses
-the canonical token-embedding entry. The reader does not build or mutate a model.
-The supported recipe uses
-learned positions, RMSNorm with epsilon `1e-5`, exact GELU and tied embeddings.
-Untagged weights cannot identify normalization mathematics: the caller must know
-that the checkpoint follows this RMSNorm recipe. A general LayerNorm importer,
-arbitrary training-checkpoint conversion and DCP-to-inference export are not
-provided.
+The shared reader accepts two weight formats.
 
-Both generation and serving accept optional `--model-config /path/to/model.json`.
-They read the same flat model JSON format as training through
-`NanoGPTConfig.from_json()`. Without this option, configuration comes entirely
-from the checkpoint. With it, every resolved model field must match the
-checkpoint-derived configuration, including normalization and tied-weight
-settings; mismatches fail instead of overriding checkpoint metadata. Programmatic
-callers can supply `read_checkpoint(path, model_config=config)`.
-Training settings and inference runtime options are separate from this model
-configuration. An explicit configuration does not add a weights-only checkpoint
-import mode.
+* The original RMSNorm recipe uses an envelope with `model` and `model_args`.
+  The reader checks tensor shapes, FP32 dtypes and the tied output embedding.
+  An optional `--model-config` must match the checkpoint geometry.
+* A canonical mapping from unique parameter names to CPU FP32 tensors requires
+  its model JSON via `--model-config`. This also accepts MoE weights and
+  untied output heads. GRPO's `--save-weights` writes this mapping.
 
-The CLI builds an evaluation template on `meta` and passes the mapping through
-`make_engine(..., weight_values=weight_values)` to the framework's
-[compute-weight loader](../../tierweave/inference/weights.py). The engine owns the
-new runtime `WeightStore`; inference uses the loaded values without replacing the
-template's parameters. After loading, the CLI releases its source mapping instead
-of retaining a second checkpoint payload. The model package interprets the checkpoint format.
-Inference validates and installs canonical parameters. Training checkpoint resume
-and runtime storage remain independent. See the
-[loading contract](../../docs/inference_design.md#loading-compute-weights) for file,
-buffer, precision and ownership rules.
+Each rank reads the checkpoint into CPU memory. The loader constructs a meta
+template, selects the regions its local stage or shard needs, copies them into
+a resident `WeightStore`, and releases the checkpoint mapping. The engine
+executes on the selected CPU or CUDA device. See the
+[weight-loading contract](../../docs/inference_design.md#loading-compute-weights).
 
 Supply a checkpoint matching the format above and a tokenizer matching its
 training vocabulary. For GPT-2 tokenization, install the optional tokenizer in
@@ -83,7 +64,7 @@ text and elapsed time.
 
 The tokenizer's vocabulary must fit the stored embedding/output rows. Text
 generation limits accepted tokens and output logits to the tokenizer's vocabulary
-without resizing tied weights. The context limit comes from `model_args.block_size`
+by loading the corresponding prefix of the embedding and output tables. The context limit comes from `model_args.block_size`
 and includes previous turns; keep prompts, appended text and generation budgets
 within that limit. History is not automatically truncated. A matching character
 checkpoint can use `--tokenizer character --meta /path/to/meta.json` without
@@ -93,6 +74,48 @@ Tests use synthetic checkpoint tensors and independent equations to verify CPU
 FP32 cached logits across chunk/page boundaries. The example adapter uses
 eager/SDPA cache execution. CUDA needs a supported backend and hardware; MPS is
 not supported.
+
+## Parallel generation and serving
+
+Both commands accept `--config`. The inference settings can be a standalone
+object or the `inference` section of a shared file with `training` and `grpo`
+sections. Omitted parallel axes have degree one. The following configuration
+runs two replicas with two tensor-parallel ranks each.
+
+```json
+{"inference": {"parallel": {"dp": 2, "tp": 2}, "device": "cpu", "dtype": "float32",
+               "num_pages": 64, "page_size": 16, "max_batch_size": 4, "prefill_chunk_size": 8}}
+```
+
+```sh
+torchrun --standalone --nproc-per-node=4 -m examples.inference.generate \
+  --config /path/to/settings.json --checkpoint /path/to/model.pt \
+  --prompt 'Once upon a time' --prompt 'The next morning' --append ' Then' --max-new-tokens 4
+```
+
+Each repeated `--prompt` opens an independent session. The router assigns
+sessions across replicas and keeps every `--append` with its original KV cache.
+A single prompt occupies one replica. Rank zero prints one result per prompt
+and turn. The HTTP command uses the same router behind a single listening
+endpoint on rank zero. Other replica leaders accept authenticated internal
+connections over the launcher's private network.
+
+| Axis | Placement and admission |
+| --- | --- |
+| `dp` | Independent serving replicas with private weights and KV |
+| `tp` | Split attention heads and dense MLP intermediate width. The head count must divide evenly across ranks |
+| `ep` | Split complete GELU experts of a model with `num_experts > 0`. Expert count must divide evenly across ranks. TP attention and EP experts can share one group when the two degrees are equal |
+| `pp` | Dense models with at least one complete block per stage. The first and last stages load the same immutable embedding rows for a tied head. Stage-local TP and EP require a different execution contract |
+
+Launch exactly `dp * max(tp, ep, pp)` ranks. All ranks need access to the model,
+checkpoint and tokenizer. Workers report startup failures and check their effective
+settings through Gloo before creating the model groups. Cached inference requires
+`cp=1`, `sequence_parallel=false` and `virtual_chunks=1`. CPU computation uses
+Gloo. CUDA model groups use NCCL with one device per local rank.
+Runtime config fields are `device`, `dtype`, `threads`, `num_pages`,
+`page_size`, `max_batch_size` and `prefill_chunk_size`. Explicit CLI values take
+precedence. Page settings bound KV capacity on the execution device. Both
+weights and KV remain resident during serving.
 
 ## Loopback harness bridge
 

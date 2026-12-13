@@ -1,10 +1,8 @@
-"""Read RMSNorm nanoGPT checkpoint geometry and canonical computation weights.
+"""Read a canonical weight export or an RMSNorm nanoGPT model/model_args checkpoint.
 
-The input contains only ``model`` and ``model_args``. It uses learned positions,
-RMSNorm with epsilon 1e-5, exact GELU, optional linear biases and tied embeddings.
-This is not a general loader for LayerNorm-based nanoGPT checkpoints: untagged
-weights cannot identify normalization mathematics, so callers must know the
-checkpoint's recipe. No downloaded model code or unrestricted pickle is executed.
+A canonical export requires explicit model geometry. The external nanoGPT recipe
+uses learned positions, RMSNorm with epsilon 1e-5, GELU and tied embeddings. The
+caller identifies the recipe because untagged weights cannot identify the norm.
 """
 from __future__ import annotations
 
@@ -13,17 +11,17 @@ from dataclasses import fields
 from os import PathLike
 from typing import Any
 
-from .model import NanoGPTConfig
+from .model import NanoGPTConfig, build_model
 
 
 def read_checkpoint(path: str | PathLike[str], *,
                     model_config: NanoGPTConfig | None = None) -> tuple[NanoGPTConfig, dict[str, Any]]:
-    """Return validated geometry and unique CPU FP32 parameters for a WeightStore.
+    """Return validated geometry and unique floating CPU parameters for a WeightStore.
 
     A single torch.compile ``_orig_mod.`` prefix is removed from source names;
     collisions are rejected before conversion. The tied output head is represented
-    only by ``embedding.token.weight``. No model is constructed or mutated here;
-    template construction, WeightStore loading and tokenization belong to callers.
+    only by ``embedding.token.weight``. Canonical exports are checked against
+    a metadata-only model. The caller owns WeightStore loading and tokenization.
     An explicit model configuration must match every checkpoint configuration
     field; it never overrides the checkpoint's computation or tensor geometry.
     """
@@ -32,6 +30,21 @@ def read_checkpoint(path: str | PathLike[str], *,
     import torch
 
     checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+    # An exported WeightStore contains only canonical parameters. Its architecture
+    # (including tying, attention heads and MoE routing) must come from the caller.
+    if isinstance(checkpoint, Mapping) and model_config is not None and {"model", "model_args"}.isdisjoint(checkpoint):
+        with torch.device("meta"):
+            template = build_model(model_config)
+        parameters = dict(template.named_parameters())
+        if parameters.keys() != checkpoint.keys():
+            raise ValueError("Canonical checkpoint keys differ from the supplied model configuration")
+        for name, parameter in parameters.items():
+            value = checkpoint[name]
+            if (not isinstance(value, torch.Tensor) or value.layout != torch.strided
+                    or value.device.type != "cpu" or value.dtype not in (torch.float32, torch.float16, torch.bfloat16)
+                    or value.shape != parameter.shape):
+                raise ValueError(f"Invalid canonical weight {name!r}, expected a floating CPU tensor of shape {parameter.shape}")
+        return model_config, dict(checkpoint)
     if not isinstance(checkpoint, Mapping) or set(checkpoint) != {"model", "model_args"}:
         raise ValueError("Checkpoint must contain exactly model and model_args")
     arguments, original = checkpoint["model_args"], checkpoint["model"]

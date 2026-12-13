@@ -18,6 +18,11 @@ with RMSNorm in place of LayerNorm. It is built from
 The model is learned token plus absolute-position embeddings, followed by
 `n_layer` pre-norm residual blocks and a final RMSNorm/vocabulary projection.
 Each block contains causal multi-head attention and a `4 * n_embd` GELU MLP.
+Set `num_experts` and `top_k` to replace the MLP with routed GELU experts.
+The unsharded model and distributed EP use the same global expert names and
+selected-top-k softmax. The [GPT-2-sized MoE configuration](configs/gpt2-moe.json)
+keeps the 12-layer, 12-head, 768-wide decoder and routes each token to two of
+four experts in every layer.
 Embedding, attention and residual dropout use the configured dropout probability;
 projection biases are optional. The token table and vocabulary projection share
 one parameter by default, including one accumulated gradient and optimizer state.
@@ -33,6 +38,9 @@ start at zero and RMSNorm scales at one. The supplied recipes disable projection
 `model` and `model_args` format for this RMSNorm recipe. It maps the external
 parameter names to TierWeave names and validates the shared embedding and
 output table. Ordinary upstream LayerNorm checkpoints use different
-normalization mathematics. See the [inference guide](../../inference/README.md)
+normalization mathematics. For a canonical tensor dictionary such as GRPO's
+`--save-weights` export, pass its model JSON with `--model-config`.
+The reader validates every unique parameter against that architecture, including
+untied output heads and expert weights. See the [inference guide](../../inference/README.md)
 for supported inputs and the [training guide](../../training/README.md) for
 resuming a TierWeave training checkpoint.

@@ -12,6 +12,39 @@ cached inference and online GRPO. Each workflow has its own launch command.
 
 Run these commands from the repository root with Python 3.10+ and PyTorch 2.5+.
 
+### Parallel configurations
+
+[dp2-tp2.json](configs/dp2-tp2.json) defines two data replicas, each using
+two tensor-parallel ranks, for both training and inference. Each standalone
+entry point reads its own section. GRPO uses both and assigns four ranks to
+each role. Run the same JSON with the world size of the requested workflow.
+
+| Workflow | Configurable parallelism and placement |
+| --- | --- |
+| Training | DP replicas, TP attention and FFN, CP and joint TP × CP attention, optional sequence-parallel TP, ordinary and virtual PP, MoE EP, optimizer sharding within parameter replica groups, global and per-block CPU offload |
+| Inference | Independent serving replicas, TP, forward PP, MoE EP, same-group TP attention and EP experts, per-replica paged KV capacity |
+| GRPO | A training layout, a rollout layout, rank assignment and policy-version handoff. Disjoint roles can run sync, semi-async or async. Colocated roles alternate sampling and updates synchronously. |
+
+Training uses `dp * pp * tp * cp` ranks. A stage partitions its existing
+token lanes into EP groups. Standalone training and the GRPO trainer share
+the same native attention implementation for joint TP and CP.
+For inference, each replica uses one PP path or one TP/EP group. TP and EP
+can share the same ranks. Cached CP, cached SP and stage-local TP/EP inside
+inference PP require additional engine support. See the role guides above
+for model, device and shape requirements.
+
+```sh
+torchrun --standalone --nproc-per-node=4 -m examples.training.train \
+  --config examples/configs/dp2-tp2.json --steps 2 --out-dir runs/train-dp2-tp2
+
+torchrun --standalone --nproc-per-node=8 -m examples.grpo.train \
+  --config examples/configs/dp2-tp2.json --rounds 2
+
+torchrun --standalone --nproc-per-node=4 -m examples.inference.generate \
+  --config examples/configs/dp2-tp2.json --checkpoint /path/to/model.pt \
+  --tokenizer character --meta /path/to/meta.json --prompt a --prompt b
+```
+
 ### Training
 
 Run two CPU training steps on synthetic tokens.

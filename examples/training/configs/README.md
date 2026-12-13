@@ -1,9 +1,7 @@
 # nanoGPT training settings
 
-These versioned JSON templates contain only flat `TrainConfig` fields, such as
-optimizer settings, batch sizes, learning-rate schedule and checkpoint cadence.
-[config.py](../config.py) validates them; [train.py](../train.py) applies individual
-CLI overrides. Model dimensions belong in the shared
+The versioned templates set the optimizer, batch size, learning-rate schedule and checkpoint cadence. Training settings also accept a `parallel` object, an `offload` component list, and per-block `block_offload` overrides.
+Configuration validation lives in [config.py](../config.py) and CLI overrides are applied in [train.py](../train.py). Model dimensions belong in the shared
 [model configurations](../../model/nanogpt/configs/README.md).
 
 | Configuration | Purpose |
@@ -12,8 +10,7 @@ CLI overrides. Model dimensions belong in the shared
 | [gpt2.json](gpt2.json) | Longer training schedule for GPT-2-sized geometry and prepared tokens |
 
 Select training settings with `--config` and model settings independently with
-`--model-config`. Both default to `smoke.json` in their own directory. No file-name
-matching or combined model/training envelope is used.
+`--model-config`. Both default to `smoke.json` in their own directory. A shared run configuration places training settings under the `training` key alongside the other role settings.
 
 Keep these reusable templates in Git. Generated resolved configurations, logs and
 checkpoints belong under ignored `runs/` directories; prepared tokens belong in

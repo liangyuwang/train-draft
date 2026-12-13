@@ -33,10 +33,16 @@ class NanoGPTConfig:
     bias: bool = False
     tie_weights: bool = True
     norm_eps: float = 1e-5
+    num_experts: int = 0
+    top_k: int = 1
 
     def __post_init__(self) -> None:
         if type(self.tie_weights) is not bool:
             raise TypeError("tie_weights must be a bool")
+        if type(self.num_experts) is not int or self.num_experts < 0:
+            raise ValueError("num_experts must be a nonnegative integer")
+        if type(self.top_k) is not int or not 1 <= self.top_k <= max(1, self.num_experts):
+            raise ValueError("top_k must select existing experts (use 1 for a dense model)")
         self.to_gpt_config()
 
     @property
@@ -62,8 +68,54 @@ class NanoGPTConfig:
         )
 
 
+def decoder_pipeline_layout(topology, num_layers, virtual_chunks=1):
+    """Distribute whole blocks in order, with embeddings first and the head last."""
+    from tierweave.core import PipelineLayout
+
+    count = topology.pp_degree * virtual_chunks
+    if num_layers < count:
+        raise ValueError("Every logical pipeline stage requires at least one transformer block")
+    chunks = []
+    for stage in range(count):
+        names = [f"blocks.{i}" for i in range(stage * num_layers // count, (stage + 1) * num_layers // count)]
+        if stage == 0:
+            names.insert(0, "embedding")
+        if stage == count - 1:
+            names.append("head")
+        chunks.append(tuple(names))
+    rows = tuple(tuple(chunks[topology.stage_of(rank)::topology.pp_degree]) for rank in range(topology.world_size))
+    return PipelineLayout(topology, virtual_chunks, rows)
+
+
+def _local_moe(config, *, num_experts, top_k):
+    """Unsharded reference with the same global expert keys and gates as native EP."""
+    import torch
+    from torch import nn
+    from tierweave.modeling.gpt.components import gelu_mlp
+
+    class LocalExperts(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.router = nn.Linear(config.hidden_size, num_experts, bias=False)
+            self.experts = nn.ModuleDict({str(i): gelu_mlp(config) for i in range(num_experts)})
+
+        def forward(self, hidden):
+            rows = hidden.reshape(-1, config.hidden_size)
+            scores, indices = self.router(rows).float().topk(top_k, dim=-1)
+            gates = scores.softmax(dim=-1).to(hidden.dtype)
+            result = torch.zeros_like(rows)
+            for index, expert in self.experts.items():
+                tokens, slots = torch.where(indices == int(index))
+                values = expert(rows.index_select(0, tokens))
+                result = result.index_add(0, tokens, values * gates[tokens, slots, None])
+            return result.reshape_as(hidden)
+
+    module = LocalExperts()
+    return declare_composed_forward_rng(module, module.experts.values())
+
+
 def build_model(config: NanoGPTConfig, *, attention: str | ComponentFactory = "sdpa",
-                mlp: str | ComponentFactory = "gelu") -> Any:
+                mlp: str | ComponentFactory | None = None, embedding: str | ComponentFactory = "learned") -> Any:
     """Build on CPU; callers own dtype/device placement and training adapters.
 
     ``model.config`` is NanoGPTConfig; ``model.gpt_config`` is its shared-component
@@ -76,6 +128,11 @@ def build_model(config: NanoGPTConfig, *, attention: str | ComponentFactory = "s
         raise TypeError("config must be a NanoGPTConfig")
     import torch
     from torch import nn
+    from functools import partial
+
+    if mlp is None:
+        mlp = (partial(_local_moe, num_experts=config.num_experts, top_k=config.top_k)
+               if config.num_experts else "gelu")
 
     def compose(builder):
         class NanoGPT(nn.Module):
@@ -121,7 +178,7 @@ def build_model(config: NanoGPTConfig, *, attention: str | ComponentFactory = "s
         model = NanoGPT()
         return declare_composed_forward_rng(model, (model.embedding, *model.blocks, model.head))
 
-    model = build_gpt(config.to_gpt_config(), GPTComponents(attention=attention, norm="rms_norm", mlp=mlp),
+    model = build_gpt(config.to_gpt_config(), GPTComponents(embedding=embedding, attention=attention, norm="rms_norm", mlp=mlp),
                       model_factory=compose)
     # Initialize the tied table once. RMSNorm's unit scales remain unchanged.
     initialized = set()
@@ -136,8 +193,10 @@ def build_model(config: NanoGPTConfig, *, attention: str | ComponentFactory = "s
         residual_std = 0.02 / math.sqrt(2 * config.n_layer)
         for block in model.blocks:
             nn.init.normal_(block.attention.projection.weight, mean=0.0, std=residual_std)
-            nn.init.normal_(block.mlp.down.weight, mean=0.0, std=residual_std)
+            experts = block.mlp.experts.values() if hasattr(block.mlp, "experts") else (block.mlp,)
+            for expert in experts:
+                nn.init.normal_(expert.down.weight, mean=0.0, std=residual_std)
     return model
 
 
-__all__ = ("NanoGPTConfig", "build_model")
+__all__ = ("NanoGPTConfig", "build_model", "decoder_pipeline_layout")

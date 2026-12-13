@@ -105,6 +105,21 @@ class NanoGPTInferenceCheckpointTests(unittest.TestCase):
         for name in values:
             self.torch.testing.assert_close(values[name], embedded_values[name], rtol=0, atol=0)
 
+    def test_canonical_moe_weights_require_consistent_explicit_geometry(self):
+        config = NanoGPTConfig(vocab_size=13, block_size=4, n_layer=1, n_head=2, n_embd=8,
+                               tie_weights=False, num_experts=4, top_k=2)
+        weights = {name: p.detach() for name, p in build_model(config).named_parameters()}
+        saved, loaded = self.read(weights, model_config=config)
+        self.assertEqual(saved, config)
+        self.assertEqual(loaded.keys(), weights.keys())
+        for name, value in weights.items():
+            self.torch.testing.assert_close(loaded[name], value, rtol=0, atol=0)
+        with self.assertRaisesRegex(ValueError, "Canonical checkpoint keys"):
+            self.read(weights, model_config=replace(config, tie_weights=True))
+        key = "blocks.0.mlp.experts.1.down.weight"
+        with self.assertRaisesRegex(ValueError, "Invalid canonical weight"):
+            self.read({**weights, key: weights[key][:1]}, model_config=config)
+
     def test_explicit_configuration_mismatch_precedes_parameter_conversion(self):
         expected = NanoGPTConfig(**self.checkpoint["model_args"])
         # All of these can leave tensor shapes unchanged while changing the
@@ -126,7 +141,7 @@ class NanoGPTInferenceCheckpointTests(unittest.TestCase):
             with self.subTest(entry=entry.__name__), \
                     patch("sys.argv", [entry.__name__, "--checkpoint", str(self.path),
                                        "--model-config", str(config_path)]), \
-                    patch("examples.inference.generate.build_model") as generate_model, \
+                    patch("examples.inference.parallel.build_model") as generate_model, \
                     patch("examples.model.nanogpt.build_model") as shared_model:
                 with self.assertRaisesRegex(ValueError, "configuration differs.*norm_eps"):
                     entry.main()

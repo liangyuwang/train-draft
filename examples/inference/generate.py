@@ -11,8 +11,7 @@ from pathlib import Path
 from time import perf_counter
 from typing import Any
 
-from examples.model.nanogpt import NanoGPTConfig, build_model
-from examples.model.nanogpt.checkpoint import read_checkpoint
+from .launch import open_service
 
 
 class CharacterTokenizer:
@@ -78,55 +77,43 @@ def make_engine(model: Any, *, device: str = "cpu", dtype: str = "float32",
                            max_batch_size=max_batch_size, weight_values=weight_values)
 
 
-def main() -> None:
+def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--model-config", type=Path, help="Model JSON to validate against checkpoint configuration")
-    parser.add_argument("--prompt", default="Once upon a time, a little fox")
+    parser.add_argument("--prompt", action="append", help="Repeat for independent sessions routed across replicas")
     parser.add_argument("--append", action="append", default=[], help="New text for each retained-session continuation")
-    parser.add_argument("--tokenizer", choices=("gpt2", "character"), default="gpt2")
-    parser.add_argument("--meta", type=Path)
     parser.add_argument("--max-new-tokens", type=int, default=32)
     parser.add_argument("--temperature", type=float, default=0.8)
     parser.add_argument("--top-k", type=int, default=40)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
-    parser.add_argument("--dtype", choices=("float32", "float16", "bfloat16"), default="float32")
-    parser.add_argument("--threads", type=int, default=1)
-    parser.add_argument("--num-pages", type=int, default=64)
-    parser.add_argument("--page-size", type=int, default=16)
-    parser.add_argument("--prefill-chunk-size", type=int, default=32)
-    args = parser.parse_args()
-    import torch
-    from tierweave.inference.serving.scheduler import InferenceServing
-    from tierweave.inference.serving.generation import SamplingParams
+    from tierweave.inference import SamplingParams
 
-    if args.threads < 1:
-        parser.error("threads must be positive")
-    torch.set_num_threads(args.threads)
-    model_config = NanoGPTConfig.from_json(args.model_config) if args.model_config is not None else None
-    config, weight_values = read_checkpoint(args.checkpoint, model_config=model_config)
-    with torch.device("meta"):
-        model = build_model(config).eval()
-    tokenizer = load_tokenizer(args.tokenizer, args.meta)
-    params = SamplingParams(temperature=args.temperature, top_k=args.top_k, seed=args.seed,
-        max_new_tokens=args.max_new_tokens,
-        stop_token_ids=() if tokenizer.eot_token is None else (tokenizer.eot_token,))
-    with make_engine(model, device=args.device, dtype=args.dtype, num_pages=args.num_pages,
-                     page_size=args.page_size, output_vocab_size=tokenizer.n_vocab,
-                     weight_values=weight_values) as engine:
-        del weight_values
-        with InferenceServing(engine, prefill_chunk_size=args.prefill_chunk_size) as service:
-            session = service.create_session()
-            for turn, text in enumerate((args.prompt, *args.append)):
-                tokens = tokenizer.encode(text)
-                started = perf_counter()
-                result = service.generate(tokens, params, session_id=session)
+    with open_service(parser, argv, load_tokenizer) as (args, service, tokenizer):
+        if service is None:
+            return
+        params = SamplingParams(temperature=args.temperature, top_k=args.top_k, seed=args.seed,
+            max_new_tokens=args.max_new_tokens,
+            stop_token_ids=() if tokenizer.eot_token is None else (tokenizer.eot_token,))
+        prompts = args.prompt or ["Once upon a time, a little fox"]
+        sessions = [service.create_session() for _ in prompts]
+        for turn in range(len(args.append) + 1):
+            texts = prompts if turn == 0 else [args.append[turn - 1]] * len(prompts)
+            tokens = [tokenizer.encode(text) for text in texts]
+            started = perf_counter()
+            handles = [service.submit(ids, params, session_id=session) for ids, session in zip(tokens, sessions)]
+            for i, handle in enumerate(handles):
+                result = handle.result()
+                handle.retired.result()
                 elapsed = perf_counter() - started
-                print(json.dumps({"turn": turn, "prompt": text, "completion": tokenizer.decode(result.token_ids),
-                    "prompt_tokens": len(tokens), "generated_tokens": len(result.token_ids),
-                    "seconds": elapsed, "tokens_per_second": len(result.token_ids) / elapsed,
-                    "finish_reason": result.finish_reason, "model_version": result.model_version}, ensure_ascii=False), flush=True)
+                row = {"turn": turn, "prompt": texts[i], "completion": tokenizer.decode(result.token_ids),
+                       "prompt_tokens": len(tokens[i]), "generated_tokens": len(result.token_ids),
+                       "seconds": elapsed, "tokens_per_second": len(result.token_ids) / elapsed,
+                       "finish_reason": result.finish_reason, "model_version": result.model_version}
+                if len(prompts) > 1:
+                    row["prompt_index"] = i
+                print(json.dumps(row, ensure_ascii=False), flush=True)
+        for session in sessions:
             service.release_session(session)
 
 
