@@ -1,7 +1,7 @@
 """Local nanoGPT text generation over TierWeave's existing inference service.
 
-Checkpoint conversion and tokenization belong to this example. Model computation
-only accepts explicit positions/state; inference owns weights, pages and jobs.
+The nanoGPT package reads its checkpoints. This CLI tokenizes text and uses
+the inference service for weights, cache pages and generation jobs.
 """
 from __future__ import annotations
 
@@ -11,12 +11,12 @@ from pathlib import Path
 from time import perf_counter
 from typing import Any
 
-from .checkpoint import read_checkpoint
-from ..model import NanoGPTConfig, build_model
+from examples.model.nanogpt import NanoGPTConfig, build_model
+from examples.model.nanogpt.checkpoint import read_checkpoint
 
 
 class CharacterTokenizer:
-    """Read the exact vocabulary emitted by examples.nanogpt.training.prepare."""
+    """Read the exact vocabulary emitted by examples.training.prepare."""
 
     def __init__(self, metadata: dict) -> None:
         chars = metadata.get("chars")

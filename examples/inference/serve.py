@@ -236,9 +236,9 @@ def main(argv=None):
     if args.threads < 1:
         parser.error("--threads must be positive")
     import torch
-    from .checkpoint import read_checkpoint
+    from examples.model.nanogpt import NanoGPTConfig, build_model
+    from examples.model.nanogpt.checkpoint import read_checkpoint
     from .generate import load_tokenizer, make_engine
-    from ..model import NanoGPTConfig, build_model
 
     torch.set_num_threads(args.threads)
     model_config = NanoGPTConfig.from_json(args.model_config) if args.model_config is not None else None

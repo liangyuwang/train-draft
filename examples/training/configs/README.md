@@ -4,7 +4,7 @@ These versioned JSON templates contain only flat `TrainConfig` fields, such as
 optimizer settings, batch sizes, learning-rate schedule and checkpoint cadence.
 [config.py](../config.py) validates them; [train.py](../train.py) applies individual
 CLI overrides. Model dimensions belong in the shared
-[model configurations](../../configs/README.md).
+[model configurations](../../model/nanogpt/configs/README.md).
 
 | Configuration | Purpose |
 | --- | --- |
@@ -20,4 +20,4 @@ checkpoints belong under ignored `runs/` directories; prepared tokens belong in
 the ignored repository-root `data/` directory.
 
 See the [training guide](../README.md) for commands, overrides and checkpoint
-resume, and the [model guide](../../README.md) for architecture.
+resume, and the [model guide](../../model/nanogpt/README.md) for architecture.

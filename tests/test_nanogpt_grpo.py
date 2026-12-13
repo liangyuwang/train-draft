@@ -18,7 +18,7 @@ class NanoGPTGRPOTests(unittest.TestCase):
             self.skipTest("Gloo is unavailable")
         result = subprocess.run([
             sys.executable, "-B", "-m", "torch.distributed.run", "--standalone", "--nproc-per-node=3",
-            "-m", "examples.nanogpt.grpo.train", "--device", "cpu",
+            "-m", "examples.grpo.train", "--device", "cpu",
             "--rounds", "2", "--policy-epochs", "2", "--num-prompts", "4", "--group-size", "8", "--seed", "123",
         ], cwd=Path(__file__).resolve().parents[1], text=True, capture_output=True, timeout=90,
             env=dict(os.environ, OMP_NUM_THREADS="1", MKL_NUM_THREADS="1", PYTHONDONTWRITEBYTECODE="1"))

@@ -24,9 +24,9 @@ from profile_python_overhead import source_metadata, summarize
 @contextmanager
 def dense(device, matrix_batch_bytes, compile_optimizer=False):
     import torch
-    from examples.nanogpt.model import NanoGPTConfig
-    from examples.nanogpt.training.config import TrainConfig
-    from examples.nanogpt.training.session import make_session, causal_loss_sum
+    from examples.model.nanogpt import NanoGPTConfig
+    from examples.training.config import TrainConfig
+    from examples.training.session import make_session, causal_loss_sum
     from tierweave.training import Microbatch
 
     model = NanoGPTConfig(vocab_size=512, block_size=32, n_layer=4, n_head=4, n_embd=128)

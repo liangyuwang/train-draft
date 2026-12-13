@@ -1,8 +1,18 @@
 # Validation boundaries
 
+## LLM example entry points (2026-12-13)
+
+The reorganized [examples](../examples/README.md) passed full unittest
+discovery on CPU with PyTorch 2.5.1. It ran 2,455 tests in 158.4 seconds with
+50 skips and zero failures. The training CLI and a two-worker Gloo launch
+from outside the repository each published a step-one checkpoint. The
+inference CLI loaded a local character-model checkpoint, generated two tokens,
+then appended a second prompt and continued the session. The GRPO regression
+ran two rounds with a dense trainer and two tensor-parallel rollout workers.
+
 ## Online nanoGPT GRPO (2026-12-13)
 
-The [recipe](../examples/nanogpt/README.md#online-grpo) ran on CPU/Gloo with
+The [GRPO recipe](../examples/grpo/README.md) ran on CPU/Gloo with
 one dense training rank and two tensor-parallel rollout ranks. With seed 42,
 100 rounds and two AdamW updates per round, the fixed-seed evaluation's mean
 copy reward went from 0.4883 to 0.9336 and token accuracy from 11.46% to 73.96%.
@@ -1909,8 +1919,9 @@ this catalogue.
 
 ## nanoGPT model example (2026-12-04)
 
-[nanoGPT](../examples/nanogpt/README.md) provides a model recipe with architecture,
-configuration, local data preparation, training and launch entry points. It uses
+[nanoGPT](../examples/model/nanogpt/README.md) provides the architecture and
+configuration for the [training example](../examples/training/README.md), which
+includes local data preparation and worker launch. The model uses
 RMSNorm, learned positions, causal attention, GELU blocks, scaled residual
 initialization and tied token/output weights. Its README documents the differences
 from the original LayerNorm-based model. No library or dataset was vendored.

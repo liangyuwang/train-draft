@@ -1,27 +1,40 @@
-# Model examples
+# LLM examples
 
-Each directory is a complete model recipe: architecture, configuration, data
-preparation, training, inference, launch scripts and checkpoints live together. Start with
-the model's README; its opening source map identifies the files to read or change.
+These examples use the same nanoGPT model for language-model training,
+cached inference and online GRPO. Each workflow has its own launch command.
 
-Framework implementation maps: [modeling](../tierweave/modeling/README.md),
-[training](../tierweave/training/README.md) and
-[inference](../tierweave/inference/README.md).
+| Directory | What to run or change |
+| --- | --- |
+| [model/nanogpt/](model/nanogpt/README.md) | Define the RMSNorm decoder, choose model dimensions and interpret external nanoGPT weights |
+| [training/](training/README.md) | Prepare tokens, train with AdamW or Muon, evaluate and resume a run |
+| [inference/](inference/README.md) | Load a compatible checkpoint, generate text, continue a session or serve requests over HTTP |
+| [grpo/](grpo/README.md) | Sample grouped responses on rollout workers, update the policy and publish weights to the next rollout |
 
-| Model | Directory | Included workflow |
-| --- | --- | --- |
-| nanoGPT with RMSNorm | [nanogpt](nanogpt/README.md) | Single-worker/dense-DP training, AdamW/Muon, evaluation/resume, checkpoint import, cached generation, text-only Chat Completions and [online GRPO with separate training and rollout workers](nanogpt/README.md#online-grpo) |
+Run these commands from the repository root with Python 3.10+ and PyTorch 2.5+.
 
-Run from the repository root in an existing PyTorch environment:
+### Training
+
+Run two CPU training steps on synthetic tokens.
 
 ```sh
-python -m examples.nanogpt.training.train --device cpu --steps 2 --out-dir runs/nanogpt-smoke
+python -m examples.training.train --device cpu --steps 2 --out-dir runs/nanogpt-smoke
 ```
 
-The default smoke recipe uses synthetic tokens and requires no dataset download.
-See [nanoGPT's launch guide](nanogpt/training/README.md#launching-workers) for CPU/GPU workers
-and [inference guide](nanogpt/inference/README.md) for generation, continuation
-and the local HTTP interface. GPT-2 text generation optionally uses
-`tiktoken`; its first vocabulary lookup may download tokenizer data. Inference
-has been checked on CPU; MPS is unsupported. See
-[validation boundaries](../docs/validation.md) for measured coverage.
+### Inference
+
+For a character-level RMSNorm nanoGPT checkpoint, use its matching vocabulary
+and a prompt from that vocabulary. The [inference guide](inference/README.md)
+also covers GPT-2 tokenization and HTTP serving.
+
+```sh
+python -m examples.inference.generate --checkpoint /path/to/model.pt \
+  --tokenizer character --meta /path/to/meta.json --prompt 'a' --max-new-tokens 2
+```
+
+### GRPO
+
+Run one training process and two tensor-parallel rollout processes.
+
+```sh
+torchrun --standalone --nproc-per-node=3 -m examples.grpo.train --device cpu --rounds 2
+```

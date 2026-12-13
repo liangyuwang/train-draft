@@ -29,11 +29,11 @@ not by itself imply permission to publish, merge or discard other work.
 ## Keep experiments and examples in their place
 
 Put reusable loading, storage and execution mechanisms in the framework owner.
-Keep model recipes, model-specific checkpoint conversion, tokenization and data
-preparation in the appropriate example. Share a model configuration
-between its training and inference examples when it describes the same model;
-separate their state and execution settings. Examples consume public framework
-interfaces rather than becoming dependencies of framework code.
+Keep model definitions, architecture configs and model-specific checkpoint
+formats together under `examples/model/`. The training, inference and GRPO
+workflows import the shared model and own their data, launch options and
+execution settings. See the [example entry points](../../examples/README.md).
+Examples consume public framework APIs.
 
 Do not automatically commit downloaded weights/datasets, local caches, personal
 absolute paths, temporary logs, ad hoc profiles or one-off test configurations.

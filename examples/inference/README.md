@@ -1,12 +1,11 @@
 # nanoGPT inference
 
-This directory owns inference-specific checkpoint interpretation, tokenization
-and runnable generation/HTTP entry points for the shared
-[nanoGPT model](../model.py). The framework owns compute-weight loading, cache
-storage and request scheduling; this recipe does not restore training state.
-See the [model guide](../README.md) for architecture and training, and the
-[framework inference guide](../../../docs/inference_design.md) and
-[source map](../../../tierweave/inference/README.md) for shared APIs.
+These examples run cached text generation and HTTP serving with the shared
+[nanoGPT model](../model/nanogpt/README.md). The model package reads its checkpoint
+format. The inference examples supply tokenization and CLI options, and the
+framework loads compute weights, manages the cache and schedules requests.
+See the [training recipe](../training/README.md), [framework inference guide](../../docs/inference_design.md)
+and [inference source map](../../tierweave/inference/README.md).
 
 ## Source map
 
@@ -14,10 +13,10 @@ See the [model guide](../README.md) for architecture and training, and the
 | --- | --- |
 | [__init__.py](__init__.py) | Package description |
 | [generate.py](generate.py) | Explicit model adapter, optional tokenizers and cached generation with retained-session continuation |
-| [checkpoint.py](checkpoint.py) | Read the known RMSNorm checkpoint into configuration and canonical CPU FP32 parameters |
+| [nanoGPT checkpoint reader](../model/nanogpt/checkpoint.py) | Read the known RMSNorm checkpoint into configuration and canonical CPU FP32 parameters |
 | [serve.py](serve.py) | Loopback text-only Chat Completions/SSE bridge over the existing inference service |
-| [../model.py](../model.py) | Shared model dimensions, component composition, tied embeddings and initialization |
-| [../configs/](../configs/README.md) | Shared pure model JSON configurations |
+| [nanoGPT model](../model/nanogpt/model.py) | Shared model dimensions, component composition, tied embeddings and initialization |
+| [model configurations](../model/nanogpt/configs/README.md) | Shared pure model JSON configurations |
 
 Commands below run from the repository root in an existing Python/PyTorch
 environment. GPT-2 text generation uses optional `tiktoken`; its first vocabulary
@@ -25,7 +24,7 @@ lookup may download tokenizer data.
 
 ## Cached text generation
 
-`checkpoint.read_checkpoint(path)` reads exactly `model` and `model_args` using
+`examples.model.nanogpt.checkpoint.read_checkpoint(path)` reads exactly `model` and `model_args` using
 `torch.load(weights_only=True, map_location="cpu")`. It validates parameter names,
 FP32 shapes and tied token/output weights, handles one `_orig_mod.` prefix without
 hiding collisions, and returns `(NanoGPTConfig, weight_values)`. The mapping
@@ -51,13 +50,13 @@ import mode.
 
 The CLI builds an evaluation template on `meta` and passes the mapping through
 `make_engine(..., weight_values=weight_values)` to the framework's
-[compute-weight loader](../../../tierweave/inference/weights.py). The engine owns the
+[compute-weight loader](../../tierweave/inference/weights.py). The engine owns the
 new runtime `WeightStore`; inference uses the loaded values without replacing the
 template's parameters. After loading, the CLI releases its source mapping instead
-of retaining a second checkpoint payload. The example owns architecture/format interpretation, while
-inference validates and installs canonical parameters. Training checkpoint resume
+of retaining a second checkpoint payload. The model package interprets the checkpoint format.
+Inference validates and installs canonical parameters. Training checkpoint resume
 and runtime storage remain independent. See the
-[loading contract](../../../docs/inference_design.md#loading-compute-weights) for file,
+[loading contract](../../docs/inference_design.md#loading-compute-weights) for file,
 buffer, precision and ownership rules.
 
 Supply a checkpoint matching the format above and a tokenizer matching its
@@ -67,7 +66,7 @@ your chosen environment if needed:
 ```sh
 python -m pip install tiktoken
 MODEL_CHECKPOINT=/path/to/model.pt
-python -m examples.nanogpt.inference.generate \
+python -m examples.inference.generate \
   --checkpoint "$MODEL_CHECKPOINT" --device cpu --dtype float32 \
   --prompt 'Once upon a time, a little fox' \
   --append ' Then the fox found a friend.' \
@@ -100,7 +99,7 @@ not supported.
 Start the optional HTTP example in one terminal:
 
 ```sh
-python -m examples.nanogpt.inference.serve \
+python -m examples.inference.serve \
   --checkpoint /path/to/model.pt --host 127.0.0.1 --port 8000 \
   --device cpu --dtype float32 --threads 1 \
   --max-batch-size 4 --prefill-chunk-size 8 --max-new-tokens 16
@@ -119,7 +118,7 @@ This is an unauthenticated loopback experiment, with plain role-prefixed text
 formatting instead of a learned chat template. HTTP handler threads submit jobs
 to the existing concurrent serving scheduler. Each HTTP request is an independent
 job: resending a harness conversation does not reuse KV from the preceding HTTP
-request. Use the in-process retained-session API or `inference.generate --append` above
+request. Use the in-process retained-session API or `examples.inference.generate --append` above
 to exercise that lifecycle. Tools, multimodal input, text stop sequences and the
 Responses API are unsupported; unknown request settings fail explicitly.
 
@@ -130,5 +129,5 @@ Whether role-prefixed text produces useful responses depends on the supplied
 model; this bridge provides text transport rather than a model-specific chat
 protocol.
 
-See [validation boundaries](../../../docs/validation.md) for recorded tests. CUDA/NCCL
+See [validation boundaries](../../docs/validation.md) for recorded tests. CUDA/NCCL
 execution, NVIDIA GPU throughput and convergence need measurements on the target setup.

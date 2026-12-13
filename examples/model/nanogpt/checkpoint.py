@@ -13,7 +13,7 @@ from dataclasses import fields
 from os import PathLike
 from typing import Any
 
-from ..model import NanoGPTConfig
+from .model import NanoGPTConfig
 
 
 def read_checkpoint(path: str | PathLike[str], *,

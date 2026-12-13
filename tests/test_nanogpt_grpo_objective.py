@@ -4,7 +4,7 @@ import importlib.util
 import math
 import unittest
 
-from examples.nanogpt.grpo.objective import GRPOTarget, action_logprobs, group_advantages, grpo_loss_sum
+from examples.grpo.objective import GRPOTarget, action_logprobs, group_advantages, grpo_loss_sum
 
 
 @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch is not installed")

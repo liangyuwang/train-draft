@@ -7,9 +7,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from examples.nanogpt.model import NanoGPTConfig, build_model
-from examples.nanogpt.training.config import TrainConfig
-from examples.nanogpt.training.train import parse_args
+from examples.model.nanogpt import NanoGPTConfig, build_model
+from examples.training.config import TrainConfig
+from examples.training.train import parse_args
 
 
 class NanoGPTOptimizerCompileConfigTests(unittest.TestCase):
@@ -51,7 +51,7 @@ class NanoGPTCompiledOptimizerTests(unittest.TestCase):
         import torch
         from tierweave.training import Microbatch
         from tierweave.training.optimizers import get_optimizer
-        from examples.nanogpt.training.session import causal_loss_sum, make_session, optimizer_configs
+        from examples.training.session import causal_loss_sum, make_session, optimizer_configs
 
         for kind, policy, residency in (("adamw", "retain", "resident"), ("muon", "recompute", "streamed")):
             with self.subTest(optimizer=kind, policy=policy):

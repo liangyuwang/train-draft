@@ -1,6 +1,6 @@
 """Online group-relative policy optimization for nanoGPT on a token copying task.
 
-torchrun --standalone --nproc-per-node=2 -m examples.nanogpt.grpo.train
+torchrun --standalone --nproc-per-node=2 -m examples.grpo.train
 Rank 0 trains. All remaining ranks run one rollout model, tensor-parallel when
 there is more than one rollout rank. Run from the repository root.
 """
@@ -19,9 +19,9 @@ from tierweave.inference import weight_target
 from tierweave.orchestration import weight_handoff
 from tierweave.training import Microbatch, weight_source
 
-from ..model import NanoGPTConfig, build_model
-from ..training.config import TrainConfig
-from ..training.session import make_session
+from examples.model.nanogpt import NanoGPTConfig, build_model
+from examples.training.config import TrainConfig
+from examples.training.session import make_session
 from .objective import GRPOTarget, action_logprobs, group_advantages, grpo_loss_sum
 from .rollout import Rollout, rollout_adapter, sample_rollout
 
@@ -181,7 +181,7 @@ def main():
 
     config = DEFAULT_MODEL_CONFIG if args.model_config is None else NanoGPTConfig.from_json(args.model_config)
     if int(os.environ.get("WORLD_SIZE", "1")) < 2:
-        raise SystemExit("Launch with torchrun --standalone --nproc-per-node=2 -m examples.nanogpt.grpo.train")
+        raise SystemExit("Launch with torchrun --standalone --nproc-per-node=2 -m examples.grpo.train")
     device = torch.device(args.device)
     if device.type == "cuda":
         from tierweave.runtime import prepare_nccl_environment

@@ -4,7 +4,7 @@ import importlib.util
 import math
 import unittest
 
-from examples.nanogpt.model import NanoGPTConfig, build_model
+from examples.model.nanogpt import NanoGPTConfig, build_model
 
 
 class NanoGPTConfigurationTests(unittest.TestCase):

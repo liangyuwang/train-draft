@@ -24,7 +24,7 @@ multi-turn sessions.
 | Publish live training weights to a separate inference group | [Weight handoff](tierweave/orchestration/README.md) |
 | Run or change training, placement, optimizer state or scheduling | [Training README](tierweave/training/README.md) |
 | Run cached generation or concurrent in-process serving | [Inference guide](docs/inference_design.md) |
-| Run a complete model recipe | [Model examples](examples/README.md) |
+| Run LLM training, inference or GRPO | [LLM examples](examples/README.md) |
 | Make a change and understand development requirements | [Development guide](docs/development/README.md) |
 
 Each package README points to its source files and detailed contracts. Shared
@@ -38,13 +38,14 @@ in the [modeling guide](tierweave/modeling/README.md#optional-backends-and-evide
 Run commands from the repository root:
 
 ```sh
-python -m examples.nanogpt.training.train --device cpu --steps 2 --out-dir runs/nanogpt-smoke
+python -m examples.training.train --device cpu --steps 2 --out-dir runs/nanogpt-smoke
 ```
 
-The [nanoGPT recipe](examples/nanogpt/README.md) includes its RMSNorm architecture,
-data preparation, CPU/GPU launch scripts, checkpoint resume and
-[online GRPO with separate rollout workers](examples/nanogpt/README.md#online-grpo). Backend compatibility
-and measured validation are recorded in the [validation guide](docs/validation.md).
+The [examples](examples/README.md) use one [RMSNorm nanoGPT model](examples/model/nanogpt/README.md)
+for [training and checkpoint resume](examples/training/README.md),
+[cached inference and serving](examples/inference/README.md) and
+[online GRPO with separate rollout workers](examples/grpo/README.md).
+See the [validation guide](docs/validation.md) for measured coverage.
 
 ## Development
 

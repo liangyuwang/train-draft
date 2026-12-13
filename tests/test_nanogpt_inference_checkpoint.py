@@ -9,8 +9,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from examples.nanogpt.inference.checkpoint import read_checkpoint
-from examples.nanogpt.model import NanoGPTConfig, build_model
+from examples.model.nanogpt import NanoGPTConfig, build_model
+from examples.model.nanogpt.checkpoint import read_checkpoint
 
 
 def reference_logits(checkpoint, tokens):
@@ -116,7 +116,7 @@ class NanoGPTInferenceCheckpointTests(unittest.TestCase):
                     self.read(checkpoint, model_config=replace(expected, **{name: value}))
 
     def test_inference_clis_reject_config_conflicts_before_constructing_model(self):
-        from examples.nanogpt.inference import generate, serve
+        from examples.inference import generate, serve
 
         self.torch.save(self.checkpoint, self.path)
         config_path = Path(self.directory.name) / "model.json"
@@ -126,15 +126,15 @@ class NanoGPTInferenceCheckpointTests(unittest.TestCase):
             with self.subTest(entry=entry.__name__), \
                     patch("sys.argv", [entry.__name__, "--checkpoint", str(self.path),
                                        "--model-config", str(config_path)]), \
-                    patch("examples.nanogpt.inference.generate.build_model") as generate_model, \
-                    patch("examples.nanogpt.model.build_model") as shared_model:
+                    patch("examples.inference.generate.build_model") as generate_model, \
+                    patch("examples.model.nanogpt.build_model") as shared_model:
                 with self.assertRaisesRegex(ValueError, "configuration differs.*norm_eps"):
                     entry.main()
                 generate_model.assert_not_called()
                 shared_model.assert_not_called()
 
     def test_logits_match_original_key_equations_with_optional_bias_and_compile_prefix(self):
-        from examples.nanogpt.inference.generate import make_engine
+        from examples.inference.generate import make_engine
 
         torch = self.torch
         tokens = torch.tensor([[1, 2, 3, 4], [5, 6, 2, 1]])
@@ -157,7 +157,7 @@ class NanoGPTInferenceCheckpointTests(unittest.TestCase):
                     torch.testing.assert_close(actual, reference_logits(checkpoint, tokens), rtol=2e-5, atol=2e-6)
 
     def test_imported_model_cached_chunks_and_decode_match_reference_with_trimmed_vocabulary(self):
-        from examples.nanogpt.inference.generate import make_engine
+        from examples.inference.generate import make_engine
 
         torch = self.torch
         config, values = self.read(self.checkpoint)

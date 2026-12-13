@@ -1,15 +1,16 @@
 """NanoGPT's adapter, optimizer policy and drained evaluation over TierWeave.
 
-make_session binds the model's declared blocks once, preserving tied weights.
-TrainingSession manages execution/state; training.checkpointing owns persistence.
+make_session binds the model's declared blocks once, preserving tied weights,
+and initializes the training engine and store. tierweave.training.checkpointing
+owns persistence.
 """
 from __future__ import annotations
 
 from contextlib import contextmanager
 from types import SimpleNamespace
 
+from examples.model.nanogpt import build_model
 from .config import TrainConfig
-from ..model import build_model
 
 
 def causal_loss_sum(logits, targets):

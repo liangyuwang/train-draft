@@ -1,1 +1,1 @@
-"""Complete model recipes, each with architecture, training and launch entry points."""
+"""LLM examples for model construction, training, inference and GRPO."""

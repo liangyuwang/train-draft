@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
-from examples.nanogpt.model import NanoGPTConfig, build_model
+from examples.model.nanogpt import NanoGPTConfig, build_model
 from tierweave.core.communication import GroupSpec
 from tierweave.inference import GenerationRows, InferenceEngine, TorchModelAdapter, gpt_adapter
 from tierweave.modeling.gpt import build_tensor_parallel_attention, tensor_parallel_gelu_mlp

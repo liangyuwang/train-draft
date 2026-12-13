@@ -1,4 +1,4 @@
-"""A model-oriented nanoGPT example built from TierWeave components."""
+"""RMSNorm nanoGPT model built from TierWeave components."""
 
 from .model import NanoGPTConfig, build_model
 

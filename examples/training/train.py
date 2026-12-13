@@ -1,7 +1,8 @@
 """Train the RMSNorm nanoGPT recipe with TierWeave, on one worker or dense DP.
 
-Entry points: config.py validates recipes; ../model.py owns architecture;
-session.py binds execution; data.py samples tokens; training.checkpointing persists runs.
+examples.model.nanogpt defines the model. config.py validates training settings,
+session.py builds the engine, and data.py samples tokens.
+tierweave.training.checkpointing persists runs.
 Use --help for overrides. Nothing downloads data or installs dependencies.
 """
 from __future__ import annotations
@@ -13,14 +14,14 @@ import os
 from pathlib import Path
 from time import perf_counter
 
+from examples.model.nanogpt import NanoGPTConfig
 from .config import TrainConfig, learning_rate, resume_contract
-from ..model import NanoGPTConfig
 
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model-config", type=Path,
-                        default=Path(__file__).resolve().parents[1] / "configs" / "smoke.json",
+                        default=Path(__file__).resolve().parents[1] / "model" / "nanogpt" / "configs" / "smoke.json",
                         help="Shared model configuration JSON")
     parser.add_argument("--config", type=Path, default=Path(__file__).with_name("configs") / "smoke.json",
                         help="Training configuration JSON")

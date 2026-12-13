@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from examples.nanogpt.inference.serve import make_server
+from examples.inference.serve import make_server
 
 
 class _Tokenizer:

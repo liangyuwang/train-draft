@@ -2,10 +2,10 @@
 
 This directory owns training configuration, data preparation and sampling,
 model adaptation, optimizer policy, launch and checkpoint cadence for the shared
-[nanoGPT model](../model.py). The framework owns execution, state storage and
-checkpoint persistence. See the [model guide](../README.md) for architecture,
+[nanoGPT model](../model/nanogpt/model.py). The framework owns execution, state storage and
+checkpoint persistence. See the [model guide](../model/nanogpt/README.md) for architecture,
 the [inference guide](../inference/README.md) for generation, and the
-[framework training source map](../../../tierweave/training/README.md) for shared
+[framework training source map](../../tierweave/training/README.md) for shared
 implementation owners.
 
 ## Source map
@@ -20,18 +20,18 @@ implementation owners.
 | [prepare.py](prepare.py) | Convert local UTF-8 text into character tokens and vocabulary metadata |
 | [launch.sh](launch.sh) | `torchrun` launcher for one or more CPU/GPU workers |
 | [configs/](configs/README.md) | Versioned optimizer and run settings |
-| [../configs/](../configs/README.md) | Shared model configurations |
+| [../model/nanogpt/configs/](../model/nanogpt/configs/README.md) | Shared model configurations |
 
 Commands below run from the repository root in an existing Python 3.10+,
 PyTorch 2.5+ environment; distributed object collectives also require NumPy.
 Optional attention kernels need their own existing installations, described in
-the [backend guide](../../../docs/component_backends.md). These entry points do
+the [backend guide](../../docs/component_backends.md). These entry points do
 not install libraries or download datasets.
 
 ## Optimization
 
 `--model-config` selects a flat model JSON file, read through
-`NanoGPTConfig.from_json()` in the shared [model.py](../model.py).
+`NanoGPTConfig.from_json()` in the shared [model.py](../model/nanogpt/model.py).
 `--config` selects a separate flat training settings file. Both default to their
 respective `smoke.json`; choosing one does not automatically select the other.
 Individual CLI flags override file values. The former combined `model`/`training`
@@ -40,7 +40,7 @@ recipe format is not accepted.
 AdamW is the default optimizer, with warmup followed by cosine LR decay. The
 first warmup update has a positive LR. Weight decay applies to matrix parameters;
 normalization scales and biases have no decay. CLI flags override the selected
-JSON settings; `python -m examples.nanogpt.training.train --help` lists all options.
+JSON settings; `python -m examples.training.train --help` lists all options.
 
 Selecting `--optimizer muon` uses Muon for internal attention/MLP matrices, while
 embeddings, the output head, normalization scales and biases continue to use
@@ -55,7 +55,7 @@ The example places master weights and optimizer state on CPU and defaults to dev
 The gradient bucket target defaults to 256 MiB. Use `--bucket-target-bytes`
 to override it. For example, `--bucket-target-bytes 4194304` reproduces the
 previous 4 MiB target when resuming an older layout. Larger realized buckets
-can require larger pinned staging slots. See the [bucket layout guide](../../../docs/bucket_layout.md).
+can require larger pinned staging slots. See the [bucket layout guide](../../docs/bucket_layout.md).
 
 The TP optimizer microgroup also targets 256 MiB of FP32 gradients.
 `--optimizer-group-bytes 67108864` selects the previous 64 MiB target.
@@ -68,14 +68,14 @@ calculation a 16 MiB tensor workspace budget for batching same-shape matrices
 on its compute device, including complete matrices hosted together in one TP
 optimizer microgroup. The default is zero. A resumed run can select a new
 budget. Keep the budget fixed when comparing numerical reproducibility.
-It also applies with `--compile-optimizer`. See the [batching rules](../../../docs/optimizers.md#muon-matrix-batching).
+It also applies with `--compile-optimizer`. See the [batching rules](../../docs/optimizers.md#muon-matrix-batching).
 
 Both Muon and its accompanying AdamW parameters use the selected LR schedule;
 warmup and cosine decay are the default. `--lr-schedule constant` is also available.
 The schedule supplies the `optimizer.lr` step control through
 `RuntimeOptimizerConfig`; task layouts, state allocations and training graphs
 remain reusable. Resume continues the schedule at the restored training step.
-See the [runtime optimizer contract](../../../docs/optimizers.md#runtime-hyperparameters)
+See the [runtime optimizer contract](../../docs/optimizers.md#runtime-hyperparameters)
 for other adjustable hyperparameters and parameter-group bindings.
 
 ## Optional block compilation
@@ -89,7 +89,7 @@ still share one store key; compilation does not change optimizer ownership or
 checkpoint tensor names.
 
 ```sh
-TORCH_LOGS=graph_breaks,recompiles python -m examples.nanogpt.training.train \
+TORCH_LOGS=graph_breaks,recompiles python -m examples.training.train \
   --device cuda --dtype bfloat16 --compile-blocks \
   --out-dir runs/nanogpt-compiled
 ```
@@ -100,7 +100,7 @@ checks; it is not an optimized-kernel benchmark. Each block requires full-graph
 capture, so unsupported operations or selected kernels raise instead of silently
 selecting partial compilation. Optional Attention implementations must support
 the installed Torch/compiler version. The framework's
-[training adapter guide](../../../tierweave/training/adapters/README.md) describes
+[training adapter guide](../../tierweave/training/adapters/README.md) describes
 the compile boundary and backend restrictions.
 
 Compilation is lazy: initial forward and gradient-enabled replay calls may each
@@ -121,10 +121,10 @@ on one host of a TP optimizer microgroup.
 It preserves independent Muon matrix units, parameter ownership and per-block
 offload; it does not merge buckets or wait for unrelated blocks to become ready.
 Scheduling, transfers, candidate commit and weight publication remain outside
-the compiled computation. See the [optimizer contract](../../../docs/optimizers.md).
+the compiled computation. See the [optimizer contract](../../docs/optimizers.md).
 
 ```sh
-TORCH_LOGS=graph_breaks,recompiles python -m examples.nanogpt.training.train \
+TORCH_LOGS=graph_breaks,recompiles python -m examples.training.train \
   --device cuda --dtype bfloat16 --optimizer muon --compile-optimizer \
   --optimizer-matrix-batch-bytes 16777216 \
   --out-dir runs/nanogpt-compiled-optimizer
@@ -141,11 +141,11 @@ settings on resume; saved parameter and optimizer-state names stay unchanged.
 ## CPU smoke run
 
 ```sh
-python -m examples.nanogpt.training.train \
+python -m examples.training.train \
   --device cpu --steps 2 --out-dir runs/nanogpt-smoke
 ```
 
-The default [model configuration](../configs/smoke.json) uses two layers, four heads,
+The default [model configuration](../model/nanogpt/configs/smoke.json) uses two layers, four heads,
 embedding width 64, sequence length 32 and vocabulary size 128, with separate
 [smoke training settings](configs/smoke.json). With no
 `--data-dir`, batches are sampled from a synthetic cyclic token sequence.
@@ -158,7 +158,7 @@ Use a separate output directory for a fresh run. To exercise the other update
 policy:
 
 ```sh
-python -m examples.nanogpt.training.train \
+python -m examples.training.train \
   --device cpu --optimizer muon --steps 2 --out-dir runs/nanogpt-muon
 ```
 
@@ -167,7 +167,7 @@ python -m examples.nanogpt.training.train \
 Prepare an existing UTF-8 text file with a character vocabulary:
 
 ```sh
-python -m examples.nanogpt.training.prepare \
+python -m examples.training.prepare \
   --input /path/to/input.txt --output-dir data/local-text
 ```
 
@@ -183,7 +183,7 @@ Training reads vocabulary size from `meta.json` unless an explicit
 with a longer context:
 
 ```sh
-python -m examples.nanogpt.training.train \
+python -m examples.training.train \
   --data-dir data/local-text --device cpu --dtype float32 \
   --n-layer 2 --n-head 4 --n-embd 64 --block-size 64 \
   --batch-size 2 --microbatches 2 --steps 20 \
@@ -196,9 +196,9 @@ size explicitly; pickle metadata is not loaded. For a matching GPT-2-tokenized
 corpus, select both the model and its training settings:
 
 ```sh
-python -m examples.nanogpt.training.train \
-  --model-config examples/nanogpt/configs/gpt2.json \
-  --config examples/nanogpt/training/configs/gpt2.json \
+python -m examples.training.train \
+  --model-config examples/model/nanogpt/configs/gpt2.json \
+  --config examples/training/configs/gpt2.json \
   --data-dir /path/to/tokens --vocab-size 50257 --max-pinned-mib 3072 \
   --device cuda --out-dir runs/nanogpt-gpt2
 ```
@@ -221,14 +221,14 @@ explicitly.
 Two local CPU workers:
 
 ```sh
-NPROC_PER_NODE=2 bash examples/nanogpt/training/launch.sh \
+NPROC_PER_NODE=2 bash examples/training/launch.sh \
   --device cpu --steps 2 --out-dir runs/nanogpt-dp-smoke
 ```
 
 Four local GPU workers on prepared text:
 
 ```sh
-PYTHON=/path/to/python NPROC_PER_NODE=4 bash examples/nanogpt/training/launch.sh \
+PYTHON=/path/to/python NPROC_PER_NODE=4 bash examples/training/launch.sh \
   --device cuda --dtype bfloat16 \
   --data-dir data/local-text --out-dir runs/nanogpt-text-gpu
 ```
@@ -287,7 +287,7 @@ backpressure measurements on the target system; async does not guarantee zero
 training overhead. For example:
 
 ```sh
-python -m examples.nanogpt.training.train \
+python -m examples.training.train \
   --device cpu --steps 10 --save-interval 5 \
   --checkpoint-mode async --checkpoint-staging-mib 256 \
   --out-dir runs/nanogpt-async
@@ -305,7 +305,7 @@ publishes its checksummed files through a completion manifest and `latest.json`.
 Resume from either the output directory or an explicit `step_XXXXXXXX` directory:
 
 ```sh
-python -m examples.nanogpt.training.train \
+python -m examples.training.train \
   --device cpu --resume runs/nanogpt-smoke \
   --steps 4 --out-dir runs/nanogpt-smoke
 ```
@@ -321,9 +321,9 @@ the store's restored version. Saves use a shared filesystem and require the same
 state layout. Changing topology during restore is not implemented. The separate
 [RMSNorm weight importer](../inference/README.md#cached-text-generation) does not
 load these DCP checkpoints or restore optimizer/training state. The
-[checkpointing guide](../../../docs/checkpointing.md#asynchronous-persistence-and-staging)
+[checkpointing guide](../../docs/checkpointing.md#asynchronous-persistence-and-staging)
 describes the common API, completion/error handling and scaling boundaries.
 
-See [validation boundaries](../../../docs/validation.md) for recorded tests.
+See [validation boundaries](../../docs/validation.md) for recorded tests.
 CUDA/NCCL execution, NVIDIA GPU throughput and convergence need measurements on the
 target setup.

@@ -5,9 +5,9 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from examples.nanogpt.model import NanoGPTConfig, build_model
-from examples.nanogpt.training.config import TrainConfig
-from examples.nanogpt.training.train import parse_args
+from examples.model.nanogpt import NanoGPTConfig, build_model
+from examples.training.config import TrainConfig
+from examples.training.train import parse_args
 
 
 class NanoGPTCompileConfigTests(unittest.TestCase):
@@ -44,7 +44,7 @@ class NanoGPTCompiledTrainingTests(unittest.TestCase):
     def test_deep_model_does_not_exhaust_one_forward_code_cache(self):
         import torch
         from tierweave.training import Microbatch
-        from examples.nanogpt.training.session import causal_loss_sum, make_session
+        from examples.training.session import causal_loss_sum, make_session
 
         config = NanoGPTConfig(vocab_size=17, block_size=3, n_layer=12, n_head=1, n_embd=4)
         training = TrainConfig(steps=2, batch_size=1, microbatches=1,
@@ -60,7 +60,7 @@ class NanoGPTCompiledTrainingTests(unittest.TestCase):
     def test_two_updates_match_full_model_with_dropout_ties_and_checkpoint_state(self):
         import torch
         from tierweave.training import Microbatch
-        from examples.nanogpt.training.session import causal_loss_sum, make_session
+        from examples.training.session import causal_loss_sum, make_session
 
         for policy in ("retain", "recompute"):
             with self.subTest(policy=policy):

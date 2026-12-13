@@ -4,7 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from examples.nanogpt.inference.generate import load_tokenizer
+from examples.inference.generate import load_tokenizer
 
 
 class TokenizerTests(unittest.TestCase):

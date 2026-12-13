@@ -75,7 +75,7 @@ failure invalidates the link. Unconfirmed native work retains its buffers,
 and recovery requires healthy process groups. Application code controls request
 routing, rollout retirement and retries.
 
-The [nanoGPT GRPO recipe](../../examples/nanogpt/README.md#online-grpo)
+The [GRPO recipe](../../examples/grpo/README.md)
 publishes a dense policy to separate rollout workers. With two rollout ranks,
 the plan partitions attention and MLP weights for TP inference. Each new
 rollout supplies the training worker with sampled actions and their behavior

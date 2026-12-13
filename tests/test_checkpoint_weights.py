@@ -10,9 +10,9 @@ import unittest
 class CheckpointWeightTests(unittest.TestCase):
     def test_updated_logits_from_resident_and_streamed_checkpoints(self):
         import torch
-        from examples.nanogpt.model import NanoGPTConfig, build_model
-        from examples.nanogpt.training.config import TrainConfig
-        from examples.nanogpt.training.session import causal_loss_sum, make_session
+        from examples.model.nanogpt import NanoGPTConfig, build_model
+        from examples.training.config import TrainConfig
+        from examples.training.session import causal_loss_sum, make_session
         from tierweave.inference import InferenceEngine, ModelLimits, TorchModelAdapter
         from tierweave.training import Microbatch
         from tierweave.training.checkpointing import CheckpointManager

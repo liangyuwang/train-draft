@@ -2,8 +2,8 @@
 import importlib.util
 import unittest
 
-from examples.nanogpt.grpo.rollout import copy_rewards, rollout_adapter, sample_rollout
-from examples.nanogpt.model import NanoGPTConfig, build_model
+from examples.grpo.rollout import copy_rewards, rollout_adapter, sample_rollout
+from examples.model.nanogpt import NanoGPTConfig, build_model
 
 
 @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch is required")
