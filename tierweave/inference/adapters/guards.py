@@ -14,14 +14,13 @@ import sys
 from types import FunctionType, GetSetDescriptorType, MethodType
 from typing import Any, Mapping, Sequence
 
-from ...core.module_effects import ForwardRNGContract
+from ...core.module_effects import ForwardRNGContract, binding_matches, module_binding
 from ...core.parameter_layout import get_parameter_layout_contract, validate_parameter_layout_contract
 
 
 _ABSENT = object()
 _DYNAMIC = object()
 _PLAIN_TYPES = (str, int, float, bool, type(None), tuple, frozenset, bytes)
-_IDENTITY_TYPES = (*_PLAIN_TYPES, FunctionType, MethodType)
 _METADATA = ("_tierweave_component_info", "_tierweave_component_binding", "_tierweave_contracts_unknown",
              "_tierweave_parameter_sharding_contract", "parallel_group", "parallel_process_group",
              "parallel_signature", "parallel_adapter", "parallel_communication", "parallel_routing",
@@ -33,10 +32,6 @@ _HOOKS = ("_forward_pre_hooks", "_forward_hooks", "_forward_hooks_with_kwargs",
 _STATE_CONFIGURATION = ("cache_key", "cache_spec_static", "cache_specs_static")
 _LAYOUT_ATTRIBUTES = ("parameter_layout_contract", "_tierweave_parameter_layout_contract")
 _PREPARED_ATTRIBUTES = ("forward", *_METADATA, *_LAYOUT_ATTRIBUTES)
-
-
-def _identity(value: Any) -> Any:
-    return getattr(value, "__func__", value)
 
 
 def _configuration_value(value: Any) -> bool:
@@ -116,12 +111,12 @@ class _DecodeModelGuard:
                 if type(hooks) not in (dict, OrderedDict) or hooks:
                     return None
                 plan.empty.append(hooks)
-            for name, original, _ in metadata:
+            for name, _, _, original, _ in metadata:
                 value = namespace.get(name, _ABSENT)
                 if value is _ABSENT or (type(type(value)) is type and type(value) in (*_PLAIN_TYPES, MethodType)):
                     continue
                 # Bound class methods have an immutable __func__. An instance
-                # record can gain its own __func__, which changes _identity().
+                # record can gain its own __func__, changing its binding.
                 if value is not original:
                     return None
                 records[id(value)] = value
@@ -218,7 +213,7 @@ class PreparedModelGuards:
         access = {id(child): self._prepare_attribute_access(child) for child in modules}
         self._modules = tuple(
             (child, type(child), tuple(child._modules.items()), tuple(child._parameters.items()), tuple(child._buffers.items()),
-             tuple((name, _identity(getattr(child, name, _ABSENT)), access[id(child)][name])
+             tuple((name, *module_binding(getattr(child, name, _ABSENT)), access[id(child)][name])
                    for name in ("forward", *_METADATA)))
             for child in modules)
         self._configuration_guards: dict[tuple[int, str], tuple[Any, str, Any, bool]] = {}
@@ -366,14 +361,18 @@ class PreparedModelGuards:
             direct = classes_current and type(child) is cls and cls in self._class_mros
             namespace = child.__dict__ if direct else None
             direct = direct and type(namespace) is dict
-            for name, original, default in metadata:
+            for name, implementation, receiver, original, default in metadata:
                 if direct and default is not _DYNAMIC:
                     current = namespace.get(name, default)
                     if current is _ABSENT and original is _ABSENT:
                         continue
-                    if type(current) in _IDENTITY_TYPES and _identity(current) is original:
+                    # Only functions read through the class bind to the child.
+                    if type(current) is FunctionType and name not in namespace:
+                        if current is implementation and receiver is child and original is None:
+                            continue
+                    elif type(current) in _PLAIN_TYPES and current is original and receiver is None:
                         continue
-                if _identity(getattr(child, name, _ABSENT)) is not original:
+                if not binding_matches(getattr(child, name, _ABSENT), implementation, receiver, original):
                     kind = "mode or implementation" if name == "forward" else "metadata"
                     raise RuntimeError(f"Model {kind} changed; rebuild the inference adapter")
         for owner, name, original, identity in self._configuration_guards.values():

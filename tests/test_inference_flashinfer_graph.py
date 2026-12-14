@@ -251,6 +251,62 @@ class FlashInferDecodeGraphTests(unittest.TestCase):
                 result = engine.decode(("left", "right"), torch.tensor(appended)[:, None])
                 torch.testing.assert_close(result, reference(torch.tensor(rows))[:, -1:], rtol=.003, atol=.003)
 
+    def test_shared_prefix_can_exceed_physical_page_count_in_prefill_and_decode(self):
+        torch = self.torch
+        for batches in ((), (2,)):
+            with self.subTest(batches=batches):
+                engine, reference = self.engine(batches=batches)
+                backend = next(iter(engine.adapter.cache_backends.values()))
+                storage = backend._metadata.tensors["indices"]
+                pointer, size = storage.data_ptr(), engine.adapter.nbytes
+                prefix = torch.arange(12).reshape(1, 12)
+                engine.create("root")
+                engine.prefill(("root",), prefix)
+                engine.fork("root", ("a", "b"))
+                engine.release("root")
+                self.assertEqual(engine.cache.used_pages, 6)
+                continuation = torch.tensor([[12, 13, 14], [15, 16, 17]])
+                with torch.no_grad():
+                    expected = reference(torch.cat((prefix.expand(2, -1), continuation), dim=1))[:, -3:]
+                decoded = engine.decode(("a", "b"), continuation[:, :1])
+                self.assertEqual(engine.cache.used_pages, 8)
+                self.assertEqual(self.appends[-1][4], [0, 7, 14])
+                appended = engine.prefill(("b", "a"), continuation.flip(0)[:, 1:])
+                torch.testing.assert_close(torch.cat((decoded, appended.flip(0)), dim=1), expected,
+                                           rtol=1e-2, atol=3e-3)
+                self.assertEqual(engine.cache.used_pages, 10)
+                self.assertEqual(self.appends[-1][4], [0, 8, 16])
+                self.assertEqual(engine.adapter.nbytes, size)
+                self.assertEqual(backend._metadata.tensors["indices"].data_ptr(), pointer)
+                if batches:
+                    self.assertEqual(self.graphs[-1].calls, 1)
+                    self.assertEqual(self.graph_wrappers[-1].buffers[1].data_ptr(), pointer)
+                for key in ("a", "b"):
+                    engine.release(key)
+                self.assertEqual(engine.cache.used_pages, 0)
+                engine.close()
+
+    def test_shared_partial_tail_reaches_reference_limit_without_overwriting_parent(self):
+        torch = self.torch
+        engine, reference = self.engine(batches=(3,))
+        engine.create("parent")
+        prefix = torch.arange(15)[None, :]
+        engine.prefill(("parent",), prefix)
+        children = ("b", "a", "c")
+        engine.fork("parent", children)
+        with self.assertRaisesRegex(ValueError, "max_batch_size"):
+            engine.cache.reserve(("parent", *children), 1)
+        self.assertEqual(engine.cache.used_pages, 8)
+        tokens = torch.tensor([[21], [23], [25]])
+        result = engine.decode(children, tokens)
+        self.assertEqual(self.appends[-1][4], [0, 8, 16, 24])
+        self.assertEqual(engine.cache.used_pages, 11)
+        self.assertEqual(self.graph_wrappers[0].buffers[1].numel(), 24)
+        parent = engine.decode(("parent",), torch.tensor([[27]]))
+        with torch.no_grad():
+            expected = reference(torch.cat((prefix.expand(4, -1), torch.tensor([[21], [23], [25], [27]])), dim=1))
+        torch.testing.assert_close(torch.cat((result, parent)), expected[:, -1:], rtol=1e-2, atol=3e-3)
+
     def test_compact_greedy_output_uses_one_whole_model_replay(self):
         from tierweave.inference import GenerationRows
 
@@ -297,6 +353,10 @@ class FlashInferDecodeGraphTests(unittest.TestCase):
             with self.subTest(matches=matches), patch.object(graph, "matches", return_value=matches):
                 token = tokens[:, length:length + 1]
                 begin = len(self.events)
+                embedding = engine.adapter.module.embedding.token
+                with patch.object(embedding, "forward", reference.embedding.token.forward):
+                    with self.assertRaisesRegex(RuntimeError, "implementation"):
+                        engine.decode(("a",), token)
                 with block.register_forward_hook(lambda *args: None):
                     with self.assertRaisesRegex(RuntimeError, "Model hooks changed"):
                         engine.decode(("a",), token)

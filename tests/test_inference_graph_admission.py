@@ -152,6 +152,16 @@ class InferenceGraphAdmissionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unmodified local dense GPT"):
             self.adapter(model, **self.cache_options)
 
+    def test_rebound_cache_check_cannot_authorize_model_replay(self):
+        from copy import deepcopy
+        from tierweave.modeling.gpt import build_gpt
+
+        model = build_gpt(self.config).eval()
+        block = model.blocks[0]
+        block._check_cache_declaration = deepcopy(block)._check_cache_declaration
+        with self.assertRaisesRegex(ValueError, "unmodified local dense GPT"):
+            self.adapter(model, **self.cache_options)
+
     def test_standard_tp_attention_has_no_flashinfer_cache_backend(self):
         for rank in (0, 1):
             with self.subTest(rank=rank):

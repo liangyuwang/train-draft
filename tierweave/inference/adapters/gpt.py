@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Any, Mapping, Sequence
 
 from ...core.communication import GroupSpec
-from ...core.module_effects import get_forward_rng_contract
+from ...core.module_effects import binding_matches, get_forward_rng_contract
 from ...modeling.gpt.components.registry import get_component_binding
 from ...modeling.gpt.model import PagedDecodeGraph
 from ..backends.computation import PreparedComputation
@@ -168,6 +168,8 @@ def gpt_adapter(model: Any, *, dtype: Any = None,
         options[name] = dict(values)
     if "decode_graph_batch_sizes" in options.get("flashinfer", {}):
         raise TypeError("decode_graph_batch_sizes is a model adapter option")
+    if {"max_batch_size", "max_seq_len"}.intersection(options.get("flashinfer", {})):
+        raise TypeError("FlashInfer batch and sequence limits are set by the engine and model")
     if decode_graph_batch_sizes is not None:
         from ..backends.flashinfer import _graph_batches
 
@@ -376,7 +378,7 @@ def gpt_adapter(model: Any, *, dtype: Any = None,
         and not adapter._original_buffers and not adapter._packs and adapter._injection.slots is not None
         and not adapter._guards.has_hooks
         and get_forward_rng_contract(model) is decode_recipe.forward
-        and all(getattr(getattr(nodes[path], name, None), "__func__", None) is implementation
+        and all(binding_matches(getattr(nodes[path], name, None), implementation, nodes[path])
                 for path, name, implementation in decode_recipe.cache_checks)
         and all(module.max_norm is None for _, module in adapter._guards.nodes if type(module) is torch.nn.Embedding)
     )
@@ -385,13 +387,14 @@ def gpt_adapter(model: Any, *, dtype: Any = None,
                          "and no hooks, compiled calls or component graphs")
     if decode_eligible and decode_graph_batch_sizes != ():
         adapter.bind_weight_residency = adapter._bind_weight_residency
-    resolved = False
+    batch_limit = None
     if requests or automatic:
+        adapter.memory_depends_on_batch_size = True
         for _, module in adapter._guards.nodes:
             adapter._guards.add_attributes(module, ("_compiled_call_impl",))
         explicit_requests = dict(requests)
         def resolve_execution(operations, *, num_pages, page_size, max_batch_size):
-            nonlocal resolved
+            nonlocal batch_limit
             if not num_pages:
                 if decode_graph_batch_sizes:
                     raise ValueError("Decode graphs require an engine with KV pages")
@@ -411,7 +414,8 @@ def gpt_adapter(model: Any, *, dtype: Any = None,
                 geometry = (spec.schema, spec.num_heads, spec.head_dim)
                 if geometry not in eligible:
                     eligible[geometry] = supports_auto(spec, adapter.cache_dtype, operations,
-                                                       num_pages=num_pages, page_size=page_size)
+                        num_pages=num_pages, page_size=page_size, max_batch_size=max_batch_size,
+                        max_seq_len=adapter.limits.max_seq_len)
                 return eligible[geometry]
             if local and not compiled:
                 for key, query_dtype in automatic.items():
@@ -427,18 +431,16 @@ def gpt_adapter(model: Any, *, dtype: Any = None,
                     batches = decode_graph_batch_sizes
             elif decode_graph_batch_sizes:
                 raise ValueError("Model decode graphs require eligible FlashInfer attention for every layer")
-            if any(batch > max_batch_size for batch in batches):
-                raise ValueError("Decode graph batch exceeds the model batch capacity")
             selected_options["decode_graph_batch_sizes"] = batches
             # Validate options even when auto declines, without imposing native
             # address limits on a cache that will execute through ordinary Torch.
             describe_memory(num_pages=num_pages if selected else 1, page_size=page_size if selected else 1,
-                **selected_options)
+                            max_batch_size=max_batch_size, max_seq_len=adapter.limits.max_seq_len, **selected_options)
             adapter._decode_batches = batches
             requests.clear()
             requests.update(selected)
             options["flashinfer"] = selected_options
-            resolved = True
+            batch_limit = max_batch_size
             # Local selection is observable without exposing native objects.
             # Distributed explicit choices are already model declarations;
             # PP stages can have different state keys and local geometries.
@@ -450,7 +452,7 @@ def gpt_adapter(model: Any, *, dtype: Any = None,
         def prepare_backends(operations):
             from ..backends.flashinfer import FlashInferBackend
 
-            if not resolved:
+            if batch_limit is None:
                 raise RuntimeError("Resolve inference execution before preparing cache backends")
             shared, result = {}, {}
             try:
@@ -478,19 +480,23 @@ def gpt_adapter(model: Any, *, dtype: Any = None,
         # site. Compatible attention layers and tied projections share storage.
         compute_instances = tuple(dict.fromkeys(tuple(request[1:]) for request in (*projections, *mixtures)))
 
-        def describe_memory(*, num_pages, page_size):
+        def describe_memory(*, num_pages, page_size, max_batch_size=None):
             result = {}
-            if num_pages and automatic and not resolved:
+            if batch_limit is not None and max_batch_size not in (None, batch_limit):
+                raise ValueError("Execution selection changed; rebuild the inference adapter")
+            max_batch_size = batch_limit or max_batch_size
+            if num_pages and automatic and batch_limit is None:
                 result["cache.auto"] = None
-            batches = adapter._decode_batches if resolved else decode_graph_batch_sizes
+            batches = adapter._decode_batches if batch_limit is not None else decode_graph_batch_sizes
             if batches:
-                if max(batches) > num_pages:
-                    raise ValueError("Decode graph batch exceeds the cache page capacity")
+                from ..backends.flashinfer import _graph_batches
+
+                _graph_batches(batches, min(num_pages, max_batch_size or num_pages))
                 # Static token and position inputs plus the captured logits.
                 result["decode_graph.payload"] = sum(batches) * (
                     16 + adapter.output_width * adapter.output_dtype.itemsize)
                 result["decode_graph.native_pool"] = None
-            elif num_pages and not resolved and batches is None and decode_eligible and adapter._all_resident:
+            elif num_pages and batch_limit is None and batches is None and decode_eligible and adapter._all_resident:
                 result["decode_graph.auto"] = None
             if graph_rows:
                 payload = 0
@@ -529,6 +535,7 @@ def gpt_adapter(model: Any, *, dtype: Any = None,
 
                 for index in range(len(cache_geometries)):
                     declared = describe_cache_memory(num_pages=num_pages, page_size=page_size,
+                        max_batch_size=max_batch_size, max_seq_len=adapter.limits.max_seq_len,
                         **options.get("flashinfer", {}))
                     result.update((f"host.cache.{index}.{name.removeprefix('host.')}" if name.startswith("host.")
                                    else f"cache.{index}.{name}", value) for name, value in declared.items())

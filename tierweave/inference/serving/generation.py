@@ -10,6 +10,10 @@ from typing import Any, Iterator
 from ..contracts import FP32_MAX, FP32_MIN_NORMAL
 
 
+class SessionNotFoundError(KeyError):
+    """The serving endpoint has no session to release under this name."""
+
+
 @dataclass(frozen=True)
 class SamplingParams:
     temperature: float = 0.0
@@ -106,4 +110,4 @@ class GenerationHandle:
         return self.stream()
 
 
-__all__ = ("SamplingParams", "TokenEvent", "GenerationResult", "GenerationHandle")
+__all__ = ("SamplingParams", "TokenEvent", "GenerationResult", "GenerationHandle", "SessionNotFoundError")

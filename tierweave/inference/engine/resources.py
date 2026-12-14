@@ -163,7 +163,10 @@ def plan_inference(adapter: InferenceAdapter, *, device_type: str = "cpu",
                   for name, value in adapter.parameters.items())
     kv = 2 * num_pages * page_size * adapter.cache_dtype.itemsize * sum(
         spec.num_heads * spec.head_dim for spec in adapter.cache_specs)
-    declared = adapter.memory_requirements(num_pages=num_pages, page_size=page_size)
+    bounds = {"num_pages": num_pages, "page_size": page_size}
+    if getattr(adapter, "memory_depends_on_batch_size", False) is True:
+        bounds["max_batch_size"] = max_batch_size
+    declared = adapter.memory_requirements(**bounds)
     if not isinstance(declared, Mapping):
         raise TypeError("Adapter memory requirements must be a mapping")
     if any(not isinstance(name, str) or not name or name.strip() != name

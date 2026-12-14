@@ -6,7 +6,7 @@ physical KV storage or native communication implementations.
 
 | Source | Responsibility |
 | --- | --- |
-| [generation.py](generation.py) | `SamplingParams`, `TokenEvent`, `GenerationResult` and `GenerationHandle` |
+| [generation.py](generation.py) | `SamplingParams`, `TokenEvent`, `GenerationResult`, `GenerationHandle` and `SessionNotFoundError` |
 | [scheduler.py](scheduler.py) | `InferenceServing`: bounded admission, batching, sampling, retained sessions and safe retirement |
 | [worker.py](worker.py) | `run_serving_worker`: ordered distributed follower execution and stop/engine ownership |
 | [routing.py](routing.py) | `InferenceRouter`: DP replica selection, session affinity and retirement accounting |

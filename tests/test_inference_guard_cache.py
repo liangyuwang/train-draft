@@ -81,6 +81,56 @@ class InferenceGuardCacheTests(unittest.TestCase):
                 adapter.check()
         adapter.check()
 
+    def test_method_checks_preserve_the_effective_receiver(self):
+        from copy import deepcopy
+
+        adapter = self.adapter()
+        token, block = self.model.embedding.token, self.model.blocks[0]
+        for owner, name, message in ((token, "forward", "implementation"), (block, "cache_specs", "metadata")):
+            original = getattr(owner, name)
+            other = getattr(deepcopy(owner), name)
+            self.assertIs(original.__func__, other.__func__)
+            with self.subTest(name=name), patch.object(owner, name, original):
+                adapter.check()
+                for changed in (other, original.__func__):
+                    setattr(owner, name, changed)
+                    with self.assertRaisesRegex(RuntimeError, message):
+                        adapter.check()
+            adapter.check()
+
+    def test_dynamic_method_lookup_rechecks_receiver(self):
+        token = self.model.embedding.token
+        original = token.forward
+        current = original
+        with patch.object(type(token), "forward", property(lambda module: current)):
+            adapter = self.adapter()
+            adapter.check()
+            current = original.__func__.__get__(self.torch.nn.Embedding(19, 8))
+            with self.assertRaisesRegex(RuntimeError, "implementation"):
+                adapter.check()
+
+    def test_callable_identity_and_declared_function_are_both_guarded(self):
+        class Wrapper:
+            def __init__(self, method):
+                self.__func__ = method.__func__
+                self.__self__ = method.__self__
+
+            def __call__(self, *args, **kwargs):
+                return self.__func__(self.__self__, *args, **kwargs)
+
+        token = self.model.embedding.token
+        original = token.forward
+        token.forward = Wrapper(original)
+        adapter = self.adapter()
+        adapter.check()
+        for changed in (Wrapper(original), staticmethod(original.__func__), original.__func__):
+            with patch.object(token, "forward", changed), self.assertRaisesRegex(RuntimeError, "implementation"):
+                adapter.check()
+        for name in ("__func__", "__self__"):
+            with patch.object(token.forward, name, object()), self.assertRaisesRegex(RuntimeError, "implementation"):
+                adapter.check()
+        adapter.check()
+
     def test_removed_class_metadata_is_observed(self):
         cls = type(self.model)
         group = object()

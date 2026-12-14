@@ -7,7 +7,7 @@ from typing import Any, NamedTuple, Sequence
 
 from .config import GPTComponents, GPTConfig
 from .composition import BlockFactory, ExecutionPart, GPTBuilder, ModelFactory
-from ...core.module_effects import ForwardRNGContract, declare_composed_forward_rng
+from ...core.module_effects import ForwardRNGContract, binding_matches, declare_composed_forward_rng, module_binding
 from ...core.model_state import KVCacheSpec
 from ...core.pipeline_layout import PipelineLayout
 
@@ -57,14 +57,14 @@ def build_transformer_block(builder: GPTBuilder, layer_index: int) -> Any:
             # the reference through deepcopy's existing module memo.
             self._cache_source = (self.attention,)
             declaration = getattr(self.attention, "cache_spec", None)
-            self._cache_declaration = getattr(declaration, "__func__", declaration)
+            self._cache_declaration = module_binding(declaration)
             self._cache_identity = self.cache_key
             self._cache_specs = (declaration(self.cache_key),) if self.cache_specs_static else None
 
         def _check_cache_declaration(self):
             declaration = getattr(self.attention, "cache_spec", None)
             if (self.attention is not self._cache_source[0] or self.cache_key != self._cache_identity
-                    or getattr(declaration, "__func__", declaration) is not self._cache_declaration):
+                    or not binding_matches(declaration, *self._cache_declaration)):
                 raise RuntimeError("Static block cache declaration changed; rebuild the model")
 
         def cache_specs(self):
@@ -204,8 +204,7 @@ def _build_gpt_sequence(builder: GPTBuilder, *, split_blocks: bool, pipeline=Non
                 )))
                 declare_composed_forward_rng(self.head, (self.head.norm, self.head.projection))
             self._cache_blocks = tuple(local_blocks(self))
-            self._cache_block_declarations = tuple(getattr(getattr(block, "cache_specs", None), "__func__",
-                                                           getattr(block, "cache_specs", None))
+            self._cache_block_declarations = tuple(module_binding(getattr(block, "cache_specs", None))
                                                    for block in self._cache_blocks)
             self.cache_specs_static = all(getattr(block, "cache_specs_static", False) is True
                                           for block in self._cache_blocks)
@@ -219,7 +218,7 @@ def _build_gpt_sequence(builder: GPTBuilder, *, split_blocks: bool, pipeline=Non
                 raise RuntimeError("Static model cache composition changed; rebuild the model")
             for block, expected in zip(self._cache_blocks, self._cache_block_declarations):
                 declaration = getattr(block, "cache_specs", None)
-                if getattr(declaration, "__func__", declaration) is not expected:
+                if not binding_matches(declaration, *expected):
                     raise RuntimeError("Static block cache provider changed; rebuild the model")
 
         def cache_specs(self):

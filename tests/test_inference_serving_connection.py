@@ -7,9 +7,10 @@ from threading import Event, Thread
 import unittest
 from unittest.mock import Mock, patch
 
-from tierweave.inference.backends.connection import ServingClient, serve_connection, _MAX_MESSAGE_BYTES
+from tierweave.inference.backends.connection import ServingClient, serve_connection, _encode, _MAX_MESSAGE_BYTES
+from tierweave.inference.serving.routing import InferenceRouter
 from tierweave.inference.serving.scheduler import InferenceServing
-from tierweave.inference.serving.generation import SamplingParams
+from tierweave.inference.serving.generation import SamplingParams, SessionNotFoundError
 from test_inference_serving import _Engine
 
 
@@ -100,6 +101,45 @@ class SessionControlTests(_ConnectionTestCase):
             self.client.release_session("user", timeout=5)
         self.assertEqual(self.service.release_session.call_count, 3)
         self.assertFalse(self.client._controls)
+
+    def test_create_failure_disables_admission_despite_late_successful_release(self):
+        entered, proceed = self.pause_release()
+        with self.assertRaises(TimeoutError):
+            self.client.release_session("user", timeout=0)
+        self.assertTrue(entered.wait(5))
+        self.service.available = False
+        self.service.create_session.side_effect = RuntimeError("service stopped")
+        with self.assertRaisesRegex(RuntimeError, "service stopped"):
+            self.client.create_session("another")
+        self.assertFalse(self.client.available)
+        # A different outstanding RPC can still deliver an older status.
+        self.service.available = True
+        pending, = (future for _, future in self.client._controls.values())
+        proceed.set()
+        pending.result(5)
+        self.assertFalse(self.client.available)
+        with self.assertRaisesRegex(RuntimeError, "unavailable"):
+            self.client.submit([1])
+        self.service.submit.assert_not_called()
+
+    def test_malformed_error_fails_the_current_release_and_connection(self):
+        def malformed(message):
+            if message["op"] == "reply":
+                message["error"].pop("type")
+            return _encode(message)
+
+        self.service.release_session.side_effect = KeyError("storage")
+        with patch("tierweave.inference.backends.connection._encode", side_effect=malformed):
+            with self.assertRaisesRegex(RuntimeError, "Invalid serving error"):
+                self.client.release_session("user", timeout=5)
+        self.assertFalse(self.client.available)
+        self.assertFalse(self.client._controls)
+
+    def test_invalid_availability_cannot_acknowledge_release(self):
+        self.service.available = "false"
+        with self.assertRaisesRegex(RuntimeError, "availability"):
+            self.client.release_session("user", timeout=5)
+        self.assertFalse(self.client.available)
 
     def test_disconnect_clears_pending_release_after_timeout(self):
         entered, _ = self.pause_release()
@@ -294,6 +334,56 @@ class ServingConnectionTests(_ConnectionTestCase):
             worker.join(5)
         self.assertFalse(worker.is_alive())
         self.assertTrue(service._failure is not None)
+
+    def test_idle_release_failure_reaches_router_before_new_work_can_use_replica(self):
+        client, service, engine, _, _, _ = self.pair()
+        router = InferenceRouter((client,))
+        session = router.create_session("agent")
+        router.generate([1], SamplingParams(max_new_tokens=1), session_id=session, timeout=5)
+        with patch.object(engine, "release", side_effect=KeyError(session)) as release:
+            with self.assertRaisesRegex(KeyError, session):
+                router.release_session(session, timeout=5)
+            self.assertFalse(service.available)
+            self.assertFalse(client.available)
+            with self.assertRaisesRegex(RuntimeError, "No inference replica"):
+                router.submit([2])
+            with self.assertRaisesRegex(ValueError, "already in use"):
+                router.create_session(session)
+            with self.assertRaisesRegex(RuntimeError, "release inference router"):
+                router.close()
+            with self.assertRaisesRegex(RuntimeError, "release inference resources"):
+                client.close()
+            release.assert_called_once()
+
+    def test_only_the_session_table_can_confirm_missing_remote_sessions(self):
+        client, _, engine, _, _, _ = self.pair()
+        name = "a'quoted' sess\N{LATIN SMALL LETTER I WITH ACUTE}on"
+        with self.assertRaises(SessionNotFoundError) as caught:
+            client.release_session(name, timeout=5)
+        self.assertEqual(caught.exception.args, (name,))
+        self.assertIsInstance(caught.exception, KeyError)
+        self.assertTrue(client.available)
+        client.create_session(name)
+        client.generate([1], SamplingParams(max_new_tokens=1), session_id=name, timeout=5)
+        with patch.object(engine, "release", side_effect=SessionNotFoundError(name)):
+            with self.assertRaisesRegex(RuntimeError, "release session storage"):
+                client.release_session(name, timeout=5)
+            self.assertFalse(client.available)
+
+    def test_invalid_completion_status_fails_both_waiters(self):
+        client, _, _, _, _, _ = self.pair()
+
+        def malformed(message):
+            if message["op"] == "done":
+                message.pop("available")
+            return _encode(message)
+
+        with patch("tierweave.inference.backends.connection._encode", side_effect=malformed):
+            handle = client.submit([1], SamplingParams(max_new_tokens=1))
+            for future in (handle.future, handle.retired):
+                with self.assertRaisesRegex(RuntimeError, "availability"):
+                    future.result(5)
+        self.assertFalse(client.available)
 
     def test_connection_loss_fails_outstanding_retirement(self):
         gate = Event()

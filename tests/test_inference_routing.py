@@ -10,7 +10,9 @@ from weakref import ref
 
 from tierweave.inference.contracts import ModelLimits
 from tierweave.inference.serving.routing import InferenceRouter
-from tierweave.inference.serving.generation import GenerationHandle, GenerationResult, SamplingParams, TokenEvent, _END
+from tierweave.inference.serving.generation import (
+    GenerationHandle, GenerationResult, SamplingParams, SessionNotFoundError, TokenEvent, _END,
+)
 
 
 class _Replica:
@@ -38,6 +40,8 @@ class _Replica:
         self.released.append((session_id, timeout))
         if self.release_error is not None:
             raise self.release_error
+        if session_id not in self.sessions:
+            raise SessionNotFoundError(session_id)
         self.sessions.remove(session_id)
 
     def submit(self, prompt_tokens, sampling_params, *, request_id, session_id=None):
@@ -209,6 +213,35 @@ class InferenceRouterTests(unittest.TestCase):
         router.release_session("retained", timeout=1)
         self.assertFalse(router._sessions)
         router.close()
+
+    def test_release_key_error_does_not_confirm_session_retirement(self):
+        endpoint = _Replica()
+        router = InferenceRouter((endpoint,), max_sessions=1)
+        router.create_session("user")
+        # Even a cleanup key matching the session ID proves nothing about
+        # whether the endpoint has finished releasing KV.
+        endpoint.release_error = KeyError("user")
+        with self.assertRaises(KeyError) as caught:
+            router.release_session("user")
+        self.assertIs(caught.exception, endpoint.release_error)
+        with self.assertRaisesRegex(RuntimeError, "closing"):
+            router.submit([1], session_id="user")
+        with self.assertRaises(Full):
+            router.create_session("other")
+        endpoint.release_error = None
+        router.release_session("user")
+        router.create_session("user")
+        router.close()
+
+    def test_close_reports_session_cleanup_key_error_and_closes_owned_replicas(self):
+        endpoint = _Replica()
+        router = InferenceRouter((endpoint,), own_replicas=True)
+        router.create_session("user")
+        endpoint.release_error = KeyError("page")
+        with self.assertRaisesRegex(RuntimeError, "release inference router") as caught:
+            router.close()
+        self.assertIs(caught.exception.__cause__, endpoint.release_error)
+        self.assertTrue(endpoint.closed)
 
     def test_invalid_session_name_does_not_close_an_existing_route(self):
         class CustomName(str):

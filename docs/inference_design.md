@@ -684,7 +684,10 @@ The router passes the remaining timeout to the endpoint. A timeout during
 handoff can occur before the endpoint receives the release. Retry
 `release_session` or close the router to complete cleanup. The router reserves
 the name until it confirms release, including when a failed turn has already
-lost its history.
+lost its history. An endpoint that has already retired the session can
+acknowledge its absence with `SessionNotFoundError`. A storage failure such
+as a missing KV page can also raise `KeyError`. The router propagates that
+failure and keeps the route closed to new turns.
 
 `serve_connection` and `ServingClient` adapt caller-established standard-library
 `multiprocessing.Connection` endpoints, including Pipe or Listener/Client. They
@@ -696,6 +699,10 @@ is outstanding, the client shares it across retries and rejects creation of a
 new session with that name. A lost connection fails outstanding retirement
 acknowledgements and leaves remote reclamation unconfirmed.
 Close waits for service cleanup and follows its existing engine-ownership option.
+Use matching client and server versions. [Protocol version 2](../tierweave/inference/backends/README.md)
+reports endpoint availability on session replies as well as generation
+completion. A stopped replica leaves the routing pool before the caller
+observes the failed release. Other available replicas can accept new work.
 
 Call blocking serving/client/router methods from application threads. Future
 callbacks run on completion threads and must not synchronously wait for other
@@ -766,7 +773,8 @@ admitted turn closes that session after the current engine call completes;
 partially appended turns are not rolled back to their starting history.
 `release_session` cancels a live job and waits for safe cache release on the
 serving worker. Its optional timeout stops waiting, not the release request.
-Unknown or already released session IDs raise `KeyError`. A cancelled asyncio
+Unknown or already released session IDs raise `SessionNotFoundError`, a
+`KeyError` subclass exported by `tierweave.inference`. A cancelled asyncio
 wait can finish before worker cleanup; `handle.retired`, explicit release or
 service close provides the completion boundary. Service close also releases idle sessions, including
 when the engine is borrowed. If completion cannot be confirmed, resources stay
@@ -837,7 +845,10 @@ Resource options are supplied separately from model construction, for example
 The adapter copies these mappings at construction and forwards them to the
 selected backend, which owns defaults and validation. The default remains
 32 MiB per prefill/decode workspace; compatible layers share the allocation.
-Wrappers only retain backend-owned scratch views, not retired invocation tensors.
+The [metadata bound](../tierweave/inference/backends/README.md) accounts for
+each branch's logical page references, including repeated uses of shared
+prefix pages. The physical KV pool still stores each shared page once.
+Wrappers retain only backend-owned scratch views.
 Upstream wrapper-private scratch is additional library overhead.
 The cache prepares one native plan per compatible backend on the compute lane
 before calling the model. Exact unchanged metadata can reuse the plan across

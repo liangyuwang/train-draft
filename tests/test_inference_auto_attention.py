@@ -103,6 +103,9 @@ class AutoAttentionInferenceTests(unittest.TestCase):
     def test_invalid_options_and_setup_failure_are_not_silently_ignored(self):
         with self.assertRaisesRegex(TypeError, "model adapter option"):
             self.adapter(backend_options={"flashinfer": {"decode_graph_batch_sizes": (1,)}})
+        for key in ("max_batch_size", "max_seq_len"):
+            with self.subTest(key=key), self.assertRaisesRegex(TypeError, "engine and model"):
+                self.adapter(backend_options={"flashinfer": {key: 1}})
         adapter = self.adapter(decode_graph_batch_sizes=(7,))
         with patch("tierweave.inference.backends.flashinfer.supports_auto", return_value=True), \
                 self.assertRaisesRegex(ValueError, "batch capacity"):

@@ -64,8 +64,9 @@ class PagedKVCache:
 
     def __init__(self, specs: tuple[KVCacheSpec, ...], *, num_pages: int, page_size: int,
                  max_seq_len: int, dtype: Any, device: Any, model_version: int = 0,
-                 backends: Mapping[str, Any] | None = None) -> None:
+                 backends: Mapping[str, Any] | None = None, max_batch_size: int | None = None) -> None:
         validate_cache_geometry(specs, num_pages, page_size, max_seq_len)
+        self._max_batch_size = None if max_batch_size is None else _positive(max_batch_size, "max_batch_size")
         self.num_pages, self.page_size, self.max_seq_len = num_pages, page_size, max_seq_len
         if type(model_version) is not int or model_version < 0:
             raise ValueError("model_version must be a nonnegative integer")
@@ -95,7 +96,11 @@ class PagedKVCache:
             for backend in self._backend_instances:
                 tensors = {key: (self._storage.tensors[key, "key"], self._storage.tensors[key, "value"])
                            for key, value in self.backends.items() if value is backend}
-                backend.prepare_cache(num_pages, page_size, tensors)
+                if getattr(backend, "memory_depends_on_batch_size", False) is True:
+                    backend.prepare_cache(num_pages, page_size, tensors, max_batch_size=max_batch_size,
+                                          max_seq_len=max_seq_len)
+                else:
+                    backend.prepare_cache(num_pages, page_size, tensors)
         except BaseException:
             self.close()
             raise
@@ -197,6 +202,8 @@ class PagedKVCache:
         """
         if not isinstance(sequence_ids, tuple) or not sequence_ids:
             raise ValueError("sequence_ids must be a nonempty tuple")
+        if self._max_batch_size is not None and len(sequence_ids) > self._max_batch_size:
+            raise ValueError("KV append exceeds the prepared max_batch_size")
         for sequence_id in sequence_ids:
             _sequence_id(sequence_id)
         if len(set(sequence_ids)) != len(sequence_ids):

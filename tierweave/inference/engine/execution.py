@@ -58,7 +58,6 @@ class InferenceEngine:
         self.weights = weights
         self._keys = adapter.parameter_keys
         self._model_version = model_version
-        self.max_batch_size = max_batch_size
         self._operations = operations
         self._lock = Lock()
         self._closed = False
@@ -146,7 +145,7 @@ class InferenceEngine:
                         prepare_weights(probe)
                     if self.plan.num_pages:
                         self.cache = PagedKVCache(adapter.cache_specs, num_pages=self.plan.num_pages,
-                                                 page_size=self.plan.page_size,
+                                                 page_size=self.plan.page_size, max_batch_size=self.max_batch_size,
                                                  max_seq_len=self.limits.max_seq_len, dtype=adapter.cache_dtype,
                                                  device=self.device, model_version=model_version,
                                                  backends=adapter.cache_backends)
@@ -240,6 +239,10 @@ class InferenceEngine:
     @property
     def plan(self):
         return self._plan
+
+    @property
+    def max_batch_size(self) -> int:
+        return self._plan.max_batch_size
 
     @property
     def max_batch_tokens(self) -> int:

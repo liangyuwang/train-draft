@@ -221,7 +221,8 @@ class TorchModelAdapter:
         self._resolved_execution = (capacity, description)
         return description
 
-    def memory_requirements(self, *, num_pages: int, page_size: int) -> Mapping[str, int | None]:
+    def memory_requirements(self, *, num_pages: int, page_size: int,
+                            max_batch_size: int | None = None) -> Mapping[str, int | None]:
         """Describe owned storage before preparation, without allocating tensors.
 
         Unknown backend storage stays explicit, including lazy allocations that
@@ -232,6 +233,8 @@ class TorchModelAdapter:
         """
         if type(num_pages) is not int or num_pages < 0 or type(page_size) is not int or page_size < 1:
             raise ValueError("Memory requirements need a valid cache capacity")
+        if max_batch_size is not None and (type(max_batch_size) is not int or max_batch_size < 1):
+            raise ValueError("max_batch_size must be a positive integer")
         self.check()
         buffers = {id(value): value for value in self._original_buffers.values()}
         requirements = {"frozen_buffers": sum(value.numel() * self._buffer_dtypes[identifier].itemsize
@@ -243,7 +246,10 @@ class TorchModelAdapter:
             if self._prepare_compute is not None:
                 extra["compute_backends"] = None
         else:
-            extra = self._describe_memory(num_pages=num_pages, page_size=page_size)
+            bounds = {"num_pages": num_pages, "page_size": page_size}
+            if max_batch_size is not None:
+                bounds["max_batch_size"] = max_batch_size
+            extra = self._describe_memory(**bounds)
             if not isinstance(extra, Mapping):
                 raise TypeError("Memory requirements must be a mapping of names to byte counts or None")
         for name, value in extra.items():

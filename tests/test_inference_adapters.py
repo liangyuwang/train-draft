@@ -40,6 +40,23 @@ class InferenceAdapterTests(unittest.TestCase):
             torch.testing.assert_close(result.values, model(tokens)[:, 1])
             self.assertNotIn("adapter.cache_backends", dict(engine.plan.persistent_bytes))
 
+    def test_scorer_rejects_forward_bound_to_another_instance(self):
+        from tierweave.inference import InferenceEngine, ModelLimits, ScoreSelection, TorchModelAdapter
+
+        torch = self.torch
+        model = torch.nn.Embedding.from_pretrained(torch.ones(4, 4)).eval()
+        other = torch.nn.Embedding.from_pretrained(torch.full((4, 4), 2.)).eval()
+        adapter = TorchModelAdapter(model, limits=ModelLimits(4, 8), cache_specs=(),
+                                    call_kwargs=lambda positions, cache: {}, supports_score_full=True)
+        tokens, selection = torch.tensor([[1, 2]]), ScoreSelection(((0, 1),))
+        with InferenceEngine(adapter, num_pages=0) as engine:
+            expected = engine.score_full(tokens, selection=selection).values
+            torch.testing.assert_close(expected, model(tokens)[:, 1])
+            with patch.object(model, "forward", other.forward):
+                with self.assertRaisesRegex(RuntimeError, "implementation"):
+                    engine.score_full(tokens, selection=selection)
+            torch.testing.assert_close(engine.score_full(tokens, selection=selection).values, expected)
+
     def test_paged_only_attention_rejects_zero_pages_before_native_preparation(self):
         from tierweave.inference import InferenceEngine, gpt_adapter, plan_inference
         from tierweave.modeling.gpt import build_gpt, GPTComponents

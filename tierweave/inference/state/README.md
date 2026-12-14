@@ -35,6 +35,11 @@ does not discover or implement a parallel strategy.
 
 The cache gives each native backend its stable physical KV tensor pairs after
 allocation. Backends implement `prepare_cache`, `run` and idempotent `close`.
+A cache can also take `max_batch_size`, a positive integer bounding rows per
+append. The engine supplies its prepared limit. Standalone caches default to
+`None` and rely on page availability. A backend declaring
+`memory_depends_on_batch_size = True` receives `max_batch_size` and
+`max_seq_len` in `prepare_cache` for sizing shared-prefix metadata.
 A backend with per-batch planning implements `plan_metadata(batch)`. Preparing
 reservation views calls each distinct planner on the consuming lane before
 model forward. Layers sharing a backend use the same plan. Model positions

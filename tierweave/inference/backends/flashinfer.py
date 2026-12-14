@@ -18,10 +18,29 @@ from ...runtime.memory import PinnedPool
 
 
 _DEFAULT_WORKSPACE_BYTES = 32 << 20
+_INT32_MAX = (1 << 31) - 1
+
+
+def _check_limits(*limits: int | None) -> None:
+    if any(value is not None and (type(value) is not int or value < 1) for value in limits):
+        raise ValueError("FlashInfer cache and batch limits must be positive integers")
+
+
+def _reference_capacity(num_pages: int, page_size: int, max_batch_size: int | None,
+                        max_seq_len: int | None) -> int:
+    # After copy-on-write, each of r appending rows has at least one
+    # private page. Any row can reference at most P - r + 1 pages, and
+    # no more than its context limit L. The bound r * min(L, P - r + 1)
+    # grows linearly up to P - L + 1, then follows a concave parabola.
+    rows = min(num_pages, max_batch_size or num_pages)
+    limit = num_pages if max_seq_len is None else (max_seq_len + page_size - 1) // page_size
+    peak = min(rows, max(num_pages - limit + 1, (num_pages + 1) // 2))
+    return peak * min(limit, num_pages - peak + 1)
 
 
 def supports_auto(spec: KVCacheSpec, dtype: Any, device_operations: Any, *,
-                  num_pages: int | None = None, page_size: int | None = None) -> bool:
+                  num_pages: int | None = None, page_size: int | None = None,
+                  max_batch_size: int | None = None, max_seq_len: int | None = None) -> bool:
     """Setup-only admission without tensors, wrappers or kernel execution.
 
     Keep automatic selection within the common paged-attention geometry. This
@@ -29,10 +48,10 @@ def supports_auto(spec: KVCacheSpec, dtype: Any, device_operations: Any, *,
     failures during native preparation or execution still propagate to callers.
     Explicit selection retains the backend's own, potentially wider admission.
     """
-    if any(value is not None and (type(value) is not int or value < 1)
-           for value in (num_pages, page_size)):
-        raise ValueError("FlashInfer cache capacity must have positive pages and page_size")
-    if num_pages is not None and page_size is not None and num_pages * page_size > (1 << 31) - 1:
+    _check_limits(num_pages, page_size, max_batch_size, max_seq_len)
+    if num_pages is not None and page_size is not None and (
+            num_pages * page_size > _INT32_MAX
+            or _reference_capacity(num_pages, page_size, max_batch_size, max_seq_len) > _INT32_MAX):
         return False
     device = device_operations.device
     if (not isinstance(spec, KVCacheSpec) or spec.schema != "attention.kv.nhd.v1"
@@ -75,12 +94,12 @@ def default_decode_graph_batches(max_batch_size: int, num_pages: int) -> tuple[i
     return batches if batches[-1] == capacity else (*batches, capacity)
 
 
-def _graph_batches(values: tuple[int, ...], num_pages: int | None = None) -> tuple[int, ...]:
+def _graph_batches(values: tuple[int, ...], capacity: int | None = None) -> tuple[int, ...]:
     if (not isinstance(values, tuple) or any(type(value) is not int or value < 1 for value in values)
             or len(set(values)) != len(values)):
         raise ValueError("decode_graph_batch_sizes must be distinct positive integers in a tuple")
-    if num_pages is not None and any(value > num_pages for value in values):
-        raise ValueError("Decode graph batch exceeds the cache page capacity")
+    if capacity is not None and any(value > capacity for value in values):
+        raise ValueError("Decode graph batch exceeds the prepared cache batch capacity")
     return values
 
 
@@ -90,17 +109,24 @@ def _workspace_counts(workspace_bytes: int) -> dict[str, int]:
     return {phase: workspace_bytes for phase in ("prefill", "decode")}
 
 
-def _metadata_counts(num_pages: int, page_size: int) -> dict[str, int]:
-    if any(type(value) is not int or value < 1 for value in (num_pages, page_size)):
-        raise ValueError("FlashInfer cache capacity must have positive pages and page_size")
-    if num_pages * page_size > (1 << 31) - 1:
-        raise ValueError("FlashInfer cache addresses must fit int32")
-    return {"indptr": num_pages + 1, "indices": num_pages, "last": num_pages,
-            "qo_indptr": num_pages + 1, "rows": num_pages * page_size,
-            "positions": num_pages * page_size}
+def _metadata_counts(num_pages: int, page_size: int, max_batch_size: int | None,
+                     max_seq_len: int | None) -> dict[str, int]:
+    _check_limits(num_pages, page_size, max_batch_size, max_seq_len)
+    if num_pages is None or page_size is None:
+        raise ValueError("FlashInfer cache capacity requires num_pages and page_size")
+    rows = min(num_pages, max_batch_size or num_pages)
+    references = _reference_capacity(num_pages, page_size, max_batch_size, max_seq_len)
+    tokens = num_pages * page_size
+    if tokens > _INT32_MAX or references > _INT32_MAX:
+        raise ValueError("FlashInfer cache addresses and page reference offsets must fit int32")
+    if max_seq_len is not None:
+        tokens = min(tokens, rows * max_seq_len)
+    return {"indptr": rows + 1, "indices": references, "last": rows,
+            "qo_indptr": rows + 1, "rows": tokens, "positions": tokens}
 
 
 def describe_memory(*, num_pages: int, page_size: int,
+                    max_batch_size: int | None = None, max_seq_len: int | None = None,
                     workspace_bytes: int = _DEFAULT_WORKSPACE_BYTES,
                     decode_graph_batch_sizes: tuple[int, ...] = ()) -> dict[str, int | None]:
     """The same explicit allocation geometry used by native preparation.
@@ -108,8 +134,9 @@ def describe_memory(*, num_pages: int, page_size: int,
     Native wrapper-private allocations are not specified by the public kernel
     API and remain unknown. This function imports no tensor or kernel library.
     """
-    metadata_bytes = 4 * sum(_metadata_counts(num_pages, page_size).values())
-    _graph_batches(decode_graph_batch_sizes, num_pages)
+    counts = _metadata_counts(num_pages, page_size, max_batch_size, max_seq_len)
+    metadata_bytes = 4 * sum(counts.values())
+    _graph_batches(decode_graph_batch_sizes, counts["last"])
     return {"workspace": sum(_workspace_counts(workspace_bytes).values()),
             "metadata": metadata_bytes, "host.metadata": metadata_bytes, "native_workspace": None}
 
@@ -144,6 +171,7 @@ class FlashInferBackend:
 
     # Both eager and captured attention read paged KV directly.
     requires_torch_indices = False
+    memory_depends_on_batch_size = True
 
     def __init__(self, spec: KVCacheSpec, dtype: Any, device_operations: Any, *,
                  workspace_bytes: int = _DEFAULT_WORKSPACE_BYTES,
@@ -227,13 +255,13 @@ class FlashInferBackend:
         self._host_upload = None
 
     def prepare_cache(self, num_pages: int, page_size: int,
-                      tensors: Mapping[str, tuple[Any, Any]]) -> None:
+                      tensors: Mapping[str, tuple[Any, Any]], *,
+                      max_batch_size: int | None = None, max_seq_len: int | None = None) -> None:
         """Bind one cache's fixed capacity before execution, without page data.
 
-        First-stage sequences have disjoint pages. Consequently a nonempty
-        batch has at most num_pages rows/page references and at most
-        num_pages * page_size appended tokens. Shared-prefix allocators need
-        their own explicitly larger reference-capacity contract.
+        Forked rows can reference the same prefix pages. Their append
+        slots stay disjoint. Direct callers without batch or sequence
+        bounds reserve for every append that can fit in the page pool.
         """
         import torch
 
@@ -241,11 +269,12 @@ class FlashInferBackend:
             raise RuntimeError("FlashInfer backend is closed")
         if self._prepare_drain_error is not None:
             raise RuntimeError("FlashInfer preparation completion was not confirmed") from self._prepare_drain_error
-        counts = _metadata_counts(num_pages, page_size)
-        _graph_batches(self._graph_batches, num_pages)
+        counts = _metadata_counts(num_pages, page_size, max_batch_size, max_seq_len)
+        _graph_batches(self._graph_batches, counts["last"])
         geometry = (num_pages, page_size)
         if self._geometry is not None:
-            if geometry != self._geometry:
+            if geometry != self._geometry or any(count > self._metadata.tensors[name].numel()
+                                                 for name, count in counts.items()):
                 raise ValueError("FlashInfer cache geometry changed; rebuild the backend")
             if self._graph_batches and (self._pages.keys() != tensors.keys() or any(
                     original.data_ptr() != current.data_ptr() for key, pair in tensors.items()
@@ -324,11 +353,12 @@ class FlashInferBackend:
         self._wait_host_metadata()
         self._plan_signature = self._planned_call = None
         self._plan_generation += 1
-        num_pages, page_size = self._geometry
+        _, page_size = self._geometry
         counts = tuple((length + query_length + page_size - 1) // page_size for length in lengths)
         tokens_count, references = rows_count * query_length, sum(counts)
         storage = self._metadata.tensors
-        if rows_count > num_pages or references > num_pages or tokens_count > storage["rows"].numel():
+        if (rows_count > storage["last"].numel() or references > storage["indices"].numel()
+                or tokens_count > storage["rows"].numel()):
             raise ValueError("FlashInfer batch exceeds the prepared cache metadata capacity")
         layout = pages, counts, query_length
         changed_layout = layout != self._layout_signature

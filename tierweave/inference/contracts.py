@@ -182,6 +182,8 @@ class InferenceAdapter(WeightAdapter, Protocol):
     resource accounting without allocating native resources. Its immutable tuple
     result participates in distributed setup agreement. Unresolved automatic
     resources remain unknown in allocation-free memory previews.
+    Adapters declaring ``memory_depends_on_batch_size = True`` also accept
+    ``max_batch_size`` in memory_requirements for pre-selection previews.
     An optional ``prepare_weights(lease)`` hook prepares weight-dependent
     resources once after loading. An optional ``prepare_decode(lease, cache)`` binds
     calculations requiring both the loaded weights and the newly allocated empty

@@ -17,7 +17,7 @@ from uuid import uuid4
 
 from ..backends.distributed import CommandRejected
 from ..contracts import FP32_MAX, GenerationRows
-from .generation import GenerationHandle, GenerationResult, SamplingParams, TokenEvent, _END
+from .generation import GenerationHandle, GenerationResult, SamplingParams, SessionNotFoundError, TokenEvent, _END
 
 
 @dataclass
@@ -186,17 +186,23 @@ class InferenceServing:
         """Cancel any job and wait for the worker to safely release its cache.
 
         A timeout only stops waiting; release remains requested. Unknown or
-        already released sessions raise KeyError.
+        already released sessions raise SessionNotFoundError, a KeyError.
         """
         if current_thread() is self._worker:
             raise RuntimeError("release_session must be called outside the serving worker")
         with self._condition:
-            session = self._sessions[session_id]
+            session = self._sessions.get(session_id)
+            if session is None:
+                raise SessionNotFoundError(session_id)
             session.closing = True
             if session.busy is not None:
                 self._live[session.busy].cancelled.set()
             self._condition.notify()
-        session.released.result(timeout)
+        try:
+            session.released.result(timeout)
+        except SessionNotFoundError as error:
+            # A lower layer cannot acknowledge retirement of a serving session.
+            raise RuntimeError("Failed to release session storage") from error
 
     def submit(self, prompt_tokens: Sequence[int], sampling_params: SamplingParams | None = None,
                *, request_id: str | None = None, session_id: str | None = None) -> GenerationHandle:

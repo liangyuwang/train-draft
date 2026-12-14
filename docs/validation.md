@@ -1,5 +1,43 @@
 # Validation boundaries
 
+## Shared KV references, model bindings and session release
+
+On 2026-12-14, CPU validation used Python 3.11.10 and PyTorch 2.5.1 with
+one OpenMP and MKL thread per process. Full discovery ran 2,678 tests with
+2,627 passes and 51 skips. All 23 additional tests passed. The skipped
+cases and reasons matched `8fbf88d` and covered GPU and NCCL execution,
+optional kernels, compiled artifacts and Inductor prerequisites.
+The focused run passed 318 tests and skipped three. With site packages
+disabled, 39 tests passed and 286 were skipped. FlashInfer and graph replay
+used CPU doubles. This run does not establish native GPU accuracy, memory
+peaks or throughput.
+
+- [Ordinary and replayed decode](../tests/test_inference_flashinfer_graph.py)
+  matched full forward with 14 page references occupying eight physical
+  pages in a 12-page pool. Reordered prefill used 16 references. Three
+  branches reached the prepared limit of 24 references while preserving
+  the parent's partial tail. [Memory previews](../tests/test_inference_memory_declarations.py)
+  covered 280 combinations of pool, batch and context limits, int32
+  overflow and rejection one byte below the declared budget.
+- A separate CPU exercise used seed 197, 196 cache configurations and
+  70 operations per configuration. It included 2,013 forks, 722 appends
+  with copied tails and 147 appends with more references than physical
+  pages. All 1,012 rollbacks and 3,713 rejected appends preserved committed
+  lengths and page counts. Declared metadata and workspace bytes matched
+  the allocated buffers. Releasing all sequences returned every page.
+- [A CPU embedding](../tests/test_inference_adapters.py) rejected another
+  instance's `forward` and returned the original scores after restoration.
+  [Model guards](../tests/test_inference_guard_cache.py) covered ordinary
+  and revision-based checks, dynamic lookup and callable wrappers. A
+  changed receiver blocked both replay and fallback before KV append.
+- [Connection tests](../tests/test_inference_serving_connection.py) used
+  real local pipes with CPU test engines. Malformed replies failed pending
+  waiters and an older success could not restore a stopped endpoint.
+  A separate two-replica check injected a release `KeyError`. The failed
+  release ran once, its session stayed closed to new turns and the healthy
+  replica completed 31 new requests. The client rejected a version 1
+  handshake.
+
 ## OPD and GRPO weight exports
 
 On 2026-12-14, CPU validation used Python 3.11.10 and PyTorch 2.5.1 with

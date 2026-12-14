@@ -63,6 +63,13 @@ forward or warm guards. Before execution selection, automatic backend/graph
 storage is explicitly unknown. Engine setup resolves the choice before enforcing
 its memory budget, so selected buffers are counted before allocation.
 
+Adapters that declare `memory_depends_on_batch_size = True` receive the plan's
+`max_batch_size` in `memory_requirements`. This lets GPT preview the
+[shared-prefix index capacity](../backends/README.md) before selection.
+Direct inspection without this argument uses the resolved batch limit, or
+the physical page count if selection is still pending. After preparation,
+`engine.max_batch_size` is a read-only property backed by that plan.
+
 GPT declarations deduplicate compatible cache geometries and prepared compute
 instances. FlashInfer Attention uses the backend's own workspace/metadata sizing
 functions for both preview and allocation. Native scratch and derived layouts
@@ -221,6 +228,12 @@ lookups. Class changes invalidate this access shortcut, then normal lookup
 compares the effective value against the original expectation. They do not
 automatically reject a model whose guarded values remain unchanged. Descriptors,
 custom attribute handlers and registered-slot collisions retain normal lookup.
+
+Python methods must retain both their function and their receiver. Repeated
+lookups on the same instance are valid. Binding the same implementation to
+another instance can change the weights it reads, so admission rejects that
+change before ordinary execution or graph replay. Callable wrappers must also
+keep their own identity and any declared method binding.
 
 After successful local whole-model capture, a hook-free model with ordinary
 Python attribute lookup can reuse a validated set of bindings. On supported

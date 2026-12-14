@@ -64,9 +64,10 @@ the supplied computation state. An Attention without `cache_spec()` is rejected 
 cached execution. Ordinary calls retain the original Tensor-only training path,
 including custom factories; execution parts remain training declarations.
 
-The default components declare static state geometry. Blocks/models prepare those
-specifications once and guard their known module/provider references; ordinary
-cached forward calls do not rediscover declarations. Custom dynamic providers
+The default components declare static state geometry. Blocks and models prepare
+those specifications once and guard each provider's function and receiver.
+Deep copies use their own corresponding modules. Ordinary cached forward
+calls do not rediscover declarations. Custom dynamic providers
 retain validation unless they explicitly promise `cache_spec_static` (Attention)
 or `cache_specs_static` (Block) metadata. Changing a static declaration requires
 rebuilding the model and its execution adapter.

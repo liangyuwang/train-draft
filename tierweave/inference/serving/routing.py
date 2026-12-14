@@ -15,7 +15,7 @@ from typing import Any, Sequence
 from uuid import uuid4
 from weakref import ref
 
-from .generation import GenerationHandle, GenerationResult, SamplingParams
+from .generation import GenerationHandle, GenerationResult, SamplingParams, SessionNotFoundError
 
 
 @dataclass
@@ -168,13 +168,15 @@ class InferenceRouter:
             raise TypeError("session_id must be text")
         deadline = None if timeout is None else monotonic() + timeout
         with self._condition:
-            route = self._sessions[session_id]
+            route = self._sessions.get(session_id)
+            if route is None:
+                raise SessionNotFoundError(session_id)
             route.closing = True
             # Wait only for handoff. The release RPC itself cancels active jobs.
             if not self._condition.wait_for(lambda: not route.dispatching, timeout):
                 raise TimeoutError("Session endpoint call is still in progress")
             if self._sessions.get(session_id) is not route:
-                raise KeyError(session_id)
+                raise SessionNotFoundError(session_id)
             route.dispatching = True
         # Waiting for native completion must not hold the router lock: retiring
         # request callbacks also remove their bounded routing state.
@@ -183,7 +185,7 @@ class InferenceRouter:
             remaining = None if deadline is None else max(0., deadline - monotonic())
             self.replicas[route.replica].release_session(session_id, timeout=remaining)
             released = True
-        except KeyError:
+        except SessionNotFoundError:
             # Cancellation or a failed generation may already have retired the
             # underlying session.
             released = True
@@ -325,7 +327,7 @@ class InferenceRouter:
         for identifier in sessions:
             try:
                 self.release_session(identifier)
-            except KeyError:
+            except SessionNotFoundError:
                 pass  # A concurrent explicit release already retired this route.
             except BaseException as error:
                 if first_error is None:
