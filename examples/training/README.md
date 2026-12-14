@@ -14,7 +14,7 @@ implementation owners.
 | --- | --- |
 | [__init__.py](__init__.py) | Package description |
 | [config.py](config.py) | Validated training settings, JSON loading, LR schedule and resume compatibility |
-| [train.py](train.py) | CLI overrides, distributed setup, training/evaluation loop and checkpoint cadence |
+| [train.py](train.py) | CLI overrides, distributed setup, run directory checks, training/evaluation loop and checkpoint cadence |
 | [distribution.py](distribution.py) | Data, tensor, sequence, context and expert layouts, gradient ownership and optimizer groups |
 | [pipeline.py](pipeline.py) | Stage-local training and evaluation for PP and virtual chunks |
 | [session.py](session.py) | TierWeave block adapter, optimizer policy, parameter ownership and evaluation |
@@ -74,7 +74,11 @@ Both Muon and its accompanying AdamW parameters use the selected LR schedule;
 warmup and cosine decay are the default. `--lr-schedule constant` is also available.
 The schedule supplies the `optimizer.lr` step control as a float, including
 when the JSON file uses an integer such as `"min_lr": 0`. The original values
-remain in the resume metadata. Parameters with the same optimizer and decay
+remain in the resume metadata. Before creating training subgroups, all workers
+compare the resume contract, current settings and resolved paths using the
+checkpoint metadata digest. Object key order can differ. Use the same JSON
+number representation on every worker, since `0` and `0.0` have different
+digests. Parameters with the same optimizer and decay
 policy share an immutable `RuntimeOptimizerConfig` within a session. Each
 step resolves the current rate while retaining task layouts, state allocations
 and training graphs. Resume continues the schedule at the restored training step.
@@ -343,7 +347,8 @@ framework stores logical state descriptions separately from physical layout
 constraints, loads into independent CPU staging, and validates every provider
 on every rank before applying state. DCP writes the tensor data; the framework
 publishes its checksummed files through a completion manifest and `latest.json`.
-Resume from either the output directory or an explicit `step_XXXXXXXX` directory:
+To continue in place, pass the run directory or the explicit step named by
+its current `latest.json` to `--resume`.
 
 ```sh
 python -m examples.training.train \
@@ -351,7 +356,26 @@ python -m examples.training.train \
   --steps 4 --out-dir runs/nanogpt-smoke
 ```
 
-Here `--steps 4` means four total completed updates, not four additional updates.
+Here `--steps 4` means four total completed updates. To branch from an older
+step, give the new run its own output directory. For example, after the
+two-step smoke run and the continuation above, fork from step two with
+
+```sh
+python -m examples.training.train \
+  --device cpu --resume runs/nanogpt-smoke/step_00000002 \
+  --steps 4 --out-dir runs/nanogpt-branch
+```
+
+Use one writer per run directory. Before replacing `config.json` or training,
+rank zero checks the restored run and step against the output's publication
+pointer and shares any failure with all ranks. An alias for the same run
+directory is allowed. A different run at the same step cannot reuse the
+directory. Choose a new output directory if the pointer is missing or damaged
+but previous settings or checkpoint directories remain. The CLI refuses to
+replace linked run metadata and reserves step directory names regardless of
+case, including future steps. It replaces `config.json` atomically after the
+checks pass.
+
 Repeat the original model/training configs, dataset and CLI overrides when resuming. The
 same model, optimizer policy, data contents, worker topology and device type are
 required; stopping step, logging/checkpoint cadence, persistence mode and staging

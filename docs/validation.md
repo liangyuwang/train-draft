@@ -1,5 +1,37 @@
 # Validation boundaries
 
+## Training startup and checkpoint resume
+
+On 2026-12-14 full discovery on the working tree based on `4305003` ran
+2,600 tests with 51 skips and no failures. The CPU environment used Python
+3.11.10 and PyTorch 2.5.1 with one OpenMP and MKL thread. Skips covered GPU
+execution, NCCL, optional kernels, compiled artifacts and Inductor build
+prerequisites. Of 79 focused tests, 78 passed and one required CUDA placement
+and host transfers. With site packages disabled, 14 configuration, preparation
+and launcher tests passed.
+
+- The [control tests](../tests/test_nanogpt_control.py) check that two Gloo
+  ranks accept different mapping orders, reject numeric representation
+  mismatches and report invalid metadata on both ranks. Seven additional
+  two-process CLI runs covered a `min_lr` mismatch, synchronous and asynchronous
+  saves, continuation from a run or its explicit latest step, branching and
+  two rejected output paths. The mismatched run created no output. File hashes
+  stayed unchanged after rejected historical and cross-run writes.
+- The [training CLI tests](../tests/test_nanogpt_cli.py) reproduce an attempt
+  to publish step four over a run already at step five. On a case-insensitive
+  volume both a single-process CPU run and a two-process Gloo run resumed
+  through a case variant of the run directory. Both Gloo ranks rejected
+  mixed-case paths inside an existing checkpoint and at the next step's
+  directory. The rejected runs left file hashes unchanged. A separate CPU
+  check injected a configuration replacement failure and supplied a malformed
+  pointer. Each failure left the original files intact and emitted no training
+  events.
+- A three-step CPU run with dropout 0.2 saved synchronously at step one using
+  `4305003`, resumed with the updated code for an asynchronous save at step
+  two, then resumed with `4305003` for step three. Losses, learning rates and
+  the entire final checkpoint payload matched uninterrupted training with
+  `4305003` exactly. The v2 contract preserved integer `min_lr=0`.
+
 ## Backend shutdown and distributed serving
 
 On 2026-12-14 the working tree based on `90d2909` ran 2,597 tests with

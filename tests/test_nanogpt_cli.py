@@ -17,6 +17,48 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class NanoGPTConfigTests(unittest.TestCase):
+    def test_output_guard_protects_the_run_and_its_checkpoint_paths(self):
+        from examples.training.train import _check_output
+        from tierweave.training.checkpointing import CheckpointInfo
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            run = root / "run"
+            run.mkdir()
+            (run / "step_1").write_text("unrelated log")
+            _check_output(run, None)
+            settings = run / "config.json"
+            settings.write_text("prior settings")
+            with self.assertRaisesRegex(FileExistsError, "--out-dir"):
+                _check_output(run, None)
+            current = run / "step_00000005"
+            current.mkdir()
+            (current / "manifest.json").write_text("{}")
+            restored = CheckpointInfo(5, current, {})
+            latest = run / "latest.json"
+            latest.write_text('{"step":5,"checkpoint":"step_00000005"}')
+            with self.assertRaisesRegex(ValueError, "pointer"):
+                _check_output(run, restored)
+            for output in (run, current, current / "data" / "branch", run / "step_00000006",
+                           run / "STEP_00000005" / "data" / "branch", run / "Step_00000006"):
+                with self.subTest(output=output), self.assertRaisesRegex(FileExistsError, "--out-dir"):
+                    _check_output(output, None)
+            _check_output(run / "branch", restored)
+            self.assertFalse((run / "branch").exists())
+            self.assertEqual(settings.read_text(), "prior settings")
+
+    def test_output_guard_does_not_replace_linked_run_files(self):
+        from examples.training.train import _check_output
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            for name in ("latest.json", "config.json"):
+                run = root / name.removesuffix(".json")
+                run.mkdir()
+                (run / name).symlink_to(root / "missing")
+                with self.subTest(name=name), self.assertRaisesRegex(FileExistsError, "linked"):
+                    _check_output(run, None)
+
     def test_integer_rates_keep_resume_metadata_and_emit_float_controls(self):
         from dataclasses import replace
         from types import SimpleNamespace
@@ -103,13 +145,18 @@ class NanoGPTConfigTests(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec("torch"), "Requires an existing PyTorch runtime")
 class NanoGPTCLITests(unittest.TestCase):
-    def run_train(self, output, *arguments):
+    def run_train(self, output, *arguments, expected_error=None):
         result = subprocess.run([sys.executable, "-B", "-m", "examples.training.train",
             "--out-dir", str(output), "--n-layer", "1", "--n-head", "2", "--n-embd", "16",
             "--block-size", "8", "--batch-size", "2", "--microbatches", "2",
             "--dropout", ".2", "--eval-interval", "1", "--eval-batches", "1", *arguments],
             cwd=ROOT, env=dict(os.environ, OMP_NUM_THREADS="1", MKL_NUM_THREADS="1"),
             text=True, capture_output=True, timeout=60)
+        if expected_error is not None:
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn(expected_error, result.stderr)
+            self.assertEqual(result.stdout, "")
+            return
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return [json.loads(line) for line in result.stdout.splitlines()]
 
@@ -165,6 +212,36 @@ class NanoGPTCLITests(unittest.TestCase):
                 first = read_payload(complete / "step_00000004")
                 second = read_payload(resumed / "step_00000004")
                 self.assert_nested_equal(first, second)
+
+    def test_only_the_output_runs_latest_checkpoint_can_resume_in_place(self):
+        with tempfile.TemporaryDirectory(prefix="tierweave-nanogpt-resume-") as directory:
+            source, branch = Path(directory) / "source", Path(directory) / "branch"
+            self.run_train(source, "--steps", "5", "--save-interval", "3")
+            historical, latest = source / "step_00000003", source / "step_00000005"
+            pointer = (source / "latest.json").read_bytes()
+            settings = (source / "config.json").read_bytes()
+
+            # Step four is unoccupied. Publishing it would roll latest back.
+            self.run_train(source, "--resume", str(historical), "--steps", "4", expected_error="--out-dir")
+            self.assertFalse((source / "step_00000004").exists())
+            self.assertEqual((source / "latest.json").read_bytes(), pointer)
+            self.assertEqual((source / "config.json").read_bytes(), settings)
+
+            forked = self.run_train(branch, "--resume", str(historical), "--steps", "5")
+            self.assertEqual(forked[0]["start_step"], 3)
+            self.assert_nested_equal(read_payload(latest), read_payload(branch / latest.name))
+            # Matching step numbers and state do not confer ownership of another run.
+            self.run_train(source, "--resume", str(branch), "--steps", "6", expected_error="--out-dir")
+            self.assertEqual((source / "latest.json").read_bytes(), pointer)
+            self.assertEqual((source / "config.json").read_bytes(), settings)
+            # On a case-sensitive filesystem use a directory link for the alias.
+            alias = source.with_name("SOURCE")
+            if not alias.exists():
+                alias.symlink_to(source, target_is_directory=True)
+            self.assertTrue(alias.samefile(source))
+            continued = self.run_train(alias, "--resume", str(latest), "--steps", "6")
+            self.assertEqual(continued[0]["start_step"], 5)
+            self.assertEqual(json.loads((source / "latest.json").read_text())["step"], 6)
 
     def test_prepared_text_infers_vocabulary_and_muon_defaults_to_heads(self):
         from examples.training.prepare import prepare_text

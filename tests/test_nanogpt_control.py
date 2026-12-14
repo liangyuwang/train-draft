@@ -18,7 +18,7 @@ from unittest.mock import patch
 def _worker(rank, rendezvous, root):
     import torch
     import torch.distributed as dist
-    from examples.training.config import TrainConfig
+    from examples.training.config import TrainConfig, resume_contract
     from examples.training.data import SyntheticTokens
     from examples.model.nanogpt import NanoGPTConfig
     from examples.training.train import agree_run
@@ -31,7 +31,28 @@ def _worker(rank, rendezvous, root):
         config = TrainConfig()
         contract = {"model": "nanoGPT", "dataset": "same-corpus", "world_size": 2}
         arguments = SimpleNamespace(resume=None, out_dir=Path(root) / "output")
-        agree_run(arguments, config, contract, world_size=2, control_group=None)
+        reordered = dict(reversed(contract.items())) if rank else contract
+        agree_run(arguments, config, reordered, world_size=2, control_group=None)
+        # Python considers these settings equal, but the checkpoint contract
+        # preserves each JSON number's representation.
+        geometry = NanoGPTConfig(vocab_size=11, block_size=4, n_layer=1, n_head=2, n_embd=8, dropout=.2)
+        corpus = SyntheticTokens(geometry.vocab_size, geometry.block_size)
+        rates = replace(config, min_lr=0 if rank == 0 else 0.0)
+        compatibility = resume_contract(geometry, rates, corpus, 2, "cpu")
+        for settings, metadata in ((rates, contract), (config, compatibility)):
+            try:
+                agree_run(arguments, settings, metadata, world_size=2, control_group=None)
+            except ValueError as error:
+                assert "identical" in str(error), str(error)
+            else:
+                raise AssertionError(f"Distinct numeric metadata was accepted on rank {rank}")
+        invalid = {"value": math.nan} if rank == 1 else contract
+        try:
+            agree_run(arguments, config, invalid, world_size=2, control_group=None)
+        except ValueError as error:
+            assert "rank 1" in str(error) and "finite" in str(error), str(error)
+        else:
+            raise AssertionError("Invalid peer metadata was accepted")
         # These fields may change between runs when resuming, but may never
         # differ between ranks in a single run: they govern collective order.
         for name, value in (("steps", 11), ("eval_interval", 6), ("eval_batches", 3),
@@ -64,9 +85,7 @@ def _worker(rank, rendezvous, root):
             raise AssertionError("Rank-zero I/O failure did not reach every rank")
         propagate_error(None, world_size=2, operation="Output configuration")
 
-        geometry = NanoGPTConfig(vocab_size=11, block_size=4, n_layer=1, n_head=2, n_embd=8, dropout=.2)
         evaluation = TrainConfig(batch_size=2, microbatches=1, eval_batches=1)
-        corpus = SyntheticTokens(geometry.vocab_size, geometry.block_size)
 
         class BrokenValidation:
             block_size = geometry.block_size
