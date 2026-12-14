@@ -50,23 +50,19 @@ def _run_bound_action(
         result = task.action(context)
     except BaseException as exc:
         error = exc
-    def join_work() -> None:
-        nonlocal error
-        while context._joined_works < len(context.works):
-            try:
-                context.join_works()
-            except BaseException as exc:
-                if error is None:
-                    error = exc
-
-    join_work()
+    failure = context._finish_works()
+    if error is None:
+        error = failure
     if implementation is not None:
         try:
             implementation.finalize(context)
         except BaseException as exc:
-            if error is None:
-                error = exc
-    join_work()
+            # The finalizer owns joins from private streams and remote peers.
+            # A local event cannot substitute for a failed join.
+            context.record_completion_failure(exc)
+        failure = context._finish_works()
+        if error is None:
+            error = failure
     return result, error
 
 
@@ -120,7 +116,7 @@ class _CudaCompletion:
         self, event: Any, device: Any, result: Any, retained: list[Any],
         error: BaseException | None = None,
         timing: tuple[RuntimeProfiler, str, str, Any] | None = None,
-        *, stream: Any = None,
+        *, stream: Any = None, completion_error: BaseException | None = None,
     ) -> None:
         self.event = event
         self.device = device
@@ -129,7 +125,8 @@ class _CudaCompletion:
         self._stream = stream
         self._result = result
         self._retained = retained
-        self._error = error
+        self._completion_error = completion_error
+        self._error = error if error is not None else completion_error
         self._error_observed = False
         self._discarded = False
         self._timing = timing
@@ -168,6 +165,8 @@ class _CudaCompletion:
             # this precise native stream until close confirms completion.
             fence = self.event if self.event is not None else self._stream
             fence.synchronize()
+            if self._completion_error is not None:
+                raise self._completion_error
             self._record_timing()
             self._retained.clear()
             self._completed = True
@@ -549,6 +548,8 @@ class TorchBackend:
                 else:
                     with profile_task(profiler, task.id, task.lane.value):
                         result, error = _run_action(task, context, implementation)
+                if context._completion_error is not None:
+                    self._execution_lease.retain_unconfirmed_worker(context, result, context._completion_error)
                 if error is not None:
                     raise error
                 return result
@@ -571,42 +572,54 @@ class TorchBackend:
         error: BaseException | None = None
         profiler = getattr(self, "profiler", None)
         timing = None
-        with torch.cuda.device(self.device), torch.cuda.stream(stream):
-            for dependency in dependencies.values():
-                if type(dependency) is _ValueCompletion:
-                    for parent in dependency.dependencies:
-                        if isinstance(parent, _CudaCompletion) and (
-                                type(parent) is not _CudaCompletion or parent._stream is None or parent._stream != stream):
-                            stream.wait_event(parent.event)
-                elif isinstance(dependency, _CudaCompletion):
-                    if (type(dependency) is not _CudaCompletion or dependency._stream is None
-                            or dependency._stream != stream):
-                        stream.wait_event(dependency.event)
-            # Start after dependency waits. These are lane intervals, not a
-            # fabricated GPU timeline aligned to host submission timestamps.
-            if profiler is not None and task.lane in {Lane.H2D, Lane.D2H}:
-                start = torch.cuda.Event(enable_timing=True)
-                start.record(stream)
-                timing = (profiler, task.id, task.lane.value, start)
-            event = torch.cuda.Event(enable_timing=True) if timing is not None else torch.cuda.Event()
-            # Finalization joins internal streams and remote completion before
-            # the event that controls consumers, leases, and resource release.
-            if profiler is None:
-                result, error = _run_action(task, context, implementation)
-            else:
-                with profile_task(profiler, task.id, task.lane.value):
-                    result, error = _run_action(task, context, implementation)
-            try:
-                event.record(stream)
-            except BaseException as exc:
-                # The action may already have enqueued DMA. Keep its normal
-                # completion and references for close, which drains the lane.
-                event = timing = None
-                if error is None:
-                    error = exc
+        launch_started = False
+        try:
+            with torch.cuda.device(self.device), torch.cuda.stream(stream):
+                for dependency in dependencies.values():
+                    if type(dependency) is _ValueCompletion:
+                        for parent in dependency.dependencies:
+                            if isinstance(parent, _CudaCompletion) and (
+                                    type(parent) is not _CudaCompletion or parent._stream is None
+                                    or parent._stream != stream):
+                                stream.wait_event(parent.event)
+                    elif isinstance(dependency, _CudaCompletion):
+                        if (type(dependency) is not _CudaCompletion or dependency._stream is None
+                                or dependency._stream != stream):
+                            stream.wait_event(dependency.event)
+                # Start after dependency waits. These are lane intervals, not a
+                # fabricated GPU timeline aligned to host submission timestamps.
+                if profiler is not None and task.lane in {Lane.H2D, Lane.D2H}:
+                    start = torch.cuda.Event(enable_timing=True)
+                    start.record(stream)
+                    timing = (profiler, task.id, task.lane.value, start)
+                event = torch.cuda.Event(enable_timing=True) if timing is not None else torch.cuda.Event()
+                launch_started = True
+                try:
+                    # Finalization joins internal streams and remote completion before
+                    # the event that controls consumers, leases, and resource release.
+                    if profiler is None:
+                        result, error = _run_action(task, context, implementation)
+                    else:
+                        with profile_task(profiler, task.id, task.lane.value):
+                            result, error = _run_action(task, context, implementation)
+                    event.record(stream)
+                except BaseException as exc:
+                    # The action may already have enqueued DMA. Keep its normal
+                    # completion and references for close, which drains the lane.
+                    event = timing = None
+                    if error is None:
+                        error = exc
+        except BaseException as exc:
+            # Restoring the previous stream or device can fail after launch.
+            # Still register the fence and retain storage until close drains it.
+            if not launch_started:
+                raise
+            if error is None:
+                error = exc
         # Pinned CPU output storage also needs protection until a D2H copy ends.
         retained.append(result)
-        completion = _CudaCompletion(event, self.device, result, retained, error, timing, stream=stream)
+        completion = _CudaCompletion(event, self.device, result, retained, error, timing, stream=stream,
+                                     completion_error=context._completion_error)
         self._pending.append(completion)
         if error is not None:
             # Keep pending references alive for close(), even after an action
@@ -642,6 +655,7 @@ class TorchBackend:
         self._pending = unfinished
         if drain_error is not None:
             raise drain_error
+        self._execution_lease.require_workers_drained(first_error)
         self._release_device()
         return first_error
 

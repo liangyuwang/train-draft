@@ -13,6 +13,7 @@ from __future__ import annotations
 from typing import Any, NamedTuple
 
 from ...core.communication import CommunicationCall
+from ...core.graph import wait_for_works
 from ..catalog import register_communication_implementation
 from ..contracts import CommunicationConditions, CommunicationImplementation
 from .common import DTYPES
@@ -21,6 +22,29 @@ from .common import DTYPES
 class CoalescedSubmission(NamedTuple):
     work: Any | None
     failure: BaseException | None
+
+
+class _BatchCompletion(NamedTuple):
+    """Retain the manager and join only the aggregate handles exposed on exit."""
+
+    manager: Any
+    native: bool
+    exit_error: BaseException | None
+
+    def wait(self) -> None:
+        try:
+            # c10d's manager.wait() discards the return values of its
+            # aggregate waits. Other managers own their completion protocol.
+            handles = self.manager.works if self.native else (self.manager,)
+            if self.manager is None or not handles:
+                raise RuntimeError("Collective batch returned no aggregate completion")
+            wait_for_works(handles)
+        except BaseException as error:
+            if self.exit_error is None:
+                raise
+            raise self.exit_error from error
+        if self.exit_error is not None:
+            raise self.exit_error
 
 
 def submit_coalesced_collectives(
@@ -33,7 +57,9 @@ def submit_coalesced_collectives(
     A secondary manager-exit failure never replaces the original launch error.
     """
     failure: BaseException | None = None
+    exit_error = None
     manager = None
+    entered = False
     # all_reduce lowers to allreduce_coalesced, which owns native grouping.
     # Rooted collectives instead need the manager's device start/end hooks.
     device = tensors[0].device if calls[0].operation in {"reduce", "broadcast"} else None
@@ -41,6 +67,7 @@ def submit_coalesced_collectives(
         with dist.distributed_c10d._coalescing_manager(
             group=handle, device=device, async_ops=True,
         ) as manager:
+            entered = True
             try:
                 for tensor, call in zip(tensors, calls):
                     if call.operation == "reduce":
@@ -53,8 +80,12 @@ def submit_coalesced_collectives(
             except BaseException as error:
                 failure = error
     except BaseException as error:
+        exit_error = error
         if failure is None:
             failure = error
+    if entered:
+        native = type(manager) is getattr(dist.distributed_c10d, "_CoalescingManager", None)
+        manager = _BatchCompletion(manager, native, exit_error)
     return CoalescedSubmission(manager, failure)
 
 

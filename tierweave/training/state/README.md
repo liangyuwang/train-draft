@@ -154,6 +154,9 @@ before a training step, snapshot or restore.
 - For `from_plan`, each replacement must still view the same arena at the
   declared offset, including when a bucket contains just one parameter.
   Create a new store to change the physical layout.
+- Use the original [store handles and publication payloads](../../runtime/README.md#ownership-and-lifetime).
+  A staged CPU publication rechecks its pending version and active readers
+  under the store lock before writing the resident bucket.
 - Multiple optimizer owners retain the [agreed base recipe](../../../docs/step_behavior.md#distributed-agreement).
   The [checkpoint replica policy](../../../docs/checkpointing.md#replica-value-validation)
   controls cross-rank tensor comparisons independently of these local checks.

@@ -1,7 +1,7 @@
 """Point-to-point implementations with explicit global peers and posting order.
 
 Implementation index (backend/device):
-    torch_p2p   NCCL/CUDA or Gloo/CPU; async; one Work per transfer.
+    torch_p2p   NCCL/CUDA or Gloo/CPU; async; per-transfer or aggregate Work.
 
 Detailed conditions are registered below using the shared common.py defaults.
 """

@@ -58,11 +58,18 @@ with their implementations; registering metadata alone adds no native support.
 
 Completion values distinguish `calling_stream_joined` (the output is ordered
 for the calling stream), `calling_stream_or_work` (the caller can request a
-native asynchronous Work), and `work_sequence` (P2P returns one Work per
-transfer). A joined CUDA stream does not imply host synchronization. CPU calls
-without an asynchronous Work finish before returning.
+native asynchronous Work), and `work_sequence` (P2P returns completion
+handles for the batch). A joined CUDA stream does not imply host
+synchronization. CPU calls without an asynchronous Work finish before returning.
 `aggregate_work_and_failure` exposes both the native batch Work and any launch
 failure; runtime tracks that Work before propagating the failure.
+
+For `batch_p2p`, join every returned Work. A nonempty batch requires at
+least one handle and one handle can cover multiple transfers. An idle rank
+can pass an empty sequence and receives no handles. The optional
+`on_post_error` callback receives the original exception if the provider
+raises during posting, when some transfers may already be in flight. It
+defaults to `None`. Local validation precedes posting and skips this callback.
 
 ```python
 from tierweave.communication import list_communication_implementations

@@ -653,15 +653,11 @@ class ThreadBackend:
                         result = task.action(context)
             except BaseException as exc:
                 error = exc
-            # A failing action may already have launched asynchronous work.
-            # Drain every registered operation before the future completes,
-            # retaining its context and preserving the originating failure.
-            while context._joined_works < len(context.works):
-                try:
-                    context.join_works()
-                except BaseException as exc:
-                    if error is None:
-                        error = exc
+            failure = context._finish_works()
+            if failure is not None:
+                self._execution_lease.retain_unconfirmed_worker(context, result, failure)
+                if error is None:
+                    error = failure
             if error is not None:
                 raise error
             return result
@@ -690,6 +686,7 @@ class ThreadBackend:
         self._pool.shutdown(wait=True, cancel_futures=False)
         self._communication_pool.shutdown(wait=True, cancel_futures=False)
         self._pending.clear()
+        self._execution_lease.require_workers_drained(first_error)
         return first_error
 
     def __enter__(self) -> ThreadBackend:

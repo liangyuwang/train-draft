@@ -23,6 +23,28 @@ class Lane(str, Enum):
     AUX_COMPUTE = "aux_compute"
 
 
+def _wait_for_work(work: Any) -> BaseException | None:
+    try:
+        # Some adapters complete without a return value. Only an
+        # explicit False reports that the wait did not complete.
+        if work.wait() is False:
+            raise RuntimeError("Asynchronous Work.wait() returned False")
+    except BaseException as error:
+        return error
+    return None
+
+
+def wait_for_works(works: Sequence[Any]) -> None:
+    """Attempt every outstanding join, preserving the first unconfirmed wait."""
+    failure = None
+    for work in works:
+        error = _wait_for_work(work)
+        if failure is None:
+            failure = error
+    if failure is not None:
+        raise failure
+
+
 @dataclass
 class TaskContext:
     """Values are available on the task's lane after its dependency waits.
@@ -44,7 +66,8 @@ class TaskContext:
     bindings: Any = None
     communication_queue: str | None = None
     coalesced: tuple[int, ...] = ()
-    _joined_works: int = field(default=0, init=False, repr=False)
+    _attempted_works: int = field(default=0, init=False, repr=False)
+    _completion_error: BaseException | None = field(default=None, init=False, repr=False)
 
     def get(self, task_id: str) -> Any:
         return self.values[task_id]
@@ -52,16 +75,36 @@ class TaskContext:
     def track_work(self, work: Any) -> None:
         self.works.append(work)
 
-    def join_works(self) -> None:
-        """Join newly registered work on the task lane, once per work record.
+    def record_completion_failure(self, error: BaseException) -> None:
+        """Keep the first unconfirmed launch or join through task cleanup."""
+        if self._completion_error is None:
+            self._completion_error = error
 
-        A failing join advances the cursor so the backend's error cleanup can
-        still drain the remaining work and preserve the first exception.
-        """
-        while self._joined_works < len(self.works):
-            work = self.works[self._joined_works]
-            self._joined_works += 1
-            work.wait()
+    def track_works(self, works: Sequence[Any]) -> None:
+        """Register the completion handles for a nonempty asynchronous batch."""
+        if not works:
+            error = RuntimeError("Asynchronous batch returned no completion")
+            self.record_completion_failure(error)
+            raise error
+        self.works.extend(works)
+
+    def join_works(self) -> None:
+        """Join new work once. A failed join remains unsafe for later calls."""
+        failure = self._finish_works()
+        if failure is not None:
+            raise failure
+
+    def _finish_works(self) -> BaseException | None:
+        """Also attempt work registered by finalizers after a prior failure."""
+        while self._attempted_works < len(self.works):
+            work = self.works[self._attempted_works]
+            # A wait can itself register and join new work. Reserve its
+            # record before entering it, independently of the outcome.
+            self._attempted_works += 1
+            error = _wait_for_work(work)
+            if error is not None:
+                self.record_completion_failure(error)
+        return self._completion_error
 
     def retain(self, *objects: Any) -> None:
         self.retained.extend(objects)

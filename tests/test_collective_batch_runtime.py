@@ -214,7 +214,12 @@ class CollectiveBatchRuntimeTests(unittest.TestCase):
                     self.communicator.collective_batch(context, tensors, calls=calls)
                 self.assertEqual(self.log[-1], ("exit",))
                 self.assertEqual(len(context.works), 1)
-                context.works[0].wait()
+                if exit_failure:
+                    with self.assertRaisesRegex(RuntimeError, "exit failed"):
+                        context.join_works()
+                else:
+                    context.join_works()
+                self.assertEqual(self.log[-1], ("aggregate_wait",))
 
     def test_exit_failure_is_preserved_and_aggregate_stays_tracked(self):
         self.exit_failure = True
@@ -339,6 +344,29 @@ class CollectiveBatchRuntimeTests(unittest.TestCase):
 
 
 class InstalledTorchCoalescingTests(unittest.TestCase):
+    def test_native_manager_does_not_hide_an_unconfirmed_aggregate_wait(self):
+        try:
+            import torch
+            import torch.distributed as dist
+        except ImportError:
+            self.skipTest("PyTorch is not installed (no installation attempted)")
+
+        class Group:
+            def allreduce_coalesced(self, tensors, options):
+                return handle
+
+        tensors = (torch.ones(2), torch.ones(3))
+        calls = tuple(CommunicationCall(index, "world", "all_reduce_sum", tuple(tensor.shape),
+                                        "float32", communication_queue="world")
+                      for index, tensor in enumerate(tensors))
+        for handle, reason in ((SimpleNamespace(wait=lambda: False), "False"), (None, "no aggregate")):
+            with self.subTest(reason=reason):
+                context = TaskContext("batch", {}, None, lane=Lane.COMM, communication_order=0,
+                                      communication_queue="world", coalesced=(0, 1))
+                submit_collective_batch(context, tensors, calls, handle=Group(), dist=dist)
+                with self.assertRaisesRegex(RuntimeError, reason):
+                    context.join_works()
+
     def test_actual_python_all_reduce_capture_uses_only_aggregate_backend_path(self):
         try:
             import torch

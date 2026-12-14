@@ -7,9 +7,15 @@ from dataclasses import dataclass
 from threading import Lock, get_ident, local
 from traceback import clear_frames
 from types import TracebackType
-from typing import Callable, Iterator
+from typing import Any, Callable, Iterator
 
 from ..core.graph import Lane, TaskContext
+
+
+# A failed worker join has no reusable local event or safe retry protocol.
+# Keep these resources alive even if the caller drops the failed backend.
+_unconfirmed_workers: list[tuple[TaskContext, Any]] = []
+_quarantine_lock = Lock()
 
 
 class _ExecutionLease:
@@ -25,6 +31,7 @@ class _ExecutionLease:
         self.admission_closed = False
         self._closing = False
         self._close_error: tuple[BaseException, TracebackType | None] | None = None
+        self._worker_drain_error: BaseException | None = None
         self._retirements: set[Callable[[], None]] | None = set()
 
     def worker_pool(self, workers: int, name: str) -> ThreadPoolExecutor:
@@ -54,6 +61,21 @@ class _ExecutionLease:
         with ExitStack() as cleanup:
             for callback in pending or ():
                 cleanup.callback(callback)
+
+    def retain_unconfirmed_worker(self, context: TaskContext, result: Any, error: BaseException) -> None:
+        """A finished worker can still own storage used by an external operation."""
+        # A Future can lose its result and traceback as soon as it is observed.
+        with _quarantine_lock:
+            _unconfirmed_workers.append((context, result))
+            if self._worker_drain_error is None:
+                self._worker_drain_error = error
+
+    def require_workers_drained(self, task_error: BaseException | None) -> None:
+        """Check after all worker pools shut down, before releasing device ownership."""
+        if self._worker_drain_error is not None:
+            if task_error is not None and task_error is not self._worker_drain_error:
+                raise self._worker_drain_error from task_error
+            raise self._worker_drain_error
 
     def acquire(self) -> None:
         with self._lock:

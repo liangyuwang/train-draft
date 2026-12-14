@@ -6,10 +6,12 @@ or remote-protocol correctness and are not executed by source-only validation.
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import replace
+import gc
 from threading import Barrier, Event
 from types import MappingProxyType, ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import patch
+import weakref
 
 from tierweave.compiler import certify_distributed_graphs
 from tierweave.core import (
@@ -102,6 +104,103 @@ def backend_fixture(implementations=(), *, device="cuda", delays=()):
 
 
 class FusedRuntimeTests(unittest.TestCase):
+    @patch("tierweave.runtime.fused._unconfirmed_workers", new_callable=list)
+    def test_false_wait_blocks_consumers_and_keeps_worker_storage(self, retained):
+        class Payload:
+            pass
+
+        for create in (ThreadBackend, lambda: backend_fixture(device="cpu")[0]):
+            for caught in (False, True):
+                backend = create()
+                with self.subTest(backend=type(backend).__name__, caught=caught):
+                    log, references = [], []
+
+                    def incomplete():
+                        log.append("incomplete")
+                        return False
+
+                    def action(ctx):
+                        payload, output = Payload(), Payload()
+                        references.extend((weakref.ref(payload), weakref.ref(output)))
+                        ctx.retain(payload)
+                        ctx.track_work(SimpleNamespace(wait=incomplete))
+                        if caught:
+                            try:
+                                ctx.join_works()
+                            except RuntimeError:
+                                pass
+                        ctx.track_work(SimpleNamespace(wait=lambda: log.append("remaining")))
+                        return output
+
+                    graph = TaskGraph()
+                    graph.add(Task("produce", Lane.CPU, action))
+                    graph.add(Task("use", Lane.CPU, lambda ctx: log.append("use"), ("produce",)))
+                    backend.retire_on_close(lambda: log.append("retire"))
+                    with self.assertRaisesRegex(RuntimeError, "False") as raised:
+                        Executor(backend).run(graph)
+                    for _ in range(2):
+                        with self.assertRaises(RuntimeError) as closed:
+                            backend.close()
+                        self.assertIs(closed.exception, raised.exception)
+                    self.assertEqual(log, ["incomplete", "remaining"])
+                    gc.collect()
+                    self.assertTrue(all(reference() is not None for reference in references))
+                    self.assertIs(retained[-1][1], references[1]())
+
+    @patch("tierweave.runtime.fused._unconfirmed_workers", new_callable=list)
+    def test_unobserved_worker_failure_remains_visible_when_its_wait_also_fails(self, retained):
+        for backend in (ThreadBackend(), backend_fixture(device="cpu")[0]):
+            original = ArithmeticError("launch failed")
+
+            def action(ctx):
+                ctx.track_work(SimpleNamespace(wait=lambda: False))
+                raise original
+
+            backend.submit(Task("direct", Lane.CPU, action), {})
+            with self.assertRaisesRegex(RuntimeError, "False") as raised:
+                backend.close()
+            self.assertIs(raised.exception.__cause__, original)
+            self.assertTrue(retained)
+
+    def test_work_failure_survives_local_cuda_event_and_keeps_device_claim(self):
+        for outcome in (False, TimeoutError("remote wait timed out")):
+            trace = []
+
+            def wait():
+                trace.append("wait")
+                if outcome is False:
+                    return False
+                raise outcome
+
+            def action(ctx):
+                ctx.retain(storage)
+                ctx.track_work(SimpleNamespace(wait=wait))
+                ctx.track_work(SimpleNamespace(wait=lambda: trace.append("remaining")))
+
+            def finalize(ctx):
+                ctx.track_work(SimpleNamespace(wait=lambda: trace.append("final")))
+
+            storage = object()
+            implementation = FusedImplementation("test.fused.v1", finalize)
+            backend, cuda, _ = backend_fixture((implementation,), delays=(None,))
+            backend.retire_on_close(lambda: trace.append("retire"))
+            task = Task("fused", Lane.COMPUTE, action, communication_order=0, fused=contract())
+            with self.subTest(outcome=outcome), patch.object(backend, "_release_device") as release:
+                with self.assertRaises((RuntimeError, TimeoutError)) as raised:
+                    backend.submit(task, {})
+                if outcome is not False:
+                    self.assertIs(raised.exception, outcome)
+                for _ in range(2):
+                    with self.assertRaises(type(raised.exception)) as closed:
+                        backend.close()
+                    self.assertIs(closed.exception, raised.exception)
+                self.assertEqual(trace, ["wait", "remaining", "final"])
+                self.assertTrue(cuda.events[0].ready)
+                completion, = backend._pending
+                self.assertFalse(completion._completed)
+                self.assertTrue(any(storage in getattr(item, "retained", ()) for item in completion._retained))
+                release.assert_not_called()
+
     def test_direct_worker_cannot_wait_for_its_own_backend_to_close(self):
         for backend in (ThreadBackend(), backend_fixture(device="cpu")[0]):
             with self.subTest(backend=type(backend).__name__), backend:
@@ -541,7 +640,8 @@ class FusedRuntimeTests(unittest.TestCase):
             backend, cuda, _ = backend_fixture((implementation,))
             cuda.log = log
             task = Task("fused", Lane.COMPUTE, action, communication_order=0, fused=contract())
-            with backend:
+            failure = self.assertRaisesRegex(ValueError, "later cleanup failure") if fail else nullcontext()
+            with failure, backend:
                 if fail:
                     with self.assertRaisesRegex(ArithmeticError, "original action failure"):
                         backend.submit(task, {})

@@ -12,6 +12,7 @@ from typing import Any, Callable, Mapping
 
 from ..communication.binding import bind_communication
 from ..core.communication import P2PTransfer
+from ..core.graph import wait_for_works
 from ..resharding.layout import Layout
 from ..runtime.backends.device import IncompleteNativeCompletion
 from ..runtime.weights import WeightSpec, WeightStore
@@ -116,8 +117,11 @@ def _transfer(data, wire, stream, operations, receives):
     works = ()
     try:
         works = data.batch_p2p(operations)
-        for work in works:
-            work.wait()
+        # Idle ranks can have an empty batch. Active ranks need at least
+        # one completion, which may represent multiple transfers.
+        if operations and not works:
+            raise RuntimeError("Weight handoff P2P batch returned no completion")
+        wait_for_works(works)
     except BaseException as cause:
         # Native P2P can fail after posting only some of the operations.
         # Its sole payload allocation is the wire buffer.

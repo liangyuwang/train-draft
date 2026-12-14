@@ -71,9 +71,11 @@ cache can continue using their previous store while it is retained.
 
 An admission or target-finalization failure discards the candidate. Once the
 cause is resolved, participants can retry that generation. A payload transport
-failure invalidates the link. Unconfirmed native work retains its buffers,
-and recovery requires healthy process groups. Application code controls request
-routing, rollout retirement and retries.
+failure invalidates the link. Each batch attempts every posted wait. If a
+nonempty batch has no completion handle, or a wait raises or returns
+`False`, the link retains its wire buffer and skips
+the copy into destination weights. Recovery requires healthy process groups.
+Application code controls request routing, rollout retirement and retries.
 
 The [GRPO recipe](../../examples/grpo/README.md)
 publishes a dense policy to separate rollout workers. Each rollout replica

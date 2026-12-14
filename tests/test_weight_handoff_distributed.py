@@ -8,7 +8,7 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 _TRAINERS = (0, 2)
@@ -262,6 +262,56 @@ def _worker(rank, rendezvous, backend):
         if store is not None:
             store.close()
         dist.destroy_process_group()
+
+
+class HandoffCompletionTests(unittest.TestCase):
+    def test_nonempty_p2p_without_work_quarantines_wire_before_copy(self):
+        from tierweave.orchestration.weight_handoff import _transfer
+        from tierweave.runtime.backends.device import IncompleteNativeCompletion
+
+        wire, operations, target = object(), (object(),), Mock()
+        data = SimpleNamespace(batch_p2p=lambda operations: ())
+        with patch.object(IncompleteNativeCompletion, "retain") as retain:
+            with self.assertRaises(IncompleteNativeCompletion) as caught:
+                _transfer(data, wire, None, operations, ((target, wire),))
+        self.assertIn("no completion", str(caught.exception.__cause__))
+        target.copy_.assert_not_called()
+        retain.assert_called_once_with((wire, operations, (), data))
+
+    def test_idle_rank_and_aggregate_p2p_completion(self):
+        from tierweave.orchestration.weight_handoff import _transfer
+
+        trace, wire = [], object()
+        work = SimpleNamespace(wait=lambda: trace.append("wait"))
+        data = SimpleNamespace(batch_p2p=lambda operations: (work,) if operations else ())
+        target = SimpleNamespace(copy_=lambda view: trace.append(view))
+        _transfer(data, wire, None, (), ())
+        self.assertEqual(trace, [])
+        _transfer(data, wire, None, (object(), object()), ((target, wire),))
+        self.assertEqual(trace, ["wait", wire])
+
+    def test_unconfirmed_p2p_waits_for_other_transfers_without_copying_the_wire(self):
+        from tierweave.orchestration.weight_handoff import _transfer
+        from tierweave.runtime.backends.device import IncompleteNativeCompletion
+
+        for first, second in ((False, True), (TimeoutError("first transfer timed out"), RuntimeError("later"))):
+            with self.subTest(first=first):
+                works = tuple(SimpleNamespace(wait=Mock(side_effect=[value])) for value in (first, second, None))
+                data = SimpleNamespace(batch_p2p=lambda operations: works)
+                wire, operations, target = object(), (object(),) * 3, Mock()
+                with patch.object(IncompleteNativeCompletion, "retain") as retain:
+                    with self.assertRaises(IncompleteNativeCompletion) as caught:
+                        _transfer(data, wire, None, operations, ((target, wire),))
+                cause = caught.exception.__cause__
+                if first is False:
+                    self.assertIsInstance(cause, RuntimeError)
+                    self.assertIn("False", str(cause))
+                else:
+                    self.assertIs(cause, first)
+                for work in works:
+                    work.wait.assert_called_once_with()
+                target.copy_.assert_not_called()
+                retain.assert_called_once_with((wire, operations, works, data))
 
 
 @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch is unavailable")

@@ -1,6 +1,7 @@
 import threading
 import unittest
 from concurrent.futures import Future
+from unittest.mock import patch
 
 from tierweave.core import Lane, Task, TaskGraph, TaskValue
 from tierweave.runtime import Executor, ThreadBackend
@@ -157,7 +158,8 @@ class GraphTests(unittest.TestCase):
             result = Executor(backend).run(graph, outputs=("consumer",))
         self.assertEqual(result.outputs["consumer"], 7)
 
-    def test_failed_action_drains_all_work_and_preserves_original_error(self):
+    @patch("tierweave.runtime.fused._unconfirmed_workers", new_callable=list)
+    def test_failed_action_drains_all_work_and_preserves_original_error(self, retained):
         waited = []
         action_error = ArithmeticError("action failed after launch")
 
@@ -180,13 +182,20 @@ class GraphTests(unittest.TestCase):
         graph.add(Task("comm", Lane.CPU_COMM, communicate, communication_order=0))
         graph.add(Task("consumer", Lane.CPU,
                        lambda c: self.fail("failed work must not reach a consumer"), ("comm",)))
-        with ThreadBackend() as backend:
-            with self.assertRaises(ArithmeticError) as raised:
-                Executor(backend).run(graph)
-            self.assertIs(raised.exception, action_error)
-            self.assertEqual(waited, ["first", "second"])
+        backend = ThreadBackend()
+        retired = []
+        backend.retire_on_close(lambda: retired.append(True))
+        with self.assertRaises(ArithmeticError) as raised:
+            Executor(backend).run(graph)
+        self.assertIs(raised.exception, action_error)
+        with self.assertRaisesRegex(RuntimeError, "cleanup failed"):
+            backend.close()
+        self.assertEqual(waited, ["first", "second"])
+        self.assertFalse(retired)
+        self.assertTrue(retained)
 
-    def test_close_drains_remaining_work_after_a_wait_failure(self):
+    @patch("tierweave.runtime.fused._unconfirmed_workers", new_callable=list)
+    def test_close_drains_remaining_work_after_a_wait_failure(self, retained):
         waited = []
         first_error = RuntimeError("first wait failed")
 
@@ -208,11 +217,12 @@ class GraphTests(unittest.TestCase):
 
         backend = ThreadBackend()
         backend.submit(Task("comm", Lane.COMM, communicate, communication_order=0), {})
-        with self.assertRaises(RuntimeError) as raised:
-            backend.close()
-        self.assertIs(raised.exception, first_error)
+        for _ in range(2):
+            with self.assertRaises(RuntimeError) as raised:
+                backend.close()
+            self.assertIs(raised.exception, first_error)
         self.assertEqual(waited, ["first", "second", "third"])
-        backend.close()
+        self.assertTrue(retained)
 
     def test_last_consumer_keeps_output_alive_until_action_finishes(self):
         import gc

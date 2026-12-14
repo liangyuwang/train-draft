@@ -1,5 +1,58 @@
 # Validation boundaries
 
+## Tracked work and weight ownership
+
+On 2026-12-14, validation used Python 3.11.10 and PyTorch 2.5.1 on CPU
+with one OpenMP and MKL thread per process. Full discovery ran 2,642 tests
+with 2,591 passes and 51 skips. The skipped cases and reasons matched
+`1ccf038` and covered GPU and NCCL execution, optional kernels, compiled
+artifacts and Inductor prerequisites. With site packages disabled, 164
+focused tests passed and nine were skipped.
+
+- [Worker and fused operation tests](../tests/test_fused_runtime.py) injected
+  explicit `False` returns, timeouts and finalizer failures. The backends
+  attempted the remaining waits, blocked dependent actions and retained
+  resources through repeated close calls. A simulated CUDA event completed
+  locally while a second backend was still denied the same device claim.
+  The [batch tests](../tests/test_collective_batch_runtime.py) exercised
+  the installed c10d manager with a substitute process group, including a
+  missing aggregate handle and a wait returning `False`.
+- [CUDA submission tests](../tests/test_torch_backend.py) simulated failures
+  while restoring the previous stream or device. Close drained the recorded
+  event in all four cases. When an earlier wait also failed, the original
+  action error was reported and the device and storage stayed reserved.
+  These tests did not exercise CUDA hardware.
+- [Training communication](../tests/test_communication_runtime.py) and
+  [inference pipeline transport](../tests/test_inference_pipeline_transport.py)
+  rejected nonempty P2P batches with no completion handles. In a separate
+  threaded graph, a missing handle and a partial post both blocked the
+  consumer and kept both tensors alive after the task caught the error.
+  One aggregate handle completed two transfers. A rejected dtype allowed
+  normal cleanup without posting.
+- A CPU GPT prefill used two layers, two heads, width eight, seed 72 and
+  three tokens. A tracked wait at output download returned `True` or
+  `None` in the successful runs. Logits matched a full forward at relative
+  tolerance 1e-5 and absolute tolerance 1e-6. Returning `False` or raising
+  a timeout kept both reserved KV pages and all 24 weight readers held.
+  Each run also attempted the next registered wait exactly once.
+- Two threads each acquired a reader on a separate store with the same
+  key and version for 100 iterations per residency mode. All 800 attempts
+  to release a foreign or copied lease were rejected. Each of the 400
+  original leases retired safely, including a repeated release. The
+  [store tests](../tests/test_weight_store.py) also check staged payload
+  identity, version reuse after restore and stale CPU publication.
+  [Retained weight tests](../tests/test_weight_staging_concurrency.py)
+  checked that ordinary staging could not install an empty cache.
+- Two threads raced single-weight and bucket staging on one replica for
+  100 successive versions per configuration. Resident and streamed storage
+  each ran with and without pooling. In all 400 races exactly one path
+  acquired the reservation. Each winner published the expected CPU value
+  and version and left no active staging or device slot.
+- [Weight handoff](../tests/test_weight_handoff_distributed.py) ran on four
+  local Gloo ranks. A separate two-rank probe injected `False` after a real
+  receive completed. Both waits ran, both peers rejected publication and
+  the previous generation remained readable.
+
 ## Training storage and replica agreement
 
 On 2026-12-14, CPU tests used Python 3.11.10 and PyTorch 2.5.1 with

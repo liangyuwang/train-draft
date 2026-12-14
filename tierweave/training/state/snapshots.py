@@ -330,6 +330,7 @@ class _StateSnapshots:
                 version = parameters[key]["version"]
                 entry.weight.version = entry.weight.backing_version = version
                 entry.weight.pending_version = None
+                entry.weight._publication = None
                 if entry.spec.residency is Residency.RESIDENT:
                     entry.gpu_weight.copy_(entry.backing)
                     entry.gpu_version = version

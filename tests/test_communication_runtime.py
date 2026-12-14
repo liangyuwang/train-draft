@@ -298,6 +298,48 @@ class CommunicationRuntimeTests(unittest.TestCase):
         self.assertEqual(sum(event[0] == "p2p" for event in self.events), 2)
         self.assertEqual(sum(event[0] == "wait" for event in self.events), 2)
 
+    def test_p2p_requires_completion_for_the_batch_but_accepts_aggregate_work(self):
+        communicator = Communicator(self.groups())
+        transfers = (P2PTransfer("send", _Tensor(), 1), P2PTransfer("recv", _Tensor(), 1))
+        context = self.context()
+        self.dist.batch_isend_irecv = lambda operations: [self._submit("aggregate")]
+        communicator.batch_p2p(context, transfers, group="left")
+        context.join_works()
+        self.assertEqual(self.events.count(("wait", "aggregate")), 1)
+
+        self.dist.batch_isend_irecv = lambda operations: []
+        with self.assertRaisesRegex(RuntimeError, "no completion"):
+            communicator.batch_p2p(context, transfers, group="left")
+        context.track_work(self._submit("cleanup"))
+        with self.assertRaisesRegex(RuntimeError, "no completion"):
+            context.join_works()
+        self.assertEqual(self.events.count(("wait", "cleanup")), 1)
+        self.assertIn(transfers[1].tensor, context.retained)
+
+    def test_p2p_distinguishes_validation_from_a_partial_post(self):
+        communicator = Communicator(self.groups())
+        context = self.context()
+        failure = RuntimeError("second post failed")
+
+        def partial_post(operations):
+            self._submit("first", operation=operations[0])
+            raise failure
+
+        self.dist.batch_isend_irecv = partial_post
+        with self.assertRaises(ValueError):
+            communicator.batch_p2p(context, (P2PTransfer("send", _Tensor("int16"), 1),), group="left")
+        context.join_works()
+        self.assertEqual(self.events, [])
+
+        transfers = (P2PTransfer("send", _Tensor(), 1), P2PTransfer("recv", _Tensor(), 1))
+        with self.assertRaises(RuntimeError) as launch:
+            communicator.batch_p2p(context, transfers, group="left")
+        self.assertIs(launch.exception, failure)
+        self.assertEqual(self.events[0][0], "first")
+        with self.assertRaises(RuntimeError) as drain:
+            context.join_works()
+        self.assertIs(drain.exception, failure)
+
 
 if __name__ == "__main__":
     unittest.main()

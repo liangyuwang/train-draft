@@ -60,6 +60,11 @@ Input, output, workspace and communication-context references must be passed
 through task values or `context.retain` until full completion. Aliased mutable
 storage needs explicit dependency edges or an exclusive resource reservation.
 
+If a finalizer cannot establish completion, it must raise. The backend still
+waits on work registered before the failure and preserves the first task error.
+The [runtime](../tierweave/runtime/README.md#ownership-and-lifetime) retains
+the affected buffers and leases even after a successful local event wait.
+
 The backend registration is trusted executable code, not evidence that the
 protocol has been verified. Capability queries and structural certification do
 not run or benchmark a kernel. CPU worker submission is not a valid protocol
@@ -123,8 +128,8 @@ adapter author's responsibility.
 Certification covers one graph on one backend instance. Built-in backends admit
 one active `Executor.run` at a time, including calls from different Executor
 instances. Preflight rejection releases that ownership; a failure after execution
-starts makes the backend unavailable for another graph. Close it to drain retained
-work, then create a new backend. `TorchBackend` also guards process-local CUDA
+starts makes the backend unavailable for another graph. Close it and confirm
+the drain before creating a new backend. `TorchBackend` also guards process-local CUDA
 device ownership across separate backend instances, including direct submissions.
 Direct asynchronous submissions retain that claim until a drained graph boundary
 or backend close. This guard cannot observe external native stream access or raw

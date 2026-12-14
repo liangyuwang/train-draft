@@ -30,6 +30,14 @@ collectives live in [communication](../communication/README.md), while generic
 graph certification belongs to [compiler](../compiler/README.md). Model factories
 and training state remain with their respective owners.
 
+`TaskContext.track_work` records each asynchronous operation on its task.
+`track_works` requires completion handles for a nonempty batch.
+`record_completion_failure` preserves an unconfirmed post or finalizer error.
+`join_works` tracks attempted waits separately from completion failures.
+Its [wait helper](graph.py) also serves point-to-point weight handoff and
+aggregate collectives. See [runtime ownership](../runtime/README.md#ownership-and-lifetime)
+for failure handling and resource retention.
+
 `TaskValue` declares reference-only results without inspecting arbitrary Python
 actions. Element projections accept only exact tuple/list values and exact int
 indices; field, mapping and custom indexing callbacks remain ordinary tasks.

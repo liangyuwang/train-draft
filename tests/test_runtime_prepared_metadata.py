@@ -142,8 +142,23 @@ class PreparedMetadataTests(unittest.TestCase):
         self.assertEqual(value, 4)
         self.assertEqual(str(error), "failure")
         self.assertEqual(log, ["first", "failure", "last", "finalizer"])
-        context.join_works()
+        with self.assertRaises(RuntimeError) as raised:
+            context.join_works()
+        self.assertIs(raised.exception, error)
         self.assertEqual(len(log), 4)
+
+    def test_nested_join_only_attempts_each_record_once(self):
+        context, log = TaskContext("task", {}, None), []
+
+        def wait():
+            log.append("outer")
+            if len(log) == 1:
+                context.track_work(SimpleNamespace(wait=lambda: log.append("nested")))
+                context.join_works()
+
+        context.track_work(SimpleNamespace(wait=wait))
+        context.join_works()
+        self.assertEqual(log, ["outer", "nested"])
 
 
 class PreparedCollectiveTests(unittest.TestCase):
