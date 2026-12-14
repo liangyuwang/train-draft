@@ -1,0 +1,112 @@
+"""Command selection, reproducibility and machine-readable benchmark results."""
+from contextlib import redirect_stderr, redirect_stdout
+import importlib.util
+import io
+import json
+import unittest
+from unittest.mock import patch
+
+from scripts.benchmark import main
+from tierweave.benchmarking import BenchmarkReport, BenchmarkResult
+
+
+class BenchmarkCommandTests(unittest.TestCase):
+    def test_inspect_and_compare_registered_options(self):
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(main(["options", "training"]), 0)
+        self.assertIn("engine.coalescing_mode", [o["name"] for o in json.loads(output.getvalue())["options"]])
+        for candidate, expected in (('{"offload.grad":true}', 0),
+                                    ('{"offload.weight":true,"offload.master_weight":false}', 1)):
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(main(["options", "offload", "--candidate", candidate]), expected)
+            comparison = json.loads(output.getvalue())
+            if expected:
+                self.assertIsNone(comparison["changes"])
+                self.assertFalse(comparison["candidate"]["valid"])
+            else:
+                change, = comparison["changes"]
+                self.assertEqual((change["name"], change["reference"], change["candidate"]),
+                                 ("offload.grad", False, True))
+                self.assertEqual(comparison["candidate"]["issues"][0]["code"], "offload_rounding_difference")
+
+    def invoke(self, *args):
+        output = io.StringIO()
+        with redirect_stdout(output):
+            status = main([*args, "--warmup", "0", "--repeats", "1"])
+        return status, json.loads(output.getvalue())
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "Requires existing PyTorch")
+    def test_real_cases_share_the_report_format_and_preserve_rng(self):
+        import torch
+
+        rng = torch.get_rng_state()
+        cases = (
+            (("rms-norm", "--mode", "decode", "--shape", "2", "1", "8"), "rms_norm", "torch_rms_norm"),
+            (("attention-training", "--shape", "2", "4", "8", "--heads", "2"), "eager", "sdpa"),
+            (("prefix-reuse", "--prompt-length", "5", "--steps", "2", "--branches", "3",
+              "--page-size", "2"), "independent", "fork"),
+        )
+        for args, reference, candidate in cases:
+            with self.subTest(command=args[0]):
+                status, report = self.invoke(*args, "--seed", "123")
+                self.assertEqual(status, 0)
+                self.assertEqual(report["schema_version"], 1)
+                self.assertEqual(report["reference"], reference)
+                self.assertEqual(report["conditions"]["seed"], 123)
+                results = {r["candidate"]: r for r in report["results"]}
+                self.assertEqual(results[reference]["status"], "reference")
+                self.assertEqual(results[candidate]["status"], "passed")
+                self.assertEqual(len(results[candidate]["seconds"]), 1)
+                self.assertTrue(results[candidate]["checks"])
+                if candidate == "fork":
+                    self.assertEqual(report["conditions"]["num_pages"], 12)
+                    self.assertEqual(results[candidate]["metadata"]["kv_pages"], 8)
+                torch.testing.assert_close(torch.get_rng_state(), rng)
+
+    def test_mismatch_or_unavailable_reference_returns_failure_with_report(self):
+        for results in ((BenchmarkResult("rms_norm", "reference"), BenchmarkResult("other", "mismatch", (0.1,))),
+                        (BenchmarkResult("rms_norm", "unavailable", reason="missing device"),)):
+            report = BenchmarkReport("norm", "rms_norm", "implementation", {}, "forward", 0, 1, results)
+            with patch("tierweave.benchmarking.run_benchmark", return_value=report):
+                status, body = self.invoke("rms-norm")
+            self.assertEqual(status, 1)
+            self.assertEqual(body, report.to_dict())
+
+    def test_requested_speedup_requires_an_eligible_measured_candidate(self):
+        reference = BenchmarkResult("rms_norm", "reference", (4, 5, 6))
+        optional = BenchmarkResult("optional", "unavailable", reason="missing library")
+        for candidates, expected in (((optional,), 1),
+                                     ((optional, BenchmarkResult("other", "passed", (1, 2, 6))), 0),
+                                     ((BenchmarkResult("other", "passed", (0,)),), 1),
+                                     ((BenchmarkResult("other", "passed", (3,)),), 1),
+                                     ((BenchmarkResult("other", "mismatch", (1,)),), 1)):
+            report = BenchmarkReport("norm", "rms_norm", "implementation", {}, "forward", 0, 1,
+                                     (reference, *candidates))
+            with patch("tierweave.benchmarking.run_benchmark", return_value=report):
+                status, body = self.invoke("rms-norm", "--min-speedup", "2.5")
+            self.assertEqual(status, expected)
+            self.assertEqual(body["performance_passed"], expected == 0)
+            self.assertEqual(body["min_speedup"], 2.5)
+            if status == 0:
+                self.assertEqual(body["results"][-1]["median_speedup"], 2.5)
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "Requires existing PyTorch")
+    def test_precision_case_records_accuracy_failure_and_registered_option(self):
+        with self.assertWarnsRegex(RuntimeWarning, "BF16 gradient storage"):
+            status, report = self.invoke("gradient-accumulation", "--atol", "0", "--elements", "64")
+        self.assertEqual(status, 1)
+        self.assertEqual(report["conditions"]["configuration"]["changes"][0]["name"], report["variable"])
+        self.assertEqual(report["results"][-1]["status"], "mismatch")
+
+    def test_invalid_configuration_fails_before_execution(self):
+        for args in (("prefix-reuse", "--branches", "1"), ("prefix-reuse", "--steps", "-1"),
+                     ("rms-norm", "--atol", "nan"), ("attention-training", "--repeats", "0"),
+                     ("attention-training", "--min-speedup", "inf"), ("rms-norm", "--min-speedup", "0")):
+            with self.subTest(args=args), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                main(args)
+
+
+if __name__ == "__main__":
+    unittest.main()

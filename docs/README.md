@@ -61,6 +61,7 @@ READMEs locate code; feature documents explain its contracts; the
 | Configuration registry, declared capabilities and plan previews | [Public interfaces](public_interfaces.md) |
 | CPU intervals, transfer-lane timing and traces | [Runtime profiling](runtime_profiling.md) |
 | Compare implementations or supply measured graph costs | [Benchmarking](../tierweave/benchmarking/README.md) |
+| Inspect benchmark coverage, evidence types and remaining gaps | [Benchmark coverage](benchmarking.md) |
 | Executed checks, numerical coverage and performance limits | [Validation record](validation.md) |
 
 Capability declarations describe supported contracts; validation records describe

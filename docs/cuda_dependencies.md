@@ -27,6 +27,13 @@ and synchronize the selected CUDA device around each sample. The shared
 benchmark runner delegates completion to the prepared case.
 [Local GPT benchmark preparation](../tierweave/modeling/gpt/components/_benchmark.py)
 
+The [benchmark device helpers](../tierweave/benchmarking/torch_support.py)
+check CUDA availability, validate device indices before narrowing and
+record environment metadata during case setup. The
+[prefix case](../tierweave/inference/benchmark.py) uses the engine's completed
+CPU outputs as its timing boundary. The [gradient storage case](../tierweave/training/state/benchmark.py)
+uses the store's prepared external completion operation on the current stream.
+
 | Source / entry | CUDA dependency or migration obligation |
 | --- | --- |
 | [backends/torch.py](../tierweave/runtime/backends/torch.py): `TorchBackend`, `_CudaCompletion` | Direct `torch.cuda` device contexts, streams and events; stream dependency waits, completion polling, cleanup and device timing. Same-stream wait elision uses native device/handle equality and retains the stream; submission-ordered polling stops at each stream's first unfinished event for that sweep. This is the native execution boundary, including communication queues. Preserve cross-stream waits, per-task completion and retained tensor lifetimes when replacing it. |

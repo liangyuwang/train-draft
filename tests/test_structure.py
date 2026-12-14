@@ -79,16 +79,25 @@ class StructureCheckerTests(unittest.TestCase):
             "tierweave/modeling/benchmark.py": "from ..benchmarking.runner import Case\n",
             "tierweave/inference/__init__.py": "",
             "tierweave/inference/benchmark.py": "from ..benchmarking.runner import Case\n",
+            "tierweave/training/__init__.py": "",
+            "tierweave/training/state/__init__.py": "",
+            "tierweave/training/state/benchmark.py": "from ...benchmarking.runner import Case\n",
         }
         self.assertTrue(self.check(files).ok)
         files["tierweave/benchmarking/cases.py"] = (
             "from ..modeling.benchmark import Case\n"
             "from ..inference.benchmark import Case\n"
+            "from ..training.state.benchmark import Case\n"
         )
+        files["tierweave/training/state/gradients.py"] = "from ...benchmarking.runner import Case\n"
+        files["tierweave/training/__init__.py"] = "from ..benchmarking.runner import Case\n"
         report = self.check(files)
         forbidden = {(item.path, item.line) for item in report.diagnostics if item.code == "layer"}
         self.assertEqual(forbidden, {("tierweave/benchmarking/cases.py", 1),
-                                     ("tierweave/benchmarking/cases.py", 2)})
+                                     ("tierweave/benchmarking/cases.py", 2),
+                                     ("tierweave/benchmarking/cases.py", 3)})
+        self.assertEqual({item.path for item in report.diagnostics if item.code == "training-layer"},
+                         {"tierweave/training/state/gradients.py", "tierweave/training/__init__.py"})
 
     def test_implicit_package_initializers_participate_in_cycle_detection(self):
         report = self.check({

@@ -30,7 +30,7 @@ LAYERS = {
     "benchmarking": frozenset({"core", "benchmarking"}),
     "modeling": frozenset({"core", "communication", "modeling", "benchmarking"}),
     "inference": frozenset({"core", "resharding", "communication", "runtime", "orchestration", "compiler", "modeling", "inference", "configuration", "benchmarking"}),
-    "training": frozenset({"core", "resharding", "communication", "runtime", "orchestration", "compiler", "modeling", "training", "configuration"}),
+    "training": frozenset({"core", "resharding", "communication", "runtime", "orchestration", "compiler", "modeling", "training", "configuration", "benchmarking"}),
     "configuration": frozenset({"core", "configuration"}),
 }
 # Cross-feature imports only; a declared feature may always import itself.
@@ -382,6 +382,10 @@ def check_repository(root: Path) -> Report:
     def dependency(source: Source, target: str, line: int) -> None:
         if source.module is None or target not in modules:
             return
+        if (_layer(source.module) == "training" and not source.module.endswith(".benchmark")
+                and _layer(target) == "benchmarking"):
+            error(source.relative_path, line, "training-layer",
+                  "only training benchmark case modules may import benchmarking")
         if (source.module.startswith("tierweave.inference.")
                 and not source.module.startswith("tierweave.inference.adapters.")
                 and source.module != "tierweave.inference.adapters"

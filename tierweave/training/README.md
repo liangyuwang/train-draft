@@ -18,6 +18,7 @@ parallelism and other feature contracts.
 | Expose a completed step's compute weights for online handoff | [weight source](engine/weight_source.py) | `weight_source(engine, parameter_shards=...)` |
 | Save and restore complete named training states | [checkpointing](checkpointing/README.md) | `CheckpointManager`, `ParameterStoreState`, `RNGState` |
 | Allocate or mutate parameters, gradients and optimizer state | [state](state/README.md) | `ParameterStore`, `BucketLayoutPlan` |
+| Compare FP32 and BF16 persistent gradient accumulation | [state benchmark](state/README.md#compare-gradient-storage) | `gradient_accumulation_case` |
 | Choose placement, optimizer owners or buckets | [planning](planning/README.md) | `partition_pipeline`, `plan_bucket_layout` |
 | Turn a selected training plan into one task graph | [compilation](compilation/README.md) | `compile_training_step` |
 | Change ordinary/VPP scheduling or boundary transfers | [pipeline](pipeline/README.md) | `PipelineGraphBuilder` |

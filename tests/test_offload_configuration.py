@@ -159,12 +159,12 @@ class OffloadConfigurationTests(unittest.TestCase):
         self.assertEqual(set(options), {f"offload.{name}" for name in (*COMPONENTS, "gradient_reduction_device")})
         numerics = {
             "master_weight": "changes", "weight": "conditional",
-            "grad": "changes", "optim_state": "changes",
+            "grad": "changes", "optim_state": "changes", "gradient_reduction_device": "changes",
         }
-        for name in COMPONENTS:
+        for name in (*COMPONENTS, "gradient_reduction_device"):
             with self.subTest(component=name):
                 option = options[f"offload.{name}"]
-                self.assertEqual(option["type"], "boolean")
+                self.assertEqual(option["type"], "string" if name == "gradient_reduction_device" else "boolean")
                 self.assertEqual(option["scope"], "block")
                 self.assertEqual(option["change_timing"], "recreate_store_and_rebuild_engine_collectively")
                 effects = {effect["domain"]: effect for effect in option["effects"]}
@@ -173,8 +173,15 @@ class OffloadConfigurationTests(unittest.TestCase):
                 self.assertTrue(effects["update_semantics"]["conditions"])
                 self.assertEqual(effects["numerics"]["impact"], numerics[name])
                 self.assertEqual(effects["reproducibility"]["impact"], "unknown")
-                if name == "weight":
+                self.assertEqual(effects["memory"]["impact"], "changes")
+                self.assertEqual(effects["performance"]["impact"], "conditional")
+                self.assertTrue(effects["performance"]["conditions"])
+                if name in ("weight", "gradient_reduction_device"):
                     self.assertTrue(effects["numerics"]["conditions"])
+        reduction = options["offload.gradient_reduction_device"]
+        self.assertTrue(reduction["nullable"])
+        self.assertIsNone(reduction["default"])
+        self.assertEqual(set(reduction["choices"]), {None, "cpu", "device"})
         self.assertTrue(document["constraints"])
         self.assertTrue(document["frozen"])
 

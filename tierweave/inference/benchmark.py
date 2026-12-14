@@ -2,15 +2,167 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from contextlib import contextmanager
 from dataclasses import asdict, replace
 from itertools import zip_longest
+import math
 from queue import Queue
 from time import perf_counter
 from typing import Any
 
-from ..benchmarking.runner import AccuracyCheck, compare_tensors
+from ..benchmarking.runner import AccuracyCheck, BenchmarkCase, PreparedBenchmark, compare_tensors
+from .contracts import GenerationRows
 from .serving.generation import SamplingParams, TokenEvent
 from .serving.scheduler import InferenceServing
+
+
+def prefix_reuse_case(engine: Any, prompt: Any, continuation: Any, *,
+                      rtol: float = 1e-5, atol: float = 1e-5) -> BenchmarkCase:
+    """Compare independent prefill with a single prefill and explicit KV fork.
+
+    Borrow one idle local engine with enough pages for the independent batch.
+    The CPU int64 prompt [1, P] is common to all B branches. Continuation
+    [B, D] supplies fixed decode inputs, so a logit discrepancy never changes
+    subsequent inputs. D=0 isolates prefill and branch creation.
+    """
+    import torch
+
+    cache = engine.cache
+    if engine.parallel is not None or cache is None:
+        raise ValueError("Prefix reuse requires a local engine with a KV cache")
+    if not all(isinstance(t, torch.Tensor) and t.device.type == "cpu" and t.dtype == torch.long
+               and t.ndim == 2 for t in (prompt, continuation)):
+        raise ValueError("prompt and continuation must be CPU int64 matrices")
+    branches, steps = continuation.shape
+    length = prompt.shape[1]
+    if prompt.shape[0] != 1 or length < 1 or branches < 2:
+        raise ValueError("Expected one nonempty prompt and at least two continuation rows")
+    if any(type(v) not in (int, float) or not math.isfinite(v) or v < 0 for v in (rtol, atol)):
+        raise ValueError("rtol and atol must be finite and nonnegative")
+    if branches > engine.max_batch_size or branches * length > engine.max_batch_tokens:
+        raise ValueError("Independent prefill exceeds the engine batch limits")
+    if length + steps > engine.limits.max_seq_len:
+        raise ValueError("Prompt and continuation exceed max_seq_len")
+    page_size = cache.page_size
+    independent_pages = branches * math.ceil((length + steps) / page_size)
+    if independent_pages > cache.num_pages:
+        raise ValueError("The KV pool must fit the complete independent workload")
+
+    prompt = prompt.clone()
+    tokens = tuple(continuation[:, i:i + 1].clone(memory_format=torch.contiguous_format) for i in range(steps))
+    ids = tuple(f"prefix-reuse-{i}" for i in range(branches))
+    rows = GenerationRows(sample=tuple(range(branches)))
+
+    @contextmanager
+    def prepare(name):
+        if name not in ("independent", "fork"):
+            raise ValueError(f"Unknown prefix reuse strategy {name!r}")
+        if cache.used_pages:
+            raise ValueError("Prefix reuse requires an empty KV cache")
+        shared = name == "fork"
+        initial = ids[:1] if shared else ids
+        inputs = prompt if shared else prompt.expand(branches, -1).contiguous()
+        prefill_rows = GenerationRows(sample=tuple(range(len(initial))))
+        metadata = {}
+        live = []
+
+        def release():
+            failure, retained = None, []
+            while live:
+                identifier = live.pop()
+                try:
+                    engine.release(identifier)
+                except BaseException as error:
+                    retained.append(identifier)
+                    if failure is None:
+                        failure = error
+            live.extend(reversed(retained))
+            if failure is not None:
+                raise failure
+
+        def prefill():
+            for identifier in initial:
+                engine.create(identifier)
+                live.append(identifier)
+            _, first = engine.generation_step(initial, inputs, phase="prefill", rows=prefill_rows)
+            return first
+
+        def fork():
+            if shared:
+                # The parent continues as branch zero, including when the tail needs COW.
+                engine.fork(ids[0], ids[1:])
+                live.extend(ids[1:])
+
+        def run():
+            first = prefill()
+            fork()
+            scores = [first]
+            for token in tokens:
+                _, output = engine.generation_step(ids, token, phase="decode", rows=rows)
+                scores.append(output)
+            return scores
+
+        def snapshot(scores):
+            lengths = [engine.cached_length(key) for key in ids]
+            metadata["kv_pages"] = cache.used_pages
+            # Fork transfers KV only. Every branch's first prediction uses the parent's logits.
+            if shared:
+                scores[0] = scores[0].expand(branches, -1)
+            # A short prefix can become entirely private after tail COW. Probe
+            # its sharing before decode separately, without inspecting timed calls.
+            release()
+            prefill()
+            metadata["prefill_tokens"] = sum(engine.cached_length(key) for key in initial)
+            metadata["prefill_pages"] = cache.used_pages
+            fork()
+            metadata["fork_pages"] = cache.used_pages
+            prefix_lengths = [engine.cached_length(key) for key in ids]
+            return {"scores": scores, "lengths": lengths, "prefix_lengths": prefix_lengths,
+                    "metadata": dict(metadata), "strategy": name}
+
+        try:
+            yield PreparedBenchmark(run=run, before_each=release, snapshot=snapshot, metadata=metadata)
+        except BaseException as error:
+            try:
+                release()
+            except BaseException as cleanup_error:
+                raise error from cleanup_error
+            raise
+        else:
+            release()
+
+    def compare(reference, actual):
+        names = ("prefill.last", *(f"decode.step.{i}" for i in range(steps)))
+        checks = [_compare_logits(name, expected, observed, rtol=rtol, atol=atol)
+                  for name, expected, observed in zip(names, reference["scores"], actual["scores"], strict=True)]
+        for observation in (reference, actual):
+            shared = observation["strategy"] == "fork"
+            prefix_pages = math.ceil(length / page_size) * (1 if shared else branches)
+            final_pages = (math.ceil(length / page_size) if steps == 0 else
+                           length // page_size + branches * math.ceil((length % page_size + steps) / page_size))
+            expected = {"prefill_tokens": length * (1 if shared else branches),
+                        "prefill_pages": prefix_pages, "fork_pages": prefix_pages,
+                        "kv_pages": final_pages if shared else independent_pages,
+                        "lengths": [length + steps] * branches, "prefix_lengths": [length] * branches}
+            measured = {**observation["metadata"], "lengths": observation["lengths"],
+                        "prefix_lengths": observation["prefix_lengths"]}
+            for field, value in expected.items():
+                checks.append(AccuracyCheck(f"{observation['strategy']}.{field}", measured[field] == value,
+                    "committed state matches the declared independent or physically shared prefix workload",
+                    {"expected": value, "observed": measured[field]}))
+        return tuple(checks)
+
+    return BenchmarkCase(
+        name="inference.prefix_reuse", reference="independent", variable="prefix_strategy",
+        conditions={"branches": branches, "prompt_length": length, "decode_steps": steps,
+                    "page_size": cache.page_size, "num_pages": cache.num_pages, "kv_pool_bytes": cache.nbytes,
+                    "model_version": engine.model_version, "dtype": str(engine.adapter.output_dtype),
+                    "device": str(engine.device), "torch_version": str(torch.__version__),
+                    "torch_num_threads": torch.get_num_threads(), "rtol": rtol, "atol": atol},
+        timing_scope="sequence creation, batched prefill, optional fork and fixed decode through completed "
+                     "last-position CPU logits, excluding engine setup and sequence release",
+        prepare=prepare, compare=compare,
+    )
 
 
 def run_decode_trace(
@@ -103,6 +255,14 @@ def run_greedy_serving(
     return {"ttft_seconds": ttft, "inter_token_seconds": inter_token}, [result.token_ids for result in results]
 
 
+def _compare_logits(name: str, expected: Any, observed: Any, *, rtol: float, atol: float) -> AccuracyCheck:
+    check = compare_tensors(name, expected, observed, rtol=rtol, atol=atol)
+    if check.metrics["nonfinite"] == 0:
+        differences = (expected.argmax(-1) != observed.argmax(-1)).sum().item()
+        check = replace(check, metrics={**check.metrics, "argmax_differences": differences})
+    return check
+
+
 def compare_decode_logits(reference: Sequence[Any], actual: Sequence[Any], *,
                           rtol: float, atol: float) -> tuple[AccuracyCheck, ...]:
     """Check full logits at each continuation step and count changes to greedy decisions."""
@@ -123,11 +283,7 @@ def compare_decode_logits(reference: Sequence[Any], actual: Sequence[Any], *,
                                         {"reference_shape": list(getattr(expected, "shape", ())),
                                          "actual_shape": list(getattr(observed, "shape", ()))}))
             continue
-        check = compare_tensors(name, expected, observed, rtol=rtol, atol=atol)
-        if check.metrics["nonfinite"] == 0:
-            differences = (expected.argmax(-1) != observed.argmax(-1)).sum().item()
-            check = replace(check, metrics={**check.metrics, "argmax_differences": differences})
-        checks.append(check)
+        checks.append(_compare_logits(name, expected, observed, rtol=rtol, atol=atol))
     return tuple(checks)
 
 
@@ -174,5 +330,5 @@ def summarize_decode_accuracy(
             "greedy_sequence_mismatches": greedy_mismatches}
 
 
-__all__ = ("run_decode_trace", "run_greedy_serving", "compare_decode_logits", "compare_greedy_sequences",
-           "summarize_decode_accuracy")
+__all__ = ("prefix_reuse_case", "run_decode_trace", "run_greedy_serving", "compare_decode_logits",
+           "compare_greedy_sequences", "summarize_decode_accuracy")

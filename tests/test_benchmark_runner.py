@@ -72,6 +72,7 @@ class BenchmarkRunnerTests(unittest.TestCase):
         data = json.loads(json.dumps(report.to_dict(), allow_nan=False))
         self.assertEqual(data["results"][1]["checks"][0]["metrics"], {"difference": 0})
         self.assertEqual(data["results"][1]["median_seconds"], 3)
+        self.assertEqual(data["results"][1]["median_speedup"], 1.0)
         self.assertEqual(data["results"][1]["metadata"], {"path": "alternate"})
 
     def test_preserves_mismatch_samples_and_distinct_skip_reasons(self):
@@ -91,6 +92,7 @@ class BenchmarkRunnerTests(unittest.TestCase):
         self.assertEqual((mismatch.status, mismatch.checks[0].metrics), ("mismatch", {"difference": 1}))
         self.assertEqual(len(mismatch.seconds), 1)
         self.assertIsNone(mismatch.peak_bytes)
+        self.assertTrue(all(item["median_speedup"] is None for item in report.to_dict()["results"]))
         skipped = run_benchmark(replace(case, reference="uninstalled"), ["alternate"])
         self.assertEqual([r.status for r in skipped.results], ["unavailable", "not_run"])
 

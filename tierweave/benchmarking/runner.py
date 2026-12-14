@@ -148,10 +148,20 @@ class BenchmarkReport:
     results: tuple[BenchmarkResult, ...]
 
     def to_dict(self) -> dict[str, Any]:
+        results = [result.to_dict() for result in self.results]
+        baseline = next((item["median_seconds"] for item in results
+                         if item["candidate"] == self.reference and item["status"] == "reference"), None)
+        for item in results:
+            measured = item["median_seconds"]
+            # Keep the raw times of a failed comparison without ranking it.
+            item["median_speedup"] = None
+            if (item["status"] == "passed" and baseline is not None and baseline > 0
+                    and measured is not None and measured > 0):
+                item["median_speedup"] = baseline / measured
         return {"schema_version": 1, "case": self.case, "reference": self.reference,
                 "variable": self.variable, "conditions": _record(self.conditions),
                 "timing_scope": self.timing_scope, "warmup": self.warmup, "repeats": self.repeats,
-                "results": [result.to_dict() for result in self.results]}
+                "results": results}
 
 
 def _sample(prepared: PreparedBenchmark, warmup: int, repeats: int) -> tuple[tuple[float, ...], Any]:

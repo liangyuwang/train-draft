@@ -80,6 +80,23 @@ class RegistryValidationTests(unittest.TestCase):
             OptionSpec("mode", str, "resident", description="Residency", choices=("resident", "streamed")),
         ), name="test.options", schema_version=2)
 
+    def test_changes_use_validated_values_and_preserve_origins_and_unknowns(self):
+        registry = self.registry()
+        report = registry.describe_changes({"engine.clip": 1}, '{"engine.depth":3,"engine.clip":1.0}')
+        change, = report["changes"]
+        self.assertEqual((change["name"], change["reference"], change["candidate"]), ("engine.depth", 2, 3))
+        self.assertEqual(report["reference"]["origins"]["engine.depth"], "default")
+        self.assertEqual(report["candidate"]["origins"]["engine.depth"], "explicit")
+        self.assertTrue(all(effect["impact"] == "unknown" for effect in change["effects"]))
+        self.assertEqual(registry.describe_changes({}, {"engine.depth": 2})["changes"], [])
+        self.assertEqual(json.loads(json.dumps(report, allow_nan=False)), report)
+
+    def test_invalid_configuration_never_looks_like_an_empty_difference(self):
+        report = self.registry().describe_changes('{"mode":"x","mode":"y"}', {"engine.depth": 0})
+        self.assertIsNone(report["changes"])
+        self.assertEqual(report["reference"]["issues"][0]["code"], "invalid_json")
+        self.assertEqual(report["candidate"]["issues"][0]["code"], "range")
+
     def test_defaults_explicit_origins_and_immutable_result(self):
         result = self.registry().validate({"engine.depth": 3, "engine.clip": 2})
         self.assertTrue(result.valid)

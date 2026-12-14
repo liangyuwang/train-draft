@@ -2,9 +2,9 @@
 
 TierWeave exposes metadata APIs for describing supported behavior, validating a
 configuration candidate and inspecting a compiled training plan. They allocate
-no tensors and initialize no CUDA devices or process groups. Calling the preview
-does execute Python metadata validation and graph compilation; none of the
-examples below was run during this source-only change.
+no tensors and initialize no CUDA devices or process groups. The preview
+performs Python metadata validation and graph compilation. For measurements
+of actual execution, see the [benchmark coverage inventory](benchmarking.md).
 
 ## One schema for implemented controls
 
@@ -27,6 +27,9 @@ whether each resolved value was supplied explicitly or defaulted.
 | `engine.prefetch_depth` | `2` | Integer ≥ 1 | Concurrent block-weight staging/use window |
 | `engine.optimizer_window` | `2` | Integer ≥ 1 | Concurrent local bucket update/publication slots |
 | `engine.grad_transfer_window` | `2` | Integer ≥ 1 | Backward gradient packets awaiting D2H and CPU accumulation retirement |
+| `engine.coalescing_mode` | `"off"` | `"off"`, `"safe"`, `"ready"` | NCCL collective batching. Safe preserves consumer boundaries and ready allows whole-batch completion |
+| `engine.coalescing_max_ops` | `8` | Integer ≥ 2 | Maximum compatible operations in a collective batch |
+| `engine.coalescing_max_bytes` | `1048576` | Integer ≥ 1 | Maximum payload bytes in a collective batch |
 | `engine.check_finite` | `true` | Boolean | Global finite-gradient acceptance |
 | `engine.max_grad_norm` | `null` | Finite number > 0, or null | Optional global gradient clipping |
 | `engine.max_retained_bytes` | `null` | Integer ≥ 0, or null | Saved forward state plus the unique streamed retain-weight cache |
@@ -36,6 +39,30 @@ Effects describe update semantics, numerics, reproducibility, memory and
 performance as unchanged, changed, conditional or unknown. Conditions accompany
 claims that depend on adapter/runtime behavior. Larger windows can expose more
 overlap and consume more memory; they do not guarantee throughput.
+Coalescing options have global scope and require collective engine rebuilding.
+Unsupported backends retain the original tasks. Enabling a mode alone does not
+establish that native batches execute or improve performance.
+
+### Compare declared effects
+
+```python
+from tierweave.training import get_precision_registry
+
+diff = get_precision_registry().describe_changes(
+    {"precision.grad_storage_dtype": "float32"},
+    {"precision.grad_storage_dtype": "bfloat16"},
+)
+print(diff["changes"], diff["candidate"]["issues"])
+```
+
+The [registry comparison](../tierweave/configuration/README.md) checks both
+configurations against the same schema. It reports scalar changes after
+defaults and normalization. A change from inherited `null` to an explicit
+dtype may resolve to the same value for a particular block. Use the block's
+resolved precision to check that question. The
+[gradient case](../tierweave/training/state/README.md#compare-gradient-storage)
+records the declaration alongside observed gradient bytes, numerical checks
+and timings on explicit dtypes.
 
 ### Per-block offload controls
 
@@ -49,7 +76,9 @@ policy.
 The same configuration machinery exposes init-time placement through
 `get_offload_registry()`. Its four booleans select component CPU placement.
 `OffloadPolicy` uses these registered defaults and constraints directly;
-`get_precision_registry()` separately describes gradient storage precision.
+`offload.gradient_reduction_device` separately selects the DP reduction device.
+`get_precision_registry()` describes compute-weight storage, persistent gradient
+storage and Muon orthogonalization precision.
 
 ```python
 from tierweave.training import BlockConfig, OffloadPolicy, get_offload_registry
@@ -71,7 +100,7 @@ if candidate.valid:
 | `offload.master_weight` | `true` | CPU or device owner-only FP32 authority | CPU/device arithmetic can change rounding |
 | `offload.weight` | `false` | Resident or streamed | Conditional: no arithmetic/dtype change when versions and kernels match |
 | `offload.grad` | `false` | Device accumulation, or D2H into CPU FP32 accumulation | Changes accumulation/reduction grouping and backend |
-| `offload.gradient_reduction_device` | `null` (follow accumulator) | `cpu` or `device` for DP reduction. Reducing device gradients on CPU requires CPU master and state | Collective ordering and backend can change rounding |
+| `offload.gradient_reduction_device` | `null` (follow accumulator) | `cpu` or `device` for DP reduction. Reducing device gradients on CPU requires CPU master and state | Preserves accumulator/wire dtype, including BF16. Collective ordering and backend can change rounding |
 | `offload.optim_state` | `true` | CPU or device owner-only FP32 state | CPU/device arithmetic can change rounding |
 
 All controls have block scope and require coordinated store recreation and
@@ -85,13 +114,15 @@ parameter specifications use FP32 gradients; CPU
 compute-weight mirrors may still exist for publication/checkpoints in this
 implementation. See the complete forms in [CPU offload](cpu_offload.md).
 
-For supported placements, the boolean placement controls belong to the **mathematically
-equivalent** group: their `update_semantics` effect is `unchanged` under the
+For supported placements, all five offload controls preserve the mathematical
+update. Their `update_semantics` effect is `unchanged` under the
 declared same-model, same-dtype, same-optimizer and lifecycle conditions. A
 consumer grouping tuning options should use that effect and still validate the
 candidate's support constraints. The separate `numerics` effect can be `changes`
 because it describes floating-point results rather than mathematical formulas.
-Clipping and `grad_storage_dtype` are update-semantic changes and are not in this group.
+Clipping and changes to effective precision are update-semantic changes and are
+not in this group. Moving DP reduction to CPU preserves local accumulation and
+its storage dtype. BF16 accumulation retains a BF16 sum.
 
 Valid CPU gradient offload returns an `offload_rounding_difference`
 warning in `ValidationResult.warnings` and its JSON `issues`; it remains valid.
@@ -108,6 +139,39 @@ Different association or backend arithmetic can change rounding
 without establishing that either result is more accurate. Reproducibility is
 recorded as unknown.
 
+### Per-block precision controls
+
+Each precision option defaults to `null`, inheriting the default block policy
+and then parameter metadata. Effect declarations describe a change in the
+resolved dtype. Leaving the effective dtype unchanged preserves precision.
+The Muon override also has no effect on built-in AdamW parameters. All three
+options have block scope and require coordinated store recreation and engine
+rebuilding when their effective precision changes.
+
+| Option | Update semantics | Numerics | Reproducibility | Memory | Performance |
+| --- | --- | --- | --- | --- | --- |
+| `precision.weight_dtype` | changes | changes | unknown | conditional | conditional |
+| `precision.grad_storage_dtype` | changes | changes | unknown | changes | conditional |
+| `precision.muon_orthogonal_dtype` | changes | changes | unknown | conditional | conditional |
+
+`update_semantics=changes` identifies an explicit precision policy that can
+change the computation weights, accumulated gradients or optimizer direction
+even with the same optimizer formula. These declarations
+do not promise equal training quality or rank one precision as more accurate.
+Their conditions and descriptions are exported alongside each impact.
+
+`weight_dtype` selects FP16, BF16 or FP32 compute-weight/backing storage. FP16
+and BF16 both use two bytes per element, so switching between them changes
+representation and range without changing the weight payload size. FP32 uses
+four bytes. Master weights and optimizer state remain FP32. The selected
+adapter must accept the weight dtype and separately declares its arithmetic.
+
+`muon_orthogonal_dtype` selects FP32 or BF16 matrices after FP32 normalization
+and before the Newton-Schulz iterations. Matrix accumulation follows the
+selected backend. Master weights, momentum and elementwise optimizer math stay
+FP32. Temporary tensor sizes, workspace and batching may change, but lower
+precision does not guarantee lower peak memory or higher throughput.
+
 Selecting `precision.grad_storage_dtype="bfloat16"` in the precision registry
 reports a nonfatal `bf16_gradient_accumulation` issue. Applying a block config
 with that precision and device gradients emits a `RuntimeWarning` at
@@ -120,10 +184,14 @@ does not recover lost low bits. This is a precision tradeoff, distinct from
 placement-only rounding differences; convergence needs workload validation.
 The smaller persistent gradient does not eliminate temporary gradients,
 FP32 workspace or staging memory.
-Device gradient collectives use the configured buffer dtype, including BF16;
-the local FP32-addition contract does not assert FP32 reduction inside NCCL.
+DP collectives of device-accumulated gradients use the configured buffer dtype,
+including BF16, even when `offload.gradient_reduction_device="cpu"`. The local
+FP32-addition contract does not assert FP32 reduction inside the communication
+backend. CPU accumulation itself still requires FP32 storage.
 Distributed use of device master/state placement or BF16 gradients requires an
 explicit bucket layout shared by all participants.
+
+### Configuration and plan ownership
 
 The offload registry validates one block's placement policy, not a complete
 training plan. It is separate from `get_training_registry()`, whose candidate

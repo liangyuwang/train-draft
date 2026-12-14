@@ -15,7 +15,7 @@ There is no dependency on training.
 | [engine](engine/README.md) | `InferenceEngine`: resource preparation, cached execution transactions and lifecycle; graph construction and communication certification |
 | [state](state/README.md) | `PagedKVCache`: bounded pages, sequence lengths and transactional append reservations |
 | [serving](serving/README.md) | Generation handles, leader-owned scheduling, retained sessions, distributed workers and DP replica routing |
-| [benchmark.py](benchmark.py) | Fixed-input decode and greedy serving workloads, per-step logit checks and per-request token checks |
+| [benchmark.py](benchmark.py) | Explicit prefix reuse, fixed-input decode and greedy serving workloads, logit and token checks |
 | [__init__.py](__init__.py) | Public exports; importing them does not load Torch or kernels |
 
 Public entry points remain under `tierweave.inference`. Internal code imports
@@ -98,6 +98,52 @@ Its JSON report retains the measured times when an accuracy check fails.
 the acceptance criterion and the observed metrics. A case-wide logit maximum
 or argmax count is `null` if any step lacks that measurement. A completed run
 that misses either the accuracy or speedup criterion exits with status 1.
+
+### Compare explicit prefix reuse
+
+Use the [benchmark command](../benchmarking/README.md#run-a-comparison) or
+borrow an idle local engine with an empty KV pool. Supply a CPU int64 prompt
+of shape `[1, P]` and a fixed CPU int64 continuation of shape `[B, D]` for
+at least two branches. Allow one full `B * P` prefill and enough pages for
+`B` independent sequences of length `P + D`.
+
+```python
+from tierweave.benchmarking import run_benchmark
+from tierweave.inference.benchmark import prefix_reuse_case
+
+case = prefix_reuse_case(engine, prompt, continuation)
+report = run_benchmark(case, ["fork"], warmup=2, repeats=5)
+```
+
+The reference prefills all copies of the prompt in one batch. The candidate
+prefills one sequence, keeps it as the first branch and forks the remaining
+branches. Both replay the same decode tokens. Each sample starts with sequence
+creation, includes prefill and any fork, and ends after the requested steps
+return completed last-position logits on CPU. Set `D=0` to stop after branch
+creation. The case releases its sequences outside timing. The caller owns
+the engine and must keep it exclusively available throughout the comparison.
+
+A separate observation checks the last prompt logits and every decode step
+within tolerance. The report also counts different argmax decisions.
+An additional untimed prefix-only observation checks the committed prefill
+token count and physical pages before and after fork. This catches a fork
+that duplicates KV even when its logits match, including short prefixes whose
+tail pages become private during decode. Both the independent reference and
+the candidate must match their expected page counts and committed lengths.
+Failed path checks retain the timing samples and report a mismatch.
+`metadata.prefill_tokens` counts committed tokens in the initial prefill.
+Work hidden inside a backend is outside this measurement.
+`metadata.prefill_pages` and `metadata.fork_pages` record prefix-only occupancy.
+`metadata.kv_pages` counts occupied physical pages after the last commit,
+before release. Both strategies reserve the same `conditions.kv_pool_bytes`.
+The pool must fit the independent workload before either strategy starts.
+All state and page inspections, including the extra prefix observation, run
+outside the timed region. Cleanup releases only successfully created sequences
+and attempts every owned branch even if one release fails.
+These measurements describe explicit sharing within one group. Automatic
+prefix lookup across requests and serving latency are outside this case.
+
+## Execution backends
 
 Reusable Linear/MoE kernel implementations live in
 [modeling/backends](../modeling/backends/README.md). Inference adapters admit their

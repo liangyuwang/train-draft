@@ -41,7 +41,8 @@ _ENGINE_OPTIONS = (
         scope="global", change_timing="rebuild_engine_collectively",
         effects=_scheduling_effects(
             "Retains every batch tensor until aggregate communication completion.",
-            "Reduces small-collective launch overhead; ready mode may delay individual consumers. Unsupported backends keep original tasks.",
+            "Can reduce small-collective launch overhead. Ready mode may delay individual consumers. "
+            "Unsupported backends keep original tasks.",
         ),
     ),
     OptionSpec(
@@ -214,9 +215,15 @@ _OFFLOAD_OPTIONS = (
         description="DP gradient reduction device. The default follows local gradient accumulation.",
         scope="block", change_timing="recreate_store_and_rebuild_engine_collectively",
         effects=_offload_effects(
-            EffectSpec("numerics", "changes", "Collective algorithms and reduction order can change rounding."),
-            "CPU reduction of device gradients uses host staging and an owner-local reduced gradient.",
-            "Each participant transfers its completed local gradient once before the CPU collective.",
+            EffectSpec("numerics", "changes",
+                       "Collective algorithms, reduction order and backend arithmetic can change rounding. "
+                       "Local accumulation and collective buffers retain the configured gradient storage dtype, "
+                       "including BF16. CPU reduction does not imply FP32 promotion or greater accuracy.",
+                       ("The reduction device changes while gradient precision, replica membership and SUM semantics remain fixed.",)),
+            "CPU reduction of device gradients adds bounded host staging and one persistent reduced-gradient "
+            "buffer per owner copy. The device accumulator remains allocated.",
+            "CPU reduction of device gradients transfers each completed local bucket once before its CPU collective. "
+            "Costs depend on the transfer window, host communication and contention.",
         ),
     ),
     OptionSpec(

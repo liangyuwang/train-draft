@@ -107,6 +107,7 @@ tierweave/
     contracts.py           Compatibility exports for configuration and step records
     engine/                Lifecycle, phase guards, template cache and distributed agreement
     state/                 Parameter storage, ownership/layout, gradients and publication
+      benchmark.py         FP32/BF16 gradient accumulation and storage comparison
     checkpointing/         Logical/layout state contracts, PyTorch DCP adapter and coordinated resume
     planning/              Placement, bucket/arena planning and profile-based costs
     compilation/           Block/update lowering, joint communication and step graph assembly
@@ -146,6 +147,7 @@ tierweave/
       connection.py        Serving endpoints over caller-established CPU connections
   benchmarking/
     runner.py              Comparison cases, reference checks and timed measurements
+    torch_support.py       Case setup helpers for caller-supplied Torch devices and environment metadata
     database.py            Measured cost database and graph estimates
     simulation.py          Lane/resource timing simulation
 ```
@@ -179,12 +181,14 @@ the feature-level rules below. Standard-library imports are omitted.
 | `configuration` | `core` | Describe/validate options and capabilities without runtime probes |
 | `modeling` | `core`, `communication`, `benchmarking` | Model computation, component construction and component benchmark cases |
 | `benchmarking` | `core` | Run explicit comparisons, store measured costs and simulate core graphs |
-| `training` | `core`, `resharding`, `orchestration`, `communication`, `runtime`, `compiler`, `modeling`, `configuration` | Own training contracts, adapters, planning, state and execution policy |
+| `training` | `core`, `resharding`, `orchestration`, `communication`, `runtime`, `compiler`, `modeling`, `configuration`, `benchmarking` (cases only) | Own training contracts, adapters, planning, state and execution policy |
 | `inference` | `core`, `resharding`, `orchestration`, `communication`, `runtime`, `compiler`, `modeling`, `configuration`, `benchmarking` | Own compute-weight loading, sequence/cache state, request scheduling, cached execution policy and inference benchmark cases |
 
 Comparison cases import `benchmarking.runner` from the layer that owns the
-implementation. The runner accepts these cases explicitly, so component and
-inference dependencies stay in their owning packages.
+implementation. Only `benchmark.py` case modules in training may import
+benchmarking. The runner accepts cases explicitly, so model, training and
+inference dependencies stay in their owning packages. Torch helpers receive
+the already imported module from case preparation.
 
 Within inference, only `adapters` discover models and admit components.
 `backends.computation` may import native implementations from `modeling/backends`

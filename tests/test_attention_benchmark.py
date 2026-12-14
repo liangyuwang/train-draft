@@ -30,6 +30,11 @@ class AttentionBenchmarkTests(unittest.TestCase):
                     self.assertEqual(len(result.seconds), 2)
                     self.assertTrue(all(duration > 0 for duration in result.seconds))
                     self.assertEqual(result.metadata["device"], "cpu")
+                    payload = result.metadata["tensor_bytes"]
+                    self.assertEqual(payload["parameters"], (4 * 8 * 8 + (4 * 8 if bias else 0)) * 4)
+                    for key in ("input", "cotangent", "output", "input_gradient"):
+                        self.assertEqual(payload[key], 2 * 4 * 8 * 4)
+                    self.assertIsNone(result.peak_bytes)
                 self.assertEqual(candidate.metadata["contract"]["forward"]["recipe"],
                                  "tierweave.attention.sdpa.forward.v1")
                 for field, value in dict(shape=[2, 4, 8], num_heads=2, bias=bias, dropout=0.0,

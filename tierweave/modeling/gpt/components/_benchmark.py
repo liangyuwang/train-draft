@@ -6,13 +6,13 @@ from contextlib import contextmanager, nullcontext
 from functools import cache
 from importlib.metadata import PackageNotFoundError, version
 import math
-import platform
 import re
 from typing import Any
 
 from ....benchmarking.runner import (
     BenchmarkCase, BenchmarkNotApplicable, BenchmarkUnavailable, PreparedBenchmark, compare_tensors,
 )
+from ....benchmarking.torch_support import device_metadata, target_device, validate_device
 from ....core.parameter_layout import get_parameter_layout_contract
 from ..composition import GPTBuilder
 from ..config import GPTComponents, GPTConfig
@@ -46,21 +46,6 @@ def _local_contract(info: ComponentInfo, mode: str, dtype: str) -> ComponentCont
     return contracts[0]
 
 
-def _target_device(torch: Any, device: str) -> Any:
-    if device == "cpu":
-        return torch.device("cpu")
-    if not torch.cuda.is_available():
-        raise BenchmarkUnavailable(f"CUDA device {device} is unavailable")
-    # Check the requested index before torch.device can narrow oversized ordinals.
-    index = int(device.split(":")[1]) if ":" in device else torch.cuda.current_device()
-    if index >= torch.cuda.device_count():
-        raise BenchmarkUnavailable(f"CUDA device {device} is unavailable")
-    target = torch.device("cuda", index)
-    if target.index != index:
-        raise BenchmarkUnavailable(f"PyTorch cannot address CUDA device {index}")
-    return target
-
-
 def _metadata(info: ComponentInfo, contract: ComponentContract, torch: Any, target: Any) -> dict[str, Any]:
     dependencies = {}
     for requirement in info.dependencies:
@@ -70,12 +55,8 @@ def _metadata(info: ComponentInfo, contract: ComponentContract, torch: Any, targ
                 dependencies[distribution.group()] = version(distribution.group())
             except PackageNotFoundError:
                 dependencies[distribution.group()] = None
-    return {"backend": info.backend, "contract": contract.to_dict(), "device": str(target),
-            "device_name": torch.cuda.get_device_name(target) if target.type == "cuda" else platform.machine(),
-            "platform": platform.platform(), "torch_version": str(torch.__version__),
-            "dependency_versions": dependencies, "cuda_version": torch.version.cuda,
-            "float32_matmul_precision": torch.get_float32_matmul_precision(),
-            "torch_num_threads": torch.get_num_threads()}
+    return {**device_metadata(torch, target), "backend": info.backend, "contract": contract.to_dict(),
+            "dependency_versions": dependencies}
 
 
 def local_module_case(
@@ -87,8 +68,7 @@ def local_module_case(
     """Use canonical state_dict keys for identical operands and named parameter gradients."""
     if dtype not in ("float16", "bfloat16", "float32", "float64"):
         raise ValueError("dtype must be float16, bfloat16, float32 or float64")
-    if not isinstance(device, str) or not re.fullmatch(r"cpu|cuda(?::(?:0|[1-9][0-9]*))?", device):
-        raise ValueError("device must be cpu, cuda or cuda:<index>")
+    validate_device(device)
     if type(seed) is not int or not 0 <= seed < 2**63:
         raise ValueError("seed must be an integer in [0, 2**63)")
     loose = dtype in ("float16", "bfloat16")
@@ -129,7 +109,7 @@ def local_module_case(
             import torch
         except ImportError as error:
             raise BenchmarkUnavailable(str(error)) from error
-        target = _target_device(torch, device)
+        target = target_device(torch, device)
         with (torch.cuda.device(target) if device_type == "cuda" else nullcontext()), torch.inference_mode(False):
             if device_type == "cuda" and dtype == "bfloat16" and not torch.cuda.is_bf16_supported():
                 raise BenchmarkUnavailable(f"{target} does not support bfloat16")
@@ -155,6 +135,9 @@ def local_module_case(
                 hidden = fixture.to(target, copy=True).requires_grad_(training)
                 cotangent = gradient.to(target, copy=True) if training else None
             parameters = tuple(module.get_parameter(key) for key in weights) if training else ()
+            metadata = _metadata(info, contract, torch, target)
+            metadata["tensor_bytes"] = {"input": hidden.nbytes, "parameters": sum(p.nbytes for p in module.parameters()),
+                                        "cotangent": cotangent.nbytes if training else 0}
 
             def run():
                 output = module(hidden)
@@ -164,12 +147,12 @@ def local_module_case(
                 return (output,)
 
             def snapshot(values):
+                metadata["tensor_bytes"].update({key: value.nbytes for key, value in zip(fields, values, strict=True)})
                 return tuple(value.detach().to("cpu", copy=True) for value in values)
 
             sync = (lambda: torch.cuda.synchronize(target)) if device_type == "cuda" else (lambda: None)
             with torch.set_grad_enabled(training), torch.autocast(device_type, enabled=False):
-                yield PreparedBenchmark(run=run, synchronize=sync, snapshot=snapshot,
-                                        metadata=_metadata(info, contract, torch, target))
+                yield PreparedBenchmark(run=run, synchronize=sync, snapshot=snapshot, metadata=metadata)
 
     def compare(reference_output, actual):
         return tuple(compare_tensors(field, left, right, rtol=rtol, atol=atol)

@@ -1,5 +1,61 @@
 # Validation boundaries
 
+## Benchmark and configuration checks (2026-12-14)
+
+On an Apple M1 with macOS 26.0.1, Python 3.11.13 and PyTorch 2.8.0, the
+focused suite ran 258 tests with three skips and no failures. A separate
+run with site packages disabled ran 33 tests with seven skips and no failures.
+All three option schemas could be inspected without PyTorch. The four default
+[benchmark commands](../tierweave/benchmarking/README.md#run-a-comparison)
+completed on one CPU thread with two warmups and five timed samples per
+implementation. Liger RMSNorm was inapplicable on CPU. CUDA and NCCL were
+not exercised.
+
+Full discovery during development ran 2,552 tests with 50 skips and did
+not pass. Both Inductor subtests passed with the SDK headers available,
+and a serving cancellation test passed on rerun. Two distributed failures
+also reproduced on the unmodified base revision `a35e6d2` in this environment.
+The [disjoint GRPO placement](../tests/test_nanogpt_grpo_placement.py)
+timed out during CPU group creation. The [OPD spare-replica comparison](../tests/test_nanogpt_opd_parallel.py)
+had one weight outside tolerance in `blocks.0.mlp.up.weight` with an
+absolute difference of 5.97e-6. The acceptance limits remain unchanged.
+
+## Configuration effects and gradient storage
+
+The [registry tests](../tests/test_configuration.py) compare scalar defaults,
+origins, invalid inputs and unknown effects. The [precision tests](../tests/test_block_precision_config.py)
+check the five effect domains and an explicit override that resolves to
+the inherited metadata. The [gradient tests](../tests/test_gradient_accumulation_benchmark.py)
+exercise fresh accumulators, per-addition rounding and a separate drift
+budget. They reject rounding only at the end even with a loose drift budget.
+
+The default [gradient case](../tierweave/training/state/README.md#compare-gradient-storage)
+ran with Python 3.11.13, PyTorch 2.8.0 and one CPU thread. For 4,096 elements,
+eight contributions and seed 2026, both gradients matched their respective
+storage recipes exactly. The maximum absolute difference between the two
+FP32 representations was 0.00410712. The gradient tensors held 16,384 bytes
+in FP32 and 8,192 bytes in BF16. This comparison excludes optimizer work,
+collectives and allocator peaks. It does not evaluate convergence.
+
+## Explicit prefix reuse benchmark
+
+The [benchmark command tests](../tests/test_benchmark_cli.py) exercise four
+CPU workloads, JSON output and failure status. The
+[prefix tests](../tests/test_prefix_reuse_benchmark.py) check repeated trials
+with aligned and partial pages, zero and nonzero decode steps, detection of
+perturbed logits, duplicate KV allocation with matching logits, and sequence
+release after a failed append workload.
+
+With Python 3.11.13, PyTorch 2.8.0 and one CPU thread, the default
+[`prefix-reuse` command](../tierweave/benchmarking/README.md#run-a-comparison)
+ran eight branches with a 32-token prompt, three fixed decode inputs per
+branch and 16 tokens per page. Independent prefill processed 256 tokens and
+occupied 24 pages at completion. Explicit fork processed 32 prompt tokens and
+occupied 10 pages. Both used the same 24-page pool. The last prompt logits
+and all three decode outputs matched exactly on this run. The test covers
+engine-level sharing only. CUDA performance and automatic cache hits remain
+unmeasured.
+
 ## Uncached scoring and explicit KV forks
 
 The [engine tests](../tests/test_inference_engine.py) compare `score_full`

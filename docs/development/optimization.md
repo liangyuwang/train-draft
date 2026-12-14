@@ -137,6 +137,13 @@ Runtime profiling supplies optional diagnostic measurements.
   Record the actual implementation, device, software versions and workload
   dimensions needed to reproduce the comparison. Separate fresh or reset state
   for each trial when the operation mutates inputs, gradients, weights or a cache.
+- **Configuration effects.** When a registered control varies, record both
+  validated inputs, their declared effects and the actual resolved settings.
+  Use [registry comparisons](../public_interfaces.md#compare-declared-effects)
+  for the scalar differences. Check inherited defaults, coupled options and
+  backend choices at the owner. An unchanged formula can still have different
+  floating-point results. A finite comparison establishes neither repeatability
+  across environments nor training quality.
 - **Numerical evidence.** Before running, define the objects to check and the
   criterion for each. Pure transfers can check exact values and rank order.
   A training component can check outputs, input gradients and parameter
@@ -155,6 +162,13 @@ Runtime profiling supplies optional diagnostic measurements.
   tolerance and mark the mismatch. Record preparation exclusions with their
   reasons. A failure during execution or completion is an error. Rank candidates
   as interchangeable only among those that passed the requested checks.
+
+Maintain the [feature coverage inventory](../benchmarking.md) with the
+implementation. For each applicable workload distinguish tests of semantics
+and execution paths, completed timings, and resource measurements. Record a
+gap when only a bound, estimate or test double is available. For examples,
+see [the gradient storage case](../../tierweave/training/state/benchmark.py)
+and [the explicit KV sharing case](../../tierweave/inference/benchmark.py).
 
 ## Performance evidence
 

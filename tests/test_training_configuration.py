@@ -67,6 +67,17 @@ class TrainingConfigurationTests(unittest.TestCase):
             self.assertEqual(option.scope, "rank")
             self.assertIn("collectively", option.change_timing)
         self.assertIn("collectively", registry.get("runtime.max_pinned_bytes").change_timing)
+        for name in ("engine.coalescing_mode", "engine.coalescing_max_ops", "engine.coalescing_max_bytes"):
+            with self.subTest(option=name):
+                option = registry.get(name)
+                self.assertEqual(option.scope, "global")
+                self.assertEqual(option.change_timing, "rebuild_engine_collectively")
+                effects = {effect.domain: effect for effect in option.effects}
+                for domain in ("update_semantics", "numerics", "performance"):
+                    self.assertEqual(effects[domain].impact, "conditional")
+                    self.assertTrue(effects[domain].conditions)
+                self.assertEqual(effects["reproducibility"].impact, "unknown")
+                self.assertEqual(effects["memory"].impact, "changes")
 
     def test_scalar_errors_accumulate_without_compiling_a_plan(self):
         candidate = {

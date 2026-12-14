@@ -219,6 +219,27 @@ class ConfigRegistry:
                 "options": [option.to_dict() for _, option in sorted(self._options.items())],
                 "constraints": [constraint.to_dict() for constraint in self.constraints]}
 
+    def describe_changes(self, reference: Mapping[str, Any] | str,
+                         candidate: Mapping[str, Any] | str) -> dict[str, Any]:
+        """Compare registered scalar values after defaults and validation.
+
+        Inputs can be mappings or JSON objects. Keep issues and value origins on
+        both sides. A null change list means validation failed. Declarations do
+        not resolve inherited block settings or prove equivalent execution.
+        """
+        left, right = (self.parse_json(value) if isinstance(value, str) else self.validate(value)
+                       for value in (reference, candidate))
+        changes = None
+        if left.valid and right.valid:
+            changes = [
+                {"name": name, "reference": left.resolved[name], "candidate": right.resolved[name],
+                 "scope": option.scope, "change_timing": option.change_timing,
+                 "effects": [effect.to_dict() for effect in option.effects]}
+                for name, option in sorted(self._options.items())
+                if left.resolved[name] != right.resolved[name]
+            ]
+        return {"reference": left.to_dict(), "candidate": right.to_dict(), "changes": changes}
+
     def to_json(self) -> str:
         return _json(self.describe())
 

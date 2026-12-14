@@ -17,6 +17,15 @@ dependencies, then freeze the registry before publishing it. Candidate problems
 return structured validation issues; invalid schema declarations raise errors.
 Resolved values record whether they were supplied explicitly or defaulted.
 
+`registry.describe_changes(reference, candidate)` accepts mappings or JSON
+objects. It validates both sides with the same schema, preserves warnings
+and origins, and returns each changed scalar together with its declared
+effects, conditions, scope and change timing. Explicit defaults compare
+equal to omitted defaults. An invalid side produces `changes=None`, distinct
+from an empty list for equal resolved scalars. Inherited block values, model
+compatibility and execution paths still need owner-specific checks. See the
+[options command](../benchmarking/README.md#inspect-registered-options).
+
 `ConfigRegistry.parse_args` accepts registered names literally. It does not
 implicitly read environment variables or configuration files. Applications own
 those inputs and decide how a validated result changes their state. Constraints

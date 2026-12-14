@@ -244,17 +244,73 @@ def _bf16_warning(values):
     return ()
 
 
-_PRECISION_REGISTRY = ConfigRegistry(tuple(
-    OptionSpec(f"precision.{name}", str, None, nullable=True, choices=(None, *choices),
-               scope="block", change_timing="recreate_store_and_rebuild_engine_collectively",
-               description=description + " None inherits the default policy, then parameter metadata.",
-               effects=(EffectSpec("numerics", "changes", description),
-                        EffectSpec("reproducibility", "unknown", "Rounding depends on the selected kernels and order.")))
-    for name, choices, description in (
-        ("weight_dtype", ("float16", "bfloat16", "float32"), "Compute-weight and CPU backing storage dtype; does not select adapter arithmetic."),
-        ("grad_storage_dtype", ("float32", "bfloat16"), "Device gradient storage dtype; CPU gradients require FP32, local additions use FP32."),
-        ("muon_orthogonal_dtype", ("float32", "bfloat16"), "Muon orthogonalization tensor dtype; other optimizer state and elementwise math remain FP32."),
+def _precision_effects(update: str, numerics: str, memory: EffectSpec, performance: str,
+                       conditions: tuple[str, ...]) -> tuple[EffectSpec, ...]:
+    applicable = (
+        "The resolved dtype changes after inheritance. An override with the same effective dtype preserves precision.",
+        *conditions,
     )
+    return (
+        EffectSpec("update_semantics", "changes", update, applicable),
+        EffectSpec("numerics", "changes", numerics, applicable),
+        EffectSpec("reproducibility", "unknown",
+                   "Bitwise equality and training-quality equivalence across precision choices are not established.", applicable),
+        memory,
+        EffectSpec("performance", "conditional", performance, (
+            *applicable, "Actual throughput depends on supported kernels, hardware, conversions, communication and workload.",
+        )),
+    )
+
+
+_PRECISION_REGISTRY = ConfigRegistry((
+    OptionSpec(
+        "precision.weight_dtype", str, None, nullable=True, choices=(None, "float16", "bfloat16", "float32"),
+        scope="block", change_timing="recreate_store_and_rebuild_engine_collectively",
+        description="Compute-weight and CPU backing dtype. None inherits the default policy, then parameter metadata.",
+        effects=_precision_effects(
+            "Changes the represented weights consumed by model computation and can change the resulting gradients and updates.",
+            "FP16, BF16 and FP32 differ in representable values and range. Master weights and optimizer state remain FP32.",
+            EffectSpec("memory", "conditional",
+                       "FP16 and BF16 use two bytes per weight element. FP32 uses four. Backing, resident copies "
+                       "and transfer slots follow this dtype. Total memory also includes other state and workspaces.",
+                       ("Weight payload bytes change only if the resolved element width changes.",)),
+            "Weight traffic, conversion costs and available kernels may change.",
+            ("The adapter accepts the resolved weight dtype and declares its arithmetic independently.",),
+        ),
+    ),
+    OptionSpec(
+        "precision.grad_storage_dtype", str, None, nullable=True, choices=(None, "float32", "bfloat16"),
+        scope="block", change_timing="recreate_store_and_rebuild_engine_collectively",
+        description="Device gradient storage dtype. None inherits the default policy, then parameter metadata.",
+        effects=_precision_effects(
+            "Changes the persistent gradient accumulation used by the optimizer.",
+            "Each local addition computes in FP32 and rounds to the persistent storage dtype. Later FP32 conversion "
+            "cannot recover discarded bits. DP buffers retain that dtype, including CPU reduction of device gradients. "
+            "The backend determines collective arithmetic.",
+            EffectSpec("memory", "changes",
+                       "BF16 persistent device gradients use half the FP32 payload bytes. Produced gradients, "
+                       "FP32 optimizer workspace and transfer buffers still contribute to total memory.",
+                       ("The device accumulator changes between FP32 and BF16.",)),
+            "Smaller accumulator and collective payloads may reduce traffic at the cost of conversions.",
+            ("BF16 requires device accumulation. CPU gradient accumulation requires FP32.",),
+        ),
+    ),
+    OptionSpec(
+        "precision.muon_orthogonal_dtype", str, None, nullable=True, choices=(None, "float32", "bfloat16"),
+        scope="block", change_timing="recreate_store_and_rebuild_engine_collectively",
+        description="Muon orthogonalization tensor dtype. None inherits the default policy, then parameter metadata.",
+        effects=_precision_effects(
+            "Changes the precision of Newton-Schulz iterations and can change Muon's update direction.",
+            "Normalized matrices are cast to the selected dtype before orthogonalization. Matrix accumulation "
+            "follows the backend. Normalization, master weights, momentum and elementwise update math remain FP32.",
+            EffectSpec("memory", "conditional",
+                       "Changes orthogonalization tensor payloads and may change temporary workspace or batching. "
+                       "FP32 master weights and persistent momentum are unchanged.",
+                       ("The optimizer uses the override and the resolved orthogonalization dtype changes.",)),
+            "Matrix shape, device and optimizer implementation affect throughput, conversions and batching.",
+            ("The optimizer uses this override. Built-in AdamW ignores it and records no Muon precision.",),
+        ),
+    ),
 ), (ConstraintSpec("gradient_storage_rounding", ("precision.grad_storage_dtype",),
                   "BF16 storage rounds each accumulated contribution.", _bf16_warning),),
     name="tierweave.training.precision").freeze()

@@ -76,6 +76,14 @@ latency or throughput claims.
 
 ## Keep documentation aligned
 
+For a public control, document its owner, type, units, default, valid range,
+dependencies, fallback behavior and when changes take effect. Use the
+[registered option schema](../../tierweave/configuration/README.md) where
+applicable. State the conditions for preserving the mathematical update,
+any rounding or RNG differences, and the expected memory and timing effects.
+Check valid and rejected configurations. Link the [coverage inventory](../benchmarking.md)
+to tests and measured comparisons, marking remaining gaps explicitly.
+
 Update source maps, public imports, examples, links and affected tests alongside
 renames or ownership moves. Follow the existing
 [documentation maintenance rules](README.md#documentation-maintenance).

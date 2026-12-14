@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import unittest
 import warnings
 
+from tierweave.configuration import EFFECT_DOMAINS
 from tierweave.training.adapters.contracts import Invocation
 from tierweave.training.state.layout import ParameterLayoutSpec
 from tierweave.core.precision import AdapterComputePrecision, AdapterPhasePrecision
@@ -194,6 +195,37 @@ class BlockPrecisionConfigTests(unittest.TestCase):
         self.assertTrue(result.valid)
         self.assertEqual([issue.code for issue in result.warnings], ["bf16_gradient_accumulation"])
         self.assertEqual(json.loads(registry.to_json())["name"], "tierweave.training.precision")
+
+    def test_precision_effects_distinguish_weight_accumulator_and_matrix_precision(self):
+        document = json.loads(get_precision_registry().to_json())
+        options = {option["name"]: option for option in document["options"]}
+        expected_memory = {"weight_dtype": "conditional", "grad_storage_dtype": "changes",
+                           "muon_orthogonal_dtype": "conditional"}
+        self.assertEqual(set(options), {f"precision.{name}" for name in expected_memory})
+        for name, memory in expected_memory.items():
+            with self.subTest(option=name):
+                option = options[f"precision.{name}"]
+                effects = {effect["domain"]: effect for effect in option["effects"]}
+                self.assertEqual(set(effects), set(EFFECT_DOMAINS))
+                self.assertEqual({domain: effect["impact"] for domain, effect in effects.items()}, {
+                    "update_semantics": "changes", "numerics": "changes", "reproducibility": "unknown",
+                    "memory": memory, "performance": "conditional",
+                })
+                self.assertIsNone(option["default"])
+                self.assertEqual(option["scope"], "block")
+                for domain in ("update_semantics", "numerics", "memory", "performance"):
+                    self.assertTrue(effects[domain]["conditions"], (name, domain))
+                for choice in option["choices"]:
+                    self.assertTrue(get_precision_registry().validate({option["name"]: choice}).valid)
+                    self.assertEqual(PrecisionPolicy(**{name: choice}).to_dict()[name], choice)
+
+    def test_inherited_or_identical_precision_has_identical_effective_records(self):
+        baseline = self.apply({})
+        explicit = self.apply({"block": BlockConfig(precision=PrecisionPolicy(
+            weight_dtype="bfloat16", grad_storage_dtype="float32", muon_orthogonal_dtype="float32"))})
+        self.assertEqual(explicit.parameters, baseline.parameters)
+        self.assertEqual(explicit.parameter_specs, baseline.parameter_specs)
+        self.assertEqual(explicit.precisions, baseline.precisions)
 
 
 if __name__ == "__main__":

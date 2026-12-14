@@ -8,8 +8,66 @@ Python standard library and TierWeave core.
 | Task | Entry point | Source |
 | --- | --- | --- |
 | Check results against a reference and measure execution time | `BenchmarkCase`, `PreparedBenchmark`, `run_benchmark` | [runner.py](runner.py) |
+| Validate a requested CPU/CUDA target and record an already loaded Torch environment | `target_device`, `device_metadata` | [torch_support.py](torch_support.py) |
 | Store observations and attach estimates to tasks | `ProfileKey`, `TensorSignature`, `MeasurementSource`, `ProfileDatabase` | [database.py](database.py) |
 | Model lane occupancy, communication queues and shared capacity | `simulate`, `SimulatedSpan`, `Simulation` | [simulation.py](simulation.py) |
+
+## Run a comparison
+
+From the repository root with PyTorch available, choose one case in
+[scripts/benchmark.py](../../scripts/benchmark.py). The defaults use CPU,
+two warmups and five timed samples per implementation.
+
+```sh
+python scripts/benchmark.py rms-norm --mode decode --shape 2 1 64
+python scripts/benchmark.py attention-training --shape 2 8 64 --heads 4
+python scripts/benchmark.py prefix-reuse --branches 8 --prompt-length 32 --steps 3 --page-size 16
+python scripts/benchmark.py gradient-accumulation --elements 4096 --contributions 8
+```
+
+Each command writes one JSON report to stdout. Use `--device`, `--seed`,
+`--warmup`, `--repeats`, `--rtol` and `--atol` to control the comparison.
+`conditions` includes the Git revision and dirty flag when Git can read
+the checkout. The two component commands discover registered implementations
+and take a `--dtype` and `--shape` in batch, query and hidden order.
+Their `metadata.tensor_bytes` records logical payload sizes of inputs,
+parameters, cotangents and observed results. Aliasing, temporary workspace
+and allocator peaks require separate accounting.
+The [prefix workload](../inference/README.md#compare-explicit-prefix-reuse)
+uses a small FP32 GPT with SDPA and fixed decode inputs.
+The [gradient workload](../training/state/README.md#compare-gradient-storage)
+checks each storage recipe independently and reports drift from FP32.
+
+A mismatch or unavailable reference gives a nonzero exit code and preserves
+the report. Inapplicable or unavailable optional implementations carry a
+reason. Check for a `passed` candidate before interpreting relative timings.
+Setup or execution errors fail the command with a diagnostic on stderr.
+
+For a passing candidate, `median_speedup` divides the reference median by
+the candidate median. It is null without a valid comparison or positive
+medians. A ratio above one means less elapsed time for this case. The optional
+`--min-speedup` requires at least one measured candidate and every measured
+candidate to pass its checks and meet the requested ratio. The CLI preserves
+the report and returns status 1 on failure. Set a threshold only for a
+controlled device and workload. See the [coverage inventory](../../docs/benchmarking.md)
+for the implemented comparisons and remaining gaps.
+
+## Inspect registered options
+
+The `options` command accepts `training`, `offload` or `precision` and needs
+no PyTorch installation. Without a candidate it emits the full option schema.
+Supply JSON objects to compare registered values against explicit settings or
+the registry defaults.
+
+```sh
+python scripts/benchmark.py options training
+python scripts/benchmark.py options offload --candidate '{"offload.grad":true}'
+python scripts/benchmark.py options precision --reference '{"precision.grad_storage_dtype":"float32"}' --candidate '{"precision.grad_storage_dtype":"bfloat16"}'
+```
+
+This is a static [configuration comparison](../configuration/README.md).
+Invalid inputs return status 1 with both validation records and null changes.
+No timing or numerical conclusion follows from the declarations.
 
 ## Comparison cases
 
