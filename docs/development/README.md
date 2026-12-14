@@ -15,6 +15,7 @@ Use these guides together when changing the project:
 | --- | --- |
 | Where code belongs, when to introduce an abstraction, and what a refactor should remove | [Design and change boundaries](design.md) |
 | How to justify a shared optimization and preserve ordering, memory and completion | [Safe optimization and performance evidence](optimization.md) |
+| How to admit a registered implementation to a shared workload, check numerical alignment and measure completed work | [Benchmark comparison rules](optimization.md#benchmark-comparison-rules) |
 | How to scope work, manage experiments, validate and deliver changes | [Development workflow](workflow.md) |
 
 These are accepted development rules, not a list of implemented features or a
@@ -54,6 +55,7 @@ with implementations of the same mathematical family together; see the
 | Streams, completion, storage slots, allocation recipes, transfer mechanics | `runtime` |
 | Generic graph certification and inert execution descriptions | `compiler` |
 | Configuration schemas and declared capability metadata | `configuration` |
+| Reference comparisons, sampling and structured performance and accuracy reports | `benchmarking` |
 | Model computation and kernel input/layout requirements | `modeling` |
 | Reusable native computation, quantization and operand-layout implementations | `modeling/backends` |
 | Tensor-free model-state geometry and computation-view protocols | `core/model_state` |

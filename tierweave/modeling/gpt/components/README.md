@@ -21,6 +21,7 @@ whole-model capture. See [native computation graphs](../../../../docs/native_gra
 | Shared file | Responsibility |
 | --- | --- |
 | [registry.py](registry.py) | `register_component`, `get_component_info`, `list_components`, selection and explicit contract binding |
+| [_benchmark.py](_benchmark.py) | Prepare seeded local module comparisons, bind registered contracts and observe outputs and gradients |
 | [contracts.py](contracts.py) | Valid mode/input/compute/output precision combinations and logical communication-group requirements |
 | [precision_recipes.py](precision_recipes.py) | Shared precision declarations explicitly selected by factory registrations |
 | [parallel_linear.py](parallel_linear.py) | Native replicated-token TP reduction adjoints and official PyTorch TP projection hooks over local parameter storage |
@@ -30,8 +31,10 @@ whole-model capture. See [native computation graphs](../../../../docs/native_gra
 Each family file groups one configurable mathematical definition. Compare
 implementations with matching configuration, parameters and logical input/output
 layouts. Activation, head arrangement and parallel layout can be options within
-a family; matching a filename does not establish bitwise equality. Automated
-precision alignment remains future work.
+a family. The RMSNorm and local attention training cases discover candidates
+through their registered operation and report numerical alignment and elapsed
+time for a specified workload. [RMSNorm](norm/README.md#compare-rmsnorm-implementations) ·
+[Attention training](attention/README.md#compare-attention-training-implementations)
 
 A factory's `register_component` record is the capability source. Query
 `get_component_info` or `list_components` for modes, dependencies, devices,

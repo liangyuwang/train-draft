@@ -213,18 +213,18 @@ missing bandwidth is never treated as an infinitely fast link.
 critical path using these service times. It excludes DP gradient/weight
 synchronization and the optimizer tail, and does not resolve shared NIC/PCIe
 contention across stages. It must not be presented as measured tokens/s.
-Use `tierweave.profiling.simulate` on a lowered task graph to model explicit
+Use `tierweave.benchmarking.simulate` on a lowered task graph to model explicit
 shared-resource contention, then calibrate with runtime traces on the target
 hardware.
 
 ## Feeding measured costs into task scheduling
 
-The public `tierweave.profiling` package exports the measurement database
-and simulator; their implementations are `profiling/database.py` and
-`profiling/simulation.py`. They inspect core graphs and have no runtime or
+The public `tierweave.benchmarking` package exports the measurement database
+and simulator; their implementations are `benchmarking/database.py` and
+`benchmarking/simulation.py`. They inspect core graphs and have no runtime or
 training-store dependency.
 
-`tierweave.profiling.ProfileDatabase` stores explicit measurements keyed by
+`tierweave.benchmarking.ProfileDatabase` stores explicit measurements keyed by
 operation, concrete input shapes/dtypes, and caller-specified context attributes
 such as hardware identity and recompute mode. Measurement sources remain
 separate: `CUDA_EVENT`, `CPU_WALL`, `HOST_OBSERVED`, and `EXTERNAL` observations are
@@ -239,6 +239,8 @@ distinguish workspace-only and whole-operation memory measurements.
 `attach_estimates(graph, task_id_to_profile_key, source=...)` returns a new graph
 with only the selected `Task.estimated_seconds` values replaced by measured
 EWMA estimates. Task actions, resource claims, and dependencies remain intact.
+Bound graphs retain their execution bindings and logical task values. Certify
+the resulting graph again when the execution backend requires a certificate.
 A `task_id -> ProfileBinding` map can choose a different source for each task.
 Missing signatures raise an error instead of fabricating a duration.
 

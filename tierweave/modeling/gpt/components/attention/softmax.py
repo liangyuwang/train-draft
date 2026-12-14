@@ -87,6 +87,9 @@ from ..utils import (
 )
 
 
+CAUSAL_SOFTMAX_OPERATION = "causal_softmax_attention.v1"
+
+
 def _check_cache_call(module: Any, hidden: Any, positions: Any, cache: AttentionState,
                       config: GPTConfig, *, num_heads: int | None = None) -> None:
     import torch
@@ -187,6 +190,7 @@ def auto_attention(config: GPTConfig) -> Any:
 
 @register_component(
     "attention", "sdpa", modes=("training", "prefill", "decode"), backend="torch",
+    operation=CAUSAL_SOFTMAX_OPERATION,
     contracts=_matching_contracts(
         "tierweave.attention.sdpa", modes=("training", "prefill", "decode"),
         forward_guarantees={"attention_arithmetic": "backend_defined", "projection_arithmetic": "backend_defined"},
@@ -203,6 +207,7 @@ def sdpa_attention(config: GPTConfig) -> Any:
 
 @register_component(
     "attention", "eager", modes=("training", "prefill", "decode"), backend="torch",
+    operation=CAUSAL_SOFTMAX_OPERATION,
     contracts=_matching_contracts(
         "tierweave.attention.eager", modes=("training", "prefill", "decode"),
         forward_guarantees=lambda dtype: {

@@ -9,6 +9,7 @@ matching configurations, weights and logical input layouts.
 | --- | --- |
 | [softmax.py](softmax.py) | `auto_attention`, `eager_attention`, `sdpa_attention`, adapted `flashinfer_attention`, `flashinfer_{fp8,nvfp4}_attention` and corresponding `_quantized_attention` factories, FlashAttention factories, native TP, CP and joint TP × CP, official PyTorch TP/SP and Transformer Engine CP |
 | [gated_delta.py](gated_delta.py) | `gated_delta_attention` reference recurrence and `fla_gated_delta_attention` chunk-kernel implementation |
+| [benchmark.py](benchmark.py) | Discover implementations and compare full-sequence causal attention training against eager |
 | [__init__.py](__init__.py) | Public attention factories |
 
 Softmax attention projects Q/K/V, applies causal attention and projects the
@@ -16,6 +17,39 @@ output. Parallel implementations declare parameter and activation layouts;
 callers provide process groups and partition CP/SP inputs. Local FlashAttention
 factories do not provide CP. Consult the file's implementation index and each
 registration for the selected mode, precision and group requirements.
+
+## Compare attention training implementations
+
+```python
+import torch
+from tierweave.benchmarking import run_benchmark
+from tierweave.modeling.gpt.components.attention.benchmark import (
+    attention_training_candidates, attention_training_case,
+)
+
+torch.set_num_threads(1)
+case = attention_training_case(shape=(2, 64, 128), num_heads=4, bias=True,
+                               dtype="float32", device="cpu", seed=2026)
+report = run_benchmark(case, attention_training_candidates(), warmup=10, repeats=40)
+for result in report.to_dict()["results"]:
+    print(result["candidate"], result["status"], result["median_seconds"], result["p95_seconds"])
+    for check in result["checks"]:
+        print(check["name"], check["passed"], check["metrics"]["max_abs_error"])
+```
+
+Eager and SDPA both register `causal_softmax_attention.v1`. This case admits
+implementations with the direct QKV and output projection layout and a matching
+local training precision contract. Each receives the same full sequence,
+projection parameters and upstream gradient. The causal mask, head count, bias selection
+and zero dropout are fixed. Each sample includes both projections, causal
+attention and first-order gradients for the input and every enabled parameter.
+Numerical checks run outside the timed region and use eager as the reference.
+The report gives each tensor's maximum absolute error and count of elements
+outside the chosen `rtol` and `atol`.
+See the [validation record](../../../../../docs/validation.md#local-attention-training-benchmark)
+for a measured CPU comparison.
+
+## Attention execution
 
 Select `build_tensor_context_parallel_attention` for joint TP × CP. Supply
 the stage-local participant group in CP-major, TP-minor order and the local

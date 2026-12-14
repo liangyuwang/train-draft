@@ -29,7 +29,11 @@ from ..registry import register_component
 from ..utils import _validate_liger_tensors
 
 
+RMS_NORM_OPERATION = "rms_norm.v1"
+
+
 @register_component("norm", "rms_norm", backend="torch", dependencies=("torch",),
+                    operation=RMS_NORM_OPERATION,
                     modes=("training", "prefill", "decode"),
                     contracts=_matching_contracts(
                         "tierweave.norm.rms_reference",
@@ -62,6 +66,7 @@ def rms_norm(config: GPTConfig) -> Any:
 
 @register_component(
     "norm", "torch_rms_norm", backend="torch", dependencies=("torch",),
+    operation=RMS_NORM_OPERATION,
     modes=("training", "prefill", "decode"),
     contracts=_matching_contracts(
         "tierweave.norm.torch_rms", forward_guarantees={"normalization_arithmetic": "backend_defined"},
@@ -82,6 +87,7 @@ def torch_rms_norm(config: GPTConfig) -> Any:
 
 @register_component(
     "norm", "liger_rms_norm", backend="liger", dependencies=("torch", "liger-kernel", "triton"),
+    operation=RMS_NORM_OPERATION,
     modes=("training", "prefill", "decode"),
     contracts=_matching_contracts(
         "tierweave.norm.liger_rms", dtypes=("float16", "bfloat16", "float32"),

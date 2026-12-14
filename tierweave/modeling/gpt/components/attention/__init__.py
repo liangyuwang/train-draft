@@ -4,6 +4,7 @@ Family index:
     softmax.py  Causal softmax attention: eager/SDPA, FA2/FA4, native CP, TP/SP and joint TP × CP,
                 official PyTorch TP/SP, TE CP and explicit FlashInfer paged KV.
     gated_delta.py  Gated DeltaNet: PyTorch recurrence reference and FLA chunk kernel.
+    benchmark.py  Registry-discovered local causal training comparison.
 
 Read the family's opening contract/index, then locate the selected factory.
 Head configuration and parallel layout are choices within a mathematical family.

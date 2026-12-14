@@ -71,6 +71,8 @@ class ComponentInfo:
     ``parameter_layout_kind`` and its recipe describe the default factory.
     Concrete modules declare complete layouts, including ordinary direct
     parameters; explicitly customized variants may declare an unknown layout.
+    An optional operation identifies the mathematical family for comparison
+    under matching configuration, state and operands.
     Use to_dict(), not dataclasses.asdict(), for the immutable nested maps.
     """
 
@@ -86,6 +88,7 @@ class ComponentInfo:
     contracts: tuple[ComponentContract, ...] | None = None
     parameter_layout_recipe: str | None = None
     parameter_layout_kind: str = "unknown"
+    operation: str | None = None
 
     def __post_init__(self) -> None:
         _kind(self.kind)
@@ -100,6 +103,8 @@ class ComponentInfo:
         object.__setattr__(self, "modes", tuple(mode for mode in COMPONENT_MODES if mode in self.modes))
         if self.parameter_schema is not None:
             _text(self.parameter_schema, "Parameter schema")
+        if self.operation is not None:
+            _text(self.operation, "Mathematical operation")
         if self.parameter_layout_recipe is not None:
             _text(self.parameter_layout_recipe, "Parameter layout recipe")
         if self.parameter_layout_kind not in ("direct", "packed", "unknown"):
@@ -159,7 +164,7 @@ class ComponentInfo:
         return {"kind": self.kind, "name": self.name, "modes": list(self.modes), "backend": self.backend,
                 "dependencies": list(self.dependencies), "devices": list(self.devices),
                 "dtypes": list(self.dtypes), "constraints": list(self.constraints),
-                "parameter_schema": self.parameter_schema,
+                "parameter_schema": self.parameter_schema, "operation": self.operation,
                 "parameter_layout_kind": self.parameter_layout_kind,
                 "parameter_layout_recipe": self.parameter_layout_recipe,
                 "contracts": None if self.contracts is None else [item.to_dict() for item in self.contracts]}
@@ -175,6 +180,7 @@ def register_component(
     contracts: tuple[ComponentContract, ...] | None = None,
     parameter_layout_recipe: str | None = None,
     parameter_layout_kind: str = "unknown",
+    operation: str | None = None,
 ) -> Callable[[ComponentFactory], ComponentFactory]:
     """Register a fresh-module factory and its explicit capabilities.
 
@@ -184,7 +190,7 @@ def register_component(
     binding a group does not create it or declare a different protocol.
     """
     info = ComponentInfo(kind, name, modes, backend, dependencies, devices, dtypes, constraints,
-                         parameter_schema, contracts, parameter_layout_recipe, parameter_layout_kind)
+                         parameter_schema, contracts, parameter_layout_recipe, parameter_layout_kind, operation)
 
     def register(factory: ComponentFactory) -> ComponentFactory:
         if not callable(factory):

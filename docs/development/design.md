@@ -8,7 +8,7 @@ interface has already been migrated.
 ## One framework, explicit owners
 
 Keep one `tierweave` namespace. Modeling, training and inference are peers;
-shared contracts, execution, communication, configuration and profiling remain
+shared contracts, execution, communication, configuration and benchmarking remain
 independent of their application policies. Share mechanisms where responsibilities
 match, not merely because two directories or functions have the same name.
 Training and inference can share a mechanism while choosing different schedules,

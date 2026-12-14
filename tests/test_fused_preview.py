@@ -7,7 +7,7 @@ from tierweave.compiler import certify_distributed_graphs, describe_execution_pl
 from tierweave.core import (
     CommunicationCall, FusedOpContract, Lane, ParallelMesh, SchedulingPolicy, Task, TaskGraph,
 )
-from tierweave.profiling import MeasurementSource, ProfileDatabase, ProfileKey
+from tierweave.benchmarking import MeasurementSource, ProfileDatabase, ProfileKey
 
 
 def unavailable(context):

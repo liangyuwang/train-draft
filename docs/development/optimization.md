@@ -106,6 +106,56 @@ only a tensor reference is insufficient. Native failure after submission must
 not trigger an eager retry that repeats state writes or collectives. Preserve
 the original failure and report unconfirmed cleanup.
 
+## Benchmark comparison rules
+
+Expose reusable benchmarks through Python APIs. A script can select a workload,
+run it and present its report. Keep the rules for collecting comparable timing
+and accuracy evidence in [benchmarking](../../tierweave/benchmarking/README.md).
+Runtime profiling supplies optional diagnostic measurements.
+
+- **Ownership.** Put the benchmark case with the module that owns the operation.
+  Discover candidates through the owner's existing registry where available.
+  For GPT, declare the mathematical `operation` on the existing
+  `register_component` record. A family discovers candidates through
+  `list_components` and checks each against the same workload and reference.
+  The family owns admission by mode, parameter layout, device, precision and
+  any operation-specific conditions. It prepares the real call and gives a
+  reason when an implementation cannot run. The shared runner collects timing
+  samples, invokes the case's numerical checks and reports the results.
+- **Reuse.** A new backend for an existing operation joins its case through
+  its registration when it meets the case's conditions. Keep one case per
+  distinct comparison. For example, eager and SDPA share a full-sequence
+  causal training case, while cached decode needs an initial KV history, a
+  state reset and a different completion boundary. Add a case when the
+  mathematical question, observable state or timing boundary changes. A
+  submodule already covered by its parent's workload only needs its own case
+  when there is a separate result to check or a cost to measure.
+- **Comparison conditions.** Name the reference, the variable under study and
+  the conditions held fixed. Use the same logical weights, inputs, initial
+  state and cotangents where applicable. Declare how randomness is controlled
+  and how sharded or packed values map back to the same logical coordinates.
+  Record the actual implementation, device, software versions and workload
+  dimensions needed to reproduce the comparison. Separate fresh or reset state
+  for each trial when the operation mutates inputs, gradients, weights or a cache.
+- **Numerical evidence.** Before running, define the objects to check and the
+  criterion for each. Pure transfers can check exact values and rank order.
+  A training component can check outputs, input gradients and parameter
+  gradients with separate tolerances and an explicit policy for nonfinite values.
+  For quantized implementations, a reference using the same encoding checks
+  implementation fidelity. A separate higher-precision reference measures the
+  effect of the precision recipe. Label both questions when reporting both.
+- **Performance evidence.** Declare the timed region and the event that makes
+  its results usable. Measure completed work on equivalent inputs, after
+  setup and warmup. Run numerical diagnostics separately. Keep individual
+  timing samples and label each memory peak by resource and scope. Unmeasured
+  memory stays unknown. Owner code handles streams, distributed completion,
+  state restoration and cleanup.
+- **Interpretation.** Keep reference identity, conditions, measured errors,
+  criteria and timings together. Keep measurements from candidates that exceed
+  tolerance and mark the mismatch. Record preparation exclusions with their
+  reasons. A failure during execution or completion is an error. Rank candidates
+  as interchangeable only among those that passed the requested checks.
+
 ## Performance evidence
 
 Use a comparison that preserves the requested semantics. Record the revision,

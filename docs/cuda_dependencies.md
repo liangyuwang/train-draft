@@ -22,6 +22,11 @@ CPU-only checkpointing remains supported; see the
 
 ## Runtime execution and memory
 
+The local attention and RMSNorm benchmarks share target availability checks
+and synchronize the selected CUDA device around each sample. The shared
+benchmark runner delegates completion to the prepared case.
+[Local GPT benchmark preparation](../tierweave/modeling/gpt/components/_benchmark.py)
+
 | Source / entry | CUDA dependency or migration obligation |
 | --- | --- |
 | [backends/torch.py](../tierweave/runtime/backends/torch.py): `TorchBackend`, `_CudaCompletion` | Direct `torch.cuda` device contexts, streams and events; stream dependency waits, completion polling, cleanup and device timing. Same-stream wait elision uses native device/handle equality and retains the stream; submission-ordered polling stops at each stream's first unfinished event for that sweep. This is the native execution boundary, including communication queues. Preserve cross-stream waits, per-task completion and retained tensor lifetimes when replacing it. |
@@ -31,7 +36,7 @@ CPU-only checkpointing remains supported; see the
 | [backends/graphs.py](../tierweave/runtime/backends/graphs.py): `prepare_cuda_graph`, `PreparedCUDAGraph` | Native CUDA capture, private scratch, explicit stable borrowed inputs/mutable resources, context/storage guards, replay and stream/event retirement. Owners admit the atomic calculation and preparation writes; the generic Executor is unchanged. Pending external buffer updates participate in retirement. Owned payload bytes exclude borrowed storage and are reported separately from unknown graph-pool allocation. |
 | [inference/backends/computation.py](../tierweave/inference/backends/computation.py): `PreparedComputation` | Prepared native Linear/MoE/head variants, warmup operands, weight-version binding and graph lifetime. The GPT adapter supplies admitted implementation requests and weight names without calling CUDA capture. Reusable mathematical kernels remain in modeling backends. |
 | [memory.py](../tierweave/runtime/memory.py), [weights.py](../tierweave/runtime/weights.py), [parameter_layout.py](../tierweave/runtime/parameter_layout.py) | Torch allocation, pinning, storage identity/layout and asynchronous copies remain in these owners. `WeightStore` consumes the prepared device binding; pool/layout helpers use their device and pinning arguments. These are not all direct CUDA calls, but transfer completion must remain compatible with leases, buffer reuse and the selected backend. |
-| [profiling.py](../tierweave/runtime/profiling.py), [profiling/database.py](../tierweave/profiling/database.py), [executor.py](../tierweave/runtime/executor.py) | CUDA event timing originates in `TorchBackend`; collectors/exporters retain device timings separately from host spans. `MeasurementSource.CUDA_EVENT` explicitly identifies that measurement source. The profile database itself does not import CUDA or time kernels. |
+| [profiling.py](../tierweave/runtime/profiling.py), [benchmarking/database.py](../tierweave/benchmarking/database.py), [executor.py](../tierweave/runtime/executor.py) | CUDA event timing originates in `TorchBackend`; collectors/exporters retain device timings separately from host spans. `MeasurementSource.CUDA_EVENT` explicitly identifies that measurement source. The profile database itself does not import CUDA or time kernels. |
 
 The shared [device boundary](../tierweave/runtime/README.md#prepared-device-operations)
 owns reusable pin/copy/event/RNG mechanics. The executor and training compiler

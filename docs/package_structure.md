@@ -83,17 +83,20 @@ tierweave/
       components/
         __init__.py        Unified component exports; no optional library imports
         registry.py        Factory registration, scoped selection and inert capability queries
+        _benchmark.py      Preparation and gradient observations shared by local GPT benchmark cases
         contracts.py       Correlated mode/precision recipes and logical communication groups
         precision_recipes.py Shared declarations explicitly selected by component factories
         utils.py           Tensor/group guards, prepared projections and kernel bindings
         attention/
           softmax.py       Softmax attention: SDPA, eager, FlashAttention and CP
+          benchmark.py     Local full-sequence causal attention training comparison
           gated_delta.py   Gated DeltaNet reference recurrence and optional FLA kernel
         ffn/
           dense.py         GELU and SwiGLU dense feed-forward implementations
           moe.py           Native EP, ScatterMoE, SonicMoE, DeepEP/DG and FlashComm
         norm/
           rms.py           Reference, PyTorch and Liger RMSNorm
+          benchmark.py     RMSNorm implementation comparison
         embedding/
           learned.py       Token and absolute-position embeddings
         head/
@@ -113,6 +116,7 @@ tierweave/
     optimizers/            Optimizer contracts, registry, gradient statistics and phase math
     adapters/              Block protocols, model mapping and external-backend completion
   inference/
+    benchmark.py           Inference implementation comparison
     contracts.py           Model-independent execution adapter and token/sequence limits
     weights.py             Canonical compute-weight loading into a fresh WeightStore
     weight_source.py       Bind shared reshard plans to rank-local inference tensors
@@ -140,7 +144,8 @@ tierweave/
       distributed.py       Native control transport and distributed completion adaptation
       pipeline.py          Prepared P2P/broadcast payloads and tracked native transfers
       connection.py        Serving endpoints over caller-established CPU connections
-  profiling/
+  benchmarking/
+    runner.py              Comparison cases, reference checks and timed measurements
     database.py            Measured cost database and graph estimates
     simulation.py          Lane/resource timing simulation
 ```
@@ -172,10 +177,14 @@ the feature-level rules below. Standard-library imports are omitted.
 | `runtime` | `core`, `communication` | Execute graphs, own communication lifetimes and manage weight storage |
 | `compiler` | `core` | Validate graph composition without executing actions |
 | `configuration` | `core` | Describe/validate options and capabilities without runtime probes |
-| `modeling` | `core`, `communication` | Model computation and component construction |
-| `profiling` | `core` | Store measured costs and simulate core graphs |
+| `modeling` | `core`, `communication`, `benchmarking` | Model computation, component construction and component benchmark cases |
+| `benchmarking` | `core` | Run explicit comparisons, store measured costs and simulate core graphs |
 | `training` | `core`, `resharding`, `orchestration`, `communication`, `runtime`, `compiler`, `modeling`, `configuration` | Own training contracts, adapters, planning, state and execution policy |
-| `inference` | `core`, `resharding`, `orchestration`, `communication`, `runtime`, `compiler`, `modeling`, `configuration` | Own compute-weight loading, sequence/cache state, request scheduling and cached execution policy |
+| `inference` | `core`, `resharding`, `orchestration`, `communication`, `runtime`, `compiler`, `modeling`, `configuration`, `benchmarking` | Own compute-weight loading, sequence/cache state, request scheduling, cached execution policy and inference benchmark cases |
+
+Comparison cases import `benchmarking.runner` from the layer that owns the
+implementation. The runner accepts these cases explicitly, so component and
+inference dependencies stay in their owning packages.
 
 Within inference, only `adapters` discover models and admit components.
 `backends.computation` may import native implementations from `modeling/backends`
@@ -228,7 +237,7 @@ keep dependencies visible. PyTorch imports are deferred to methods that use
 tensor execution; importing a public package does not initialize a backend or
 distributed state.
 
-Ordinary imports of `core`, `resharding`, `orchestration`, `communication`, `runtime`, `compiler`, `configuration`, `profiling`
+Ordinary imports of `core`, `resharding`, `orchestration`, `communication`, `runtime`, `compiler`, `configuration`, `benchmarking`
 and `modeling` do not load `training`, `inference` or PyTorch. Importing inference
 also leaves Torch, optional kernels and training unloaded. Training contracts, adapters
 and planners are imported from their training-owned modules. The structure
@@ -473,11 +482,11 @@ placement = partition_pipeline(
 )
 ```
 
-Graph inspection and profiling use their own APIs:
+Graph inspection and cost simulation use the compiler and benchmarking APIs.
 
 ```python
 from tierweave.compiler import describe_rank_graph, validate_joint_graphs
-from tierweave.profiling import ProfileDatabase, simulate
+from tierweave.benchmarking import ProfileDatabase, simulate
 
 description = describe_rank_graph(compiled_step.graph)
 # validate_joint_graphs(mesh, descriptions_by_rank, manifests_by_rank)

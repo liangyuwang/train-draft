@@ -1,13 +1,18 @@
 """Latency accounting for the reproducible decode acceptance script."""
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 import importlib.util
 import io
 from itertools import count
+import json
+import sys
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from scripts.benchmark_decode_graph import arguments, run_greedy_serving, run_trace, summarize, verify_replay
+from scripts.benchmark_decode_graph import arguments, summarize, verify_replay
+from tierweave.inference.benchmark import (
+    compare_decode_logits, compare_greedy_sequences, run_decode_trace, run_greedy_serving,
+)
 
 
 class DecodeBenchmarkConfigTests(unittest.TestCase):
@@ -35,9 +40,88 @@ class DecodeBenchmarkConfigTests(unittest.TestCase):
             with self.subTest(samples=samples), self.assertRaises(ValueError):
                 summarize(samples, 1)
 
+    def test_greedy_checks_cover_different_tokens_and_missing_requests(self):
+        checks = compare_greedy_sequences([(4, 5), (6,), (7,)], [[4, 5], [5]])
+        self.assertEqual([c.passed for c in checks], [True, False, False])
+        self.assertEqual(checks[2].metrics, {"reference_tokens": 1, "actual_tokens": 0})
+        self.assertFalse(compare_greedy_sequences([], [])[0].passed)
+
 
 @unittest.skipUnless(importlib.util.find_spec("torch"), "Requires existing PyTorch")
 class DecodeBenchmarkTraceTests(unittest.TestCase):
+    def test_failed_logit_steps_preserve_latency_and_cli_failure_report(self):
+        import torch
+        from scripts import benchmark_decode_graph as cli
+
+        logits = [torch.tensor([[[1., 2.]]])] * 2
+        identical = compare_decode_logits(logits, logits, atol=0, rtol=0)
+        changed = compare_decode_logits(logits, [logits[0].flip(-1), logits[1] * float("nan")], atol=0, rtol=0)
+        greedy = compare_greedy_sequences([(1, 2)], [(1, 2)])
+        trial = {"samples_seconds": [0.1], "generation": {"ttft_seconds": [0.3], "inter_token_seconds": [0.1]}}
+        trials = {"eager": [trial, trial], "graph": [trial, trial]}
+        case = cli.summarize_case(trials, [(identical, greedy), (changed, greedy)],
+                                  batch=1, history=3, warmup=1, min_speedup=1)
+        self.assertFalse(case["accepted"])
+        self.assertFalse(case["accuracy_passed"])
+        self.assertEqual(case["latency"]["graph"]["samples_ms"], [100, 100])
+        self.assertEqual(case["serving_latency"]["graph"]["ttft"]["median_ms"], 300)
+        self.assertEqual([row["repeat"] for row in case["accuracy_failures"]], [1, 1])
+        self.assertEqual([row["name"] for row in case["accuracy_failures"]], ["decode.step.0", "decode.step.1"])
+        first, second = case["accuracy_failures"]
+        self.assertIn("abs(error)", first["criterion"])
+        self.assertEqual(first["metrics"]["max_abs_error"], 1)
+        self.assertEqual(second["metrics"]["nonfinite"], 2)
+        self.assertIsNone(case["max_abs_logit_error"])
+        self.assertIsNone(case["argmax_differences"])
+
+        report = {"status": "completed", "cases": [case], "accepted": case["accepted"]}
+        json.dumps(report, allow_nan=False)
+        stream = io.StringIO()
+        with patch.object(cli, "arguments"), patch.object(cli, "benchmark", return_value=report), \
+                patch.object(sys, "path", list(sys.path)), redirect_stdout(stream), self.assertRaises(SystemExit) as stop:
+            cli.main()
+        self.assertEqual(stop.exception.code, 1)
+        self.assertEqual(json.loads(stream.getvalue()), report)
+
+    def test_completed_decode_matches_dense_forward_at_each_continuation_position(self):
+        import torch
+        from tierweave.inference import InferenceEngine, gpt_adapter
+        from tierweave.modeling.gpt import GPTConfig, build_gpt
+
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(9)
+            model = build_gpt(GPTConfig(vocab_size=16, hidden_size=8, num_heads=2,
+                                       num_layers=1, max_seq_len=8)).eval()
+        prompts = torch.tensor([[1, 2, 3], [6, 5, 4]])
+        continuation = torch.tensor([[4, 5, 6], [3, 2, 1]])
+        with torch.no_grad():
+            output = model(torch.cat((prompts, continuation), dim=1))
+        reference = output[:, prompts.shape[1]:].split(1, dim=1)
+        with InferenceEngine(gpt_adapter(model), device="cpu", num_pages=6, page_size=2,
+                             max_batch_size=2) as engine:
+            ids = ("a", "b")
+            for identifier in ids:
+                engine.create(identifier)
+            timings, logits = run_decode_trace(engine, ids, prompts, continuation, warmup=1, prefill_chunk_size=2)
+        checks = compare_decode_logits(reference, logits, rtol=1e-5, atol=1e-6)
+        self.assertEqual([check.passed for check in checks], [True, True, True])
+        self.assertEqual(len(timings["samples_seconds"]), 2)
+
+    def test_logit_checks_cover_every_step_and_reject_invalid_outputs(self):
+        import torch
+
+        reference = torch.tensor([[[0.9, 1.0]]], dtype=torch.float64)
+        actual = reference.flip(-1)
+        nonfinite = reference.clone()
+        nonfinite[..., 0] = float("inf")
+        checks = compare_decode_logits([reference] * 6,
+                                       [actual, 2 * actual, actual[..., :1], actual[:, 0], nonfinite],
+                                       rtol=0, atol=0.11)
+        self.assertEqual([c.passed for c in checks], [True, False, False, False, False, False])
+        self.assertAlmostEqual(checks[0].metrics["max_abs_error"], 0.1)
+        self.assertEqual(checks[0].metrics["argmax_differences"], 1)
+        self.assertFalse(compare_decode_logits([], [], rtol=0, atol=0)[0].passed)
+
     def test_greedy_serving_times_publication_for_each_request_in_a_burst(self):
         import torch
         from tierweave.inference import InferenceEngine, gpt_adapter
@@ -134,8 +218,11 @@ class DecodeBenchmarkTraceTests(unittest.TestCase):
         prompts = torch.tensor([[1, 2, 3], [4, 5, 6]])
         continuation = torch.tensor([[7, 8, 9], [10, 11, 12]])
         engine = Engine()
-        metrics, outputs = run_trace(engine, prompts, continuation, warmup=1,
-                                     prefill_chunk_size=2, clock=lambda: engine.clock)
+        ids = ("request-0", "request-1")
+        for identifier in ids:
+            engine.create(identifier)
+        metrics, outputs = run_decode_trace(engine, ids, prompts, continuation, warmup=1,
+                                            prefill_chunk_size=2, clock=lambda: engine.clock)
         self.assertEqual(metrics, {"prefill_seconds": 20, "warmup_seconds": 1,
                                   "samples_seconds": [1, 1]})
         self.assertEqual(engine.history, {"request-0": [1, 2, 3, 7, 8, 9],

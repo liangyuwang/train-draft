@@ -15,7 +15,7 @@ from tierweave.compiler import certify_distributed_graphs
 from tierweave.core import (
     CommunicationCall, FusedOpContract, Lane, ParallelMesh, SchedulingPolicy, Task, TaskGraph,
 )
-from tierweave.profiling import simulate
+from tierweave.benchmarking import simulate
 from tierweave.runtime import Executor, FusedImplementation, ThreadBackend, TorchBackend
 from tierweave.runtime.backends.torch import _FutureCompletion
 from tierweave.runtime.fused import _ExecutionLease

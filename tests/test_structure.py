@@ -71,6 +71,25 @@ class StructureCheckerTests(unittest.TestCase):
             ("tierweave/core/consumer.py", 1),
         })
 
+    def test_benchmark_cases_use_a_shared_runner_independent_of_case_owners(self):
+        files = {
+            "tierweave/benchmarking/__init__.py": "",
+            "tierweave/benchmarking/runner.py": "class Case: pass\n",
+            "tierweave/modeling/__init__.py": "",
+            "tierweave/modeling/benchmark.py": "from ..benchmarking.runner import Case\n",
+            "tierweave/inference/__init__.py": "",
+            "tierweave/inference/benchmark.py": "from ..benchmarking.runner import Case\n",
+        }
+        self.assertTrue(self.check(files).ok)
+        files["tierweave/benchmarking/cases.py"] = (
+            "from ..modeling.benchmark import Case\n"
+            "from ..inference.benchmark import Case\n"
+        )
+        report = self.check(files)
+        forbidden = {(item.path, item.line) for item in report.diagnostics if item.code == "layer"}
+        self.assertEqual(forbidden, {("tierweave/benchmarking/cases.py", 1),
+                                     ("tierweave/benchmarking/cases.py", 2)})
+
     def test_implicit_package_initializers_participate_in_cycle_detection(self):
         report = self.check({
             "tierweave/core/left/__init__.py": "from ..right.b import B\n",

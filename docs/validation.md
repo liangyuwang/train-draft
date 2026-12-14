@@ -1,5 +1,58 @@
 # Validation boundaries
 
+## Local attention training benchmark
+
+On 2026-12-13, eager and SDPA ran full-sequence causal attention on an Apple
+M4 CPU with macOS 26.5.1 and PyTorch 2.5.1. The batch size was 2, hidden width
+128, with four heads, projection biases, FP32, and zero dropout. The runs used
+seed 2026, one PyTorch thread and `highest` FP32 matmul precision. Each
+implementation received the same inputs, parameters and upstream gradient for
+each sequence length. The working tree was based on `7dcc963`.
+
+Times in milliseconds cover one completed forward and its input and parameter
+gradients. Each entry summarizes 40 samples after 10 warmups. Fixture
+construction, optimizer updates and numerical checks are outside this interval.
+
+| Sequence length | Eager median | SDPA median | Eager p95 | SDPA p95 |
+| ---: | ---: | ---: | ---: | ---: |
+| 64 | 0.374 | 0.354 | 0.392 | 0.376 |
+| 256 | 2.024 | 2.332 | 2.131 | 2.390 |
+
+The table below gives maximum absolute errors against eager. All six tensors
+had zero nonfinite or out-of-tolerance elements at both lengths, with
+`atol=3e-5` and `rtol=3e-4`.
+
+| Sequence length | Output | Input gradient | QKV weight gradient | QKV bias gradient | Output projection weight gradient | Output projection bias gradient |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 | 4.77e-7 | 1.55e-6 | 5.72e-6 | 5.72e-6 | 5.72e-6 | 0 |
+| 256 | 4.81e-7 | 2.03e-6 | 1.14e-5 | 1.53e-5 | 1.53e-5 | 0 |
+
+This host had no CUDA device. To reproduce a row, use the documented case
+with its corresponding sequence length. [Attention benchmark example](../tierweave/modeling/gpt/components/attention/README.md#compare-attention-training-implementations)
+
+Full unittest discovery during integration ran 2,505 tests with 51 skips and
+zero failures. The focused tests also cover training without biases, discovery
+of a newly registered implementation, a mismatch in just one parameter's
+gradient, and exclusions for incompatible backward contracts or layouts.
+[Attention benchmark tests](../tests/test_attention_benchmark.py)
+
+## Framework benchmarking (2026-12-13)
+
+The [RMSNorm case](../tierweave/modeling/gpt/components/norm/benchmark.py)
+ran in training mode on CPU with PyTorch 2.5.1, FP32, shape `(2, 16, 128)`,
+seed 2026, two warmup calls and five completed timing samples per implementation.
+For these operands, PyTorch RMSNorm matched the reference with zero maximum
+absolute error in the output, input gradient and scale gradient. The Liger
+registration reported its CUDA device requirement. The report serialized as
+strict JSON. This machine had no CUDA device.
+
+Full test discovery during development ran 2,498 tests with 51 skips and zero
+failures. After the final reporting and cleanup changes, 45 targeted runner,
+RMSNorm, decode, cost-database and runtime-profiling tests ran with one CUDA
+skip and zero failures. They cover reference-buffer reuse, propagation of
+execution errors after cleanup, gradient-only mismatches and retained latency evidence after
+a decode tolerance failure.
+
 ## Joint tensor- and context-parallel attention (2026-12-13)
 
 Eight CPU/Gloo training ranks used TP=4 and CP=2 in each attention layer.

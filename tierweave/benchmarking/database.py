@@ -225,7 +225,6 @@ class ProfileDatabase:
         unknown = set(profiles) - snapshot.tasks.keys()
         if unknown:
             raise ValueError(f"Profile map references unknown tasks: {sorted(unknown)}")
-        estimates: dict[str, float] = {}
         for task_id, value in profiles.items():
             if isinstance(value, ProfileBinding):
                 binding = value
@@ -237,16 +236,12 @@ class ProfileDatabase:
                 raise ValueError("Profile map values must be ProfileKey or ProfileBinding objects")
             if binding.source is MeasurementSource.HOST_OBSERVED and not allow_host_observed:
                 raise ValueError("Host-observed spans are not device service times; opt in explicitly")
-            estimates[task_id] = self.estimate(binding.key, source=binding.source).ewma_seconds
-        # Preserve physical admission metadata. New estimates intentionally
-        # require recertification rather than retaining a stale execution stamp.
-        result = TaskGraph(scheduling=snapshot.scheduling,
-                           communication_concurrency=snapshot.communication_concurrency)
-        for task_id, task in snapshot.tasks.items():
-            result.add(replace(task, estimated_seconds=estimates[task_id])
-                       if task_id in estimates else task)
-        result.validate()
-        return result
+            stats = self.estimate(binding.key, source=binding.source)
+            snapshot.tasks[task_id] = replace(snapshot.tasks[task_id], estimated_seconds=stats.ewma_seconds)
+        # Duration estimates participate in the graph's execution signature.
+        snapshot.fused_certificate = None
+        snapshot.validate()
+        return snapshot
 
     def to_dict(self) -> dict[str, Any]:
         profiles: list[dict[str, Any]] = []

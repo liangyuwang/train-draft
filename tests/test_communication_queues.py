@@ -10,7 +10,7 @@ from tierweave.core import (
     CommunicationCall, FusedOpContract, GroupSpec, Lane, ParallelMesh, SchedulingPolicy,
     Task, TaskGraph, ordered_completion_predecessors, validate_manifests,
 )
-from tierweave.profiling import simulate
+from tierweave.benchmarking import simulate
 
 
 def unavailable(ctx):

@@ -6,14 +6,15 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from tierweave.core import Lane, Task, TaskGraph
-from tierweave.profiling import (
+from tierweave.core import Lane, Task, TaskGraph, TaskValue
+from tierweave.benchmarking import (
     MeasurementSource,
     ProfileBinding,
     ProfileDatabase,
     ProfileKey,
     TensorSignature,
 )
+from tierweave.runtime import Executor, ThreadBackend
 
 
 class ProfileDatabaseTests(unittest.TestCase):
@@ -112,6 +113,27 @@ class ProfileDatabaseTests(unittest.TestCase):
         self.assertEqual(updated.tasks["work"].priority, original.priority)
         self.assertIs(updated.tasks["consumer"], graph.tasks["consumer"])
         self.assertEqual(updated.critical_paths()["work"], 5)
+
+    def test_attach_estimates_preserves_execution_bindings_and_task_values(self) -> None:
+        graph = TaskGraph()
+        graph.add(Task("source", Lane.CPU, lambda ctx: ctx.bindings))
+        graph.add(Task("batch", Lane.CPU, TaskValue("source", item=0), ("source",)))
+        batch = object()
+        bound = graph.bind((batch,))
+        database = ProfileDatabase()
+        database.record(self.key, seconds=0.25, source=MeasurementSource.CPU_WALL)
+
+        updated = database.attach_estimates(bound, {"source": self.key}, source=MeasurementSource.CPU_WALL)
+
+        self.assertIs(updated.execution_bindings, bound.execution_bindings)
+        with self.assertRaisesRegex(ValueError, "already bound"):
+            updated.bind((object(),))
+        self.assertIn("batch", updated.execution_plan().task_values)
+        self.assertEqual(updated.critical_paths()["source"], 0.25)
+        self.assertEqual(bound.critical_paths()["source"], 0)
+        with ThreadBackend() as backend:
+            result = Executor(backend).run(updated, outputs=("batch",))
+        self.assertIs(result.outputs["batch"], batch)
 
     def test_attach_estimates_preserves_negotiated_serial_communication(self) -> None:
         graph = TaskGraph(communication_concurrency=False)

@@ -5,7 +5,7 @@ from concurrent.futures import Future
 from tierweave.core import Lane, Task, TaskGraph
 from tierweave.runtime import Executor, ThreadBackend
 from tierweave.runtime.executor import _FutureCompletion
-from tierweave.profiling import simulate
+from tierweave.benchmarking import simulate
 
 
 class GraphTests(unittest.TestCase):

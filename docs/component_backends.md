@@ -60,7 +60,10 @@ their configuration, parameters and input/output layout mappings agree. Differen
 floating-point arithmetic, reduction orders and casting recipes can still produce
 different results; mathematical equivalence does not promise bitwise equality.
 GELU and SwiGLU remain distinct configured operations within the dense FFN family.
-Automatic precision alignment across backends is future work and is not implemented.
+The local attention and RMSNorm benchmarks use the registered operation to
+discover candidates and measure their alignment for a selected workload.
+[Attention training](../tierweave/modeling/gpt/components/attention/README.md#compare-attention-training-implementations) ·
+[RMSNorm](../tierweave/modeling/gpt/components/norm/README.md#compare-rmsnorm-implementations)
 
 The defaults are learned embeddings, `auto` Attention, GELU MLP, RMSNorm and a
 linear head. Auto Attention retains the SDPA training calculation; its optional
@@ -76,6 +79,7 @@ below use existing community kernels.
 | --- | --- |
 | `kind` | `embedding`, `attention`, `mlp`, `norm` or `head`. MoE occupies the MLP slot. |
 | `name` | Registered implementation name, usable in `GPTComponents`. |
+| `operation` | Optional mathematical operation identifier used by owner-defined comparisons. The case fixes configuration, logical operands and acceptance criteria. |
 | `modes` | One or more of `training`, `prefill`, `decode`. |
 | `backend` | Implementation provider, such as `torch`, `flash_attn`, `liger` or `scattermoe`. |
 | `dependencies` | Distribution requirements, such as `flash-attn>=2.5.5,<3`; these are not import-module names. |
@@ -949,10 +953,10 @@ Changing a selection after adapter construction requires rebuilding the adapter
 and plan. Unselected components retain the existing adapter behavior; they are
 not assigned a guessed contract.
 
-These declarations and checks provide queryable precision choices. Automatic
-casting, backend selection, numerical comparison and precision alignment remain
-unimplemented. Selecting a record does not validate the optional kernel on the
-current machine or change supported execution modes.
+These declarations provide queryable precision choices. The caller selects and
+binds a contract. Numerical evidence for a particular implementation, workload
+and device comes from running a comparison under the
+[benchmark rules](development/optimization.md#benchmark-comparison-rules).
 
 ## Register another implementation
 

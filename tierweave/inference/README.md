@@ -15,6 +15,7 @@ There is no dependency on training.
 | [engine](engine/README.md) | `InferenceEngine`: resource preparation, cached execution transactions and lifecycle; graph construction and communication certification |
 | [state](state/README.md) | `PagedKVCache`: bounded pages, sequence lengths and transactional append reservations |
 | [serving](serving/README.md) | Generation handles, leader-owned scheduling, retained sessions, distributed workers and DP replica routing |
+| [benchmark.py](benchmark.py) | Fixed-input decode and greedy serving workloads, per-step logit checks and per-request token checks |
 | [__init__.py](__init__.py) | Public exports; importing them does not load Torch or kernels |
 
 Public entry points remain under `tierweave.inference`. Internal code imports
@@ -24,6 +25,33 @@ Generation records and handles do not import the scheduler; the router and
 connection backend reuse them directly. These feature packages keep resource
 ownership intact: the engine owns one execution transaction, the scheduler
 owns request/session state, and backends own their prepared native resources.
+
+## Comparing inference implementations
+
+Import the workload helpers from `tierweave.inference.benchmark`. Prepare the
+reference and candidate engines with the same weights, batch order and cache
+histories. On each engine, create one sequence per prompt and pass the same
+CPU int64 tensors to `run_decode_trace(engine, sequence_ids, prompts, continuation,
+warmup=..., prefill_chunk_size=...)`. It appends to those sequences and returns
+timings in seconds plus completed CPU logits for every continuation step.
+Prefill and warmup have separate timings. The caller owns sequence release.
+Use `compare_decode_logits(reference, actual, rtol=..., atol=...)` to obtain
+one accuracy check per step, including warmup. Each comparable pair records
+the maximum absolute error and the number of changed argmax tokens.
+
+`run_greedy_serving(engine, prompts, steps=..., warmup=..., prefill_chunk_size=...)`
+borrows a local engine for a burst of prompt rows. Start with sufficient free
+KV pages and sequence IDs available for the workload. It measures time from
+burst submission to each request's first token publication and records
+`steps` publication intervals per request after warmup. Compare the returned
+token sequences with `compare_greedy_sequences` for exact generated-token
+agreement. The [eager and CUDA graph benchmark](../../scripts/benchmark_decode_graph.py)
+applies both workloads to identical fixtures and separately probes native replay.
+Its JSON report retains the measured times when an accuracy check fails.
+`accuracy_failures` identifies the zero-based repeat and step or request,
+the acceptance criterion and the observed metrics. A case-wide logit maximum
+or argmax count is `null` if any step lacks that measurement. A completed run
+that misses either the accuracy or speedup criterion exits with status 1.
 
 Reusable Linear/MoE kernel implementations live in
 [modeling/backends](../modeling/backends/README.md). Inference adapters admit their

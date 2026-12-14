@@ -248,8 +248,9 @@ and gradient synchronization. Multiple slots can be described by metadata but
 the existing single-group invocation adapters do not execute multi-group recipes.
 
 See [component capabilities](component_backends.md) for queries, dependencies and
-registration examples. These contracts support inspection and validation;
-automatic precision alignment is not implemented.
+registration examples. Contracts describe the computation. A benchmark case
+can use them to select comparable implementations and report measured errors.
+[RMSNorm example](../tierweave/modeling/gpt/components/norm/README.md#compare-rmsnorm-implementations)
 
 The [FlashInfer inference projections](component_backends.md#flashinfer-low-precision-projections)
 offer floating-weight selections with derived FP8/NVFP4 copies, and explicit

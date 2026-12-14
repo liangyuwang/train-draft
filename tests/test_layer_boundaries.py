@@ -34,7 +34,7 @@ class LayerBoundaryTests(unittest.TestCase):
             for name in ('tierweave', 'tierweave.core', 'tierweave.resharding', 'tierweave.runtime',
                          'tierweave.orchestration.weight_handoff',
                          'tierweave.compiler', 'tierweave.configuration',
-                         'tierweave.profiling', 'tierweave.modeling',
+                         'tierweave.benchmarking', 'tierweave.modeling',
                          'tierweave.modeling.gpt', 'tierweave.modeling.gpt.components'):
                 importlib.import_module(name)
             from tierweave.runtime import Executor, ThreadBackend

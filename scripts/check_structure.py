@@ -27,10 +27,10 @@ LAYERS = {
     "runtime": frozenset({"core", "communication", "runtime"}),
     "orchestration": frozenset({"core", "communication", "resharding", "runtime", "orchestration"}),
     "compiler": frozenset({"core", "compiler"}),
-    "modeling": frozenset({"core", "communication", "modeling"}),
-    "inference": frozenset({"core", "resharding", "communication", "runtime", "orchestration", "compiler", "modeling", "inference", "configuration"}),
+    "benchmarking": frozenset({"core", "benchmarking"}),
+    "modeling": frozenset({"core", "communication", "modeling", "benchmarking"}),
+    "inference": frozenset({"core", "resharding", "communication", "runtime", "orchestration", "compiler", "modeling", "inference", "configuration", "benchmarking"}),
     "training": frozenset({"core", "resharding", "communication", "runtime", "orchestration", "compiler", "modeling", "training", "configuration"}),
-    "profiling": frozenset({"core", "profiling"}),
     "configuration": frozenset({"core", "configuration"}),
 }
 # Cross-feature imports only; a declared feature may always import itself.

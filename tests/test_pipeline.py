@@ -10,7 +10,7 @@ from tierweave.core import Lane, Task, TaskGraph
 from tierweave.runtime import Executor, ThreadBackend
 from tierweave.training import PipelineGraphBuilder, StageCallbacks
 from tierweave.core import TensorSpec
-from tierweave.profiling import simulate
+from tierweave.benchmarking import simulate
 
 
 def _callbacks():

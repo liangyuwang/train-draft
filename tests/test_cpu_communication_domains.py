@@ -10,7 +10,7 @@ from tierweave.compiler.validation import describe_rank_graph, validate_joint_gr
 from tierweave.core.communication import CommunicationCall, ParallelMesh
 from tierweave.core.graph import Lane, Task, TaskGraph
 from tierweave.core.fused import SchedulingPolicy
-from tierweave.profiling.simulation import simulate
+from tierweave.benchmarking.simulation import simulate
 
 
 def _nothing(context):

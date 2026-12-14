@@ -16,7 +16,7 @@ For project scope, see the [repository overview](../README.md).
 | Build a model or implement a mathematical component | [modeling](modeling/README.md) | GPT composition, component families and optional kernel integration |
 | Run training or change its state, planning and policies | [training](training/README.md) | Engine lifecycle, parameter/optimizer state, schedules and checkpointing |
 | Load compute weights or run cached generation | [inference](inference/README.md) | Weight loading, sequence state, KV page policy and in-process serving |
-| Store measured costs or simulate graph timing | [profiling](profiling/README.md) | Cost lookup, graph estimates and lane/resource simulation |
+| Compare implementations, store measured costs or simulate graph timing | [benchmarking](benchmarking/README.md) | Comparison cases, correctness checks, timings and lane/resource simulation |
 
 [__init__.py](__init__.py) exports only `Lane`, `Task`, `TaskContext` and
 `TaskGraph`. Internal code imports the module that owns its implementation;

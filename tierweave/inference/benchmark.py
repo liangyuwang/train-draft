@@ -1,0 +1,178 @@
+"""Fixed-input workloads and correctness checks for completed inference results."""
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from dataclasses import asdict, replace
+from itertools import zip_longest
+from queue import Queue
+from time import perf_counter
+from typing import Any
+
+from ..benchmarking.runner import AccuracyCheck, compare_tensors
+from .serving.generation import SamplingParams, TokenEvent
+from .serving.scheduler import InferenceServing
+
+
+def run_decode_trace(
+    engine: Any, sequence_ids: Sequence[str], prompts: Any, continuation: Any, *,
+    warmup: int, prefill_chunk_size: int, clock: Callable[[], float] = perf_counter,
+) -> tuple[dict[str, Any], list[Any]]:
+    """Append a fixed prompt and continuation to caller-owned cache sequences.
+
+    Each timed decode ends on return of complete CPU logits. The output list
+    includes warmup calls so correctness covers the entire continuation.
+    """
+    ids = tuple(sequence_ids)
+    if (prompts.ndim != 2 or continuation.ndim != 2 or not ids or len(set(ids)) != len(ids)
+            or prompts.shape[0] != len(ids) or continuation.shape[0] != len(ids) or prompts.shape[1] < 1):
+        raise ValueError("Each distinct sequence needs one prompt row and one continuation row")
+    if type(warmup) is not int or not 0 <= warmup < continuation.shape[1]:
+        raise ValueError("warmup must leave at least one timed decode step")
+    if type(prefill_chunk_size) is not int or prefill_chunk_size < 1:
+        raise ValueError("prefill_chunk_size must be a positive integer")
+
+    initial_lengths = [engine.cached_length(identifier) for identifier in ids]
+    start = clock()
+    for offset in range(0, prompts.shape[1], prefill_chunk_size):
+        engine.prefill(ids, prompts[:, offset:offset + prefill_chunk_size])
+    prefill_seconds = clock() - start
+
+    outputs = []
+    start = clock()
+    for offset in range(warmup):
+        outputs.append(engine.decode(ids, continuation[:, offset:offset + 1]))
+    warmup_seconds = clock() - start
+    samples = []
+    for offset in range(warmup, continuation.shape[1]):
+        start = clock()
+        output = engine.decode(ids, continuation[:, offset:offset + 1])
+        samples.append(clock() - start)
+        outputs.append(output)
+
+    appended = prompts.shape[1] + continuation.shape[1]
+    for identifier, initial in zip(ids, initial_lengths):
+        if engine.cached_length(identifier) != initial + appended:
+            raise AssertionError(f"Decode trace did not commit the expected cache length for {identifier!r}")
+    return {"prefill_seconds": prefill_seconds, "warmup_seconds": warmup_seconds,
+            "samples_seconds": samples}, outputs
+
+
+def run_greedy_serving(
+    engine: Any, prompts: Any, *, steps: int, warmup: int, prefill_chunk_size: int,
+    clock: Callable[[], float] = perf_counter,
+) -> tuple[dict[str, list[float]], list[tuple[int, ...]]]:
+    """Time a burst at the producer's streaming queues, independently of consumer scheduling."""
+    if type(steps) is not int or steps < 1 or type(warmup) is not int or warmup < 0:
+        raise ValueError("Serving trace requires positive steps and nonnegative warmup")
+    if prompts.ndim != 2 or min(prompts.shape) < 1:
+        raise ValueError("Serving prompts must be a nonempty [batch, query] tensor")
+
+    class TimedQueue(Queue):
+        def __init__(self, capacity):
+            super().__init__(maxsize=capacity)
+            self.published = []
+
+        def _put(self, event):
+            super()._put(event)
+            if isinstance(event, TokenEvent):
+                self.published.append(clock())
+
+    rows = prompts.tolist()
+    count = 1 + warmup + steps
+    params = SamplingParams(max_new_tokens=count, seed=0)
+    queues = [TimedQueue(count + 1) for _ in rows]
+    with InferenceServing(engine, max_pending=len(rows), max_batch_size=len(rows),
+                          prefill_chunk_size=prefill_chunk_size, token_budget=engine.max_batch_tokens) as serving:
+        # Release a single burst to the real scheduler. Install the timed
+        # queues before it can publish any token, including the first one.
+        with serving._condition:
+            started = clock()
+            handles = []
+            for index, prompt in enumerate(rows):
+                handle = serving.submit(prompt, params, request_id=f"greedy-{index}")
+                handle._events = queues[index]
+                handles.append(handle)
+        results = [handle.result() for handle in handles]
+    ttft, inter_token = [], []
+    for result, queue in zip(results, queues):
+        times = queue.published
+        if result.finish_reason != "length" or len(times) != count or len(result.token_ids) != count:
+            raise AssertionError("Greedy serving trace must publish every requested token")
+        ttft.append(times[0] - started)
+        inter_token.extend(times[index] - times[index - 1] for index in range(warmup + 1, count))
+    return {"ttft_seconds": ttft, "inter_token_seconds": inter_token}, [result.token_ids for result in results]
+
+
+def compare_decode_logits(reference: Sequence[Any], actual: Sequence[Any], *,
+                          rtol: float, atol: float) -> tuple[AccuracyCheck, ...]:
+    """Check full logits at each continuation step and count changes to greedy decisions."""
+    import torch
+
+    if not reference and not actual:
+        return (AccuracyCheck("decode", False, "at least one decode step", {}),)
+    checks = []
+    for index, (expected, observed) in enumerate(zip_longest(reference, actual)):
+        name = f"decode.step.{index}"
+        if index >= len(reference) or index >= len(actual):
+            checks.append(AccuracyCheck(name, False, "both traces contain this decode step",
+                                        {"reference_steps": len(reference), "actual_steps": len(actual)}))
+            continue
+        if not all(isinstance(t, torch.Tensor) and t.is_floating_point() and t.device.type == "cpu"
+                   and t.ndim == 3 and t.shape[1] == 1 and t.numel() > 0 for t in (expected, observed)):
+            checks.append(AccuracyCheck(name, False, "both traces contain floating CPU logits of shape [batch, 1, vocab]",
+                                        {"reference_shape": list(getattr(expected, "shape", ())),
+                                         "actual_shape": list(getattr(observed, "shape", ()))}))
+            continue
+        check = compare_tensors(name, expected, observed, rtol=rtol, atol=atol)
+        if check.metrics["nonfinite"] == 0:
+            differences = (expected.argmax(-1) != observed.argmax(-1)).sum().item()
+            check = replace(check, metrics={**check.metrics, "argmax_differences": differences})
+        checks.append(check)
+    return tuple(checks)
+
+
+def compare_greedy_sequences(reference: Sequence[Sequence[int]],
+                             actual: Sequence[Sequence[int]]) -> tuple[AccuracyCheck, ...]:
+    """Check complete published token IDs in request order, including missing requests."""
+    if not reference and not actual:
+        return (AccuracyCheck("greedy", False, "at least one completed request", {}),)
+    checks = []
+    for row, (expected, observed) in enumerate(zip_longest(reference, actual)):
+        expected_length = 0 if expected is None else len(expected)
+        observed_length = 0 if observed is None else len(observed)
+        matches = (expected_length > 0 and expected_length == observed_length and
+                   tuple(expected) == tuple(observed))
+        checks.append(AccuracyCheck(f"greedy.request.{row}", matches, "identical published token IDs",
+                                    {"reference_tokens": expected_length, "actual_tokens": observed_length}))
+    return tuple(checks)
+
+
+def summarize_decode_accuracy(
+    repeats: Sequence[tuple[Sequence[AccuracyCheck], Sequence[AccuracyCheck]]],
+) -> dict[str, Any]:
+    """Aggregate (logit, greedy sequence) checks while retaining each failed observation.
+
+    The maximum error and total argmax differences cover every step of every
+    repeat. If any required value is unavailable, the corresponding aggregate
+    is unknown. Repeat and step indices start at zero.
+    """
+    if not repeats or any(not logits or not greedy for logits, greedy in repeats):
+        raise ValueError("Each measured repeat needs both logit and greedy checks")
+    failures = []
+    errors, differences = [], []
+    greedy_mismatches = 0
+    for index, (logits, greedy) in enumerate(repeats):
+        for check in (*logits, *greedy):
+            if not check.passed:
+                failures.append({"repeat": index, **asdict(check)})
+        errors.extend(check.metrics.get("max_abs_error") for check in logits)
+        differences.extend(check.metrics.get("argmax_differences") for check in logits)
+        greedy_mismatches += sum(not check.passed for check in greedy)
+    return {"accuracy_passed": not failures, "accuracy_failures": failures,
+            "max_abs_logit_error": max(errors) if None not in errors else None,
+            "argmax_differences": sum(differences) if None not in differences else None,
+            "greedy_sequence_mismatches": greedy_mismatches}
+
+
+__all__ = ("run_decode_trace", "run_greedy_serving", "compare_decode_logits", "compare_greedy_sequences",
+           "summarize_decode_accuracy")
