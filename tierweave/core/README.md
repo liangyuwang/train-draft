@@ -39,6 +39,13 @@ current values remain invocation-owned. Resource, communication and fused claims
 keep normal submission. Logical IDs, dependencies and consumer lifetimes remain
 visible to certification, inspection and runtime admission.
 
+`GraphExecutionPlan.shared_resource_requests` records repeated multi-resource
+claims as immutable tuples of resource names and amounts by task ID. Planning
+groups identical claims within the same admission domain regardless of
+declaration order. Changes to resources or lanes invalidate the plan.
+[Runtime admission](../runtime/README.md#resource-admission) owns current
+capacity, queue membership and completion.
+
 Parameter packing does not define optimizer mathematics, and a TP shard is not
 automatically an independent optimization unit. Capability declarations do not
 establish hardware availability or numerical equivalence. Keep such distinctions

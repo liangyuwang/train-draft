@@ -1,5 +1,121 @@
 # Validation boundaries
 
+## Executor resource contention
+
+On 2026-12-14 the [resource admission](../tierweave/runtime/README.md#resource-admission)
+comparison used `71c48d9` and the working tree with changes to execution
+planning and the executor. The host was an Apple M4 running macOS 26.5.1, Python
+3.11.10 and PyTorch 2.5.1. Torch runs used two backend workers, one thread
+each for intra-op, inter-op, OpenMP and MKL, and one rank.
+
+Full discovery ran 2,611 tests with 2,560 passes and 51 skips. The skipped
+tests and reasons matched the baseline and covered GPU and NCCL execution,
+optional kernels, compiled artifacts and Inductor build prerequisites.
+With site packages disabled, 111 focused tests passed and two were skipped.
+
+An initial run exposed a race in the [serving connection test](../tests/test_inference_serving_connection.py).
+It resumed a paused engine before the server necessarily processed cancellation.
+The cancellation assertion failed in five of 100 baseline trials and four of
+100 working-tree trials. Waiting for a subsequent reply on the ordered connection
+before resuming the engine passed 250 trials on each version. The serving
+implementation and cancellation assertions stayed unchanged.
+
+The [ready queue tests](../tests/test_executor_ready_queue.py) cover partial
+release, alternating bottlenecks, distinct request sizes, CPU collective
+progress, priority across polls, backend refusal, profiling and completion
+failure. They also check warm plan reuse without sorting, invalidation and
+unhashable integer resource amounts. A separate comparison
+ran 182 directed or enumerated cases and 20,000 random graphs (seeds 0–19,999)
+against the previous executor with deterministic completions. Admission,
+submission, polling, releases, output retirement, values, wait reasons and
+expected errors matched, including retries and repeated graph runs. Running
+the new tests with the old executor exceeded the heap operation bound in
+all four contention cases. Removing the capacity threshold check from the
+new executor also failed the staggered release test.
+
+### Contended graphs
+
+The following probes used a completion double with no tensor work. They timed
+complete `Executor.run` calls on a warm plan with tracing off, 64 ordinary
+slots and zero poll delay. Twelve paired samples alternated version order
+after three warmups. All tasks submitted exactly once in matching order.
+Counts include pops from **all** executor heaps on a separate run.
+
+| Tasks and capacity | Heap pops before → after | Before, median ms [min–max] | After, median ms [min–max] |
+| --- | ---: | ---: | ---: |
+| 64, one slot | 2,080 → 254 | 1.553 [1.454–1.594] | 0.186 [0.172–0.200] |
+| 128, one slot | 8,256 → 510 | 6.276 [6.268–6.325] | 0.363 [0.357–0.375] |
+| 256, one slot | 32,896 → 1,022 | 26.330 [25.524–26.378] | 0.735 [0.723–0.754] |
+| 512, one slot | 131,328 → 2,046 | 110.268 [106.754–111.708] | 1.526 [1.487–1.563] |
+| 384, alternating releases | 57,536 → 2,296 | 47.504 [45.670–47.691] | 1.466 [1.419–1.487] |
+| 256, distinct requests | 32,896 → 1,022 | 25.939 [25.688–25.991] | 0.773 [0.747–0.782] |
+| 512, capacity 512 | 512 → 512 | 0.842 [0.835–0.853] | 0.804 [0.795–0.823] |
+| 512, no claims | 512 → 512 | 0.782 [0.772–0.789] | 0.721 [0.710–0.733] |
+
+Each task completed on the next poll except in the alternating case. There,
+128 tasks claimed A, 128 claimed B and 128 claimed both, with one unit
+per claim and capacity one per resource. The first A task completed on poll
+one and the first B task on poll two. Later single-resource tasks each took
+two polls. Dual-resource tasks had priority over those later tasks.
+
+In the distinct case all tasks claimed a common slot and 1 through 256 units
+of a second resource with capacity 256. An earlier implementation created
+one queue per distinct request and woke all queues on each slot release.
+Grouping by the common blocker removed that repeated work. The measured
+pop counts do not bound graphs with many simultaneously eligible queues.
+Separate `tracemalloc` runs measured peak traced Python allocations of
+131,760 → 125,816 bytes for 512 tasks sharing one slot and 107,688 →
+110,664 bytes for alternating releases. These peaks exclude plan preparation.
+
+Another graph ran 512 independent FP32 row additions on `TorchBackend("cpu")`
+with one shared slot, 64 ordinary slots and the default polling interval.
+Each task added 1,024 elements from two fixed inputs (seed 1701) into its own
+output row. Twelve paired runs alternated order after three warmups. Median
+completed graph time fell from 118.388 ms [117.222–122.390] to 12.443 ms
+[12.211–12.849]. Resetting output to NaN and comparing every element to
+the full tensor addition took place outside timing. Every comparison passed
+exactly. This artificial contention includes worker and completion waits.
+
+### Completed CPU training and inference
+
+Both versions used the [nanoGPT smoke model](../examples/model/nanogpt/configs/smoke.json)
+with 0.109M parameters, FP32, SDPA, zero dropout, model seed 1337 and input
+seed 1701. Sixteen paired rounds alternated version order in separate
+processes. Each round rebuilt state and measured three calls after two
+warmups per version. Setup, input preparation, numerical checks, profiling
+and session creation and release were outside timing.
+
+| Workload | Before, median ms [min–max] | After, median ms [min–max] | Input tokens/s at median before → after |
+| --- | ---: | ---: | ---: |
+| Streamed training | 13.951 [13.416–16.803] | 13.971 [13.621–15.805] | 18,350 → 18,323 |
+| Resident training | 11.179 [10.766–11.752] | 11.127 [10.872–11.431] | 22,901 → 23,008 |
+| Cached inference | 5.905 [5.353–6.272] | 5.874 [5.065–6.084] | 5,419 → 5,448 |
+
+Each `train_step` included recomputation, clipping at 1.0, AdamW at a constant
+0.0006 and publication for two microbatches of four 32-token sequences.
+Streamed training used a capacity-one CPU link, 512-byte bucket target and
+prefetch and optimizer windows of 16. Resident training used no link limit,
+a 25 MiB target and windows of two. In diagnostic steps, 171 of 172 streamed
+tasks observed a resource wait, with 16 weight staging tasks. None of the
+92 resident tasks observed a resource wait or staged weights. Both versions peaked at
+936,448 bytes in each staging pool for streamed training and 435,456 host
+and zero device staging bytes for resident training. Both pools were on CPU.
+Losses, gradients, published and master weights, optimizer moments, versions
+and final CPU RNG state matched exactly.
+
+Each inference sample included an eight-token prefill and eight single-token
+decode calls for two sequences with fixed inputs. All logits matched exactly.
+The cache used eight of 16 four-token pages at length 16 and returned to zero
+after release.
+
+An earlier version grouped even lone waiters. Over eight paired rounds its
+streamed median was 14.160 ms versus 13.903 ms before the change. In a
+separate 15-step check, all 2,565 releases with waiters found exactly one
+task waiting. The final version keeps a lone waiter individually. Median
+changes were below 0.6% for all three final comparisons, with overlapping
+ranges. These samples establish no clear end-to-end gain. Process memory
+peaks, GPU throughput and distributed overlap remain unmeasured.
+
 ## Training startup and checkpoint resume
 
 On 2026-12-14 full discovery on the working tree based on `4305003` ran

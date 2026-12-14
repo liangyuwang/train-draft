@@ -68,6 +68,93 @@ def _poll_interval(seconds: float) -> float:
     return seconds
 
 
+_ReadyEntry = tuple[int, float, str]
+_Request = tuple[bool, tuple[tuple[str, int], ...]]
+
+
+def _blocking_resource(resources: Mapping[str, int], available: Mapping[str, int]) -> str | None:
+    for name, amount in resources.items():
+        if amount > available[name]:
+            return name
+    return None
+
+
+class _ResourceWaiters:
+    """Merge eligible resource queues into the two ready heaps one head at a time."""
+
+    def __init__(
+        self, ready: dict[bool, list[_ReadyEntry]], available: Mapping[str, int],
+        plan: GraphExecutionPlan, *, profile: bool,
+    ) -> None:
+        self.ready = ready
+        self.available = available
+        self.shared = plan.shared_resource_requests
+        self.profile = profile
+        self.individual: dict[str, list[tuple[bool, _ReadyEntry]]] = {}
+        self.queues: dict[_Request, list[_ReadyEntry]] = {}
+        self.thresholds: dict[str, list[tuple[int, _Request]]] = {}
+        # Each nonempty queue either waits for a capacity threshold or has
+        # one representative in ready. A representative owns no capacity.
+        self.heads: dict[_Request, str] = {}
+        self.sources: dict[str, _Request] = {}
+
+    def block(self, name: str, resources: Mapping[str, int], domain: bool, entry: _ReadyEntry) -> None:
+        # A single waiter needs no grouping. Keep profiled multi-resource
+        # tasks individual too, since even a partial release can change the
+        # first observed blocker. Integer subclasses need not be hashable.
+        amount = resources[name]
+        if ((not self.queues and name not in self.individual)
+                or (self.profile and len(resources) > 1) or type(amount) is not int):
+            self.individual.setdefault(name, []).append((domain, entry))
+        else:
+            # Equal claims can change bottlenecks together. Distinct claims
+            # only share the current blocker and must advance independently.
+            request = (domain, self.shared.get(entry[2]) or ((name, amount),))
+            queue = self.queues.setdefault(request, [])
+            head = self.heads.pop(request, None)
+            if head is not None:
+                # A competing submission consumed capacity. A head still in
+                # ready now competes independently of the queue.
+                del self.sources[head]
+            if not queue or head is not None:
+                heapq.heappush(self.thresholds.setdefault(name, []), (amount, request))
+            heapq.heappush(queue, entry)
+        # A candidate that moved to a different queue may have left tasks
+        # behind that only needed the resource that just became available.
+        if entry[2] in self.sources:
+            self.advance(entry[2])
+
+    def release(self, name: str) -> None:
+        thresholds = self.thresholds.get(name)
+        while thresholds and thresholds[0][0] <= self.available[name]:
+            _, request = heapq.heappop(thresholds)
+            self._promote(request)
+        for domain, entry in self.individual.pop(name, ()):
+            heapq.heappush(self.ready[domain], entry)
+
+    def advance(self, key: str) -> None:
+        """Recheck only the claims shared by the remaining waiters."""
+        request = self.sources.pop(key, None)
+        if request is None:
+            return
+        del self.heads[request]
+        for name, amount in request[1]:
+            if amount > self.available[name]:
+                heapq.heappush(self.thresholds.setdefault(name, []), (amount, request))
+                return
+        self._promote(request)
+
+    def _promote(self, request: _Request) -> None:
+        queue = self.queues[request]
+        entry = heapq.heappop(queue)
+        heapq.heappush(self.ready[request[0]], entry)
+        if queue:
+            self.heads[request] = entry[2]
+            self.sources[entry[2]] = request
+        else:
+            del self.queues[request]
+
+
 class Executor:
     """Submit independent work without turning CUDA dependencies into host waits.
 
@@ -195,8 +282,8 @@ class Executor:
         remaining = len(graph.tasks)
         # Separate admission queues let CPU communication make progress even
         # while all ordinary slots are occupied, without rescanning that heap.
-        ready: dict[bool, list[tuple[int, float, str]]] = {False: [], True: []}
-        resource_waiters: dict[str, set[str]] = {}
+        ready: dict[bool, list[_ReadyEntry]] = {False: [], True: []}
+        resource_waiters: _ResourceWaiters | None = None
         completion_waiters: dict[str, set[str]] = {}
         waiting_dependencies: dict[str, set[str]] = {}
         backend_waiters: set[str] = set()
@@ -216,7 +303,7 @@ class Executor:
                     yield value_completed.popleft()
         ordinary_active = 0
         cpu_communication_active = False
-        used = {name: 0 for name in self.capacities}
+        available = dict(self.capacities)
         start_times: dict[str, float] = {}
         spans: list[TraceSpan] = []
         started = time.monotonic()
@@ -279,9 +366,9 @@ class Executor:
                     else:
                         ordinary_active -= 1
                     for name, amount in task.resources.items():
-                        used[name] -= amount
-                        for waiter in resource_waiters.pop(name, ()):
-                            enqueue(waiter)
+                        available[name] += amount
+                        if resource_waiters is not None:
+                            resource_waiters.release(name)
                     for waiter in completion_waiters.pop(key, ()):
                         for dependency in waiting_dependencies.pop(waiter):
                             others = completion_waiters.get(dependency)
@@ -304,16 +391,16 @@ class Executor:
                     if not eligible:
                         break
                     queue = min(eligible, key=lambda domain: ready[domain][0])
-                    _, _, key = heapq.heappop(ready[queue])
+                    entry = heapq.heappop(ready[queue])
+                    key = entry[2]
                     task = tasks[key]
-                    blocked_resource = next((
-                        name for name, amount in task.resources.items()
-                        if used[name] + amount > self.capacities[name]
-                    ), None)
+                    blocked_resource = _blocking_resource(task.resources, available) if task.resources else None
                     if blocked_resource is not None:
                         if profiler is not None:
                             observed_waits.setdefault(key, set()).add(f"resource:{blocked_resource}")
-                        resource_waiters.setdefault(blocked_resource, set()).add(key)
+                        if resource_waiters is None:
+                            resource_waiters = _ResourceWaiters(ready, available, plan, profile=profiler is not None)
+                        resource_waiters.block(blocked_resource, task.resources, queue, entry)
                         continue
                     dep_handles = {dep: handles[dep] for dep in dependencies[key]}
                     if not self.backend.can_submit(task, tuple(dep_handles.values())):
@@ -329,6 +416,8 @@ class Executor:
                                 completion_waiters.setdefault(dep, set()).add(key)
                         else:
                             backend_waiters.add(key)
+                        if resource_waiters is not None:
+                            resource_waiters.advance(key)
                         continue
                     submitted = time.monotonic() - started if self.trace or profiler is not None else 0.0
                     if profiler is not None:
@@ -366,7 +455,9 @@ class Executor:
                     else:
                         ordinary_active += 1
                     for name, amount in task.resources.items():
-                        used[name] += amount
+                        available[name] -= amount
+                    if resource_waiters is not None:
+                        resource_waiters.advance(key)
                     for dep in dependencies[key]:
                         consumers[dep] -= 1
                         discard(dep)

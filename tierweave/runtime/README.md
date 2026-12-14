@@ -52,6 +52,33 @@ PyTorch environment. The CPU backend does not measure CUDA overlap. See
 [validation](../../docs/validation.md) for recorded execution evidence and
 [runtime architecture](../../docs/architecture.md) for integration contracts.
 
+## Resource admission
+
+`Executor` keeps free capacities and wait queues local to one run. A task
+can wait individually on its first unavailable resource. Under contention,
+the executor uses the [prepared plan](../core/README.md) to group repeated
+multi-resource requests. Other tasks can share a priority queue when they
+need the same amount of the same blocked resource. Ordinary tasks and CPU
+collectives have separate queues and in-flight limits. Both draw from the
+same declared capacities.
+
+Actual completion restores capacity. Each resource indexes blocked queues by
+the amount they need. When that amount becomes available, only the queue head
+joins the ready tasks. It competes with new arrivals by descending priority,
+then descending critical path and ascending task ID. Waking a task reserves
+nothing. Admission checks all resources again and applies the backend gates.
+If the head encounters another bottleneck, identical requests can move
+together. For tasks sharing only the original blocker, the next candidate
+can compete as soon as the head moves. Backend refusal also lets the next
+candidate compete. After submission the remaining capacity determines
+whether another candidate can compete.
+
+This saves repeated checks when many tasks request the same resources.
+The cost still depends on how many distinct requests become eligible.
+With [profiling](../../docs/runtime_profiling.md) enabled, tasks claiming
+multiple resources keep individual checks on each relevant release. Even a
+partial release can change which blocker a task observes.
+
 ## Ownership and lifetime
 
 `core` owns graph, tensor, storage and communication descriptors; `compiler`

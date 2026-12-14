@@ -203,6 +203,7 @@ class GraphExecutionPlan:
     declared_order: tuple[str, ...]
     communication_sequence: tuple[str, ...]
     task_values: Mapping[str, TaskValue] = field(default_factory=dict)
+    shared_resource_requests: Mapping[str, tuple[tuple[str, int], ...]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         for name in ("dependencies", "launch_dependencies", "communication_sequences", "submission_successors"):
@@ -214,6 +215,28 @@ class GraphExecutionPlan:
         for name in ("signature", "order", "declared_order", "communication_sequence"):
             object.__setattr__(self, name, tuple(getattr(self, name)))
         object.__setattr__(self, "task_values", MappingProxyType(dict(self.task_values)))
+        object.__setattr__(self, "shared_resource_requests", MappingProxyType({
+            key: tuple(items) for key, items in self.shared_resource_requests.items()
+        }))
+
+
+def _shared_resource_requests(tasks: Mapping[str, Task]) -> dict[str, tuple[tuple[str, int], ...]]:
+    """Identify repeated multi-resource claims within each admission domain."""
+    groups: dict[tuple[bool, frozenset[tuple[str, int]]], list[str]] = {}
+    for key, task in tasks.items():
+        resources = task.resources
+        if len(resources) < 2 or any(type(amount) is not int for amount in resources.values()):
+            continue
+        group = (task.lane is Lane.CPU_COMM, frozenset(resources.items()))
+        groups.setdefault(group, []).append(key)
+    shared = {}
+    for (_, items), keys in groups.items():
+        if len(keys) > 1:
+            # Preserve the signature's order independence. Profiling still
+            # observes each task's original declaration during admission.
+            request = tuple(sorted(items))
+            shared.update(dict.fromkeys(keys, request))
+    return shared
 
 
 def _topological_order(
@@ -600,6 +623,7 @@ class TaskGraph:
             in_degree={key: len(deps) for key, deps in submission_dependencies.items()},
             consumer_counts={key: len(children) for key, children in successors.items()},
             order=order, declared_order=declared_order, communication_sequence=sequence,
+            shared_resource_requests=_shared_resource_requests(self._tasks),
             task_values={key: task.action for key, task in self._tasks.items()
                          if type(task) is Task and type(task.action) is TaskValue
                          and not task.resources and task.communication_order is None
