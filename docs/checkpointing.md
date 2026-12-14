@@ -104,11 +104,22 @@ checks remain mandatory. The policy is a current operation setting, not a saved
 state-layout or optimizer-recipe change; an `off` checkpoint can later be loaded
 with `exact`, which rejects differing replicas before any provider is applied.
 
+For each planned bucket, `exact` compares compute weights on every member of
+its parameter replica group, including ranks without optimizer state. Master
+weights and optimizer state are compared only across owners of the same logical
+shard or optimizer unit. Independent TP partitions keep distinct identities.
 Same-layout persistence keeps each rank's existing namespace and restores its
 own saved values. Shared physical CPU storage still has one declared writer.
-The switch does not average, broadcast or otherwise reconcile independent
-replicas. In DDP the compared owners are whole optimizer copies; in HSDP they
-are copies of the same logical shard or optimizer unit, not different partitions.
+The switch does not average, broadcast or otherwise reconcile independent replicas.
+
+For layouts with replicated parameters, pass `communicator=` to
+`ParameterStore.from_plan` on every rank. The store reuses the layout's CPU
+routes or prepares just the world Gloo metadata group when these checks are
+the only reason for CPU communication. Plans built without a communicator
+still support rank-local capture and `validate_state_dict(..., collective=False)`.
+With replicated parameters, collective validation, `check_replicas()` and
+restore require the communicator even with `off`, since versions and policy
+still require agreement.
 
 Resharded restore still requires exact **source** replica agreement, even with
 `replica_validation="off"`: its planner may select backing, master and optimizer

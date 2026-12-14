@@ -92,6 +92,7 @@ class _StateSnapshots:
         """
         with self.lock:
             self.weights.require_drained()
+            self._validate_storage_bindings()
             self._require_optimizer_tasks_drained()
             if any(
                 entry.weight.pending_version is not None
@@ -137,10 +138,11 @@ class _StateSnapshots:
             }
 
     def _checkpoint_uses_collectives(self) -> bool:
-        replicated = (self.layout_plan is not None and
-                      any(len(bucket.owner_ranks) > 1 for bucket in self.layout_plan.buckets))
+        if self._checkpoint_replicas and self._communicator is None:
+            raise ValueError("Collective replica validation requires communicator= during from_plan setup")
         return (self._communicator is not None and self.layout_plan is not None
-                and (bool(self.layout_plan.hierarchies) or replicated or self.optimizer_plan is not None))
+                and (bool(self.layout_plan.hierarchies) or bool(self._checkpoint_replicas)
+                     or self.optimizer_plan is not None))
 
     def check_replicas(self) -> None:
         """Check live replica values at an explicit drained boundary on all ranks.
@@ -149,12 +151,13 @@ class _StateSnapshots:
         neither synchronizes numerical state nor changes checkpoint policy.
         """
         with self.lock:
+            collective = self._checkpoint_uses_collectives()
             snapshot, failure = None, None
             try:
                 snapshot = self.state_dict()
             except Exception as error:
                 failure = error
-            if self._checkpoint_uses_collectives():
+            if collective:
                 failures = self._communicator.groups.exchange_cpu_metadata(
                     None if failure is None else f"{type(failure).__name__}: {failure}")
                 if any(value is not None for value in failures):
@@ -171,7 +174,7 @@ class _StateSnapshots:
         The default is rank-local and performs no communication. A checkpoint
         coordinator can first agree that every provider passed local validation,
         then call with ``collective=True`` on all ranks to validate replicated
-        optimizer copies and task epochs before restoring any provider.
+        weights, optimizer copies and task epochs before restoring any provider.
         ``replica_validation="off"`` skips only cross-replica tensor-value
         comparisons; structure and integer epochs still require agreement.
         """
@@ -187,8 +190,7 @@ class _StateSnapshots:
     ) -> Mapping[str, Any]:
         """Validate snapshot schema and replica agreement without restoring it."""
         parameters, failure, fingerprints, task_records, policy = {}, None, {}, {}, None
-        replicated = (self.layout_plan is not None and
-                      any(len(bucket.owner_ranks) > 1 for bucket in self.layout_plan.buckets))
+        replicas = self._checkpoint_replicas
         collective = collective and self._checkpoint_uses_collectives()
         try:
             if type(replica_validation) is not str or replica_validation not in {"exact", "off"}:
@@ -199,13 +201,13 @@ class _StateSnapshots:
                 task_records[task_id] = (saved["version"], saved["optimizer_step"], tuple(
                     (name, _tensor_fingerprint(value)) for name, value in sorted(saved["states"].items()))
                     if replica_validation == "exact" else None)
-            if collective and replicated and replica_validation == "exact":
+            if collective and replicas and replica_validation == "exact":
                 for bucket in self.buckets.values():
-                    if not bucket.optimizer_owners:
+                    if bucket.group not in replicas:
                         continue
                     for key in bucket.keys:
                         saved = parameters[key]
-                        owner_state = None if saved["master"] is None else (
+                        owner_state = None if len(bucket.owner_ranks) == 1 or saved["master"] is None else (
                             _tensor_fingerprint(saved["master"]),
                             tuple((name, _tensor_fingerprint(value))
                                   for name, value in sorted(saved["optimizer_state"].items())),
@@ -234,10 +236,9 @@ class _StateSnapshots:
                 for key, version in saved_versions.items():
                     if versions.setdefault(key, version) != version:
                         raise ValueError("Snapshot replicas disagree on parameter versions")
-            if replicated:
-                groups = {group.name: group for group in self.layout_plan.groups}
+            if replicas:
                 for bucket in self.layout_plan.buckets:
-                    if not bucket.optimizer_owners:
+                    if bucket.group not in replicas:
                         continue
                     for key in bucket.keys:
                         steps = [packets[rank][4][key] for rank in bucket.owner_ranks]
@@ -245,10 +246,10 @@ class _StateSnapshots:
                             raise ValueError(f"Snapshot optimizer steps disagree for {key}")
                         if replica_validation == "off":
                             continue
-                        backings = [packets[rank][2][key][0] for rank in groups[bucket.group].ranks]
-                        states = [packets[rank][2][key][1] for rank in bucket.owner_ranks]
+                        backings = [packets[rank][2][key][0] for rank in replicas[bucket.group]]
                         if any(value != backings[0] for value in backings[1:]):
                             raise ValueError(f"Snapshot replicas disagree on parameter backing for {key}")
+                        states = [packets[rank][2][key][1] for rank in bucket.owner_ranks]
                         if any(value != states[0] for value in states[1:]):
                             raise ValueError(f"Snapshot optimizer state replicas disagree for {key}")
             if self.optimizer_plan is not None:
@@ -273,11 +274,11 @@ class _StateSnapshots:
 
         This explicit initialization/checkpoint boundary may perform blocking
         CPU-to-device copies. Resharding belongs to a checkpoint adapter and is
-        never guessed from rank numbers. With a CPU hierarchy, ALL world ranks
-        restore collectively: validation and shared writes are fenced before
-        any rank can reuse a gradient epoch. Replicated optimizer layouts also
-        restore collectively and validate all state copies before writing;
-        they use schema v2 with explicit shard memberships and owner identities.
+        never guessed from rank numbers. With a CPU hierarchy or replicated
+        parameters, all world ranks restore collectively. Validation precedes
+        writes and shared writes finish before any rank reuses a gradient epoch.
+        Replicated optimizer layouts use schema v2 with explicit shard
+        memberships and owner identities.
         Distributed optimizer tasks use v3, including full host states and the
         exact task/transport plan. Legacy layouts retain the v1 schema.
         ``replica_validation="off"`` permits different replica tensor values
@@ -320,7 +321,9 @@ class _StateSnapshots:
                     arena.tensor.zero_()
                     arena.write_version(-1)
             self._gradient_version = -1
-            if self._checkpoint_uses_collectives():
+            # Only shared CPU arenas require a visibility fence. For private
+            # copies a peer may already be reporting a failed restore.
+            if self._checkpoint_uses_collectives() and self.layout_plan.hierarchies:
                 self._communicator.groups.cpu_world_barrier()
             for key in self._gradient_arenas:
                 entry = self.entries[key]
@@ -335,6 +338,7 @@ class _StateSnapshots:
         import torch
 
         self.weights.require_drained()
+        self._validate_storage_bindings()
         self._require_optimizer_tasks_drained()
         if not isinstance(checkpoint, Mapping):
             raise ValueError("Checkpoint parameter store state must be a mapping")

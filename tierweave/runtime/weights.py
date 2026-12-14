@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
 from threading import RLock
-from weakref import ref
+from weakref import WeakMethod, ref
 from typing import Any, Iterable, Mapping
 
 from ..core import TaskContext
@@ -87,6 +87,20 @@ class WeightEntry:
     gpu_weight: Any = None
     active_leases: int = 0
     pending_version: int | None = None
+
+    def bind_storage_guard(self, notify: Any) -> None:
+        """Invalidate an owner's views on replacement through either entry."""
+        self._storage_changed = WeakMethod(notify)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        changed = (name in {"backing", "gpu_weight"} and name in self.__dict__
+                   and self.__dict__[name] is not value)
+        object.__setattr__(self, name, value)
+        if changed:
+            reference = getattr(self, "_storage_changed", None)
+            notify = None if reference is None else reference()
+            if notify is not None:
+                notify()
 
 
 @dataclass
@@ -229,7 +243,7 @@ class WeightStore:
         self.device_operations = prepare_device_operations(device, torch_module=torch)
         self.device = self.device_operations.device
         self.rank = rank
-        self.entries: dict[str, WeightEntry] = {}
+        self.entries: VersionedDict[str, WeightEntry] = VersionedDict()
         self._receiving: dict[str, WeightEntry] = {}
         self.pool = PinnedPool(max_pinned_bytes, pin=self.device_operations.pin_host_memory)
         self.device_pool: PinnedPool | None = None

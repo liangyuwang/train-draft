@@ -27,6 +27,7 @@ class _PublicationLifecycle:
         if type(version) is not int or version < 1:
             raise ValueError("Publication must advance to a positive integer version")
         with self.lock:
+            self._validate_storage_bindings()
             bucket = self.buckets[bucket_id]
             entries = tuple(self.entries[key] for key in bucket.keys)
             if bucket_id in self._cpu_publication_mirrors or bucket_id in self._publication_buffers:
@@ -49,6 +50,7 @@ class _PublicationLifecycle:
     def prepare_device_bucket_publication(self, bucket_id: str, version: int, ctx: TaskContext) -> Any:
         """Prepare fixed resident storage directly from the local device master."""
         with self.lock:
+            self._validate_storage_bindings()
             bucket = self.buckets[bucket_id]
             if not bucket.device_publication:
                 raise ValueError("Bucket placement requires host publication")
@@ -95,6 +97,7 @@ class _PublicationLifecycle:
     def prepare_cpu_publication(self, bucket_id: str, version: int) -> None:
         """Owner-only callback after the hierarchy's local old-reader barrier."""
         with self.lock:
+            self._validate_storage_bindings()
             mirror = self._cpu_publication_mirrors.get(bucket_id)
             if mirror is not None and mirror[0] != version:
                 raise RuntimeError("CPU publication mirror has a stale version")
@@ -125,6 +128,7 @@ class _PublicationLifecycle:
 
     def mark_cpu_publication(self, bucket_id: str, version: int) -> None:
         with self.lock:
+            self._validate_storage_bindings()
             for key in self.buckets[bucket_id].keys:
                 entry = self.entries[key]
                 if entry.active_leases or entry.version + 1 != version:
@@ -181,6 +185,7 @@ class _PublicationLifecycle:
 
     def publication_stage_bucket(self, bucket_id: str, version: int) -> PublicationStaging:
         with self.lock:
+            self._validate_storage_bindings()
             bucket = self.buckets[bucket_id]
             for key in bucket.keys:
                 entry = self.entries[key]
@@ -264,6 +269,7 @@ class _PublicationLifecycle:
         return version
 
     def _validate_bucket_commit(self, bucket_id: str, version: int) -> None:
+        self._validate_storage_bindings()
         for key in self.buckets[bucket_id].keys:
             entry = self.entries[key]
             if (entry.active_leases or entry.version + 1 != version

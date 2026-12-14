@@ -381,6 +381,10 @@ class _PhaseOperations:
         self._validate_phase_contracts(selected)
         if self._current_storage_signature() != self._storage_signature:
             raise ValueError("Parameter placement or optimizer state schema changed; rebuild storage and engine")
+        # Peers must agree on local storage failures before launching a reduction.
+        validate_storage = getattr(self.store, "_validate_storage_bindings", None)
+        if validate_storage is not None:
+            validate_storage()
         memory = self._retained_memory(len(batches), phase=phase)
         if selected.config.max_retained_bytes is not None:
             required = memory["required_retained_bytes"]

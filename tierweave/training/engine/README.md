@@ -20,8 +20,9 @@ Cached templates must not retain per-step inputs. Those inputs are attached by
 
 Phase admission resolves layouts, precision and transfer slots once. Warm steps
 check adapter contracts and immutable storage descriptions without rebuilding
-them; optimizer scalar replacements such as learning rate revalidate structure
-and can reuse the same plan. Custom optimizers without an explicit structural
+them. Single-owner local updates can reuse plans after compatible optimizer
+scalar replacements. Multiple owners retain their [agreed base configuration](../../../docs/step_behavior.md#distributed-agreement)
+and use step controls for schedules. Custom optimizers without an explicit structural
 cache declaration and custom adapter validation hooks remain dynamically checked.
 Retained-memory descriptions are bounded by `plan_cache_size` and keyed by phase
 and microbatch count. Public capacity descriptions are defensive copies. These

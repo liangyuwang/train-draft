@@ -48,6 +48,7 @@ class _GradientLifecycle:
         """Call on the compute lane before gradient writes for this step."""
         with self.lock:
             self.weights.require_version(version)
+            self._validate_storage_bindings()
             self._require_optimizer_task_version(version)
             if any(entry.master is not None and entry.master_version != version
                    for entry in self.entries.values()):

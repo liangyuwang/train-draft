@@ -140,13 +140,33 @@ keeps readers and shared CPU gradient initialization aligned with successful
 training steps. The compiler owns the update policy; publication owns the
 unchanged-value transition. See [step-dependent behavior](../../../docs/step_behavior.md).
 
+## Persistent storage and invalidation
+
+Replace a tensor through its `ParameterEntry` only at a drained boundary.
+Keep its shape, dtype, device and contiguous layout. Do not resize a tensor
+or change its storage in place. The store checks the following constraints
+before a training step, snapshot or restore.
+
+- For individually registered parameters, compatible replacements of
+  `gradient`, `backing` and `gpu_weight` update the flat bucket views together.
+  New regions must be writable, independent of other persistent state and
+  free of autograd history. Readers and pending publication block rebinding.
+- For `from_plan`, each replacement must still view the same arena at the
+  declared offset, including when a bucket contains just one parameter.
+  Create a new store to change the physical layout.
+- Multiple optimizer owners retain the [agreed base recipe](../../../docs/step_behavior.md#distributed-agreement).
+  The [checkpoint replica policy](../../../docs/checkpointing.md#replica-value-validation)
+  controls cross-rank tensor comparisons independently of these local checks.
+
 Repeated execution reuses store-owned bindings for fixed gradient destinations
-and optimizer packet schemas. `ParameterEntry.structure_generation` and owned
-state-mapping revisions invalidate reference-dependent bindings; in-place tensor
-values, versions, pending publication and active readers remain live checks.
-Replace storage through the entry at a drained boundary instead of resizing or
-rebinding tensor storage in place. Unknown external mappings use conservative
-validation.
+and optimizer packet schemas. `ParameterEntry.structure_generation` includes
+weight replacements through the shared runtime entry. When either the
+parameter or weight registry changes, the store verifies that both still
+refer to the same weight entries. It rechecks bucket regions on structural
+changes and keeps one current view per bucket and storage kind. Owned
+state-mapping revisions invalidate packet bindings.
+Versions, pending publication and active readers remain live checks. Unknown
+external mappings use conservative validation.
 
 Pure pack indexes live in `core.parameter_layout`; typed allocation recipes,
 lease alias indexes and persistent-slot view reuse live in `runtime`. A

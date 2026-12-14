@@ -38,7 +38,9 @@ class _OptimizerUpdates:
 
     def optimizer_branches_disjoint(self, bucket: BucketLayout) -> bool:
         """Prove that the CPU AdamW branch and its sibling use separate storage."""
-        source = self.bucket_gradient(bucket.id)
+        # Inspect the actual reduction region even when evaluating proposed
+        # entry changes that have not passed step admission yet.
+        source = self._bucket_gradients[bucket.id]
         generation = self._state_cache_token()
         revisions = tuple(getattr(self.entries[key].optimizer_state, "revision", None) for key in bucket.keys)
         token = (generation, revisions)

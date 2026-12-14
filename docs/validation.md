@@ -1,5 +1,44 @@
 # Validation boundaries
 
+## Training storage and replica agreement
+
+On 2026-12-14, CPU tests used Python 3.11.10 and PyTorch 2.5.1 with
+one OpenMP and MKL thread per process. Distributed tests used local Gloo
+groups. Full discovery ran 2,619 tests with 2,568 passes and 51 skips
+covering GPU and NCCL execution, optional kernels, shared compiled artifacts
+and Inductor build prerequisites. With site packages disabled, 78 focused
+tests passed and 10 were skipped. The following probes exercised the
+failures observed at `af7acfd`.
+
+- With one FP32 weight initialized to 1, two AdamW steps used gradients
+  of +1 and −1, a learning rate of 0.1 and zero weight decay. Replacing
+  the gradient between steps previously left +1 in the download view
+  and produced a master weight of 0.800000. The rebound and uninterrupted
+  runs now both read −1 and finish at 0.905263. The [bucket tests](../tests/test_bucket_store.py)
+  compare the full master and moments exactly. They also exercise invalid
+  offsets, overlapping replacements, live readers, warm view reuse and
+  changes made to the weight registry alone.
+- A separate CPU comparison crossed resident and streamed FP32 weights
+  with activation retention and recomputation. Each run trained a pair
+  of linear layers (3 → 5 → 2) with tanh for eight AdamW steps using
+  seed 1701 and batches of four. Replacing gradients, backing and any
+  resident weights with independent nonzero-offset views before steps
+  2–8 matched uninterrupted execution exactly for every loss, gradient
+  and checkpoint state. These tests do not measure GPU transfer behavior.
+- With two compute copies and one optimizer owner, a difference in a
+  non-owner's compute weight previously passed both the live diagnostic
+  and an exact save. Both now reject the difference on both ranks.
+  The [checkpoint tests](../tests/test_checkpoint_distributed.py) also
+  cover a one-ULP difference, exact and relaxed restore, mismatched policies
+  and invalid storage on just one rank. With private storage, an injected
+  copy failure on one rank reaches the checkpoint manager on both ranks
+  without a shared-memory barrier.
+- Changing the second rank's base learning rate from 0.01 to 0.2 after
+  one step previously produced different masters. Both ranks now reject
+  the step at version 1 and retain the same master. The [four-rank tests](../tests/test_optimizer_replica_distributed.py)
+  check DDP and HSDP on initial and cached plans, including successful
+  changes to an agreed step control and rejection before executor entry.
+
 ## Executor resource contention
 
 On 2026-12-14 the [resource admission](../tierweave/runtime/README.md#resource-admission)

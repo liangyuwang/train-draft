@@ -83,15 +83,19 @@ class ParameterEntry:
         changed = structural and name in self.__dict__ and self.__dict__[name] is not value
         object.__setattr__(self, name, value)
         if changed:
-            object.__setattr__(self, "structure_generation", getattr(self, "structure_generation", 0) + 1)
-            reference = getattr(self, "_structure_changed", None)
-            notify = None if reference is None else reference()
-            if notify is not None:
-                notify()
+            self._mark_structure_changed()
+
+    def _mark_structure_changed(self) -> None:
+        object.__setattr__(self, "structure_generation", getattr(self, "structure_generation", 0) + 1)
+        reference = getattr(self, "_structure_changed", None)
+        notify = None if reference is None else reference()
+        if notify is not None:
+            notify()
 
     def bind_structure_guard(self, notify: Any) -> None:
         """Attach store cache invalidation; data writes and version updates are dynamic."""
         object.__setattr__(self, "_structure_changed", WeakMethod(notify))
+        self.weight.bind_storage_guard(self._mark_structure_changed)
         if "structure_generation" not in self.__dict__:
             object.__setattr__(self, "structure_generation", 0)
 
@@ -101,14 +105,7 @@ class ParameterEntry:
 
     @backing.setter
     def backing(self, value: Any) -> None:
-        changed = self.weight.backing is not value
         self.weight.backing = value
-        if changed:
-            object.__setattr__(self, "structure_generation", getattr(self, "structure_generation", 0) + 1)
-            reference = getattr(self, "_structure_changed", None)
-            notify = None if reference is None else reference()
-            if notify is not None:
-                notify()
 
     @property
     def version(self) -> int:

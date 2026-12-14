@@ -17,8 +17,11 @@ from typing import Any, Callable, Iterable, Mapping, Protocol, Sequence
 
 from ...core import TaskContext
 from ...core.cache import VersionedDict
+from ...core.collectives import CpuCommunicationPlan
 from ...core.parameter_layout import ParameterLayoutIndex
+from ..optimizers.base import disjoint_candidates, tensor_byte_interval
 from ..optimizers.contracts import OptimizerPlan
+from ..optimizers.runtime import plain_optimizer_settings
 from ..policy.contracts import cpu_optimizer_inputs
 from .layout import DEFAULT_OPTIMIZER_GROUP_BYTES, BucketLayout, BucketLayoutPlan, ParameterRegion, PersistentBufferSpec
 from ...runtime.memory import HostBatch, PinnedPool
@@ -30,7 +33,7 @@ from ...runtime.weights import (
     DEFAULT_MAX_PINNED_BYTES, Residency, WeightEntry, WeightLease, WeightStaging, WeightStore,
 )
 from .buffers import BufferSlotPlan, TEMPORARY_DEVICE_SLOT_GROUPS, buffer_plan_metadata, buffer_slot_bytes, plan_buffer_slots
-from ..optimizers import get_optimizer
+from ..optimizers import OptimizerConfig, get_optimizer
 
 # Keep record aliases available to existing state.store callers; the private
 # lifecycle implementations import their records directly from records.py.
@@ -73,6 +76,7 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
         self._optimizer_compile_options = (None if optimizer_compile_options is None else
                                            prepare_compile_options(optimizer_compile_options))
         self._replicated_optimizer_boundaries: frozenset[Any] = frozenset()
+        self._replicated_optimizer_configs: dict[str, OptimizerConfig] = {}
         self._replicated_optimizer_compile_options: dict[str, Any] | None = None
         self._optimizer_compile_environment: Any = None
         self._optimizer_artifact_groups: tuple[Any, ...] = ()
@@ -82,7 +86,7 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
         self._compiled_optimizer_math: dict[Any, Any] = {}
         self._optimizer_branch_storage: dict[str, tuple[Any, ...]] = {}
         self.weights = WeightStore(device=device, rank=rank, max_pinned_bytes=max_pinned_bytes)
-        self.entries: dict[str, ParameterEntry] = VersionedDict()
+        self.entries: VersionedDict[str, ParameterEntry] = VersionedDict()
         self.layout_plan: BucketLayoutPlan | None = None
         self.buckets: dict[str, BucketLayout] = {}
         self.bucket_order: tuple[str, ...] = ()
@@ -100,11 +104,13 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
         self._gradient_arenas: dict[str, SharedArena] = VersionedDict()
         self._gradient_version = -1
         self._communicator: Any = None
+        self._checkpoint_replicas: dict[str, tuple[int, ...]] = {}
         self._cpu_publication_mirrors: dict[str, tuple[int, HostBatch]] = {}
         self._bf16_gradient_warning_emitted = False
         self.parameter_layouts: tuple[Any, ...] = ()
         self._parameter_layout_index = ParameterLayoutIndex(())
         self._state_structure_generation = 0
+        self._storage_bindings_token = None
         self._configure_optimizer_tasks(None)
 
     def _set_optimizer_matrix_batch_bytes(self, budget: int) -> None:
@@ -128,13 +134,15 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
         return self.parameter_layout_index.by_name
 
     def _state_cache_token(self) -> Any:
-        revision = getattr(self.entries, "revision", None)
-        if revision is None:
+        if not isinstance(self.entries, VersionedDict) or not isinstance(self.weights.entries, VersionedDict):
             return None  # Legacy external mutable mappings remain conservatively uncached.
-        identity = (id(self.entries), revision)
+        # Either registry can replace a record independently. A valid pair
+        # must still share one weight entry and its invalidation callback.
+        weights = self.weights.entries
+        identity = (id(self.entries), self.entries.revision, id(weights), weights.revision)
         if identity != getattr(self, "_guarded_entries", None):
-            for entry in self.entries.values():
-                if not isinstance(entry, ParameterEntry):
+            for key, entry in self.entries.items():
+                if not isinstance(entry, ParameterEntry) or weights.get(key) is not entry.weight:
                     return None
                 entry.bind_structure_guard(self._state_structure_changed)
             self._guarded_entries = identity
@@ -231,9 +239,22 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
             ) for buffer in plan.buffers
         )
         host_reductions = tuple(bucket for bucket in plan.buckets if bucket.host_gradient_reduction)
+        # Only groups used by parameter buckets describe compute replicas.
+        # A TP or pipeline group can also appear in the layout registry.
+        bucket_groups = {bucket.group for bucket in plan.buckets}
+        store._checkpoint_replicas = {group.name: group.ranks for group in plan.groups
+                                      if group.name in bucket_groups and group.size > 1}
         cpu_setup = bool(cpu_buckets or host_reductions) or explicit_placement or replicated_optimizers or optimizer_plan is not None
         if cpu_setup and communicator is not None:
             communicator.groups.configure_cpu(plan.cpu_communication_plan())
+        elif store._checkpoint_replicas and communicator is not None:
+            # Reuse the same plan's CPU routes when present. Otherwise only
+            # the metadata group is needed. Private buffer allocation stays local.
+            control = communicator.groups.cpu_layout
+            signature = plan.signature
+            if control is None or control.source_signature != signature:
+                control = CpuCommunicationPlan((), source_signature=signature)
+            communicator.groups.configure_cpu(control)
         if communicator is None and any(
                 len(group.ranks) > 1 for group in plan.groups
                 if group.name in {bucket.group for bucket in (*cpu_buckets, *host_reductions)}):
@@ -385,6 +406,10 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
                         values = [by_rank[member][key] for member in replica_groups[bucket.group].ranks]
                         if any(value != values[0] for value in values[1:]):
                             raise ValueError(f"Optimizer replicas disagree on initial values or recipe for {key}")
+                        # Keep the agreed base across engine reconstruction
+                        # and snapshot operations outside the engine.
+                        if len(bucket.owner_ranks) > 1 and key in specs:
+                            store._replicated_optimizer_configs[key] = specs[key].optimizer
             except BaseException:
                 store.close()
                 raise
@@ -649,11 +674,94 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
                 if self.layout_plan is None:
                     self.buckets[bucket_id] = replace(bucket, group=group)
 
+    def _validate_replica_configs(self) -> None:
+        """Keep the agreed base recipe fixed while step controls vary."""
+        for key, base in self._replicated_optimizer_configs.items():
+            current = self.entries[key].spec.optimizer
+            if current is base:
+                continue
+            # Only built-in immutable settings can certify a replacement
+            # by value without invoking arbitrary extension equality.
+            if not (plain_optimizer_settings(base) and plain_optimizer_settings(current) and current == base):
+                raise ValueError(f"Replicated optimizer configuration changed for {key}; "
+                                 "use step controls or rebuild the store collectively")
+
+    def _validate_storage_bindings(self) -> None:
+        """Admit replica recipes and all persistent views before any step or restore writes."""
+        token = self._state_cache_token()
+        if token is not None and token == self._storage_bindings_token:
+            return
+        with self.lock:
+            if len(self.entries) != len(self.weights.entries):
+                raise ValueError("Parameter and registered weight counts differ")
+            self._validate_replica_configs()
+            replacements = self._bucket_view_replacements()
+            if replacements:
+                self.weights.require_drained()
+                if any(entry.weight.pending_version is not None for entry in self.entries.values()):
+                    raise RuntimeError("Cannot replace bucket storage during publication")
+                self._check_replacement_aliases(replacements)
+                for views, key, tensor in replacements:
+                    views[key] = tensor
+            self._storage_bindings_token = token
+
+    def _bucket_view_replacements(self) -> list[tuple[dict[str, Any], str, Any]]:
+        import torch
+
+        replacements = []
+        fields = (("gradient", self._bucket_gradients), ("backing", self._bucket_backings),
+                  ("gpu_weight", self._bucket_residents))
+        for bucket in self.buckets.values():
+            for region in bucket.regions:
+                entry = self.entries[region.key]
+                if entry.weight is not self.weights.entries.get(region.key):
+                    raise ValueError(f"Parameter {region.key!r} lost its registered weight entry")
+                for name, views in fields:
+                    value = getattr(entry, name)
+                    flat = views.get(bucket.id)
+                    if flat is None and name == "gpu_weight" and value is None:
+                        continue
+                    if (flat is None or not isinstance(value, torch.Tensor) or value.layout != torch.strided
+                            or value.shape != region.shape or value.device != flat.device or value.dtype != flat.dtype
+                            or not value.is_contiguous() or value.requires_grad
+                            or value.is_neg() or value.is_inference()):
+                        raise ValueError(f"Invalid {name} storage for parameter {region.key!r}")
+                    if (value.untyped_storage()._cdata == flat.untyped_storage()._cdata
+                            and value.storage_offset() == flat.storage_offset() + region.offset_elements):
+                        continue
+                    # A single-region planned bucket may share its underlying
+                    # arena with another bucket or another rank.
+                    if self.layout_plan is not None:
+                        raise ValueError(f"Parameter {region.key!r} {name} must retain its planned bucket region")
+                    replacements.append((views, bucket.id, value.view(-1)))
+        return replacements
+
+    def _check_replacement_aliases(self, replacements: Sequence[tuple[dict[str, Any], str, Any]]) -> None:
+        # A newly bound destination must not clobber an existing parameter,
+        # gradient or optimizer state. Preserve unrelated optimizer aliases.
+        replaced = {(id(views), key) for views, key, _ in replacements}
+        spans = {}
+        for key, entry in self.entries.items():
+            for views in (self._bucket_gradients, self._bucket_backings, self._bucket_residents,
+                          self._owner_reduced_buckets):
+                if key in views and (id(views), key) not in replaced:
+                    value = views[key]
+                    spans.setdefault(value.device, []).append((*tensor_byte_interval(value), False))
+            for value in (entry.master, *entry.optimizer_state.values()):
+                if value is not None and value.numel():
+                    spans.setdefault(value.device, []).append((*tensor_byte_interval(value), False))
+        for _, _, value in replacements:
+            spans.setdefault(value.device, []).append((*tensor_byte_interval(value), True))
+        if not all(disjoint_candidates(intervals) for intervals in spans.values()):
+            raise ValueError("Rebound gradient or weight overlaps another persistent tensor")
+
     def bucket_gradient(self, bucket_id: str) -> Any:
         """Return the persistent flat gradient view; never pack a temporary."""
+        self._validate_storage_bindings()
         return self._bucket_gradients[bucket_id]
 
     def bucket_backing(self, bucket_id: str) -> Any:
+        self._validate_storage_bindings()
         return self._bucket_backings[bucket_id]
 
     def close(self) -> None:
@@ -669,6 +777,7 @@ class ParameterStore(_GradientLifecycle, _OptimizerUpdates, _OptimizerCompilatio
                 candidate.release()
             self._optimizer_task_candidates.clear()
             self.optimizer_unit_states.clear()
+            self._replicated_optimizer_configs.clear()
             self.entries.clear()
             self.weights.entries.clear()
             self._bucket_backings.clear()

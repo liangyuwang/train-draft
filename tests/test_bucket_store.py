@@ -19,6 +19,138 @@ class BucketStoreTests(unittest.TestCase):
         self.torch = torch
         self.ctx = TaskContext("cpu-test", {}, None)
 
+    def test_rebound_storage_matches_uninterrupted_adamw_on_a_warm_plan(self):
+        from tierweave.runtime import Executor, TorchBackend
+        from tierweave.training import Microbatch, TrainingEngine
+        from tierweave.training.adapters import gpt_invocations
+
+        torch = self.torch
+        key = "0.weight"
+        config = OptimizerConfig(kind="adamw", lr=.1, weight_decay=0.)
+
+        def train(rebind):
+            store = ParameterStore("cpu", max_pinned_bytes=65536)
+            self.addCleanup(store.close)
+            entry = store.register(ParameterSpec(key, dtype="float32", optimizer=config), torch.ones(1, 1))
+            model = torch.nn.Sequential(torch.nn.Linear(1, 1, bias=False))
+            with TorchBackend("cpu") as backend:
+                engine = TrainingEngine(store, gpt_invocations(model), Executor(backend))
+                for value in (1., -1.):
+                    if rebind and value < 0:
+                        entry.gradient = entry.gradient.clone()
+                        entry.backing = entry.backing.clone()
+                        entry.gpu_weight = entry.gpu_weight.clone()
+                    engine.train_step([Microbatch(torch.tensor([[value]]))], lambda output, target: output.sum())
+            self.assertEqual(entry.version, 2)
+            self.assertEqual(entry.optimizer_step, 2)
+            self.assertEqual(entry.gradient.item(), -1.)
+            self.assertEqual(store.bucket_gradient(key).data_ptr(), entry.gradient.data_ptr())
+            self.assertEqual(store.bucket_backing(key).data_ptr(), entry.backing.data_ptr())
+            torch.testing.assert_close(entry.gpu_weight, entry.master)
+            return entry.master, dict(entry.optimizer_state)
+
+        torch.testing.assert_close(train(True), train(False), rtol=0, atol=0)
+
+    def test_registered_bucket_rejects_invalid_storage_before_zeroing(self):
+        torch = self.torch
+        store = ParameterStore("cpu")
+        self.addCleanup(store.close)
+        config = OptimizerConfig(kind="adamw")
+        first, second = (store.register(ParameterSpec(key, dtype="float32", optimizer=config), torch.ones(2, 2))
+                         for key in ("first", "second"))
+        store.begin_step(0)
+        first.gradient.fill_(7.)
+        first.gradient = first.gradient.clone()
+        original = second.gradient
+        for invalid in (original.view(4), original.double(), original.t(), second.backing, first.gradient,
+                        first.master, first.optimizer_state["first_moment"]):
+            with self.subTest(shape=invalid.shape, dtype=invalid.dtype):
+                second.gradient = invalid
+                with self.assertRaisesRegex(ValueError, "gradient"):
+                    store.begin_step(0)
+                self.assertEqual(first.gradient.sum().item(), 28.)
+                self.assertEqual(second.backing.sum().item(), 4.)
+        second.gradient = original
+        store.begin_step(0)
+        self.assertEqual(store.bucket_gradient("first").data_ptr(), first.gradient.data_ptr())
+        self.assertEqual(first.gradient.count_nonzero().item(), 0)
+
+    def test_registered_rebind_respects_readers_and_keeps_warm_views(self):
+        store = ParameterStore("cpu")
+        self.addCleanup(store.close)
+        entry = store.register(ParameterSpec("w", dtype="float32", optimizer=OptimizerConfig(kind="adamw")),
+                               self.torch.ones(2))
+        store.begin_step(0)
+        gradient = store.bucket_gradient("w")
+        with patch.object(store, "_bucket_view_replacements", side_effect=AssertionError("rescanned storage")):
+            entry.gradient.fill_(5.)
+            store.begin_step(0)
+            self.assertIs(store.bucket_gradient("w"), gradient)
+            self.assertEqual(gradient.count_nonzero().item(), 0)
+        lease = store.acquire_weights(("w",), 0)
+        try:
+            entry.gradient = self.torch.full((4,), 2.)[1:3]
+            with self.assertRaisesRegex(RuntimeError, "drained"):
+                store.bucket_gradient("w")
+        finally:
+            store.release_weights(lease)
+        self.assertEqual(store.bucket_gradient("w").data_ptr(), entry.gradient.data_ptr())
+        self.assertEqual(store.bucket_gradient("w").tolist(), [2., 2.])
+        entry.weight.backing = entry.backing.clone()
+        self.assertEqual(store.bucket_backing("w").data_ptr(), entry.backing.data_ptr())
+        # Replacing the shared record must also move its invalidation hook.
+        entry.weight = store.weights.entries["w"] = replace(entry.weight)
+        store.begin_step(0)
+        entry.backing = entry.backing.clone()
+        self.assertEqual(store.bucket_backing("w").data_ptr(), entry.backing.data_ptr())
+
+    def test_warm_store_rejects_one_sided_weight_registry_changes_before_zeroing(self):
+        store = ParameterStore("cpu")
+        self.addCleanup(store.close)
+        entry = store.register(ParameterSpec("w", dtype="float32"), self.torch.ones(2, 2))
+        records = store.weights.entries
+        for change in ("replace", "remove", "add"):
+            with self.subTest(change=change):
+                store.begin_step(0)
+                entry.gradient.fill_(3.)
+                if change == "replace":
+                    records["w"] = replace(entry.weight, gpu_weight=entry.gpu_weight.clone())
+                elif change == "remove":
+                    del records["w"]
+                else:
+                    records["extra"] = replace(entry.weight, spec=replace(entry.weight.spec, key="extra"))
+                try:
+                    with self.assertRaisesRegex(ValueError, "registered weight"):
+                        store.begin_step(0)
+                    self.assertEqual(entry.gradient.sum().item(), 12.)
+                finally:
+                    records.pop("extra", None)
+                    records["w"] = entry.weight
+
+    def test_planned_bucket_requires_the_declared_region_before_any_writes(self):
+        for target in (1, 4096):
+            store, _, _, _ = self.make_store(residency=Residency.RESIDENT, target=target)
+            self.addCleanup(store.close)
+            first, second = store.entries["matrix"], store.entries["vector"]
+            store.begin_step(0)
+            for field in ("gradient", "backing", "gpu_weight"):
+                original = getattr(second, field)
+                wrong_region = getattr(first, field).view(-1)[:3]
+                for invalid in (original.clone(), wrong_region):
+                    with self.subTest(target=target, field=field, same_arena=invalid is wrong_region):
+                        first.gradient.fill_(5.)
+                        setattr(second, field, invalid)
+                        with self.assertRaisesRegex(ValueError, field):
+                            store.begin_step(0)
+                        self.assertEqual(first.gradient.sum().item(), 30.)
+                        setattr(second, field, original.view_as(original))
+                        store.begin_step(0)
+                        self.assertEqual(first.gradient.count_nonzero().item(), 0)
+            second.weight.gpu_weight = second.gpu_weight.clone()
+            with self.assertRaisesRegex(ValueError, "gpu_weight"):
+                store.prepare_unchanged_bucket_publication(store.bucket_order[-1], 1)
+            self.assertEqual(second.master_version, 0)
+
     def test_host_reduction_recycles_one_slot_and_keeps_owner_results_in_wire_dtype(self):
         torch = self.torch
         group = GroupSpec("replicas", "dense_dp", (0,))

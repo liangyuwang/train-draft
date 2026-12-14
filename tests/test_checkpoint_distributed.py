@@ -48,7 +48,7 @@ def _install_epoch(store, version):
     return store.state_dict()
 
 
-def _setup_store(rank, world_size, mode):
+def _setup_store(rank, world_size, mode, *, preconfigure_cpu=False):
     import torch
     from tierweave.core import GroupRegistry, GroupSpec, ParallelTopology
     from tierweave.core.parameter_sharding import ParameterShard
@@ -106,6 +106,8 @@ def _setup_store(rank, world_size, mode):
     process_groups = ProcessGroups.create(ParallelTopology(GroupRegistry(world_size, tuple(registry.values()))),
                                           backend="gloo", warmup=False)
     try:
+        if preconfigure_cpu:
+            process_groups.configure_cpu(layout.cpu_communication_plan())
         store = ParameterStore.from_plan(layout,
             {key: ParameterSpec(key, dtype="float32", optimizer=configs[key]) for key in initial},
             initial, device="cpu", rank=rank, communicator=Communicator(process_groups))
@@ -155,7 +157,16 @@ def _replica_policy_worker(rank, world_size, rendezvous, directory, mode):
         store, groups, declarations = _setup_store(rank, world_size, mode.removesuffix("_policy"))
         _install_epoch(store, 3)
         store.check_replicas()
-        if store.optimizer_plan is None:
+        if mode == "dense_policy":
+            # This rank has a compute copy but no optimizer state. Require the
+            # snapshot to refresh its stale mirror before comparing copies.
+            victim = 0
+            entry = store.entries["weight"]
+            tensor = entry.gpu_weight if rank == victim else None
+            if rank == victim:
+                assert entry.master is None
+                entry.weight.backing_version = entry.version - 1
+        elif store.optimizer_plan is None:
             victim = world_size - 1
             tensor = store.entries["weight"].optimizer_state["first_moment"] if rank == victim else None
         else:
@@ -163,7 +174,7 @@ def _replica_policy_worker(rank, world_size, rendezvous, directory, mode):
             victim = task.host_rank
             tensor = next(iter(store.optimizer_unit_states[task.id].states.values())) if rank == victim else None
         if tensor is not None:
-            # One actual FP32 representable step, with unchanged compute weights.
+            # One actual FP32 representable step, with unchanged metadata.
             tensor.flatten()[0] = torch.nextafter(tensor.flatten()[0], torch.tensor(float("inf")))
         saved = store.state_dict()
 
@@ -179,6 +190,13 @@ def _replica_policy_worker(rank, world_size, rendezvous, directory, mode):
         _equal(store.state_dict(), saved)
         exact = ParameterStoreState(store, parameter_shards=declarations)
         relaxed = ParameterStoreState(store, parameter_shards=declarations, replica_validation="off")
+        if mode == "dense_policy":
+            policy = exact if rank == victim else relaxed
+            reject_value(lambda: policy.validate_distributed_state_dict(saved), "policies disagree")
+            divergent = deepcopy(saved)
+            if rank == victim:
+                divergent["parameters"]["weight"]["version"] += 1
+            reject_value(lambda: relaxed.validate_distributed_state_dict(divergent), "parameter versions")
         with CheckpointManager(directory, rank=rank, world_size=world_size,
                                control_group=dist.group.WORLD) as manager:
             _rejected(lambda: manager.save(step=3, states={"store": exact}, compatibility={}),
@@ -188,6 +206,8 @@ def _replica_policy_worker(rank, world_size, rendezvous, directory, mode):
             # Same-layout restore keeps each independent replica's saved values.
             if tensor is not None:
                 tensor.add_(17)
+                if mode == "dense_policy":
+                    entry.weight.backing_version = entry.version - 1
             before = store.state_dict()
             _rejected(lambda: manager.load(states={"store": exact}, expected_compatibility={}),
                       "replicas disagree")
@@ -203,6 +223,20 @@ def _replica_policy_worker(rank, world_size, rendezvous, directory, mode):
         with patch("tierweave.training.state.snapshots._tensor_fingerprint",
                    side_effect=AssertionError("off must not hash tensor payloads")):
             relaxed.validate_distributed_state_dict(saved)
+        if mode == "dense_policy":
+            # An invalid rank-local target must prevent even a relaxed restore
+            # from writing a peer's valid arena.
+            candidate = deepcopy(saved)
+            candidate["parameters"]["weight"]["backing"].zero_()
+            gradient = entry.gradient
+            if rank == victim:
+                entry.gradient = gradient.clone()
+            try:
+                reject_value(store.check_replicas, "snapshot capture failed")
+                reject_value(lambda: relaxed.load_state_dict(candidate), "gradient")
+            finally:
+                entry.gradient = gradient
+            _equal(store.state_dict(), saved)
         # Snapshot capture failures must reach peers before any value audit.
         entry = next(iter(store.entries.values()))
         if rank == victim:
@@ -212,8 +246,21 @@ def _replica_policy_worker(rank, world_size, rendezvous, directory, mode):
         finally:
             entry.weight.pending_version = None
         _equal(store.state_dict(), saved)
-        print(f"rank={rank} mode={mode} replica policy verification passed", flush=True)
+        if mode == "dense_policy":
+            # A private copy failure must reach the manager's control group
+            # on all ranks. Intercept a mismatched barrier to avoid a timeout.
+            with CheckpointManager(directory, rank=rank, world_size=world_size,
+                                   control_group=dist.group.WORLD) as manager, ExitStack() as stack:
+                barrier = stack.enter_context(patch.object(groups, "cpu_world_barrier"))
+                if rank == victim:
+                    stack.enter_context(patch.object(store.weights, "restore_many",
+                                                     side_effect=RuntimeError("copy failed on one rank")))
+                _rejected(lambda: manager.load(states={"store": relaxed}, expected_compatibility={}),
+                          "copy failed on one rank")
         dist.barrier()
+        if mode == "dense_policy":
+            barrier.assert_not_called()
+        print(f"rank={rank} mode={mode} replica policy verification passed", flush=True)
     finally:
         if store is not None:
             store.close()
@@ -238,7 +285,7 @@ def _worker(rank, world_size, rendezvous, directory, mode):
                             timeout=timedelta(seconds=50))
     store, groups = None, None
     try:
-        store, groups, declarations = _setup_store(rank, world_size, mode)
+        store, groups, declarations = _setup_store(rank, world_size, mode, preconfigure_cpu=mode == "dense")
         provider = ParameterStoreState(store, parameter_shards=declarations)
         application = {"cursor": 3 + rank, "marker": torch.full((3,), rank + .5),
                        "containers": ({}, [], (), None)}
@@ -414,6 +461,9 @@ class DistributedCheckpointTests(unittest.TestCase):
 
     def test_two_rank_dense_dp_publication_and_global_prevalidation(self):
         self.run_world("dense", 2)
+
+    def test_two_rank_compute_replicas_with_one_optimizer_owner(self):
+        self.run_world("dense_policy", 2)
 
     def test_two_rank_tp_whole_and_headwise_task_restore(self):
         self.run_world("tp", 2)

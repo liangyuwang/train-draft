@@ -49,6 +49,27 @@ class CheckpointStoreTests(unittest.TestCase):
             provider.load_state_dict(malformed)
         torch.testing.assert_close(store.entries["w"].master, snapshot["parameters"]["w"]["master"], rtol=0, atol=0)
 
+    def test_replicated_plan_without_communicator_allows_only_local_snapshot_checks(self):
+        import torch
+
+        group = GroupSpec("replicas", "dp", (0, 1))
+        declaration = ParameterLayoutSpec("w", (2, 3), 0, group.name, dtype="float32", owner_rank=0)
+        plan = plan_bucket_layout((declaration,), (group,), rank_stages={0: 0, 1: 0}, bucket_target_bytes=128)
+        store = ParameterStore.from_plan(plan, {"w": ParameterSpec("w", dtype="float32")},
+                                         {"w": torch.ones(2, 3)}, device="cpu")
+        self.addCleanup(store.close)
+        snapshot = store.state_dict()
+        snapshot["parameters"]["w"]["backing"].zero_()
+        store.validate_state_dict(snapshot)
+        with self.assertRaisesRegex(ValueError, "communicator"):
+            store.check_replicas()
+        for policy in ("exact", "off"):
+            provider = ParameterStoreState(store, replica_validation=policy)
+            for operation in (provider.validate_distributed_state_dict, provider.load_state_dict):
+                with self.assertRaisesRegex(ValueError, "communicator"):
+                    operation(snapshot)
+        torch.testing.assert_close(store.entries["w"].backing, torch.ones(2, 3))
+
     def test_validation_does_not_change_tensor_state_counters_or_rng(self):
         import torch
         store = self.simple_store()
