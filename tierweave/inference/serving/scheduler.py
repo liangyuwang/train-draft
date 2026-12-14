@@ -9,12 +9,13 @@ from __future__ import annotations
 from collections import deque
 from concurrent.futures import Future
 from dataclasses import dataclass, field
+import math
 from queue import Full
 from threading import Condition, Event, Thread, current_thread
 from typing import Any, Sequence
 from uuid import uuid4
 
-from ..contracts import GenerationRows
+from ..contracts import FP32_MAX, GenerationRows
 from .generation import GenerationHandle, GenerationResult, SamplingParams, TokenEvent, _END
 
 
@@ -389,10 +390,18 @@ class InferenceServing:
     @staticmethod
     def _sample(torch: Any, request: _Request, logits: Any) -> int:
         scores = logits.detach().to(device="cpu", dtype=torch.float32)
-        if not bool(torch.isfinite(scores).all()):
-            raise ValueError("Sampling requires finite model logits")
+        low, high = torch.aminmax(scores)
+        # Host precision can represent the span of any two finite FP32 scores.
+        span = float(high) - float(low)
+        if not math.isfinite(span):
+            return -1  # Same nonfinite-row marker as greedy selection.
         params = request.sampling
-        scores = (scores - scores.max()) / params.temperature
+        # Preserve normal rounding and seeded draws. If centering would
+        # overflow, a softening temperature can safely scale the logits first.
+        if span > FP32_MAX and params.temperature > 1:
+            scores = scores / float(params.temperature)
+        else:
+            scores = (scores - high) / float(params.temperature)
         if params.top_k:
             values, indices = scores.topk(min(params.top_k, scores.numel()))
             scores = torch.full_like(scores, -float("inf")).scatter_(0, indices, values)
@@ -437,10 +446,11 @@ class InferenceServing:
                     continue
             if index in greedy_tokens:
                 token = greedy_tokens[index]
-                if token == -1:
-                    raise ValueError("Sampling requires finite model logits")
             else:
                 token = self._sample(torch, request, sample_scores[index])
+            if token == -1:
+                self._finish(request, error=ValueError("Sampling requires finite model logits"))
+                continue
             request.generated.append(token)
             request.handle._events.put_nowait(TokenEvent(request.id, token, len(request.generated) - 1))
             if token in request.sampling.stop_token_ids:

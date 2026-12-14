@@ -50,11 +50,20 @@ def optimizer_configs(model, config: TrainConfig):
 
     # Embeddings (including the tied output table), untied heads, RMS scales and
     # biases use AdamW. Only internal attention/FFN matrices select Muon.
-    return {name: RuntimeOptimizerConfig(
-        kind="muon" if config.optimizer == "muon" and name.startswith("blocks.") and value.ndim == 2 else "adamw",
-        lr=config.learning_rate, weight_decay=config.weight_decay if value.ndim >= 2 else 0.,
-        beta1=config.beta1, beta2=config.beta2, bindings={"lr": "optimizer.lr"},
-    ) for name, value in model.named_parameters()}
+    # Step admission resolves each immutable recipe once by identity.
+    recipes = {}
+    settings = {}
+    for name, value in model.named_parameters():
+        kind = "muon" if config.optimizer == "muon" and name.startswith("blocks.") and value.ndim == 2 else "adamw"
+        use_decay = value.ndim >= 2
+        key = (kind, use_decay)
+        if key not in recipes:
+            recipes[key] = RuntimeOptimizerConfig(
+                kind=kind, lr=config.learning_rate, weight_decay=config.weight_decay if use_decay else 0.,
+                beta1=config.beta1, beta2=config.beta2, bindings={"lr": "optimizer.lr"},
+            )
+        settings[name] = recipes[key]
+    return settings
 
 
 def progress_state(progress, *, tokens_per_step):
@@ -246,7 +255,7 @@ def make_session(model_config, config: TrainConfig, *, device="cpu", rank=0, wor
             engine = TrainingEngine(store, calls, Executor(backend),
                 config=EngineConfig(check_finite=True, max_grad_norm=config.grad_clip or None),
                 communicator=communicator, **engine_options,
-                behavior=StepBehavior(runtime={"optimizer.lr": StepField("float", config.learning_rate)}))
+                behavior=StepBehavior(runtime={"optimizer.lr": StepField("float", float(config.learning_rate))}))
             yield SimpleNamespace(model=model, calls=calls, store=store, engine=engine, backend=backend,
                                   checkpoint_states=checkpoint_states, resume_info=resume_info, parameter_shards=shards,
                                   pipeline_layout=pipeline_layout, loss_fn=loss_fn, loss_replication=parallel.tp if not parallel.sequence_parallel else 1,

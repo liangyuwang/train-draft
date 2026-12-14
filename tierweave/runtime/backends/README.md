@@ -19,6 +19,10 @@ environment. The standard-library `ThreadBackend` lives in
 operations load it when needed. The backend does not initialize distributed
 state or select process ranks.
 
+`TorchBackend.validate_graph` checks that every `COMM` and `CPU_COMM` task
+declares `communication_order` before any action runs. Direct submissions
+enforce the same requirement.
+
 `Executor` owns graph dependency/resource admission. `TorchBackend` owns native
 submission and completion: CUDA dependencies use stream/event waits, while CPU
 consumers wait for actual completion. Tracked work and fused finalizers finish

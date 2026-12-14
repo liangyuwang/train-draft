@@ -73,6 +73,35 @@ def _snapshot(session):
     return values, versions
 
 
+class NanoGPTOptimizerConfigTests(unittest.TestCase):
+    def test_recipes_are_shared_only_within_one_model_and_policy(self):
+        from types import SimpleNamespace
+
+        dimensions = {"embedding.token.weight": 2, "head.projection.weight": 2,
+                      "blocks.0.mlp.up.weight": 2, "blocks.1.mlp.down.weight": 2,
+                      "blocks.0.mlp.up.bias": 1, "head.norm.weight": 1}
+        parameters = {name: SimpleNamespace(ndim=ndim) for name, ndim in dimensions.items()}
+        model = SimpleNamespace(named_parameters=parameters.items)
+        for optimizer in ("adamw", "muon"):
+            with self.subTest(optimizer=optimizer):
+                training = TrainConfig(optimizer=optimizer)
+                settings = optimizer_configs(model, training)
+                embedding = settings["embedding.token.weight"]
+                block = settings["blocks.0.mlp.up.weight"]
+                bias = settings["blocks.0.mlp.up.bias"]
+                self.assertIs(embedding, settings["head.projection.weight"])
+                self.assertIs(block, settings["blocks.1.mlp.down.weight"])
+                self.assertIs(bias, settings["head.norm.weight"])
+                self.assertEqual(embedding is block, optimizer == "adamw")
+                self.assertEqual((embedding.kind, block.kind, bias.kind), ("adamw", optimizer, "adamw"))
+                self.assertEqual((embedding.weight_decay, block.weight_decay, bias.weight_decay),
+                                 (training.weight_decay, training.weight_decay, 0.))
+                self.assertIsNot(embedding, optimizer_configs(model, training)["embedding.token.weight"])
+        zero = optimizer_configs(model, TrainConfig(weight_decay=0))
+        self.assertIs(type(zero["embedding.token.weight"].weight_decay), int)
+        self.assertIs(type(zero["head.norm.weight"].weight_decay), float)
+
+
 @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch is required")
 class NanoGPTTrainingTests(unittest.TestCase):
     @classmethod
@@ -81,6 +110,18 @@ class NanoGPTTrainingTests(unittest.TestCase):
         previous = torch.get_num_threads()
         cls.addClassCleanup(torch.set_num_threads, previous)
         torch.set_num_threads(1)
+
+    def test_integer_zero_rate_is_a_valid_session_default(self):
+        import torch
+
+        model = NanoGPTConfig(vocab_size=19, block_size=6, n_layer=1, n_head=2, n_embd=8)
+        training = TrainConfig(batch_size=1, microbatches=1, lr_schedule="constant", learning_rate=0, min_lr=0)
+        with make_session(model, training) as session:
+            before = {key: entry.backing.clone() for key, entry in session.store.entries.items()}
+            session.engine.train_step(_batches(model, training), causal_loss_sum)
+            for key, entry in session.store.entries.items():
+                self.assertEqual(entry.optimizer_step, 1)
+                torch.testing.assert_close(entry.backing, before[key], rtol=0, atol=0)
 
     def test_two_adamw_updates_match_complete_model_with_accumulation_dropout_and_ties(self):
         import torch

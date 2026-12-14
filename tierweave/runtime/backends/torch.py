@@ -22,6 +22,11 @@ from ..communication_policy import CommunicationCapability, claim_device, releas
 from .device import prepare_device_operations
 
 
+def _validate_communication_order(task: Task) -> None:
+    if task.lane in (Lane.COMM, Lane.CPU_COMM) and task.communication_order is None:
+        raise ValueError("Communication tasks require an explicit communication_order")
+
+
 def _run_action(
     task: Task, context: TaskContext, implementation: FusedImplementation | None,
 ) -> tuple[Any, BaseException | None]:
@@ -383,6 +388,7 @@ class TorchBackend:
                 or registry is not getattr(self, "_validated_implementation_registry", None)
                 or self.device != getattr(self, "_validated_implementation_device", None)):
             for task in graph.execution_tasks.values():
+                _validate_communication_order(task)
                 self._implementation(task)
             self._validated_implementation_signature = signature
             self._validated_implementation_registry = registry
@@ -522,8 +528,7 @@ class TorchBackend:
         return self._submit(task, dependencies, ready=True)
 
     def _submit(self, task: Task, dependencies: Mapping[str, Completion], *, ready: bool = False) -> Completion:
-        if task.lane in {Lane.COMM, Lane.CPU_COMM} and task.communication_order is None:
-            raise ValueError("Communication tasks require an explicit communication_order")
+        _validate_communication_order(task)
         if not ready and not self.can_submit(task, tuple(dependencies.values())):
             raise RuntimeError(f"Task {task.id!r} has unavailable CPU dependencies")
         implementation = self._implementation(task)

@@ -342,10 +342,12 @@ class Executor:
                     if value is None:
                         handle = submit(task, dep_handles)
                     else:
-                        # The descriptor reads only a reference, once, while
-                        # all original dependency values are still retained.
-                        selected = value.resolve(None if value.source is None else dep_handles[value.source].value())
-                        handle = _ValueCompletion(selected, dep_handles.values())
+                        # Resolve while dependencies are retained. A local reference
+                        # to the result would outlive the completion's discard.
+                        handle = _ValueCompletion(
+                            value.resolve(None if value.source is None else dep_handles[value.source].value()),
+                            dep_handles.values(),
+                        )
                         unfinished = tuple(dep for dep in dependencies[key] if dep in active)
                         if unfinished:
                             value_pending[key] = len(unfinished)

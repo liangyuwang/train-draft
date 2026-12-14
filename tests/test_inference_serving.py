@@ -98,6 +98,19 @@ class _Engine:
         self.closed = True
 
 
+class SamplingParamsTests(unittest.TestCase):
+    def test_fp32_sampling_range_is_checked_before_admission(self):
+        for name in ("temperature", "top_p"):
+            for value in (False, True, 1e-50, 2.0**-127, 2.0**128, 10**500, float("inf"), float("nan")):
+                with self.subTest(name=name, value=value), self.assertRaisesRegex(ValueError, name):
+                    SamplingParams(**{name: value})
+        self.assertEqual(SamplingParams(temperature=0, top_p=1).temperature, 0)
+        self.assertEqual(SamplingParams(temperature=2.0**-126).temperature, 2.0**-126)
+        self.assertEqual(SamplingParams(top_p=2.0**-126).top_p, 2.0**-126)
+        maximum = float.fromhex("0x1.fffffep+127")
+        self.assertEqual(SamplingParams(temperature=maximum).temperature, maximum)
+
+
 @unittest.skipUnless(importlib.util.find_spec("torch"), "Requires existing PyTorch")
 class InferenceServingTests(unittest.TestCase):
     def test_real_gpt_batched_cached_generation_matches_full_forward(self):
@@ -264,6 +277,26 @@ class InferenceServingTests(unittest.TestCase):
             first.result(5)
             peer.result(5)
 
+    def test_integer_temperature_beyond_int64_samples_like_float(self):
+        with InferenceServing(_Engine()) as service:
+            def generate(temperature):
+                params = SamplingParams(temperature=temperature, seed=42, max_new_tokens=4)
+                return service.generate([1], params, timeout=5).token_ids
+
+            self.assertEqual(generate(10**24), generate(1e24))
+
+    def test_sampling_extreme_finite_logits_preserves_both_probabilities(self):
+        import torch
+        from unittest.mock import patch
+
+        maximum = torch.finfo(torch.float32).max
+        request = SimpleNamespace(sampling=SamplingParams(temperature=maximum), generator=torch.Generator())
+        logits = torch.tensor([maximum, -maximum])
+        with patch.object(torch, "multinomial", wraps=torch.multinomial) as draw:
+            InferenceServing._sample(torch, request, logits)
+        expected = (logits.double() / maximum).softmax(-1).float()
+        torch.testing.assert_close(draw.call_args.args[0], expected)
+
     def test_batch_requests_only_finishing_rows_with_their_sampling_mode(self):
         gate = Event()
         engine = _Engine(gate=gate)
@@ -307,6 +340,39 @@ class InferenceServingTests(unittest.TestCase):
             self.assertEqual(service.generate([2], SamplingParams(max_new_tokens=1), timeout=5).token_ids, (3,))
             with self.assertRaisesRegex(ValueError, "finite model logits"):
                 service.generate([7], SamplingParams(max_new_tokens=1), timeout=5)
+
+    def test_nonfinite_rows_release_only_the_affected_requests(self):
+        class NonfiniteEngine(_Engine):
+            def generation_step(self, identifiers, tokens, *, phase, rows):
+                ids, logits = super().generation_step(identifiers, tokens, phase=phase, rows=rows)
+                if rows.greedy and rows.sample:
+                    ids[0] = -1
+                    logits[0, 0] = float("nan")
+                return ids, logits
+
+        gate = Event()
+        engine = NonfiniteEngine(gate=gate)
+        greedy = SamplingParams(max_new_tokens=1)
+        sample = SamplingParams(temperature=2.0**-126, top_p=2.0**-126, max_new_tokens=1)
+        with InferenceServing(engine) as service:
+            session = service.create_session("bad")
+            prime = service.submit([1], greedy)
+            self.assertTrue(engine.started.wait(5))
+            try:
+                bad_id = service.submit([2], greedy, session_id=session)
+                bad_logits = service.submit([3], sample)
+                healthy = service.submit([4], sample)
+            finally:
+                gate.set()
+            prime.result(5)
+            for handle in (bad_id, bad_logits):
+                with self.assertRaisesRegex(ValueError, "finite model logits"):
+                    handle.result(5)
+                handle.retired.result(5)
+            self.assertEqual(healthy.result(5).token_ids, (5,))
+            self.assertEqual(engine.cache.num_free_pages, engine.pages)
+            self.assertEqual(service.create_session(session), session)
+            self.assertEqual(service.generate([5], greedy, session_id=session, timeout=5).token_ids, (6,))
 
     def test_old_handle_cannot_cancel_reused_request_id(self):
         engine = _Engine()

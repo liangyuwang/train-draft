@@ -10,6 +10,7 @@ from concurrent.futures import CancelledError
 from dataclasses import dataclass
 from queue import Full
 from threading import Condition, RLock
+from time import monotonic
 from typing import Any, Sequence
 from uuid import uuid4
 from weakref import ref
@@ -22,7 +23,9 @@ class _SessionRoute:
     replica: int
     busy: str | None = None
     closing: bool = False
-    creating: bool = False
+    # Serialize endpoint calls for this session even while the lock is dropped.
+    # An accepted generation stays busy after the submit call returns.
+    dispatching: bool = False
 
 
 @dataclass
@@ -121,7 +124,7 @@ class InferenceRouter:
             candidates = self._candidates()
             if not candidates:
                 raise RuntimeError("No inference replica is available")
-            route = _SessionRoute(candidates[0], creating=True)
+            route = _SessionRoute(candidates[0], dispatching=True)
             self._sessions[identifier] = route
             self._session_counts[route.replica] += 1
             self._admitting += 1
@@ -151,34 +154,52 @@ class InferenceRouter:
             raise
         finally:
             with self._condition:
-                route.creating = False
+                route.dispatching = False
                 self._admitting -= 1
                 self._condition.notify_all()
 
     def release_session(self, session_id: str, *, timeout: float | None = None) -> None:
+        """Close admission and wait for the pending endpoint call before release.
+
+        A timeout leaves this route closed to new turns. Retry release or close
+        the router to confirm retirement before reusing the session identifier.
+        """
+        if type(session_id) is not str:
+            raise TypeError("session_id must be text")
+        deadline = None if timeout is None else monotonic() + timeout
         with self._condition:
             route = self._sessions[session_id]
             route.closing = True
-            self._condition.wait_for(lambda: not route.creating)
+            # Wait only for handoff. The release RPC itself cancels active jobs.
+            if not self._condition.wait_for(lambda: not route.dispatching, timeout):
+                raise TimeoutError("Session endpoint call is still in progress")
             if self._sessions.get(session_id) is not route:
                 raise KeyError(session_id)
+            route.dispatching = True
         # Waiting for native completion must not hold the router lock: retiring
         # request callbacks also remove their bounded routing state.
+        released = False
         try:
-            self.replicas[route.replica].release_session(session_id, timeout=timeout)
+            remaining = None if deadline is None else max(0., deadline - monotonic())
+            self.replicas[route.replica].release_session(session_id, timeout=remaining)
+            released = True
         except KeyError:
             # Cancellation or a failed generation may already have retired the
-            # underlying session. Its router identity still belongs here until
-            # the caller explicitly releases it; never recreate it elsewhere.
-            pass
-        with self._condition:
-            if self._sessions.get(session_id) is route:
-                del self._sessions[session_id]
-                self._session_counts[route.replica] -= 1
+            # underlying session.
+            released = True
+        finally:
+            with self._condition:
+                if released:
+                    del self._sessions[session_id]
+                    self._session_counts[route.replica] -= 1
+                route.dispatching = False
+                self._condition.notify_all()
 
     def submit(self, prompt_tokens: Sequence[int], sampling_params: SamplingParams | None = None,
                *, request_id: str | None = None, session_id: str | None = None) -> GenerationHandle:
         identifier = _identifier(request_id, "request_id")
+        if session_id is not None and type(session_id) is not str:
+            raise TypeError("session_id must be text")
         params = SamplingParams() if sampling_params is None else sampling_params
         if not isinstance(params, SamplingParams):
             raise TypeError("sampling_params must be SamplingParams")
@@ -190,7 +211,7 @@ class InferenceRouter:
             if len(self._requests) >= self.max_requests:
                 raise Full("Inference router request capacity is full")
             route = None if session_id is None else self._sessions[session_id]
-            if route is not None and (route.creating or route.closing or route.busy is not None):
+            if route is not None and (route.dispatching or route.closing or route.busy is not None):
                 raise RuntimeError("Session is being created, closing or already has a live generation job")
             candidates = self._candidates() if route is None else [route.replica]
             if not candidates:
@@ -201,6 +222,7 @@ class InferenceRouter:
             self._loads[request.replica] += 1
             if route is not None:
                 route.busy = identifier
+                route.dispatching = True
             self._admitting += 1
         try:
             for position, index in enumerate(candidates):
@@ -243,6 +265,8 @@ class InferenceRouter:
             raise
         finally:
             with self._condition:
+                if route is not None:
+                    route.dispatching = False
                 self._admitting -= 1
                 self._condition.notify_all()
 

@@ -296,6 +296,28 @@ class FusedRuntimeTests(unittest.TestCase):
                 Executor(backend).run(certified(tasks))
         self.assertEqual(seen, [])
 
+    def test_missing_communication_order_rejects_before_any_action_and_on_direct_submit(self):
+        for lane in (Lane.COMM, Lane.CPU_COMM):
+            with self.subTest(lane=lane), backend_fixture(device="cpu")[0] as backend:
+                seen = []
+                graph = TaskGraph()
+                graph.add(Task("first", Lane.CPU, lambda ctx: seen.append("first")))
+                task = Task("comm", lane, lambda ctx: seen.append("comm"), ("first",))
+                ordered = replace(task, communication_order=0)
+                graph.add(ordered)
+                backend.validate_graph(graph)
+                graph.tasks["comm"] = task
+                executor = Executor(backend)
+                with self.assertRaisesRegex(ValueError, "communication_order"):
+                    executor.run(graph)
+                self.assertEqual(seen, [])
+                with self.assertRaisesRegex(ValueError, "communication_order"):
+                    backend.submit(replace(task, dependencies=()), {})
+
+                graph.tasks["comm"] = ordered
+                executor.run(graph)
+                self.assertEqual(seen, ["first", "comm"])
+
     def test_absent_or_stale_certificate_rejects_before_action(self):
         seen = []
         task = Task("fused", Lane.COMPUTE, lambda ctx: seen.append(True),

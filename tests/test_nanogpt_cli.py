@@ -17,6 +17,27 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class NanoGPTConfigTests(unittest.TestCase):
+    def test_integer_rates_keep_resume_metadata_and_emit_float_controls(self):
+        from dataclasses import replace
+        from types import SimpleNamespace
+        from examples.model.nanogpt import NanoGPTConfig
+        from examples.training.config import TrainConfig, learning_rate, resume_contract
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "training.json"
+            path.write_text(json.dumps({"learning_rate": 1, "min_lr": 0, "warmup_steps": 1, "decay_steps": 3}))
+            training = TrainConfig.from_json(path)
+        contract = resume_contract(NanoGPTConfig(), training, SimpleNamespace(signature={}), 1, "cpu")
+        for name in ("learning_rate", "min_lr"):
+            self.assertIs(type(contract["training"][name]), int)
+        for schedule, expected in (("constant", (1.,) * 5), ("cosine", (1., 1., .5, 0., 0.))):
+            config = replace(training, lr_schedule=schedule)
+            for step, value in enumerate(expected):
+                with self.subTest(schedule=schedule, step=step):
+                    rate = learning_rate(config, step)
+                    self.assertIs(type(rate), float)
+                    self.assertAlmostEqual(rate, value)
+
     def test_matrix_batch_budget_round_trips_through_the_recipe(self):
         from types import SimpleNamespace
         from examples.model.nanogpt import NanoGPTConfig

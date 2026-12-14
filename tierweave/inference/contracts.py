@@ -8,6 +8,11 @@ from ..core.communication import GroupSpec
 from ..core.pipeline_layout import PipelineLayout
 
 
+# Use normal FP32 scalars on devices that may flush subnormals to zero.
+FP32_MIN_NORMAL = 2.0**-126
+FP32_MAX = float.fromhex("0x1.fffffep+127")
+
+
 @dataclass(frozen=True)
 class PipelineExecution:
     """One forward-only stage per rank on an explicitly declared PP path."""
@@ -138,9 +143,8 @@ class ScoreSelection(NamedTuple):
                 or len(self.token_ids) != len(self.positions)
                 or any(type(i) is not int or not 0 <= i < vocab_size for i in self.token_ids)):
             raise ValueError("token_ids requires one valid vocabulary ID for each score position")
-        # Normal FP32 scalars behave consistently on devices that flush subnormals.
         if (type(self.temperature) not in (int, float)
-                or not 2.0**-126 <= self.temperature <= float.fromhex("0x1.fffffep+127")):
+                or not FP32_MIN_NORMAL <= self.temperature <= FP32_MAX):
             raise ValueError("Score temperature must be within the positive normal FP32 range")
         if self.mode == "logits" and self.temperature != 1:
             raise ValueError("Raw logits require temperature=1")

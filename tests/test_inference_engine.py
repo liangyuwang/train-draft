@@ -283,6 +283,16 @@ class InferenceEngineTests(unittest.TestCase):
         self.assertEqual(set(ids.flatten().tolist()), {0, 2})
         self.torch.testing.assert_close(values, expected.gather(1, ids).float())
 
+    def test_integer_score_temperature_beyond_int64_scales_as_float(self):
+        from tierweave.inference import ScoreSelection
+        from tierweave.inference.backends.generation import selected_output
+
+        logits = self.torch.tensor([[[1e24, 2e24]]])
+        selection = ScoreSelection(((0, 0),), token_ids=(1,), temperature=10**24)
+        selection.validate(1, 1, 2, 1)
+        values, _ = selected_output(logits, selection, tuple(logits.shape))
+        self.torch.testing.assert_close(values, (logits[:, 0] / 1e24).log_softmax(-1)[:, 1])
+
     def test_device_greedy_uses_cpu_sampler_precision_ties_and_finite_checks(self):
         from tierweave.inference.backends.generation import generation_output
         from tierweave.inference import GenerationRows

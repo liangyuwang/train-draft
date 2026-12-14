@@ -36,10 +36,11 @@ not install libraries or download datasets.
 `NanoGPTConfig.from_json()` in the shared [model.py](../model/nanogpt/model.py).
 `--config` selects training settings, either directly or in the `training` section of a shared role configuration. Both configuration paths default to their respective `smoke.json`. Individual CLI flags override file values.
 
-AdamW is the default optimizer, with warmup followed by cosine LR decay. The
-first warmup update has a positive LR. Weight decay applies to matrix parameters;
-normalization scales and biases have no decay. CLI flags override the selected
-JSON settings; `python -m examples.training.train --help` lists all options.
+AdamW is the default optimizer, with warmup followed by cosine LR decay. When
+warmup is enabled, the first update uses `learning_rate / warmup_steps`.
+Weight decay applies to matrix parameters. Normalization scales and biases have
+no decay. CLI flags override the selected JSON settings. Run
+`python -m examples.training.train --help` to list all options.
 
 Selecting `--optimizer muon` uses Muon for internal attention/MLP matrices, while
 embeddings, the output head, normalization scales and biases continue to use
@@ -71,9 +72,12 @@ It also applies with `--compile-optimizer`. See the [batching rules](../../docs/
 
 Both Muon and its accompanying AdamW parameters use the selected LR schedule;
 warmup and cosine decay are the default. `--lr-schedule constant` is also available.
-The schedule supplies the `optimizer.lr` step control through
-`RuntimeOptimizerConfig`; task layouts, state allocations and training graphs
-remain reusable. Resume continues the schedule at the restored training step.
+The schedule supplies the `optimizer.lr` step control as a float, including
+when the JSON file uses an integer such as `"min_lr": 0`. The original values
+remain in the resume metadata. Parameters with the same optimizer and decay
+policy share an immutable `RuntimeOptimizerConfig` within a session. Each
+step resolves the current rate while retaining task layouts, state allocations
+and training graphs. Resume continues the schedule at the restored training step.
 See the [runtime optimizer contract](../../docs/optimizers.md#runtime-hyperparameters)
 for other adjustable hyperparameters and parameter-group bindings.
 

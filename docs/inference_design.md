@@ -536,10 +536,24 @@ completion; it does not evict another request.
 Handles expose `result(timeout)`, `stream(timeout)`, `cancel()`, `retired` and
 `result_async()`. `generate` waits synchronously; `generate_async` integrates with
 asyncio. Streams have one consumer and bounded per-request queues; slow readers
-do not block other requests. Greedy is the default; temperature, top-k, top-p,
-stop-token IDs and per-request seeds are supported. Results carry token IDs and
-the complete model version. Tokenization belongs to the caller. Stop tokens are
-included; log probabilities are not yet produced.
+do not block other requests. Results carry token IDs and the complete model
+version. Tokenization belongs to the caller. Stop tokens are included.
+Log probabilities are not yet produced.
+
+`SamplingParams` defaults to greedy generation (`temperature=0`). Stochastic
+sampling accepts temperatures in the positive normal FP32 range and supports
+top-k, top-p and per-request seeds. The top-p threshold defaults to 1 and
+must satisfy `2**-126 <= top_p <= 1`. Construction rejects out-of-range
+values before a request can enter the queue, including values that could
+round or flush to zero.
+The CPU sampler normally subtracts the maximum score before scaling. When the
+score range exceeds FP32 and the temperature is greater than one, it scales
+first so that centering cannot discard a token with positive probability.
+
+If a completed model call returns nonfinite logits for a live row that needs
+a token, that request fails with `ValueError` and the worker releases its
+sequence, including any retained history. Other rows can continue. Engine
+and cleanup failures still stop the worker.
 
 Cancellation and close wait for submitted model calls before freeing pages.
 Cancellation surfaces as a cancelled future/stream. Model failure drains runtime,
@@ -641,13 +655,23 @@ accepted work is not silently retried. A synchronous capacity rejection may
 try another replica only for a new request without a session. Remote admission
 errors arrive through the returned handle and do not trigger replay.
 
+Session IDs are plain strings. Router release closes the session to new turns
+and waits for any in-progress creation, submission or release of that session.
+The router passes the remaining timeout to the endpoint. A timeout during
+handoff can occur before the endpoint receives the release. Retry
+`release_session` or close the router to complete cleanup. The router reserves
+the name until it confirms release, including when a failed turn has already
+lost its history.
+
 `serve_connection` and `ServingClient` adapt caller-established standard-library
 `multiprocessing.Connection` endpoints, including Pipe or Listener/Client. They
 send bounded JSON byte messages (8 MiB per frame), forward streams/cancellation
 and acknowledge actual retirement. There is no pickle transport, process
 launcher, HTTP server or Torch RPC manager. Request-forwarding threads and
-session-release waits are bounded by serving capacities. A lost connection fails
-outstanding retirement acknowledgements; it does not certify remote reclamation.
+session-release waits are bounded by serving capacities. While a release reply
+is outstanding, the client shares it across retries and rejects creation of a
+new session with that name. A lost connection fails outstanding retirement
+acknowledgements and leaves remote reclamation unconfirmed.
 Close waits for service cleanup and follows its existing engine-ownership option.
 
 Call blocking serving/client/router methods from application threads. Future

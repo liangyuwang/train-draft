@@ -2,7 +2,7 @@ import threading
 import unittest
 from concurrent.futures import Future
 
-from tierweave.core import Lane, Task, TaskGraph
+from tierweave.core import Lane, Task, TaskGraph, TaskValue
 from tierweave.runtime import Executor, ThreadBackend
 from tierweave.runtime.executor import _FutureCompletion
 from tierweave.benchmarking import simulate
@@ -240,6 +240,31 @@ class GraphTests(unittest.TestCase):
             Executor(backend).run(graph)
         gc.collect()
         self.assertIsNone(references[0]())
+
+    def test_task_value_releases_projection_after_last_consumer_during_execution(self):
+        import gc
+        import weakref
+
+        class Payload:
+            pass
+
+        def consume(context):
+            value = context.get("projection")
+            self.assertIsInstance(value, Payload)
+            return weakref.ref(value)
+
+        def check(context):
+            gc.collect()
+            self.assertIsNone(context.get("consumer")())
+
+        graph = TaskGraph()
+        graph.add(Task("source", Lane.CPU, lambda ctx: (Payload(),)))
+        graph.add(Task("projection", Lane.CPU, TaskValue("source", item=0), ("source",)))
+        graph.add(Task("consumer", Lane.CPU, consume, ("projection",)))
+        graph.add(Task("check", Lane.CPU, check, ("consumer",)))
+        # A single worker ensures the consumer has released its context before check runs.
+        with ThreadBackend(workers=1) as backend:
+            Executor(backend).run(graph)
 
     def test_graph_membership_is_snapshotted_before_actions(self):
         graph = TaskGraph()

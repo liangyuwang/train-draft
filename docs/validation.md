@@ -1,5 +1,37 @@
 # Validation boundaries
 
+## Step controls, task lifetimes and serving
+
+On 2026-12-14 full discovery on the working tree based on `09e5bee` ran
+2,582 tests with 51 skips and no failures. The run used Python 3.11.10 and
+PyTorch 2.5.1 on CPU with one OpenMP and MKL thread. Skips covered CUDA,
+NCCL, optional kernels, native compiler artifacts and a development-header
+check for Inductor. All 230 focused tests passed. With site packages
+disabled, 137 dependency-free tests passed.
+
+- The [training tests](../tests/test_nanogpt_training.py) cover a zero-rate
+  update and compare two AdamW and Muon steps against reference updates.
+  A separate metadata check used 601 synthetic parameter entries, decay
+  of 0 or 0.1 and five scheduled steps ending at zero. Per-step resolved
+  configurations fell from 601 to two for AdamW and three for mixed Muon
+  and AdamW. Serialized settings for every entry matched the per-parameter
+  reference at setup and on every step. This counts configurations only.
+- The [executor tests](../tests/test_executor.py) check lifetime after the
+  last consumer. Ten additional CPU Torch runs released the projected
+  tensor before a downstream check. Both communication lanes rejected a
+  missing order before the first action.
+- A CPU comparison with the previous sampler matched token IDs and generator
+  state for 576 seeded draws across FP16, BF16 and FP32 inputs, including
+  ties, top-k and top-p. All 81 nonfinite rows left generator state unchanged.
+  The [serving tests](../tests/test_inference_serving.py) also compare extreme
+  finite logits against FP64 probabilities and check mixed-batch retirement.
+- The [router](../tests/test_inference_routing.py) and
+  [connection tests](../tests/test_inference_serving_connection.py) gate
+  submission and release separately. An additional 20 cycles each with a
+  local endpoint and a multiprocessing pipe verified timeout, retry, name
+  reuse and page cleanup using a test engine. These checks did not measure
+  throughput or peak allocator memory.
+
 ## Completed training step comparisons
 
 On 2026-12-14 the [training-step case](../tierweave/training/engine/README.md#compare-completed-training-steps)

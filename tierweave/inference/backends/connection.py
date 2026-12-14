@@ -57,6 +57,8 @@ class ServingClient:
     ``retired``; only the server's actual cleanup acknowledgement does that.
     Connection loss fails both outstanding results and retirement acknowledgements.
     A local RPC timeout stops waiting without claiming remote cancellation.
+    Release retries share the pending reply. Its session name stays reserved
+    until the reply arrives or the connection fails.
     """
 
     def __init__(self, connection: Any) -> None:
@@ -77,7 +79,7 @@ class ServingClient:
         self._lock, self._send_lock = Lock(), RLock()
         self._handles: dict[str, GenerationHandle] = {}
         self._cancelled: set[str] = set()
-        self._controls: dict[int, Future] = {}
+        self._controls: dict[int, tuple[str | None, Future]] = {}
         self._ordinal = 0
         self._closing = False
         self._failure: BaseException | None = None
@@ -143,21 +145,31 @@ class ServingClient:
                 return False
         return True
 
-    def _rpc(self, operation, *, timeout=None, **arguments):
+    def _rpc(self, operation, *, session_id, timeout=None):
         if current_thread() is self._reader:
             raise RuntimeError("Call blocking serving methods outside the connection reader thread")
+        if type(session_id) is not str and not (operation == "create_session" and session_id is None):
+            raise TypeError("session_id must be text")
         with self._send_lock:
             with self._lock:
                 self._ensure_open()
-                if len(self._controls) >= self.max_sessions + 1:
+                # A timed-out release may still run on a server worker. Sending
+                # it twice could let the later worker release a reused name.
+                future = next((pending for releasing, pending in self._controls.values()
+                               if releasing is not None and releasing == session_id), None)
+                if future is not None and operation == "create_session":
+                    raise ValueError("session_id is already in use")
+                if future is None and len(self._controls) >= self.max_sessions + 1:
                     raise Full("Serving connection session-operation capacity is full")
+            if future is None:
                 self._ordinal += 1
                 key = self._ordinal
-            payload = _encode({"op": operation, "call_id": key, **arguments})
-            future = Future()
-            with self._lock:
-                self._controls[key] = future
-            self._send(payload)
+                payload = _encode({"op": operation, "call_id": key, "session_id": session_id})
+                future = Future()
+                with self._lock:
+                    self._ensure_open()
+                    self._controls[key] = (session_id if operation == "release_session" else None, future)
+                self._send(payload)
         return future.result(timeout)
 
     def create_session(self, session_id=None):
@@ -182,7 +194,7 @@ class ServingClient:
                 return
             self._failure = error
             handles = tuple(self._handles.values())
-            controls = tuple(self._controls.values())
+            controls = tuple(future for _, future in self._controls.values())
             self._handles, self._controls = {}, {}
             self._cancelled = set()
         for handle in handles:
@@ -211,7 +223,7 @@ class ServingClient:
                     return
                 if operation == "reply":
                     with self._lock:
-                        future = self._controls.pop(message["call_id"])
+                        _, future = self._controls.pop(message["call_id"])
                     if message.get("error") is None:
                         future.set_result(message.get("value"))
                     else:

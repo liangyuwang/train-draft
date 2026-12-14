@@ -1,6 +1,6 @@
 """DP routing, session affinity and actual-retirement ownership contracts."""
 import asyncio
-from concurrent.futures import CancelledError
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 import gc
 import importlib.util
 from queue import Full
@@ -208,6 +208,87 @@ class InferenceRouterTests(unittest.TestCase):
         second.release_error = None
         router.release_session("retained", timeout=1)
         self.assertFalse(router._sessions)
+        router.close()
+
+    def test_invalid_session_name_does_not_close_an_existing_route(self):
+        class CustomName(str):
+            pass
+
+        endpoint = _Replica()
+        endpoint.immediate = True
+        with InferenceRouter((endpoint,)) as router:
+            router.create_session("user")
+            with self.assertRaises(TypeError):
+                router.release_session(CustomName("user"))
+            with self.assertRaises(TypeError):
+                router.submit([1], session_id=CustomName("user"))
+            self.assertFalse(endpoint.released)
+            self.assertFalse(endpoint.calls)
+            self.assertEqual(router.generate([1], session_id="user", timeout=2).token_ids, (5,))
+
+    def test_release_reserves_session_until_blocking_submit_hands_off(self):
+        endpoint = _Replica()
+        router = InferenceRouter((endpoint,))
+        router.create_session("user")
+        submit = endpoint.submit
+        entered, proceed = Event(), Event()
+
+        def blocking_submit(*args, **kwargs):
+            entered.set()
+            assert proceed.wait(2), "Test did not release submission"
+            return submit(*args, **kwargs)
+
+        endpoint.submit = blocking_submit
+        with ThreadPoolExecutor(2) as workers:
+            sender = workers.submit(router.submit, [1], request_id="old", session_id="user")
+            self.assertTrue(entered.wait(2))
+            try:
+                with self.assertRaises(TimeoutError):
+                    router.release_session("user", timeout=0)
+                self.assertFalse(endpoint.released)
+                with self.assertRaisesRegex(ValueError, "already in use"):
+                    router.create_session("user")
+                closer = workers.submit(router.release_session, "user")
+            finally:
+                proceed.set()
+            handle = sender.result(2)
+            closer.result(2)
+        # The endpoint can release a session before its retirement callback runs.
+        self.assertFalse(handle.retired.done())
+        router.create_session("user")
+        router.submit([2], request_id="new", session_id="user")
+        endpoint.finish("old")
+        with self.assertRaisesRegex(RuntimeError, "live generation"):
+            router.submit([3], session_id="user")
+        endpoint.finish("new")
+        router.close()
+
+    def test_overlapping_release_cannot_send_a_second_rpc_to_a_reused_session(self):
+        endpoint = _Replica()
+        router = InferenceRouter((endpoint,))
+        router.create_session("user")
+        release = endpoint.release_session
+        entered, proceed = Event(), Event()
+
+        def blocking_release(*args, **kwargs):
+            if not entered.is_set():
+                entered.set()
+                assert proceed.wait(2), "Test did not release endpoint"
+            return release(*args, **kwargs)
+
+        endpoint.release_session = blocking_release
+        with ThreadPoolExecutor(1) as workers:
+            closer = workers.submit(router.release_session, "user")
+            self.assertTrue(entered.wait(2))
+            try:
+                with self.assertRaises(TimeoutError):
+                    router.release_session("user", timeout=0)
+                self.assertFalse(endpoint.released)
+            finally:
+                proceed.set()
+            closer.result(2)
+        self.assertEqual(endpoint.released, [("user", None)])
+        router.create_session("user")
         router.close()
 
     def test_blocking_session_creation_does_not_block_retirement_callbacks(self):
