@@ -70,6 +70,7 @@ def _poll_interval(seconds: float) -> float:
 
 _ReadyEntry = tuple[int, float, str]
 _Request = tuple[bool, tuple[tuple[str, int], ...]]
+_Blocker = tuple[bool, str, int]
 
 
 def _blocking_resource(resources: Mapping[str, int], available: Mapping[str, int]) -> str | None:
@@ -91,68 +92,108 @@ class _ResourceWaiters:
         self.shared = plan.shared_resource_requests
         self.profile = profile
         self.individual: dict[str, list[tuple[bool, _ReadyEntry]]] = {}
-        self.queues: dict[_Request, list[_ReadyEntry]] = {}
-        self.thresholds: dict[str, list[tuple[int, _Request]]] = {}
+        self.groups: dict[_Request, list[_ReadyEntry]] = {}
+        self.queues: dict[_Blocker, list[_ReadyEntry]] = {}
+        self.thresholds: dict[str, list[tuple[int, bool]]] = {}
         # Each nonempty queue either waits for a capacity threshold or has
         # one representative in ready. A representative owns no capacity.
-        self.heads: dict[_Request, str] = {}
-        self.sources: dict[str, _Request] = {}
+        self.heads: dict[_Blocker, str] = {}
+        self.sources: dict[str, _Blocker] = {}
 
     def block(self, name: str, resources: Mapping[str, int], domain: bool, entry: _ReadyEntry) -> None:
-        # A single waiter needs no grouping. Keep profiled multi-resource
-        # tasks individual too, since even a partial release can change the
-        # first observed blocker. Integer subclasses need not be hashable.
+        # Moving to a different blocker may leave eligible tasks behind.
+        key = entry[2]
+        if self.sources:
+            self._advance_queue(key)
+        # Even a partial release can change a profiled task's first observed
+        # blocker. Integer subclasses need not be hashable.
         amount = resources[name]
-        if ((not self.queues and name not in self.individual)
-                or (self.profile and len(resources) > 1) or type(amount) is not int):
+        if (self.profile and len(resources) > 1) or type(amount) is not int:
             self.individual.setdefault(name, []).append((domain, entry))
-        else:
-            # Equal claims can change bottlenecks together. Distinct claims
-            # only share the current blocker and must advance independently.
-            request = (domain, self.shared.get(entry[2]) or ((name, amount),))
-            queue = self.queues.setdefault(request, [])
-            head = self.heads.pop(request, None)
-            if head is not None:
-                # A competing submission consumed capacity. A head still in
-                # ready now competes independently of the queue.
-                del self.sources[head]
-            if not queue or head is not None:
-                heapq.heappush(self.thresholds.setdefault(name, []), (amount, request))
-            heapq.heappush(queue, entry)
-        # A candidate that moved to a different queue may have left tasks
-        # behind that only needed the resource that just became available.
-        if entry[2] in self.sources:
-            self.advance(entry[2])
+            return
+        claims = self.shared.get(key)
+        if claims:
+            # Only the minimum also waits for capacity or competes in ready.
+            request = (domain, claims)
+            group = self.groups.get(request)
+            if group is None:
+                self.groups[request] = [entry]
+            elif entry < group[0]:
+                # Use the same less-than comparison as heapq. A smaller root
+                # preserves heap order. The displaced task stays in its queue.
+                group[0] = entry
+            elif entry[2] != group[0][2]:
+                heapq.heappush(group, entry)
+                return
+        self._park(domain, name, amount, entry)
+
+    def _park(self, domain: bool, name: str, amount: int, entry: _ReadyEntry) -> None:
+        # A single candidate needs no threshold heap.
+        if not self.queues and name not in self.individual:
+            self.individual[name] = [(domain, entry)]
+            return
+        blocker = (domain, name, amount)
+        queue = self.queues.setdefault(blocker, [])
+        head = self.heads.pop(blocker, None)
+        if head is not None:
+            # A competing submission consumed capacity. A head still in
+            # ready now competes independently of the queue.
+            del self.sources[head]
+        if not queue or head is not None:
+            heapq.heappush(self.thresholds.setdefault(name, []), (amount, domain))
+        heapq.heappush(queue, entry)
 
     def release(self, name: str) -> None:
         thresholds = self.thresholds.get(name)
         while thresholds and thresholds[0][0] <= self.available[name]:
-            _, request = heapq.heappop(thresholds)
-            self._promote(request)
+            amount, domain = heapq.heappop(thresholds)
+            self._promote((domain, name, amount))
         for domain, entry in self.individual.pop(name, ()):
             heapq.heappush(self.ready[domain], entry)
 
-    def advance(self, key: str) -> None:
-        """Recheck only the claims shared by the remaining waiters."""
-        request = self.sources.pop(key, None)
-        if request is None:
+    def advance(self, key: str, domain: bool) -> None:
+        """After submission or refusal, advance the blocker queue and any identical claims."""
+        if self.sources:
+            self._advance_queue(key)
+        if not self.groups:
             return
-        del self.heads[request]
-        for name, amount in request[1]:
+        claims = self.shared.get(key)
+        if not claims:
+            return
+        request = (domain, claims)
+        group = self.groups.get(request)
+        if not group or group[0][2] != key:
+            return
+        heapq.heappop(group)
+        if not group:
+            del self.groups[request]
+            return
+        for name, amount in claims:
             if amount > self.available[name]:
-                heapq.heappush(self.thresholds.setdefault(name, []), (amount, request))
+                self._park(domain, name, amount, group[0])
                 return
-        self._promote(request)
+        heapq.heappush(self.ready[domain], group[0])
 
-    def _promote(self, request: _Request) -> None:
-        queue = self.queues[request]
-        entry = heapq.heappop(queue)
-        heapq.heappush(self.ready[request[0]], entry)
-        if queue:
-            self.heads[request] = entry[2]
-            self.sources[entry[2]] = request
+    def _advance_queue(self, key: str) -> None:
+        blocker = self.sources.pop(key, None)
+        if blocker is None:
+            return
+        del self.heads[blocker]
+        domain, name, amount = blocker
+        if amount > self.available[name]:
+            heapq.heappush(self.thresholds.setdefault(name, []), (amount, domain))
         else:
-            del self.queues[request]
+            self._promote(blocker)
+
+    def _promote(self, blocker: _Blocker) -> None:
+        queue = self.queues[blocker]
+        entry = heapq.heappop(queue)
+        heapq.heappush(self.ready[blocker[0]], entry)
+        if queue:
+            self.heads[blocker] = entry[2]
+            self.sources[entry[2]] = blocker
+        else:
+            del self.queues[blocker]
 
 
 class Executor:
@@ -417,7 +458,7 @@ class Executor:
                         else:
                             backend_waiters.add(key)
                         if resource_waiters is not None:
-                            resource_waiters.advance(key)
+                            resource_waiters.advance(key, queue)
                         continue
                     submitted = time.monotonic() - started if self.trace or profiler is not None else 0.0
                     if profiler is not None:
@@ -457,7 +498,7 @@ class Executor:
                     for name, amount in task.resources.items():
                         available[name] -= amount
                     if resource_waiters is not None:
-                        resource_waiters.advance(key)
+                        resource_waiters.advance(key, queue)
                     for dep in dependencies[key]:
                         consumers[dep] -= 1
                         discard(dep)

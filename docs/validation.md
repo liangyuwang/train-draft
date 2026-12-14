@@ -1,5 +1,89 @@
 # Validation boundaries
 
+## Mixed resource contention
+
+On 2026-12-14, the [executor](../tierweave/runtime/README.md#resource-admission)
+comparison used `046da7d` and the working tree on an Apple M4, macOS 26.5.1,
+Python 3.11.10 and PyTorch 2.5.1. Full discovery ran 2,684 tests with
+2,633 passes and 51 skips. All six added tests passed. Skipped cases and
+reasons matched the baseline, including GPU, NCCL, optional kernel and
+compilation prerequisites. The focused run passed 185 tests and skipped
+one CUDA test. With site packages disabled, 173 passed and 13 were skipped.
+
+The [ready queue tests](../tests/test_executor_ready_queue.py) check
+interleaved priorities, changing bottlenecks, higher-priority successors,
+backend refusal and independent CPU collective progress. A task ID with
+numeric string ordering exposed a stalled group when the representative
+selection used a different comparison from the ready heap. Using the same
+less-than comparison restored the baseline submission order. A separate
+comparison used numeric string IDs that raised on greater-than comparison.
+All 4,000 graphs (seeds 20,000–23,999) matched the baseline, including 870
+expected failures. With the previous executor the two- and four-repeat cases
+exceeded the heap work bound.
+Separate mutations that prevented priority replacement, omitted queue
+advancement or combined admission domains also failed the relevant tests.
+
+Across 20,000 deterministic CPU graphs (seeds 0–19,999, 814,619 tasks),
+backend admission, submission, completion, output retirement, returned values,
+wait reasons and failure behavior matched. The comparison included 4,000
+shared-slot graphs and 5,061 profiled graphs. There were 15,650 successful
+runs and 870 expected errors each for backend admission, submission,
+completion polling, stalled progress and missing capacity. Another check
+failed completion polling at every position in 64-task graphs with one slot
+and 1, 4, 16 or 32 distinct claims. In all 256 cases the original failure
+surfaced, the failed handle retained its value, no later task submitted
+and the backend rejected reuse. In 250 successful executions of one warm
+128-task graph with varying completion delays (seed 773), submission order
+and outputs matched, every queue drained and all capacities were restored.
+
+### Shared slot measurements
+
+Both versions ran the same warm plans with tracing off and 64 ordinary
+in-flight slots. Three warmups preceded 12 paired samples alternating version
+order. Times cover completed `Executor.run` calls. The CPU double from the
+ready queue tests ran empty actions with zero poll delay. Each task took one
+poll except for the [alternating streams](#contended-graphs). With N tasks
+and R repeats, task i (zero-based) claimed one slot and `1 + i // R` units
+of a second resource with capacity N. Slot capacity was one unless specified.
+Submission order matched on every run. Heap counts came from separate runs.
+
+| Tasks and claims | All heap pops before → after | Before, median ms [min–max] | After, median ms [min–max] |
+| --- | ---: | ---: | ---: |
+| 64, R = 2 | 3,134 → 315 | 1.291 [1.270–1.314] | 0.304 [0.282–0.328] |
+| 128, R = 2 | 12,414 → 635 | 4.985 [4.888–5.322] | 0.635 [0.588–0.739] |
+| 256, R = 2 | 49,406 → 1,275 | 20.391 [20.047–20.877] | 1.235 [1.206–1.265] |
+| 512, R = 2 | 197,118 → 2,555 | 84.406 [83.321–86.295] | 2.465 [2.361–2.563] |
+| 256, R = 4 | 25,025 → 1,271 | 10.123 [9.971–10.509] | 1.190 [1.153–1.222] |
+| 512, all distinct | 2,046 → 2,046 | 2.249 [2.138–2.347] | 2.230 [2.086–2.289] |
+| 512, all identical | 2,046 → 1,534 | 2.162 [2.066–2.200] | 2.195 [2.083–2.325] |
+| 512, slot only | 2,046 → 2,046 | 2.151 [2.118–2.215] | 2.166 [2.064–2.205] |
+| 384, alternating streams | 2,296 → 1,910 | 1.955 [1.866–2.039] | 1.912 [1.814–1.999] |
+| 512, R = 2, capacities 512 and 262,144 | 512 → 512 | 1.461 [1.359–1.540] | 1.475 [1.374–1.530] |
+| 512, no claims | 512 → 512 | 1.334 [1.259–1.388] | 1.325 [1.254–1.371] |
+
+Separate `tracemalloc` runs during execution measured peak traced Python
+allocations of 227,416 → 195,056 bytes for 512 tasks at R = 2 and
+149,704 → 149,672 bytes for alternating streams. These exclude setup and
+native allocations. The slot-only median rose slightly.
+
+Repeated shifts between bottlenecks can still require checking each distinct
+group. In a separate alternating-stream check each task claiming both A and B
+also needed `1 + i // 2` units of a third resource with capacity equal to the
+number of dual claimants. For 192 and 384 total tasks, heap pops changed
+from 15,931 to 9,045 and from 62,587 to 34,485 respectively. Submission
+order matched. Doubling the workload still nearly quadrupled the counts.
+
+With `TorchBackend("cpu")`, 512 independent FP32 row additions used R = 2,
+secondary capacity 65,792, two workers and default polling. Intra-op,
+inter-op, OpenMP and MKL each used one thread. Inputs were two fixed
+512 × 1,024 standard normal tensors (seed 1701). Outside timing, each run
+reset outputs to NaN and matched the full addition exactly. Separate traced
+runs verified submission order. At one slot, median completed time fell
+from 97.378 ms [96.300–106.036] to 12.733 ms [12.601–12.893]. At 512
+slots it was 11.095 ms [10.454–29.706] and 11.130 ms [10.476–11.559].
+These probes do not establish training or inference throughput, GPU
+performance or device memory usage.
+
 ## Shared KV references, model bindings and session release
 
 On 2026-12-14, CPU validation used Python 3.11.10 and PyTorch 2.5.1 with
