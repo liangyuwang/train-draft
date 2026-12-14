@@ -188,6 +188,9 @@ class ServingConnectionTests(_ConnectionTestCase):
         self.assertFalse(handle.retired.done())
         waiting = client.submit([2], SamplingParams(max_new_tokens=2), session_id=other)
         self.assertTrue(waiting.cancel())
+        # cancel() only sends the command. A later reply on this ordered
+        # connection confirms the server processed it before the engine resumes.
+        self.assertEqual(client.create_session("after-cancel"), "after-cancel")
         gate.set()
         releaser.join(5)
         self.assertFalse(releaser.is_alive())
