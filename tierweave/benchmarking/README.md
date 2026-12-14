@@ -23,6 +23,7 @@ python scripts/benchmark.py rms-norm --mode decode --shape 2 1 64
 python scripts/benchmark.py attention-training --shape 2 8 64 --heads 4
 python scripts/benchmark.py prefix-reuse --branches 8 --prompt-length 32 --steps 3 --page-size 16
 python scripts/benchmark.py gradient-accumulation --elements 4096 --contributions 8
+python scripts/benchmark.py training-step --option offload.weight --microbatches 4 --batch-size 8 --width 16
 ```
 
 Each command writes one JSON report to stdout. Use `--device`, `--seed`,
@@ -37,6 +38,18 @@ The [prefix workload](../inference/README.md#compare-explicit-prefix-reuse)
 uses a small FP32 GPT with SDPA and fixed decode inputs.
 The [gradient workload](../training/state/README.md#compare-gradient-storage)
 checks each storage recipe independently and reports drift from FP32.
+The [completed training step](../training/engine/README.md#compare-completed-training-steps)
+uses one FP32 linear layer on a single rank with recomputation and CPU AdamW.
+Choose `--option offload.weight` (the default), `offload.grad`, or
+`precision.grad_storage_dtype` to vary one registered setting against `baseline`.
+Each trial starts from the same state, performs an untimed first update with
+the same nonzero, exactly representable gradients, and times the second update
+with a warm plan cache through training-state and weight publication.
+Setup, reset and numerical checks stay outside that timing.
+`--rtol` and `--atol` control only the comparison against the baseline.
+Independent checks of each precision recipe still apply.
+The report records the configuration change, logical tensor bytes and named
+memory scopes. CPU offload comparisons do not establish CUDA transfer performance.
 
 A mismatch or unavailable reference gives a nonzero exit code and preserves
 the report. Inapplicable or unavailable optional implementations carry a

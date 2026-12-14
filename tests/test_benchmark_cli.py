@@ -100,10 +100,52 @@ class BenchmarkCommandTests(unittest.TestCase):
         self.assertEqual(report["conditions"]["configuration"]["changes"][0]["name"], report["variable"])
         self.assertEqual(report["results"][-1]["status"], "mismatch")
 
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "Requires existing PyTorch")
+    def test_training_step_reports_completed_work_for_offload_options(self):
+        import torch
+
+        rng = torch.get_rng_state()
+        for option_args, option in (((), "offload.weight"), (("--option", "offload.grad"), "offload.grad")):
+            with self.subTest(option=option):
+                status, report = self.invoke("training-step", *option_args, "--microbatches", "2",
+                                             "--batch-size", "2", "--width", "4", "--seed", "123")
+                self.assertEqual(status, 0)
+                self.assertEqual(report["reference"], "baseline")
+                self.assertEqual(report["variable"], option)
+                self.assertEqual(report["conditions"]["seed"], 123)
+                self.assertEqual([change["name"] for change in report["conditions"]["configuration"]["changes"]],
+                                 [option])
+                results = {result["candidate"]: result for result in report["results"]}
+                self.assertEqual(results["baseline"]["status"], "reference")
+                self.assertEqual(results[option]["status"], "passed")
+                for result in results.values():
+                    self.assertEqual(len(result["seconds"]), 1)
+                    self.assertTrue(result["metadata"]["tensor_bytes"])
+                    self.assertIsInstance(result["peak_bytes"], dict)
+                self.assertTrue(results[option]["checks"])
+                torch.testing.assert_close(torch.get_rng_state(), rng)
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "Requires existing PyTorch")
+    def test_training_step_precision_mismatch_keeps_completed_timings(self):
+        option = "precision.grad_storage_dtype"
+        with self.assertWarnsRegex(RuntimeWarning, "BF16 gradient storage"):
+            status, report = self.invoke("training-step", "--option", option, "--microbatches", "2",
+                                         "--batch-size", "2", "--width", "4", "--rtol", "0", "--atol", "0")
+        self.assertEqual(status, 1)
+        self.assertEqual(report["variable"], option)
+        self.assertEqual(report["conditions"]["configuration"]["changes"][0]["name"], option)
+        candidate = report["results"][-1]
+        self.assertEqual(candidate["candidate"], option)
+        self.assertEqual(candidate["status"], "mismatch")
+        self.assertEqual(len(candidate["seconds"]), 1)
+        self.assertTrue(candidate["checks"])
+
     def test_invalid_configuration_fails_before_execution(self):
         for args in (("prefix-reuse", "--branches", "1"), ("prefix-reuse", "--steps", "-1"),
                      ("rms-norm", "--atol", "nan"), ("attention-training", "--repeats", "0"),
-                     ("attention-training", "--min-speedup", "inf"), ("rms-norm", "--min-speedup", "0")):
+                     ("attention-training", "--min-speedup", "inf"), ("rms-norm", "--min-speedup", "0"),
+                     ("training-step", "--width", "0"), ("training-step", "--microbatches", "0"),
+                     ("training-step", "--batch-size", "-1"), ("training-step", "--option", "offload.master_weight")):
             with self.subTest(args=args), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 main(args)
 

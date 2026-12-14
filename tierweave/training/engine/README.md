@@ -6,6 +6,7 @@ distributed selection protocol. Start at `train_step()` in [engine.py](engine.py
 | File | Responsibility |
 | --- | --- |
 | [engine.py](engine.py) | Construction, public properties and the step lifecycle |
+| [benchmark.py](benchmark.py) | Compare complete local training steps under a single change to placement or gradient precision |
 | [phases.py](phases.py) | Phase registration, setup/storage mutation guards and admission checks |
 | [admission.py](admission.py) | Metadata-only storage signatures and prepared layout guards |
 | [plans.py](plans.py) | Compile requests, unbound template cache and cache records |
@@ -43,3 +44,56 @@ not import inspection tools. Generic execution belongs to `runtime.Executor`.
 Public entry points remain `tierweave.training.TrainingEngine` and
 `tierweave.training.engine.TrainingEngine`; the package also retains legacy
 configuration/step-record exports.
+
+## Compare completed training steps
+
+Use [the CLI](../../benchmarking/README.md#run-a-comparison) or run the case directly.
+
+```python
+from tierweave.benchmarking import run_benchmark
+from tierweave.training.engine.benchmark import training_step_case
+
+case = training_step_case(option="offload.grad", microbatches=4, batch_size=8, width=16)
+report = run_benchmark(case, [case.variable], warmup=2, repeats=5)
+```
+
+The baseline trains a square FP32 linear layer with bias on one rank.
+Compute weights and FP32 gradients reside on the execution device. AdamW
+master weights and both moments reside on CPU. The block recomputes its
+forward during backward. Each candidate changes one [registered control](../../../docs/public_interfaces.md).
+
+| Option | Candidate | Default cross-policy tolerances (relative, absolute) |
+| --- | --- | --- |
+| `offload.weight` | Stream compute weights from CPU for forward and recompute | 1e-5, 1e-7 |
+| `offload.grad` | Transfer each microbatch's contributions and accumulate on CPU | 1e-5, 1e-7 |
+| `precision.grad_storage_dtype` | Round the device gradient to BF16 after each FP32 addition | 0, 0.001 |
+
+Each sample starts with a drained restore and a fresh engine. An untimed
+first step uses one nonzero row to produce gradients of 1/128 for the weights
+and 1/16 for the bias. Both storage formats represent these exactly. This
+establishes nonzero AdamW moments and primes the plan for the same input shapes.
+The measured second `train_step` uses fresh bindings and mean squared error
+on fixed uniform inputs and targets in [-1, 1]. It includes host task tracing,
+transfers, forward, backward, update and publication through completion.
+Each runner warmup repeats the same pair of steps.
+
+The untimed observation compares each implementation separately to eager
+PyTorch derivatives and unfused CPU AdamW. Checks cover starting master
+weights, loss, gradients, moments and updated master weights. BF16 gradients
+must match the per-addition recipe exactly. Each versioned export must match
+its new FP32 master exactly. Version and optimizer counters must reach two.
+Completed task records check that streaming and CPU accumulation ran when
+requested. Both paths must start the measured step with identical master weights
+and moments.
+Only the `drift.*` comparisons of final values across policies use the caller's
+tolerances. The BF16 default is a diagnostic budget for this small workload.
+It can fail at other shapes or seeds even when both implementations are correct.
+
+`metadata.tensor_bytes` and `tensor_devices` describe the live persistent
+tensors by role. `peak_bytes.host_staging` and `peak_bytes.device_staging`
+are high-water marks of simultaneously leased bytes in the two staging pools
+over that implementation's trials, including preparation steps. They exclude
+unleased capacity and do not measure total allocator peaks. On CPU both
+pools use host memory. A CPU run exercises the scheduling paths without
+measuring a GPU link. This case excludes distributed reduction, handoff to
+inference, and convergence. See the [coverage inventory](../../../docs/benchmarking.md).

@@ -1,5 +1,38 @@
 # Validation boundaries
 
+## Completed training step comparisons
+
+On 2026-12-14 the [training-step case](../tierweave/training/engine/README.md#compare-completed-training-steps)
+ran on an Apple M1, macOS 26.0.1, Python 3.11.13 and PyTorch 2.8.0, with one
+Torch thread and two backend workers. Runs used the working tree based on
+`b95ca35`, seed 2026, four microbatches of eight rows, width 16, two warmups
+and five timed samples per implementation. Each row has its own baseline.
+Both sides include task tracing and exclude the first update. Times below
+are medians with the observed minimum and maximum in parentheses.
+
+| Changed setting | Baseline (ms) | Candidate (ms) | Observed candidate behavior |
+| --- | ---: | ---: | --- |
+| `offload.weight` | 4.333 (4.110–4.629) | 4.779 (4.596–5.239) | Eight weight staging tasks. Resident tensor payload fell from 1,088 bytes to zero. |
+| `offload.grad` | 4.409 (4.046–4.733) | 4.763 (4.620–4.936) | Four host accumulation tasks. Peak leased host staging rose from 1,088 to 2,176 bytes. |
+| `precision.grad_storage_dtype` | 4.645 (4.190–4.727) | 4.350 (4.247–4.610) | Gradient payload fell from 1,088 to 544 bytes. |
+
+Timing ranges overlap. A previous run of the same workload had a slower
+BF16 median than FP32, so these samples do not establish a consistent
+speedup. Both offload comparisons had zero observed numerical drift. With BF16 the
+largest absolute drift was 2.20e-4 across gradients and 3.05e-6 across
+published weights. All three passed the independent reference and path
+checks. On a single row of width one with one microbatch, BF16 bias-gradient
+drift reached 0.001270, above the default 0.001. The independent checks still
+passed. That report retained the samples and withheld the speedup.
+
+The [case tests](../tests/test_training_step_benchmark.py) also perturb the
+starting momentum, inject matching faults in both paths and suppress the
+requested offload. Focused regression ran 391 tests with five skips and no
+failures. With site packages disabled, 44 tests ran with 16 skips and no
+failures. These CPU measurements cover
+local execution and staging leases. GPU transfers, total allocator peaks,
+distributed updates and learning quality remain unmeasured.
+
 ## Benchmark and configuration checks (2026-12-14)
 
 On an Apple M1 with macOS 26.0.1, Python 3.11.13 and PyTorch 2.8.0, the

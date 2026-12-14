@@ -106,6 +106,7 @@ tierweave/
     __init__.py            Stable public training exports
     contracts.py           Compatibility exports for configuration and step records
     engine/                Lifecycle, phase guards, template cache and distributed agreement
+      benchmark.py         Local AdamW step comparisons for placement and gradient precision
     state/                 Parameter storage, ownership/layout, gradients and publication
       benchmark.py         FP32/BF16 gradient accumulation and storage comparison
     checkpointing/         Logical/layout state contracts, PyTorch DCP adapter and coordinated resume

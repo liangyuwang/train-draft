@@ -74,9 +74,11 @@ class LayerBoundaryTests(unittest.TestCase):
             from tierweave.training.adapters import FunctionalBlock, gpt_invocations
             from tierweave.training.adapters.contracts import Invocation
             from tierweave.training.planning import plan_bucket_layout, partition_pipeline
+            from tierweave.training.engine.benchmark import training_step_case
             from tierweave.training.state.benchmark import gradient_accumulation_case
 
             assert gradient_accumulation_case().variable == 'precision.grad_storage_dtype'
+            assert training_step_case().variable == 'offload.weight'
 
             schedule = make_1f1b_schedule(2, 4)
             schedule.validate()

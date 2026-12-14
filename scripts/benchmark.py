@@ -4,6 +4,7 @@
     python scripts/benchmark.py attention-training --heads 4
     python scripts/benchmark.py prefix-reuse --branches 8
     python scripts/benchmark.py gradient-accumulation --contributions 8
+    python scripts/benchmark.py training-step --option offload.weight
     python scripts/benchmark.py options offload --candidate '{"offload.grad":true}'
 """
 from __future__ import annotations
@@ -35,6 +36,7 @@ def arguments(argv=None):
         ("attention-training", "Compare causal attention forward and backward"),
         ("prefix-reuse", "Compare independent prefill and explicit KV fork on a small FP32 GPT"),
         ("gradient-accumulation", "Measure storage, rounding and drift for FP32 and BF16 gradients"),
+        ("training-step", "Compare a completed training step while varying one registered option"),
     ):
         command = commands.add_parser(name, help=description, description=description,
                                       formatter_class=argparse.ArgumentDefaultsHelpFormatter)
@@ -45,7 +47,13 @@ def arguments(argv=None):
         command.add_argument("--rtol", type=float)
         command.add_argument("--atol", type=float)
         command.add_argument("--min-speedup", type=float, help="Require a minimum median speedup for each measured candidate")
-        if name == "gradient-accumulation":
+        if name == "training-step":
+            command.add_argument("--option", choices=("offload.weight", "offload.grad", "precision.grad_storage_dtype"),
+                                 default="offload.weight", help="Registered setting to vary against the baseline")
+            command.add_argument("--microbatches", type=int, default=4, help="Gradient accumulation microbatches")
+            command.add_argument("--batch-size", type=int, default=8, help="Examples per microbatch")
+            command.add_argument("--width", type=int, default=16, help="Input and output width of the linear layer")
+        elif name == "gradient-accumulation":
             command.add_argument("--elements", type=int, default=4096, help="Elements in one gradient")
             command.add_argument("--contributions", type=int, default=8, help="Ordered additions per sample")
         elif name == "prefix-reuse":
@@ -78,6 +86,8 @@ def arguments(argv=None):
     if args.case == "prefix-reuse":
         if args.branches < 2 or args.prompt_length < 1 or args.steps < 0 or args.page_size < 1:
             parser.error("prefix reuse requires branches >= 2, positive prompt length/page size, and steps >= 0")
+    if args.case == "training-step" and min(args.microbatches, args.batch_size, args.width) < 1:
+        parser.error("training step requires positive microbatches, batch size and width")
     return args
 
 
@@ -95,6 +105,12 @@ def source_metadata():
 @contextmanager
 def benchmark_case(args):
     tolerances = {key: getattr(args, key) for key in ("rtol", "atol") if getattr(args, key) is not None}
+    if args.case == "training-step":
+        from tierweave.training.engine.benchmark import training_step_case
+
+        yield training_step_case(option=args.option, microbatches=args.microbatches, batch_size=args.batch_size,
+                                 width=args.width, device=args.device, seed=args.seed, **tolerances), (args.option,)
+        return
     if args.case == "gradient-accumulation":
         from tierweave.training.state.benchmark import gradient_accumulation_case
 
