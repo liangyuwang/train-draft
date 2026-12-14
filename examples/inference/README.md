@@ -14,6 +14,7 @@ and [inference source map](../../tierweave/inference/README.md).
 | [__init__.py](__init__.py) | Package description |
 | [generate.py](generate.py) | Tokenizers and cached generation with retained-session continuation |
 | [launch.py](launch.py), [parallel.py](parallel.py) | Role configuration, rank-local models, checkpoint loading, workers and replica routing |
+| [sampling.py](sampling.py) | Sample fixed-length continuations on one inference replica for GRPO and OPD |
 | [nanoGPT checkpoint reader](../model/nanogpt/checkpoint.py) | Read the known RMSNorm checkpoint into configuration and canonical CPU FP32 parameters |
 | [serve.py](serve.py) | Loopback text-only Chat Completions/SSE bridge over the existing inference service |
 | [nanoGPT model](../model/nanogpt/model.py) | Shared model dimensions, component composition, tied embeddings and initialization |

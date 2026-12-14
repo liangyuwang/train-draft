@@ -37,7 +37,7 @@ class ParallelConfig:
 
 def load_role_sections(path: str | Path, standalone_role: str) -> dict[str, dict]:
     """Read all roles once, assigning a flat settings object to the invoking workflow."""
-    roles = {"training", "inference", "grpo"}
+    roles = {"training", "inference", "grpo", "opd"}
     if standalone_role not in roles:
         raise ValueError(f"Unknown example role {standalone_role!r}")
     settings = json.loads(Path(path).read_text(encoding="utf-8"))

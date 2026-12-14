@@ -231,8 +231,11 @@ hardware or free memory; availability is `not_probed`.
 
 Residency, PP, bucketized optimizer offload/layout, functional blocks, placement and inspection are
 declared implemented. Native attention TP with SP has a restricted implemented
-path; see [module parallelism](module_parallelism.md). Inference orchestration,
-distillation and automatic tuning remain unsupported.
+path; see [module parallelism](module_parallelism.md). The training engine
+accepts a caller-defined loss. The [on-policy distillation example](../examples/opd/README.md)
+owns teacher inference, response-token alignment and the student objective.
+The training catalog lists built-in inference orchestration, distillation
+workflows and automatic tuning as unsupported.
 
 ## Describe mixed-residency PP
 

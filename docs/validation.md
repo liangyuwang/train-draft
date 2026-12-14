@@ -13,6 +13,76 @@ comparisons check fork agreement and divergent continuations on real Gloo
 ranks. Decode replay also exercises forked page tables with the existing
 [FlashInfer test backend](../tests/test_inference_flashinfer_graph.py).
 
+The [GRPO rollout comparison](../tests/test_nanogpt_grpo_rollout.py)
+checks the seeded samples and their behavior log probabilities after sharing
+prompt prefill. In a CPU run with one 32-token prompt, eight four-token
+responses and 16 tokens per page, prefill processed 32 tokens and the
+pool peaked at ten pages. Independently prefilling the eight sequences
+requires 256 prompt tokens and 24 pages at the same batch width.
+With an explicit 12-page limit, a 128-token prompt and four two-token
+responses fit in one batch using eight shared prefix pages and four private pages.
+The measured peak was 12 pages and prefill processed 128 tokens.
+
+The [eight-rank OPD configuration](../examples/configs/dp2-tp2.json) was
+rerun with the same four-rank teacher checkpoint, student seed and sampling
+streams as the cached teacher run below. The zero-page teacher produced the
+same logged losses and sampled reverse KLs. All 108,864 exported FP32
+student parameters were bitwise identical after two updates on CPU/Gloo.
+Full unittest discovery ran 2,528 tests with 51 skips and zero failures.
+Real CUDA/NCCL execution and GPU throughput remain unmeasured for this change.
+
+## Token scoring and on-policy distillation
+
+A frozen two-layer teacher scored the sampled responses of a one-layer
+student with a different hidden size. Two CPU AdamW updates used three
+prompts per batch, three response tokens per prompt and temperature 0.75.
+The eager PyTorch reference sampled from each updated student and computed
+both models' full-vocabulary logits. The example requested one teacher
+log-probability per sampled token.
+
+| CPU placement | Maximum final weight difference | Maximum step loss difference | Maximum sampled reverse KL difference |
+| --- | ---: | ---: | ---: |
+| Teacher and student in one process | 1.38e-7 | 5.22e-8 | 2.61e-8 |
+| Student on rank 0, teacher on rank 1 (Gloo) | 1.38e-7 | 5.22e-8 | 2.61e-8 |
+
+The [OPD comparison](../tests/test_nanogpt_opd.py) checks every logical
+student parameter. The [scoring tests](../tests/test_inference_engine.py)
+check selected logits, full-vocabulary normalization, empty selections,
+cached prefixes and admission failure. [Tensor-parallel](../tests/test_inference_tp.py)
+and [pipeline-parallel](../tests/test_inference_pipeline.py) execution
+also exercised score selection on CPU/Gloo. The documented smoke command
+loaded a training checkpoint, completed three OPD updates and exported a
+student that the inference engine could load and score.
+
+The [distributed OPD comparison](../tests/test_nanogpt_opd_parallel.py) checks
+two optimizer updates against eager PyTorch, including every exported student
+weight, the global loss and the sampled reverse KL. Its CPU/Gloo layouts include
+
+- Colocated TP2 × CP2 training with all four offload components, a PP4 sampler
+  and two TP2 teacher replicas. One context shard contains only prompt tokens.
+- Interleaved PP2 training with two virtual chunks per rank, a disjoint sampler
+  and a PP2 teacher spanning a training rank and the sampling rank.
+- MoE training with DP2, sequence-parallel TP2 and EP2, per-block offload,
+  DP2 replicas of TP2 + EP2 student inference, and DP2 replicas of EP2 teacher inference.
+- A single trainer on rank 2, two disjoint sampler replicas with one prompt
+  between them, and a TP2 teacher.
+
+The [eight-rank example](../examples/configs/dp2-tp2.json) also ran two FP32
+updates after loading a four-rank training checkpoint. With the same teacher
+checkpoint and rollout RNG streams, a single-rank trainer and a single-rank
+teacher gave a maximum final parameter difference of 3.15e-6 over 108,864
+elements. The maximum absolute differences in the two logged losses and
+sampled reverse KLs were 1.38e-7 and 2.98e-8. With one dense replica per role,
+moving the sampler and teacher from the trainer rank to two dedicated ranks
+gave bitwise identical weights and matching logged losses for the two updates.
+A separate CPU run trained a
+BF16 DP2 student with optimizer sharding, CPU gradient and optimizer-state
+placement, a colocated TP2 sampler and an FP32 teacher. Both updates completed
+and all exported BF16 parameters were finite. On PyTorch 2.5.1, full unittest
+discovery ran 2,519 tests with 51 skips and zero failures. Distributed
+verification used CPU/Gloo. CUDA/NCCL numerical parity and physical offload
+bandwidth remain unmeasured.
+
 ## Local attention training benchmark
 
 On 2026-12-13, eager and SDPA ran full-sequence causal attention on an Apple

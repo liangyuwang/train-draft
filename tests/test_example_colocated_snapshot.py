@@ -12,7 +12,7 @@ import weakref
 def _retry_snapshots(rank, rendezvous):
     import torch
     import torch.distributed as dist
-    from examples.grpo import snapshot
+    from examples import weight_handoff
     from tierweave.orchestration.weight_handoff import Source, Target
     from tierweave.resharding import Layout, Shard, Slot, TensorLayout
     from tierweave.runtime.weights import WeightSpec, WeightStore
@@ -27,7 +27,7 @@ def _retry_snapshots(rank, rendezvous):
         source = WeightStore("cpu", rank)
         key = f"weight-{rank}"
         source.register(specs[key], torch.arange(rank + 2, dtype=torch.float32) + rank)
-        snapshots = snapshot.Snapshot(Source(source, Layout((tensor(rank, rank),))), dist.group.WORLD)
+        snapshots = weight_handoff.Snapshot(Source(source, Layout((tensor(rank, rank),))), dist.group.WORLD)
         target = Target(Layout(tuple(tensor(i, rank) for i in range(2))), specs, "cpu")
         candidates, buffers = [], []
 
@@ -75,8 +75,8 @@ def _retry_snapshots(rank, rendezvous):
 
         failures = (("allocate", "storage admission"), ("export", "storage admission"),
                     ("stage", "shard staging"), ("copy", "shard copy"), ("finish", "publication"))
-        with (patch.object(snapshot, "WeightStore", Candidate), patch.object(source, "export_weights", export_weights),
-              patch.object(snapshot, "plan_reshard", wraps=snapshot.plan_reshard) as planner):
+        with (patch.object(weight_handoff, "WeightStore", Candidate), patch.object(source, "export_weights", export_weights),
+              patch.object(weight_handoff, "plan_reshard", wraps=weight_handoff.plan_reshard) as planner):
             for version, (fault, phase) in enumerate(failures):
                 source.restore(key, torch.arange(rank + 2).float() + rank + version, version)
                 failure = rejected()

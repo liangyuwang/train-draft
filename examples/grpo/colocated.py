@@ -3,7 +3,7 @@ from itertools import count
 
 from examples.inference.parallel import replica_target
 from .rollout import sample_rollout
-from .snapshot import gather_objects
+from examples.weight_handoff import gather_objects
 
 
 def run_colocated(trainer, placement, replica_id, adapter_factory, snapshot, config, evaluate):

@@ -25,5 +25,17 @@
   "grpo": {
     "placement": {"trainer_ranks": [0, 1, 2, 3], "rollout_ranks": [4, 5, 6, 7]},
     "mode": "semi-async"
+  },
+  "opd": {
+    "placement": {"trainer_ranks": [0, 1, 2, 3], "rollout_ranks": [4, 5, 6, 7], "teacher_ranks": [0, 1]},
+    "teacher_parallel": {
+      "dp": 1,
+      "tp": 2,
+      "pp": 1,
+      "cp": 1,
+      "ep": 1,
+      "sequence_parallel": false,
+      "virtual_chunks": 1
+    }
   }
 }

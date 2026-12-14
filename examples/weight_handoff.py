@@ -1,12 +1,64 @@
-"""Synchronous redistribution when trainers and rollout workers share ranks."""
+"""Share and export student weights across example training and inference roles."""
 from collections import defaultdict
 from contextlib import ExitStack
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
+from examples.inference.parallel import replica_factory, replica_target
+from examples.placement import local_phase
 from tierweave.core.weights import validate_weight_conversion
+from tierweave.orchestration import weight_handoff
 from tierweave.orchestration.weight_handoff import PublishedWeights
 from tierweave.resharding import Layout, Shard, Slot, merge_layouts, plan_reshard
 from tierweave.runtime.weights import WeightStore
+
+
+def world_rank():
+    import torch.distributed as dist
+
+    return dist.get_rank() if dist.is_initialized() else 0
+
+
+@dataclass
+class Replica:
+    leader: int
+    trainer_leader: int
+    control: object
+    adapter: object
+    link: object
+
+    def command(self, value=None):
+        """All trainer ranks and this rollout replica participate."""
+        import torch.distributed as dist
+
+        packet = [value]
+        dist.broadcast_object_list(packet, src=self.trainer_leader, group=self.control)
+        return packet[0]
+
+
+def bind_replicas(config, device, placement, source):
+    import torch.distributed as dist
+
+    rank, local = world_rank(), []
+    backend = "nccl" if device.type == "cuda" else "gloo"
+    for ranks in placement.replicas:
+        adapter = replica_factory(config, placement.inference, ranks, device, placement.inference_dtype)
+        if placement.colocated:
+            if rank in ranks:
+                local.append(Replica(ranks[0], placement.trainers[0], None, adapter, None))
+            continue
+        bridge = sorted((*placement.trainers, *ranks))
+        data = dist.new_group(bridge, backend=backend)
+        control = data if device.type == "cpu" else dist.new_group(bridge, backend="gloo")
+        # Ranks outside this bridge must also stop before constructing the next one.
+        with local_phase("Bind rollout weights", dist.get_world_size()):
+            if rank in bridge:
+                def endpoint():
+                    if source is not None:
+                        return source
+                    return replica_target(adapter(), config, device=device, target_participant=rank)
+                link = weight_handoff.bind(group=data, control_group=control, endpoint=endpoint)
+                local.append(Replica(ranks[0], placement.trainers[0], control, adapter, link))
+    return local
 
 
 def gather_objects(value, group):
@@ -71,7 +123,7 @@ class Snapshot:
         import torch
         import torch.distributed as dist
 
-        rank = dist.get_rank()
+        rank = world_rank()
         readers = ExitStack()
 
         def prepare():
@@ -112,10 +164,8 @@ class Snapshot:
             self._phase("source lease release", readers.close)
 
     def publish(self, version, target):
-        import torch.distributed as dist
-
         try:
-            store = self._phase("store creation", WeightStore, target.device, dist.get_rank())
+            store = self._phase("store creation", WeightStore, target.device, world_rank())
             self.copy(version, target.layout, lambda key, shape, _: store.allocate_received(target.specs[key], shape, version))
             self._phase("publication", store.finish_received)
             return PublishedWeights(store, version)
@@ -124,9 +174,8 @@ class Snapshot:
 
     def save(self, version, path, leader):
         import torch
-        import torch.distributed as dist
 
-        rank = dist.get_rank()
+        rank = world_rank()
         tensors = tuple(replace(tensor, shards=(Shard.full(tensor.global_shape, (Slot(rank, tensor.id[1]),)),))
                         for tensor in self.layout.tensors) if rank == leader else ()
         values = self.copy(version, Layout(tensors), lambda _, shape, dtype: torch.empty(shape, dtype=getattr(torch, dtype)))

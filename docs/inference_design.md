@@ -90,7 +90,9 @@ must be in the positive normal FP32 range. Raw logits use the default
 temperature of one. For a causal LM,
 to score token `x[t+1]` on a fresh sequence, select query position `t` and
 request token ID `x[t+1]`. The model computes its usual logits on device.
-Selection takes place there before host download.
+Selection takes place there before host download. The
+[on-policy distillation example](../examples/opd/README.md) uses this path
+to request exactly one teacher score per student response token.
 
 The model must already be in eval mode, with fixed structure and computation
 settings throughout the engine lifetime. Cached execution enters

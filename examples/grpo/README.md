@@ -73,7 +73,10 @@ parallel settings to `{"dp": 1}`.
   with `--save-weights`.
 - Rollout accepts `inference.dtype`, `device`, `threads`, `num_pages`,
   `page_size`, `max_batch_size` and `prefill_chunk_size`. Large prompt groups
-  are sampled in batches sized to fit the KV page budget. Rewards and
+  are sampled in contiguous minibatches. The page budget counts a prompt's
+  shared full pages once and reserves space for each branch's writable suffix.
+  With one generated token, only the parent prompt needs pages. A larger
+  admitted minibatch can change the sampled tokens for a fixed seed. Rewards and
   advantages are computed after all responses return. A complete response
   must fit in the page pool. CPU offload applies to training components.
   Rollout weights and KV pages reside on the inference device.
@@ -123,7 +126,11 @@ Use `--device cuda` for one GPU per process and `--residency streamed` to keep
 the trainer's compute-weight backing on the CPU. The default recipe starts from
 random weights. Each round of [sampling](rollout.py) draws eight responses
 per prompt from the full vocabulary and records each sampled token's behavior
-log-probability. A correct copy earns 1. Other tokens earn partial credit based
+log-probability. Within a rollout minibatch, responses to one prompt share
+its prefill. The sampler draws independent first tokens from the parent's
+last-position distribution and decodes each branch with its own sequence ID.
+A group split across minibatches prefills its prompt once in each minibatch.
+A correct copy earns 1. Other tokens earn partial credit based
 on their distance around the eight-token vocabulary. `copy_accuracy` counts
 exact token matches.
 

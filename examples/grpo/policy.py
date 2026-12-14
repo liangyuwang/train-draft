@@ -1,7 +1,7 @@
 """Score response-token partitions and update the actor on frozen rollout batches."""
 from __future__ import annotations
 
-from examples.training.distribution import sequence_partition
+from examples.training.distribution import action_slices, completion_rows, sequence_partition
 from tierweave.training import Microbatch
 from .objective import GRPOTarget, action_logprobs, group_advantages, grpo_loss_sum
 
@@ -27,25 +27,6 @@ def frozen_reference(session):
     return forward
 
 
-def _completion_rows(total, parallel, rank):
-    """TP, CP and all pipeline stages in one DP replica consume the same responses."""
-    replica = rank // (parallel.pp * parallel.cp * parallel.tp)
-    base, extra = divmod(total, parallel.dp)
-    start = replica * base + min(replica, extra)
-    return slice(start, start + base + (replica < extra))
-
-
-def _action_slices(prompt_length, response_length, degree, index):
-    """Intersect this rank's causal-logit positions with the response action interval."""
-    first_action = prompt_length - 1
-    width = (first_action + response_length) // degree
-    origin = index * width
-    local_start = min(width, max(0, first_action - origin))
-    count = width - local_start
-    action_start = max(0, origin - first_action)
-    return slice(local_start, width), slice(action_start, action_start + count)
-
-
 def policy_steps(trainer, prompts, responses, old_log_probs, rewards):
     import torch
     import torch.distributed as dist
@@ -56,14 +37,14 @@ def policy_steps(trainer, prompts, responses, old_log_probs, rewards):
     total = count * groups
     parallel = session.parallel
     rank = session.store.rank
-    rows = _completion_rows(total, parallel, rank)
+    rows = completion_rows(total, parallel, rank)
     advantages = group_advantages(rewards).flatten()[rows].to(session.store.device)
     actions = responses.reshape(total, length)[rows].to(session.store.device)
     behavior = old_log_probs.reshape(total, length)[rows].to(session.store.device)
     tokens = torch.cat((prompts.repeat_interleave(groups, dim=0)[rows].to(actions.device), actions), dim=1)
     inputs = tokens[:, :-1].contiguous()
     degree, sequence_index = sequence_partition(parallel, rank)
-    logits_slice, actions_slice = _action_slices(prompts.shape[1], length, degree, sequence_index)
+    logits_slice, actions_slice = action_slices(prompts.shape[1], length, degree, sequence_index)
     batches = []
     microbatches = trainer.placement.training.microbatches
     for indices in torch.arange(len(actions), device=actions.device).tensor_split(microbatches):

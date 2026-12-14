@@ -103,19 +103,18 @@ def _worker():
 @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch is unavailable")
 class TPContextGRPOTests(unittest.TestCase):
     def test_tensor_lanes_share_context_action_intervals(self):
-        from examples.grpo.policy import _action_slices, _completion_rows
         from examples.parallel import ParallelConfig
-        from examples.training.distribution import sequence_partition
+        from examples.training.distribution import action_slices, completion_rows, sequence_partition
 
         layout = ParallelConfig(tp=4, cp=2, dp=2, pp=2)
         for rank in range(32):
             index = (rank // 4) % 2
             coords = sequence_partition(layout, rank)
             self.assertEqual(coords, (2, index))
-            self.assertEqual(_completion_rows(9, layout, rank), (slice(0, 5), slice(5, 9))[rank // 16])
+            self.assertEqual(completion_rows(9, layout, rank), (slice(0, 5), slice(5, 9))[rank // 16])
             # Four actions split 1:3. Moving the prompt boundary leaves the first CP rank empty.
-            self.assertEqual(_action_slices(3, 4, *coords)[1], (slice(0, 1), slice(1, 4))[index])
-            self.assertEqual(_action_slices(5, 2, *coords)[1], (slice(0, 0), slice(0, 2))[index])
+            self.assertEqual(action_slices(3, 4, *coords)[1], (slice(0, 1), slice(1, 4))[index])
+            self.assertEqual(action_slices(5, 2, *coords)[1], (slice(0, 0), slice(0, 2))[index])
 
     def test_tp4_cp2_matches_dense_on_same_rollouts_after_two_publications(self):
         import torch.distributed as dist

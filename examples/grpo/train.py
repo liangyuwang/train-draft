@@ -15,15 +15,17 @@ from pathlib import Path
 
 from examples.model.nanogpt import NanoGPTConfig
 from examples.parallel import load_role_sections
+from examples.placement import training_groups
 from examples.training.config import TrainConfig
 from examples.training.session import make_session
+from examples.weight_handoff import Snapshot, bind_replicas
+
 from .policy import frozen_reference, policy_steps
 from .async_schedule import run_async
 from .phased import run_phased
 from .rollout import Rollout
-from .placement import agree_placement, training_groups
-from .snapshot import Snapshot
-from .workers import RolloutPool, bind_replicas, serve_replica
+from .placement import agree_placement
+from .workers import RolloutPool, serve_replica
 
 
 DEFAULT_MODEL_CONFIG = NanoGPTConfig(vocab_size=8, block_size=16, n_layer=1, n_head=2, n_embd=32)

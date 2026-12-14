@@ -208,6 +208,25 @@ def sequence_partition(parallel, rank):
     return parallel.cp, rank // parallel.tp % parallel.cp
 
 
+def completion_rows(total, parallel, rank):
+    """TP, CP and all pipeline stages in one DP replica consume the same responses."""
+    replica = rank // (parallel.pp * parallel.cp * parallel.tp)
+    base, extra = divmod(total, parallel.dp)
+    start = replica * base + min(replica, extra)
+    return slice(start, start + base + (replica < extra))
+
+
+def action_slices(prompt_length, response_length, degree, index):
+    """Intersect this rank's causal-logit positions with the response action interval."""
+    first_action = prompt_length - 1
+    width = (first_action + response_length) // degree
+    origin = index * width
+    local_start = min(width, max(0, first_action - origin))
+    count = width - local_start
+    action_start = max(0, origin - first_action)
+    return slice(local_start, width), slice(action_start, action_start + count)
+
+
 def local_token_batch(tokens, targets, parallel, rank):
     degree, index = sequence_partition(parallel, rank)
     if degree == 1:

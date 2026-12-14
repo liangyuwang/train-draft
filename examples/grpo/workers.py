@@ -1,57 +1,7 @@
 """Rank-local rollout commands and a separate trajectory channel to the trainer."""
 from __future__ import annotations
 
-from dataclasses import dataclass
-from functools import partial
-
-from examples.inference.parallel import replica_adapter, replica_target
-from tierweave.orchestration import weight_handoff
-
 from .rollout import Rollout, sample_rollout
-
-
-@dataclass
-class Replica:
-    leader: int
-    trainer_leader: int
-    control: object
-    adapter: object
-    link: object
-
-    def command(self, value=None):
-        """All trainer ranks and this rollout replica participate."""
-        import torch.distributed as dist
-
-        packet = [value]
-        dist.broadcast_object_list(packet, src=self.trainer_leader, group=self.control)
-        return packet[0]
-
-
-def bind_replicas(config, device, placement, source):
-    import torch
-    import torch.distributed as dist
-
-    rank, local = dist.get_rank(), []
-    backend = "nccl" if device.type == "cuda" else "gloo"
-    for ranks in placement.replicas:
-        handle = dist.new_group(list(ranks), backend=backend) if len(ranks) > 1 else None
-        adapter = partial(replica_adapter, config, placement.inference, ranks=ranks, process_group=handle,
-                          dtype=getattr(torch, placement.inference_dtype))
-        if placement.colocated:
-            if rank in ranks:
-                local.append(Replica(ranks[0], placement.trainers[0], None, adapter, None))
-            continue
-        bridge = sorted((*placement.trainers, *ranks))
-        data = dist.new_group(bridge, backend=backend)
-        control = data if device.type == "cpu" else dist.new_group(bridge, backend="gloo")
-        if rank in bridge:
-            def endpoint():
-                if source is not None:
-                    return source
-                return replica_target(adapter(), config, device=device, target_participant=rank)
-            link = weight_handoff.bind(group=data, control_group=control, endpoint=endpoint)
-            local.append(Replica(ranks[0], placement.trainers[0], control, adapter, link))
-    return local
 
 
 def serve_replica(replica, messages, args):

@@ -47,6 +47,17 @@ def _pipeline(config, group, process_group, dtype):
     return gpt_pipeline_adapter(stage, process_group=process_group, group=group, dtype=dtype)
 
 
+def replica_factory(config, parallel, ranks, device, dtype):
+    """All world ranks create inference subgroups in the same order."""
+    import torch
+    import torch.distributed as dist
+
+    backend = "nccl" if device.type == "cuda" else "gloo"
+    group = dist.new_group(list(ranks), backend=backend) if len(ranks) > 1 else None
+    return partial(replica_adapter, config, parallel, ranks=ranks, process_group=group,
+                   dtype=getattr(torch, dtype))
+
+
 def replica_adapter(config, parallel: ParallelConfig, *, ranks, process_group, dtype=None, output_vocab_size=None):
     """Build this rank's meta template. All members pass the same ordered global ranks.
 

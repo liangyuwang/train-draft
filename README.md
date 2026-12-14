@@ -25,7 +25,7 @@ multi-turn sessions.
 | Publish live training weights to a separate inference group | [Weight handoff](tierweave/orchestration/README.md) |
 | Run or change training, placement, optimizer state or scheduling | [Training README](tierweave/training/README.md) |
 | Run cached generation or concurrent in-process serving | [Inference guide](docs/inference_design.md) |
-| Run LLM training, inference or GRPO | [LLM examples](examples/README.md) |
+| Run LLM training, inference, GRPO or on-policy distillation | [LLM examples](examples/README.md) |
 | Make a change and understand development requirements | [Development guide](docs/development/README.md) |
 
 Each package README points to its source files and detailed contracts. Shared
@@ -44,10 +44,11 @@ python -m examples.training.train --device cpu --steps 2 --out-dir runs/nanogpt-
 
 The [examples](examples/README.md) use one [RMSNorm nanoGPT model](examples/model/nanogpt/README.md)
 for [training and checkpoint resume](examples/training/README.md),
-[cached inference and serving](examples/inference/README.md) and
-[online GRPO with disjoint or colocated workers](examples/grpo/README.md).
+[cached inference and serving](examples/inference/README.md),
+[online GRPO with disjoint or colocated workers](examples/grpo/README.md) and
+[on-policy distillation with a frozen teacher](examples/opd/README.md).
 The [parallel configuration guide](examples/README.md#parallel-configurations)
-shows the same DP and TP layout used through all three entry points.
+shows the same DP and TP layout used through all four entry points.
 See the [validation guide](docs/validation.md) for measured coverage.
 
 ## Development
