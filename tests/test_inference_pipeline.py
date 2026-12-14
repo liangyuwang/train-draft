@@ -45,15 +45,18 @@ def _models(rank, size):
     return reference, stage, values
 
 
-def _engine(rank, size, *, full_weights=False):
+def _engine(rank, size, *, full_weights=False, budget_headroom=None):
     import torch.distributed as dist
-    from tierweave.inference import InferenceEngine, WeightSource
+    from tierweave.inference import InferenceEngine, WeightSource, plan_inference
     from tierweave.inference.adapters.pipeline import gpt_pipeline_adapter
 
     reference, stage, values = _models(rank, size)
     adapter = gpt_pipeline_adapter(stage, process_group=dist.group.WORLD)
     source = WeightSource.from_full(dict(reference.named_parameters())) if full_weights else values
-    engine = InferenceEngine(adapter, weight_values=source, page_size=2, num_pages=64, max_batch_size=3)
+    capacity = dict(page_size=2, num_pages=64, max_batch_size=3)
+    budget = (None if budget_headroom is None else
+              plan_inference(adapter, **capacity).accounted_bytes + budget_headroom)
+    engine = InferenceEngine(adapter, weight_values=source, memory_budget_bytes=budget, **capacity)
     assert set(engine.weights.entries) == set(values)
     assert engine.parallel.pipeline.stage == rank
     assert set(spec.key for spec in engine.cache.specs) == set(spec.key for spec in stage.cache_specs())
@@ -203,6 +206,87 @@ def _execution(rank, size):
         assert all(entry.active_leases == 0 for entry in engine.weights.entries.values())
 
 
+def _scoring(rank, size):
+    import torch
+    from tierweave.inference import ScoreSelection
+
+    # The leader receives three pairs of FP32 values and int64 IDs; intermediate
+    # stages only forward hidden states and have no budget for score selection.
+    headroom = 3 * 2 * (4 + 8) if rank == 0 else (None if rank == size - 1 else 0)
+    reference, engine = _engine(rank, size, budget_headroom=headroom)
+    with engine:
+        names = ("a", "b")
+        for name in names:
+            engine.create(name)
+        tokens = torch.tensor([[2, 6, 4], [1, 7, 8]])
+        positions = ((1, 2), (0, 0), (0, 1))
+        # Every stage must agree on the exact selection before any KV append.
+        _expect_rejection(lambda: engine.score(names, tokens, selection=ScoreSelection(
+            positions=positions if rank == 0 else tuple(reversed(positions)), top_k=2)), "admission")
+        assert all(engine.cached_length(name) == 0 for name in names)
+        assert engine.cache.used_pages == 0
+
+        with patch.object(engine._pipeline, "send", wraps=engine._pipeline.send) as sends:
+            result = engine.score(names, tokens, selection=ScoreSelection(positions, top_k=2, temperature=.8))
+        if rank == size - 1:
+            sent = [(tuple(call.args[1].shape), call.args[1].dtype, call.args[2]) for call in sends.call_args_list]
+            assert len(sent) == 2 and set(sent) == {
+                ((3, 2), torch.float32, 0), ((3, 2), torch.int64, 0)}, sent
+        if rank == 0:
+            with torch.no_grad():
+                logits = reference(tokens)
+                expected = torch.stack([logits[row, col] for row, col in positions])
+                values, ids = (expected / .8).log_softmax(-1).topk(2)
+            torch.testing.assert_close(result.values, values, rtol=3e-5, atol=3e-6)
+            torch.testing.assert_close(result.token_ids, ids)
+        else:
+            assert result is None
+        assert all(engine.cached_length(name) == 3 for name in names)
+
+        # One rejected fork must leave the tree identical on every stage.
+        _expect_rejection(lambda: engine.fork("a", ("left",) if rank == 0 else ("right",)), "fork")
+        engine.fork("a", ("left", "right"))
+        actual = engine.decode(("left", "right"), torch.tensor([[3], [7]]))
+        with torch.no_grad():
+            expected = reference(torch.tensor([[2, 6, 4, 3], [2, 6, 4, 7]]))[:, -1:]
+        torch.testing.assert_close(actual, expected, rtol=3e-5, atol=3e-6)
+        engine.release("left")
+        engine.release("right")
+
+        with patch.object(engine.cache, "reserve", side_effect=AssertionError("stateless reservation")):
+            full = engine.score_full(tokens, selection=ScoreSelection(positions, top_k=2, temperature=.8))
+        if rank == 0:
+            torch.testing.assert_close(full.values, result.values, rtol=3e-5, atol=3e-6)
+            torch.testing.assert_close(full.token_ids, result.token_ids)
+        else:
+            assert full is None
+        assert all(engine.cached_length(name) == 3 for name in names)
+
+        with patch.object(engine._pipeline, "send", wraps=engine._pipeline.send) as sends:
+            empty = engine.score(names, tokens[:, :1], selection=ScoreSelection((), top_k=2), phase="decode")
+        if rank == size - 1:
+            sends.assert_not_called()
+        if rank == 0:
+            assert empty.values.shape == empty.token_ids.shape == (0, 2)
+        else:
+            assert empty is None
+        assert all(engine.cached_length(name) == 4 for name in names)
+
+    # With no headroom on the actual score-producing stage, all ranks must
+    # reject the call together and remain usable with the ordinary prefill.
+    reference, engine = _engine(rank, size, budget_headroom=0 if rank == size - 1 else None)
+    with engine:
+        engine.create("c")
+        tokens = torch.tensor([[2, 6]])
+        _expect_rejection(lambda: engine.score(("c",), tokens, selection=ScoreSelection(((0, 1),), top_k=2)),
+                          f"admission failed on ranks [{size - 1}]")
+        assert engine.cached_length("c") == engine.cache.used_pages == 0
+        assert all(entry.active_leases == 0 for entry in engine.weights.entries.values())
+        with torch.no_grad():
+            expected = reference(tokens)
+        torch.testing.assert_close(engine.prefill(("c",), tokens), expected, rtol=3e-5, atol=3e-6)
+
+
 def _serving(rank, size, store):
     import torch
     from tierweave.inference import InferenceServing, SamplingParams, run_serving_worker
@@ -275,6 +359,8 @@ def _worker(rank, size, rendezvous, mode):
     try:
         if mode == "execution":
             _execution(rank, size)
+        elif mode == "scoring":
+            _scoring(rank, size)
         else:
             _serving(rank, size, store)
     finally:
@@ -316,6 +402,9 @@ class PipelineInferenceTests(unittest.TestCase):
 
     def test_three_stage_serving_sessions_concurrency_and_cancellation(self):
         self.launch(3, "serving")
+
+    def test_score_agreement_and_compact_transfer_to_pipeline_leader(self):
+        self.launch(3, "scoring")
 
 
 if __name__ == "__main__":

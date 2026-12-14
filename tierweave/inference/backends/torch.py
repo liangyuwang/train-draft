@@ -34,6 +34,13 @@ def allocate_kv_storage(specs: tuple[KVCacheSpec, ...], num_pages: int, page_siz
         return PinnedPool(capacity, pin=False, device=device_operations.device).allocate(templates)
 
 
+def copy_kv_tails(tensors, copies: tuple[tuple[int, int, int], ...]) -> None:
+    """Copy the committed part of shared tail pages on the consuming compute stream."""
+    for source, destination, length in copies:
+        for tensor in tensors.values():
+            tensor[destination, :length].copy_(tensor[source, :length])
+
+
 class _TorchIndices(NamedTuple):
     slot_mapping: Any
     history_slots: Any
@@ -194,4 +201,4 @@ class PagedAttentionState:
         return backend.run(self, query, key, value)
 
 
-__all__ = ("allocate_kv_storage", "PreparedKVBatch", "PagedAttentionState", "prepare_kv_batch")
+__all__ = ("allocate_kv_storage", "copy_kv_tails", "PreparedKVBatch", "PagedAttentionState", "prepare_kv_batch")

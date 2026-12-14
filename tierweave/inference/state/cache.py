@@ -3,7 +3,7 @@
 PagedKVCache owns one runtime allocation for all state specs. Page IDs identify
 the same sequence positions in each spec's separate K/V storage. Reservations
 own append ranges until the engine observes actual completion and commits or
-rolls back the whole batch. There is no prefix sharing, eviction or offload.
+rolls back the whole batch. Forked sequences share committed prefix pages.
 Model-facing views are invocation data; retired views must never be reused.
 """
 from __future__ import annotations
@@ -15,7 +15,7 @@ from typing import Any, Mapping
 
 from ...core.model_state import AttentionState, KVCacheSpec
 from ...runtime.backends.device import prepare_device_operations
-from ..backends.torch import PagedAttentionState, PreparedKVBatch, allocate_kv_storage, prepare_kv_batch
+from ..backends.torch import PagedAttentionState, PreparedKVBatch, allocate_kv_storage, copy_kv_tails, prepare_kv_batch
 
 
 def _positive(value: Any, name: str) -> int:
@@ -85,6 +85,7 @@ class PagedKVCache:
         self._model_version = model_version
         self._sequences: dict[str, _Sequence] = {}
         self._free_pages = list(reversed(range(num_pages)))
+        self._page_refs = [0] * num_pages
         self._reservations: set[CacheReservation] = set()
         self._prepared_views: dict[int, CacheReservation] = {}
         self._closed = False
@@ -143,6 +144,31 @@ class PagedKVCache:
                 raise ValueError(f"Sequence {sequence_id!r} already exists")
             self._sequences[sequence_id] = _Sequence()
 
+    def fork(self, parent_id: str, child_ids: tuple[str, ...]) -> None:
+        """Create independent continuations of an idle prefix within this cache."""
+        parent_id = _sequence_id(parent_id)
+        if not isinstance(child_ids, tuple) or not child_ids:
+            raise ValueError("child_ids must be a nonempty tuple")
+        for child in child_ids:
+            _sequence_id(child)
+        if len(set(child_ids)) != len(child_ids):
+            raise ValueError("A fork requires unique child IDs")
+        with self._lock:
+            self._ensure_open()
+            parent = self._sequences[parent_id]
+            if parent.reservation is not None:
+                raise RuntimeError("Cannot fork a sequence with an active reservation")
+            if any(child in self._sequences for child in child_ids):
+                raise ValueError("A fork child already exists")
+            self._sequences.update({child: _Sequence(parent.pages, parent.length) for child in child_ids})
+            for page in parent.pages:
+                self._page_refs[page] += len(child_ids)
+
+    def _drop_page(self, page: int) -> None:
+        self._page_refs[page] -= 1
+        if self._page_refs[page] == 0:
+            self._free_pages.append(page)
+
     def release(self, sequence_id: str) -> None:
         """Release an idle sequence after all its actual device work has ended."""
         sequence_id = _sequence_id(sequence_id)
@@ -151,7 +177,8 @@ class PagedKVCache:
             sequence = self._sequences[sequence_id]
             if sequence.reservation is not None:
                 raise RuntimeError("Cannot release a sequence with an active reservation")
-            self._free_pages.extend(sequence.pages)
+            for page in sequence.pages:
+                self._drop_page(page)
             del self._sequences[sequence_id]
 
     def length(self, sequence_id: str) -> int:
@@ -178,27 +205,45 @@ class PagedKVCache:
         with self._lock:
             self._ensure_open()
             sequences = tuple(self._sequences[key] for key in sequence_ids)
-            counts = []
+            counts, copy_tails = [], []
+            writers: dict[int, int] = {}
             for sequence in sequences:
                 if sequence.reservation is not None:
                     raise RuntimeError("Sequence already has an active reservation")
                 length = sequence.length + query_length
                 if length > self.max_seq_len:
                     raise ValueError("Appending exceeds max_seq_len")
-                counts.append((length + self.page_size - 1) // self.page_size - len(sequence.pages))
+                tail_length = sequence.length % self.page_size
+                copy_tail = False
+                if tail_length and self._page_refs[sequence.pages[-1]] > 1:
+                    page = sequence.pages[-1]
+                    writers[page] = writers.get(page, 0) + 1
+                    # If the whole family appends together, its last writer keeps the original.
+                    copy_tail = writers[page] < self._page_refs[page]
+                copy_tails.append(copy_tail)
+                counts.append((length + self.page_size - 1) // self.page_size - len(sequence.pages) + copy_tail)
             required = sum(counts)
             if required > len(self._free_pages):
                 raise MemoryError(f"KV append needs {required} pages; {len(self._free_pages)} are free")
-            end, new_pages = len(self._free_pages), []
-            for count in counts:
-                new_pages.append(tuple(reversed(self._free_pages[end - count:end])))
+            end = len(self._free_pages)
+            pages, tail_copies = [], []
+            for sequence, count, copy_tail in zip(sequences, counts, copy_tails):
+                allocated = tuple(reversed(self._free_pages[end - count:end]))
                 end -= count
-            pages = tuple(sequence.pages + added for sequence, added in zip(sequences, new_pages))
-            reservation = CacheReservation(self, sequence_ids, sequences, tuple(new_pages), pages, query_length)
+                prefix = sequence.pages
+                if copy_tail:
+                    tail_copies.append((prefix[-1], allocated[0], sequence.length % self.page_size))
+                    prefix = prefix[:-1]
+                pages.append(prefix + allocated)
+            new_pages = tuple(self._free_pages[end:])
+            reservation = CacheReservation(self, sequence_ids, sequences, new_pages, tuple(pages),
+                                           tuple(tail_copies), query_length)
             self._reservations.add(reservation)
             del self._free_pages[end:]
-            for sequence, reserved in zip(sequences, pages):
-                sequence.pages, sequence.reservation = reserved, reservation
+            for page in new_pages:
+                self._page_refs[page] = 1
+            for sequence in sequences:
+                sequence.reservation = reservation
             return reservation
 
     def close(self) -> None:
@@ -214,6 +259,7 @@ class PagedKVCache:
             self._storage.release()
             self._sequences.clear()
             self._free_pages.clear()
+            self._page_refs.clear()
             self._closed = True
 
 
@@ -227,11 +273,11 @@ class CacheReservation:
     """
 
     def __init__(self, cache: PagedKVCache, sequence_ids: tuple[str, ...], sequences: tuple[_Sequence, ...],
-                 new_pages: tuple[tuple[int, ...], ...], pages: tuple[tuple[int, ...], ...],
-                 query_length: int) -> None:
+                 new_pages: tuple[int, ...], pages: tuple[tuple[int, ...], ...],
+                 tail_copies: tuple[tuple[int, int, int], ...], query_length: int) -> None:
         self._cache, self.sequence_ids, self.query_length = cache, sequence_ids, query_length
         self._sequences, self._new_pages, self._pages = sequences, new_pages, pages
-        self._old_pages = tuple(sequence.pages for sequence in sequences)
+        self._tail_copies = tail_copies
         self._lengths = tuple(sequence.length for sequence in sequences)
         self._active = True
         self._batch: PreparedKVBatch | None = None
@@ -264,6 +310,8 @@ class CacheReservation:
         with cache._lock:
             self._ensure_live()
             if self._batch is None:
+                if self._tail_copies:
+                    copy_kv_tails(cache._storage.tensors, self._tail_copies)
                 self._batch = prepare_kv_batch(self._pages, self._lengths, self.query_length,
                                                page_size=cache.page_size, phase=phase, device=cache.device,
                                                requires_torch_indices=cache._requires_torch_indices)
@@ -287,13 +335,18 @@ class CacheReservation:
         cache = self._cache
         with cache._lock:
             self._ensure_live()
-            for sequence, old_length, old_pages, new_pages in zip(
-                    self._sequences, self._lengths, self._old_pages, self._new_pages):
-                if commit:
-                    sequence.length = old_length + self.query_length
-                else:
-                    sequence.pages = old_pages
-                    cache._free_pages.extend(new_pages)
+            if commit:
+                if self._tail_copies and self._batch is None:
+                    raise RuntimeError("Prepare reservation views before committing a copied KV prefix")
+                for sequence, pages in zip(self._sequences, self._pages):
+                    sequence.pages = pages
+                    sequence.length += self.query_length
+                for source, _, _ in self._tail_copies:
+                    cache._drop_page(source)
+            else:
+                for page in self._new_pages:
+                    cache._drop_page(page)
+            for sequence in self._sequences:
                 sequence.reservation = None
             cache._reservations.remove(self)
             cache._prepared_views.pop(id(self._views), None)

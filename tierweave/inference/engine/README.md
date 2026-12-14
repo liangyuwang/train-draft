@@ -58,3 +58,24 @@ and commit each append. The engine consumes `PipelineExecution` rather than
 discovering GPT modules. Each stage's weight lease and append reservation cover
 only its local state; committed lengths still advance together after group-wide
 success. Training's pipeline schedules and optimizer policy are unchanged.
+
+Direct `score` calls use the same append and completion protocol. Ranks
+agree on the ordered score positions, query batch, mode and temperature
+during admission. A scoring call admits up to `max_batch_tokens` selected
+positions. A configured local memory budget covers coordinate tensors,
+gathered vocabulary rows, FP32 conversion and normalization on the selecting
+rank. The PP leader accounts for its receive buffers. Extra CPU download
+capacity is charged on the leader when the selected outputs exceed the
+ordinary host-transfer allowance. Admission uses the size of the current
+request. Top-k transfer carries both FP32 values and int64 IDs.
+The model still computes the full vocabulary projection on its execution
+device. TP/EP select on the replica leader and PP selects on the last stage
+before sending the selected tensors to the leader.
+
+`score_full` binds the same execution and selection graph to a complete batch
+with positions starting at zero and no KV reservation. A zero-page engine
+holds compute weights and forward resources for these calls. A cached engine
+can score a complete batch while its existing sequences remain live.
+`fork(parent_id, child_ids)` collectively creates new sequence IDs from a
+committed prefix. All participants agree the IDs, prefix length and weight
+version. Each rank shares its own TP/PP-local KV pages.

@@ -22,6 +22,15 @@ adapters accept fixed eval models and frozen computation buffers. Instances of
 `nbytes` and close only after engine completion. External-library caches are
 documented separately.
 
+`TorchModelAdapter(..., supports_score_full=True)` also accepts a complete
+batch starting at position zero. Its `call_kwargs` receives `positions=None`
+and `cache=None`. A score-only model can declare `cache_specs=()` and run on
+an `InferenceEngine` with `num_pages=0`. The adapter skips the cache-backend
+factory for that capacity and still prepares model computation resources.
+GPT declares this capability for stages whose attention components support
+uncached forward, including native TP attention. Explicit paged-only FlashInfer
+attention requires the cached `score` entry point.
+
 An optional `prepare_weights(lease)` setup hook consumes already loaded real
 weights. `TorchModelAdapter` forwards it to prepared compute resources through
 runtime's device-bound preparation helper; the engine confirms completion before

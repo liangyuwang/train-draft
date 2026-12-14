@@ -199,9 +199,13 @@ def gpt_adapter(model: Any, *, dtype: Any = None,
     if (output_dtype is not None and getattr(head, "_tierweave_component_info", None) is not None
             and output_dtype != getattr(torch, head_dtype)):
         raise ValueError("output_dtype differs from the selected GPT head contract")
+    blocks = getattr(model, "blocks", ())
+    local_blocks = tuple(blocks.values() if isinstance(blocks, (Mapping, torch.nn.ModuleDict)) else blocks)
     adapter = TorchModelAdapter(model,
         limits=ModelLimits(model.config.vocab_size, model.config.max_seq_len),
         cache_specs=specs, dtype=dtype, parameter_names=parameter_names,
+        supports_score_full=bool(local_blocks) and all(
+            getattr(getattr(block, "attention", None), "supports_uncached_forward", False) for block in local_blocks),
         parameter_dtypes=selected_dtypes,
         output_dtype=getattr(torch, head_dtype) if output_dtype is None else output_dtype,
         output_width=output_width,
@@ -336,8 +340,7 @@ def gpt_adapter(model: Any, *, dtype: Any = None,
 
     requests, automatic = {}, {}
     known = {spec.key: spec for spec in specs}
-    blocks = getattr(model, "blocks", ())
-    for block in blocks.values() if isinstance(blocks, (Mapping, torch.nn.ModuleDict)) else blocks:
+    for block in local_blocks:
         attention = getattr(block, "attention", None)
         request = getattr(attention, "cache_backend", None)
         if request is None:
@@ -365,7 +368,7 @@ def gpt_adapter(model: Any, *, dtype: Any = None,
     decode_eligible = (
         not compiled and not (graph_rows or graph_shapes) and adapter.parallel is None
         and isinstance(decode_recipe, PagedDecodeGraph)
-        and model.cache_specs_static and all(block.cache_specs_static for block in blocks)
+        and model.cache_specs_static and all(block.cache_specs_static for block in local_blocks)
         and (set(requests) | set(automatic)) == known.keys()
         and adapter.output_width == model.config.vocab_size
         and default_dtype == adapter.cache_dtype == adapter.output_dtype
@@ -388,9 +391,13 @@ def gpt_adapter(model: Any, *, dtype: Any = None,
             adapter._guards.add_attributes(module, ("_compiled_call_impl",))
         explicit_requests = dict(requests)
         def resolve_execution(operations, *, num_pages, page_size, max_batch_size):
-            from ..backends.flashinfer import supports_auto, default_decode_graph_batches, describe_memory
-
             nonlocal resolved
+            if not num_pages:
+                if decode_graph_batch_sizes:
+                    raise ValueError("Decode graphs require an engine with KV pages")
+                return ()
+
+            from ..backends.flashinfer import supports_auto, default_decode_graph_batches, describe_memory
             if decode_graph_batch_sizes and not adapter._all_resident:
                 raise ValueError("Model decode graphs require resident weight storage")
             selected = dict(explicit_requests)
@@ -473,7 +480,7 @@ def gpt_adapter(model: Any, *, dtype: Any = None,
 
         def describe_memory(*, num_pages, page_size):
             result = {}
-            if automatic and not resolved:
+            if num_pages and automatic and not resolved:
                 result["cache.auto"] = None
             batches = adapter._decode_batches if resolved else decode_graph_batch_sizes
             if batches:
@@ -483,7 +490,7 @@ def gpt_adapter(model: Any, *, dtype: Any = None,
                 result["decode_graph.payload"] = sum(batches) * (
                     16 + adapter.output_width * adapter.output_dtype.itemsize)
                 result["decode_graph.native_pool"] = None
-            elif not resolved and batches is None and decode_eligible and adapter._all_resident:
+            elif num_pages and not resolved and batches is None and decode_eligible and adapter._all_resident:
                 result["decode_graph.auto"] = None
             if graph_rows:
                 payload = 0
@@ -517,7 +524,7 @@ def gpt_adapter(model: Any, *, dtype: Any = None,
                 result["head_graph.native_pool"] = None
             cache_geometries = tuple(dict.fromkeys((known[key].schema, known[key].num_heads, known[key].head_dim)
                                                   for key in requests))
-            if cache_geometries:
+            if num_pages and cache_geometries:
                 from ..backends.flashinfer import describe_memory as describe_cache_memory
 
                 for index in range(len(cache_geometries)):

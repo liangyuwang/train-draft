@@ -17,15 +17,14 @@ from ...runtime.backends.torch import TorchBackend
 from ...runtime.executor import Executor
 from ...runtime.weights import Residency, WeightStore
 from ..state.cache import PagedKVCache
-from ..backends.generation import generation_output
-from ..contracts import GenerationRows, InferenceAdapter
+from ..backends.generation import selected_output
+from ..contracts import GenerationRows, InferenceAdapter, ScoreSelection, TokenScores
 from ..weights import load_weights
 from ..weight_source import WeightReader
 from .graph import build_execution_graph
 from .resources import plan_inference
 
 
-_FULL_LOGITS = object()
 _DECODE_POLL_SECONDS = 0.00002
 
 
@@ -144,14 +143,14 @@ class InferenceEngine:
                 try:
                     if prepare_weights is not None:
                         prepare_weights(probe)
-                    self.cache = PagedKVCache(adapter.cache_specs, num_pages=self.plan.num_pages,
-                                             page_size=self.plan.page_size,
-                                             max_seq_len=self.limits.max_seq_len, dtype=adapter.cache_dtype,
-                                             device=self.device, model_version=model_version,
-                                             backends=adapter.cache_backends)
-                    # The adapter can now borrow actual weights and an empty cache.
-                    if prepare_decode is not None:
-                        prepare_decode(probe, self.cache)
+                    if self.plan.num_pages:
+                        self.cache = PagedKVCache(adapter.cache_specs, num_pages=self.plan.num_pages,
+                                                 page_size=self.plan.page_size,
+                                                 max_seq_len=self.limits.max_seq_len, dtype=adapter.cache_dtype,
+                                                 device=self.device, model_version=model_version,
+                                                 backends=adapter.cache_backends)
+                        if prepare_decode is not None:
+                            prepare_decode(probe, self.cache)
                 except IncompleteNativeCompletion as cause:
                     self._drain_error = cause
                     cause.retain((self, probe))
@@ -260,11 +259,16 @@ class InferenceEngine:
         finally:
             self._lock.release()
 
+    def _sequence_cache(self) -> PagedKVCache:
+        if self.cache is None:
+            raise ValueError("Sequence operations require KV pages; this engine supports score_full only")
+        return self.cache
+
     def create(self, sequence_id: str) -> None:
         with self._exclusive():
             created, error = False, None
             try:
-                self.cache.create(sequence_id)
+                self._sequence_cache().create(sequence_id)
                 created = True
             except BaseException as cause:
                 error = cause
@@ -275,6 +279,27 @@ class InferenceEngine:
                     self.cache.release(sequence_id)
                 raise
 
+    def fork(self, parent_id: str, child_ids: Sequence[str]) -> None:
+        """Create distinct sequences that share the parent's committed prefix and model version."""
+        with self._exclusive():
+            created, error, descriptor = (), None, ()
+            try:
+                cache = self._sequence_cache()
+                if isinstance(child_ids, (str, bytes)):
+                    raise TypeError("child_ids must be a sequence of identities")
+                children = tuple(child_ids)
+                descriptor = (parent_id, cache.length(parent_id), children, self.model_version)
+                cache.fork(parent_id, children)
+                created = children
+            except BaseException as cause:
+                error = cause
+            try:
+                self._agree("fork", descriptor, error=error)
+            except BaseException:
+                for child in created:
+                    cache.release(child)
+                raise
+
     def release(self, sequence_id: str) -> None:
         with self._lock:
             if self._drain_error is not None:
@@ -282,7 +307,7 @@ class InferenceEngine:
             if not self._closed:
                 error, length = None, None
                 try:
-                    length = self.cache.length(sequence_id)
+                    length = self._sequence_cache().length(sequence_id)
                 except BaseException as cause:
                     error = cause
                 self._agree("release", (sequence_id, length, self.model_version), error=error)
@@ -290,7 +315,7 @@ class InferenceEngine:
 
     def cached_length(self, sequence_id: str) -> int:
         with self._exclusive():
-            return self.cache.length(sequence_id)
+            return self._sequence_cache().length(sequence_id)
 
     def prefill(self, sequence_ids: Sequence[str], tokens: Any) -> Any:
         return self._run(sequence_ids, tokens, "prefill")
@@ -306,9 +331,28 @@ class InferenceEngine:
         row orders. Empty parts and follower outputs are None. A negative ID
         identifies a nonfinite greedy row.
         """
-        return self._run(sequence_ids, tokens, phase, rows)
+        return self._run(sequence_ids, tokens, phase, GenerationRows, rows)
 
-    def _run(self, sequence_ids: Sequence[str], tokens: Any, phase: str, output: Any = _FULL_LOGITS) -> Any:
+    def score(self, sequence_ids: Sequence[str], tokens: Any, *, selection: ScoreSelection,
+              phase: str = "prefill") -> TokenScores | None:
+        """Append tokens and score selected query positions on the execution device.
+
+        All ranks of a replica supply identical inputs and selection. The leader
+        receives CPU tensors and followers receive None. Positions are relative
+        to this append, including when a sequence already has a cached prefix.
+        """
+        return self._run(sequence_ids, tokens, phase, ScoreSelection, selection)
+
+    def score_full(self, tokens: Any, *, selection: ScoreSelection) -> TokenScores | None:
+        """Score complete independent sequences from position zero without reading or writing KV.
+
+        This also works on a scoring-only engine constructed with num_pages=0.
+        As with score, all model ranks participate and only the leader returns scores.
+        """
+        return self._run((), tokens, "prefill", ScoreSelection, selection, full=True)
+
+    def _run(self, sequence_ids: Sequence[str], tokens: Any, phase: str,
+             selection_type: type | None = None, rows: Any = None, *, full: bool = False) -> Any:
         import torch
 
         with self._exclusive():
@@ -322,22 +366,32 @@ class InferenceEngine:
                     if isinstance(sequence_ids, (str, bytes)):
                         raise TypeError("sequence_ids must be a sequence of identities")
                     ids = tuple(sequence_ids)
-                    rows = None if output is _FULL_LOGITS else output
-                    if output is not _FULL_LOGITS:
-                        if not isinstance(rows, GenerationRows):
-                            raise TypeError("Compact generation requires a GenerationRows selection")
-                        rows.validate(len(ids))
+                    if selection_type is not None and not isinstance(rows, selection_type):
+                        raise TypeError(f"Expected a {selection_type.__name__} selection")
                     if phase not in ("prefill", "decode"):
                         raise ValueError("Cached inference phase must be prefill or decode")
                     if (not isinstance(tokens, torch.Tensor) or tokens.device.type != "cpu"
                             or tokens.dtype != torch.long or tokens.ndim != 2
-                            or tokens.shape[0] != len(ids) or not 0 < len(ids) <= self.max_batch_size
-                            or tokens.shape[1] < 1):
+                            or not 0 < tokens.shape[0] <= self.max_batch_size or tokens.shape[1] < 1
+                            or not full and tokens.shape[0] != len(ids)):
                         raise ValueError("tokens must be a nonempty CPU int64 [batch, query] tensor within max_batch_size")
+                    if full:
+                        if not getattr(self.adapter, "supports_score_full", False):
+                            raise ValueError("This adapter does not support score_full without a KV cache")
+                        if tokens.shape[1] > self.limits.max_seq_len:
+                            raise ValueError("Full sequence exceeds max_seq_len")
                     if phase == "decode" and tokens.shape[1] != 1:
                         raise ValueError("decode requires exactly one token per sequence")
                     if tokens.shape[0] * tokens.shape[1] > self.max_batch_tokens:
                         raise ValueError("Batch tokens exceed the prepared max_batch_tokens capacity")
+                    if isinstance(rows, GenerationRows):
+                        rows.validate(len(ids))
+                    elif isinstance(rows, ScoreSelection):
+                        rows.validate(tokens.shape[0], tokens.shape[1], self.limits.vocab_size, self.max_batch_tokens)
+                        leader = self.parallel is None or self.parallel.rank == 0
+                        selector = leader if self._pipeline is None else self.parallel.rank == self.parallel.group.size - 1
+                        self.plan.require_score_budget(rows, self.limits.vocab_size, self.adapter.output_dtype,
+                                                       select=selector, download=leader)
                     if tokens.min().item() < 0 or tokens.max().item() >= self.limits.vocab_size:
                         raise ValueError("Token identity is outside the model vocabulary")
                     # A one-token slice can be contiguous yet retain its source
@@ -345,10 +399,13 @@ class InferenceEngine:
                     layout = (torch.contiguous_format if phase == "decode" and self._wait_decode is not None
                               else torch.preserve_format)
                     staged = self._operations.stage_input(tokens.clone(memory_format=layout))
-                    lengths = tuple(self.cache.length(identifier) for identifier in ids)
-                    reservation = self.cache.reserve(ids, tokens.shape[1])
+                    lengths = ()
+                    if not full:
+                        cache = self._sequence_cache()
+                        lengths = tuple(cache.length(identifier) for identifier in ids)
+                        reservation = cache.reserve(ids, tokens.shape[1])
                     lease = self.weights.acquire_weights(self._keys, self.model_version)
-                    descriptor = (phase, ids, lengths, self.model_version, rows)
+                    descriptor = ("score_full" if full else phase, ids, lengths, self.model_version, rows)
                 except BaseException as cause:
                     error = cause
                 # Compare the actual private input copy; caller tensors may be
@@ -378,8 +435,13 @@ class InferenceEngine:
                 except BaseException:
                     self._failed = True
                     raise
-                reservation.commit()
-                return result.outputs["logits"]
+                if reservation is not None:
+                    reservation.commit()
+                output = result.outputs["logits"]
+                if selection_type is ScoreSelection:
+                    values, ids = output
+                    return None if values is None else TokenScores(values, ids)
+                return output
             except BaseException:
                 if self._drain_error is not None:
                     self._quarantined = (reservation, lease)
@@ -399,26 +461,27 @@ class InferenceEngine:
                 self._operations.wait_external_event(self._ready, context)
             if self._distributed is not None:
                 self._distributed.validate_context(context, signature=self.parallel.signature)
-            if self._wait_decode is not None:
+            if reservation is not None and self._wait_decode is not None:
                 self._wait_decode()
-            views = reservation.views(phase)
+            views = None if reservation is None else reservation.views(phase)
+            positions = None if reservation is None else reservation.positions
             inputs = self._operations.copy_input(tokens)
         except BaseException as cause:
             error = cause
         # Device metadata is prepared on the execution lane. All peers must
         # finish this local preparation before entering model collectives.
         self._agree("prepared", error=error)
-        return inputs, views
+        return inputs, positions, views
 
     def _compute(self, context: Any) -> Any:
-        inputs, views = self._prepare_compute(context)
-        _, reservation, lease, _, rows = context.bindings
-        logits = self.adapter.forward(inputs, lease, positions=reservation.positions, cache=views)
+        inputs, positions, views = self._prepare_compute(context)
+        _, _, lease, _, rows = context.bindings
+        logits = self.adapter.forward(inputs, lease, positions=positions, cache=views)
         if rows is None:
             return logits
         if self.parallel is not None and self.parallel.rank != 0:
             return None, None
-        return generation_output(logits, rows, (*inputs.shape, self.limits.vocab_size))
+        return selected_output(logits, rows, (*inputs.shape, self.limits.vocab_size))
 
     def _download(self, context: Any) -> Any:
         source = "compute" if self._pipeline is None else "pipeline.logits"
@@ -450,7 +513,8 @@ class InferenceEngine:
                 self._failed = True
                 raise
             self._wait_decode = None
-            self.cache.close()
+            if self.cache is not None:
+                self.cache.close()
             if self._distributed is not None:
                 self._distributed.close()
             if self._pipeline is not None:

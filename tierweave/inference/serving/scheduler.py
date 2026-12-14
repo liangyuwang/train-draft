@@ -73,6 +73,8 @@ class InferenceServing:
             raise ValueError("Distributed serving requires an explicit CPU control_store")
         if engine.parallel is None and control_store is not None:
             raise ValueError("A control store is only used by a distributed serving group")
+        if engine.cache is None:
+            raise ValueError("Generation serving requires an engine with KV pages")
         maximum = engine.max_batch_size
         batch = maximum if max_batch_size is None else max_batch_size
         configuration_error = None

@@ -22,6 +22,36 @@ class InferenceAdapterTests(unittest.TestCase):
         self.addCleanup(value.close)
         return value
 
+    def test_pure_scorer_needs_no_cache_schema_or_backend(self):
+        from tierweave.inference import InferenceEngine, ModelLimits, ScoreSelection, TorchModelAdapter
+
+        torch = self.torch
+        model = torch.nn.Embedding(7, 7).eval()
+        def kwargs(positions, cache):
+            self.assertIsNone(positions)
+            self.assertIsNone(cache)
+            return {}
+
+        adapter = TorchModelAdapter(model, limits=ModelLimits(7, 10), cache_specs=(), call_kwargs=kwargs,
+                                    supports_score_full=True, prepare_backends=self.fail)
+        tokens = torch.tensor([[3, 2, 3]])
+        with InferenceEngine(adapter, num_pages=0) as engine:
+            result = engine.score_full(tokens, selection=ScoreSelection(((0, 1),)))
+            torch.testing.assert_close(result.values, model(tokens)[:, 1])
+            self.assertNotIn("adapter.cache_backends", dict(engine.plan.persistent_bytes))
+
+    def test_paged_only_attention_rejects_zero_pages_before_native_preparation(self):
+        from tierweave.inference import InferenceEngine, gpt_adapter, plan_inference
+        from tierweave.modeling.gpt import build_gpt, GPTComponents
+
+        model = build_gpt(self.model.config, GPTComponents(attention="flashinfer")).eval()
+        adapter = gpt_adapter(model, dtype=self.torch.float16)
+        with patch.object(adapter, "prepare", side_effect=AssertionError("native preparation")):
+            with self.assertRaisesRegex(ValueError, "score_full"):
+                plan_inference(adapter, num_pages=0)
+            with self.assertRaisesRegex(ValueError, "score_full"):
+                InferenceEngine(adapter, num_pages=0)
+
     def test_explicit_recipe_must_match_runtime_weights_and_activation(self):
         from tierweave.inference.adapters import gpt_adapter
         from tierweave.modeling.gpt.components.registry import bind_component_contract

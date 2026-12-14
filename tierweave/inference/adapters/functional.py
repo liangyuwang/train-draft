@@ -17,7 +17,7 @@ from ..contracts import ModelLimits, DistributedExecution
 from .guards import PreparedModelGuards
 
 
-def _cached_kwargs(positions: Any, cache: Mapping[str, Any]) -> Mapping[str, Any]:
+def _cached_kwargs(positions: Any, cache: Mapping[str, Any] | None) -> Mapping[str, Any]:
     return {"positions": positions, "cache": cache}
 
 
@@ -26,6 +26,8 @@ class TorchModelAdapter:
 
     No ``model.config`` or ``model.cache_specs`` method is required. ``call_kwargs``
     translates explicit positions/cache to the module's keyword arguments.
+    Set ``supports_score_full`` if the same mapping accepts positions=None,
+    cache=None for a complete, independent forward starting at position zero.
     Registered buffers are frozen computation inputs, copied once at prepare;
     mutation during forward is rejected. Models must not mutate parameters or
     unguarded computation settings. Diagnostic counters are not computation
@@ -59,7 +61,8 @@ class TorchModelAdapter:
                  parameter_dtypes: Mapping[str, Any] | None = None,
                  output_dtype: Any = None, cache_dtype: Any = None, output_width: int | None = None,
                  buffer_dtypes: Mapping[str, Any] | None = None,
-                 call_kwargs: Callable[[Any, Mapping[str, Any]], Mapping[str, Any]] = _cached_kwargs,
+                 call_kwargs: Callable[[Any, Mapping[str, Any] | None], Mapping[str, Any]] = _cached_kwargs,
+                 supports_score_full: bool = False,
                  prepare_backends: Callable[[Any], Mapping[str, Any]] | None = None,
                  prepare_compute: Callable[[Any], Any] | None = None,
                  describe_memory: Callable[..., Mapping[str, int | None]] | None = None,
@@ -69,6 +72,9 @@ class TorchModelAdapter:
 
         if not isinstance(limits, ModelLimits):
             raise TypeError("limits must be explicit ModelLimits")
+        if type(supports_score_full) is not bool:
+            raise TypeError("supports_score_full must be a boolean")
+        self.supports_score_full = supports_score_full
         if parallel is not None and not isinstance(parallel, DistributedExecution):
             raise TypeError("parallel must be a prepared DistributedExecution")
         output_width = limits.vocab_size if output_width is None else output_width
@@ -77,7 +83,7 @@ class TorchModelAdapter:
         self.output_width = output_width
         self.parallel = parallel
         specs = tuple(cache_specs)
-        if not specs or any(not isinstance(spec, KVCacheSpec) for spec in specs):
+        if (not specs and not supports_score_full) or any(not isinstance(spec, KVCacheSpec) for spec in specs):
             raise TypeError("cache_specs must explicitly declare KVCacheSpec values")
         if len({spec.key for spec in specs}) != len(specs):
             raise ValueError("Cache state identities must be unique")
@@ -197,8 +203,11 @@ class TorchModelAdapter:
         The returned immutable description participates in setup agreement.
         """
         self.check()
-        if any(type(value) is not int or value < 1 for value in (num_pages, page_size, max_batch_size)):
-            raise ValueError("Execution selection requires positive cache and batch capacity")
+        if (type(num_pages) is not int or num_pages < 0
+                or any(type(value) is not int or value < 1 for value in (page_size, max_batch_size))):
+            raise ValueError("Execution selection requires valid cache and batch capacity")
+        if not num_pages and not self.supports_score_full:
+            raise ValueError("A zero-page engine requires an adapter that supports score_full")
         capacity = (device_operations.device, num_pages, page_size, max_batch_size, self._all_resident)
         if self._resolved_execution is not None:
             previous, description = self._resolved_execution
@@ -221,15 +230,15 @@ class TorchModelAdapter:
         Names beginning with ``host.`` declare persistent CPU storage; all other
         entries belong to the execution device. Unknown host costs remain None.
         """
-        if any(type(value) is not int or value < 1 for value in (num_pages, page_size)):
-            raise ValueError("Memory requirements need positive cache capacity")
+        if type(num_pages) is not int or num_pages < 0 or type(page_size) is not int or page_size < 1:
+            raise ValueError("Memory requirements need a valid cache capacity")
         self.check()
         buffers = {id(value): value for value in self._original_buffers.values()}
         requirements = {"frozen_buffers": sum(value.numel() * self._buffer_dtypes[identifier].itemsize
                                                for identifier, value in buffers.items())}
         if self._describe_memory is None:
             extra = {}
-            if self._prepare_backends is not None:
+            if num_pages and self._prepare_backends is not None:
                 extra["cache_backends"] = None
             if self._prepare_compute is not None:
                 extra["compute_backends"] = None
@@ -274,7 +283,8 @@ class TorchModelAdapter:
                             self._device, dtype=self._buffer_dtypes[id(value)], copy=True)
                     self._buffers[name] = by_identity[id(value)]
             self._buffer_versions = tuple((value, value._version) for value in by_identity.values())
-            backends = {} if self._prepare_backends is None else dict(self._prepare_backends(device_operations))
+            with_cache = self._resolved_execution is None or self._resolved_execution[0][1] > 0
+            backends = dict(self._prepare_backends(device_operations)) if with_cache and self._prepare_backends else {}
             self.cache_backends = MappingProxyType(backends)
             if not set(backends).issubset(spec.key for spec in self.cache_specs):
                 raise ValueError("Backend state identities must belong to the adapter's declared cache")
@@ -329,14 +339,14 @@ class TorchModelAdapter:
         """Batch sizes available for whole-model replay after successful preparation."""
         return self._decode_batches if self.wait_decode is not None else ()
 
-    def forward(self, tokens: Any, lease: Any, *, positions: Any, cache: Mapping[str, Any]) -> Any:
+    def forward(self, tokens: Any, lease: Any, *, positions: Any, cache: Mapping[str, Any] | None) -> Any:
         import torch
 
         if self._closed or self._device is None:
             raise RuntimeError("Prepare the inference adapter before execution")
         if lease.released:
             raise RuntimeError("Inference requires a live weight lease")
-        if self._decode is not None:
+        if cache is not None and self._decode is not None:
             result = self._decode.run(tokens, positions, cache, lease)
             if result is not None:
                 return result
@@ -350,7 +360,7 @@ class TorchModelAdapter:
                                      kwargs=self._call_kwargs(positions, cache))
         if any(value._version != version for value, version in self._buffer_versions):
             raise RuntimeError("Inference model mutated a frozen computation buffer")
-        if (not isinstance(result, torch.Tensor) or result.shape != (*positions.shape, self.output_width)
+        if (not isinstance(result, torch.Tensor) or result.shape != (*tokens.shape[:2], self.output_width)
                 or result.dtype != self.output_dtype or result.device != self._device):
             raise ValueError("Adapted model logits or pipeline hidden states must match batch/query, "
                              "declared width, dtype and device")

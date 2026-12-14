@@ -11,7 +11,7 @@ pools and completion reuse [runtime backends](../../runtime/backends/README.md).
 | [torch.py](torch.py) | Runtime-backed KV storage, per-call tensor geometry, mutation guards and paged computation views |
 | [computation.py](computation.py) | `PreparedComputation`: selected component instances, weight-version binding and bounded native graph preparation/replay/retirement |
 | [decode.py](decode.py) | Whole-model decode variants over stable weights, metadata, workspace and KV pages |
-| [generation.py](generation.py) | Device-side last-position row selection, greedy token IDs and finite-score checks |
+| [generation.py](generation.py) | Device-side selection of generation rows, greedy token IDs, and position-specific logits or log probabilities |
 | [flashinfer.py](flashinfer.py) | Prepared optional FlashInfer workspace, wrappers and paged attention execution |
 | [distributed.py](distributed.py) | Borrowed Gloo/NCCL control binding, bounded leader command broadcast, all-rank call agreement and native TP/EP completion adaptation |
 | [pipeline.py](pipeline.py) | `PipelineTransport`: prepared stage-boundary payloads, shared P2P/broadcast operations and tracked runtime completion |

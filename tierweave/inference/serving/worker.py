@@ -19,6 +19,8 @@ def run_serving_worker(engine: Any, *, control_store: Any) -> None:
         raise ValueError("run_serving_worker requires a nonleader distributed engine")
     if control_store is None:
         raise ValueError("Distributed serving requires an explicit CPU control_store")
+    if engine.cache is None:
+        raise ValueError("Generation serving requires an engine with KV pages")
     commands = engine._distributed
     commands.prepare_commands(engine.max_batch_size, engine.limits.max_seq_len,
                               control_store=control_store)

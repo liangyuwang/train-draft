@@ -75,7 +75,7 @@ def _expect_rejected(call):
 def _equivalence(group, process_group, device):
     import torch
     import torch.distributed as dist
-    from tierweave.inference import GenerationRows, InferenceEngine, InferenceServing, WeightSource
+    from tierweave.inference import GenerationRows, InferenceEngine, InferenceServing, ScoreSelection, WeightSource
     from tierweave.inference.adapters.gpt import gpt_adapter
 
     for official, gated in ((False, False), (True, False), (False, True)):
@@ -139,6 +139,16 @@ def _equivalence(group, process_group, device):
                                                rtol=3e-5, atol=3e-6)
                 else:
                     assert outputs == (None, None)
+                scored = engine.score(("agent", "other"), torch.tensor([[7, 1], [9, 3]]),
+                                      selection=ScoreSelection(((1, 0), (0, 1)), token_ids=(3, 4)))
+                if engine.parallel.rank == 0:
+                    other = _reference(reference, history["other"] + [2, 9, 3], 2)
+                    agent = _reference(reference, history["agent"] + [5, 7, 1], 2)
+                    expected = torch.stack((other.log_softmax(-1)[0, 0, 3], agent.log_softmax(-1)[0, 1, 4]))
+                    torch.testing.assert_close(scored.values, expected, atol=3e-6, rtol=3e-5)
+                    assert scored.token_ids is None
+                else:
+                    assert scored is None
 
             engine.release("other")
             engine.create("recycled")
@@ -191,6 +201,13 @@ def _admission(group, process_group, rank):
         torch.testing.assert_close(engine.prefill(("one",), tokens), _reference(reference, [1, 2, 3], 3),
                                    rtol=3e-5, atol=3e-6)
         before_pages = engine.cache.used_pages
+        _expect_rejected(lambda: engine.fork("one", ("branch",) if rank == 0 else ("other-branch",)))
+        # A failed all-rank fork leaves the proposed child available for a retry.
+        engine.fork("one", ("branch",))
+        assert engine.cached_length("branch") == 3 and engine.cache.used_pages == before_pages
+        branch = engine.decode(("branch",), torch.tensor([[7]]))
+        torch.testing.assert_close(branch, _reference(reference, [1, 2, 3, 7], 1), rtol=3e-5, atol=3e-6)
+        engine.release("branch")
 
         def unchanged():
             assert engine.cache.length("one") == 3

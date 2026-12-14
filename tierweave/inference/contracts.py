@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Mapping, NamedTuple, Protocol
+from typing import Any, Literal, Mapping, NamedTuple, Protocol
 
 from ..core.communication import GroupSpec
 from ..core.pipeline_layout import PipelineLayout
@@ -97,6 +97,62 @@ class GenerationRows(NamedTuple):
             raise ValueError("Greedy and sampling rows must be disjoint")
 
 
+class ScoreSelection(NamedTuple):
+    """Positions (batch row, offset in this append) in the caller's desired order.
+
+    Omit both token_ids and top_k for raw vocabulary logits. Otherwise return
+    FP32 log probabilities normalized over the full vocabulary at temperature.
+    """
+
+    positions: tuple[tuple[int, int], ...]
+    token_ids: tuple[int, ...] | None = None
+    top_k: int | None = None
+    temperature: float = 1.0
+
+    @property
+    def mode(self) -> Literal["logits", "token_log_probs", "top_k"]:
+        if self.top_k is not None:
+            return "top_k"
+        return "token_log_probs" if self.token_ids is not None else "logits"
+
+    def output_shapes(self, vocab_size: int) -> tuple[tuple[int, ...], tuple[int, ...] | None]:
+        """Value and optional ID shapes for an admitted selection."""
+        count = len(self.positions)
+        if self.top_k is not None:
+            shape = (count, self.top_k)
+            return shape, shape
+        return ((count,) if self.mode == "token_log_probs" else (count, vocab_size)), None
+
+    def validate(self, batch_size: int, query_length: int, vocab_size: int, max_positions: int) -> None:
+        if type(self.positions) is not tuple or len(self.positions) > max_positions:
+            raise ValueError("Score positions must be a tuple within max_batch_tokens")
+        for position in self.positions:
+            if (type(position) is not tuple or len(position) != 2
+                    or any(type(index) is not int for index in position)
+                    or not 0 <= position[0] < batch_size or not 0 <= position[1] < query_length):
+                raise ValueError("Score positions must be (batch row, query offset) within this append")
+        if self.top_k is not None:
+            if self.token_ids is not None or type(self.top_k) is not int or not 1 <= self.top_k <= vocab_size:
+                raise ValueError("top_k requires 1 <= k <= vocab_size and excludes token_ids")
+        if self.token_ids is not None and (type(self.token_ids) is not tuple
+                or len(self.token_ids) != len(self.positions)
+                or any(type(i) is not int or not 0 <= i < vocab_size for i in self.token_ids)):
+            raise ValueError("token_ids requires one valid vocabulary ID for each score position")
+        # Normal FP32 scalars behave consistently on devices that flush subnormals.
+        if (type(self.temperature) not in (int, float)
+                or not 2.0**-126 <= self.temperature <= float.fromhex("0x1.fffffep+127")):
+            raise ValueError("Score temperature must be within the positive normal FP32 range")
+        if self.mode == "logits" and self.temperature != 1:
+            raise ValueError("Raw logits require temperature=1")
+
+
+class TokenScores(NamedTuple):
+    """Selected CPU logits or log probabilities; top-k includes matching int64 IDs."""
+
+    values: Any
+    token_ids: Any | None
+
+
 class WeightAdapter(Protocol):
     """Canonical model weights, their storage bindings and validation at setup."""
 
@@ -133,6 +189,9 @@ class InferenceAdapter(WeightAdapter, Protocol):
     shorter completion polling for that call, including a later replay miss.
     Parameter dtypes describe individual physical slots, including quantized
     payloads and scales. Logits and KV storage have independent dtype contracts.
+    Adapters may declare ``supports_score_full=True`` to accept full sequences
+    with implicit positions starting at zero and ``cache=None``. A zero-page
+    plan for these adapters omits all persistent KV and decode-only resources.
     """
 
     limits: ModelLimits
@@ -146,8 +205,9 @@ class InferenceAdapter(WeightAdapter, Protocol):
         """Persistent bytes by name; host. names declare CPU placement, None is unknown."""
         ...
     def prepare(self, device_operations: Any) -> None: ...
-    def forward(self, tokens: Any, lease: Any, *, positions: Any, cache: Mapping[str, Any]) -> Any: ...
+    def forward(self, tokens: Any, lease: Any, *, positions: Any, cache: Mapping[str, Any] | None) -> Any: ...
     def close(self) -> None: ...
 
 
-__all__ = ("WeightAdapter", "InferenceAdapter", "ModelLimits", "DistributedExecution", "PipelineExecution", "GenerationRows")
+__all__ = ("WeightAdapter", "InferenceAdapter", "ModelLimits", "DistributedExecution", "PipelineExecution",
+           "GenerationRows", "ScoreSelection", "TokenScores")

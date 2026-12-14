@@ -106,6 +106,183 @@ class InferenceEngineTests(unittest.TestCase):
         self.assertEqual(engine.cache.used_pages, 0)
         self.assertEqual(engine.cached_length("a"), 0)
 
+    def test_score_selects_query_positions_before_download(self):
+        from dataclasses import replace
+        from tierweave.inference import ScoreSelection, TokenScores
+
+        torch = self.torch
+        engine = self.engine()
+        names = ("a", "b")
+        prefixes = ([4, 5], [7])
+        tokens = torch.tensor([[1, 9, 6], [8, 2, 4]])
+        positions = ((1, 2), (0, 0), (1, 2), (0, 1))
+        expected = torch.stack([
+            self.full(torch.tensor([prefixes[row] + tokens[row].tolist()]))[0, len(prefixes[row]) + offset]
+            for row, offset in positions
+        ])
+        temperature = 1.7
+        log_probs = (expected.float() / temperature).log_softmax(-1)
+        ids = (3, 5, 8, 1)
+        top_values, top_ids = log_probs.topk(3)
+        for selection, values, indices in (
+            (ScoreSelection(positions), expected, None),
+            (ScoreSelection(positions, token_ids=ids, temperature=temperature),
+             log_probs[torch.arange(len(positions)), list(ids)], None),
+            (ScoreSelection(positions, top_k=3, temperature=temperature), top_values, top_ids),
+        ):
+            with self.subTest(selection=selection):
+                for name, prefix in zip(names, prefixes):
+                    engine.create(name)
+                    engine.prefill((name,), torch.tensor([prefix]))
+                copied = []
+                operations = engine._operations
+
+                def copy_to_host(value, context):
+                    copied.append((tuple(value.shape), value.dtype))
+                    return operations.copy_to_host(value, context)
+
+                with patch.object(engine, "_operations", replace(operations, copy_to_host=copy_to_host)):
+                    result = engine.score(names, tokens, selection=selection)
+                self.assertIsInstance(result, TokenScores)
+                torch.testing.assert_close(result.values, values, atol=1e-6, rtol=1e-5)
+                parts = [values]
+                if indices is None:
+                    self.assertIsNone(result.token_ids)
+                else:
+                    torch.testing.assert_close(result.token_ids, indices)
+                    parts.append(indices)
+                self.assertCountEqual(copied, [(tuple(t.shape), t.dtype) for t in parts])
+                for name, prefix in zip(names, prefixes):
+                    self.assertEqual(engine.cached_length(name), len(prefix) + tokens.size(1))
+                    engine.release(name)
+
+    def test_invalid_score_keeps_cache_reusable_and_empty_score_advances_it(self):
+        from tierweave.inference import ScoreSelection
+
+        engine = self.engine()
+        engine.create("a")
+        tokens = self.torch.tensor([[6, 5]])
+        for fields in (
+            {"positions": ((0, 2),)}, {"positions": ((1, 1),)}, {"positions": ((0, -1),)},
+            {"positions": ((True, 1),)}, {"token_ids": (2, 3)}, {"token_ids": (-1,)},
+            {"positions": ((0, 0),) * (engine.max_batch_tokens + 1)},
+            {"top_k": self.config.vocab_size + 1}, {"top_k": 2, "token_ids": (3,)},
+            {"top_k": 1, "temperature": 0}, {"top_k": 1, "temperature": float("nan")},
+            {"top_k": 2, "temperature": 1e-40},
+            {"temperature": 2.},
+        ):
+            with self.subTest(fields=fields), self.assertRaises((TypeError, ValueError)):
+                selection = ScoreSelection(**{"positions": ((0, 0),), **fields})
+                engine.score(("a",), tokens, selection=selection)
+            self.assertEqual(engine.cached_length("a"), 0)
+            self.assertEqual(engine.cache.used_pages, 0)
+            self.assertTrue(all(entry.active_leases == 0 for entry in engine.weights.entries.values()))
+        empty = engine.score(("a",), tokens, selection=ScoreSelection(positions=(), top_k=2))
+        self.assertEqual(tuple(empty.values.shape), (0, 2))
+        self.assertEqual(tuple(empty.token_ids.shape), (0, 2))
+        self.assertEqual(engine.cached_length("a"), 2)
+        result = engine.score(("a",), self.torch.tensor([[7]]), phase="decode",
+                              selection=ScoreSelection(positions=((0, 0),)))
+        self.torch.testing.assert_close(result.values, self.full(self.torch.tensor([[6, 5, 7]]))[:, -1],
+                                       atol=1e-6, rtol=1e-5)
+
+    def test_score_full_runs_all_selections_without_allocating_kv(self):
+        from tierweave.inference import InferenceServing, ScoreSelection
+
+        torch = self.torch
+        with patch("tierweave.inference.state.cache.allocate_kv_storage", side_effect=AssertionError("KV allocation")):
+            engine = self.engine(num_pages=0, max_batch_size=2, max_batch_tokens=8)
+            self.assertIsNone(engine.cache)
+            self.assertEqual(dict(engine.plan.persistent_bytes)["kv_cache"], 0)
+            with self.assertRaisesRegex(ValueError, "KV pages"):
+                InferenceServing(engine)
+            tokens = torch.tensor([[2, 4, 6], [7, 5, 3]])
+            positions = ((1, 2), (0, 1), (1, 2))
+            logits = self.full(tokens)
+            expected = torch.stack([logits[r, c] for r, c in positions])
+            normalized = (expected / .7).log_softmax(-1)
+            ids = (2, 9, 5)
+            top_values, top_ids = normalized.topk(3)
+            for selection, values, indices in (
+                (ScoreSelection(positions), expected, None),
+                (ScoreSelection(positions, token_ids=ids, temperature=.7), normalized[range(3), list(ids)], None),
+                (ScoreSelection(positions, top_k=3, temperature=.7), top_values, top_ids),
+                (ScoreSelection((), token_ids=()), torch.empty(0), None),
+            ):
+                result = engine.score_full(tokens, selection=selection)
+                torch.testing.assert_close(result.values, values, rtol=1e-5, atol=1e-6)
+                self.assertFalse(result.values.requires_grad)
+                if indices is None:
+                    self.assertIsNone(result.token_ids)
+                else:
+                    torch.testing.assert_close(result.token_ids, indices)
+            with self.assertRaises(ValueError):
+                engine.score_full(tokens, selection=ScoreSelection(((1, 3),)))
+            self.assertTrue(all(entry.active_leases == 0 for entry in engine.weights.entries.values()))
+
+    def test_score_full_is_independent_of_live_prefix_and_page_capacity(self):
+        from tierweave.inference import ScoreSelection
+
+        torch = self.torch
+        engine = self.engine(num_pages=1, page_size=3)
+        engine.create("active")
+        engine.prefill(("active",), torch.tensor([[4, 2]]))
+        self.assertEqual(engine.cache.num_free_pages, 0)
+        tokens = torch.tensor([[1, 3, 5, 7, 9]])
+        with patch.object(engine.cache, "reserve", side_effect=AssertionError("stateless score reserved pages")):
+            scores = engine.score_full(tokens, selection=ScoreSelection(((0, 4),)))
+        torch.testing.assert_close(scores.values, self.full(tokens)[:, -1], rtol=1e-5, atol=1e-6)
+        self.assertEqual(engine.cached_length("active"), 2)
+        actual = engine.decode(("active",), torch.tensor([[8]]))
+        torch.testing.assert_close(actual, self.full(torch.tensor([[4, 2, 8]]))[:, -1:], rtol=1e-5, atol=1e-6)
+
+    def test_fork_branches_diverge_and_parent_can_be_released(self):
+        torch = self.torch
+        engine = self.engine(num_pages=4, page_size=2)
+        engine.create("parent")
+        prefix = [1, 6, 3]
+        engine.prefill(("parent",), torch.tensor([prefix]))
+        engine.fork("parent", ("a", "b", "c"))
+        self.assertEqual(engine.cache.used_pages, 2)
+        engine.release("parent")
+        continuations = [7, 2, 9]
+        actual = engine.decode(("a", "b", "c"), torch.tensor(continuations)[:, None])
+        expected = self.full(torch.tensor([prefix + [token] for token in continuations]))[:, -1:]
+        torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-6)
+        self.assertEqual(engine.cache.used_pages, 4)
+        # A second decode reads the private tail written by each branch.
+        engine.release("b")
+        actual = engine.decode(("c",), torch.tensor([[8]]))
+        torch.testing.assert_close(actual, self.full(torch.tensor([prefix + [9, 8]]))[:, -1:], rtol=1e-5, atol=1e-6)
+        for name in ("a", "c"):
+            engine.release(name)
+        self.assertEqual(engine.cache.used_pages, 0)
+
+    def test_full_vocab_top_k_checks_output_budget_before_kv_reservation(self):
+        from tierweave.inference import ScoreSelection, gpt_adapter, plan_inference
+
+        capacity = dict(num_pages=4, page_size=2, max_batch_size=1, max_batch_tokens=2)
+        ordinary = plan_inference(gpt_adapter(self.model), **capacity)
+        engine = self.engine(**capacity, memory_budget_bytes=ordinary.accounted_bytes)
+        engine.create("a")
+        tokens = self.torch.tensor([[2, 4]])
+        with self.assertRaises(MemoryError):
+            engine.score(("a",), tokens, selection=ScoreSelection(((0, 0), (0, 1)), top_k=self.config.vocab_size))
+        self.assertEqual(engine.cached_length("a"), 0)
+        self.assertEqual(engine.cache.used_pages, 0)
+        self.torch.testing.assert_close(engine.prefill(("a",), tokens), self.full(tokens), rtol=1e-5, atol=1e-6)
+
+    def test_small_temperature_keeps_large_positive_tied_logits_normalized(self):
+        from tierweave.inference import ScoreSelection
+        from tierweave.inference.backends.generation import selected_output
+
+        logits = self.torch.tensor([[[1000., 999., 1000.]]])
+        selection = ScoreSelection(((0, 0),), top_k=2, temperature=1e-37)
+        values, ids = selected_output(logits, selection, tuple(logits.shape))
+        expected = (logits[:, 0].double() / selection.temperature).log_softmax(-1)
+        self.assertEqual(set(ids.flatten().tolist()), {0, 2})
+        self.torch.testing.assert_close(values, expected.gather(1, ids).float())
+
     def test_device_greedy_uses_cpu_sampler_precision_ties_and_finite_checks(self):
         from tierweave.inference.backends.generation import generation_output
         from tierweave.inference import GenerationRows

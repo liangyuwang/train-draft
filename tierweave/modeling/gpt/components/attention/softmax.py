@@ -122,6 +122,7 @@ def _attention(config: GPTConfig, *, sdpa: bool, linear_factory: Callable[..., A
 
     class CausalAttention(nn.Module):
         cache_spec_static = True
+        supports_uncached_forward = True
 
         def __init__(self):
             super().__init__()
@@ -938,6 +939,7 @@ def _build_tensor_parallel_attention(
 
     class TensorParallelAttention(nn.Module):
         cache_spec_static = mesh is None
+        supports_uncached_forward = True
 
         def __init__(self):
             super().__init__()

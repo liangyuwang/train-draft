@@ -233,6 +233,24 @@ class FlashInferDecodeGraphTests(unittest.TestCase):
                 self.assertEqual(events[index + 1:index + 5], ["append", "run"] * 2,
                                  "Both layers must use the prepared plan inside one replay")
 
+    def test_decode_replay_reads_current_fork_page_tables(self):
+        from tierweave.inference import ScoreSelection
+
+        torch = self.torch
+        engine, reference = self.engine()
+        engine.create("prompt")
+        engine.prefill(("prompt",), torch.tensor([[3, 4, 5]]))
+        with self.assertRaisesRegex(ValueError, "score_full"):
+            engine.score_full(torch.tensor([[3, 4, 5]]), selection=ScoreSelection(((0, 2),)))
+        engine.fork("prompt", ("left", "right"))
+        engine.release("prompt")
+        self.assertEqual(engine.cache.used_pages, 2)
+        with torch.no_grad():
+            for appended, rows in (([7, 9], [[3, 4, 5, 7], [3, 4, 5, 9]]),
+                                   ([1, 2], [[3, 4, 5, 7, 1], [3, 4, 5, 9, 2]])):
+                result = engine.decode(("left", "right"), torch.tensor(appended)[:, None])
+                torch.testing.assert_close(result, reference(torch.tensor(rows))[:, -1:], rtol=.003, atol=.003)
+
     def test_compact_greedy_output_uses_one_whole_model_replay(self):
         from tierweave.inference import GenerationRows
 
@@ -247,6 +265,24 @@ class FlashInferDecodeGraphTests(unittest.TestCase):
             self.torch.testing.assert_close(ids, reference(tokens)[:, -1].argmax(-1))
         self.assertIsNone(scores)
         self.assertEqual(engine.cached_length("sequence"), 3)
+
+    def test_decode_replay_produces_fp32_selected_log_prob_from_fp16_logits(self):
+        from tierweave.inference import ScoreSelection
+
+        torch = self.torch
+        engine, _ = self.engine(batches=(1,))
+        ids = ("score", "oracle")
+        tokens = torch.tensor([[6, 5, 2]])
+        for name in ids:
+            engine.create(name)
+            engine.prefill((name,), tokens[:, :2])
+        result = engine.score(("score",), tokens[:, 2:], phase="decode",
+                              selection=ScoreSelection(((0, 0),), token_ids=(3,), temperature=.7))
+        logits = engine.decode(("oracle",), tokens[:, 2:])
+        self.assertEqual(logits.dtype, torch.float16)
+        torch.testing.assert_close(result.values, (logits[:, 0].float() / .7).log_softmax(-1)[:, 3])
+        self.assertIsNone(result.token_ids)
+        self.assertEqual(self.graphs[0].calls, 2)
 
     def test_prepared_decode_rejects_changed_model_before_replay_or_fallback(self):
         torch = self.torch

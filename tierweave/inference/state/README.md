@@ -12,6 +12,12 @@ read/write semantics; runtime-backed allocations hold physical storage.
 Cache and reservation remain together because they share the same page ledger
 and lock. A reservation owns its appended pages until the
 [engine](../engine/README.md) confirms completion and commits or rolls back.
+An idle sequence can fork its committed prefix into new sequence IDs. The
+children and parent initially share all pages. A writer that needs its own
+partly filled tail copies the committed slots on the inference compute lane.
+When every owner appends in one batch, one writer keeps the original tail.
+Commit publishes the new page tables. Rollback preserves the original prefix.
+Releasing the last reference returns a page to the local pool.
 Model-facing views are invocation-scoped and come from the
 [tensor backend](../backends/torch.py). No request batching, sampling or tool
 lifecycle is managed here; those policies belong to

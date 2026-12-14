@@ -193,7 +193,8 @@ _CAPABILITIES = CapabilityCatalog((
         evidence=_tests("tests/test_virtual_pipeline_planning.py"),
     ),
     CapabilitySpec("inference", "unsupported", "TrainingEngine does not orchestrate inference; use the separate tierweave.inference engine."),
-    CapabilitySpec("distillation", "unsupported", "Teacher/student distillation workflows are not implemented."),
+    CapabilitySpec("distillation", "unsupported", "The training engine accepts caller-defined losses. "
+                   "The caller orchestrates teacher scoring and student updates."),
     CapabilitySpec("parallel.cp", "implemented", "Native causal SDPA exchanges K/V across contiguous sequence chunks.",
                    conditions=("Explicit process groups, equal nonempty chunks and dropout=0.",
                                "Joint TP × CP shards heads on TP rows and exchanges their K/V on CP columns."),

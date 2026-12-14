@@ -65,6 +65,33 @@ advance KV, including intermediate prefill rows that request no output.
 Device argmax preserves first-index ties. A negative ID marks a nonfinite
 greedy row, which serving rejects if the request is still live.
 
+For token scoring, call `engine.score(sequence_ids, tokens, selection=..., phase="prefill")`.
+A `ScoreSelection` specifies ordered `(batch_row, query_offset)` pairs within this
+append. A position may appear more than once. The engine advances the same KV
+transaction as ordinary prefill or decode. Each rank supplies the same
+selection. The replica leader receives a `TokenScores` result on the host.
+
+For a complete batch, `engine.score_full(tokens, selection=...)` gives each
+row its own causal context starting at position zero. It uses the same
+selection, output transfer and weight-version agreement as incremental
+scoring. It runs without sequence IDs, cache writes or a reservation. Choose
+`num_pages=0` when constructing a scoring-only engine to omit persistent KV
+storage. The full forward still computes the keys and values needed for
+attention and uses the configured batch-token and memory budgets.
+
+| Selection for N positions | Returned values | Returned token IDs |
+| --- | --- | --- |
+| Positions only | Raw logits of shape `[N, vocab]` in the model output dtype | None |
+| One token ID per position | FP32 log probability of each specified token, shape `[N]` | None |
+| `top_k=k` | FP32 log probabilities, shape `[N, k]` | Corresponding int64 IDs |
+
+Both log-probability modes normalize over the full vocabulary. The temperature
+must be in the positive normal FP32 range. Raw logits use the default
+temperature of one. For a causal LM,
+to score token `x[t+1]` on a fresh sequence, select query position `t` and
+request token ID `x[t+1]`. The model computes its usual logits on device.
+Selection takes place there before host download.
+
 The model must already be in eval mode, with fixed structure and computation
 settings throughout the engine lifetime. Cached execution enters
 `torch.inference_mode` on the runtime worker. Direct engine calls require a serial
@@ -136,8 +163,10 @@ limits, including `max_batch_tokens`, must agree.
 The report distinguishes persistent payloads, bounded named per-call payloads,
 host persistent staging/backing/transfers, and unknown costs. It includes computation weights, KV
 pool storage, adapter-declared buffers/workspaces, distributed agreement storage,
-input/logit payload capacity and PP boundary payloads. Host output capacity
-covers either full logits or compact generation results. Row selection and
+input/logit payload capacity and PP boundary payloads. The base host output
+capacity covers full logits or compact generation results. An explicit
+`score` call also checks its selected rows, normalization and output payloads
+against the configured budget at admission. Row selection and
 finite-score reduction use additional temporary device workspace. A CUDA budget excludes
 the separately reported host bytes; a CPU budget includes them. An owned CPU
 `WeightStore` has separate backing and computation copies, so both count.
@@ -345,7 +374,7 @@ Every rank holds only its declared stage weights and layer KV. The first stage
 embeds token IDs, intermediate boundaries carry `[batch, query, hidden]` tensors,
 and the last stage projects logits. Positions and local cache views remain
 explicit. Direct prefill/decode broadcasts last-stage logits to every rank.
-Generation sends the selected outputs from the last stage to the leader.
+Generation and token scoring send the selected outputs from the last stage to the leader.
 Weight loading retains
 canonical `blocks.N` keys; a checkpoint recipe supplies only those local keys.
 
@@ -679,8 +708,9 @@ including empty sessions. Length/capacity validation includes existing history
 and the pending token. Scheduling can pass a blocked queue head to run a fitting
 continuation. If retained caches alone prevent admission and no active job can
 free budget, the blocked job fails with `MemoryError` while its previous session
-history remains intact. Release a session and resubmit to reclaim capacity;
-there is no eviction, offload, prefix lookup or branch sharing yet.
+history remains intact. Release a session and resubmit to reclaim capacity.
+Direct engine callers can explicitly fork a sequence. The serving scheduler
+tracks a separate history for each session.
 
 Cancelling a queued turn preserves its previous session history. Cancelling an
 admitted turn closes that session after the current engine call completes;
@@ -870,15 +900,17 @@ are references for generation/append/branch composition and prefix reuse. The
 useful distinction for TierWeave is that completing a generation job need not
 end the lifetime of reusable sequence state. The implemented
 [retained-session lifecycle](#retained-sessions-for-agent-turns) now supports
-tool-wait/resume through the same serving worker. Automatic prefix reuse and
-shared branches remain future work.
+tool-wait/resume through the same serving worker. Direct engine users can
+fork a committed sequence on its replica. Children start at the parent's
+length. The cache counts page references and copies the partial tail when
+branches append independently. Once the engine confirms completion, release
+makes pages with no remaining owners available to the next sequence.
 
 Future work should proceed in this order, without introducing placeholder APIs:
 
-1. Add prefix indexing and shared branch references with copy-on-write for changed
-   tails. Reuse requires identical token, position, mask, schema and weight-version
-   semantics. Releasing a request drops its reference; physical reclamation also
-   requires completion of submitted work and absence of other live references.
+1. Add automatic prefix indexing over histories eligible for reuse. Lookup must
+   match token, position, mask, schema and weight-version semantics. An explicit
+   fork already inherits those properties from its parent.
 2. Add eviction, offload and reload, followed by more efficient packed batching,
    stochastic device sampling and overlap. Keep logical policies in inference and native
    device operations in backends. HTTP can wrap the same in-process lifecycle.
@@ -915,8 +947,9 @@ KV offload nor SSD offload is implemented by this design agreement.
 Today, a retained session reuses its own history across turns. Independent
 sessions that start from the same prompt each run prefill and allocate KV for
 that prompt. Concurrent requests can already share a batch, and each retained
-session stays on its original replica. The following design applies to future
-prefix sharing, scheduling and KV offload.
+session stays on its original replica. The engine's explicit fork supports
+application-managed branching. Serving-level prefix lookup and KV offload
+are future scheduling work.
 
 - **Multi-agent branches.** When a coordinator gives several agents the same
   document and different instructions, prefill the common token prefix once on
@@ -996,9 +1029,10 @@ in generic weight storage, model math or the present cache allocator.
 
 Cross-layer sharing remains model composition's responsibility: one producer
 writes and consumers read the same identity. The view separates append from read;
-default GPT still gives each attention block its own state. Shared producer/
-consumer models, compressed/recurrent state, YOCO and shared prefixes are not
-implemented. New state formats need explicit model contracts and compatible
+default GPT still gives each attention block its own state. Sequence forks
+share pages for the existing KV schema. Shared producer/consumer models,
+compressed/recurrent state and YOCO require further work.
+New state formats need explicit model contracts and compatible
 allocators, rather than an assumption of an independent K/V pair for every layer.
 The current allocator supports `attention.kv.nhd.v1`; accepting another model
 through `TorchModelAdapter` does not by itself add compressed or recurrent state

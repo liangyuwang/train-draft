@@ -124,6 +124,83 @@ class PagedKVCacheTests(unittest.TestCase):
         reservation.commit()
         self.assertEqual((cache.length("a"), cache.length("b")), (5, 3))
 
+    def test_fork_shares_prefix_then_separates_all_writers_in_a_tight_pool(self):
+        cache = self.cache((self.spec, KVCacheSpec("other", 2, 1)), num_pages=4)
+        cache.create("parent")
+        initial = self.reserve(cache, ("parent",), 3)
+        old_pages = self.append(initial, [[1, 2, 3]])[self.spec.key].batch.pages[0]
+        initial.commit()
+        cache.fork("parent", ("a", "b"))
+        self.assertEqual(cache.used_pages, 2)
+        # Three histories share the full first page. Two extra pages suffice
+        # to isolate three writes into the partly filled second page.
+        ids = ("a", "parent", "b")
+        append = self.reserve(cache, ids, 1)
+        views = self.append(append, [[4], [5], [6]], phase="decode")
+        for view in views.values():
+            pages = view.batch.pages
+            self.assertEqual({row[0] for row in pages}, {old_pages[0]})
+            self.assertEqual(len({row[1] for row in pages}), 3)
+            self.assertIn(old_pages[1], {row[1] for row in pages})
+            key, value, _ = view.read()
+            self.torch.testing.assert_close(key[:, :, 0, 0], self.torch.tensor(
+                [[1., 2., 3., 4.], [1., 2., 3., 5.], [1., 2., 3., 6.]]))
+            self.torch.testing.assert_close(value, -key)
+        append.commit()
+        for seq, used in (("parent", 3), ("b", 2), ("a", 0)):
+            cache.release(seq)
+            self.assertEqual(cache.used_pages, used)
+
+    def test_fork_rollback_keeps_shared_history_when_parent_is_released(self):
+        cache = self.cache(num_pages=3, page_size=4)
+        cache.create("parent")
+        initial = self.reserve(cache, ("parent",), 3)
+        self.append(initial, [[1, 2, 3]])
+        initial.commit()
+        cache.fork("parent", ("a", "b"))
+        # Two writers would need two copies plus two fresh overflow pages.
+        with self.assertRaises(MemoryError):
+            cache.reserve(("a", "b"), 2)
+        failed = self.reserve(cache, ("a",), 2)
+        with self.assertRaisesRegex(RuntimeError, "active reservation"):
+            cache.fork("a", ("busy",))
+        cache.release("parent")
+        self.append(failed, [[88, 99]])
+        failed.rollback()
+        self.assertEqual((cache.length("a"), cache.length("b"), cache.used_pages), (3, 3, 1))
+        retry = self.reserve(cache, ("b",), 2)
+        cache.release("a")
+        # The reservation alone now owns the old page until copy and commit.
+        view = self.append(retry, [[4, 5]])[self.spec.key]
+        self.assertEqual(view.read()[0][0, :, 0, 0].tolist(), [1, 2, 3, 4, 5])
+        retry.commit()
+        self.assertEqual(cache.used_pages, 2)
+        cache.release("b")
+        self.assertEqual(cache.num_free_pages, 3)
+
+    def test_fork_admission_is_atomic_and_aligned_pages_need_no_copy(self):
+        cache = self.cache(num_pages=3)
+        cache.create("root")
+        cache.fork("root", ("parent",))
+        cache.release("root")
+        initial = self.reserve(cache, ("parent",), 2)
+        self.append(initial, [[1, 2]])
+        initial.commit()
+        for children in ((), ["a"], ("a", "a"), ("a", "parent"), ("a", "")):
+            with self.assertRaises(ValueError):
+                cache.fork("parent", children)
+        with self.assertRaises(KeyError):
+            cache.fork("missing", ("a",))
+        cache.fork("parent", ("a",))
+        cache.fork("a", ("b",))
+        cache.release("parent")
+        both = self.reserve(cache, ("a", "b"), 1)
+        with patch("tierweave.inference.state.cache.copy_kv_tails", side_effect=AssertionError("aligned fork copy")):
+            view = self.append(both, [[3], [4]])[self.spec.key]
+        self.assertEqual(view.read()[0][:, :, 0, 0].tolist(), [[1, 2, 3], [1, 2, 4]])
+        both.commit()
+        self.assertEqual(cache.used_pages, 3)
+
     def test_rollback_preserves_prefix_and_reclaims_only_new_pages(self):
         cache = self.cache(num_pages=3)
         cache.create("a")

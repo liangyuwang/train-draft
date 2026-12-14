@@ -13,7 +13,8 @@ from typing import Any
 
 from ...compiler.preview import ExecutionPlanPreview, describe_execution_plan
 from ...runtime.backends.device import get_device_capabilities
-from ..contracts import InferenceAdapter
+from ..backends.generation import score_output_specs
+from ..contracts import InferenceAdapter, ScoreSelection
 from ..state.cache import validate_cache_geometry
 from .graph import build_execution_graph
 
@@ -80,6 +81,37 @@ class InferencePlan:
                               f"exceeding memory_budget_bytes={self.memory_budget_bytes}; "
                               "reduce KV pages or batch token capacity. Unknown costs are additional.")
 
+    def require_score_budget(self, selection: ScoreSelection, vocab_size: int, output_dtype: Any, *,
+                             select: bool, download: bool) -> None:
+        """Admit the extra execution or receive payloads owned by this rank."""
+        if self.memory_budget_bytes is None or not (select or download):
+            return
+        n = len(selection.positions)
+        specs = score_output_specs(selection, vocab_size, output_dtype)
+        output = sum(prod(spec[0]) * spec[1].itemsize for spec in specs if spec is not None)
+        extra = output  # Selected result, or its receive buffers on the PP leader.
+        if select:
+            extra += n * 16  # Two int64 coordinates per selected position.
+            mode = selection.mode
+            if mode != "logits":
+                score_dtype = specs[0][1]
+                rows = n * vocab_size
+                extra += rows * output_dtype.itemsize  # Gather before normalization.
+                extra += rows * score_dtype.itemsize  # Normalized log probabilities.
+                if output_dtype != score_dtype:
+                    extra += rows * score_dtype.itemsize  # Cast before normalization.
+                if selection.temperature < 1:
+                    extra += n * score_dtype.itemsize  # Row maxima before sharpening.
+                if mode == "token_log_probs":
+                    extra += n * 8
+        if download and self.device_type == "cpu":
+            # The base CPU budget already covers one ordinary output download.
+            extra += max(0, output - self.host_transfer_bytes)
+        required = self.accounted_bytes + extra
+        if required > self.memory_budget_bytes:
+            raise MemoryError(f"Selected scores require {required} accounted bytes, "
+                              f"exceeding memory_budget_bytes={self.memory_budget_bytes}")
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "device_type": self.device_type,
@@ -111,7 +143,13 @@ def plan_inference(adapter: InferenceAdapter, *, device_type: str = "cpu",
     ``fits_budget``; engine setup enforces it through ``require_budget``.
     """
     get_device_capabilities(device_type)
-    validate_cache_geometry(adapter.cache_specs, num_pages, page_size, adapter.limits.max_seq_len)
+    _integer(num_pages, "num_pages", minimum=0)
+    if num_pages:
+        validate_cache_geometry(adapter.cache_specs, num_pages, page_size, adapter.limits.max_seq_len)
+    else:
+        _integer(page_size, "page_size")
+        if not getattr(adapter, "supports_score_full", False):
+            raise ValueError("A zero-page engine requires an adapter that supports score_full")
     max_batch_size = _integer(max_batch_size, "max_batch_size")
     if memory_budget_bytes is not None:
         _integer(memory_budget_bytes, "memory_budget_bytes")
@@ -152,8 +190,8 @@ def plan_inference(adapter: InferenceAdapter, *, device_type: str = "cpu",
         call += (("pipeline_hidden", 2 * max_batch_tokens * parallel.pipeline.hidden_size
                   * adapter.output_dtype.itemsize),)
     unknown = tuple("adapter." + name for name, value in declared.items() if value is None) + (
-        "model_activations_and_workspace", "cache_metadata_and_dense_history", "generation_selection_workspace",
-        "native_communication_workspace", "allocator_overhead", "weight_layout_padding",
+        "model_activations_and_workspace", *(("cache_metadata_and_dense_history",) if num_pages else ()),
+        "generation_selection_workspace", "native_communication_workspace", "allocator_overhead", "weight_layout_padding",
     )
     # Production builders own topology. Inspection has no executable binding;
     # compiler serialization drops the sentinel action along with all actions.

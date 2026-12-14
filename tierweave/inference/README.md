@@ -7,7 +7,7 @@ There is no dependency on training.
 
 | Source | Responsibility |
 | --- | --- |
-| [contracts.py](contracts.py) | Model-independent adapter, limits, distributed execution and `GenerationRows` output selection |
+| [contracts.py](contracts.py) | Model-independent adapter, limits, distributed execution, `GenerationRows` and `ScoreSelection` |
 | [adapters](adapters/README.md) | Prepared model admission, parameter injection and GPT adaptation |
 | [backends](backends/README.md) | Prepared component/native graph resources, paged tensor access, cache-specific kernels/workspaces and native distributed control adaptation |
 | [backends/connection.py](backends/connection.py) | `ServingClient` / `serve_connection`: serving endpoints over a caller-established trusted connection |
@@ -25,6 +25,52 @@ Generation records and handles do not import the scheduler; the router and
 connection backend reuse them directly. These feature packages keep resource
 ownership intact: the engine owns one execution transaction, the scheduler
 owns request/session state, and backends own their prepared native resources.
+
+## Scoring token positions
+
+With `engine.create("a")` and `engine.create("b")` already called, score the
+next-token distributions at two positions of the new batch.
+
+```python
+from tierweave.inference import ScoreSelection
+
+selection = ScoreSelection(positions=((0, 2), (1, 0)), top_k=8, temperature=2.0)
+targets = engine.score(("a", "b"), tokens, selection=selection)
+```
+
+Here `tokens` is a CPU int64 tensor of shape `[2, query_length]` with at least
+three query positions. Positions follow caller order, allow repeats and start
+at zero within this append. The replica leader receives CPU
+`targets.values` and `targets.token_ids` of shape `[2, 8]`. Values are FP32 log
+probabilities normalized over the entire vocabulary at the supplied temperature
+(a finite positive normal FP32 value).
+The selected probabilities may sum to less than one. Followers receive `None`.
+Set `token_ids=(id_a, id_b)` to get one log probability per position, or pass
+positions alone at temperature one for raw vocabulary logits in the model's
+output dtype. Both return `targets.token_ids=None`. An empty position tuple
+advances KV and returns tensors with zero rows. The caller releases each
+sequence when finished. See [engine admission](engine/README.md).
+
+For a complete sequence whose KV will have no further consumers, use
+`score_full(tokens, selection=...)`. Each row starts at position zero.
+The selection and result follow the same contract as `score`. This call also
+works alongside live sequences without consuming their pages. Set
+`num_pages=0` on a scoring-only engine to omit the entire KV pool.
+
+```python
+from tierweave.inference import InferenceEngine, gpt_adapter
+
+with InferenceEngine(gpt_adapter(model), num_pages=0) as teacher:
+    targets = teacher.score_full(tokens, selection=selection)
+```
+
+To generate several continuations, prefill a parent once and call
+`engine.fork("prompt", ("left", "right"))` before appending the first
+divergent tokens. Each child inherits the parent's committed length and
+shares its pages. An append to a shared partial page uses copy-on-write.
+The parent and children can be continued or released in any order. Retain
+the last prompt logits if they are needed to sample each branch's first
+token. A fork inherits KV state only, within the same engine and weight version.
 
 ## Comparing inference implementations
 
@@ -71,8 +117,8 @@ release, and service close releases all its sessions. One session permits one
 live job, while idle sessions retain pages without occupying a batch slot. See
 the [session contract](../../docs/inference_design.md#retained-sessions-for-agent-turns)
 for pending-token handling, capacity and cancellation. Distributed serving and DP replica
-routing compose these same interfaces. HTTP, prefix sharing and session migration
-are not implemented.
+routing compose these same interfaces. Explicit forks belong to the direct
+engine API. Serving sessions retain their own histories on their original replicas.
 
 `plan_inference(adapter, ...)` previews local engine resource capacities and the
 execution graph before allocating engine weights, KV or native workspaces. The

@@ -59,10 +59,9 @@ class PipelineTransport:
         if tensor is not None and (not isinstance(tensor, torch.Tensor) or tensor.device != self.device):
             raise ValueError("Pipeline payload must be a tensor on the execution device")
         if dtype == torch.int64:
-            # Generation returns a token per selected greedy row. Model stage
-            # boundaries use the shared floating-point TensorSpec below.
-            if len(shape) != 1 or type(shape[0]) is not int or shape[0] < 1:
-                raise ValueError("Pipeline token IDs require a nonempty vector")
+            # Generation IDs have shape [rows]; top-k scores return [positions, k] IDs.
+            if len(shape) not in (1, 2) or any(type(n) is not int or n < 0 for n in shape):
+                raise ValueError("Pipeline token IDs require a vector or matrix shape")
             if tensor is None:
                 return torch.empty(shape, dtype=dtype, device=self.device)
             if tensor.dtype != dtype or tuple(tensor.shape) != shape:

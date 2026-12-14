@@ -1,5 +1,18 @@
 # Validation boundaries
 
+## Uncached scoring and explicit KV forks
+
+The [engine tests](../tests/test_inference_engine.py) compare `score_full`
+against full-sequence PyTorch logits, selected token log probabilities and
+top-k. They run with zero KV pages and alongside a live sequence in a full
+pool. [Cache tests](../tests/test_inference_cache.py) cover shared aligned
+and partial pages, independent writes, failed admission, rollback, and
+releasing a parent while its children still hold the prefix.
+The [TP](../tests/test_inference_tp.py) and [PP](../tests/test_inference_pipeline.py)
+comparisons check fork agreement and divergent continuations on real Gloo
+ranks. Decode replay also exercises forked page tables with the existing
+[FlashInfer test backend](../tests/test_inference_flashinfer_graph.py).
+
 ## Local attention training benchmark
 
 On 2026-12-13, eager and SDPA ran full-sequence causal attention on an Apple
