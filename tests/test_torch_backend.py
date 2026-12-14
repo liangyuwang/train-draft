@@ -63,8 +63,6 @@ class CloseDrainTests(unittest.TestCase):
 
     def backend(self, *completions):
         backend = object.__new__(TorchBackend)
-        backend._closed = False
-        backend._drain_error = None
         backend._execution_lease = _ExecutionLease()
         backend._pending = list(completions)
         backend._pool = mock.Mock()

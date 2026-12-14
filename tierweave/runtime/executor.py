@@ -7,7 +7,7 @@ import math
 import threading
 import time
 from collections import deque
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
@@ -473,11 +473,10 @@ class ThreadBackend:
             raise ValueError("workers must be a positive integer")
         if not isinstance(profile, bool):
             raise ValueError("profile must be a boolean")
-        self._pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="tierweave-cpu")
-        self._communication_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tierweave-cpu-comm")
-        self._pending: list[_FutureCompletion] = []
-        self._closed = False
         self._execution_lease = _ExecutionLease()
+        self._pool = self._execution_lease.worker_pool(workers, "tierweave-cpu")
+        self._communication_pool = self._execution_lease.worker_pool(1, "tierweave-cpu-comm")
+        self._pending: list[_FutureCompletion] = []
         self.profiler = RuntimeProfiler() if profile else None
         self._execution_bindings: Any = None
         self._graph_running = False
@@ -519,7 +518,7 @@ class ThreadBackend:
     def can_submit(self, task: Task, dependencies: Sequence[Completion]) -> bool:
         if task.coalesced:
             raise ValueError("ThreadBackend does not support coalesced NCCL communication")
-        if self._closed:
+        if self._execution_lease.admission_closed:
             raise RuntimeError("Backend is closed")
         if task.fused is not None:
             raise ValueError("ThreadBackend does not implement fused distributed protocols")
@@ -582,10 +581,9 @@ class ThreadBackend:
         return completion
 
     def close(self) -> None:
-        if self._closed:
-            return
-        self._execution_lease.close()
-        self._closed = True
+        self._execution_lease.close(self._drain)
+
+    def _drain(self) -> BaseException | None:
         first_error: BaseException | None = None
         for completion in self._pending:
             if completion._error is not None:
@@ -601,9 +599,7 @@ class ThreadBackend:
         self._pool.shutdown(wait=True, cancel_futures=False)
         self._communication_pool.shutdown(wait=True, cancel_futures=False)
         self._pending.clear()
-        self._execution_lease.retire_after_drain()
-        if first_error is not None:
-            raise first_error
+        return first_error
 
     def __enter__(self) -> ThreadBackend:
         return self

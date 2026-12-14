@@ -1,9 +1,12 @@
 """Explicit backend adapters for declared fused distributed operations."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
-from threading import Lock, get_ident
+from dataclasses import dataclass
+from threading import Lock, get_ident, local
+from traceback import clear_frames
+from types import TracebackType
 from typing import Callable, Iterator
 
 from ..core.graph import Lane, TaskContext
@@ -14,12 +17,22 @@ class _ExecutionLease:
 
     def __init__(self) -> None:
         self._lock = Lock()
+        self._worker = local()
         self._owner: int | None = None
         self._submitting: int | None = None
         self._submission_depth = 0
         self._failed = False
-        self._closed = False
+        self.admission_closed = False
+        self._closing = False
+        self._close_error: tuple[BaseException, TracebackType | None] | None = None
         self._retirements: set[Callable[[], None]] | None = set()
+
+    def worker_pool(self, workers: int, name: str) -> ThreadPoolExecutor:
+        """Mark each dedicated worker once so it cannot join its own pool."""
+        def mark_worker() -> None:
+            self._worker.active = True
+
+        return ThreadPoolExecutor(max_workers=workers, thread_name_prefix=name, initializer=mark_worker)
 
     def retire_on_close(self, callback: Callable[[], None]) -> Callable[[], None]:
         """Arm a fallback for a lease normally released by a later graph task."""
@@ -44,7 +57,7 @@ class _ExecutionLease:
 
     def acquire(self) -> None:
         with self._lock:
-            if self._closed:
+            if self.admission_closed:
                 raise RuntimeError("Backend is closed")
             if self._owner is not None or self._submission_depth:
                 raise RuntimeError("Backend already has an active execution or submission")
@@ -63,7 +76,7 @@ class _ExecutionLease:
     def submission(self) -> Iterator[None]:
         thread = get_ident()
         with self._lock:
-            if self._closed:
+            if self.admission_closed:
                 raise RuntimeError("Backend is closed")
             if self._failed:
                 raise RuntimeError("Backend execution failed; close it and create a new backend")
@@ -81,11 +94,43 @@ class _ExecutionLease:
                 if not self._submission_depth:
                     self._submitting = None
 
-    def close(self) -> None:
+    def close(self, drain: Callable[[], BaseException | None]) -> None:
+        """Report returned task errors once and retain failures of drain or retirement."""
         with self._lock:
-            if self._owner is not None or self._submission_depth:
-                raise RuntimeError("Cannot close a backend during an active execution or submission")
-            self._closed = True
+            if self._closing:
+                raise RuntimeError("Backend close is already in progress")
+            failure = self._close_error
+            if failure is None:
+                if self.admission_closed:
+                    return
+                if self._owner is not None or self._submission_depth:
+                    raise RuntimeError("Cannot close a backend during an active execution or submission")
+                if getattr(self._worker, "active", False):
+                    raise RuntimeError("A backend worker cannot close its own backend")
+                self.admission_closed = self._closing = True
+        if failure is not None:
+            # Reuse the original traceback without retaining every later caller.
+            error, origin = failure
+            raise error.with_traceback(origin)
+        # Workers and retirement callbacks may need the lease while close runs.
+        # Reject reentry instead of waiting on a caller we may need to join.
+        drained = False
+        try:
+            task_error = drain()
+            drained = True
+            self.retire_after_drain()
+        except BaseException as error:
+            failure = (error, error.__traceback__)
+            if drained:
+                # A failed callback must not keep completed callbacks alive.
+                clear_frames(error.__traceback__)
+            raise
+        finally:
+            with self._lock:
+                self._close_error = failure
+                self._closing = False
+        if task_error is not None:
+            raise task_error
 
 
 @dataclass(frozen=True)

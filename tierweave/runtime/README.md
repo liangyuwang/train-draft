@@ -101,6 +101,14 @@ run after every worker and device event has finished. An unconfirmed native
 completion keeps these leases and their storage alive. External kernels
 integrate through the [fused operation contract](../../docs/fused_operations.md).
 
+Call `close()` from outside the backend's worker pools after execution and
+submission have returned. One caller stops admission and waits for outstanding
+work and retirement callbacks. A concurrent or reentrant close, including a
+worker trying to close its own backend, raises `RuntimeError`. Once shutdown
+completes, further calls return immediately. The closing caller receives an
+unobserved task error once. If draining or a retirement callback fails, later
+calls raise the failure again without repeating cleanup.
+
 The executor can delegate completion polling to the backend using a snapshot
 in submission order. Torch's native path omits redundant same-stream waits and
 queries each stream only through its first unfinished event in a sweep.

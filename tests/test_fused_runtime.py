@@ -89,18 +89,109 @@ def backend_fixture(implementations=(), *, device="cuda", delays=()):
     backend.torch = SimpleNamespace(cuda=cuda)
     backend.device = SimpleNamespace(type=device)
     backend._streams = {lane: _Stream(lane, log) for lane in Lane if lane not in {Lane.CPU, Lane.CPU_COMM}}
-    backend._pool = ThreadPoolExecutor(max_workers=2)
-    backend._communication_pools = {domain: ThreadPoolExecutor(max_workers=1) for domain in ("cpu", "device")}
+    backend._execution_lease = _ExecutionLease()
+    backend._pool = backend._execution_lease.worker_pool(2, "test-cpu")
+    backend._communication_pools = {
+        domain: backend._execution_lease.worker_pool(1, f"test-{domain}-comm")
+        for domain in ("cpu", "device")
+    }
     backend._pending = []
     backend._last_cpu_communication = {}
-    backend._closed = False
-    backend._drain_error = None
-    backend._execution_lease = _ExecutionLease()
     backend._fused_implementations = MappingProxyType({item.protocol: item for item in implementations})
     return backend, cuda, log
 
 
 class FusedRuntimeTests(unittest.TestCase):
+    def test_direct_worker_cannot_wait_for_its_own_backend_to_close(self):
+        for backend in (ThreadBackend(), backend_fixture(device="cpu")[0]):
+            with self.subTest(backend=type(backend).__name__), backend:
+                for lane in (Lane.CPU, Lane.CPU_COMM, Lane.COMM):
+                    submitted = Event()
+
+                    def action(ctx):
+                        self.assertTrue(submitted.wait(5))
+                        with self.assertRaisesRegex(RuntimeError, "worker"):
+                            ctx.backend.close()
+
+                    task = Task("direct", lane, action, communication_order=None if lane is Lane.CPU else 0)
+                    completion = backend.submit(task, {})
+                    # Intercept a self-wait so a regression fails instead of hanging.
+                    wait = completion.wait
+                    with patch.object(completion, "wait", side_effect=AssertionError("worker waited on itself")):
+                        submitted.set()
+                        wait()
+                Executor(backend).run(TaskGraph())
+
+    def test_concurrent_close_cannot_acknowledge_unfinished_work_or_retirement(self):
+        for backend in (ThreadBackend(), backend_fixture(device="cpu")[0]):
+            with self.subTest(backend=type(backend).__name__), ThreadPoolExecutor(1) as callers:
+                waiting, finish, retired = Event(), Event(), Event()
+
+                def retire():
+                    with self.assertRaisesRegex(RuntimeError, "close.*in progress"):
+                        backend.close()
+                    retired.set()
+
+                def action(ctx):
+                    if not finish.wait(5):
+                        raise AssertionError("Test did not release its blocked action")
+                    # A worker submitted before close may still acquire a lease.
+                    ctx.backend.retire_on_close(retire)
+
+                task = Task("direct", Lane.CPU, action)
+                completion = backend.submit(task, {})
+                wait = completion.wait
+
+                def blocked_wait():
+                    waiting.set()
+                    return wait()
+
+                with patch.object(completion, "wait", blocked_wait):
+                    closing = callers.submit(backend.close)
+                    try:
+                        self.assertTrue(waiting.wait(5))
+                        with self.assertRaisesRegex(RuntimeError, "close.*in progress"):
+                            backend.close()
+                        with self.assertRaisesRegex(RuntimeError, "closed"):
+                            backend.submit(task, {})
+                        self.assertFalse(retired.is_set())
+                    finally:
+                        finish.set()
+                    closing.result(5)
+                self.assertTrue(retired.is_set())
+                with self.assertRaisesRegex(RuntimeError, "drained"):
+                    backend.retire_on_close(retire)
+                backend.close()
+
+    def test_overlapping_close_does_not_mask_unconfirmed_native_completion(self):
+        backend, cuda, _ = backend_fixture(delays=(None,))
+        retired, waiting, finish = Event(), Event(), Event()
+        backend.retire_on_close(retired.set)
+        completion = backend.submit(Task("direct", Lane.COMPUTE, lambda ctx: None), {})
+        failure = RuntimeError("native completion failed")
+
+        def synchronize():
+            waiting.set()
+            if not finish.wait(5):
+                raise AssertionError("Test did not release synchronization")
+            raise failure
+
+        with patch.object(cuda.events[0], "synchronize", synchronize), ThreadPoolExecutor(1) as callers:
+            closing = callers.submit(backend.close)
+            try:
+                self.assertTrue(waiting.wait(5))
+                with self.assertRaisesRegex(RuntimeError, "close.*in progress"):
+                    backend.close()
+            finally:
+                finish.set()
+            self.assertIs(closing.exception(5), failure)
+        with self.assertRaises(RuntimeError) as raised:
+            backend.close()
+        self.assertIs(raised.exception, failure)
+        self.assertEqual(backend._pending, [completion])
+        self.assertTrue(completion._retained)
+        self.assertFalse(retired.is_set())
+
     def test_backend_ownership_rejects_parallel_executors_and_foreign_submissions(self):
         started, finish = Event(), Event()
         seen = []
@@ -123,6 +214,8 @@ class FusedRuntimeTests(unittest.TestCase):
                     self.assertTrue(started.wait(5))
                     with self.assertRaisesRegex(RuntimeError, "active execution"):
                         Executor(backend).run(other)
+                    with self.assertRaisesRegex(RuntimeError, "active execution"):
+                        backend.close()
                     with self.assertRaisesRegex(RuntimeError, "execution owner"):
                         backend.submit(other.tasks["other"], {})
                 finally:

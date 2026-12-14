@@ -243,6 +243,14 @@ and failures during a collective; there is no communicator recovery. Unconfirmed
 completion keeps affected resources retained rather than returning their pages
 or weights to reuse. The caller initializes and retires its process groups.
 
+If the group rejects a `close()` vote while communication remains healthy,
+the engine remains usable. Once members agree to close, the engine rejects
+new work and individual sequence releases. A failure while closing the
+adapter, KV cache, control buffers or pipeline can be retried with `close()`.
+The engine resumes at the failed resource without repeating the vote or
+restarting completed cleanup steps. If the runtime cannot confirm completion,
+the engine retains the resources and reports the failure on later calls.
+
 For a two-process CPU/Gloo example, save the following as `tp_inference.py` and
 run `torchrun --standalone --nproc-per-node=2 tp_inference.py` from an environment
 where TierWeave and Torch are available:
@@ -625,6 +633,21 @@ engine close and can be reused for another service with the same bounds.
 Changes to prepared bounds require a new engine. Setup agrees leader policy
 errors before followers enter the command loop; later invalid commands are
 rejected collectively. Native failures keep uncertain resources retained.
+
+The leader checks the UTF-8 size of the JSON sequence ID list, including
+escaping and delimiters. A standalone request uses its request ID. A retained
+session uses its internal cache ID across turns. A sequence ID that cannot be
+encoded as UTF-8 or cannot fit alone raises `ValueError` before queue admission.
+The leader splits prefill and decode batches to fit both the identity and
+token budgets. Local serving has no command metadata limit.
+
+If every rank completes a vote rejecting a create, prefill or decode command,
+the leader fails the affected requests, releases their admitted sessions and
+continues serving other requests. It never replays a partially generated turn.
+A rejected release, a transport failure or an engine execution failure stops
+the service. A failed release is reported to the active handle's retirement
+waiter or the idle session's `release_session()` caller and again at shutdown.
+Shutdown never retries that release.
 
 `InferenceRouter` implements DP as independent serving replicas. Each endpoint
 may be a local `InferenceServing` or a `ServingClient` connected to a distributed leader.

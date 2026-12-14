@@ -172,8 +172,6 @@ class CudaCompletionPollingTests(unittest.TestCase):
         self.assertTrue(completion._retained)
 
         backend = self.backend
-        backend._closed = False
-        backend._drain_error = None
         backend._execution_lease = _ExecutionLease()
         backend._pending = [completion]
         backend._pool = Mock()

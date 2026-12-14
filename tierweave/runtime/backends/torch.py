@@ -7,7 +7,7 @@ backend does not initialize distributed state, select ranks, or install torch.
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future
 from threading import get_ident
 from types import MappingProxyType
 from typing import Any, Callable, Mapping, Sequence
@@ -238,11 +238,12 @@ class TorchBackend:
             if self.device.index is None:
                 self.device = torch.device("cuda", torch.cuda.current_device())
         self.device_operations = prepare_device_operations(self.device, torch_module=torch)
-        self._pool = ThreadPoolExecutor(max_workers=cpu_workers, thread_name_prefix="tierweave-cpu")
+        self._execution_lease = _ExecutionLease()
+        self._pool = self._execution_lease.worker_pool(cpu_workers, "tierweave-cpu")
         # A collective may wait for remote progress. It must never occupy
         # the workers needed by local producers and transfer consumers.
         self._communication_pools = {
-            domain: ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"tierweave-{domain}-comm")
+            domain: self._execution_lease.worker_pool(1, f"tierweave-{domain}-comm")
             for domain in ("cpu", "device")
         }
         self._streams: dict[Lane, Any] = {}
@@ -254,9 +255,6 @@ class TorchBackend:
                 }
         self._pending: list[Completion] = []
         self._last_cpu_communication: dict[str, Completion] = {}
-        self._closed = False
-        self._drain_error: BaseException | None = None
-        self._execution_lease = _ExecutionLease()
         self.profiler = RuntimeProfiler() if profile else None
         self._communication_groups: Any = None
         self._communication_enabled = False
@@ -330,7 +328,7 @@ class TorchBackend:
         """Bind the all-rank negotiated choice before certifying/executing graphs."""
         if type(concurrent) is not bool:
             raise TypeError("Communication concurrency must be a bool")
-        if (self._closed or getattr(self, "_execution_owner", None) is not None
+        if (self._execution_lease.admission_closed or getattr(self, "_execution_owner", None) is not None
                 or any(not completion.done() for completion in self._pending)):
             raise RuntimeError("Configure communication only at a drained backend boundary")
         capability = self.communication_capability(groups)
@@ -380,7 +378,7 @@ class TorchBackend:
 
     def validate_graph(self, graph: TaskGraph) -> None:
         """Reject unsupported protocols for the entire graph before any action."""
-        if self._closed:
+        if self._execution_lease.admission_closed:
             raise RuntimeError("Backend is closed")
         signature = graph.execution_signature()
         registry = self.fused_implementations
@@ -456,7 +454,7 @@ class TorchBackend:
         return self._streams[lane]
 
     def can_submit(self, task: Task, dependencies: Sequence[Completion]) -> bool:
-        if self._closed:
+        if self._execution_lease.admission_closed:
             raise RuntimeError("Backend is closed")
         if getattr(self, "_execution_owner", None) != get_ident():
             self._implementation(task)
@@ -523,7 +521,7 @@ class TorchBackend:
                 or type(self).submit is not TorchBackend.submit or "submit" in self.__dict__
                 or type(self)._submit is not TorchBackend._submit or "_submit" in self.__dict__):
             return self.submit(task, dependencies)
-        if self._closed:
+        if self._execution_lease.admission_closed:
             raise RuntimeError("Backend is closed")
         return self._submit(task, dependencies, ready=True)
 
@@ -619,12 +617,9 @@ class TorchBackend:
 
     def close(self) -> None:
         """Drain this backend's work before releasing buffers and worker threads."""
-        if self._closed:
-            if self._drain_error is not None:
-                raise self._drain_error
-            return
-        self._execution_lease.close()
-        self._closed = True
+        self._execution_lease.close(self._drain)
+
+    def _drain(self) -> BaseException | None:
         first_error: BaseException | None = None
         drain_error: BaseException | None = None
         unfinished: list[Completion] = []
@@ -646,12 +641,9 @@ class TorchBackend:
             pool.shutdown(wait=True, cancel_futures=False)
         self._pending = unfinished
         if drain_error is not None:
-            self._drain_error = drain_error
             raise drain_error
         self._release_device()
-        self._execution_lease.retire_after_drain()
-        if first_error is not None:
-            raise first_error
+        return first_error
 
     def __enter__(self) -> TorchBackend:
         return self

@@ -346,6 +346,53 @@ class GraphTests(unittest.TestCase):
             backend.close()
         backend.close()
 
+    def test_failed_retirement_cannot_be_acknowledged_or_replayed(self):
+        backend = ThreadBackend()
+        retired = []
+        failure = RuntimeError("retirement failed")
+
+        def fail():
+            retired.append("failed")
+            raise failure
+
+        backend.retire_on_close(fail)
+        backend.retire_on_close(lambda: retired.append("other"))
+        for _ in range(2):
+            with self.assertRaises(RuntimeError) as raised:
+                backend.close()
+            self.assertIs(raised.exception, failure)
+        self.assertCountEqual(retired, ["failed", "other"])
+
+    def test_failed_retirement_does_not_accumulate_callers_or_completed_callbacks(self):
+        import gc
+        import weakref
+
+        backend = ThreadBackend()
+        failure = RuntimeError("retirement failed")
+
+        def fail():
+            raise failure
+
+        def attempt():
+            caller = threading.Event()
+            try:
+                backend.close()
+            except RuntimeError as error:
+                self.assertIs(error, failure)
+                return weakref.ref(caller)
+            self.fail("Failed retirement was acknowledged")
+
+        completed = threading.Event()
+        reference = weakref.ref(completed)
+        backend.retire_on_close(completed.set)
+        backend.retire_on_close(fail)
+        del completed
+        callers = [attempt() for _ in range(6)]
+        gc.collect()
+        # The original failure and the latest raise can still have live frames.
+        self.assertTrue(all(ref() is None for ref in callers[1:-1]))
+        self.assertIsNone(reference())
+
 
 class SimulationTests(unittest.TestCase):
     def test_same_lane_serializes_and_zero_duration_finishes(self):

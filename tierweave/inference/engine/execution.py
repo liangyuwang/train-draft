@@ -63,6 +63,7 @@ class InferenceEngine:
         self._lock = Lock()
         self._closed = False
         self._failed = False
+        self._pending_close: list[Any] | None = None
         self._drain_error: BaseException | None = None
         self._quarantined: Any = None
         self._distributed = None
@@ -253,7 +254,7 @@ class InferenceEngine:
         if not self._lock.acquire(blocking=False):
             raise RuntimeError("InferenceEngine is already in use; serialize engine calls")
         try:
-            if self._closed or self._failed:
+            if self._closed or self._failed or self._pending_close is not None:
                 raise RuntimeError("InferenceEngine is closed or failed")
             yield
         finally:
@@ -304,14 +305,17 @@ class InferenceEngine:
         with self._lock:
             if self._drain_error is not None:
                 raise RuntimeError("Runtime drain was not confirmed; inference resources remain retained") from self._drain_error
-            if not self._closed:
-                error, length = None, None
-                try:
-                    length = self._sequence_cache().length(sequence_id)
-                except BaseException as cause:
-                    error = cause
-                self._agree("release", (sequence_id, length, self.model_version), error=error)
-                self.cache.release(sequence_id)
+            if self._closed:
+                return
+            if self._pending_close is not None:
+                raise RuntimeError("InferenceEngine is closing. Only close may be retried")
+            error, length = None, None
+            try:
+                length = self._sequence_cache().length(sequence_id)
+            except BaseException as cause:
+                error = cause
+            self._agree("release", (sequence_id, length, self.model_version), error=error)
+            self.cache.release(sequence_id)
 
     def cached_length(self, sequence_id: str) -> int:
         with self._exclusive():
@@ -497,28 +501,25 @@ class InferenceEngine:
                 return
             if self._drain_error is not None:
                 raise RuntimeError("Runtime drain was not confirmed; inference resources remain retained") from self._drain_error
-            if not self._failed:
-                self._agree("close", (self.model_version,))
-            try:
-                self.backend.close()
-            except BaseException as error:
-                self._failed = True
-                self._drain_error = error
-                raise
-            # Retire any model calculation borrowing KV storage before releasing pages.
-            try:
-                self.adapter.close()
-            except BaseException:
-                # Execution has stopped. Only retirement can be retried.
-                self._failed = True
-                raise
+            if self._pending_close is None:
+                # Retire model calculations before KV storage. Once close is
+                # agreed, peers may exit and no further vote is safe.
+                resources = (self.backend, self.adapter, self.cache, self._distributed, self._pipeline)
+                pending = [resource for resource in resources if resource is not None]
+                if not self._failed:
+                    self._agree("close", (self.model_version,))
+                self._pending_close = pending
+            while self._pending_close:
+                resource = self._pending_close[0]
+                try:
+                    resource.close()
+                except BaseException as error:
+                    self._failed = True
+                    if resource is self.backend:
+                        self._drain_error = error
+                    raise
+                self._pending_close.pop(0)
             self._wait_decode = None
-            if self.cache is not None:
-                self.cache.close()
-            if self._distributed is not None:
-                self._distributed.close()
-            if self._pipeline is not None:
-                self._pipeline.close()
             if self._owns_weights:
                 self.weights.entries.clear()
             self._closed = True

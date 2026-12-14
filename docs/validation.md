@@ -1,5 +1,39 @@
 # Validation boundaries
 
+## Backend shutdown and distributed serving
+
+On 2026-12-14 the working tree based on `90d2909` ran 2,597 tests with
+51 skips and no failures using Python 3.11.10 and PyTorch 2.5.1 on CPU with
+one OpenMP and MKL thread. Skips covered GPU execution, NCCL, optional kernels,
+compiled artifacts and Inductor build prerequisites. Of 228 focused tests,
+225 passed and three required CUDA or NCCL. With site packages disabled,
+77 focused tests passed.
+
+- The [runtime tests](../tests/test_fused_runtime.py) cover overlapping
+  shutdown, worker self-close and unconfirmed device completion using CUDA
+  event doubles. A separate CPU check ran 50 cycles on each of the CPU,
+  CPU communication and device communication lanes of both `ThreadBackend`
+  and `TorchBackend`. All 300 cycles rejected worker self-close, reentry and
+  submission during retirement. The [executor tests](../tests/test_executor.py)
+  use weak references to check that repeated shutdown after a callback failure
+  releases completed callbacks and intermediate callers.
+- The [engine tests](../tests/test_inference_engine.py) inject a rejected
+  close vote and failures during KV, control and pipeline cleanup. A separate
+  adapter failure check verified one shutdown vote and one runtime drain
+  across two close attempts.
+- The [transport tests](../tests/test_inference_serving_transport.py) cover
+  a 64-byte test capacity, split prefill and decode batches, command rejection,
+  release failure and Store failures on both ranks. They check that an idle
+  session's failed release is reported once per caller without replay and
+  that failure before the first release still allows cleanup. In 24 additional
+  runs with multiple sessions, the test engine retained only the sequence
+  whose release failed. A separate check compared 5,000 one- and two-ID
+  lists against UTF-8 JSON encoding (seed 20261214).
+  All 2,731 fitting lists and 2,269 oversized lists were classified correctly.
+  A rejected decode on one retained session left another session usable.
+  The [two-process Gloo test](../tests/test_inference_tp_serving.py) completed
+  the next request after rejecting an oversized ID and an invalid UTF-8 ID.
+
 ## Step controls, task lifetimes and serving
 
 On 2026-12-14 full discovery on the working tree based on `09e5bee` ran
