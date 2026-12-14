@@ -373,8 +373,9 @@ directory is allowed. A different run at the same step cannot reuse the
 directory. Choose a new output directory if the pointer is missing or damaged
 but previous settings or checkpoint directories remain. The CLI refuses to
 replace linked run metadata and reserves step directory names regardless of
-case, including future steps. It replaces `config.json` atomically after the
-checks pass.
+case, including future steps. The [path checks](../outputs.py) also protect
+these steps during OPD and GRPO exports. Training replaces `config.json`
+atomically after the checks pass.
 
 Repeat the original model/training configs, dataset and CLI overrides when resuming. The
 same model, optimizer policy, data contents, worker topology and device type are

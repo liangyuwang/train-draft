@@ -16,6 +16,7 @@ from pathlib import Path
 from time import perf_counter
 
 from examples.model.nanogpt import NanoGPTConfig
+from examples.outputs import has_checkpoint_steps, inside_checkpoint
 from examples.parallel import ParallelConfig, load_role_config
 from .config import TrainConfig, learning_rate, resume_contract
 from .distribution import resolve_parallel, training_topology
@@ -100,20 +101,10 @@ def agree_run(args, config, contract, *, world_size, control_group):
 
 def _check_output(directory: Path, restored) -> None:
     """Protect the run's publication pointer and config before the first write."""
-    from tierweave.training.checkpointing.filesystem import step_name
     from tierweave.training.checkpointing.manager import read_latest_step
 
-    def step_path(path: Path) -> bool:
-        # Path.resolve() can preserve mixed case on case-insensitive volumes.
-        name = path.name.casefold()
-        suffix = name.removeprefix("step_")
-        return suffix.isdecimal() and name == step_name(int(suffix))
-
-    # Keep branches out of committed DCP data and paths a run will use
-    # for future checkpoints, even when the branch does not exist yet.
-    for path in (directory, *directory.parents):
-        if step_path(path) and ((path / "manifest.json").exists() or (path.parent / "latest.json").exists()):
-            raise FileExistsError("Cannot train inside a checkpoint path. Choose a new --out-dir")
+    if inside_checkpoint(directory):
+        raise FileExistsError("Cannot train inside a checkpoint path. Choose a new --out-dir")
     if not directory.exists():
         return
     latest = directory / "latest.json"
@@ -127,8 +118,7 @@ def _check_output(directory: Path, restored) -> None:
                 or not restored.path.parent.samefile(directory) or restored.step != read_latest_step(directory)):
             raise FileExistsError("Only --resume from this run's latest checkpoint can reuse --out-dir. "
                                   "Choose a new --out-dir to branch from another checkpoint")
-    elif settings.exists() or any(step_path(path) and (path.is_dir() or path.is_symlink())
-                                  for path in directory.iterdir()):
+    elif settings.exists() or has_checkpoint_steps(directory):
         raise FileExistsError("Output contains run data without latest.json. Choose a new --out-dir")
 
 

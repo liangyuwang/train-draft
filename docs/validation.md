@@ -1,5 +1,46 @@
 # Validation boundaries
 
+## OPD and GRPO weight exports
+
+On 2026-12-14, CPU validation used Python 3.11.10 and PyTorch 2.5.1 with
+one OpenMP and MKL thread per process. Full discovery ran 2,655 tests with
+2,604 passes and 51 skips. The skipped tests and reasons matched `3e7c240`
+and covered GPU and NCCL execution, optional kernels, compiled artifacts
+and Inductor prerequisites. With site packages disabled, 16 focused tests
+passed and 16 were skipped.
+
+The [export checks](../tests/test_example_weight_export.py) exercised
+run metadata with and without a latest pointer, future step names, path
+aliases, linked data directories and shards, CLI overrides and a destination
+that changed during the gather. A separate export beside a checkpoint or
+unrelated `.metadata` file remained valid. A failed serialization released
+the assembled CPU tensors even while the caller held the exception. A
+failed replacement preserved the previous file. A simulated directory
+sync error after replacement surfaced to the caller and left a complete,
+reloadable new file.
+
+- One CPU training step produced a teacher run with five files. OPD rejected
+  exports to its config and latest pointer. Two local Gloo ranks rejected a
+  new file inside the step's data directory before training. With seed 27,
+  one OPD update from the run and one from the explicit step produced 15
+  identical canonical tensors. The teacher file inventory and SHA-256
+  digests were unchanged.
+- [Two OPD ranks](../tests/test_nanogpt_opd_parallel.py) used the same
+  relative teacher argument from different working directories. Both
+  rejected a destination that matched the teacher rank's input before
+  model loading.
+- The [two-trainer test](../tests/test_example_colocated_snapshot.py) failed
+  during a partial write. Both ranks saw the error, the previous bytes
+  remained intact, and retrying the same version restored both shards.
+  The [disjoint GRPO test](../tests/test_nanogpt_grpo_placement.py) placed
+  the only trainer on rank 1. Rank 0 received both the input conflict and
+  the injected export error.
+- Three local Gloo ranks ran GRPO with one trainer, two rollout replicas,
+  three prompts, three responses per prompt and one policy epoch per round.
+  Sync, semi-async and async runs each reached version 2, replaced an
+  existing file and reloaded nine finite canonical tensors. No temporary
+  files remained.
+
 ## Tracked work and weight ownership
 
 On 2026-12-14, validation used Python 3.11.10 and PyTorch 2.5.1 on CPU

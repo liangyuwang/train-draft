@@ -19,7 +19,7 @@ class StudentPlacement:
 
 
 @contextmanager
-def local_phase(operation, world):
+def local_phase(operation, world, *, control_group=None):
     """Report a local failure before peers enter the next data collective."""
     from examples.training.session import propagate_error
 
@@ -28,7 +28,7 @@ def local_phase(operation, world):
         yield
     except Exception as exc:
         error = exc
-    propagate_error(error, world_size=world, operation=operation)
+    propagate_error(error, world_size=world, control_group=control_group, operation=operation)
 
 
 def rank_list(values, world):

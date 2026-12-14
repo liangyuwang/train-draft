@@ -2,14 +2,17 @@
 from collections import defaultdict
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
+from traceback import clear_frames
 
 from examples.inference.parallel import replica_factory, replica_target
+from examples.outputs import weight_export_path
 from examples.placement import local_phase
 from tierweave.core.weights import validate_weight_conversion
 from tierweave.orchestration import weight_handoff
 from tierweave.orchestration.weight_handoff import PublishedWeights
 from tierweave.resharding import Layout, Shard, Slot, merge_layouts, plan_reshard
 from tierweave.runtime.weights import WeightStore
+from tierweave.training.checkpointing.filesystem import atomic_write
 
 
 def world_rank():
@@ -69,6 +72,25 @@ def gather_objects(value, group):
     values = [None] * dist.get_world_size(group)
     dist.all_gather_object(values, value, group=group)
     return values
+
+
+def prepare_weight_export(path, inputs, leader, group):
+    """Protect the inputs each rank reads, even with different working directories."""
+    import torch.distributed as dist
+
+    world = dist.get_world_size(group) if group is not None else 1
+    with local_phase("Resolve weight export inputs", world, control_group=group):
+        # A checkpoint selected through a directory link also uses metadata
+        # beside that link. Keep its logical parent for the writer's checks.
+        files = tuple(source.absolute() if source.is_dir() else source.resolve()
+                      for source in inputs if source is not None)
+    paths = gather_objects(files, group)
+    protected = ()
+    with local_phase("Check weight export", world, control_group=group):
+        if world_rank() == leader:
+            protected = tuple(dict.fromkeys(item for batch in paths for item in batch))
+            weight_export_path(path, protected)
+    return protected
 
 
 def _region(offset, extent):
@@ -172,13 +194,36 @@ class Snapshot:
         finally:
             store = None
 
-    def save(self, version, path, leader):
+    def save(self, version, path, leader, *, inputs=()):
+        """Gather canonical CPU weights and agree on the leader's atomic export."""
         import torch
 
         rank = world_rank()
-        tensors = tuple(replace(tensor, shards=(Shard.full(tensor.global_shape, (Slot(rank, tensor.id[1]),)),))
-                        for tensor in self.layout.tensors) if rank == leader else ()
-        values = self.copy(version, Layout(tensors), lambda _, shape, dtype: torch.empty(shape, dtype=getattr(torch, dtype)))
-        if rank == leader:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            torch.save({slot.key: tensor for slot, tensor in values.items()}, path)
+
+        def prepare():
+            if rank != leader:
+                return Layout(()), ()
+            files = tuple(inputs)
+            weight_export_path(path, files)
+            layout = Layout(tuple(
+                replace(tensor, shards=(Shard.full(tensor.global_shape, (Slot(rank, tensor.id[1]),)),))
+                for tensor in self.layout.tensors))
+            return layout, files
+
+        def publish():
+            if rank == leader:
+                # The destination may have changed while assembling the shards.
+                target = weight_export_path(path, files)
+                atomic_write(target, lambda stream: torch.save(
+                    {slot.key: tensor for slot, tensor in values.items()}, stream))
+
+        layout, files = self._phase("export admission", prepare)
+        values = self.copy(version, layout, lambda _, shape, dtype: torch.empty(shape, dtype=getattr(torch, dtype)))
+        try:
+            self._phase("weight export", publish)
+        except BaseException as error:
+            # A retained writer traceback can otherwise pin the entire CPU model.
+            clear_frames(error.__traceback__)
+            raise
+        finally:
+            values = None

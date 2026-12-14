@@ -9,7 +9,7 @@ from unittest.mock import patch
 import weakref
 
 
-def _retry_snapshots(rank, rendezvous):
+def _retry_snapshots(rank, directory):
     import torch
     import torch.distributed as dist
     from examples import weight_handoff
@@ -21,7 +21,8 @@ def _retry_snapshots(rank, rendezvous):
         name, shape = f"weight-{owner}", (owner + 2,)
         return TensorLayout(("weight", name), shape, "float32", (Shard.full(shape, (Slot(participant, name),)),))
 
-    dist.init_process_group("gloo", rank=rank, world_size=2, init_method=rendezvous, timeout=timedelta(seconds=20))
+    dist.init_process_group("gloo", rank=rank, world_size=2, init_method=(directory / "group").as_uri(),
+                            timeout=timedelta(seconds=20))
     try:
         specs = {f"weight-{i}": WeightSpec(f"weight-{i}", dtype="float32") for i in range(2)}
         source = WeightStore("cpu", rank)
@@ -96,6 +97,32 @@ def _retry_snapshots(rank, rendezvous):
             check.assertEqual(planner.call_count, 1)
             check.assertEqual(snapshots.copy(version, Layout(()), None), {})
             check.assertEqual(planner.call_count, 2)
+
+        output = directory / "exports" / "weights.pt"
+        if rank == 0:
+            output.parent.mkdir()
+            output.write_bytes(b"previous")
+
+        def interrupted_save(values, stream):
+            if isinstance(stream, Path):
+                stream.write_bytes(b"partial")
+            else:
+                stream.write(b"partial")
+            raise OSError("injected snapshot write failure")
+
+        with patch.object(torch, "save", side_effect=interrupted_save) as save:
+            with check.assertRaisesRegex(RuntimeError, "injected snapshot write failure"):
+                snapshots.save(version, output, leader=0)
+            check.assertEqual(save.call_count, int(rank == 0))
+        source.require_drained()
+        check.assertEqual(output.read_bytes(), b"previous")
+        check.assertEqual(list(output.parent.iterdir()), [output])
+        snapshots.save(version, output, leader=0)
+        source.require_drained()
+        restored = torch.load(output, weights_only=True, map_location="cpu")
+        check.assertEqual(restored.keys(), specs.keys())
+        for i in range(2):
+            torch.testing.assert_close(restored[f"weight-{i}"], torch.arange(i + 2).float() + i + version)
     finally:
         dist.destroy_process_group()
 
@@ -108,4 +135,4 @@ class ColocatedSnapshotTests(unittest.TestCase):
         if not dist.is_gloo_available():
             self.skipTest("Gloo unavailable")
         with TemporaryDirectory() as directory:
-            mp.spawn(_retry_snapshots, args=((Path(directory) / "group").as_uri(),), nprocs=2)
+            mp.spawn(_retry_snapshots, args=(Path(directory),), nprocs=2)

@@ -146,8 +146,10 @@ The trainer prints its starting `trainer_version`, each prompt group's
 `--rounds` counts accepted training batches. Rejected async results are
 logged as `async_discard`. Which replica finishes first can vary between runs.
 The initial and final evaluations use the same replica and seed.
-`--save-weights` optionally
-exports the final canonical tensors. To use them with the same model config,
+`--save-weights` optionally exports the final canonical tensors under the
+[shared export rules](../README.md#weight-exports). With this option,
+rollout-only ranks wait for the export result after sampling stops.
+To use the weights with the same model config,
 pass the file to [`inference.load_weights`](../../tierweave/inference/README.md)
 with `rollout_adapter(config)`.
 

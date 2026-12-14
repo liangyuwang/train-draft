@@ -12,11 +12,13 @@ import torch.distributed as dist
 
 from examples.model.nanogpt import NanoGPTConfig
 from examples.model.nanogpt.checkpoint import read_checkpoint
+from examples.outputs import check_export_args
 from examples.parallel import ParallelConfig, load_role_sections
 from examples.placement import local_phase, training_groups
 from examples.training.config import TrainConfig, learning_rate
 from examples.training.data import SyntheticTokens, TokenDataset
 from examples.training.session import make_session
+from examples.weight_handoff import prepare_weight_export
 from tierweave.training.checkpointing import CheckpointManager
 
 from .policy import update_student
@@ -25,6 +27,15 @@ from .workers import open_workers
 
 
 SMOKE = Path(__file__).resolve().parents[1] / "model/nanogpt/configs/smoke.json"
+
+
+def _export_inputs(args, *, teacher=True, prompts=True):
+    files = (args.config, args.student_model_config)
+    if teacher:
+        files += (args.teacher_model_config, args.teacher_checkpoint)
+    if prompts and args.data_dir is not None:
+        files += tuple(args.data_dir / name for name in ("train.bin", "val.bin", "meta.json"))
+    return files
 
 
 def parse_args(argv=None):
@@ -67,8 +78,10 @@ def parse_args(argv=None):
     limits = torch.finfo(torch.float32)
     if type(args.temperature) not in (int, float) or not limits.tiny <= args.temperature <= limits.max:
         parser.error("temperature must be within the positive normal FP32 range")
-    if args.save_weights and args.save_weights.resolve() == args.teacher_checkpoint.resolve():
-        parser.error("choose a student export path distinct from the teacher checkpoint")
+    if not isinstance(args.teacher_checkpoint, Path) or (args.data_dir is not None and not isinstance(args.data_dir, Path)):
+        parser.error("teacher_checkpoint and data_dir must be paths")
+    if args.save_weights is not None:
+        check_export_args(parser, args.save_weights, _export_inputs(args))
     args.threads = inference.get("threads", int(os.environ.get("OMP_NUM_THREADS", "1")))
     if type(args.threads) is not int or args.threads < 1 or args.device not in ("cpu", "cuda"):
         parser.error("expected positive inference.threads and device cpu or cuda")
@@ -141,6 +154,10 @@ def run(args):
                 raise ValueError("OPD ranks must use the same settings and student geometry")
         ranks = role_ranks(args.placement, world)
         trainers, _, teacher_ranks = ranks
+        primary = trainers[0]
+        if args.save_weights:
+            files = _export_inputs(args, teacher=rank in teacher_ranks, prompts=rank == primary)
+            inputs = prepare_weight_export(args.save_weights, files, primary, dist.group.WORLD if world > 1 else None)
         if args.batch_size is None:
             dp = args.training.parallel.dp if args.training.parallel else len(trainers)
             args.batch_size = args.training.batch_size * dp * args.training.microbatches
@@ -155,7 +172,6 @@ def run(args):
         if communicator is not None:
             stack.callback(communicator.groups.close)
         student = None
-        primary = trainers[0]
         with local_phase("Student and prompt setup", world):
             if rank in trainers:
                 microbatch_rows = args.batch_size // (placement.training.parallel.dp * placement.training.microbatches)
@@ -194,7 +210,7 @@ def run(args):
         if args.save_weights:
             with local_phase("Export student weights", world):
                 if student is not None:
-                    workers.save(student.engine.version, args.save_weights)
+                    workers.save(student.engine.version, args.save_weights, inputs=inputs)
 
 
 if __name__ == "__main__":

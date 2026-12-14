@@ -96,10 +96,10 @@ class OPDWorkers:
         output = torch.empty(len(tokens), tokens.shape[1] - prompt_length, dtype=torch.float32)
         return _gather(self.placement.teachers, (output,), (local,))[0]
 
-    def save(self, version, path):
+    def save(self, version, path, *, inputs=()):
         if self.source is not None:
             snapshot = self.snapshot or Snapshot(self.source, self.trainer_control)
-            snapshot.save(version, path, self.placement.trainers[0])
+            snapshot.save(version, path, self.placement.trainers[0], inputs=inputs)
 
 
 @contextmanager
