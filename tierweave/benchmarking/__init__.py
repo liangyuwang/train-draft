@@ -8,6 +8,7 @@ from .database import (
     ProfileStatistics,
     TensorSignature,
 )
+from .measurement import Measurement
 from .metrics import Metric, metric_values, rank_metrics
 from .runner import (
     AccuracyCheck,
@@ -37,6 +38,7 @@ from .simulation import (
 
 __all__ = [
     "AccuracyCheck",
+    "Measurement",
     "Metric",
     "metric_values",
     "rank_metrics",

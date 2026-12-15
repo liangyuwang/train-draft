@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Iterable
 
+from .measurement import Measurement
 from .registry import BenchmarkPoint, BenchmarkRegistry
 from .report import format_report
 from .runner import (
@@ -39,7 +40,8 @@ class BenchmarkSuiteReport:
 
 def _run_point(point: BenchmarkPoint, registry: BenchmarkRegistry, *, seed: int, device: str,
                warmup: int, repeats: int, verify_timed: bool, suite_size: int,
-               mode: str | None, implementations: tuple[str, ...] | None) -> BenchmarkReport:
+               mode: str | None, implementations: tuple[str, ...] | None,
+               measurement: Measurement) -> BenchmarkReport:
     spec = point.definition
     if spec.variable is None:
         comparison = {"baseline": spec.baseline, "candidates": list(spec.candidates)}
@@ -64,6 +66,7 @@ def _run_point(point: BenchmarkPoint, registry: BenchmarkRegistry, *, seed: int,
                 error, case=spec.workload, reference=reference, variable=spec.variable or "implementation",
                 candidates=implementations or candidates, conditions={"device": device, **declared},
                 warmup=warmup, repeats=repeats, verify_timed=verify_timed, mode=mode or "both",
+                measurement=measurement,
             )
 
         if not isinstance(case, BenchmarkCase):
@@ -99,7 +102,8 @@ def _run_point(point: BenchmarkPoint, registry: BenchmarkRegistry, *, seed: int,
             # Detect unequal schedules even when one is a prefix of the other.
             conditions["suite_size"] = suite_size
         report = run_benchmark(replace(case, conditions=conditions), candidates,
-                               warmup=warmup, repeats=repeats, verify_timed=verify_timed, mode=mode)
+                               warmup=warmup, repeats=repeats, verify_timed=verify_timed, mode=mode,
+                               measurement=measurement)
     if report is None:
         raise RuntimeError(f"Workload {spec.workload!r} suppressed an execution error")
     return report
@@ -109,7 +113,8 @@ def run_manifest(path: str | Path | dict, *, registry: BenchmarkRegistry, name: 
                  overrides=None, workloads: Iterable[str] | None = None,
                  seeds: Iterable[int] = (2026,), device: str = "cpu",
                  warmup: int = 2, repeats: int = 5, verify_timed: bool = False,
-                 mode: str | None = None, implementations: Iterable[str] | None = None) -> BenchmarkSuiteReport:
+                 mode: str | None = None, implementations: Iterable[str] | None = None,
+                 measurement: Measurement = Measurement()) -> BenchmarkSuiteReport:
     """Resolve a manifest file or dictionary, then construct a fresh case for each seed and point.
 
     The optional workloads filter selects registered IDs after full validation.
@@ -119,6 +124,7 @@ def run_manifest(path: str | Path | dict, *, registry: BenchmarkRegistry, name: 
     Explicit preparation exclusions before the factory provides a case retain the
     declared comparison and block its candidates. Other points still run.
     """
+    measurement.validate(mode, device)
     seeds = tuple(seeds)
     if not seeds or any(type(seed) is not int or not 0 <= seed < 2**63 for seed in seeds):
         raise ValueError("Expected at least one integer seed in [0, 2**63)")
@@ -135,6 +141,6 @@ def run_manifest(path: str | Path | dict, *, registry: BenchmarkRegistry, name: 
     return BenchmarkSuiteReport(tuple(
         _run_point(point, registry, seed=seed, device=device, warmup=warmup, repeats=repeats,
                    verify_timed=verify_timed, suite_size=len(seeds) * len(points),
-                   mode=mode, implementations=implementations)
+                   mode=mode, implementations=implementations, measurement=measurement)
         for seed in seeds for point in points
     ))

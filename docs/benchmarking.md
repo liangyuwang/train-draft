@@ -36,6 +36,38 @@ its ordinary reference implementation. With no selection, named comparisons
 measure the declared candidates and any requested speed baseline. Sweeps
 measure both configurations. Failed checks disqualify timings from ranking.
 
+## Timing profiles
+
+`quick` keeps the default two warmups and five completed samples. For longer
+comparisons request `stable` and a minimum total duration per implementation.
+
+```sh
+python scripts/benchmark.py run --builtin --name causal_attention_training --mode performance --implementation eager --implementation sdpa --profile stable --rounds 4 --min-seconds 1 --format text
+```
+
+Stable defaults to four rounds with alternating candidate order and at least
+0.2 seconds of completed work per implementation across all rounds. Each round
+opens a fresh context. After the requested warmup count, the last five calls
+must lie within 10% of their median. Warmup stops after the larger of 20 and
+the requested count. The report records convergence for each round. Each
+round then requires at least `repeats` calls and its share of the duration.
+The larger of 10,000 and `repeats` bounds each round. An unmet minimum fails
+the measurement. Distributed runs use the maximum completed wall time across
+participants for all adaptive decisions, outside the timed interval.
+
+Reports preserve raw seconds, round counts, median, p95 and sample standard
+deviation divided by the mean (CV). The conservative 95% median interval uses
+order statistics with a two-sided Hoeffding bound and assumes independent,
+identically distributed calls. Fewer than eight samples yield no interval.
+Correlated calls, changing clocks and load can invalidate that assumption.
+Inspect the raw data before interpreting small differences.
+
+On CUDA, `--cuda-events` adds elapsed time on the selected device's current
+stream and incurs event recording overhead. Other streams and host work
+may fall outside that span. Completed wall time still determines ranking.
+Compare runs with identical settings. Python callers can pass
+`measurement=Measurement("stable", rounds=4, min_seconds=1)` to either runner.
+
 ## Numerical references and performance baselines
 
 **A reference defines the expected mathematical result. It has no speed

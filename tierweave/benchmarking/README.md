@@ -17,6 +17,7 @@ The runner imports no model or training code.
 | Select a module's local coordinates from complete logical tensors | `project_parameters`, `project_reference` | [projection.py](projection.py) |
 | Run a file or an in-memory manifest across seeds | `run_manifest`, `BenchmarkSuiteReport` | [suite.py](suite.py) |
 | Time an implementation and check its results | `BenchmarkCase`, `PreparedBenchmark`, `run_benchmark` | [runner.py](runner.py) |
+| Choose a [timing profile](../../docs/benchmarking.md#timing-profiles) | `Measurement` | [measurement.py](measurement.py) |
 | Declare and rank [comparable metrics](../../docs/benchmark_metrics.md) | `Metric`, `metric_values`, `rank_metrics` | [metrics.py](metrics.py) |
 | Format a single report | `format_report` | [report.py](report.py) |
 | Validate CPU/CUDA targets and record a supplied Torch environment | `target_device`, `device_metadata` | [torch_support.py](torch_support.py) |
@@ -28,7 +29,7 @@ Pass `mode="accuracy"`, `"performance"` or `"both"` to either runner.
 See [execution modes](../../docs/benchmarking.md#execution-modes).
 In pure performance mode `run_benchmark` measures exactly the supplied names.
 Use `prepare_timing` when preparing the accuracy fixture requires extra work.
-It must preserve inputs, state and completion checks. Omitting `mode` in the
+It must preserve inputs, state and completion checks. Omitting `mode` with default measurement settings in the
 Python API preserves the original single-pass ordering and `verify_timed`
 behavior for existing callers. The CLI always selects a mode.
 

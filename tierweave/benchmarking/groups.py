@@ -102,6 +102,15 @@ class _Participants:
             failure = {1: BenchmarkNotApplicable, 2: BenchmarkUnavailable, 3: RuntimeError}[max(votes)]
             raise failure(f"{stage} failed on {details}") from error
 
+    def maximum(self, seconds):
+        import torch
+        import torch.distributed as dist
+
+        with torch.inference_mode(False):
+            duration = torch.tensor(seconds, device=self.control, dtype=torch.float64)
+            dist.all_reduce(duration, op=dist.ReduceOp.MAX, group=self.group)
+            return duration.item()
+
     def summarize(self, result):
         import torch
         import torch.distributed as dist
@@ -111,9 +120,11 @@ class _Participants:
         seconds = result.seconds
         if seconds:
             with torch.inference_mode(False):
-                samples = torch.tensor(seconds, device=self.control, dtype=torch.float64)
+                samples = torch.tensor(seconds + result.cuda_seconds, device=self.control, dtype=torch.float64)
                 dist.all_reduce(samples, op=dist.ReduceOp.MAX, group=self.group)
-                seconds = tuple(samples.tolist())
+                values = tuple(samples.tolist())
+                result = replace(result, cuda_seconds=values[len(seconds):])
+                seconds = values[:len(seconds)]
         # Elect one output owner before transferring diagnostics. A complete
         # MoE can have hundreds of parameter checks per participant.
         owner = any(check.name != "completion" for check in result.checks)

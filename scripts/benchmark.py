@@ -34,6 +34,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def arguments(argv=None):
+    from tierweave.benchmarking import Measurement
     from tierweave.benchmarking.torch_support import validate_device
 
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -62,6 +63,10 @@ def arguments(argv=None):
         command.add_argument("--device", default="cpu", help="cpu, cuda or cuda:<index>")
         command.add_argument("--warmup", type=int, default=2, help="Untimed trials per implementation")
         command.add_argument("--repeats", type=int, default=5, help="Timed trials per implementation")
+        command.add_argument("--profile", choices=("quick", "stable"), default="quick")
+        command.add_argument("--rounds", type=int, help="Alternating rounds for stable timing")
+        command.add_argument("--min-seconds", type=float, help="Minimum total measured time per implementation")
+        command.add_argument("--cuda-events", action="store_true", help="Also time the current CUDA stream")
         command.add_argument("--seed", type=int, default=2026, help="Seed for weights and inputs")
         command.add_argument("--format", choices=("text", "json"), default="json")
         flags = ("--bench-mode",) if name == "rms-norm" else ("--mode", "--bench-mode")
@@ -124,6 +129,8 @@ def arguments(argv=None):
         return args
     try:
         validate_device(args.device)
+        args.measurement = Measurement(args.profile, args.rounds, args.min_seconds, args.cuda_events)
+        args.measurement.validate(args.bench_mode, args.device)
     except ValueError as exc:
         parser.error(str(exc))
     if args.warmup < 0 or args.repeats < 1 or not 0 <= args.seed < 2**63:
@@ -170,7 +177,7 @@ def _interactive(args):
                 raise ValueError("Unknown timed implementation")
             candidates = args.implementation
         return run_benchmark(case, candidates, warmup=args.warmup, repeats=args.repeats,
-                             mode=args.bench_mode, verify_timed=args.verify_timed)
+                             mode=args.bench_mode, verify_timed=args.verify_timed, measurement=args.measurement)
 
     options = {"device": args.device, "seed": args.seed}
     options.update({k: getattr(args, k) for k in ("rtol", "atol") if getattr(args, k) is not None})
@@ -206,7 +213,7 @@ def _interactive(args):
                 return BenchmarkReport.excluded(
                     error, case="inference.prefix_reuse", reference="independent", variable="prefix_strategy",
                     candidates=("fork",), conditions={**options, "decode_steps": args.steps, **source_metadata(ROOT)},
-                    warmup=args.warmup, repeats=args.repeats, mode=args.bench_mode,
+                    warmup=args.warmup, repeats=args.repeats, mode=args.bench_mode, measurement=args.measurement,
                 )
             return measure(case, ("fork",))
         raise RuntimeError("Prefix workload suppressed an execution error")
@@ -336,7 +343,8 @@ def _experiments(args):
         result = run_manifest(manifest, registry=registry, name=args.name, overrides=args.override, workloads=workloads,
                               seeds=(args.seed,), device=args.device, warmup=args.warmup,
                               repeats=args.repeats, verify_timed=args.verify_timed,
-                              mode=args.bench_mode, implementations=args.implementation)
+                              mode=args.bench_mode, implementations=args.implementation,
+                              measurement=args.measurement)
     if rank:
         return result.passed, None
     if args.format == "text":

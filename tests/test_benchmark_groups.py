@@ -72,6 +72,17 @@ def _worker(rank, rendezvous):
         test.assertEqual(other.checks[0].name, "output")
         test.assertEqual(report.conditions["ranks"], [0, 1])
 
+        from tierweave.benchmarking import Measurement
+
+        # Every rank must take the same number of warmups and timed samples
+        # even when its local clock would stop at a different iteration.
+        times = iter(value for _ in range(20) for value in (0, rank + 1))
+        with patch("tierweave.benchmarking.runner.perf_counter", side_effect=times):
+            stable = run_benchmark(case, ["other"], mode="performance", repeats=1,
+                                   measurement=Measurement("stable", rounds=2, min_seconds=10))
+        test.assertEqual(stable.results[0].seconds, (2,) * 6)
+        test.assertEqual([r["samples"] for r in stable.results[0].rounds], [3, 3])
+
         def many_checks(name, *args):
             def start():
                 if name == "missing" and rank == 1:

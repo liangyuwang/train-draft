@@ -1,6 +1,8 @@
 """Plain-text summaries of completed benchmark comparisons."""
 from __future__ import annotations
 
+from statistics import median
+
 from .runner import BenchmarkReport
 
 
@@ -23,6 +25,7 @@ def format_report(report: BenchmarkReport) -> str:
         f"Reference  {data['reference']}    Variable  {data['variable']}"
         f"    Warmup  {data['warmup']}    Repeats  {data['repeats']}",
         f"Performance baseline  {data['performance_baseline'] or '-'}",
+        f"Profile  {data['profile']}    Rounds  {report.measurement.rounds}",
         f"Timing scope  {data['timing_scope']}",
         "",
     ]
@@ -56,6 +59,16 @@ def format_report(report: BenchmarkReport) -> str:
     lines.append(aligned(header))
     for row, result in zip(rows, data["results"]):
         lines.append(aligned(row))
+        stats = result["variability"]
+        if stats and data["profile"] == "stable":
+            cv = "-" if stats["cv"] is None else f"{stats['cv']:.2%}"
+            ci = stats["median_ci95_seconds"]
+            bounds = "-" if ci is None else " to ".join(map(_milliseconds, ci))
+            lines.append(f"  Samples  {stats['samples']}    CV  {cv}    Median 95% CI (ms)  {bounds}")
+            if any(not r["converged"] for r in result["rounds"]):
+                lines.append("  Warmup hit its cap before convergence")
+        if result["cuda_seconds"]:
+            lines.append(f"  CUDA current stream median (ms)  {_milliseconds(median(result['cuda_seconds']))}")
         if result["reason"]:
             lines.extend(f"  Reason  {reason}" for reason in result["reason"].splitlines())
         for check in result["checks"]:
