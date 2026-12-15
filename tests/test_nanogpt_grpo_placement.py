@@ -1,4 +1,5 @@
 """Compare global actor weights across independent training and rollout partitions."""
+from contextlib import redirect_stdout
 from datetime import timedelta
 import importlib.util
 import json
@@ -8,6 +9,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from examples.grpo import train
 from examples.grpo.placement import resolve
@@ -43,12 +45,13 @@ def _launch(directory, name, trainers, rollout, actor, inference, *, model=None,
     return output, events
 
 
-def _disagree(rank, rendezvous):
+def _disagree(rank, directory):
     import torch
     import torch.distributed as dist
     from examples.grpo.placement import agree_placement
 
-    dist.init_process_group("gloo", rank=rank, world_size=2, init_method=rendezvous, timeout=timedelta(seconds=20))
+    dist.init_process_group("gloo", rank=rank, world_size=2, init_method=(directory / "group").as_uri(),
+                            timeout=timedelta(seconds=20))
     try:
         args = train.parse_args([])
         for invalid in (False, True):
@@ -74,6 +77,26 @@ def _disagree(rank, rendezvous):
             assert "rank 0" in str(error) and "block_offload" in str(error), str(error)
         else:
             raise AssertionError("Trainer setup failure was not reported to every world rank")
+
+        # The rollout-only rank must learn the final export result after stop.
+        output = directory / "actor.pt"
+        args = train.parse_args(["--rounds", "1", "--policy-epochs", "1", "--num-prompts", "2",
+                                 "--group-size", "2", "--save-weights", str(output)])
+        args.placement = {"trainer_ranks": [1], "rollout_ranks": [0]}
+        check = unittest.TestCase()
+        # Paths may differ by rank, but the writer cannot overwrite a
+        # different participant's configuration on shared storage.
+        if rank == 0:
+            args.config = output
+        with check.assertRaisesRegex(RuntimeError, "save-weights"):
+            train.run(args, train.DEFAULT_MODEL_CONFIG, torch.device("cpu"))
+        check.assertFalse(output.exists())
+        args.config = None
+        with patch.object(torch, "save", side_effect=OSError("injected actor write failure")) as save:
+            with check.assertRaisesRegex(RuntimeError, "injected actor write failure"), redirect_stdout(None):
+                train.run(args, train.DEFAULT_MODEL_CONFIG, torch.device("cpu"))
+            check.assertEqual(save.call_count, int(rank == 1))
+        check.assertFalse(output.exists())
     finally:
         dist.destroy_process_group()
 
@@ -116,7 +139,7 @@ class GRPOPlacementTests(unittest.TestCase):
         if not dist.is_gloo_available():
             self.skipTest("Gloo unavailable")
         with TemporaryDirectory() as directory:
-            mp.spawn(_disagree, args=((Path(directory) / "group").as_uri(),), nprocs=2)
+            mp.spawn(_disagree, args=(Path(directory),), nprocs=2)
 
 
     @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch is unavailable")

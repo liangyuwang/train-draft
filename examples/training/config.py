@@ -126,13 +126,13 @@ class TrainConfig:
 
 
 def learning_rate(config: TrainConfig, step: int) -> float:
-    """Zero-based update index; first warmup update already has a positive LR."""
+    """Return the learning rate for a zero-based update index."""
     if config.lr_schedule == "constant":
-        return config.learning_rate
+        return float(config.learning_rate)
     if step < config.warmup_steps:
         return config.learning_rate * (step + 1) / config.warmup_steps
     if step >= config.decay_steps:
-        return config.min_lr
+        return float(config.min_lr)
     progress = (step - config.warmup_steps) / (config.decay_steps - config.warmup_steps)
     return config.min_lr + .5 * (1 + math.cos(math.pi * progress)) * (config.learning_rate - config.min_lr)
 

@@ -1,5 +1,7 @@
 """CPU staging copies own bounded leases without serializing independent workers."""
 from concurrent.futures import ThreadPoolExecutor
+from copy import copy
+from dataclasses import replace
 from threading import Event
 import unittest
 from unittest.mock import patch
@@ -101,6 +103,32 @@ class StagingPoolConcurrencyTests(unittest.TestCase):
                 batch.release()  # The old lease cannot release its replacement.
                 self.assertEqual(pool.active_leases, 1)
                 replacement.release()
+
+    def test_only_original_lease_can_release_or_access_pool_views(self):
+        for mode in ("dynamic", "persistent", "temporary"):
+            with self.subTest(mode=mode):
+                pool, group = self.pool(mode, count=1)
+                other, _ = self.pool(mode, count=1)
+                batch = pool.allocate({"weight": self.template()}, group=group)
+                foreign = other.allocate({"weight": self.template()}, group=group)
+                for invalid in (copy(batch), replace(batch)):
+                    with self.assertRaisesRegex(RuntimeError, "owner"):
+                        invalid.release()
+                    with self.assertRaisesRegex(RuntimeError, "owner"):
+                        pool.cached_views(invalid, "view", self.fail)
+                with self.assertRaisesRegex(RuntimeError, "owner"):
+                    pool.cached_views(foreign, "view", self.fail)
+                self.assertEqual((pool.used_bytes, pool.active_leases, pool.allocated_bytes), (16, 1, 16))
+                self.assertIn("weight", batch.tensors)
+                with self.assertRaises(MemoryError):
+                    pool.allocate({"weight": self.template()}, group=group)
+                batch.release()
+                batch.release()
+                with self.assertRaisesRegex(RuntimeError, "Stale"):
+                    pool.cached_views(batch, "view", self.fail)
+                self.assertEqual((pool.used_bytes, pool.active_leases), (0, 0))
+                self.assertEqual(pool.allocated_bytes, 16 if mode == "persistent" else 0)
+                foreign.release()
 
     def test_partial_copy_failure_releases_only_its_own_reservation(self):
         for mode in ("dynamic", "persistent", "temporary"):

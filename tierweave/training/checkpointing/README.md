@@ -14,10 +14,10 @@ dependency without vendoring another library.
 | File or directory | Responsibility |
 | --- | --- |
 | [contracts.py](contracts.py) | Logical/layout descriptors, provider protocol, metadata and state-tree validation |
-| [manager.py](manager.py) | Provider admission, tensor staging budget, distributed validation, async lifecycle and publication ordering |
+| [manager.py](manager.py) | Provider admission, tensor staging budget, distributed validation, async lifecycle, publication ordering and `read_latest_step` |
 | [lifecycle.py](lifecycle.py) | CheckpointSave completion handle and staging/backpressure measurements |
 | [dcp_backend.py](dcp_backend.py) | Public sync/async DCP API adapter, rank-local namespaces, owned-snapshot staging and isolated restore staging |
-| [filesystem.py](filesystem.py) | Small manifest/latest publication and DCP file integrity records |
+| [filesystem.py](filesystem.py) | Save directory validation, manifest/latest publication and DCP file integrity records |
 | [weights.py](weights.py) | `CheckpointManager.open_weights` projects a committed compute-weight layout and reads rank-local rectangles |
 | [store.py](store.py) | ParameterStore adapter and logical parameter/optimizer identity mapped to current placement |
 | [resharding/](resharding/README.md) | Region/plan contracts, source metadata validation, target planning and coordinated resharded restoration |
@@ -67,6 +67,13 @@ must match on both sides.
 Loading uses independent CPU staging allocated from saved DCP metadata. Only
 after local and distributed semantic checks pass does the store apply state.
 DCP never receives live training tensors as restore destinations.
+
+`read_latest_step(directory)` in [manager.py](manager.py) validates the local
+`latest.json` pointer and returns its step without a collective or payload read.
+Applications can compare this step and the run directory with a restored
+`CheckpointInfo` before writing to an existing run. The pointer alone cannot
+establish checkpoint integrity. Use `CheckpointManager.load` for a validated
+restore.
 
 All ranks must invoke the same provider registry and operation in the same order
 through a world-sized Gloo control group. `async_save` keeps snapshot capture and

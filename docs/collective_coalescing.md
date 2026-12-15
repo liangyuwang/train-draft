@@ -124,6 +124,11 @@ aggregate work into its communication stream and record completion. Individual
 operations are not waited on while the group is still open. Tensor references
 remain alive until the batch completes.
 
+The c10d adapter checks each aggregate handle returned by the native manager.
+An explicit `False` from a wait, a missing aggregate handle or an error while
+closing the batch leaves completion unconfirmed. The runtime attempts all
+available aggregate waits and [retains the affected storage](../tierweave/runtime/README.md#ownership-and-lifetime).
+
 Independent computation can continue on its own stream. A calculation that
 consumes a batch member uses the batch completion dependency. This is the
 explicit tradeoff accepted by `ready`: fewer communication launches can come

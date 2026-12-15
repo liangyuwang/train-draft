@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from ...core.module_effects import ForwardCallGuard, get_forward_rng_contract
+from ...core.module_effects import ForwardCallGuard, configuration_matches, get_forward_rng_contract
 
 
 _ABSENT = object()
@@ -133,7 +133,7 @@ class ModuleSchema:
                         raise ValueError("Parallel module process-group handle differs from the declared binding")
                     raise RuntimeError("Component bindings changed or parallel module declarations changed; rebuild the adapter")
         for owner, field, original in self._rng_guards:
-            if getattr(owner, field, _ABSENT) != original:
+            if not configuration_matches(getattr(owner, field, _ABSENT), original):
                 raise RuntimeError("Forward RNG attribute changed; rebuild the adapter")
         for owner, field, original in self._effect_hooks:
             current = getattr(owner, field)

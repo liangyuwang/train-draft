@@ -7,7 +7,7 @@ backend does not initialize distributed state, select ranks, or install torch.
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future
 from threading import get_ident
 from types import MappingProxyType
 from typing import Any, Callable, Mapping, Sequence
@@ -20,6 +20,11 @@ from ..completion import _ValueCompletion
 from ..profiling import RuntimeProfiler, profile_task
 from ..communication_policy import CommunicationCapability, claim_device, release_device
 from .device import prepare_device_operations
+
+
+def _validate_communication_order(task: Task) -> None:
+    if task.lane in (Lane.COMM, Lane.CPU_COMM) and task.communication_order is None:
+        raise ValueError("Communication tasks require an explicit communication_order")
 
 
 def _run_action(
@@ -45,23 +50,19 @@ def _run_bound_action(
         result = task.action(context)
     except BaseException as exc:
         error = exc
-    def join_work() -> None:
-        nonlocal error
-        while context._joined_works < len(context.works):
-            try:
-                context.join_works()
-            except BaseException as exc:
-                if error is None:
-                    error = exc
-
-    join_work()
+    failure = context._finish_works()
+    if error is None:
+        error = failure
     if implementation is not None:
         try:
             implementation.finalize(context)
         except BaseException as exc:
-            if error is None:
-                error = exc
-    join_work()
+            # The finalizer owns joins from private streams and remote peers.
+            # A local event cannot substitute for a failed join.
+            context.record_completion_failure(exc)
+        failure = context._finish_works()
+        if error is None:
+            error = failure
     return result, error
 
 
@@ -115,7 +116,7 @@ class _CudaCompletion:
         self, event: Any, device: Any, result: Any, retained: list[Any],
         error: BaseException | None = None,
         timing: tuple[RuntimeProfiler, str, str, Any] | None = None,
-        *, stream: Any = None,
+        *, stream: Any = None, completion_error: BaseException | None = None,
     ) -> None:
         self.event = event
         self.device = device
@@ -124,7 +125,8 @@ class _CudaCompletion:
         self._stream = stream
         self._result = result
         self._retained = retained
-        self._error = error
+        self._completion_error = completion_error
+        self._error = error if error is not None else completion_error
         self._error_observed = False
         self._discarded = False
         self._timing = timing
@@ -163,6 +165,8 @@ class _CudaCompletion:
             # this precise native stream until close confirms completion.
             fence = self.event if self.event is not None else self._stream
             fence.synchronize()
+            if self._completion_error is not None:
+                raise self._completion_error
             self._record_timing()
             self._retained.clear()
             self._completed = True
@@ -233,11 +237,12 @@ class TorchBackend:
             if self.device.index is None:
                 self.device = torch.device("cuda", torch.cuda.current_device())
         self.device_operations = prepare_device_operations(self.device, torch_module=torch)
-        self._pool = ThreadPoolExecutor(max_workers=cpu_workers, thread_name_prefix="tierweave-cpu")
+        self._execution_lease = _ExecutionLease()
+        self._pool = self._execution_lease.worker_pool(cpu_workers, "tierweave-cpu")
         # A collective may wait for remote progress. It must never occupy
         # the workers needed by local producers and transfer consumers.
         self._communication_pools = {
-            domain: ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"tierweave-{domain}-comm")
+            domain: self._execution_lease.worker_pool(1, f"tierweave-{domain}-comm")
             for domain in ("cpu", "device")
         }
         self._streams: dict[Lane, Any] = {}
@@ -249,9 +254,6 @@ class TorchBackend:
                 }
         self._pending: list[Completion] = []
         self._last_cpu_communication: dict[str, Completion] = {}
-        self._closed = False
-        self._drain_error: BaseException | None = None
-        self._execution_lease = _ExecutionLease()
         self.profiler = RuntimeProfiler() if profile else None
         self._communication_groups: Any = None
         self._communication_enabled = False
@@ -325,7 +327,7 @@ class TorchBackend:
         """Bind the all-rank negotiated choice before certifying/executing graphs."""
         if type(concurrent) is not bool:
             raise TypeError("Communication concurrency must be a bool")
-        if (self._closed or getattr(self, "_execution_owner", None) is not None
+        if (self._execution_lease.admission_closed or getattr(self, "_execution_owner", None) is not None
                 or any(not completion.done() for completion in self._pending)):
             raise RuntimeError("Configure communication only at a drained backend boundary")
         capability = self.communication_capability(groups)
@@ -375,7 +377,7 @@ class TorchBackend:
 
     def validate_graph(self, graph: TaskGraph) -> None:
         """Reject unsupported protocols for the entire graph before any action."""
-        if self._closed:
+        if self._execution_lease.admission_closed:
             raise RuntimeError("Backend is closed")
         signature = graph.execution_signature()
         registry = self.fused_implementations
@@ -383,6 +385,7 @@ class TorchBackend:
                 or registry is not getattr(self, "_validated_implementation_registry", None)
                 or self.device != getattr(self, "_validated_implementation_device", None)):
             for task in graph.execution_tasks.values():
+                _validate_communication_order(task)
                 self._implementation(task)
             self._validated_implementation_signature = signature
             self._validated_implementation_registry = registry
@@ -450,7 +453,7 @@ class TorchBackend:
         return self._streams[lane]
 
     def can_submit(self, task: Task, dependencies: Sequence[Completion]) -> bool:
-        if self._closed:
+        if self._execution_lease.admission_closed:
             raise RuntimeError("Backend is closed")
         if getattr(self, "_execution_owner", None) != get_ident():
             self._implementation(task)
@@ -517,13 +520,12 @@ class TorchBackend:
                 or type(self).submit is not TorchBackend.submit or "submit" in self.__dict__
                 or type(self)._submit is not TorchBackend._submit or "_submit" in self.__dict__):
             return self.submit(task, dependencies)
-        if self._closed:
+        if self._execution_lease.admission_closed:
             raise RuntimeError("Backend is closed")
         return self._submit(task, dependencies, ready=True)
 
     def _submit(self, task: Task, dependencies: Mapping[str, Completion], *, ready: bool = False) -> Completion:
-        if task.lane in {Lane.COMM, Lane.CPU_COMM} and task.communication_order is None:
-            raise ValueError("Communication tasks require an explicit communication_order")
+        _validate_communication_order(task)
         if not ready and not self.can_submit(task, tuple(dependencies.values())):
             raise RuntimeError(f"Task {task.id!r} has unavailable CPU dependencies")
         implementation = self._implementation(task)
@@ -546,6 +548,8 @@ class TorchBackend:
                 else:
                     with profile_task(profiler, task.id, task.lane.value):
                         result, error = _run_action(task, context, implementation)
+                if context._completion_error is not None:
+                    self._execution_lease.retain_unconfirmed_worker(context, result, context._completion_error)
                 if error is not None:
                     raise error
                 return result
@@ -568,42 +572,54 @@ class TorchBackend:
         error: BaseException | None = None
         profiler = getattr(self, "profiler", None)
         timing = None
-        with torch.cuda.device(self.device), torch.cuda.stream(stream):
-            for dependency in dependencies.values():
-                if type(dependency) is _ValueCompletion:
-                    for parent in dependency.dependencies:
-                        if isinstance(parent, _CudaCompletion) and (
-                                type(parent) is not _CudaCompletion or parent._stream is None or parent._stream != stream):
-                            stream.wait_event(parent.event)
-                elif isinstance(dependency, _CudaCompletion):
-                    if (type(dependency) is not _CudaCompletion or dependency._stream is None
-                            or dependency._stream != stream):
-                        stream.wait_event(dependency.event)
-            # Start after dependency waits. These are lane intervals, not a
-            # fabricated GPU timeline aligned to host submission timestamps.
-            if profiler is not None and task.lane in {Lane.H2D, Lane.D2H}:
-                start = torch.cuda.Event(enable_timing=True)
-                start.record(stream)
-                timing = (profiler, task.id, task.lane.value, start)
-            event = torch.cuda.Event(enable_timing=True) if timing is not None else torch.cuda.Event()
-            # Finalization joins internal streams and remote completion before
-            # the event that controls consumers, leases, and resource release.
-            if profiler is None:
-                result, error = _run_action(task, context, implementation)
-            else:
-                with profile_task(profiler, task.id, task.lane.value):
-                    result, error = _run_action(task, context, implementation)
-            try:
-                event.record(stream)
-            except BaseException as exc:
-                # The action may already have enqueued DMA. Keep its normal
-                # completion and references for close, which drains the lane.
-                event = timing = None
-                if error is None:
-                    error = exc
+        launch_started = False
+        try:
+            with torch.cuda.device(self.device), torch.cuda.stream(stream):
+                for dependency in dependencies.values():
+                    if type(dependency) is _ValueCompletion:
+                        for parent in dependency.dependencies:
+                            if isinstance(parent, _CudaCompletion) and (
+                                    type(parent) is not _CudaCompletion or parent._stream is None
+                                    or parent._stream != stream):
+                                stream.wait_event(parent.event)
+                    elif isinstance(dependency, _CudaCompletion):
+                        if (type(dependency) is not _CudaCompletion or dependency._stream is None
+                                or dependency._stream != stream):
+                            stream.wait_event(dependency.event)
+                # Start after dependency waits. These are lane intervals, not a
+                # fabricated GPU timeline aligned to host submission timestamps.
+                if profiler is not None and task.lane in {Lane.H2D, Lane.D2H}:
+                    start = torch.cuda.Event(enable_timing=True)
+                    start.record(stream)
+                    timing = (profiler, task.id, task.lane.value, start)
+                event = torch.cuda.Event(enable_timing=True) if timing is not None else torch.cuda.Event()
+                launch_started = True
+                try:
+                    # Finalization joins internal streams and remote completion before
+                    # the event that controls consumers, leases, and resource release.
+                    if profiler is None:
+                        result, error = _run_action(task, context, implementation)
+                    else:
+                        with profile_task(profiler, task.id, task.lane.value):
+                            result, error = _run_action(task, context, implementation)
+                    event.record(stream)
+                except BaseException as exc:
+                    # The action may already have enqueued DMA. Keep its normal
+                    # completion and references for close, which drains the lane.
+                    event = timing = None
+                    if error is None:
+                        error = exc
+        except BaseException as exc:
+            # Restoring the previous stream or device can fail after launch.
+            # Still register the fence and retain storage until close drains it.
+            if not launch_started:
+                raise
+            if error is None:
+                error = exc
         # Pinned CPU output storage also needs protection until a D2H copy ends.
         retained.append(result)
-        completion = _CudaCompletion(event, self.device, result, retained, error, timing, stream=stream)
+        completion = _CudaCompletion(event, self.device, result, retained, error, timing, stream=stream,
+                                     completion_error=context._completion_error)
         self._pending.append(completion)
         if error is not None:
             # Keep pending references alive for close(), even after an action
@@ -614,12 +630,9 @@ class TorchBackend:
 
     def close(self) -> None:
         """Drain this backend's work before releasing buffers and worker threads."""
-        if self._closed:
-            if self._drain_error is not None:
-                raise self._drain_error
-            return
-        self._execution_lease.close()
-        self._closed = True
+        self._execution_lease.close(self._drain)
+
+    def _drain(self) -> BaseException | None:
         first_error: BaseException | None = None
         drain_error: BaseException | None = None
         unfinished: list[Completion] = []
@@ -641,12 +654,10 @@ class TorchBackend:
             pool.shutdown(wait=True, cancel_futures=False)
         self._pending = unfinished
         if drain_error is not None:
-            self._drain_error = drain_error
             raise drain_error
+        self._execution_lease.require_workers_drained(first_error)
         self._release_device()
-        self._execution_lease.retire_after_drain()
-        if first_error is not None:
-            raise first_error
+        return first_error
 
     def __enter__(self) -> TorchBackend:
         return self

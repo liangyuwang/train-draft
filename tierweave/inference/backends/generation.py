@@ -67,7 +67,7 @@ def selected_output(logits: Any, selection: GenerationRows | ScoreSelection,
         # log_softmax subtracts the row maximum. Center first for sharpening.
         scaled.sub_(scaled.amax(-1, keepdim=True))
     if selection.temperature != 1:
-        scaled.div_(selection.temperature)
+        scaled.div_(float(selection.temperature))
     log_probs = scaled.log_softmax(-1)
     if mode == "top_k":
         return log_probs.topk(selection.top_k, dim=-1)

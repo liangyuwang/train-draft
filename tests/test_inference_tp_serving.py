@@ -170,6 +170,13 @@ class DistributedServingTests(unittest.TestCase):
                 with self.assertRaises(KeyError):
                     invalid.result(10)
                 invalid.retired.result(10)
+                # The connection can carry IDs that the bounded UTF-8
+                # command transport cannot encode.
+                for identifier, reason in (("x" * (64 << 10), "byte capacity"), ("\ud800", "UTF-8")):
+                    rejected = remote.submit([3], params, request_id=identifier)
+                    with self.assertRaisesRegex(ValueError, reason):
+                        rejected.result(10)
+                    rejected.retired.result(10)
                 self.assertTrue(remote.available)
                 remote.generate([3], SamplingParams(max_new_tokens=1), timeout=10)
 

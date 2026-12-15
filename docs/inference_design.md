@@ -243,6 +243,14 @@ and failures during a collective; there is no communicator recovery. Unconfirmed
 completion keeps affected resources retained rather than returning their pages
 or weights to reuse. The caller initializes and retires its process groups.
 
+If the group rejects a `close()` vote while communication remains healthy,
+the engine remains usable. Once members agree to close, the engine rejects
+new work and individual sequence releases. A failure while closing the
+adapter, KV cache, control buffers or pipeline can be retried with `close()`.
+The engine resumes at the failed resource without repeating the vote or
+restarting completed cleanup steps. If the runtime cannot confirm completion,
+the engine retains the resources and reports the failure on later calls.
+
 For a two-process CPU/Gloo example, save the following as `tp_inference.py` and
 run `torchrun --standalone --nproc-per-node=2 tp_inference.py` from an environment
 where TierWeave and Torch are available:
@@ -536,10 +544,24 @@ completion; it does not evict another request.
 Handles expose `result(timeout)`, `stream(timeout)`, `cancel()`, `retired` and
 `result_async()`. `generate` waits synchronously; `generate_async` integrates with
 asyncio. Streams have one consumer and bounded per-request queues; slow readers
-do not block other requests. Greedy is the default; temperature, top-k, top-p,
-stop-token IDs and per-request seeds are supported. Results carry token IDs and
-the complete model version. Tokenization belongs to the caller. Stop tokens are
-included; log probabilities are not yet produced.
+do not block other requests. Results carry token IDs and the complete model
+version. Tokenization belongs to the caller. Stop tokens are included.
+Log probabilities are not yet produced.
+
+`SamplingParams` defaults to greedy generation (`temperature=0`). Stochastic
+sampling accepts temperatures in the positive normal FP32 range and supports
+top-k, top-p and per-request seeds. The top-p threshold defaults to 1 and
+must satisfy `2**-126 <= top_p <= 1`. Construction rejects out-of-range
+values before a request can enter the queue, including values that could
+round or flush to zero.
+The CPU sampler normally subtracts the maximum score before scaling. When the
+score range exceeds FP32 and the temperature is greater than one, it scales
+first so that centering cannot discard a token with positive probability.
+
+If a completed model call returns nonfinite logits for a live row that needs
+a token, that request fails with `ValueError` and the worker releases its
+sequence, including any retained history. Other rows can continue. Engine
+and cleanup failures still stop the worker.
 
 Cancellation and close wait for submitted model calls before freeing pages.
 Cancellation surfaces as a cancelled future/stream. Model failure drains runtime,
@@ -612,6 +634,21 @@ Changes to prepared bounds require a new engine. Setup agrees leader policy
 errors before followers enter the command loop; later invalid commands are
 rejected collectively. Native failures keep uncertain resources retained.
 
+The leader checks the UTF-8 size of the JSON sequence ID list, including
+escaping and delimiters. A standalone request uses its request ID. A retained
+session uses its internal cache ID across turns. A sequence ID that cannot be
+encoded as UTF-8 or cannot fit alone raises `ValueError` before queue admission.
+The leader splits prefill and decode batches to fit both the identity and
+token budgets. Local serving has no command metadata limit.
+
+If every rank completes a vote rejecting a create, prefill or decode command,
+the leader fails the affected requests, releases their admitted sessions and
+continues serving other requests. It never replays a partially generated turn.
+A rejected release, a transport failure or an engine execution failure stops
+the service. A failed release is reported to the active handle's retirement
+waiter or the idle session's `release_session()` caller and again at shutdown.
+Shutdown never retries that release.
+
 `InferenceRouter` implements DP as independent serving replicas. Each endpoint
 may be a local `InferenceServing` or a `ServingClient` connected to a distributed leader.
 Endpoints must have matching model limits and complete model version; callers
@@ -641,14 +678,31 @@ accepted work is not silently retried. A synchronous capacity rejection may
 try another replica only for a new request without a session. Remote admission
 errors arrive through the returned handle and do not trigger replay.
 
+Session IDs are plain strings. Router release closes the session to new turns
+and waits for any in-progress creation, submission or release of that session.
+The router passes the remaining timeout to the endpoint. A timeout during
+handoff can occur before the endpoint receives the release. Retry
+`release_session` or close the router to complete cleanup. The router reserves
+the name until it confirms release, including when a failed turn has already
+lost its history. An endpoint that has already retired the session can
+acknowledge its absence with `SessionNotFoundError`. A storage failure such
+as a missing KV page can also raise `KeyError`. The router propagates that
+failure and keeps the route closed to new turns.
+
 `serve_connection` and `ServingClient` adapt caller-established standard-library
 `multiprocessing.Connection` endpoints, including Pipe or Listener/Client. They
 send bounded JSON byte messages (8 MiB per frame), forward streams/cancellation
 and acknowledge actual retirement. There is no pickle transport, process
 launcher, HTTP server or Torch RPC manager. Request-forwarding threads and
-session-release waits are bounded by serving capacities. A lost connection fails
-outstanding retirement acknowledgements; it does not certify remote reclamation.
+session-release waits are bounded by serving capacities. While a release reply
+is outstanding, the client shares it across retries and rejects creation of a
+new session with that name. A lost connection fails outstanding retirement
+acknowledgements and leaves remote reclamation unconfirmed.
 Close waits for service cleanup and follows its existing engine-ownership option.
+Use matching client and server versions. [Protocol version 2](../tierweave/inference/backends/README.md)
+reports endpoint availability on session replies as well as generation
+completion. A stopped replica leaves the routing pool before the caller
+observes the failed release. Other available replicas can accept new work.
 
 Call blocking serving/client/router methods from application threads. Future
 callbacks run on completion threads and must not synchronously wait for other
@@ -719,7 +773,8 @@ admitted turn closes that session after the current engine call completes;
 partially appended turns are not rolled back to their starting history.
 `release_session` cancels a live job and waits for safe cache release on the
 serving worker. Its optional timeout stops waiting, not the release request.
-Unknown or already released session IDs raise `KeyError`. A cancelled asyncio
+Unknown or already released session IDs raise `SessionNotFoundError`, a
+`KeyError` subclass exported by `tierweave.inference`. A cancelled asyncio
 wait can finish before worker cleanup; `handle.retired`, explicit release or
 service close provides the completion boundary. Service close also releases idle sessions, including
 when the engine is borrowed. If completion cannot be confirmed, resources stay
@@ -790,7 +845,10 @@ Resource options are supplied separately from model construction, for example
 The adapter copies these mappings at construction and forwards them to the
 selected backend, which owns defaults and validation. The default remains
 32 MiB per prefill/decode workspace; compatible layers share the allocation.
-Wrappers only retain backend-owned scratch views, not retired invocation tensors.
+The [metadata bound](../tierweave/inference/backends/README.md) accounts for
+each branch's logical page references, including repeated uses of shared
+prefix pages. The physical KV pool still stores each shared page once.
+Wrappers retain only backend-owned scratch views.
 Upstream wrapper-private scratch is additional library overhead.
 The cache prepares one native plan per compatible backend on the compute lane
 before calling the model. Exact unchanged metadata can reuse the plan across

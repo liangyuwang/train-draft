@@ -40,6 +40,23 @@ class InferenceAdapterTests(unittest.TestCase):
             torch.testing.assert_close(result.values, model(tokens)[:, 1])
             self.assertNotIn("adapter.cache_backends", dict(engine.plan.persistent_bytes))
 
+    def test_scorer_rejects_forward_bound_to_another_instance(self):
+        from tierweave.inference import InferenceEngine, ModelLimits, ScoreSelection, TorchModelAdapter
+
+        torch = self.torch
+        model = torch.nn.Embedding.from_pretrained(torch.ones(4, 4)).eval()
+        other = torch.nn.Embedding.from_pretrained(torch.full((4, 4), 2.)).eval()
+        adapter = TorchModelAdapter(model, limits=ModelLimits(4, 8), cache_specs=(),
+                                    call_kwargs=lambda positions, cache: {}, supports_score_full=True)
+        tokens, selection = torch.tensor([[1, 2]]), ScoreSelection(((0, 1),))
+        with InferenceEngine(adapter, num_pages=0) as engine:
+            expected = engine.score_full(tokens, selection=selection).values
+            torch.testing.assert_close(expected, model(tokens)[:, 1])
+            with patch.object(model, "forward", other.forward):
+                with self.assertRaisesRegex(RuntimeError, "implementation"):
+                    engine.score_full(tokens, selection=selection)
+            torch.testing.assert_close(engine.score_full(tokens, selection=selection).values, expected)
+
     def test_paged_only_attention_rejects_zero_pages_before_native_preparation(self):
         from tierweave.inference import InferenceEngine, gpt_adapter, plan_inference
         from tierweave.modeling.gpt import build_gpt, GPTComponents
@@ -247,6 +264,18 @@ class InferenceAdapterTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "configuration attribute 'scale'"):
             engine.decode(("scaled",), torch.tensor([[3]]))
         self.assertEqual(engine.cached_length("scaled"), 2)
+
+    def test_nested_type_change_rejected_before_decode_appends_cache(self):
+        from tierweave.inference.adapters import gpt_adapter
+
+        self.model.options = (False,)
+        engine = self.engine(gpt_adapter(self.model, guard_attributes=(("", "options"),)))
+        engine.create("session")
+        engine.prefill(("session",), self.torch.tensor([[1, 2]]))
+        self.model.options = (0,)
+        with self.assertRaisesRegex(RuntimeError, "configuration attribute 'options'"):
+            engine.decode(("session",), self.torch.tensor([[3]]))
+        self.assertEqual(engine.cached_length("session"), 2)
 
     def test_known_torch_computation_settings_remain_guarded(self):
         from tierweave.inference.adapters import gpt_adapter

@@ -52,6 +52,38 @@ PyTorch environment. The CPU backend does not measure CUDA overlap. See
 [validation](../../docs/validation.md) for recorded execution evidence and
 [runtime architecture](../../docs/architecture.md) for integration contracts.
 
+## Resource admission
+
+`Executor` keeps free capacities and wait queues local to one run. Ordinary
+tasks and CPU collectives have separate queues and in-flight limits. Both
+draw from the same declared capacities. Within each domain the executor
+uses two kinds of priority queues under contention.
+
+- The [prepared plan](../core/README.md) identifies identical multi-resource
+  claims. The highest-ranked waiting member represents its group when the
+  bottleneck changes. A higher-ranked arrival can take over. The previous
+  representative keeps its place and can rejoin on its next resource check.
+- Candidates blocked on the same resource for the same amount share a
+  queue, including representatives with different remaining claims. A
+  single candidate can wait individually. Releasing one slot need not
+  wake every group that also claims a different amount of memory.
+
+Actual completion restores capacity. Each resource indexes blocked queues by
+the amount they need. When that amount becomes available, only the queue head
+joins the ready tasks. It competes with new arrivals by descending priority,
+then descending critical path and ascending task ID. Waking a task reserves
+nothing. Admission checks all resources again and applies the backend gates.
+If the head encounters another bottleneck, its group moves with it and the
+next candidate for the original resource can compete. On submission or
+backend refusal, both queues advance according to the remaining capacity.
+
+The [CPU comparison](../../docs/validation.md#mixed-resource-contention)
+covers repeated and distinct claims. Work still depends on how many amounts
+become affordable and how often candidates change bottlenecks.
+With [profiling](../../docs/runtime_profiling.md) enabled, tasks claiming
+multiple resources keep individual checks on each relevant release. Even a
+partial release can change which blocker a task observes.
+
 ## Ownership and lifetime
 
 `core` owns graph, tensor, storage and communication descriptors; `compiler`
@@ -71,6 +103,31 @@ scale meanings and native layouts, and acquire all payload/scale slots together
 at one version. Registration and restore validate physical tensor geometry;
 restore remains a drained boundary requiring prepared consumers to be rebuilt.
 Typed staging pools account for the actual bytes of each slot.
+
+Only the original `HostBatch` issued by a pool can access its cached views
+or release its reservation. Releasing that batch again is safe. Copies have
+no retirement rights, even when the slot index and generation match.
+
+Pass the original weight lease, staging handle or host publication back
+to the store that issued it. The store checks object identity before changing
+reader counts, allocating transfer slots or writing publication data. Matching
+keys and versions do not transfer ownership. A copy or a manually constructed
+`WeightLease` can describe a tensor view but cannot retire a store reader.
+Releasing the original lease twice at its issuer is safe. Training applies the
+same rule to bucket publications. Only staging prepared for the retained
+weight cache can fill that cache.
+
+Once publication staging starts, finish through the same publication path
+using the local payload returned by the corresponding load. Single-weight
+and bucket operations share the reservation on each weight. Resident weights
+keep their fixed storage. Each staged resident publication requires a fresh
+load or receive target before commit, even if the tensor identity is unchanged.
+Streamed weights use the active pool slot or
+an identity check on the temporary
+allocation. The store drops the temporary allocation's weak reference on
+retirement or restore. A streamed replica can still supply an external receive tensor
+directly to `WeightStore.copy_publication_to_cpu` without staging. The caller
+is responsible for the origin and lifetime of that external tensor.
 
 Resident publication can copy a device source into the existing compute-weight
 allocation or expose that allocation as a communication receive target. Its
@@ -97,9 +154,36 @@ after their consumers finish. Backend ownership also covers failure cleanup:
 PyTorch backends expose `retire_on_close(callback)` for transfer leases whose
 normal release belongs to a later graph task. The call returns a cancellation
 function for normal retirement. A failed step can leave armed callbacks, which
-run after every worker and device event has finished. An unconfirmed native
-completion keeps these leases and their storage alive. External kernels
-integrate through the [fused operation contract](../../docs/fused_operations.md).
+run after every worker, registered operation and device event has finished.
+External kernels integrate through the [fused operation contract](../../docs/fused_operations.md).
+
+`TaskContext.join_works()` attempts each registered wait once, including work
+added during finalization. A wait that raises or returns the boolean `False`
+leaves completion unconfirmed. A normal return with no value is supported.
+Later joins attempt any new work and continue to report the first failure.
+The task reports the original action error if it failed before cleanup.
+
+Training and inference register the handles of each nonempty
+[P2P batch](../communication/README.md#metadata-and-selection) together.
+An empty result or a provider exception during posting leaves the batch
+unconfirmed, even if the action catches the exception. Rejection during
+local validation launches no work.
+
+When a join or fused finalizer fails, the backend blocks consumers and still
+drains other recorded work. A local event cannot confirm a missing external
+join. In this case `close()` raises and leaves retirement callbacks armed.
+Failed workers retain their context and output for the lifetime of the process.
+Unconfirmed device work keeps its storage and device claim. Stop the affected
+worker process before reusing its resources. An ordinary task error with a
+confirmed drain still allows normal retirement.
+
+Call `close()` from outside the backend's worker pools after execution and
+submission have returned. One caller stops admission and waits for outstanding
+work and retirement callbacks. A concurrent or reentrant close, including a
+worker trying to close its own backend, raises `RuntimeError`. Once shutdown
+completes, further calls return immediately. The closing caller receives an
+unobserved task error once. If draining or a retirement callback fails, later
+calls raise the failure again without repeating cleanup.
 
 The executor can delegate completion polling to the backend using a snapshot
 in submission order. Torch's native path omits redundant same-stream waits and

@@ -18,6 +18,44 @@ _CALL_FIELDS = ("forward", "__call__", "_call_impl", "_wrapped_call_impl", "_com
                 "__getattr__", "__getattribute__", "__setattr__")
 
 
+def module_binding(value: Any) -> tuple[Any, Any, Any]:
+    """Snapshot implementation, receiver and any stable attribute object."""
+    if type(value) is MethodType:
+        return value.__func__, value.__self__, None
+    # Only real methods can be recreated on lookup. Wrappers that expose
+    # method attributes must also retain their own identity.
+    function = getattr(value, "__func__", _ABSENT)
+    if function is _ABSENT:
+        return value, None, value
+    return function, getattr(value, "__self__", None), value
+
+
+def binding_matches(value: Any, implementation: Any, receiver: Any, original: Any = None) -> bool:
+    # Repeated lookups can produce distinct method objects. Neither a shared
+    # function nor equal receivers establish the same parameter bindings.
+    if type(value) is MethodType:
+        return original is None and value.__func__ is implementation and value.__self__ is receiver
+    if value is not original:
+        return False
+    function = getattr(value, "__func__", _ABSENT)
+    if function is _ABSENT:
+        return value is implementation and receiver is None
+    return function is implementation and getattr(value, "__self__", None) is receiver
+
+
+def configuration_matches(value: Any, original: Any) -> bool:
+    """Compare declared immutable fields without coercion or record equality."""
+    if value is original:
+        return True
+    if type(value) is not type(original):
+        return False
+    if isinstance(original, tuple):
+        return len(value) == len(original) and all(
+            configuration_matches(current, expected) for current, expected in zip(value, original))
+    # Frozen records keep their original identity, including inside a tuple.
+    return type(original) in (bool, int, float, str) and value == original
+
+
 def _class_member(namespaces: tuple[Any, ...], name: str) -> Any:
     # Read the descriptor itself. Class-level getattr can run its __get__
     # and return a different callable from instance lookup.
@@ -195,7 +233,7 @@ def get_forward_rng_contract(module: Any) -> ForwardRNGContract | None:
     for path, name, expected in contract.attributes:
         try:
             owner = module.get_submodule(path) if path else module
-            if getattr(owner, name, _ABSENT) != expected:
+            if not configuration_matches(getattr(owner, name, _ABSENT), expected):
                 return None
         except AttributeError:
             return None

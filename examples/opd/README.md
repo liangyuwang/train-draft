@@ -83,7 +83,9 @@ Each step reports the sampled student version, updated version, surrogate loss
 and sample mean of `log p_student − log p_teacher`. The last value estimates
 reverse KL on student prefixes and can be negative on a finite batch.
 `--save-weights` exports canonical student tensors for
-[inference](../inference/README.md). To sample prompts from prepared uint16
+[inference](../inference/README.md). The [shared export rules](../README.md#weight-exports)
+protect the teacher checkpoint, role and model JSON files, and the prompt
+dataset's `train.bin`, `val.bin` and `meta.json`. To sample prompts from prepared uint16
 token files, pass `--data-dir` as in the training example. Prompt and response
 lengths are fixed per run. Both models need context capacity for
 `prompt_length + response_length - 1`.

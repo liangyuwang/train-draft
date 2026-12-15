@@ -76,8 +76,8 @@ its own call evidence. Backward rejects a changed implementation before
 recomputing that record. Replacing the guarded `forward` attribute or
 installing an opaque call wrapper requires rebuilding the adapter. Compiled
 and graph-prepared calls retain their implementation guards. Changing
-declarations, guarded scalar configuration or hooks invalidates a prepared
-RNG-free adapter.
+the type or value of a guarded scalar, declarations or hooks invalidates
+a prepared RNG-free adapter.
 Use `declare_forward_rng` / `declare_composed_forward_rng` to bind evidence to
 the owned implementation and explicit children. Evidence uses weak references;
 replaced children, changed forwards or copied declarations before adapter

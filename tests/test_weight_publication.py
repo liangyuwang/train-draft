@@ -116,6 +116,8 @@ class ResidentPublicationTests(unittest.TestCase):
         self.assertEqual(store.entries["weight"].pending_version, 1)
         self.assertIs(ctx.retained[-1], self.initial)
         with self.assertRaises(RuntimeError):
+            store.commit_resident_publication("weight", 1, store.entries["weight"].gpu_weight)
+        with self.assertRaises(RuntimeError):
             store.acquire_weights(("weight",), 0)
         with self.assertRaises(RuntimeError):
             store.materialize_backing()

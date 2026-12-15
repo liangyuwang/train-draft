@@ -1,6 +1,6 @@
 """Prepared inference guards avoid rediscovery while observing live mutations."""
 from collections import OrderedDict
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 import importlib.util
 import sys
 import unittest
@@ -78,6 +78,56 @@ class InferenceGuardCacheTests(unittest.TestCase):
 
         with patch.object(type(self.model), "forward", changed):
             with self.assertRaisesRegex(RuntimeError, "implementation"):
+                adapter.check()
+        adapter.check()
+
+    def test_method_checks_preserve_the_effective_receiver(self):
+        from copy import deepcopy
+
+        adapter = self.adapter()
+        token, block = self.model.embedding.token, self.model.blocks[0]
+        for owner, name, message in ((token, "forward", "implementation"), (block, "cache_specs", "metadata")):
+            original = getattr(owner, name)
+            other = getattr(deepcopy(owner), name)
+            self.assertIs(original.__func__, other.__func__)
+            with self.subTest(name=name), patch.object(owner, name, original):
+                adapter.check()
+                for changed in (other, original.__func__):
+                    setattr(owner, name, changed)
+                    with self.assertRaisesRegex(RuntimeError, message):
+                        adapter.check()
+            adapter.check()
+
+    def test_dynamic_method_lookup_rechecks_receiver(self):
+        token = self.model.embedding.token
+        original = token.forward
+        current = original
+        with patch.object(type(token), "forward", property(lambda module: current)):
+            adapter = self.adapter()
+            adapter.check()
+            current = original.__func__.__get__(self.torch.nn.Embedding(19, 8))
+            with self.assertRaisesRegex(RuntimeError, "implementation"):
+                adapter.check()
+
+    def test_callable_identity_and_declared_function_are_both_guarded(self):
+        class Wrapper:
+            def __init__(self, method):
+                self.__func__ = method.__func__
+                self.__self__ = method.__self__
+
+            def __call__(self, *args, **kwargs):
+                return self.__func__(self.__self__, *args, **kwargs)
+
+        token = self.model.embedding.token
+        original = token.forward
+        token.forward = Wrapper(original)
+        adapter = self.adapter()
+        adapter.check()
+        for changed in (Wrapper(original), staticmethod(original.__func__), original.__func__):
+            with patch.object(token, "forward", changed), self.assertRaisesRegex(RuntimeError, "implementation"):
+                adapter.check()
+        for name in ("__func__", "__self__"):
+            with patch.object(token.forward, name, object()), self.assertRaisesRegex(RuntimeError, "implementation"):
                 adapter.check()
         adapter.check()
 
@@ -435,15 +485,22 @@ class PreparedDecodeGuardTests(InferenceGuardCacheTests):
             with self.assertRaisesRegex(RuntimeError, "hooks"):
                 adapter.check()
 
-    def test_equal_tuple_replacement_cannot_freeze_mutable_configuration(self):
-        self.model.setting = (4,)
+    def test_tuple_replacement_preserves_nested_types_and_record_identity(self):
+        @dataclass(frozen=True)
+        class Option:
+            enabled: bool = field(compare=False)
+
+        option = Option(False)
+        self.model.setting = (option, (False, 4))
         adapter = self.adapter(guard_attributes=(("", "setting"),))
-        changing = self.torch.tensor(4)
-        self.model.setting = (changing,)
+        self.model.setting = (option, (False, 4))
         adapter.check()
-        changing.fill_(5)
-        with self.assertRaisesRegex(RuntimeError, "configuration attribute 'setting'"):
-            adapter.check()
+        for setting in ((Option(True), (False, 4)), (option, (0, 4)), (option, (False, 4.0)),
+                        (option, (False, self.torch.tensor(4))), (option, (False,))):
+            with self.subTest(setting=setting):
+                self.model.setting = setting
+                with self.assertRaisesRegex(RuntimeError, "configuration attribute 'setting'"):
+                    adapter.check()
 
     def test_global_hook_is_observed_after_warm_hit(self):
         adapter = self.adapter()

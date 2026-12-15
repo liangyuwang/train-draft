@@ -16,10 +16,10 @@ from typing import Any
 from uuid import uuid4
 
 from ..contracts import ModelLimits
-from ..serving.generation import GenerationHandle, GenerationResult, SamplingParams, TokenEvent, _END
+from ..serving.generation import GenerationHandle, GenerationResult, SamplingParams, SessionNotFoundError, TokenEvent, _END
 
 
-_VERSION = 1
+_VERSION = 2
 _MAX_MESSAGE_BYTES = 8 << 20
 _ERRORS = {kind.__name__: kind for kind in
            (ValueError, TypeError, RuntimeError, MemoryError, KeyError, Full, CancelledError)}
@@ -37,6 +37,8 @@ def _receive(connection):
     message = json.loads(connection.recv_bytes(_MAX_MESSAGE_BYTES))
     if not isinstance(message, dict) or not isinstance(message.get("op"), str):
         raise ValueError("Invalid serving connection message")
+    if message["op"] in ("hello", "reply", "done") and type(message.get("available")) is not bool:
+        raise RuntimeError("Invalid serving availability report")
     return message
 
 
@@ -45,6 +47,9 @@ def _error(error):
 
 
 def _exception(description):
+    if (not isinstance(description, dict) or not isinstance(description.get("type"), str)
+            or not isinstance(description.get("message"), str)):
+        raise RuntimeError("Invalid serving error report")
     return _ERRORS.get(description["type"], RuntimeError)(description["message"])
 
 
@@ -57,6 +62,8 @@ class ServingClient:
     ``retired``; only the server's actual cleanup acknowledgement does that.
     Connection loss fails both outstanding results and retirement acknowledgements.
     A local RPC timeout stops waiting without claiming remote cancellation.
+    Release retries share the pending reply. Its session name stays reserved
+    until the reply arrives or the connection fails.
     """
 
     def __init__(self, connection: Any) -> None:
@@ -77,11 +84,11 @@ class ServingClient:
         self._lock, self._send_lock = Lock(), RLock()
         self._handles: dict[str, GenerationHandle] = {}
         self._cancelled: set[str] = set()
-        self._controls: dict[int, Future] = {}
+        self._controls: dict[int, tuple[str | None, Future]] = {}
         self._ordinal = 0
         self._closing = False
         self._failure: BaseException | None = None
-        self._available = bool(hello["available"])
+        self._available = hello["available"]
         self._closed: Future = Future()
         self._reader = Thread(target=self._read, name="tierweave-serving-client", daemon=True)
         self._reader.start()
@@ -143,21 +150,31 @@ class ServingClient:
                 return False
         return True
 
-    def _rpc(self, operation, *, timeout=None, **arguments):
+    def _rpc(self, operation, *, session_id, timeout=None):
         if current_thread() is self._reader:
             raise RuntimeError("Call blocking serving methods outside the connection reader thread")
+        if type(session_id) is not str and not (operation == "create_session" and session_id is None):
+            raise TypeError("session_id must be text")
         with self._send_lock:
             with self._lock:
                 self._ensure_open()
-                if len(self._controls) >= self.max_sessions + 1:
+                # A timed-out release may still run on a server worker. Sending
+                # it twice could let the later worker release a reused name.
+                future = next((pending for releasing, pending in self._controls.values()
+                               if releasing is not None and releasing == session_id), None)
+                if future is not None and operation == "create_session":
+                    raise ValueError("session_id is already in use")
+                if future is None and len(self._controls) >= self.max_sessions + 1:
                     raise Full("Serving connection session-operation capacity is full")
+            if future is None:
                 self._ordinal += 1
                 key = self._ordinal
-            payload = _encode({"op": operation, "call_id": key, **arguments})
-            future = Future()
-            with self._lock:
-                self._controls[key] = future
-            self._send(payload)
+                payload = _encode({"op": operation, "call_id": key, "session_id": session_id})
+                future = Future()
+                with self._lock:
+                    self._ensure_open()
+                    self._controls[key] = (session_id if operation == "release_session" else None, future)
+                self._send(payload)
         return future.result(timeout)
 
     def create_session(self, session_id=None):
@@ -182,7 +199,7 @@ class ServingClient:
                 return
             self._failure = error
             handles = tuple(self._handles.values())
-            controls = tuple(self._controls.values())
+            controls = tuple(future for _, future in self._controls.values())
             self._handles, self._controls = {}, {}
             self._cancelled = set()
         for handle in handles:
@@ -194,6 +211,58 @@ class ServingClient:
         for future in (*controls, self._closed):
             if not future.done():
                 future.set_exception(error)
+
+    def _reply(self, message):
+        # Decode before removing the waiter so a malformed reply still fails it
+        # through _fail. Replies may arrive out of order after a service stops.
+        with self._lock:
+            key = message.get("call_id")
+            if (type(key) is not int or key not in self._controls
+                    or sum(field in message for field in ("value", "missing", "error")) != 1):
+                raise RuntimeError("Invalid serving control reply")
+            releasing, future = self._controls[key]
+            error = None
+            if "missing" in message:
+                if releasing is None or message["missing"] is not True:
+                    raise RuntimeError("Invalid serving session acknowledgement")
+                error = SessionNotFoundError(releasing)
+            elif "error" in message:
+                error = _exception(message["error"])
+            elif releasing is not None and message["value"] is not None:
+                raise RuntimeError("Invalid serving release acknowledgement")
+            self._available = self._available and message["available"]
+            del self._controls[key]
+        if error is None:
+            future.set_result(message["value"])
+        else:
+            future.set_exception(error)
+
+    def _done(self, message):
+        identifier = message["request_id"]
+        retirement = _exception(message["retirement_error"]) if "retirement_error" in message else None
+        failure = _exception(message["error"]) if "error" in message else None
+        if not message.get("cancelled") and failure is None:
+            result = message["result"]
+            value = GenerationResult(identifier, tuple(result["prompt_tokens"]), tuple(result["token_ids"]),
+                                     result["finish_reason"], result["model_version"])
+        with self._lock:
+            handle = self._handles.pop(identifier)
+            self._cancelled.discard(identifier)
+            self._available = self._available and message["available"] and retirement is None
+        # Publish retirement before the public result, matching the local
+        # service. Session continuation and ID reuse may begin at result().
+        if retirement is None:
+            handle.retired.set_result(None)
+        else:
+            handle.retired.set_exception(retirement)
+        if message.get("cancelled"):
+            handle.future.cancel()
+        elif handle.future.set_running_or_notify_cancel():
+            if failure is not None:
+                handle.future.set_exception(failure)
+            else:
+                handle.future.set_result(value)
+        handle._events.put_nowait(_END)
 
     def _read(self):
         try:
@@ -210,41 +279,15 @@ class ServingClient:
                         self._closed.set_exception(_exception(message["error"]))
                     return
                 if operation == "reply":
+                    self._reply(message)
+                elif operation == "token":
+                    identifier = message["request_id"]
                     with self._lock:
-                        future = self._controls.pop(message["call_id"])
-                    if message.get("error") is None:
-                        future.set_result(message.get("value"))
-                    else:
-                        future.set_exception(_exception(message["error"]))
-                    continue
-                identifier = message["request_id"]
-                with self._lock:
-                    handle = self._handles[identifier]
-                if operation == "token":
+                        handle = self._handles[identifier]
                     handle._events.put_nowait(TokenEvent(identifier, message["token_id"], message["index"],
                                                          message.get("logprob")))
                 elif operation == "done":
-                    with self._lock:
-                        del self._handles[identifier]
-                        self._cancelled.discard(identifier)
-                        self._available = self._available and bool(message["available"])
-                    # Publish retirement before the public result, matching the
-                    # local service. Session continuation and request-ID reuse
-                    # may begin as soon as result() returns.
-                    if message.get("retirement_error") is None:
-                        handle.retired.set_result(None)
-                    else:
-                        handle.retired.set_exception(_exception(message["retirement_error"]))
-                    if message.get("cancelled"):
-                        handle.future.cancel()
-                    elif handle.future.set_running_or_notify_cancel():
-                        if message.get("error") is not None:
-                            handle.future.set_exception(_exception(message["error"]))
-                        else:
-                            result = message["result"]
-                            handle.future.set_result(GenerationResult(identifier, tuple(result["prompt_tokens"]),
-                                tuple(result["token_ids"]), result["finish_reason"], result["model_version"]))
-                    handle._events.put_nowait(_END)
+                    self._done(message)
                 else:
                     raise ValueError("Unknown serving connection response")
         except BaseException as error:
@@ -289,6 +332,8 @@ def serve_connection(service: Any, connection: Any) -> None:
 
     def send(message):
         try:
+            if message["op"] == "reply":
+                message["available"] = service.available
             payload = _encode(message)
             with send_lock:
                 connection.send_bytes(payload)
@@ -343,8 +388,12 @@ def serve_connection(service: Any, connection: Any) -> None:
         response = {"op": "reply", "call_id": message["call_id"]}
         try:
             service.release_session(message["session_id"])
+        except SessionNotFoundError:
+            response["missing"] = True
         except BaseException as error:
             response["error"] = _error(error)
+        else:
+            response["value"] = None
         send(response)
 
     closing = False

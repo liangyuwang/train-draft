@@ -144,6 +144,18 @@ step index, declarations, global update policy and effective control values.
 Disagreement or an invalid declaration is reported before training actions.
 Controls are currently global; rank-local control fields are not supported.
 
+For parameters with multiple optimizer owners, all replicas keep the base
+optimizer configuration agreed at store construction. A changed recipe on
+even one rank fails step admission before any update, including on a cache
+hit. Snapshot capture and restoration enforce the same rule under both
+replica validation policies. An equal copy of plain built-in settings is
+accepted. Custom settings retain their original instance to avoid depending
+on extension equality.
+Use `RuntimeOptimizerConfig` bindings for changing rates and other supported
+fields. Different parameters can bind different controls. Changing a fixed
+recipe requires coordinated store and engine reconstruction. Single-owner
+local updates still permit structurally compatible scalar replacements.
+
 Legacy communicators without that topology cannot establish this per-step
 agreement and reject nonempty behavior declarations and no-update policies.
 Independent compilation does not replace collective agreement or full graph

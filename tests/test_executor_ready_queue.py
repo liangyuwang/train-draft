@@ -4,6 +4,8 @@ No CUDA device or distributed backend is constructed. These definitions are
 not executed by source-only validation.
 """
 from collections import Counter
+from dataclasses import replace
+import heapq
 import unittest
 from unittest.mock import patch
 
@@ -14,6 +16,7 @@ from tierweave.core import (
 from tierweave.core.graph import TaskContext
 from tierweave.runtime import Executor
 from tierweave.runtime.fused import _ExecutionLease
+from tierweave.runtime.profiling import RuntimeProfiler
 
 
 class _Completion:
@@ -74,6 +77,12 @@ class _Backend:
             self.handles[task.id] = completion
             self.submitted.append(task.id)
             return completion
+
+
+class _GatedBackend(_Backend):
+    def can_submit(self, task, dependencies):
+        allowed = super().can_submit(task, dependencies)
+        return allowed and (task.id != "gated" or self.checked["gated"] > 1)
 
 
 class ReadyQueueTests(unittest.TestCase):
@@ -144,6 +153,287 @@ class ReadyQueueTests(unittest.TestCase):
                        resources={"slot": 1}))
         Executor(backend, capacities={"slot": 1}, poll_seconds=0).run(graph)
         self.assertEqual(backend.checked["second"], 1)
+
+    def _run_contended(self, graph, capacities, delays=None):
+        backend = _Backend(delays)
+        executor = Executor(backend, capacities=capacities, poll_seconds=0)
+        graph.execution_plan()
+        graph.execution_features()
+        # Include every scheduler heap. Counting backend admission misses
+        # resource failures, which happen before can_submit.
+        with patch("tierweave.runtime.executor.heapq", wraps=heapq) as heaps:
+            executor.run(graph)
+        self.assertCountEqual(backend.submitted, graph.tasks.keys())
+        self.assertLessEqual(heaps.heappop.call_count, 7 * len(graph.tasks))
+        return backend.submitted
+
+    def _add_alternating_streams(self, graph, capacities, size, priority):
+        # Stagger the two streams so shared claims change blockers on each
+        # poll until the streams drain.
+        delays = {}
+        for name in capacities:
+            for index in range(size):
+                key = f"{name}{index:02}"
+                graph.add(Task(key, Lane.COMPUTE, lambda c: None,
+                               priority=priority if index == 0 else 0, resources={name: 1}))
+                delays[key] = 1 if key == "a00" else 2
+        return delays
+
+    def test_contended_requests_bound_heap_work_even_when_the_blocker_changes(self):
+        for alternating in (False, True):
+            with self.subTest(alternating=alternating):
+                graph = TaskGraph()
+                delays = {}
+                capacities = {"a": 1, "b": 1} if alternating else {"a": 1}
+                size = 64
+                for index in range(size):
+                    graph.add(Task(f"shared{index:02}", Lane.COMPUTE, lambda c: None,
+                                   priority=1, resources=capacities))
+                if alternating:
+                    delays = self._add_alternating_streams(graph, capacities, size, priority=2)
+                submitted = self._run_contended(graph, capacities, delays)
+                self.assertEqual(submitted[-size:], [f"shared{i:02}" for i in range(size)])
+
+    def test_staggered_releases_only_wake_affordable_amounts(self):
+        graph = TaskGraph()
+        delays = {}
+        for amount in range(1, 33):
+            key = f"hold{amount:02}"
+            delays[key] = amount
+            graph.add(Task(key, Lane.COMPUTE, lambda c: None, priority=1, resources={"r": 1}))
+            graph.add(Task(f"wait{amount:02}", Lane.COMPUTE, lambda c: None, resources={"r": amount}))
+        submitted = self._run_contended(graph, {"r": 32}, delays)
+        self.assertEqual(submitted[32:], [f"wait{i:02}" for i in range(1, 33)])
+
+    def test_distinct_requests_share_a_bottleneck_and_can_change_queues(self):
+        graph = TaskGraph()
+        graph.add(Task("busy", Lane.COMPUTE, lambda c: None, priority=2, resources={"b": 1}))
+        for amount in range(1, 65):
+            resources = {"a": 1, "size": amount}
+            if amount == 3:
+                resources["b"] = 1
+            graph.add(Task(f"work{amount:02}", Lane.COMPUTE, lambda c: None, resources=resources))
+        submitted = self._run_contended(graph, {"a": 1, "b": 1, "size": 64}, {"busy": 4})
+        # The third request must yield to other users of A while B is held.
+        self.assertEqual(submitted[:6], ["busy", "work01", "work02", "work04", "work05", "work03"])
+
+    def test_repeated_requests_share_one_capacity_threshold(self):
+        for repeats in (2, 4):
+            with self.subTest(repeats=repeats):
+                graph = TaskGraph()
+                expected = []
+                for wave in range(repeats):
+                    for size in range(1, 49):
+                        key = f"work{size:02}.{wave}"
+                        expected.append(key)
+                        resources = {"slot": 2, "size": size} if wave else {"size": size, "slot": 2}
+                        graph.add(Task(key, Lane.COMPUTE, lambda c: None,
+                                       priority=-wave, resources=resources))
+                submitted = self._run_contended(graph, {"slot": 3, "size": 96})
+                self.assertEqual(submitted, expected)
+
+    def test_repeated_requests_change_blockers_without_hiding_other_work(self):
+        graph = TaskGraph()
+        graph.add(Task("hold", Lane.COMPUTE, lambda c: None, priority=4, resources={"r": 1}))
+        graph.add(Task("busy", Lane.COMPUTE, lambda c: None, priority=3, resources={"x": 1}))
+        graph.add(Task("start", Lane.COMPUTE, lambda c: None, priority=2, resources={"r": 1}))
+        for name in ("x", "y"):
+            for index in range(3):
+                graph.add(Task(f"{name}{index}", Lane.COMPUTE, lambda c: None,
+                               resources={"r": 1, name: 1}))
+        submitted = self._run_contended(graph, {"r": 1, "x": 1, "y": 1}, {"busy": 4})
+        self.assertEqual(submitted, ["hold", "busy", "start", "y0", "y1", "x0", "x1", "x2", "y2"])
+
+    def test_higher_priority_successors_stay_grouped_across_alternating_releases(self):
+        graph = TaskGraph()
+        capacities = {"a": 1, "b": 1}
+        size = 32
+        delays = self._add_alternating_streams(graph, capacities, size, priority=4)
+        for index in range(3):
+            graph.add(Task(f"early{index}", Lane.COMPUTE, lambda c: None,
+                           priority=2, resources=capacities))
+        graph.add(Task("trigger", Lane.COMPUTE, lambda c: None, priority=1))
+        for index in range(size):
+            graph.add(Task(f"late{index:02}", Lane.COMPUTE, lambda c: None, ("trigger",),
+                           priority=3, resources=capacities))
+        submitted = self._run_contended(graph, capacities, delays)
+        late = [f"late{i:02}" for i in range(size)]
+        self.assertEqual(submitted[-size - 3:], late + ["early0", "early1", "early2"])
+
+    def test_group_replacement_uses_the_ready_heap_order_for_task_ids(self):
+        class NumericId(str):
+            def __lt__(self, other):
+                return int(self) < int(other)
+
+        graph = TaskGraph()
+        claims = {"slot": 1, "buffer": 1}
+        for key in ("0", "10", "11"):
+            graph.add(Task(NumericId(key), Lane.COMPUTE, lambda c: None, resources=claims))
+        # Task 2 becomes eligible after 10 and 11 have already blocked.
+        graph.add(Task(NumericId("20"), Lane.COMPUTE, lambda c: None))
+        graph.add(Task(NumericId("2"), Lane.COMPUTE, lambda c: None, (NumericId("20"),),
+                       resources=claims))
+        backend = _Backend()
+        Executor(backend, capacities=claims).run(graph)
+        self.assertEqual(backend.submitted, ["0", "20", "2", "10", "11"])
+
+    def test_denied_representative_advances_both_queues(self):
+        for first, second in (("x", "y"), ("y", "x")):
+            with self.subTest(first=first):
+                graph = TaskGraph()
+                graph.add(Task("hold", Lane.COMPUTE, lambda c: None, priority=5, resources={"slot": 1}))
+                graph.add(Task("start", Lane.COMPUTE, lambda c: None, priority=4, resources={"slot": 1}))
+                for key, priority, resource in (("gated", 3, "x"), (first, 2, first),
+                                                (second, 1, second), ("last", 0, "y")):
+                    graph.add(Task(key, Lane.COMPUTE, lambda c: None, priority=priority,
+                                   resources={"slot": 1, resource: 1}))
+                backend = _GatedBackend()
+                Executor(backend, capacities={"slot": 1, "x": 1, "y": 1}).run(graph)
+                self.assertEqual(backend.submitted, ["hold", "start", first, "gated", second, "last"])
+                self.assertEqual(backend.checked["gated"], 2)
+
+    def test_repeated_requests_are_prepared_once_and_invalidated_on_change(self):
+        graph = TaskGraph()
+        for key in ("a", "b", "c", "d"):
+            resources = {"r": 1, "s": 1} if key in ("a", "c") else {"s": 1, "r": 1}
+            graph.add(Task(key, Lane.COMPUTE, lambda c: None, resources=resources))
+        backend = _Backend()
+        executor = Executor(backend, capacities={"r": 1, "s": 1})
+        executor.run(graph)
+        plan = graph.execution_plan()
+        self.assertEqual(set(plan.shared_resource_requests), set(graph.tasks))
+        reordered = TaskGraph()
+        for task in graph.tasks.values():
+            reordered.add(replace(task, resources={"s": 1, "r": 1}))
+        self.assertEqual(reordered.execution_plan(), plan)
+        with self.assertRaises(TypeError):
+            plan.shared_resource_requests["a"] = ()
+        with patch("tierweave.runtime.executor.sorted", side_effect=AssertionError("warm sort"), create=True), \
+                patch("tierweave.core.graph.sorted", side_effect=AssertionError("warm sort"), create=True):
+            executor.run(graph)
+        self.assertIs(graph.execution_plan(), plan)
+        graph.tasks["b"] = replace(graph.tasks["b"], resources={"s": 1})
+        self.assertNotIn("b", graph.execution_plan().shared_resource_requests)
+        executor.run(graph)
+        self.assertEqual(backend.submitted, list("abcd") * 3)
+
+    def test_resource_amounts_do_not_have_to_be_hashable(self):
+        class Units(int):
+            __hash__ = None
+
+        graph = TaskGraph()
+        for key in ("a", "b", "c", "d"):
+            graph.add(Task(key, Lane.COMPUTE, lambda c: None, resources={"r": Units(1), "s": 1}))
+        backend = _Backend()
+        Executor(backend, capacities={"r": 1, "s": 1}).run(graph)
+        self.assertEqual(backend.submitted, list("abcd"))
+
+    def test_partial_release_skips_large_requests_and_refills_all_free_slots(self):
+        backend = _Backend({"slow": 4, "first": 2})
+        graph = TaskGraph()
+        graph.add(Task("slow", Lane.COMPUTE, lambda c: None, priority=6, resources={"r": 1}))
+        graph.add(Task("fast", Lane.COMPUTE, lambda c: None, priority=5, resources={"r": 2}))
+        graph.add(Task("large", Lane.COMPUTE,
+                       lambda c: self.assertTrue(backend.handles["slow"].ready),
+                       priority=4, resources={"r": 3}))
+        graph.add(Task("first", Lane.COMPUTE, lambda c: None, priority=3, resources={"r": 1}))
+
+        def second(context):
+            self.assertFalse(backend.handles["slow"].ready)
+            self.assertFalse(backend.handles["first"].ready)
+
+        graph.add(Task("second", Lane.H2D, second, priority=2, resources={"r": 1}))
+        Executor(backend, capacities={"r": 3}, poll_seconds=0).run(graph)
+        self.assertEqual(backend.submitted, ["slow", "fast", "first", "second", "large"])
+
+    def test_denied_heads_leave_capacity_for_the_next_waiter(self):
+        backend = _GatedBackend({"source": 4})
+        graph = TaskGraph()
+        graph.add(Task("source", Lane.D2H, lambda c: 3, priority=6))
+        graph.add(Task("hold", Lane.COMPUTE, lambda c: None, priority=5, resources={"r": 1}))
+        graph.add(Task("host", Lane.CPU, lambda c: c.get("source"), ("source",),
+                       priority=4, resources={"r": 1}))
+        graph.add(Task("gated", Lane.COMPUTE, lambda c: None, priority=3, resources={"r": 1}))
+        graph.add(Task("other", Lane.COMPUTE, lambda c: None, resources={"r": 1}))
+        result = Executor(backend, capacities={"r": 1}, poll_seconds=0).run(graph, outputs=("host",))
+        self.assertEqual(backend.submitted, ["source", "hold", "other", "gated", "host"])
+        self.assertEqual(result.outputs["host"], 3)
+        self.assertEqual((backend.checked["host"], backend.checked["gated"]), (2, 2))
+
+    def test_new_arrival_can_outrank_an_awakened_head_across_polls(self):
+        graph = TaskGraph()
+        for order, key in enumerate(("start", "next")):
+            graph.add(Task(key, Lane.CPU_COMM, lambda c: None, priority=10,
+                           resources={"r": 1}, communication_order=order))
+        graph.add(Task("urgent", Lane.COMPUTE, lambda c: None, ("next",), priority=8, resources={"r": 1}))
+        graph.add(Task("fill", Lane.COMPUTE, lambda c: None, ("next",), priority=7))
+        for key, duration in (("b", 1), ("a", 1), ("z", 2)):
+            graph.add(Task(key, Lane.COMPUTE, lambda c: None, estimated_seconds=duration, resources={"r": 1}))
+        backend = _Backend()
+        executor = Executor(backend, capacities={"r": 1}, max_in_flight=1)
+        for _ in range(2):
+            backend.submitted.clear()
+            executor.run(graph)
+            self.assertEqual(backend.submitted, ["start", "next", "fill", "urgent", "z", "a", "b"])
+
+    def test_occupied_ordinary_slots_do_not_hide_a_cpu_collective_waiter(self):
+        backend = _Backend({"slow": 3, "fill": 3})
+        graph = TaskGraph()
+        graph.add(Task("hold", Lane.COMPUTE, lambda c: None, priority=10, resources={"r": 1}))
+        graph.add(Task("fill", Lane.CPU, lambda c: None, ("hold",), priority=9))
+        graph.add(Task("ordinary", Lane.COMPUTE, lambda c: None, priority=8, resources={"r": 1}))
+        graph.add(Task("other", Lane.COMPUTE, lambda c: None, priority=7, resources={"r": 1}))
+        graph.add(Task("collective", Lane.CPU_COMM, lambda c: None, priority=6,
+                       resources={"r": 1}, communication_order=0))
+        graph.add(Task("slow", Lane.COMPUTE, lambda c: None))
+        Executor(backend, capacities={"r": 1}, max_in_flight=2, poll_seconds=0).run(graph)
+        self.assertEqual(backend.submitted, ["hold", "slow", "fill", "collective", "ordinary", "other"])
+
+    def test_identical_claims_keep_separate_cpu_collective_progress(self):
+        backend = _Backend({"slow": 5, "fill": 5})
+        graph = TaskGraph()
+        claims = {"slot": 1, "buffer": 2}
+        graph.add(Task("hold", Lane.COMPUTE, lambda c: None, priority=4, resources=claims))
+        graph.add(Task("fill", Lane.CPU, lambda c: None, ("hold",), priority=3))
+        for index in range(2):
+            graph.add(Task(f"work{index}", Lane.COMPUTE, lambda c: None, priority=2, resources=claims))
+            graph.add(Task(f"comm{index}", Lane.CPU_COMM, lambda c: None, priority=1,
+                           resources=claims, communication_order=index))
+        graph.add(Task("slow", Lane.COMPUTE, lambda c: None))
+        Executor(backend, capacities=claims, max_in_flight=2, poll_seconds=0).run(graph)
+        self.assertEqual(backend.submitted, ["hold", "slow", "fill", "comm0", "comm1", "work0", "work1"])
+
+    def test_profile_keeps_each_observed_blocker_on_partial_release(self):
+        backend = _Backend({"slow": 4, "take": 2})
+        backend.profiler = RuntimeProfiler()
+        graph = TaskGraph()
+        for key, priority, resources in (("fast", 4, {"b": 1}), ("slow", 3, {"b": 1}),
+                                         ("x", 2, {"a": 1, "b": 2}), ("y", 2, {"a": 1, "b": 2}),
+                                         ("take", 1, {"a": 1})):
+            graph.add(Task(key, Lane.COMPUTE, lambda c: None, priority=priority, resources=resources))
+        result = Executor(backend, capacities={"a": 1, "b": 2}, poll_seconds=0).run(graph)
+        waits = [span.metadata["observed_waits"] for span in result.runtime_spans if span.task_id in {"x", "y"}]
+        self.assertEqual(waits, [["resource:a", "resource:b"]] * 2)
+
+    def test_completion_error_does_not_release_capacity_to_waiters(self):
+        class Backend(_Backend):
+            def _poll_completed(self, pending):
+                for key, handle in pending:
+                    if key == "first":
+                        raise RuntimeError("completion failed")
+                    if handle.done():
+                        yield key
+
+        backend = Backend()
+        graph = TaskGraph()
+        for key in ("first", "second", "third"):
+            graph.add(Task(key, Lane.COMPUTE, lambda c: None, resources={"r": 1}))
+        executor = Executor(backend, capacities={"r": 1})
+        with self.assertRaisesRegex(RuntimeError, "completion failed"):
+            executor.run(graph)
+        self.assertEqual(backend.submitted, ["first"])
+        with self.assertRaisesRegex(RuntimeError, "Backend execution failed"):
+            executor.run(graph)
 
     def test_cpu_communication_keeps_its_independent_admission_slot(self):
         backend = _Backend({"dp": None})

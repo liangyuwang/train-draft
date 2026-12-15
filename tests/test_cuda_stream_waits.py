@@ -149,7 +149,7 @@ class CudaStreamWaitTests(unittest.TestCase):
         backend._fused_implementations = MappingProxyType({
             "test.fused.v1": FusedImplementation("test.fused.v1", finalize),
         })
-        with backend:
+        with self.assertRaisesRegex(ValueError, "later finalizer failure"), backend:
             first = backend.submit(Task("first", Lane.COMPUTE, lambda ctx: None), {})
             log.clear()
             with self.assertRaisesRegex(ArithmeticError, "original action failure"):
@@ -160,7 +160,9 @@ class CudaStreamWaitTests(unittest.TestCase):
             self.assertTrue(backend._pending[-1]._retained)
             self.assertFalse(cuda.events[-1].ready)
         self.assertTrue(cuda.events[-1].ready)
-        self.assertEqual(backend._pending, [])
+        failed, = backend._pending
+        self.assertTrue(failed._retained)
+        self.assertFalse(first._retained)
 
 
 if __name__ == "__main__":

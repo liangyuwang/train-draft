@@ -14,11 +14,12 @@ import os
 from pathlib import Path
 
 from examples.model.nanogpt import NanoGPTConfig
+from examples.outputs import check_export_args
 from examples.parallel import load_role_sections
-from examples.placement import training_groups
+from examples.placement import local_phase, training_groups
 from examples.training.config import TrainConfig
 from examples.training.session import make_session
-from examples.weight_handoff import Snapshot, bind_replicas
+from examples.weight_handoff import Snapshot, bind_replicas, prepare_weight_export
 
 from .policy import frozen_reference, policy_steps
 from .async_schedule import run_async
@@ -72,6 +73,7 @@ def parse_args(argv=None):
     shared = {key: train_values[key] for key in ("seed", "residency", "learning_rate") if key in train_values}
     parser.set_defaults(**{"device": inference.get("device", "cpu"), **shared, **settings})
     args = parser.parse_args(argv)
+    check_export_args(parser, args.save_weights, (args.config, args.model_config))
     args.rollout_runtime = {k: inference[k] for k in runtime_options if k in inference}
     args.threads = inference.get("threads", int(os.environ.get("OMP_NUM_THREADS", "1")))
     for key in ("rounds", "policy_epochs", "num_prompts", "group_size", "prompt_length", "response_length",
@@ -177,6 +179,9 @@ def run(args, config, device):
     rank = dist.get_rank()
     world = dist.group.WORLD if dist.get_backend() == "gloo" else dist.new_group(backend="gloo")
     placement = agree_placement(args, config, device, world)
+    if args.save_weights:
+        inputs = prepare_weight_export(args.save_weights, (args.config, args.model_config),
+                                       placement.trainers[0], world)
     args.rollout_parallel = placement.inference
     if device.type == "cuda":
         import torch
@@ -208,26 +213,28 @@ def run(args, config, device):
         replicas = bind_replicas(config, device, placement, source)
         if session is None:
             serve_replica(replicas[0], world, args)
-            return
-
-        trainer = Trainer(session, args, placement, rank, control)
-        snapshot = Snapshot(source, control) if placement.colocated or args.save_weights else None
-        if placement.colocated:
-            index = next(i for i, ranks in enumerate(placement.replicas) if rank in ranks)
-            run_colocated(trainer, placement, index, replicas[0].adapter, snapshot, config, report_evaluation)
         else:
-            pool = RolloutPool(replicas, world, trainer, args)
-            for replica in range(pool.size):
-                pool.refresh(replica)
-            evaluate(pool, args)
-            schedule = run_async if args.mode == "async" else run_phased
-            schedule(pool, trainer, args)
-            if pool.versions[0] != trainer.version:
-                pool.refresh(0)
-            evaluate(pool, args)
-            pool.stop()
+            trainer = Trainer(session, args, placement, rank, control)
+            snapshot = Snapshot(source, control) if placement.colocated or args.save_weights else None
+            if placement.colocated:
+                index = next(i for i, ranks in enumerate(placement.replicas) if rank in ranks)
+                run_colocated(trainer, placement, index, replicas[0].adapter, snapshot, config, report_evaluation)
+            else:
+                pool = RolloutPool(replicas, world, trainer, args)
+                for replica in range(pool.size):
+                    pool.refresh(replica)
+                evaluate(pool, args)
+                schedule = run_async if args.mode == "async" else run_phased
+                schedule(pool, trainer, args)
+                if pool.versions[0] != trainer.version:
+                    pool.refresh(0)
+                evaluate(pool, args)
+                pool.stop()
         if args.save_weights:
-            snapshot.save(trainer.version, args.save_weights, placement.trainers[0])
+            # Rollout-only ranks join after stop, outside the trainer group.
+            with local_phase("Export actor weights", dist.get_world_size(world), control_group=world):
+                if session is not None:
+                    snapshot.save(trainer.version, args.save_weights, placement.trainers[0], inputs=inputs)
 
 
 def main():

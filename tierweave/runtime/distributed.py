@@ -781,6 +781,6 @@ class Communicator:
                 raise ValueError("P2P direction must be send or recv")
             if transfer.peer not in spec.ranks or transfer.peer == self.groups.rank:
                 raise ValueError("P2P peer must be another member of its group")
-        for work in self._binding(context, group, spec, handle, dist).batch_p2p(transfers):
-            context.track_work(work)
+        binding = self._binding(context, group, spec, handle, dist)
+        context.track_works(binding.batch_p2p(transfers, on_post_error=context.record_completion_failure))
         return tensors

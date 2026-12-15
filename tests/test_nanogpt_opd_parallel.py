@@ -1,14 +1,33 @@
 """Compare two on-policy OPD updates across role layouts with the dense eager objective."""
+from datetime import timedelta
+from functools import partial
 import importlib.util
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from examples.model.nanogpt import NanoGPTConfig
 from tests.test_nanogpt_opd import DenseUpdateReference
+
+
+def _check_student_export(rank, root):
+    from examples.opd import train
+
+    # Identical relative arguments can refer to different files on each rank.
+    os.chdir(root / "teacher" if rank else root)
+    output = root / "teacher" / "teacher.pt"
+    initialize = partial(train.dist.init_process_group, rank=rank, world_size=2,
+                         init_method=(root / "group").as_uri(), timeout=timedelta(seconds=20))
+    with patch.dict(os.environ, WORLD_SIZE="2"), patch.object(train.dist, "init_process_group", initialize), \
+            patch.object(train, "load_teacher", side_effect=AssertionError("Teacher load must not start")):
+        args = train.parse_args(["--teacher-checkpoint", "teacher.pt", "--save-weights", str(output)])
+        with unittest.TestCase().assertRaisesRegex(RuntimeError, "save-weights"):
+            train.run(args)
 
 
 @unittest.skipUnless(importlib.util.find_spec("torch"), "requires PyTorch")
@@ -17,6 +36,17 @@ class ParallelOPDTests(DenseUpdateReference, unittest.TestCase):
         import torch.distributed as dist
         if not dist.is_gloo_available():
             self.skipTest("requires Gloo")
+
+    def test_export_protects_teacher_file_relative_to_the_teacher_rank(self):
+        import torch.multiprocessing as mp
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            source = root / "teacher" / "teacher.pt"
+            source.parent.mkdir()
+            source.write_bytes(b"teacher")
+            mp.spawn(_check_student_export, args=(root,), nprocs=2)
+            self.assertEqual(source.read_bytes(), b"teacher")
 
     def test_student_sampling_precision_tracks_training(self):
         from examples.opd.train import parse_args

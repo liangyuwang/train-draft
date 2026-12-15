@@ -27,6 +27,17 @@ FORMAT_VERSION = 2
 BACKEND = "torch.distributed.checkpoint"
 
 
+def read_latest_step(directory: str | Path) -> int:
+    """Read the local publication pointer. Load still validates the manifest and payload."""
+    latest = filesystem.read_json(Path(directory) / "latest.json")
+    if (set(latest) != {"format", "format_version", "step", "checkpoint"}
+            or latest["format"] != FORMAT or type(latest["format_version"]) is not int
+            or latest["format_version"] != FORMAT_VERSION
+            or latest["checkpoint"] != filesystem.step_name(latest["step"])):
+        raise ValueError("Checkpoint latest pointer is invalid")
+    return latest["step"]
+
+
 class CheckpointManager:
     """Coordinate named state owners; all training ranks call save/load together.
 
@@ -138,8 +149,8 @@ class CheckpointManager:
         failure, agreement, estimate = None, None, None
         try:
             step_dir = self.directory / filesystem.step_name(step)
-            if (step_dir / "manifest.json").exists():
-                raise FileExistsError(f"Checkpoint step already published: {step_dir}")
+            if self.rank == 0:
+                filesystem.validate_save_directory(step_dir)
             if not isinstance(compatibility, Mapping) or (metadata is not None and not isinstance(metadata, Mapping)):
                 raise TypeError("Checkpoint compatibility and metadata must be JSON mappings")
             compatibility, metadata = json_record(compatibility), json_record({} if metadata is None else metadata)
@@ -330,13 +341,8 @@ class CheckpointManager:
         directory = self.directory if path is None else Path(path).resolve()
         latest = None
         if not (directory / "manifest.json").is_file():
-            latest = filesystem.read_json(directory / "latest.json")
-            if (set(latest) != {"format", "format_version", "step", "checkpoint"}
-                    or latest["format"] != FORMAT or type(latest["format_version"]) is not int
-                    or latest["format_version"] != FORMAT_VERSION
-                    or latest["checkpoint"] != filesystem.step_name(latest["step"])):
-                raise ValueError("Checkpoint latest pointer is invalid")
-            directory = directory / latest["checkpoint"]
+            latest = read_latest_step(directory)
+            directory = directory / filesystem.step_name(latest)
         manifest = filesystem.read_json(directory / "manifest.json")
         if (set(manifest) != {"format", "format_version", "step", "world_size", "compatibility",
                               "metadata", "providers", "files", "backend"}
@@ -348,7 +354,7 @@ class CheckpointManager:
             raise ValueError("Checkpoint format, step or world size is invalid")
         if not reshard and manifest["world_size"] != self.world_size:
             raise ValueError("Checkpoint world size differs; use reshard=True for supported layout changes")
-        if latest is not None and latest["step"] != manifest["step"]:
+        if latest is not None and latest != manifest["step"]:
             raise ValueError("Checkpoint latest pointer and manifest disagree")
         if not isinstance(manifest["metadata"], dict) or not isinstance(manifest["compatibility"], dict):
             raise ValueError("Checkpoint metadata and compatibility must be objects")
@@ -482,4 +488,4 @@ class CheckpointManager:
         return records
 
 
-__all__ = ("CheckpointManager",)
+__all__ = ("CheckpointManager", "read_latest_step")

@@ -163,6 +163,22 @@ class StatePreparedExecutionTests(unittest.TestCase):
                 store._gradient_layout_target(self.pack)
             self.assertEqual(check.call_count, 2)
 
+    def test_cpu_publication_rejects_detached_backing_before_writing_or_marking(self):
+        store = self.make_store(cpu=True)
+        store.begin_step(0)
+        bucket, = store.bucket_order
+        for entry in store.entries.values():
+            entry.master_version = 1
+            entry.master.fill_(7.)
+        store.entries["b"].backing = store.entries["b"].backing.clone()
+        for publish in (store.prepare_cpu_publication, store.commit_cpu_publication):
+            with self.assertRaisesRegex(ValueError, "backing"):
+                publish(bucket, 1)
+            for entry in store.entries.values():
+                self.assertIsNone(entry.weight.pending_version)
+                self.assertEqual(entry.weight.backing_version, 0)
+                self.assertEqual(entry.backing.sum().item(), 4.)
+
     def test_gradient_transfer_compiles_dtype_metadata_once(self):
         from tierweave.training.state import gradients
         store = self.make_store(cpu=True)

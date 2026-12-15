@@ -1,6 +1,7 @@
 """Four-rank DDP/HSDP optimizer choices and independent checkpoint audits."""
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from copy import deepcopy
+from dataclasses import replace
 from datetime import timedelta
 import importlib.util
 import os
@@ -47,6 +48,71 @@ def _rejected(call, message):
         assert message in str(error).lower(), str(error)
     else:
         raise AssertionError(f"Expected rejection containing {message!r}")
+
+
+def _check_recipe_admission(module, layout, specs, initial, communicator, rank, loss, directory):
+    """Reject a local change before execution, including on a certified cache hit."""
+    import torch
+    import torch.distributed as dist
+    from tierweave.runtime import Executor, TorchBackend
+    from tierweave.training import (
+        Microbatch, ParameterStore, RuntimeOptimizerConfig, StepBehavior, StepField, TrainingEngine,
+    )
+    from tierweave.training.adapters import gpt_invocations
+    from tierweave.training.checkpointing import CheckpointManager, ParameterStoreState
+
+    key, scheduled = "0.weight", "1.weight"
+    victim = layout.bucket_for_parameter(key).owner_ranks[-1]
+    # A different parameter may have its own agreed schedule.
+    dynamic = RuntimeOptimizerConfig(kind="adamw", bindings={"lr": "rate"})
+    specs = {**specs, scheduled: replace(specs[scheduled], optimizer=dynamic)}
+    value = torch.tensor([[.2, .7], [.4, -.3]]) + rank * .3
+    batch = Microbatch(value, value.flip(-1) * .6)
+    for case in ("cold", "warm", "gradient"):
+        store = ParameterStore.from_plan(layout, specs, initial, device="cpu", rank=rank, communicator=communicator)
+        with closing(store), TorchBackend("cpu") as backend:
+            engine = TrainingEngine(store, gpt_invocations(module), Executor(backend),
+                communicator=communicator, behavior=StepBehavior(runtime={"rate": StepField("float", .01)}))
+
+            def step(rate):
+                return engine.train_step([batch], loss, control_group=dist.group.WORLD, controls={"rate": rate})
+
+            entry = store.entries[key]
+            original = entry.spec
+            if case != "cold":
+                if rank == victim:
+                    entry.spec = replace(original, optimizer=replace(original.optimizer))
+                step(0.)
+                _equal(store.state_dict()["parameters"][scheduled]["backing"], initial[scheduled])
+                step(.02)
+                assert not torch.equal(store.state_dict()["parameters"][scheduled]["backing"], initial[scheduled])
+                store.check_replicas()
+            before = store.state_dict()
+            version = engine.version
+            gradient = entry.gradient
+            before_gradient = gradient.clone()
+            reason = "gradient" if case == "gradient" else "replicated optimizer"
+            if rank == victim:
+                if case == "gradient":
+                    entry.gradient = gradient.clone()
+                else:
+                    entry.spec = replace(original, optimizer=replace(original.optimizer, lr=.2))
+            with patch.object(engine.executor, "run", wraps=engine.executor.run) as execute:
+                _rejected(lambda: step(.02), reason)
+                execute.assert_not_called()
+            # Storage and recipe checks still apply with tensor comparisons off.
+            _rejected(store.check_replicas, reason)
+            policy = "exact" if case == "cold" else "off"
+            with CheckpointManager(directory / case, rank=rank, world_size=dist.get_world_size(),
+                                   control_group=dist.group.WORLD) as manager:
+                states = {"store": ParameterStoreState(store, replica_validation=policy)}
+                _rejected(lambda: manager.save(step=version, states=states, compatibility={}), reason)
+            _equal(entry.gradient, before_gradient)
+            _equal(gradient, before_gradient)
+            entry.spec = original
+            entry.gradient = gradient
+            assert engine.version == version
+            _equal(store.state_dict(), before)
 
 
 def _worker(rank, rendezvous, directory, compile_optimizer):
@@ -104,6 +170,9 @@ def _worker(rank, rendezvous, directory, compile_optimizer):
                     communicator=communicator, optimizer_compile_options=options)
 
             try:
+                if not compile_optimizer:
+                    _check_recipe_admission(module, layout, specs, initial, communicator, rank, loss,
+                                            Path(directory) / mode / "recipe")
                 # Training still selects fixed choices for replicated state,
                 # independently of the generic artifact export mechanism.
                 _rejected(lambda: create({"options": {"max_autotune": True}}), "fixed compile choices")

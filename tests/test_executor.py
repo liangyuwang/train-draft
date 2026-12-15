@@ -1,8 +1,9 @@
 import threading
 import unittest
 from concurrent.futures import Future
+from unittest.mock import patch
 
-from tierweave.core import Lane, Task, TaskGraph
+from tierweave.core import Lane, Task, TaskGraph, TaskValue
 from tierweave.runtime import Executor, ThreadBackend
 from tierweave.runtime.executor import _FutureCompletion
 from tierweave.benchmarking import simulate
@@ -157,7 +158,8 @@ class GraphTests(unittest.TestCase):
             result = Executor(backend).run(graph, outputs=("consumer",))
         self.assertEqual(result.outputs["consumer"], 7)
 
-    def test_failed_action_drains_all_work_and_preserves_original_error(self):
+    @patch("tierweave.runtime.fused._unconfirmed_workers", new_callable=list)
+    def test_failed_action_drains_all_work_and_preserves_original_error(self, retained):
         waited = []
         action_error = ArithmeticError("action failed after launch")
 
@@ -180,13 +182,20 @@ class GraphTests(unittest.TestCase):
         graph.add(Task("comm", Lane.CPU_COMM, communicate, communication_order=0))
         graph.add(Task("consumer", Lane.CPU,
                        lambda c: self.fail("failed work must not reach a consumer"), ("comm",)))
-        with ThreadBackend() as backend:
-            with self.assertRaises(ArithmeticError) as raised:
-                Executor(backend).run(graph)
-            self.assertIs(raised.exception, action_error)
-            self.assertEqual(waited, ["first", "second"])
+        backend = ThreadBackend()
+        retired = []
+        backend.retire_on_close(lambda: retired.append(True))
+        with self.assertRaises(ArithmeticError) as raised:
+            Executor(backend).run(graph)
+        self.assertIs(raised.exception, action_error)
+        with self.assertRaisesRegex(RuntimeError, "cleanup failed"):
+            backend.close()
+        self.assertEqual(waited, ["first", "second"])
+        self.assertFalse(retired)
+        self.assertTrue(retained)
 
-    def test_close_drains_remaining_work_after_a_wait_failure(self):
+    @patch("tierweave.runtime.fused._unconfirmed_workers", new_callable=list)
+    def test_close_drains_remaining_work_after_a_wait_failure(self, retained):
         waited = []
         first_error = RuntimeError("first wait failed")
 
@@ -208,11 +217,12 @@ class GraphTests(unittest.TestCase):
 
         backend = ThreadBackend()
         backend.submit(Task("comm", Lane.COMM, communicate, communication_order=0), {})
-        with self.assertRaises(RuntimeError) as raised:
-            backend.close()
-        self.assertIs(raised.exception, first_error)
+        for _ in range(2):
+            with self.assertRaises(RuntimeError) as raised:
+                backend.close()
+            self.assertIs(raised.exception, first_error)
         self.assertEqual(waited, ["first", "second", "third"])
-        backend.close()
+        self.assertTrue(retained)
 
     def test_last_consumer_keeps_output_alive_until_action_finishes(self):
         import gc
@@ -240,6 +250,31 @@ class GraphTests(unittest.TestCase):
             Executor(backend).run(graph)
         gc.collect()
         self.assertIsNone(references[0]())
+
+    def test_task_value_releases_projection_after_last_consumer_during_execution(self):
+        import gc
+        import weakref
+
+        class Payload:
+            pass
+
+        def consume(context):
+            value = context.get("projection")
+            self.assertIsInstance(value, Payload)
+            return weakref.ref(value)
+
+        def check(context):
+            gc.collect()
+            self.assertIsNone(context.get("consumer")())
+
+        graph = TaskGraph()
+        graph.add(Task("source", Lane.CPU, lambda ctx: (Payload(),)))
+        graph.add(Task("projection", Lane.CPU, TaskValue("source", item=0), ("source",)))
+        graph.add(Task("consumer", Lane.CPU, consume, ("projection",)))
+        graph.add(Task("check", Lane.CPU, check, ("consumer",)))
+        # A single worker ensures the consumer has released its context before check runs.
+        with ThreadBackend(workers=1) as backend:
+            Executor(backend).run(graph)
 
     def test_graph_membership_is_snapshotted_before_actions(self):
         graph = TaskGraph()
@@ -320,6 +355,53 @@ class GraphTests(unittest.TestCase):
         with self.assertRaisesRegex(ArithmeticError, "direct submission"):
             backend.close()
         backend.close()
+
+    def test_failed_retirement_cannot_be_acknowledged_or_replayed(self):
+        backend = ThreadBackend()
+        retired = []
+        failure = RuntimeError("retirement failed")
+
+        def fail():
+            retired.append("failed")
+            raise failure
+
+        backend.retire_on_close(fail)
+        backend.retire_on_close(lambda: retired.append("other"))
+        for _ in range(2):
+            with self.assertRaises(RuntimeError) as raised:
+                backend.close()
+            self.assertIs(raised.exception, failure)
+        self.assertCountEqual(retired, ["failed", "other"])
+
+    def test_failed_retirement_does_not_accumulate_callers_or_completed_callbacks(self):
+        import gc
+        import weakref
+
+        backend = ThreadBackend()
+        failure = RuntimeError("retirement failed")
+
+        def fail():
+            raise failure
+
+        def attempt():
+            caller = threading.Event()
+            try:
+                backend.close()
+            except RuntimeError as error:
+                self.assertIs(error, failure)
+                return weakref.ref(caller)
+            self.fail("Failed retirement was acknowledged")
+
+        completed = threading.Event()
+        reference = weakref.ref(completed)
+        backend.retire_on_close(completed.set)
+        backend.retire_on_close(fail)
+        del completed
+        callers = [attempt() for _ in range(6)]
+        gc.collect()
+        # The original failure and the latest raise can still have live frames.
+        self.assertTrue(all(ref() is None for ref in callers[1:-1]))
+        self.assertIsNone(reference())
 
 
 class SimulationTests(unittest.TestCase):

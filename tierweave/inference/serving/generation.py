@@ -4,9 +4,14 @@ from __future__ import annotations
 import asyncio
 from concurrent.futures import Future
 from dataclasses import dataclass
-import math
 from queue import Empty, Queue
 from typing import Any, Iterator
+
+from ..contracts import FP32_MAX, FP32_MIN_NORMAL
+
+
+class SessionNotFoundError(KeyError):
+    """The serving endpoint has no session to release under this name."""
 
 
 @dataclass(frozen=True)
@@ -19,12 +24,11 @@ class SamplingParams:
     seed: int | None = None
 
     def __post_init__(self) -> None:
-        for name in ("temperature", "top_p"):
-            value = getattr(self, name)
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-                raise ValueError(f"{name} must be finite")
-        if self.temperature < 0 or not 0 < self.top_p <= 1:
-            raise ValueError("temperature must be nonnegative and top_p must be in (0, 1]")
+        if (type(self.temperature) not in (int, float)
+                or self.temperature != 0 and not FP32_MIN_NORMAL <= self.temperature <= FP32_MAX):
+            raise ValueError("temperature must be zero or within the positive normal FP32 range")
+        if type(self.top_p) not in (int, float) or not FP32_MIN_NORMAL <= self.top_p <= 1:
+            raise ValueError("top_p must be between the smallest positive normal FP32 value and 1")
         if type(self.top_k) is not int or self.top_k < 0:
             raise ValueError("top_k must be a nonnegative integer")
         if type(self.max_new_tokens) is not int or self.max_new_tokens < 1:
@@ -106,4 +110,4 @@ class GenerationHandle:
         return self.stream()
 
 
-__all__ = ("SamplingParams", "TokenEvent", "GenerationResult", "GenerationHandle")
+__all__ = ("SamplingParams", "TokenEvent", "GenerationResult", "GenerationHandle", "SessionNotFoundError")

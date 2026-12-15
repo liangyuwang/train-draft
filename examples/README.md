@@ -89,3 +89,36 @@ The student samples fresh responses at each step and trains on their token score
 python -m examples.opd.train --teacher-checkpoint runs/nanogpt-smoke \
   --seed 27 --steps 2 --save-weights runs/opd/student.pt
 ```
+
+### Weight exports
+
+OPD and GRPO accept an optional `--save-weights PATH` (or `save_weights` in
+the role's JSON settings). Omitting it skips the final export. The first
+trainer writes a single mapping of canonical names to CPU tensors. Use the
+same model configuration when loading it. The file contains no optimizer,
+RNG or training progress state.
+
+Choose a new file or a regular file with a single link. The
+[output checks](outputs.py) reject symbolic links, including dangling links,
+hard-linked files, and collisions with input files. They reserve run metadata
+even if a step was saved but publishing `latest.json` failed. They protect
+checkpoint step trees through directory links and reserve future step names
+in runs with a `latest.json` pointer. A separate file such as
+`run/student.pt` can still be replaced.
+
+Each rank interprets relative input paths in its own working directory
+and reports absolute paths to the writer. Both commands protect role and
+model settings. OPD also protects the selected teacher's storage and
+prepared token files. The writer checks the destination before training
+and rechecks it after gathering the weights.
+
+[Snapshot.save](weight_handoff.py) uses the existing
+[atomic writer](../tierweave/training/checkpointing/filesystem.py). The
+writer creates missing parent directories and flushes a temporary file in
+the destination directory before replacing the final name. A failure before
+replacement leaves the previous export intact. If syncing the directory
+fails after replacement, the new file is complete but its durability is
+unconfirmed. Live trainers and inference workers receive the export result.
+Use a trusted directory with one writer, stable input paths and enough space
+for both files during replacement. Process loss still requires the job's
+timeout and restart policy.

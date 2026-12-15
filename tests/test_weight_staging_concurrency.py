@@ -1,6 +1,7 @@
 """Source-version leases protect unlocked staging copies without a tensor install."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from copy import copy
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -151,7 +152,7 @@ class WeightStagingConcurrencyTests(unittest.TestCase):
                         weights.prepare_publication("a", self.tensor(), 1)
                     with self.assertRaisesRegex(RuntimeError, "drained"):
                         weights.restore("a", self.tensor(), 0)
-                    update = HostUpdate("a", 0, 1, SimpleNamespace(released=False))
+                    update = HostUpdate("a", 0, 1, SimpleNamespace(released=False))._for_target(store, "a")
                     with self.assertRaisesRegex(RuntimeError, "old-version leases"):
                         store.apply_update(update)
                     self.assertEqual(store.entries["a"].master_version, 0)
@@ -172,6 +173,8 @@ class WeightStagingConcurrencyTests(unittest.TestCase):
     def test_reserved_source_blocks_restore_before_pool_allocation_and_is_one_shot(self):
         _, weights = self.store()
         read = weights.prepare_weight_staging(("a", "a", "b"), 0)
+        with self.assertRaisesRegex(RuntimeError, "owner"):
+            copy(read).copy()
         self.assertEqual(read.keys, ("a", "b"))
         self.assertEqual(weights.pool.active_leases, 0)
         self.assertEqual([entry.active_leases for entry in weights.entries.values()], [1, 1])
@@ -231,6 +234,42 @@ class WeightStagingConcurrencyTests(unittest.TestCase):
                             store.stage_weights(("a", "b"), 0)
                     self.assertTrue(all(entry.active_leases == 0 for entry in weights.entries.values()))
                     self.assertEqual(weights.pool.active_leases, 0)
+
+    def test_foreign_staging_rejected_before_reader_or_device_slot_acquisition(self):
+        for retained in (False, True):
+            with self.subTest(retained=retained):
+                first, second = (self.store(training=True, retained=("a",) if retained else ())[0]
+                                 for _ in range(2))
+                staged = first.stage_retained_weights(0) if retained else first.stage_weights(("a",), 0)
+                load = second.load_retained_weights if retained else second.load_weights
+                ctx = TaskContext("load", {}, None)
+                with self.assertRaisesRegex(RuntimeError, "owner"):
+                    load(staged, ctx)
+                second.weights.require_drained()
+                self.assertFalse(ctx.retained)
+                self.assertFalse(staged.host.released)
+                if retained:
+                    first.load_retained_weights(staged, ctx)
+                    first.release_retained_weights()
+                else:
+                    first.release_weights(first.load_weights(staged, ctx))
+                staged.release()
+                first.weights.require_drained()
+
+    def test_normal_staging_cannot_install_an_empty_retained_cache(self):
+        store, weights = self.store(training=True, retained=("a",))
+        staged = store.stage_weights(("a",), 0)
+        ctx = TaskContext("load", {}, None)
+        with self.assertRaisesRegex(RuntimeError, "Retained staging"):
+            store.load_retained_weights(staged, ctx)
+        self.assertFalse(ctx.retained)
+        self.assertEqual(weights.device_pool.active_leases, 0)
+        staged.release()
+        retained = store.stage_retained_weights(0)
+        store.load_retained_weights(retained, ctx)
+        retained.release()
+        store.release_retained_weights()
+        weights.require_drained()
 
     def test_training_master_version_check_precedes_any_source_reservation(self):
         for retained in (False, True):

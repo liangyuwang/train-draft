@@ -10,6 +10,35 @@ from unittest.mock import Mock, patch
 
 
 class MemoryDeclarationImportTests(unittest.TestCase):
+    def test_reference_limit_covers_all_append_batch_sizes(self):
+        from tierweave.inference.backends.flashinfer import describe_memory
+
+        # Fork one full-page prefix into r children, then append to each
+        # child. A smaller batch can have more references than the largest.
+        for pages in range(1, 15):
+            for batch in (1, 3, 8, 16):
+                for context in (1, 3, 8, 23, 40):
+                    capacity = min(pages, batch)
+                    references = max(r * (1 + min((context - 1) // 2, pages - r))
+                                     for r in range(1, capacity + 1))
+                    tokens = min(2 * pages, capacity * context)
+                    expected = 4 * (3 * capacity + 2 + references + 2 * tokens)
+                    declared = describe_memory(num_pages=pages, page_size=2, max_batch_size=batch,
+                                               max_seq_len=context)
+                    self.assertEqual(declared["metadata"], expected)
+                    self.assertEqual(declared["host.metadata"], expected)
+
+    def test_infeasible_reference_offsets_and_graph_batches_fail_in_preview(self):
+        from tierweave.inference.backends.flashinfer import describe_memory
+
+        with self.assertRaisesRegex(ValueError, "int32"):
+            describe_memory(num_pages=100000, page_size=1, max_batch_size=50000, max_seq_len=50001)
+        with self.assertRaisesRegex(ValueError, "batch capacity"):
+            describe_memory(num_pages=8, page_size=3, max_batch_size=2, decode_graph_batch_sizes=(3,))
+        for bounds in ({"max_batch_size": False}, {"max_seq_len": 0}):
+            with self.assertRaises(ValueError):
+                describe_memory(num_pages=8, page_size=3, **bounds)
+
     def test_cache_backend_description_needs_no_tensor_or_kernel_library(self):
         script = """
 import sys
@@ -21,7 +50,7 @@ sys.meta_path.insert(0, Guard())
 from tierweave.inference.backends.flashinfer import describe_memory
 values = describe_memory(num_pages=5, page_size=2, workspace_bytes=256)
 assert values['workspace'] == 512
-assert values['metadata'] == 168
+assert values['metadata'] == values['host.metadata'] == 184
 assert values['native_workspace'] is None
 """
         result = subprocess.run([sys.executable, "-B", "-c", script], capture_output=True,
@@ -140,6 +169,30 @@ class InferenceMemoryDeclarationTests(unittest.TestCase):
         self.assertEqual(len(derived), 3)
         self.assertTrue(all(value is None for value in derived.values()))
         self.assertIsNone(declared["cache.0.native_workspace"])
+
+    def test_flashinfer_plan_budgets_shared_references_before_preparation(self):
+        from tierweave.inference import InferenceEngine, gpt_adapter, plan_inference
+        from tierweave.modeling.gpt import GPTComponents, GPTConfig, build_gpt
+
+        model = build_gpt(GPTConfig(vocab_size=32, max_seq_len=15, hidden_size=8,
+                                    num_heads=2, num_layers=2), GPTComponents(attention="flashinfer"))
+        adapter = gpt_adapter(model.half().eval(), decode_graph_batch_sizes=(1, 2))
+        options = dict(num_pages=12, page_size=2, max_batch_size=3, max_batch_tokens=3)
+        with patch("tierweave.inference.backends.flashinfer.supports_auto", side_effect=AssertionError("probe")):
+            plan = plan_inference(adapter, **options)
+            smaller = plan_inference(adapter, **dict(options, max_batch_size=2))
+            with self.assertRaisesRegex(ValueError, "batch capacity"):
+                plan_inference(adapter, **dict(options, max_batch_size=1))
+        # All three 15-token histories can share seven full pages. A
+        # three-token append budget does not cap references to the prefix.
+        self.assertEqual(dict(plan.persistent_bytes)["adapter.cache.0.metadata"], 332)
+        self.assertEqual(dict(plan.host_persistent_bytes)["adapter.host.cache.0.metadata"], 332)
+        self.assertEqual(dict(smaller.persistent_bytes)["adapter.cache.0.metadata"], 288)
+        with patch.object(adapter, "prepare", side_effect=AssertionError("native preparation")):
+            with self.assertRaisesRegex(MemoryError, "memory_budget_bytes"):
+                InferenceEngine(adapter, memory_budget_bytes=plan.accounted_bytes - 1, **options)
+        self.assertEqual(plan_inference(adapter, **options).accounted_bytes, plan.accounted_bytes)
+        self.assertEqual(adapter.nbytes, 0)
 
     def test_gpt_preserves_host_placement_when_nesting_cache_requirements(self):
         from tierweave.inference import gpt_adapter

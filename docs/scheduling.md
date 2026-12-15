@@ -68,8 +68,9 @@ results remain execution values; the template owns none of them.
 its execution signature. This includes dependency information and scheduling
 order. Copies and per-step bindings can reuse that metadata; changing task
 dependencies, resources or policy changes the signature and rebuilds it.
-The executor keeps a ready queue driven by submission and completion changes,
-while checking backend readiness and resource capacity at admission.
+The executor updates its ready queues on submission and completion. Its
+[resource admission](../tierweave/runtime/README.md#resource-admission)
+checks current capacity before asking the backend whether a task can run.
 
 Certified FIFO and capacity gates use descending `Task.priority` among
 topologically ready tasks, with task IDs breaking ties. Dependencies and the

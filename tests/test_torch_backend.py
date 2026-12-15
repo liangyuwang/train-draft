@@ -1,5 +1,6 @@
 """Backend completion contracts plus optional tests in an existing torch env."""
 from concurrent.futures import Future
+from contextlib import contextmanager
 import importlib.util
 import unittest
 from unittest import mock
@@ -63,8 +64,6 @@ class CloseDrainTests(unittest.TestCase):
 
     def backend(self, *completions):
         backend = object.__new__(TorchBackend)
-        backend._closed = False
-        backend._drain_error = None
         backend._execution_lease = _ExecutionLease()
         backend._pending = list(completions)
         backend._pool = mock.Mock()
@@ -109,6 +108,59 @@ class CloseDrainTests(unittest.TestCase):
                     retired.assert_called_once()
                 stream.synchronize.assert_called_once()
                 event.synchronize.assert_not_called()
+
+    def test_cuda_scope_exit_failure_keeps_the_event_and_preserves_launch_errors(self):
+        from test_fused_runtime import backend_fixture
+
+        for scope in ("stream", "device"):
+            for failed_work in (False, True):
+                with self.subTest(scope=scope, failed_work=failed_work):
+                    backend, cuda, _ = backend_fixture(delays=(None,))
+                    backend._release_device = mock.Mock()
+                    retired, storage, output = mock.Mock(), object(), object()
+                    restore_error = RuntimeError("scope restore failed")
+                    action_error = ValueError("action failed")
+
+                    @contextmanager
+                    def fail_restore(_):
+                        yield
+                        raise restore_error
+
+                    setattr(cuda, scope, fail_restore)
+
+                    def launch(ctx):
+                        ctx.retain(storage)
+                        backend.retire_on_close(retired)
+                        if failed_work:
+                            work = mock.Mock()
+                            work.wait.return_value = False
+                            ctx.track_work(work)
+                            raise action_error
+                        return output
+
+                    expected = action_error if failed_work else restore_error
+                    with self.assertRaises(type(expected)) as caught:
+                        backend.submit(Task("download", Lane.D2H, launch), {})
+                    self.assertIs(caught.exception, expected)
+                    completion, = backend._pending
+                    self.assertIs(completion.event, cuda.events[-1])
+                    self.assertFalse(completion.event.ready)
+                    context = next(value for value in completion._retained if isinstance(value, TaskContext))
+                    self.assertIn(storage, context.retained)
+                    if failed_work:
+                        with self.assertRaisesRegex(RuntimeError, "False"):
+                            backend.close()
+                        self.assertEqual(backend._pending, [completion])
+                        self.assertIn(context, completion._retained)
+                        retired.assert_not_called()
+                        backend._release_device.assert_not_called()
+                    else:
+                        self.assertIn(output, completion._retained)
+                        backend.close()
+                        self.assertFalse(completion._retained)
+                        retired.assert_called_once()
+                        backend._release_device.assert_called_once()
+                    self.assertTrue(completion.event.ready)
 
     def test_observed_action_failure_cannot_hide_new_event_drain_failure(self):
         action_error = ValueError("action failed")

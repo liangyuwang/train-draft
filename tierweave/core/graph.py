@@ -23,6 +23,28 @@ class Lane(str, Enum):
     AUX_COMPUTE = "aux_compute"
 
 
+def _wait_for_work(work: Any) -> BaseException | None:
+    try:
+        # Some adapters complete without a return value. Only an
+        # explicit False reports that the wait did not complete.
+        if work.wait() is False:
+            raise RuntimeError("Asynchronous Work.wait() returned False")
+    except BaseException as error:
+        return error
+    return None
+
+
+def wait_for_works(works: Sequence[Any]) -> None:
+    """Attempt every outstanding join, preserving the first unconfirmed wait."""
+    failure = None
+    for work in works:
+        error = _wait_for_work(work)
+        if failure is None:
+            failure = error
+    if failure is not None:
+        raise failure
+
+
 @dataclass
 class TaskContext:
     """Values are available on the task's lane after its dependency waits.
@@ -44,7 +66,8 @@ class TaskContext:
     bindings: Any = None
     communication_queue: str | None = None
     coalesced: tuple[int, ...] = ()
-    _joined_works: int = field(default=0, init=False, repr=False)
+    _attempted_works: int = field(default=0, init=False, repr=False)
+    _completion_error: BaseException | None = field(default=None, init=False, repr=False)
 
     def get(self, task_id: str) -> Any:
         return self.values[task_id]
@@ -52,16 +75,36 @@ class TaskContext:
     def track_work(self, work: Any) -> None:
         self.works.append(work)
 
-    def join_works(self) -> None:
-        """Join newly registered work on the task lane, once per work record.
+    def record_completion_failure(self, error: BaseException) -> None:
+        """Keep the first unconfirmed launch or join through task cleanup."""
+        if self._completion_error is None:
+            self._completion_error = error
 
-        A failing join advances the cursor so the backend's error cleanup can
-        still drain the remaining work and preserve the first exception.
-        """
-        while self._joined_works < len(self.works):
-            work = self.works[self._joined_works]
-            self._joined_works += 1
-            work.wait()
+    def track_works(self, works: Sequence[Any]) -> None:
+        """Register the completion handles for a nonempty asynchronous batch."""
+        if not works:
+            error = RuntimeError("Asynchronous batch returned no completion")
+            self.record_completion_failure(error)
+            raise error
+        self.works.extend(works)
+
+    def join_works(self) -> None:
+        """Join new work once. A failed join remains unsafe for later calls."""
+        failure = self._finish_works()
+        if failure is not None:
+            raise failure
+
+    def _finish_works(self) -> BaseException | None:
+        """Also attempt work registered by finalizers after a prior failure."""
+        while self._attempted_works < len(self.works):
+            work = self.works[self._attempted_works]
+            # A wait can itself register and join new work. Reserve its
+            # record before entering it, independently of the outcome.
+            self._attempted_works += 1
+            error = _wait_for_work(work)
+            if error is not None:
+                self.record_completion_failure(error)
+        return self._completion_error
 
     def retain(self, *objects: Any) -> None:
         self.retained.extend(objects)
@@ -203,6 +246,7 @@ class GraphExecutionPlan:
     declared_order: tuple[str, ...]
     communication_sequence: tuple[str, ...]
     task_values: Mapping[str, TaskValue] = field(default_factory=dict)
+    shared_resource_requests: Mapping[str, tuple[tuple[str, int], ...]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         for name in ("dependencies", "launch_dependencies", "communication_sequences", "submission_successors"):
@@ -214,6 +258,28 @@ class GraphExecutionPlan:
         for name in ("signature", "order", "declared_order", "communication_sequence"):
             object.__setattr__(self, name, tuple(getattr(self, name)))
         object.__setattr__(self, "task_values", MappingProxyType(dict(self.task_values)))
+        object.__setattr__(self, "shared_resource_requests", MappingProxyType({
+            key: tuple(items) for key, items in self.shared_resource_requests.items()
+        }))
+
+
+def _shared_resource_requests(tasks: Mapping[str, Task]) -> dict[str, tuple[tuple[str, int], ...]]:
+    """Identify repeated multi-resource claims within each admission domain."""
+    groups: dict[tuple[bool, frozenset[tuple[str, int]]], list[str]] = {}
+    for key, task in tasks.items():
+        resources = task.resources
+        if len(resources) < 2 or any(type(amount) is not int for amount in resources.values()):
+            continue
+        group = (task.lane is Lane.CPU_COMM, frozenset(resources.items()))
+        groups.setdefault(group, []).append(key)
+    shared = {}
+    for (_, items), keys in groups.items():
+        if len(keys) > 1:
+            # Preserve the signature's order independence. Profiling still
+            # observes each task's original declaration during admission.
+            request = tuple(sorted(items))
+            shared.update(dict.fromkeys(keys, request))
+    return shared
 
 
 def _topological_order(
@@ -600,6 +666,7 @@ class TaskGraph:
             in_degree={key: len(deps) for key, deps in submission_dependencies.items()},
             consumer_counts={key: len(children) for key, children in successors.items()},
             order=order, declared_order=declared_order, communication_sequence=sequence,
+            shared_resource_requests=_shared_resource_requests(self._tasks),
             task_values={key: task.action for key, task in self._tasks.items()
                          if type(task) is Task and type(task.action) is TaskValue
                          and not task.resources and task.communication_order is None

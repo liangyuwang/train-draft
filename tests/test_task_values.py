@@ -1,5 +1,6 @@
 """Declared task values preserve dependencies without native submission work."""
 from concurrent.futures import ThreadPoolExecutor
+from copy import copy
 from dataclasses import replace
 import subprocess
 import sys
@@ -246,6 +247,24 @@ class TaskValueExecutionTests(unittest.TestCase):
             with patch.object(backend._pool, "submit", wraps=backend._pool.submit) as submit:
                 self.assertEqual(executor.run(graph, outputs=("value",)).outputs["value"], 2)
                 self.assertEqual(submit.call_count, 2)
+
+    def test_shallow_copy_of_tasks_preserves_warm_graph_and_snapshot(self):
+        class OrdinaryBackend(ThreadBackend):
+            supports_task_values = False
+
+        graph = TaskGraph()
+        graph.add(Task("source", Lane.CPU, lambda context: (7, 11)))
+        graph.add(Task("value", Lane.CPU, TaskValue("source", item=0), ("source",)))
+        plan = graph.execution_plan()
+        draft = copy(graph.tasks)
+        snapshot = graph.copy()
+        draft["value"] = draft["value"].with_action(TaskValue("source", item=1))
+        self.assertEqual(draft["value"].action.item, 1)
+        for current in (graph, snapshot):
+            self.assertIs(current.execution_plan(), plan)
+            for backend in (ThreadBackend, OrdinaryBackend):
+                with backend() as worker:
+                    self.assertEqual(Executor(worker).run(current, outputs=("value",)).outputs["value"], 7)
 
     def test_empty_join_needs_no_worker(self):
         graph = TaskGraph()

@@ -1,5 +1,508 @@
 # Validation boundaries
 
+## Configuration, transfer ownership and checkpoint retries
+
+On 2026-12-15, full CPU/Gloo discovery passed 2,646 of 2,697 tests.
+The same 51 tests were skipped as on `bd54bba`. All 15 selected regression
+cases failed on that revision and passed here. They cover RNG replay and
+cached decode after configuration changes, task-map copies, linked checkpoint
+outputs, pool leases, [update ownership](../tests/test_update_ownership.py)
+and resident publication. Tests include synchronous and asynchronous DCP
+retries and a two-rank rejection before writing.
+
+The CPU comparison used macOS 26.5.1 arm64, Python 3.11.10 and PyTorch
+2.5.1 with one intra-op and one inter-op thread. Two runs reversed process
+startup order. Each used three warmups and 12 paired blocks alternating
+revision order. The table reports medians and ranges of the 24 block medians
+in milliseconds. The timing ranges overlap. These small workloads do not
+measure GPU throughput or checkpoint I/O.
+
+| Completed work | `bd54bba` | Updated |
+| --- | --- | --- |
+| Resident training step | 3.117 (3.029–3.199) | 3.148 (3.060–3.217) |
+| Weight offload step | 3.348 (3.319–3.387) | 3.377 (3.292–3.463) |
+| Gradient offload step | 3.360 (3.302–3.406) | 3.390 (3.338–3.443) |
+| Decode one token | 0.686 (0.674–0.697) | 0.686 (0.678–0.704) |
+
+Each training block timed ten independent second steps of the
+[FP32 AdamW case](../tierweave/training/engine/benchmark.py) with width 32,
+four microbatches of eight, seed 2026 and two CPU workers. Restore and priming
+were outside timing. Loss, gradients, moments, masters and published weights
+matched byte for byte in separate snapshots. Each [decode trace](../tierweave/inference/benchmark.py)
+used one two-layer GPT (0.031456M parameters, width 32, four heads, seed 314)
+with a guarded tuple. Tokens 0–7 primed the cache, 8–11 warmed decode and
+12–27 timed completed calls including CPU logits. All 20 decode outputs
+matched byte for byte across revisions.
+
+## Mixed resource contention
+
+On 2026-12-14, the [executor](../tierweave/runtime/README.md#resource-admission)
+comparison used `046da7d` and the working tree on an Apple M4, macOS 26.5.1,
+Python 3.11.10 and PyTorch 2.5.1. Full discovery ran 2,684 tests with
+2,633 passes and 51 skips. All six added tests passed. Skipped cases and
+reasons matched the baseline, including GPU, NCCL, optional kernel and
+compilation prerequisites. The focused run passed 185 tests and skipped
+one CUDA test. With site packages disabled, 173 passed and 13 were skipped.
+
+The [ready queue tests](../tests/test_executor_ready_queue.py) check
+interleaved priorities, changing bottlenecks, higher-priority successors,
+backend refusal and independent CPU collective progress. A task ID with
+numeric string ordering exposed a stalled group when the representative
+selection used a different comparison from the ready heap. Using the same
+less-than comparison restored the baseline submission order. A separate
+comparison used numeric string IDs that raised on greater-than comparison.
+All 4,000 graphs (seeds 20,000–23,999) matched the baseline, including 870
+expected failures. With the previous executor the two- and four-repeat cases
+exceeded the heap work bound.
+Separate mutations that prevented priority replacement, omitted queue
+advancement or combined admission domains also failed the relevant tests.
+
+Across 20,000 deterministic CPU graphs (seeds 0–19,999, 814,619 tasks),
+backend admission, submission, completion, output retirement, returned values,
+wait reasons and failure behavior matched. The comparison included 4,000
+shared-slot graphs and 5,061 profiled graphs. There were 15,650 successful
+runs and 870 expected errors each for backend admission, submission,
+completion polling, stalled progress and missing capacity. Another check
+failed completion polling at every position in 64-task graphs with one slot
+and 1, 4, 16 or 32 distinct claims. In all 256 cases the original failure
+surfaced, the failed handle retained its value, no later task submitted
+and the backend rejected reuse. In 250 successful executions of one warm
+128-task graph with varying completion delays (seed 773), submission order
+and outputs matched, every queue drained and all capacities were restored.
+
+### Shared slot measurements
+
+Both versions ran the same warm plans with tracing off and 64 ordinary
+in-flight slots. Three warmups preceded 12 paired samples alternating version
+order. Times cover completed `Executor.run` calls. The CPU double from the
+ready queue tests ran empty actions with zero poll delay. Each task took one
+poll except for the [alternating streams](#contended-graphs). With N tasks
+and R repeats, task i (zero-based) claimed one slot and `1 + i // R` units
+of a second resource with capacity N. Slot capacity was one unless specified.
+Submission order matched on every run. Heap counts came from separate runs.
+
+| Tasks and claims | All heap pops before → after | Before, median ms [min–max] | After, median ms [min–max] |
+| --- | ---: | ---: | ---: |
+| 64, R = 2 | 3,134 → 315 | 1.291 [1.270–1.314] | 0.304 [0.282–0.328] |
+| 128, R = 2 | 12,414 → 635 | 4.985 [4.888–5.322] | 0.635 [0.588–0.739] |
+| 256, R = 2 | 49,406 → 1,275 | 20.391 [20.047–20.877] | 1.235 [1.206–1.265] |
+| 512, R = 2 | 197,118 → 2,555 | 84.406 [83.321–86.295] | 2.465 [2.361–2.563] |
+| 256, R = 4 | 25,025 → 1,271 | 10.123 [9.971–10.509] | 1.190 [1.153–1.222] |
+| 512, all distinct | 2,046 → 2,046 | 2.249 [2.138–2.347] | 2.230 [2.086–2.289] |
+| 512, all identical | 2,046 → 1,534 | 2.162 [2.066–2.200] | 2.195 [2.083–2.325] |
+| 512, slot only | 2,046 → 2,046 | 2.151 [2.118–2.215] | 2.166 [2.064–2.205] |
+| 384, alternating streams | 2,296 → 1,910 | 1.955 [1.866–2.039] | 1.912 [1.814–1.999] |
+| 512, R = 2, capacities 512 and 262,144 | 512 → 512 | 1.461 [1.359–1.540] | 1.475 [1.374–1.530] |
+| 512, no claims | 512 → 512 | 1.334 [1.259–1.388] | 1.325 [1.254–1.371] |
+
+Separate `tracemalloc` runs during execution measured peak traced Python
+allocations of 227,416 → 195,056 bytes for 512 tasks at R = 2 and
+149,704 → 149,672 bytes for alternating streams. These exclude setup and
+native allocations. The slot-only median rose slightly.
+
+Repeated shifts between bottlenecks can still require checking each distinct
+group. In a separate alternating-stream check each task claiming both A and B
+also needed `1 + i // 2` units of a third resource with capacity equal to the
+number of dual claimants. For 192 and 384 total tasks, heap pops changed
+from 15,931 to 9,045 and from 62,587 to 34,485 respectively. Submission
+order matched. Doubling the workload still nearly quadrupled the counts.
+
+With `TorchBackend("cpu")`, 512 independent FP32 row additions used R = 2,
+secondary capacity 65,792, two workers and default polling. Intra-op,
+inter-op, OpenMP and MKL each used one thread. Inputs were two fixed
+512 × 1,024 standard normal tensors (seed 1701). Outside timing, each run
+reset outputs to NaN and matched the full addition exactly. Separate traced
+runs verified submission order. At one slot, median completed time fell
+from 97.378 ms [96.300–106.036] to 12.733 ms [12.601–12.893]. At 512
+slots it was 11.095 ms [10.454–29.706] and 11.130 ms [10.476–11.559].
+These probes do not establish training or inference throughput, GPU
+performance or device memory usage.
+
+## Shared KV references, model bindings and session release
+
+On 2026-12-14, CPU validation used Python 3.11.10 and PyTorch 2.5.1 with
+one OpenMP and MKL thread per process. Full discovery ran 2,678 tests with
+2,627 passes and 51 skips. All 23 additional tests passed. The skipped
+cases and reasons matched `8fbf88d` and covered GPU and NCCL execution,
+optional kernels, compiled artifacts and Inductor prerequisites.
+The focused run passed 318 tests and skipped three. With site packages
+disabled, 39 tests passed and 286 were skipped. FlashInfer and graph replay
+used CPU doubles. This run does not establish native GPU accuracy, memory
+peaks or throughput.
+
+- [Ordinary and replayed decode](../tests/test_inference_flashinfer_graph.py)
+  matched full forward with 14 page references occupying eight physical
+  pages in a 12-page pool. Reordered prefill used 16 references. Three
+  branches reached the prepared limit of 24 references while preserving
+  the parent's partial tail. [Memory previews](../tests/test_inference_memory_declarations.py)
+  covered 280 combinations of pool, batch and context limits, int32
+  overflow and rejection one byte below the declared budget.
+- A separate CPU exercise used seed 197, 196 cache configurations and
+  70 operations per configuration. It included 2,013 forks, 722 appends
+  with copied tails and 147 appends with more references than physical
+  pages. All 1,012 rollbacks and 3,713 rejected appends preserved committed
+  lengths and page counts. Declared metadata and workspace bytes matched
+  the allocated buffers. Releasing all sequences returned every page.
+- [A CPU embedding](../tests/test_inference_adapters.py) rejected another
+  instance's `forward` and returned the original scores after restoration.
+  [Model guards](../tests/test_inference_guard_cache.py) covered ordinary
+  and revision-based checks, dynamic lookup and callable wrappers. A
+  changed receiver blocked both replay and fallback before KV append.
+- [Connection tests](../tests/test_inference_serving_connection.py) used
+  real local pipes with CPU test engines. Malformed replies failed pending
+  waiters and an older success could not restore a stopped endpoint.
+  A separate two-replica check injected a release `KeyError`. The failed
+  release ran once, its session stayed closed to new turns and the healthy
+  replica completed 31 new requests. The client rejected a version 1
+  handshake.
+
+## OPD and GRPO weight exports
+
+On 2026-12-14, CPU validation used Python 3.11.10 and PyTorch 2.5.1 with
+one OpenMP and MKL thread per process. Full discovery ran 2,655 tests with
+2,604 passes and 51 skips. The skipped tests and reasons matched `3e7c240`
+and covered GPU and NCCL execution, optional kernels, compiled artifacts
+and Inductor prerequisites. With site packages disabled, 16 focused tests
+passed and 16 were skipped.
+
+The [export checks](../tests/test_example_weight_export.py) exercised
+run metadata with and without a latest pointer, future step names, path
+aliases, linked data directories and shards, CLI overrides and a destination
+that changed during the gather. A separate export beside a checkpoint or
+unrelated `.metadata` file remained valid. A failed serialization released
+the assembled CPU tensors even while the caller held the exception. A
+failed replacement preserved the previous file. A simulated directory
+sync error after replacement surfaced to the caller and left a complete,
+reloadable new file.
+
+- One CPU training step produced a teacher run with five files. OPD rejected
+  exports to its config and latest pointer. Two local Gloo ranks rejected a
+  new file inside the step's data directory before training. With seed 27,
+  one OPD update from the run and one from the explicit step produced 15
+  identical canonical tensors. The teacher file inventory and SHA-256
+  digests were unchanged.
+- [Two OPD ranks](../tests/test_nanogpt_opd_parallel.py) used the same
+  relative teacher argument from different working directories. Both
+  rejected a destination that matched the teacher rank's input before
+  model loading.
+- The [two-trainer test](../tests/test_example_colocated_snapshot.py) failed
+  during a partial write. Both ranks saw the error, the previous bytes
+  remained intact, and retrying the same version restored both shards.
+  The [disjoint GRPO test](../tests/test_nanogpt_grpo_placement.py) placed
+  the only trainer on rank 1. Rank 0 received both the input conflict and
+  the injected export error.
+- Three local Gloo ranks ran GRPO with one trainer, two rollout replicas,
+  three prompts, three responses per prompt and one policy epoch per round.
+  Sync, semi-async and async runs each reached version 2, replaced an
+  existing file and reloaded nine finite canonical tensors. No temporary
+  files remained.
+
+## Tracked work and weight ownership
+
+On 2026-12-14, validation used Python 3.11.10 and PyTorch 2.5.1 on CPU
+with one OpenMP and MKL thread per process. Full discovery ran 2,642 tests
+with 2,591 passes and 51 skips. The skipped cases and reasons matched
+`1ccf038` and covered GPU and NCCL execution, optional kernels, compiled
+artifacts and Inductor prerequisites. With site packages disabled, 164
+focused tests passed and nine were skipped.
+
+- [Worker and fused operation tests](../tests/test_fused_runtime.py) injected
+  explicit `False` returns, timeouts and finalizer failures. The backends
+  attempted the remaining waits, blocked dependent actions and retained
+  resources through repeated close calls. A simulated CUDA event completed
+  locally while a second backend was still denied the same device claim.
+  The [batch tests](../tests/test_collective_batch_runtime.py) exercised
+  the installed c10d manager with a substitute process group, including a
+  missing aggregate handle and a wait returning `False`.
+- [CUDA submission tests](../tests/test_torch_backend.py) simulated failures
+  while restoring the previous stream or device. Close drained the recorded
+  event in all four cases. When an earlier wait also failed, the original
+  action error was reported and the device and storage stayed reserved.
+  These tests did not exercise CUDA hardware.
+- [Training communication](../tests/test_communication_runtime.py) and
+  [inference pipeline transport](../tests/test_inference_pipeline_transport.py)
+  rejected nonempty P2P batches with no completion handles. In a separate
+  threaded graph, a missing handle and a partial post both blocked the
+  consumer and kept both tensors alive after the task caught the error.
+  One aggregate handle completed two transfers. A rejected dtype allowed
+  normal cleanup without posting.
+- A CPU GPT prefill used two layers, two heads, width eight, seed 72 and
+  three tokens. A tracked wait at output download returned `True` or
+  `None` in the successful runs. Logits matched a full forward at relative
+  tolerance 1e-5 and absolute tolerance 1e-6. Returning `False` or raising
+  a timeout kept both reserved KV pages and all 24 weight readers held.
+  Each run also attempted the next registered wait exactly once.
+- Two threads each acquired a reader on a separate store with the same
+  key and version for 100 iterations per residency mode. All 800 attempts
+  to release a foreign or copied lease were rejected. Each of the 400
+  original leases retired safely, including a repeated release. The
+  [store tests](../tests/test_weight_store.py) also check staged payload
+  identity, version reuse after restore and stale CPU publication.
+  [Retained weight tests](../tests/test_weight_staging_concurrency.py)
+  checked that ordinary staging could not install an empty cache.
+- Two threads raced single-weight and bucket staging on one replica for
+  100 successive versions per configuration. Resident and streamed storage
+  each ran with and without pooling. In all 400 races exactly one path
+  acquired the reservation. Each winner published the expected CPU value
+  and version and left no active staging or device slot.
+- [Weight handoff](../tests/test_weight_handoff_distributed.py) ran on four
+  local Gloo ranks. A separate two-rank probe injected `False` after a real
+  receive completed. Both waits ran, both peers rejected publication and
+  the previous generation remained readable.
+
+## Training storage and replica agreement
+
+On 2026-12-14, CPU tests used Python 3.11.10 and PyTorch 2.5.1 with
+one OpenMP and MKL thread per process. Distributed tests used local Gloo
+groups. Full discovery ran 2,619 tests with 2,568 passes and 51 skips
+covering GPU and NCCL execution, optional kernels, shared compiled artifacts
+and Inductor build prerequisites. With site packages disabled, 78 focused
+tests passed and 10 were skipped. The following probes exercised the
+failures observed at `af7acfd`.
+
+- With one FP32 weight initialized to 1, two AdamW steps used gradients
+  of +1 and −1, a learning rate of 0.1 and zero weight decay. Replacing
+  the gradient between steps previously left +1 in the download view
+  and produced a master weight of 0.800000. The rebound and uninterrupted
+  runs now both read −1 and finish at 0.905263. The [bucket tests](../tests/test_bucket_store.py)
+  compare the full master and moments exactly. They also exercise invalid
+  offsets, overlapping replacements, live readers, warm view reuse and
+  changes made to the weight registry alone.
+- A separate CPU comparison crossed resident and streamed FP32 weights
+  with activation retention and recomputation. Each run trained a pair
+  of linear layers (3 → 5 → 2) with tanh for eight AdamW steps using
+  seed 1701 and batches of four. Replacing gradients, backing and any
+  resident weights with independent nonzero-offset views before steps
+  2–8 matched uninterrupted execution exactly for every loss, gradient
+  and checkpoint state. These tests do not measure GPU transfer behavior.
+- With two compute copies and one optimizer owner, a difference in a
+  non-owner's compute weight previously passed both the live diagnostic
+  and an exact save. Both now reject the difference on both ranks.
+  The [checkpoint tests](../tests/test_checkpoint_distributed.py) also
+  cover a one-ULP difference, exact and relaxed restore, mismatched policies
+  and invalid storage on just one rank. With private storage, an injected
+  copy failure on one rank reaches the checkpoint manager on both ranks
+  without a shared-memory barrier.
+- Changing the second rank's base learning rate from 0.01 to 0.2 after
+  one step previously produced different masters. Both ranks now reject
+  the step at version 1 and retain the same master. The [four-rank tests](../tests/test_optimizer_replica_distributed.py)
+  check DDP and HSDP on initial and cached plans, including successful
+  changes to an agreed step control and rejection before executor entry.
+
+## Executor resource contention
+
+On 2026-12-14 the [resource admission](../tierweave/runtime/README.md#resource-admission)
+comparison used `71c48d9` and the working tree with changes to execution
+planning and the executor. The host was an Apple M4 running macOS 26.5.1, Python
+3.11.10 and PyTorch 2.5.1. Torch runs used two backend workers, one thread
+each for intra-op, inter-op, OpenMP and MKL, and one rank.
+
+Full discovery ran 2,611 tests with 2,560 passes and 51 skips. The skipped
+tests and reasons matched the baseline and covered GPU and NCCL execution,
+optional kernels, compiled artifacts and Inductor build prerequisites.
+With site packages disabled, 111 focused tests passed and two were skipped.
+
+An initial run exposed a race in the [serving connection test](../tests/test_inference_serving_connection.py).
+It resumed a paused engine before the server necessarily processed cancellation.
+The cancellation assertion failed in five of 100 baseline trials and four of
+100 working-tree trials. Waiting for a subsequent reply on the ordered connection
+before resuming the engine passed 250 trials on each version. The serving
+implementation and cancellation assertions stayed unchanged.
+
+The [ready queue tests](../tests/test_executor_ready_queue.py) cover partial
+release, alternating bottlenecks, distinct request sizes, CPU collective
+progress, priority across polls, backend refusal, profiling and completion
+failure. They also check warm plan reuse without sorting, invalidation and
+unhashable integer resource amounts. A separate comparison
+ran 182 directed or enumerated cases and 20,000 random graphs (seeds 0–19,999)
+against the previous executor with deterministic completions. Admission,
+submission, polling, releases, output retirement, values, wait reasons and
+expected errors matched, including retries and repeated graph runs. Running
+the new tests with the old executor exceeded the heap operation bound in
+all four contention cases. Removing the capacity threshold check from the
+new executor also failed the staggered release test.
+
+### Contended graphs
+
+The following probes used a completion double with no tensor work. They timed
+complete `Executor.run` calls on a warm plan with tracing off, 64 ordinary
+slots and zero poll delay. Twelve paired samples alternated version order
+after three warmups. All tasks submitted exactly once in matching order.
+Counts include pops from **all** executor heaps on a separate run.
+
+| Tasks and capacity | Heap pops before → after | Before, median ms [min–max] | After, median ms [min–max] |
+| --- | ---: | ---: | ---: |
+| 64, one slot | 2,080 → 254 | 1.553 [1.454–1.594] | 0.186 [0.172–0.200] |
+| 128, one slot | 8,256 → 510 | 6.276 [6.268–6.325] | 0.363 [0.357–0.375] |
+| 256, one slot | 32,896 → 1,022 | 26.330 [25.524–26.378] | 0.735 [0.723–0.754] |
+| 512, one slot | 131,328 → 2,046 | 110.268 [106.754–111.708] | 1.526 [1.487–1.563] |
+| 384, alternating releases | 57,536 → 2,296 | 47.504 [45.670–47.691] | 1.466 [1.419–1.487] |
+| 256, distinct requests | 32,896 → 1,022 | 25.939 [25.688–25.991] | 0.773 [0.747–0.782] |
+| 512, capacity 512 | 512 → 512 | 0.842 [0.835–0.853] | 0.804 [0.795–0.823] |
+| 512, no claims | 512 → 512 | 0.782 [0.772–0.789] | 0.721 [0.710–0.733] |
+
+Each task completed on the next poll except in the alternating case. There,
+128 tasks claimed A, 128 claimed B and 128 claimed both, with one unit
+per claim and capacity one per resource. The first A task completed on poll
+one and the first B task on poll two. Later single-resource tasks each took
+two polls. Dual-resource tasks had priority over those later tasks.
+
+In the distinct case all tasks claimed a common slot and 1 through 256 units
+of a second resource with capacity 256. An earlier implementation created
+one queue per distinct request and woke all queues on each slot release.
+Grouping by the common blocker removed that repeated work. The measured
+pop counts do not bound graphs with many simultaneously eligible queues.
+Separate `tracemalloc` runs measured peak traced Python allocations of
+131,760 → 125,816 bytes for 512 tasks sharing one slot and 107,688 →
+110,664 bytes for alternating releases. These peaks exclude plan preparation.
+
+Another graph ran 512 independent FP32 row additions on `TorchBackend("cpu")`
+with one shared slot, 64 ordinary slots and the default polling interval.
+Each task added 1,024 elements from two fixed inputs (seed 1701) into its own
+output row. Twelve paired runs alternated order after three warmups. Median
+completed graph time fell from 118.388 ms [117.222–122.390] to 12.443 ms
+[12.211–12.849]. Resetting output to NaN and comparing every element to
+the full tensor addition took place outside timing. Every comparison passed
+exactly. This artificial contention includes worker and completion waits.
+
+### Completed CPU training and inference
+
+Both versions used the [nanoGPT smoke model](../examples/model/nanogpt/configs/smoke.json)
+with 0.109M parameters, FP32, SDPA, zero dropout, model seed 1337 and input
+seed 1701. Sixteen paired rounds alternated version order in separate
+processes. Each round rebuilt state and measured three calls after two
+warmups per version. Setup, input preparation, numerical checks, profiling
+and session creation and release were outside timing.
+
+| Workload | Before, median ms [min–max] | After, median ms [min–max] | Input tokens/s at median before → after |
+| --- | ---: | ---: | ---: |
+| Streamed training | 13.951 [13.416–16.803] | 13.971 [13.621–15.805] | 18,350 → 18,323 |
+| Resident training | 11.179 [10.766–11.752] | 11.127 [10.872–11.431] | 22,901 → 23,008 |
+| Cached inference | 5.905 [5.353–6.272] | 5.874 [5.065–6.084] | 5,419 → 5,448 |
+
+Each `train_step` included recomputation, clipping at 1.0, AdamW at a constant
+0.0006 and publication for two microbatches of four 32-token sequences.
+Streamed training used a capacity-one CPU link, 512-byte bucket target and
+prefetch and optimizer windows of 16. Resident training used no link limit,
+a 25 MiB target and windows of two. In diagnostic steps, 171 of 172 streamed
+tasks observed a resource wait, with 16 weight staging tasks. None of the
+92 resident tasks observed a resource wait or staged weights. Both versions peaked at
+936,448 bytes in each staging pool for streamed training and 435,456 host
+and zero device staging bytes for resident training. Both pools were on CPU.
+Losses, gradients, published and master weights, optimizer moments, versions
+and final CPU RNG state matched exactly.
+
+Each inference sample included an eight-token prefill and eight single-token
+decode calls for two sequences with fixed inputs. All logits matched exactly.
+The cache used eight of 16 four-token pages at length 16 and returned to zero
+after release.
+
+An earlier version grouped even lone waiters. Over eight paired rounds its
+streamed median was 14.160 ms versus 13.903 ms before the change. In a
+separate 15-step check, all 2,565 releases with waiters found exactly one
+task waiting. The final version keeps a lone waiter individually. Median
+changes were below 0.6% for all three final comparisons, with overlapping
+ranges. These samples establish no clear end-to-end gain. Process memory
+peaks, GPU throughput and distributed overlap remain unmeasured.
+
+## Training startup and checkpoint resume
+
+On 2026-12-14 full discovery on the working tree based on `4305003` ran
+2,600 tests with 51 skips and no failures. The CPU environment used Python
+3.11.10 and PyTorch 2.5.1 with one OpenMP and MKL thread. Skips covered GPU
+execution, NCCL, optional kernels, compiled artifacts and Inductor build
+prerequisites. Of 79 focused tests, 78 passed and one required CUDA placement
+and host transfers. With site packages disabled, 14 configuration, preparation
+and launcher tests passed.
+
+- The [control tests](../tests/test_nanogpt_control.py) check that two Gloo
+  ranks accept different mapping orders, reject numeric representation
+  mismatches and report invalid metadata on both ranks. Seven additional
+  two-process CLI runs covered a `min_lr` mismatch, synchronous and asynchronous
+  saves, continuation from a run or its explicit latest step, branching and
+  two rejected output paths. The mismatched run created no output. File hashes
+  stayed unchanged after rejected historical and cross-run writes.
+- The [training CLI tests](../tests/test_nanogpt_cli.py) reproduce an attempt
+  to publish step four over a run already at step five. On a case-insensitive
+  volume both a single-process CPU run and a two-process Gloo run resumed
+  through a case variant of the run directory. Both Gloo ranks rejected
+  mixed-case paths inside an existing checkpoint and at the next step's
+  directory. The rejected runs left file hashes unchanged. A separate CPU
+  check injected a configuration replacement failure and supplied a malformed
+  pointer. Each failure left the original files intact and emitted no training
+  events.
+- A three-step CPU run with dropout 0.2 saved synchronously at step one using
+  `4305003`, resumed with the updated code for an asynchronous save at step
+  two, then resumed with `4305003` for step three. Losses, learning rates and
+  the entire final checkpoint payload matched uninterrupted training with
+  `4305003` exactly. The v2 contract preserved integer `min_lr=0`.
+
+## Backend shutdown and distributed serving
+
+On 2026-12-14 the working tree based on `90d2909` ran 2,597 tests with
+51 skips and no failures using Python 3.11.10 and PyTorch 2.5.1 on CPU with
+one OpenMP and MKL thread. Skips covered GPU execution, NCCL, optional kernels,
+compiled artifacts and Inductor build prerequisites. Of 228 focused tests,
+225 passed and three required CUDA or NCCL. With site packages disabled,
+77 focused tests passed.
+
+- The [runtime tests](../tests/test_fused_runtime.py) cover overlapping
+  shutdown, worker self-close and unconfirmed device completion using CUDA
+  event doubles. A separate CPU check ran 50 cycles on each of the CPU,
+  CPU communication and device communication lanes of both `ThreadBackend`
+  and `TorchBackend`. All 300 cycles rejected worker self-close, reentry and
+  submission during retirement. The [executor tests](../tests/test_executor.py)
+  use weak references to check that repeated shutdown after a callback failure
+  releases completed callbacks and intermediate callers.
+- The [engine tests](../tests/test_inference_engine.py) inject a rejected
+  close vote and failures during KV, control and pipeline cleanup. A separate
+  adapter failure check verified one shutdown vote and one runtime drain
+  across two close attempts.
+- The [transport tests](../tests/test_inference_serving_transport.py) cover
+  a 64-byte test capacity, split prefill and decode batches, command rejection,
+  release failure and Store failures on both ranks. They check that an idle
+  session's failed release is reported once per caller without replay and
+  that failure before the first release still allows cleanup. In 24 additional
+  runs with multiple sessions, the test engine retained only the sequence
+  whose release failed. A separate check compared 5,000 one- and two-ID
+  lists against UTF-8 JSON encoding (seed 20261214).
+  All 2,731 fitting lists and 2,269 oversized lists were classified correctly.
+  A rejected decode on one retained session left another session usable.
+  The [two-process Gloo test](../tests/test_inference_tp_serving.py) completed
+  the next request after rejecting an oversized ID and an invalid UTF-8 ID.
+
+## Step controls, task lifetimes and serving
+
+On 2026-12-14 full discovery on the working tree based on `09e5bee` ran
+2,582 tests with 51 skips and no failures. The run used Python 3.11.10 and
+PyTorch 2.5.1 on CPU with one OpenMP and MKL thread. Skips covered CUDA,
+NCCL, optional kernels, native compiler artifacts and a development-header
+check for Inductor. All 230 focused tests passed. With site packages
+disabled, 137 dependency-free tests passed.
+
+- The [training tests](../tests/test_nanogpt_training.py) cover a zero-rate
+  update and compare two AdamW and Muon steps against reference updates.
+  A separate metadata check used 601 synthetic parameter entries, decay
+  of 0 or 0.1 and five scheduled steps ending at zero. Per-step resolved
+  configurations fell from 601 to two for AdamW and three for mixed Muon
+  and AdamW. Serialized settings for every entry matched the per-parameter
+  reference at setup and on every step. This counts configurations only.
+- The [executor tests](../tests/test_executor.py) check lifetime after the
+  last consumer. Ten additional CPU Torch runs released the projected
+  tensor before a downstream check. Both communication lanes rejected a
+  missing order before the first action.
+- A CPU comparison with the previous sampler matched token IDs and generator
+  state for 576 seeded draws across FP16, BF16 and FP32 inputs, including
+  ties, top-k and top-p. All 81 nonfinite rows left generator state unchanged.
+  The [serving tests](../tests/test_inference_serving.py) also compare extreme
+  finite logits against FP64 probabilities and check mixed-batch retirement.
+- The [router](../tests/test_inference_routing.py) and
+  [connection tests](../tests/test_inference_serving_connection.py) gate
+  submission and release separately. An additional 20 cycles each with a
+  local endpoint and a multiprocessing pipe verified timeout, retry, name
+  reuse and page cleanup using a test engine. These checks did not measure
+  throughput or peak allocator memory.
+
 ## Completed training step comparisons
 
 On 2026-12-14 the [training-step case](../tierweave/training/engine/README.md#compare-completed-training-steps)

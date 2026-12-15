@@ -28,6 +28,8 @@ def run_serving_worker(engine: Any, *, control_store: Any) -> None:
         try:
             operation, ids, tokens, rows, close_engine = commands.exchange_command()
         except CommandRejected:
+            if commands.failed:
+                raise
             # Invalid leader inputs have already been rejected collectively.
             # Stay available for the leader's cleanup and stop commands.
             continue

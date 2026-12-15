@@ -4,7 +4,7 @@ from pathlib import Path
 import subprocess
 import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 class InferenceImportTests(unittest.TestCase):
@@ -283,6 +283,16 @@ class InferenceEngineTests(unittest.TestCase):
         self.assertEqual(set(ids.flatten().tolist()), {0, 2})
         self.torch.testing.assert_close(values, expected.gather(1, ids).float())
 
+    def test_integer_score_temperature_beyond_int64_scales_as_float(self):
+        from tierweave.inference import ScoreSelection
+        from tierweave.inference.backends.generation import selected_output
+
+        logits = self.torch.tensor([[[1e24, 2e24]]])
+        selection = ScoreSelection(((0, 0),), token_ids=(1,), temperature=10**24)
+        selection.validate(1, 1, 2, 1)
+        values, _ = selected_output(logits, selection, tuple(logits.shape))
+        self.torch.testing.assert_close(values, (logits[:, 0] / 1e24).log_softmax(-1)[:, 1])
+
     def test_device_greedy_uses_cpu_sampler_precision_ties_and_finite_checks(self):
         from tierweave.inference.backends.generation import generation_output
         from tierweave.inference import GenerationRows
@@ -397,6 +407,51 @@ class InferenceEngineTests(unittest.TestCase):
             engine.decode(("a",), self.torch.tensor([[2, 3]]))
         engine.decode(("a",), self.torch.tensor([[2]]))
         self.assertEqual(engine.cached_length("a"), 2)
+
+    def test_rejected_close_vote_leaves_the_engine_usable(self):
+        engine = self.engine()
+        with patch.object(engine, "_agree", side_effect=RuntimeError("different operations")):
+            with self.assertRaisesRegex(RuntimeError, "different operations"):
+                engine.close()
+        engine.create("live")
+        engine.prefill(("live",), self.torch.tensor([[2]]))
+        self.assertEqual(engine.cached_length("live"), 1)
+        engine.close()
+        self.assertTrue(engine.cache.closed)
+
+    def test_close_retries_only_unfinished_resources_after_agreement(self):
+        engine = self.engine()
+        engine.create("live")
+        tokens = self.torch.tensor([[1]])
+        engine.prefill(("live",), tokens)
+        cache_backend, control, pipeline = Mock(), Mock(), Mock()
+        failures = [RuntimeError(stage) for stage in ("KV", "control", "pipeline")]
+        for resource, failure in zip((cache_backend, control, pipeline), failures):
+            resource.close.side_effect = [failure, None]
+        with patch.object(engine, "_distributed", control), patch.object(engine, "_pipeline", pipeline), \
+                patch.object(engine.cache, "_backend_instances", (cache_backend,)), \
+                patch.object(engine.backend, "close", wraps=engine.backend.close) as drain, \
+                patch.object(engine.adapter, "close", wraps=engine.adapter.close) as retire:
+            for index, failure in enumerate(failures):
+                with self.assertRaises(RuntimeError) as caught:
+                    engine.close()
+                self.assertIs(caught.exception, failure)
+                self.assertEqual(engine.cache.closed, index > 0)
+                self.assertTrue(engine.weights.entries)
+                with self.assertRaisesRegex(RuntimeError, "closed or failed"):
+                    engine.create("new")
+                with self.assertRaisesRegex(RuntimeError, "closed or failed"):
+                    engine.decode(("live",), tokens)
+                with self.assertRaisesRegex(RuntimeError, "closing"):
+                    engine.release("live")
+            engine.close()
+            engine.close()
+            control.agree.assert_called_once_with("close", (engine.model_version,), tokens=None, error=None)
+            drain.assert_called_once_with()
+            retire.assert_called_once_with()
+            for resource in (cache_backend, control, pipeline):
+                self.assertEqual(resource.close.call_count, 2)
+        self.assertFalse(engine.weights.entries)
 
     def test_unconfirmed_drain_keeps_pages_and_weight_readers(self):
         engine = self.engine()

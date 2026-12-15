@@ -3,8 +3,11 @@
 These tests exercise storage/version contracts, not distributed execution. CPU
 copies finish synchronously; a CUDA caller must use the graph's event gates.
 """
+from copy import copy
+from dataclasses import replace
 import importlib.util
 import unittest
+from unittest.mock import patch
 
 
 @unittest.skipUnless(importlib.util.find_spec("torch"), "PyTorch is not installed; no dependencies are downloaded")
@@ -41,6 +44,131 @@ class WeightStoreTests(unittest.TestCase):
                     self.assertNotEqual(entry.gpu_weight.data_ptr(), entry.backing.data_ptr())
                 else:
                     self.assertIsNone(entry.gpu_weight)
+
+    def test_only_the_issuing_store_can_retire_the_original_reader(self):
+        for residency in self.Residency:
+            with self.subTest(residency=residency):
+                first, second = (self.make_store(residency=residency) for _ in range(2))
+
+                def acquire(store):
+                    if residency is self.Residency.RESIDENT:
+                        return store.acquire_weights(("weight",), 0)
+                    staged = store.stage_weights(("weight",), 0)
+                    try:
+                        return store.load_weights(staged, self.ctx)
+                    finally:
+                        staged.release()
+
+                left, right = acquire(first), acquire(second)
+                for store, invalid in ((second, left), (first, copy(left)), (first, replace(left))):
+                    with self.assertRaisesRegex(RuntimeError, "owner"):
+                        store.release_weights(invalid)
+                    for actual, reader in ((first, left), (second, right)):
+                        self.assertFalse(reader.released)
+                        self.assertIn("weight", reader.tensors)
+                        self.assertEqual(actual.entries["weight"].active_leases, 1)
+                        with self.assertRaisesRegex(RuntimeError, "drained"):
+                            actual.require_drained()
+                first.release_weights(left)
+                first.release_weights(left)
+                first.require_drained()
+                second.release_weights(right)
+                second.require_drained()
+
+    def test_publication_cannot_write_or_commit_another_stores_snapshot(self):
+        first, second = (self.make_store(residency=self.Residency.RESIDENT) for _ in range(2))
+        for store, value in ((first, 2.), (second, 3.)):
+            store.prepare_publication("weight", self.torch.full((2, 2), value), 1)
+        staging = first.publication_stage("weight", 1)
+        entry = second.entries["weight"]
+        with self.assertRaisesRegex(RuntimeError, "owner"):
+            copy(staging).release()
+        with self.assertRaisesRegex(RuntimeError, "owner"):
+            second.load_publication(staging, self.ctx)
+        self.assertEqual(entry.gpu_weight.sum().item(), 4.)
+        tensor = first.load_publication(staging, self.ctx)
+        staging.release()
+        publication = first.copy_publication_to_cpu("weight", 1, tensor, self.ctx)
+        with self.assertRaisesRegex(RuntimeError, "owner"):
+            second.commit_publication(publication)
+        self.assertFalse(publication.consumed)
+        self.assertFalse(publication.host.released)
+        self.assertEqual((entry.version, entry.pending_version), (0, 1))
+        self.assertEqual(entry.backing.sum().item(), 12.)
+        first.commit_publication(publication)
+        staged = second.publication_stage("weight", 1)
+        second.commit_local_publication("weight", 1, second.load_publication(staged, self.ctx))
+        staged.release()
+        for store in (first, second):
+            store.require_version(1)
+            store.require_drained()
+
+    def test_resident_storage_alone_cannot_prove_a_new_publication_load(self):
+        store = self.make_store(residency=self.Residency.RESIDENT)
+        entry = store.entries["weight"]
+        for version in (1, 2):
+            store.prepare_publication("weight", self.torch.full((2, 2), version + 1.), version)
+            previous = entry.gpu_weight
+            with self.assertRaisesRegex(RuntimeError, "transfer path"):
+                store.commit_local_publication("weight", version, previous)
+            with self.assertRaisesRegex(RuntimeError, "transfer path"):
+                store.copy_publication_to_cpu("weight", version, previous, self.ctx)
+            staged = store.publication_stage("weight", version)
+            self.addCleanup(staged.release)
+            with patch.object(self.torch.Tensor, "copy_", side_effect=ArithmeticError("copy failed")):
+                with self.assertRaisesRegex(ArithmeticError, "copy failed"):
+                    store.load_publication(staged, self.ctx)
+            with self.assertRaisesRegex(ValueError, "payload"):
+                store.copy_publication_to_cpu("weight", version, previous, self.ctx)
+            with self.assertRaisesRegex(ValueError, "payload"):
+                store.commit_local_publication("weight", version, previous)
+            self.assertEqual((entry.version, entry.pending_version), (version - 1, version))
+            loaded = store.load_publication(staged, self.ctx)
+            self.assertIs(loaded, previous)
+            with self.assertRaisesRegex(RuntimeError, "already"):
+                store.load_publication(staged, self.ctx)
+            staged.release()
+            store.commit_local_publication("weight", version, loaded)
+            self.torch.testing.assert_close(entry.gpu_weight, entry.backing)
+            store.require_drained()
+
+    def test_streamed_publication_accepts_only_its_own_pending_payload(self):
+        first, second = (self.make_store(rank=1) for _ in range(2))
+        left, right = (store.publication_stage("weight", 1) for store in (first, second))
+        payload = first.load_publication(left, self.ctx).fill_(2.)
+        left.release()
+        for loaded in (False, True):
+            if loaded:
+                local = second.load_publication(right, self.ctx).fill_(3.)
+                right.release()
+            with self.assertRaisesRegex(ValueError, "payload"):
+                second.copy_publication_to_cpu("weight", 1, payload, self.ctx)
+            self.assertEqual(second.pool.used_bytes, 0)
+            self.assertEqual(second.entries["weight"].version, 0)
+        for store, tensor, value in ((first, payload, 2.), (second, local, 3.)):
+            publication = store.copy_publication_to_cpu("weight", 1, tensor, self.ctx)
+            store.commit_publication(publication)
+            self.assertEqual(store.entries["weight"].backing.sum().item(), value * 4)
+            store.require_drained()
+        # A replica using an external receive buffer without staging remains supported.
+        second.commit_publication(second.copy_publication_to_cpu("weight", 2, local.clone(), self.ctx))
+        second.require_version(2)
+
+    def test_restore_retires_a_streamed_payload_before_reusing_the_version(self):
+        store = self.make_store(rank=1)
+        original = store.entries["weight"].backing.clone()
+        staged = store.publication_stage("weight", 1)
+        old = store.load_publication(staged, self.ctx)
+        staged.release()
+        store.restore("weight", original, 0)
+        staged = store.publication_stage("weight", 1)
+        current = store.load_publication(staged, self.ctx).fill_(3.)
+        staged.release()
+        with self.assertRaisesRegex(ValueError, "payload"):
+            store.copy_publication_to_cpu("weight", 1, old, self.ctx)
+        store.commit_publication(store.copy_publication_to_cpu("weight", 1, current, self.ctx))
+        store.require_version(1)
+        store.require_drained()
 
     def test_publication_blocks_old_reads_on_source_and_replica_then_reopens_next_version(self):
         torch = self.torch
@@ -218,6 +346,176 @@ class TrainingStorageCompositionTests(unittest.TestCase):
         host = store.copy_update_to_cpu(computed, self.ctx)
         computed.release()
         return host
+
+    def test_bucket_staging_and_host_copy_stay_with_the_replica_that_created_them(self):
+        for pooled in (True, False):
+            with self.subTest(pooled=pooled):
+                self.check_bucket_publication_ownership(pooled)
+
+    def test_publication_staging_reserves_one_path_until_commit(self):
+        for pooled in (False, True):
+            for bucket in (False, True):
+                with self.subTest(pooled=pooled, bucket=bucket):
+                    store = self.make_store(rank=1)
+                    self.addCleanup(store.close)
+                    if pooled:
+                        store.configure_slots(1, 1, invocation_keys=(("weight",),))
+                    stage = store.publication_stage_bucket if bucket else store.publication_stage
+                    load = store.load_publication_bucket if bucket else store.load_publication
+                    copy = store.copy_bucket_publication_to_cpu if bucket else store.copy_publication_to_cpu
+                    commit = store.commit_bucket_publication if bucket else store.commit_publication
+                    staged = stage("weight", 1)
+                    self.addCleanup(staged.release)
+                    entry = store.entries["weight"]
+                    before = entry.backing.clone()
+                    for duplicate in (store.publication_stage_bucket, store.publication_stage):
+                        with self.assertRaises(RuntimeError):
+                            duplicate("weight", 1)
+                    wrong_copy = store.copy_publication_to_cpu if bucket else store.copy_bucket_publication_to_cpu
+                    invalid = before if bucket else before.flatten()
+                    for loaded in (False, True):
+                        if loaded:
+                            payload = load(staged, self.ctx).fill_(3.)
+                            staged.release()
+                        with self.assertRaisesRegex(RuntimeError, "transfer path"):
+                            wrong_copy("weight", 1, invalid, self.ctx)
+                        with self.assertRaises(RuntimeError):
+                            store.commit_cpu_publication("weight", 1)
+                        self.torch.testing.assert_close(entry.backing, before)
+                        self.assertEqual((entry.version, entry.weight.backing_version), (0, 0))
+                    commit(copy("weight", 1, payload, self.ctx))
+                    self.assertEqual(entry.backing.sum().item(), 12.)
+                    store.weights.require_drained()
+
+    def test_owner_cannot_retire_a_staged_publication_through_another_path(self):
+        store = self.make_store()
+        self.addCleanup(store.close)
+        store.prepare_unchanged_bucket_publication("weight", 1)
+        staged = store.publication_stage_bucket("weight", 1)
+        self.addCleanup(staged.release)
+        with self.assertRaises(RuntimeError):
+            store.commit_local_publication("weight", 1)
+        payload = store.load_publication_bucket(staged, self.ctx)
+        staged.release()
+        with self.assertRaisesRegex(ValueError, "payload"):
+            store.commit_owner_bucket_publication("weight", 1)
+        store.commit_owner_bucket_publication("weight", 1, payload)
+        store.prepare_unchanged_bucket_publication("weight", 2)
+        store.publication_stage("weight", 2).release()
+        with self.assertRaises(RuntimeError):
+            store.commit_local_bucket_publication("weight", 2)
+        store.commit_local_publication("weight", 2)
+        store.prepare_unchanged_bucket_publication("weight", 3)
+        store.commit_local_bucket_publication("weight", 3)
+        store.weights.require_drained()
+
+    def check_bucket_publication_ownership(self, pooled):
+        first, second = (self.make_store(rank=1) for _ in range(2))
+        for store in (first, second):
+            self.addCleanup(store.close)
+            if pooled:
+                store.configure_slots(1, 1, invocation_keys=(("weight",),))
+        left, right = (store.publication_stage_bucket("weight", 1) for store in (first, second))
+        with self.assertRaisesRegex(RuntimeError, "owner"):
+            second.load_publication_bucket(left, self.ctx)
+        if pooled:
+            self.assertEqual(second.weights.device_pool.active_leases, 0)
+        packets = []
+        for store, staged, value in ((first, left, 2.), (second, right, 3.)):
+            if packets:
+                with self.assertRaisesRegex(ValueError, "payload"):
+                    store.copy_bucket_publication_to_cpu("weight", 1, packets[0].tensor, self.ctx)
+            payload = store.load_publication_bucket(staged, self.ctx)
+            staged.release()
+            payload.fill_(value)
+            if packets:
+                with self.assertRaisesRegex(ValueError, "payload"):
+                    store.copy_bucket_publication_to_cpu("weight", 1, packets[0].tensor, self.ctx)
+            packets.append(store.copy_bucket_publication_to_cpu("weight", 1, payload, self.ctx))
+        before = second.entries["weight"].backing.clone()
+        with self.assertRaisesRegex(RuntimeError, "owner"):
+            second.commit_bucket_publication(packets[0])
+        self.torch.testing.assert_close(second.entries["weight"].backing, before)
+        self.assertEqual(second.entries["weight"].version, 0)
+        for store, packet, value in zip((first, second), packets, (2., 3.)):
+            if pooled:
+                self.assertEqual(store.weights.device_pool.active_leases, 1)
+            self.assertFalse(packet.host.released)
+            store.commit_bucket_publication(packet)
+            self.assertEqual(store.entries["weight"].backing.sum().item(), value * 4)
+            store.weights.require_drained()
+
+    def test_resident_buckets_require_a_fresh_load_on_owner_and_replica(self):
+        owner, replica = (self.make_store(rank=rank, residency=self.Residency.RESIDENT) for rank in (0, 1))
+        for store in (owner, replica):
+            self.addCleanup(store.close)
+        for version in (1, 2):
+            owner.apply_update(self.tentative_update(owner))
+            source, target = (store.publication_stage_bucket("weight", version) for store in (owner, replica))
+            self.addCleanup(source.release)
+            self.addCleanup(target.release)
+            if version == 2:
+                with self.assertRaisesRegex(ValueError, "payload"):
+                    owner.commit_owner_bucket_publication("weight", version, payload)
+                with self.assertRaisesRegex(ValueError, "payload"):
+                    replica.copy_bucket_publication_to_cpu("weight", version, received, self.ctx)
+            payload = owner.load_publication_bucket(source, self.ctx)
+            received = replica.load_publication_bucket(target, self.ctx)
+            received.copy_(payload)
+            source.release()
+            target.release()
+            owner.commit_owner_bucket_publication("weight", version, payload)
+            replica.commit_bucket_publication(replica.copy_bucket_publication_to_cpu(
+                "weight", version, received, self.ctx))
+            for store in (owner, replica):
+                self.torch.testing.assert_close(store.entries["weight"].gpu_weight, owner.entries["weight"].backing)
+                store.weights.require_drained()
+
+    def test_cpu_publication_checks_staging_before_overwriting_resident_weights(self):
+        first, second = (self.make_store(residency=self.Residency.RESIDENT) for _ in range(2))
+        for store, value in ((first, 5.), (second, 6.)):
+            self.addCleanup(store.close)
+            entry = store.entries["weight"]
+            entry.master.fill_(value)
+            entry.master_version = 1
+            store.prepare_cpu_publication("weight", 1)
+        staged = first.stage_cpu_publication("weight", 1)
+        other = second.stage_cpu_publication("weight", 1)
+        original = second.entries["weight"].gpu_weight.clone()
+        with self.assertRaisesRegex(ValueError, "payload"):
+            second.commit_cpu_publication("weight", 1)
+        with self.assertRaisesRegex(RuntimeError, "owner"):
+            second.load_cpu_publication(staged, self.ctx)
+        self.torch.testing.assert_close(second.entries["weight"].gpu_weight, original)
+        first.load_cpu_publication(staged, self.ctx)
+        second.load_cpu_publication(other, self.ctx)
+        staged.release()
+        other.release()
+        with self.assertRaisesRegex(RuntimeError, "released"):
+            first.load_cpu_publication(staged, self.ctx)
+        first.commit_cpu_publication("weight", 1)
+        second.commit_cpu_publication("weight", 1)
+
+    def test_stale_cpu_staging_cannot_overwrite_a_newer_resident_reader(self):
+        store = self.make_store(residency=self.Residency.RESIDENT)
+        self.addCleanup(store.close)
+        entry = store.entries["weight"]
+        for version in (1, 2):
+            entry.master.fill_(version)
+            entry.master_version = version
+            store.prepare_cpu_publication("weight", version)
+            staged = store.stage_cpu_publication("weight", version)
+            self.addCleanup(staged.release)
+            store.load_cpu_publication(staged, self.ctx)
+            store.commit_cpu_publication("weight", version)
+            if version == 1:
+                stale = staged
+        reader = store.acquire_weights(("weight",), 2)
+        self.addCleanup(store.release_weights, reader)
+        with self.assertRaisesRegex(RuntimeError, "readers|version"):
+            store.load_cpu_publication(stale, self.ctx)
+        self.assertEqual(reader.tensors["weight"].sum().item(), 8.)
+        self.assertEqual((entry.version, entry.active_leases), (2, 1))
 
     def publish(self, store):
         staged = store.publication_stage("weight", 1)

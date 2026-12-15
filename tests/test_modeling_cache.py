@@ -164,6 +164,14 @@ class ModelingCacheTests(unittest.TestCase):
             model(self.torch.tensor([[1, 2]]), positions=next(iter(states.values())).positions, cache=states)
         self.assertGreater(len(calls), before)
 
+    def test_static_declarations_reject_methods_bound_to_another_instance(self):
+        model = build_gpt(self.config).eval()
+        block = model.blocks[0]
+        for owner, name in ((block, "cache_specs"), (block.attention, "cache_spec")):
+            with self.subTest(name=name), mock.patch.object(owner, name, getattr(deepcopy(owner), name)):
+                with self.assertRaisesRegex(RuntimeError, "Static block cache"):
+                    model.cache_specs()
+
     def test_deepcopy_preserves_static_guards_without_parameter_aliases(self):
         model = build_gpt(self.config).eval()
         copied = deepcopy(model)

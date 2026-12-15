@@ -50,7 +50,8 @@ assert not supports_auto(KVCacheSpec('kv', 4, 128), object(),
     def test_optional_capacity_arguments_reject_invalid_values(self):
         operations = SimpleNamespace(device=SimpleNamespace(type="cpu"))
         for invalid in (0, -1, True, 2.0, "2"):
-            for bounds in ({"num_pages": invalid}, {"page_size": invalid}):
+            for bounds in ({"num_pages": invalid}, {"page_size": invalid},
+                           {"max_batch_size": invalid}, {"max_seq_len": invalid}):
                 with self.subTest(bounds=bounds), self.assertRaises(ValueError):
                     supports_auto(KVCacheSpec("kv", 4, 128), object(), operations, **bounds)
 
@@ -99,9 +100,13 @@ class FlashInferAutoAdmissionTests(unittest.TestCase):
 
     def test_capacity_admission_preserves_the_int32_boundary(self):
         self.assertTrue(supports_auto(self.spec, self.torch.float16, self.operations,
-                                      num_pages=(1 << 31) - 1, page_size=1))
+                                      num_pages=(1 << 31) - 1, page_size=1, max_batch_size=1))
         self.assertFalse(supports_auto(self.spec, self.torch.float16, self.operations,
-                                       num_pages=1 << 31, page_size=1))
+                                       num_pages=1 << 31, page_size=1, max_batch_size=1))
+        self.assertTrue(supports_auto(self.spec, self.torch.float16, self.operations,
+                                      num_pages=100000, page_size=1, max_batch_size=50000, max_seq_len=4096))
+        self.assertFalse(supports_auto(self.spec, self.torch.float16, self.operations,
+                                       num_pages=100000, page_size=1, max_batch_size=50000, max_seq_len=50001))
 
     def test_unknown_geometry_and_non_native_execution_are_not_selected(self):
         cases = ((KVCacheSpec("kv", 4, 96), self.torch.float16, self.operations),

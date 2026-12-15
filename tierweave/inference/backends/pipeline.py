@@ -90,15 +90,15 @@ class PipelineTransport:
     def send(self, context: TaskContext, tensor: Any, destination: int) -> Any:
         self._context(context, tensor)
         transfer = P2PTransfer("send", tensor, self._peer(destination))
-        for work in self.communication.batch_p2p((transfer,)):
-            context.track_work(work)
+        context.track_works(self.communication.batch_p2p(
+            (transfer,), on_post_error=context.record_completion_failure))
         return tensor
 
     def receive(self, context: TaskContext, tensor: Any, source: int) -> Any:
         self._context(context, tensor)
         transfer = P2PTransfer("recv", tensor, self._peer(source))
-        for work in self.communication.batch_p2p((transfer,)):
-            context.track_work(work)
+        context.track_works(self.communication.batch_p2p(
+            (transfer,), on_post_error=context.record_completion_failure))
         return tensor
 
     def broadcast(self, context: TaskContext, tensor: Any, source: int) -> Any:

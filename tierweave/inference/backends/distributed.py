@@ -117,6 +117,33 @@ class DistributedInferenceBackend:
         """Whether a native control operation has unconfirmed completion."""
         return self._transport_error is not None
 
+    @property
+    def command_identity_budget(self) -> int:
+        """Additive byte budget for a nonempty list of sequence identities."""
+        if self._command_limits is None:
+            raise RuntimeError("Prepare serving command buffers first")
+        # The opening bracket is fixed. Each string includes its own
+        # delimiter, either a comma or the closing bracket.
+        return self._command_limits[2] - 1
+
+    def command_identity_cost(self, sequence_id: str) -> int:
+        """Check a single identity at admission and return its batch cost."""
+        return len(self._encode_command_ids((sequence_id,))) - 1
+
+    def _encode_command_ids(self, ids: tuple[str, ...]) -> bytes:
+        if self._command_limits is None:
+            raise RuntimeError("Prepare serving command buffers first")
+        maximum_bytes = self._command_limits[2]
+        if sum(map(len, ids)) > maximum_bytes:
+            raise ValueError("Command identity metadata exceeds its byte capacity")
+        try:
+            encoded = json.dumps(ids, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        except UnicodeEncodeError as error:
+            raise ValueError("Command identities must be valid UTF-8 text") from error
+        if len(encoded) > maximum_bytes:
+            raise ValueError("Command identity metadata exceeds its byte capacity")
+        return encoded
+
     def check(self) -> None:
         """Native group membership is immutable; only its registration is live."""
         if self._closed:
@@ -299,8 +326,7 @@ class DistributedInferenceBackend:
                 if (len(ids) > maximum_batch or any(type(value) is not str or not value
                         or value.strip() != value for value in ids)):
                     raise ValueError("Command identities exceed their declared bounds")
-                if sum(map(len, ids)) > maximum_bytes:
-                    raise ValueError("Command identity metadata exceeds its byte capacity")
+                encoded = self._encode_command_ids(ids)
                 if type(close_engine) is not bool or close_engine and operation != "stop":
                     raise ValueError("Only stop commands may close the engine")
                 if operation in ("create", "release") and len(ids) != 1:
@@ -320,9 +346,6 @@ class DistributedInferenceBackend:
                     rows, columns = source.shape
                 elif tokens is not None or output_rows is not None:
                     raise ValueError("Only prefill/decode commands carry tokens or output rows")
-                encoded = json.dumps(ids, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-                if len(encoded) > maximum_bytes:
-                    raise ValueError("Command identity metadata exceeds its byte capacity")
                 identity_bytes = len(encoded)
                 if rows:
                     if not isinstance(output_rows, GenerationRows):

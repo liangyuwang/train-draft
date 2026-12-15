@@ -7,10 +7,10 @@ and waits for transfer completion before CPU reads, releases and commits.
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from threading import RLock
-from weakref import ref
+from weakref import WeakMethod, ref
 from typing import Any, Iterable, Mapping
 
 from ..core import TaskContext
@@ -18,7 +18,7 @@ from ..core.precision import DEFAULT_WEIGHT_DTYPE
 from ..core.weights import WEIGHT_STORAGE_DTYPES
 from ..core.cache import VersionedDict
 from ..core.parameter_layout import ParameterLayoutIndex
-from .memory import HostBatch, PinnedPool
+from .memory import HostBatch, PinnedPool, _IssuedHandle
 from .backends.device import prepare_device_operations
 from .parameter_layout import (
     allocate_layout_batch, complete_layouts, copy_layout_tensors, packed_view, split_packed,
@@ -87,20 +87,43 @@ class WeightEntry:
     gpu_weight: Any = None
     active_leases: int = 0
     pending_version: int | None = None
+    # The weight and its training bucket share one reservation. A prepared
+    # owner can have a pending version before choosing a transfer path.
+    _publication: _PublicationTransfer | None = field(default=None, init=False, repr=False, compare=False)
+
+    def _require_publication(self, path: str) -> _PublicationTransfer:
+        if self._publication is None or self._publication.path != path:
+            raise RuntimeError("Publication must use its original transfer path")
+        return self._publication
+
+    def bind_storage_guard(self, notify: Any) -> None:
+        """Invalidate an owner's views on replacement through either entry."""
+        self._storage_changed = WeakMethod(notify)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        changed = (name in {"backing", "gpu_weight"} and name in self.__dict__
+                   and self.__dict__[name] is not value)
+        object.__setattr__(self, name, value)
+        if changed:
+            reference = getattr(self, "_storage_changed", None)
+            notify = None if reference is None else reference()
+            if notify is not None:
+                notify()
 
 
 @dataclass
-class WeightStaging:
+class WeightStaging(_IssuedHandle):
     keys: tuple[str, ...]
     version: int
     host: HostBatch
 
     def release(self) -> None:
+        self._require_owner()
         self.host.release()
 
 
 @dataclass
-class _WeightStagingRead:
+class _WeightStagingRead(_IssuedHandle):
     """Short source lease, acquired before releasing the store's metadata lock.
 
     Consume exactly once with ``copy``. Readers protect backing/version changes
@@ -115,6 +138,7 @@ class _WeightStagingRead:
     started: bool = False
 
     def copy(self) -> WeightStaging:
+        self._require_owner(self.store)
         with profile_lock(self.store.lock, "weights.store"):
             if self.started:
                 raise RuntimeError("A staging read may only be consumed once")
@@ -122,7 +146,7 @@ class _WeightStagingRead:
         try:
             host = allocate_layout_batch(self.store.pool, self.templates, self.store.parameter_layout_index,
                                          copy=True, group=self.group)
-            return WeightStaging(self.keys, self.version, host)
+            return WeightStaging(self.keys, self.version, host)._issued_by(self.store)
         finally:
             with profile_lock(self.store.lock, "weights.store"):
                 for key in self.templates:
@@ -131,7 +155,7 @@ class _WeightStagingRead:
 
 
 @dataclass
-class WeightLease:
+class WeightLease(_IssuedHandle):
     tensors: dict[str, Any]
     keys: tuple[str, ...]
     version: int
@@ -191,22 +215,44 @@ def lease_owns_storage(lease: Any, value: Any) -> bool:
 
 
 @dataclass
-class PublicationStaging:
+class PublicationStaging(_IssuedHandle):
     key: str
     version: int
     host: HostBatch
 
     def release(self) -> None:
+        self._require_owner()
         self.host.release()
 
 
 @dataclass
-class HostPublication:
+class HostPublication(_IssuedHandle):
     key: str
     version: int
     tensor: Any
     host: HostBatch
     consumed: bool = False
+
+
+class _PublicationTransfer:
+    """Reserve a publication path without extending the device allocation."""
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self._payload: ref | None = None
+
+    def load(self, tensor: Any, staging: PublicationStaging, source_key: str | None) -> None:
+        """Record a submitted copy or receive target. The caller still waits for completion."""
+        if self._payload is not None:
+            raise RuntimeError("A publication payload is already loaded")
+        if source_key is not None:
+            tensor.copy_(staging.host.tensors[source_key], non_blocking=True)
+        # Fixed resident storage alone cannot identify which version was loaded.
+        self._payload = ref(tensor)
+
+    def validate(self, tensor: Any) -> None:
+        if self._payload is None or tensor is None or self._payload() is not tensor:
+            raise ValueError("Publication must use its own loaded payload")
 
 
 class WeightStore:
@@ -229,7 +275,7 @@ class WeightStore:
         self.device_operations = prepare_device_operations(device, torch_module=torch)
         self.device = self.device_operations.device
         self.rank = rank
-        self.entries: dict[str, WeightEntry] = {}
+        self.entries: VersionedDict[str, WeightEntry] = VersionedDict()
         self._receiving: dict[str, WeightEntry] = {}
         self.pool = PinnedPool(max_pinned_bytes, pin=self.device_operations.pin_host_memory)
         self.device_pool: PinnedPool | None = None
@@ -447,8 +493,8 @@ class WeightStore:
                 key: self.entries[key].backing for key in keys
                 if self.entries[key].spec.residency == Residency.STREAMED and key not in self._retained_key_set
             }
-            read = _WeightStagingRead(self, keys, version, templates,
-                                      "weights" if self.slots_configured and templates else None)
+            group = "weights" if self.slots_configured and templates else None
+            read = _WeightStagingRead(self, keys, version, templates, group)._issued_by(self)
             # Resident/cached keys have no CPU source copy here. Reserving
             # them would falsely block the independent retained-cache load.
             for key in templates:
@@ -483,10 +529,11 @@ class WeightStore:
             for key in keys:
                 self.entries[key].active_leases += 1
         return WeightLease(tensors, keys, version, parameter_layouts=self.layouts_for(keys),
-                           device_operations=self.device_operations)
+                           device_operations=self.device_operations)._issued_by(self)
 
     def load_weights(self, staging: WeightStaging, ctx: TaskContext) -> WeightLease:
         """H2D task: create a lease usable after this task's completion event."""
+        staging._require_owner(self)
         if staging.host.released:
             raise RuntimeError("Weight staging has already been released")
         tensors: dict[str, Any] = {}
@@ -538,7 +585,7 @@ class WeightStore:
                 self.entries[key].active_leases += 1
         lease = WeightLease(tensors, staging.keys, staging.version, buffers=buffers,
                             parameter_layouts=self.layouts_for(staging.keys),
-                            device_operations=self.device_operations)
+                            device_operations=self.device_operations)._issued_by(self)
         ctx.retain(staging, lease)
         return lease
 
@@ -580,15 +627,17 @@ class WeightStore:
                     raise RuntimeError("Retained weight staging conflicts with readers or versions")
             read = _WeightStagingRead(self, self.retained_keys, version,
                                       {key: self.entries[key].backing for key in self.retained_keys},
-                                      "retained_weights")
+                                      "retained_weights")._issued_by(self)
             for key in self.retained_keys:
                 self.entries[key].active_leases += 1
             return read
 
     def load_retained_weights(self, staging: WeightStaging, ctx: TaskContext) -> None:
         """H2D once; every cache consumer must depend on this task's completion."""
+        staging._require_owner(self)
         with self.lock:
-            if staging.host.released or staging.keys != self.retained_keys:
+            if (staging.host.released or staging.keys != self.retained_keys
+                    or staging.host.slot_group != "retained_weights"):
                 raise RuntimeError("Retained staging is released or belongs to a different cache")
             if self._retained_buffers is not None or self.device_pool is None:
                 raise RuntimeError("Retained cache is unavailable or still in use")
@@ -616,6 +665,7 @@ class WeightStore:
 
     def release_weights(self, lease: WeightLease) -> None:
         """CPU task after all consumers complete, including saved-tensor users."""
+        lease._require_owner(self)
         with self.lock:
             if lease.released:
                 return
@@ -664,6 +714,8 @@ class WeightStore:
             if value is not None:
                 ctx.retain(value)
                 tensor.copy_(value, non_blocking=True)
+            # Failed submission keeps readers blocked without authorizing commit.
+            entry._publication = _PublicationTransfer("device")
             return tensor
 
     def commit_resident_publication(self, key: str, version: int, tensor: Any) -> int:
@@ -679,8 +731,10 @@ class WeightStore:
                     or entry.pending_version != version or entry.gpu_version != entry.version
                     or not 0 <= entry.backing_version <= entry.version):
                 raise RuntimeError("Resident commit conflicts with readers or version ordering")
+            entry._require_publication("device")
             entry.version = entry.gpu_version = version
             entry.pending_version = None
+            entry._publication = None
             return version
 
     def prepare_publication(self, key: str, value: Any, version: int) -> None:
@@ -712,6 +766,8 @@ class WeightStore:
             entry = self.entries[key]
             if version != entry.version + 1 or entry.pending_version not in (None, version):
                 raise RuntimeError("Publication must advance exactly one weight version")
+            if entry._publication is not None:
+                raise RuntimeError("Weight publication is already in progress")
             if self.rank == entry.spec.owner_rank:
                 if entry.backing_version != version or entry.pending_version != version:
                     raise RuntimeError("Prepare source backing before publication")
@@ -720,12 +776,14 @@ class WeightStore:
                 templates = {}
             host = self.pool.allocate(templates, copy=True)
             entry.pending_version = version
-            return PublicationStaging(key, version, host)
+            entry._publication = _PublicationTransfer("weight")
+            return PublicationStaging(key, version, host)._issued_by(self)
 
     def load_publication(self, staging: PublicationStaging, ctx: TaskContext) -> Any:
         """H2D task: return a source payload or matching replica receive buffer."""
         import torch
 
+        staging._require_owner(self)
         with self.lock:
             if staging.host.released:
                 raise RuntimeError("Publication staging has already been released")
@@ -734,12 +792,12 @@ class WeightStore:
                 raise RuntimeError("Publication staging has a stale version")
             if entry.active_leases:
                 raise RuntimeError("Publication must wait for old readers to retire")
+            transfer = entry._require_publication("weight")
             if entry.spec.residency is Residency.RESIDENT:
                 tensor = entry.gpu_weight
             else:
                 tensor = torch.empty(entry.backing.shape, dtype=entry.backing.dtype, device=self.device)
-            if self.rank == entry.spec.owner_rank:
-                tensor.copy_(staging.host.tensors[staging.key], non_blocking=True)
+            transfer.load(tensor, staging, staging.key if self.rank == entry.spec.owner_rank else None)
         ctx.retain(staging, tensor)
         return tensor
 
@@ -759,10 +817,16 @@ class WeightStore:
                 raise ValueError("Published tensor shape, dtype, layout or device differs from the registered weight")
             if entry.spec.residency is Residency.RESIDENT and tensor is not entry.gpu_weight:
                 raise ValueError("Resident publication must use the registered device storage")
+            # A streamed replica can supply an external receive buffer directly.
+            # Once staging starts, only its locally allocated transfer is valid.
+            if entry._publication is not None or entry.spec.residency is Residency.RESIDENT:
+                entry._require_publication("weight").validate(tensor)
             host = self.pool.allocate({key: tensor})
             host.tensors[key].copy_(tensor, non_blocking=True)
             entry.pending_version = version
-        result = HostPublication(key, version, tensor, host)
+            if entry._publication is None:
+                entry._publication = _PublicationTransfer("weight")
+        result = HostPublication(key, version, tensor, host)._issued_by(self)
         ctx.retain(result)
         return result
 
@@ -770,6 +834,7 @@ class WeightStore:
         """CPU task after copy completion; permit the next version's readers."""
         import torch
 
+        publication._require_owner(self)
         with self.lock, torch.no_grad():
             entry = self.entries[publication.key]
             if publication.consumed or publication.host.released:
@@ -779,12 +844,14 @@ class WeightStore:
                 raise RuntimeError("Publication conflicts with active readers or version ordering")
             if self.rank == entry.spec.owner_rank and entry.backing_version != publication.version:
                 raise RuntimeError("Source backing and publication versions disagree")
+            entry._require_publication("weight")
             entry.backing.copy_(publication.host.tensors[publication.key])
             if entry.spec.residency == Residency.RESIDENT:
                 entry.gpu_version = publication.version
             entry.version = publication.version
             entry.backing_version = publication.version
             entry.pending_version = None
+            entry._publication = None
             publication.tensor = None
             publication.host.release()
             publication.consumed = True
@@ -812,11 +879,15 @@ class WeightStore:
                         or tensor.shape != entry.backing.shape or tensor.dtype != entry.backing.dtype
                         or tensor is not entry.gpu_weight):
                     raise ValueError("Resident publication requires its matching completed device tensor")
+                entry._require_publication("weight").validate(tensor)
                 entry.gpu_version = version
             elif tensor is not None:
                 raise ValueError("Streamed local publication does not require a device tensor")
+            elif entry._publication is not None:
+                entry._require_publication("weight")
             entry.version = version
             entry.pending_version = None
+            entry._publication = None
             return entry.version
 
     def restore(self, key: str, backing: Any, version: int) -> None:
@@ -846,6 +917,7 @@ class WeightStore:
                 entry.version = version
                 entry.backing_version = version
                 entry.pending_version = None
+                entry._publication = None
                 if entry.spec.residency == Residency.RESIDENT:
                     entry.gpu_weight.copy_(entry.backing)
                     entry.gpu_version = version

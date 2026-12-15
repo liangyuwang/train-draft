@@ -56,12 +56,30 @@ and manages bounded metadata/workspace. Its model-facing component still owns
 QKV/output projections and consumes explicit computation state.
 
 `decode_graph_batch_sizes` configures fixed decode wrappers for the model graph
-shapes selected by the adapter. `prepare_cache(num_pages, page_size, tensors)`
-binds stable physical KV pairs keyed by cache identity. Each reservation calls
-`plan_metadata(batch)` before forward. It fills bounded staging, uploads the
-current page layout and append positions, and prepares the native wrapper once
-per compatible geometry. Exact plan reuse requires the same wrapper, phase,
-query length, sequence lengths and ordered pages. The host staging buffer is
+shapes selected by the adapter. `prepare_cache` binds stable physical KV pairs
+keyed by cache identity. FlashInfer uses the same optional positive integer
+`max_batch_size` and `max_seq_len` limits in preparation and `describe_memory`.
+The engine and model supply these bounds. Direct callers omitting a bound
+reserve for every append allowed by the remaining limits and physical pages.
+
+For a pool of `P` pages, each appending row needs at least one private writable
+page after copy-on-write. In a batch of `r` rows, a row can reference at most
+`P - r + 1` pages. Let `L` be the sequence limit in pages, rounded up.
+The index buffer covers the maximum of `r * min(L, P - r + 1)` over every
+admitted batch size. The largest batch need not require the most references.
+Only appended tokens count against the input token budget. The backend checks
+physical addresses and logical reference offsets against int32 at setup.
+Automatic selection declines an unsupported capacity. Explicit selection
+rejects it before engine allocation.
+
+Host and device metadata each include one index per logical reference.
+All eager and fixed decode wrappers for the same geometry borrow the same
+device storage, so enabling more graph shapes does not multiply this cost.
+Each reservation calls `plan_metadata(batch)` before forward. It fills
+bounded staging, uploads the current page layout and append positions, and
+prepares the native wrapper once per compatible geometry. Exact plan reuse
+requires the same wrapper, phase, query length, sequence lengths and
+ordered pages. The host staging buffer is
 reusable after its previous upload completes. Ordinary and mixed-backend calls prepare Torch gather/scatter indices before
 the engine's distributed preparation vote. A cache whose every backend declares
 `requires_torch_indices = False` can skip those tensors.
@@ -164,6 +182,14 @@ Connection loss fails outstanding work without replay or a claim that remote
 resources were reclaimed. RPC timeouts stop waiting without cancelling the
 remote operation; callers retain its ownership until completion or endpoint
 shutdown.
+
+Both endpoints must use serving protocol version 2. The handshake, session
+replies and generation completions carry a boolean `available`. The client
+records it before waking waiters. Once unavailable, the endpoint stays out
+of rotation even if a delayed reply reports success. A release reply can
+explicitly confirm that the named session is missing. Other errors propagate
+without confirming retirement. See the
+[routing contract](../../../docs/inference_design.md#distributed-serving-and-dp-replica-routing).
 
 Prepare metadata once per invocation on its execution lane. Persistent backend
 resources have explicit ownership and byte accounting; retired views do not

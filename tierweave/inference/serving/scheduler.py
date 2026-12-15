@@ -9,13 +9,15 @@ from __future__ import annotations
 from collections import deque
 from concurrent.futures import Future
 from dataclasses import dataclass, field
+import math
 from queue import Full
 from threading import Condition, Event, Thread, current_thread
 from typing import Any, Sequence
 from uuid import uuid4
 
-from ..contracts import GenerationRows
-from .generation import GenerationHandle, GenerationResult, SamplingParams, TokenEvent, _END
+from ..backends.distributed import CommandRejected
+from ..contracts import FP32_MAX, GenerationRows
+from .generation import GenerationHandle, GenerationResult, SamplingParams, SessionNotFoundError, TokenEvent, _END
 
 
 @dataclass
@@ -23,6 +25,7 @@ class _Session:
     id: str | None
     sequence_id: str
     model_version: Any
+    identity_cost: int
     created: bool = False
     length: int = 0
     pending_token: int | None = None
@@ -114,10 +117,12 @@ class InferenceServing:
         self._failure: BaseException | None = None
         self._close_error: BaseException | None = None
         self._commands = None if engine.parallel is None else engine._distributed
+        self._identity_budget = 0
         if self._commands is not None:
             self._commands.prepare_commands(engine.max_batch_size, engine.limits.max_seq_len,
                                             control_store=control_store, max_tokens=token_budget,
                                             admission_error=configuration_error)
+            self._identity_budget = self._commands.command_identity_budget
         self._worker = Thread(target=self._run, name="tierweave-inference", daemon=True)
         try:
             self._worker.start()
@@ -143,16 +148,19 @@ class InferenceServing:
         with self._condition:
             return not self._closing and self._failure is None
 
-    def _engine_call(self, operation: str, sequence_ids: Sequence[str], tokens: Any = None,
-                     rows: GenerationRows | None = None) -> Any:
+    def _exchange(self, operation: str, sequence_ids: Sequence[str], tokens: Any = None,
+                  rows: GenerationRows | None = None) -> tuple[Sequence[str], Any, GenerationRows | None]:
+        """Finish the command vote before entering the engine on any rank."""
         if self._commands is not None:
             if self.engine._drain_error is not None:
                 raise RuntimeError("Unconfirmed engine completion; serving resources remain retained") from self.engine._drain_error
-            operation, sequence_ids, tokens, rows, _ = self._commands.exchange_command(
+            _, sequence_ids, tokens, rows, _ = self._commands.exchange_command(
                 operation, sequence_ids, tokens, output_rows=rows)
-        if operation in ("create", "release"):
-            return getattr(self.engine, operation)(sequence_ids[0])
-        return self.engine.generation_step(sequence_ids, tokens, phase=operation, rows=rows)
+        return sequence_ids, tokens, rows
+
+    def _new_session(self, identifier: str | None, sequence_id: str) -> _Session:
+        cost = 0 if self._commands is None else self._commands.command_identity_cost(sequence_id)
+        return _Session(identifier, sequence_id, self.engine.model_version, cost)
 
     def create_session(self, session_id: str | None = None) -> str:
         """Create an empty retained sequence; KV pages are allocated on execution."""
@@ -171,24 +179,30 @@ class InferenceServing:
             while sequence_id in self._live or any(
                     session.sequence_id == sequence_id for session in self._sessions.values()):
                 sequence_id = "session:" + uuid4().hex
-            self._sessions[identifier] = _Session(identifier, sequence_id, self.engine.model_version)
+            self._sessions[identifier] = self._new_session(identifier, sequence_id)
             return identifier
 
     def release_session(self, session_id: str, *, timeout: float | None = None) -> None:
         """Cancel any job and wait for the worker to safely release its cache.
 
         A timeout only stops waiting; release remains requested. Unknown or
-        already released sessions raise KeyError.
+        already released sessions raise SessionNotFoundError, a KeyError.
         """
         if current_thread() is self._worker:
             raise RuntimeError("release_session must be called outside the serving worker")
         with self._condition:
-            session = self._sessions[session_id]
+            session = self._sessions.get(session_id)
+            if session is None:
+                raise SessionNotFoundError(session_id)
             session.closing = True
             if session.busy is not None:
                 self._live[session.busy].cancelled.set()
             self._condition.notify()
-        session.released.result(timeout)
+        try:
+            session.released.result(timeout)
+        except SessionNotFoundError as error:
+            # A lower layer cannot acknowledge retirement of a serving session.
+            raise RuntimeError("Failed to release session storage") from error
 
     def submit(self, prompt_tokens: Sequence[int], sampling_params: SamplingParams | None = None,
                *, request_id: str | None = None, session_id: str | None = None) -> GenerationHandle:
@@ -212,7 +226,7 @@ class InferenceServing:
             if session_id is None:
                 if any(session.sequence_id == identifier for session in self._sessions.values()):
                     raise ValueError("request_id conflicts with a retained cache sequence")
-                session = _Session(None, identifier, self.engine.model_version)
+                session = self._new_session(None, identifier)
             else:
                 session = self._sessions[session_id]
                 if session.closing or session.busy is not None:
@@ -300,10 +314,10 @@ class InferenceServing:
                 self._release_session(session)
         except BaseException as failure:
             cleanup_error = error = failure
+            # If retaining history failed before release, abort still owns
+            # the first release attempt for this session.
             with self._condition:
                 self._failure = self._close_error = failure
-            if not session.released.done():
-                session.released.set_exception(failure)
         self._prefill_ready = deque(identifier for identifier in self._prefill_ready if identifier != request.id)
         self._decode_ready = deque(identifier for identifier in self._decode_ready if identifier != request.id)
         with self._condition:
@@ -327,7 +341,16 @@ class InferenceServing:
 
     def _release_session(self, session: _Session) -> None:
         if session.created:
-            self._engine_call("release", (session.sequence_id,))
+            try:
+                ids, _, _ = self._exchange("release", (session.sequence_id,))
+                self.engine.release(ids[0])
+            except BaseException as failure:
+                # Stop admission before notifying either an idle session's
+                # release caller or the active request's retirement waiter.
+                with self._condition:
+                    self._failure = self._close_error = failure
+                session.released.set_exception(failure)
+                raise
             session.created = False
         self._reserved -= session.pages
         session.pages = 0
@@ -376,7 +399,16 @@ class InferenceServing:
             self._reserved += request.pages - session.pages
             session.pages = request.pages
             if not session.created:
-                self._engine_call("create", (session.sequence_id,))
+                try:
+                    ids, _, _ = self._exchange("create", (session.sequence_id,))
+                except CommandRejected as error:
+                    # The caller's Store can raise the same exception before
+                    # a vote. Native failure always takes precedence.
+                    if self._commands.failed:
+                        raise
+                    self._finish(request, error=error)
+                    continue
+                self.engine.create(ids[0])
                 session.created = True
             if request.sampling.temperature > 0:
                 request.generator = torch.Generator(device="cpu")
@@ -389,10 +421,18 @@ class InferenceServing:
     @staticmethod
     def _sample(torch: Any, request: _Request, logits: Any) -> int:
         scores = logits.detach().to(device="cpu", dtype=torch.float32)
-        if not bool(torch.isfinite(scores).all()):
-            raise ValueError("Sampling requires finite model logits")
+        low, high = torch.aminmax(scores)
+        # Host precision can represent the span of any two finite FP32 scores.
+        span = float(high) - float(low)
+        if not math.isfinite(span):
+            return -1  # Same nonfinite-row marker as greedy selection.
         params = request.sampling
-        scores = (scores - scores.max()) / params.temperature
+        # Preserve normal rounding and seeded draws. If centering would
+        # overflow, a softening temperature can safely scale the logits first.
+        if span > FP32_MAX and params.temperature > 1:
+            scores = scores / float(params.temperature)
+        else:
+            scores = (scores - high) / float(params.temperature)
         if params.top_k:
             values, indices = scores.topk(min(params.top_k, scores.numel()))
             scores = torch.full_like(scores, -float("inf")).scatter_(0, indices, values)
@@ -416,8 +456,19 @@ class InferenceServing:
             if not prefill or request.prefilled + length == len(request.inputs):
                 (greedy if request.sampling.temperature == 0 else sample).append(index)
         rows = GenerationRows(tuple(greedy), tuple(sample))
-        ids, logits = self._engine_call("prefill" if prefill else "decode",
-                                       [request.session.sequence_id for request in batch], inputs, rows)
+        phase = "prefill" if prefill else "decode"
+        try:
+            sequence_ids, inputs, rows = self._exchange(
+                phase, [request.session.sequence_id for request in batch], inputs, rows)
+        except CommandRejected as error:
+            if self._commands.failed:
+                raise
+            # All ranks rejected the batch before execution. Retire only
+            # these requests, without replaying already committed appends.
+            for request in batch:
+                self._finish(request, error=error)
+            return
+        ids, logits = self.engine.generation_step(sequence_ids, inputs, phase=phase, rows=rows)
         if greedy and (not isinstance(ids, torch.Tensor) or ids.device.type != "cpu"
                        or ids.dtype != torch.int64 or ids.shape != (len(greedy),)):
             raise ValueError("Engine must return one CPU int64 token per greedy row")
@@ -437,10 +488,11 @@ class InferenceServing:
                     continue
             if index in greedy_tokens:
                 token = greedy_tokens[index]
-                if token == -1:
-                    raise ValueError("Sampling requires finite model logits")
             else:
                 token = self._sample(torch, request, sample_scores[index])
+            if token == -1:
+                self._finish(request, error=ValueError("Sampling requires finite model logits"))
+                continue
             request.generated.append(token)
             request.handle._events.put_nowait(TokenEvent(request.id, token, len(request.generated) - 1))
             if token in request.sampling.stop_token_ids:
@@ -452,17 +504,23 @@ class InferenceServing:
 
     def _decode(self, torch: Any) -> None:
         batch = []
+        remaining = self._identity_budget
         while self._decode_ready and len(batch) < min(self.max_batch_size, self.token_budget):
             request = self._active.get(self._decode_ready.popleft())
             if request is not None and request.cancelled.is_set():
                 self._finish(request)
             elif request is not None:
+                if request.session.identity_cost > remaining:
+                    self._decode_ready.appendleft(request.id)
+                    break
+                remaining -= request.session.identity_cost
                 batch.append(request)
         if batch:
             self._execute(torch, batch, 1, False)
 
     def _prefill(self, torch: Any) -> None:
         batch, length = [], 0
+        remaining = self._identity_budget
         for _ in range(len(self._prefill_ready)):
             request = self._active.get(self._prefill_ready.popleft())
             if request is None:
@@ -473,7 +531,9 @@ class InferenceServing:
             chunk = min(self.prefill_chunk_size, self.token_budget, len(request.inputs) - request.prefilled)
             if not batch:
                 length = chunk
-            if chunk == length and len(batch) < min(self.max_batch_size, self.token_budget // length):
+            if (chunk == length and len(batch) < min(self.max_batch_size, self.token_budget // length)
+                    and request.session.identity_cost <= remaining):
+                remaining -= request.session.identity_cost
                 batch.append(request)
             else:
                 self._prefill_ready.append(request.id)
@@ -497,6 +557,10 @@ class InferenceServing:
             self._live.clear()
             sessions = tuple(self._sessions.values())
         for session in sessions:
+            # A failed retirement may already have reached the engine.
+            # Replaying its release could hide the failure or release twice.
+            if session.released.done():
+                continue
             try:
                 self._release_session(session)
             except BaseException as failure:

@@ -12,7 +12,7 @@ from .engine.execution import InferenceEngine
 from .engine.resources import InferencePlan, plan_inference
 from .weights import load_weights, weight_target
 from .weight_source import WeightReader, WeightSource
-from .serving.generation import GenerationHandle, GenerationResult, SamplingParams, TokenEvent
+from .serving.generation import GenerationHandle, GenerationResult, SamplingParams, SessionNotFoundError, TokenEvent
 from .serving.scheduler import InferenceServing
 from .serving.worker import run_serving_worker
 from .serving.routing import InferenceRouter
@@ -22,5 +22,5 @@ __all__ = ("InferenceAdapter", "WeightAdapter", "ModelLimits", "DistributedExecu
            "gpt_adapter", "gpt_pipeline_adapter",
            "PagedKVCache", "InferenceEngine", "InferencePlan", "plan_inference", "load_weights", "weight_target", "WeightReader", "WeightSource", "InferenceServing", "SamplingParams",
            "GenerationHandle", "GenerationResult", "GenerationRows", "ScoreSelection", "TokenScores",
-           "TokenEvent", "run_serving_worker", "InferenceRouter",
+           "SessionNotFoundError", "TokenEvent", "run_serving_worker", "InferenceRouter",
            "ServingClient", "serve_connection")

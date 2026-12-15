@@ -7,7 +7,7 @@ import math
 import threading
 import time
 from collections import deque
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
@@ -66,6 +66,134 @@ def _poll_interval(seconds: float) -> float:
             or not math.isfinite(seconds) or seconds < 0):
         raise ValueError("Completion polling requires a finite nonnegative interval")
     return seconds
+
+
+_ReadyEntry = tuple[int, float, str]
+_Request = tuple[bool, tuple[tuple[str, int], ...]]
+_Blocker = tuple[bool, str, int]
+
+
+def _blocking_resource(resources: Mapping[str, int], available: Mapping[str, int]) -> str | None:
+    for name, amount in resources.items():
+        if amount > available[name]:
+            return name
+    return None
+
+
+class _ResourceWaiters:
+    """Merge eligible resource queues into the two ready heaps one head at a time."""
+
+    def __init__(
+        self, ready: dict[bool, list[_ReadyEntry]], available: Mapping[str, int],
+        plan: GraphExecutionPlan, *, profile: bool,
+    ) -> None:
+        self.ready = ready
+        self.available = available
+        self.shared = plan.shared_resource_requests
+        self.profile = profile
+        self.individual: dict[str, list[tuple[bool, _ReadyEntry]]] = {}
+        self.groups: dict[_Request, list[_ReadyEntry]] = {}
+        self.queues: dict[_Blocker, list[_ReadyEntry]] = {}
+        self.thresholds: dict[str, list[tuple[int, bool]]] = {}
+        # Each nonempty queue either waits for a capacity threshold or has
+        # one representative in ready. A representative owns no capacity.
+        self.heads: dict[_Blocker, str] = {}
+        self.sources: dict[str, _Blocker] = {}
+
+    def block(self, name: str, resources: Mapping[str, int], domain: bool, entry: _ReadyEntry) -> None:
+        # Moving to a different blocker may leave eligible tasks behind.
+        key = entry[2]
+        if self.sources:
+            self._advance_queue(key)
+        # Even a partial release can change a profiled task's first observed
+        # blocker. Integer subclasses need not be hashable.
+        amount = resources[name]
+        if (self.profile and len(resources) > 1) or type(amount) is not int:
+            self.individual.setdefault(name, []).append((domain, entry))
+            return
+        claims = self.shared.get(key)
+        if claims:
+            # Only the minimum also waits for capacity or competes in ready.
+            request = (domain, claims)
+            group = self.groups.get(request)
+            if group is None:
+                self.groups[request] = [entry]
+            elif entry < group[0]:
+                # Use the same less-than comparison as heapq. A smaller root
+                # preserves heap order. The displaced task stays in its queue.
+                group[0] = entry
+            elif entry[2] != group[0][2]:
+                heapq.heappush(group, entry)
+                return
+        self._park(domain, name, amount, entry)
+
+    def _park(self, domain: bool, name: str, amount: int, entry: _ReadyEntry) -> None:
+        # A single candidate needs no threshold heap.
+        if not self.queues and name not in self.individual:
+            self.individual[name] = [(domain, entry)]
+            return
+        blocker = (domain, name, amount)
+        queue = self.queues.setdefault(blocker, [])
+        head = self.heads.pop(blocker, None)
+        if head is not None:
+            # A competing submission consumed capacity. A head still in
+            # ready now competes independently of the queue.
+            del self.sources[head]
+        if not queue or head is not None:
+            heapq.heappush(self.thresholds.setdefault(name, []), (amount, domain))
+        heapq.heappush(queue, entry)
+
+    def release(self, name: str) -> None:
+        thresholds = self.thresholds.get(name)
+        while thresholds and thresholds[0][0] <= self.available[name]:
+            amount, domain = heapq.heappop(thresholds)
+            self._promote((domain, name, amount))
+        for domain, entry in self.individual.pop(name, ()):
+            heapq.heappush(self.ready[domain], entry)
+
+    def advance(self, key: str, domain: bool) -> None:
+        """After submission or refusal, advance the blocker queue and any identical claims."""
+        if self.sources:
+            self._advance_queue(key)
+        if not self.groups:
+            return
+        claims = self.shared.get(key)
+        if not claims:
+            return
+        request = (domain, claims)
+        group = self.groups.get(request)
+        if not group or group[0][2] != key:
+            return
+        heapq.heappop(group)
+        if not group:
+            del self.groups[request]
+            return
+        for name, amount in claims:
+            if amount > self.available[name]:
+                self._park(domain, name, amount, group[0])
+                return
+        heapq.heappush(self.ready[domain], group[0])
+
+    def _advance_queue(self, key: str) -> None:
+        blocker = self.sources.pop(key, None)
+        if blocker is None:
+            return
+        del self.heads[blocker]
+        domain, name, amount = blocker
+        if amount > self.available[name]:
+            heapq.heappush(self.thresholds.setdefault(name, []), (amount, domain))
+        else:
+            self._promote(blocker)
+
+    def _promote(self, blocker: _Blocker) -> None:
+        queue = self.queues[blocker]
+        entry = heapq.heappop(queue)
+        heapq.heappush(self.ready[blocker[0]], entry)
+        if queue:
+            self.heads[blocker] = entry[2]
+            self.sources[entry[2]] = blocker
+        else:
+            del self.queues[blocker]
 
 
 class Executor:
@@ -195,8 +323,8 @@ class Executor:
         remaining = len(graph.tasks)
         # Separate admission queues let CPU communication make progress even
         # while all ordinary slots are occupied, without rescanning that heap.
-        ready: dict[bool, list[tuple[int, float, str]]] = {False: [], True: []}
-        resource_waiters: dict[str, set[str]] = {}
+        ready: dict[bool, list[_ReadyEntry]] = {False: [], True: []}
+        resource_waiters: _ResourceWaiters | None = None
         completion_waiters: dict[str, set[str]] = {}
         waiting_dependencies: dict[str, set[str]] = {}
         backend_waiters: set[str] = set()
@@ -216,7 +344,7 @@ class Executor:
                     yield value_completed.popleft()
         ordinary_active = 0
         cpu_communication_active = False
-        used = {name: 0 for name in self.capacities}
+        available = dict(self.capacities)
         start_times: dict[str, float] = {}
         spans: list[TraceSpan] = []
         started = time.monotonic()
@@ -279,9 +407,9 @@ class Executor:
                     else:
                         ordinary_active -= 1
                     for name, amount in task.resources.items():
-                        used[name] -= amount
-                        for waiter in resource_waiters.pop(name, ()):
-                            enqueue(waiter)
+                        available[name] += amount
+                        if resource_waiters is not None:
+                            resource_waiters.release(name)
                     for waiter in completion_waiters.pop(key, ()):
                         for dependency in waiting_dependencies.pop(waiter):
                             others = completion_waiters.get(dependency)
@@ -304,16 +432,16 @@ class Executor:
                     if not eligible:
                         break
                     queue = min(eligible, key=lambda domain: ready[domain][0])
-                    _, _, key = heapq.heappop(ready[queue])
+                    entry = heapq.heappop(ready[queue])
+                    key = entry[2]
                     task = tasks[key]
-                    blocked_resource = next((
-                        name for name, amount in task.resources.items()
-                        if used[name] + amount > self.capacities[name]
-                    ), None)
+                    blocked_resource = _blocking_resource(task.resources, available) if task.resources else None
                     if blocked_resource is not None:
                         if profiler is not None:
                             observed_waits.setdefault(key, set()).add(f"resource:{blocked_resource}")
-                        resource_waiters.setdefault(blocked_resource, set()).add(key)
+                        if resource_waiters is None:
+                            resource_waiters = _ResourceWaiters(ready, available, plan, profile=profiler is not None)
+                        resource_waiters.block(blocked_resource, task.resources, queue, entry)
                         continue
                     dep_handles = {dep: handles[dep] for dep in dependencies[key]}
                     if not self.backend.can_submit(task, tuple(dep_handles.values())):
@@ -329,6 +457,8 @@ class Executor:
                                 completion_waiters.setdefault(dep, set()).add(key)
                         else:
                             backend_waiters.add(key)
+                        if resource_waiters is not None:
+                            resource_waiters.advance(key, queue)
                         continue
                     submitted = time.monotonic() - started if self.trace or profiler is not None else 0.0
                     if profiler is not None:
@@ -342,10 +472,12 @@ class Executor:
                     if value is None:
                         handle = submit(task, dep_handles)
                     else:
-                        # The descriptor reads only a reference, once, while
-                        # all original dependency values are still retained.
-                        selected = value.resolve(None if value.source is None else dep_handles[value.source].value())
-                        handle = _ValueCompletion(selected, dep_handles.values())
+                        # Resolve while dependencies are retained. A local reference
+                        # to the result would outlive the completion's discard.
+                        handle = _ValueCompletion(
+                            value.resolve(None if value.source is None else dep_handles[value.source].value()),
+                            dep_handles.values(),
+                        )
                         unfinished = tuple(dep for dep in dependencies[key] if dep in active)
                         if unfinished:
                             value_pending[key] = len(unfinished)
@@ -364,7 +496,9 @@ class Executor:
                     else:
                         ordinary_active += 1
                     for name, amount in task.resources.items():
-                        used[name] += amount
+                        available[name] -= amount
+                    if resource_waiters is not None:
+                        resource_waiters.advance(key, queue)
                     for dep in dependencies[key]:
                         consumers[dep] -= 1
                         discard(dep)
@@ -471,11 +605,10 @@ class ThreadBackend:
             raise ValueError("workers must be a positive integer")
         if not isinstance(profile, bool):
             raise ValueError("profile must be a boolean")
-        self._pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="tierweave-cpu")
-        self._communication_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tierweave-cpu-comm")
-        self._pending: list[_FutureCompletion] = []
-        self._closed = False
         self._execution_lease = _ExecutionLease()
+        self._pool = self._execution_lease.worker_pool(workers, "tierweave-cpu")
+        self._communication_pool = self._execution_lease.worker_pool(1, "tierweave-cpu-comm")
+        self._pending: list[_FutureCompletion] = []
         self.profiler = RuntimeProfiler() if profile else None
         self._execution_bindings: Any = None
         self._graph_running = False
@@ -517,7 +650,7 @@ class ThreadBackend:
     def can_submit(self, task: Task, dependencies: Sequence[Completion]) -> bool:
         if task.coalesced:
             raise ValueError("ThreadBackend does not support coalesced NCCL communication")
-        if self._closed:
+        if self._execution_lease.admission_closed:
             raise RuntimeError("Backend is closed")
         if task.fused is not None:
             raise ValueError("ThreadBackend does not implement fused distributed protocols")
@@ -561,15 +694,11 @@ class ThreadBackend:
                         result = task.action(context)
             except BaseException as exc:
                 error = exc
-            # A failing action may already have launched asynchronous work.
-            # Drain every registered operation before the future completes,
-            # retaining its context and preserving the originating failure.
-            while context._joined_works < len(context.works):
-                try:
-                    context.join_works()
-                except BaseException as exc:
-                    if error is None:
-                        error = exc
+            failure = context._finish_works()
+            if failure is not None:
+                self._execution_lease.retain_unconfirmed_worker(context, result, failure)
+                if error is None:
+                    error = failure
             if error is not None:
                 raise error
             return result
@@ -580,10 +709,9 @@ class ThreadBackend:
         return completion
 
     def close(self) -> None:
-        if self._closed:
-            return
-        self._execution_lease.close()
-        self._closed = True
+        self._execution_lease.close(self._drain)
+
+    def _drain(self) -> BaseException | None:
         first_error: BaseException | None = None
         for completion in self._pending:
             if completion._error is not None:
@@ -599,9 +727,8 @@ class ThreadBackend:
         self._pool.shutdown(wait=True, cancel_futures=False)
         self._communication_pool.shutdown(wait=True, cancel_futures=False)
         self._pending.clear()
-        self._execution_lease.retire_after_drain()
-        if first_error is not None:
-            raise first_error
+        self._execution_lease.require_workers_drained(first_error)
+        return first_error
 
     def __enter__(self) -> ThreadBackend:
         return self

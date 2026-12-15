@@ -48,6 +48,7 @@ class _GradientLifecycle:
         """Call on the compute lane before gradient writes for this step."""
         with self.lock:
             self.weights.require_version(version)
+            self._validate_storage_bindings()
             self._require_optimizer_task_version(version)
             if any(entry.master is not None and entry.master_version != version
                    for entry in self.entries.values()):
@@ -95,7 +96,7 @@ class _GradientLifecycle:
             version = self.entries[bucket.keys[0]].version
             host = self.pool.allocate({"gradient": source}, group=(
                 "gradient_reduction" if self.weights.slots_configured else None))
-            packet = GradientReductionTransfer(bucket_id, version, host)
+            packet = GradientReductionTransfer(bucket_id, version, host)._for_target(self, bucket)
             self._arm_transfer_retirement(packet, ctx)
         ctx.retain(source, packet)
         try:
@@ -119,7 +120,9 @@ class _GradientLifecycle:
         """Release each rank's transfer slot before global norm acceptance."""
         with self.lock:
             bucket = self.buckets[bucket_id]
-            if packet.bucket_id != bucket_id or packet.host.pool is not self.pool or packet.host.released:
+            packet._require_target(self, GradientReductionTransfer, bucket)
+            if (not bucket.host_gradient_reduction or packet.bucket_id != bucket_id
+                    or packet.host.pool is not self.pool or packet.host.released):
                 raise RuntimeError("CPU reduction received a stale or mismatched bucket")
             try:
                 if packet.version != self.entries[bucket.keys[0]].version:
@@ -197,12 +200,13 @@ class _GradientLifecycle:
             if len(self._gradient_recipes) > 256:
                 self._gradient_recipes.popitem(last=False)
         templates, layouts, recipe = cached
-        return GradientTransfer(version, keys, allocate_layout_batch(
-            self.pool, templates, layouts, group=group, recipe=recipe))
+        host = allocate_layout_batch(self.pool, templates, layouts, group=group, recipe=recipe)
+        return GradientTransfer(version, keys, host)._for_target(self, keys)
 
     def copy_gradients_to_cpu(
         self, packet: Mapping[str, Any], transfer: GradientTransfer, ctx: TaskContext,
     ) -> GradientTransfer:
+        transfer._require_target(self, GradientTransfer, transfer.keys)
         if transfer.host.released or set(packet) != set(transfer.keys):
             raise RuntimeError("Gradient packet differs from its receive lease")
         sources, targets = {}, {}
@@ -227,6 +231,7 @@ class _GradientLifecycle:
         """CPU consumer after DMA completion; shared writes hold the arena lock."""
         import torch
 
+        transfer._require_target(self, GradientTransfer, transfer.keys)
         if transfer.host.released or transfer.version != self._gradient_version:
             raise RuntimeError("Stale CPU gradient contribution")
         try:

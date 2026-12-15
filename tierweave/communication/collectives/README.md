@@ -12,7 +12,7 @@ the relevant file's opening index and registered conditions.
 | [all_gather.py](all_gather.py) | Rank-ordered gather, explicit tensor-concatenation reference and differentiable variant |
 | [reduce_scatter.py](reduce_scatter.py) | Rank-ordered reduction/scatter and explicit all-reduce/slice reference |
 | [all_to_all.py](all_to_all.py) | Equal or variable-split exchange and its differentiable variant |
-| [p2p.py](p2p.py) | Ordered sends/receives with global peers and one Work per transfer |
+| [p2p.py](p2p.py) | Ordered sends/receives with global peers and per-transfer or aggregate Work |
 | [barrier.py](barrier.py) | Group synchronization without a tensor payload |
 | [coalesced.py](coalesced.py) | `submit_coalesced_collectives`, one prepared NCCL batch and aggregate Work/failure result |
 | [moe_routing.py](moe_routing.py) | `bind_deep_ep`, paired expert dispatch/combine and their autograd adjoints |

@@ -19,6 +19,10 @@ environment. The standard-library `ThreadBackend` lives in
 operations load it when needed. The backend does not initialize distributed
 state or select process ranks.
 
+`TorchBackend.validate_graph` checks that every `COMM` and `CPU_COMM` task
+declares `communication_order` before any action runs. Direct submissions
+enforce the same requirement.
+
 `Executor` owns graph dependency/resource admission. `TorchBackend` owns native
 submission and completion: CUDA dependencies use stream/event waits, while CPU
 consumers wait for actual completion. Tracked work and fused finalizers finish
@@ -26,9 +30,14 @@ before resources are released, including failure cleanup. External implementatio
 integrate through the [fused operation contract](../../../docs/fused_operations.md).
 If recording a task's CUDA completion event fails after submission, `close()`
 drains the submission stream before retiring that task's storage.
+If restoring the previous CUDA stream or device fails after launch, the
+backend keeps the completion record and drains it on close. An earlier
+action error still takes precedence.
 An observed action exception does not establish native event completion. If
 draining a CUDA event fails, close retains unfinished completions and the device
 claim and continues reporting the drain error on later close calls.
+The same [ownership rules](../README.md#ownership-and-lifetime) apply if
+a tracked wait or fused finalizer fails even when local synchronization succeeds.
 
 Native completions retain the stream on which their final event was recorded.
 CUDA dependencies on that same native stream omit a redundant event wait;

@@ -90,6 +90,20 @@ class PipelineTransportTests(unittest.TestCase):
         self.assertEqual(self.context.works, [self.work, self.work])
         self.dist.get_process_group_ranks.assert_not_called()
 
+    def test_missing_p2p_completion_keeps_the_pipeline_payload_live(self):
+        from dataclasses import replace
+
+        self.binding.batch_p2p.return_value = ()
+        value = self.torch.zeros(2, 3, 4)
+        for method in (self.transport.send, self.transport.receive):
+            with self.subTest(method=method.__name__):
+                context = replace(self.context, works=[], retained=[])
+                with self.assertRaisesRegex(RuntimeError, "no completion"):
+                    method(context, value, 1)
+                with self.assertRaisesRegex(RuntimeError, "no completion"):
+                    context.join_works()
+                self.assertTrue(any(item is value for item in context.retained))
+
     def test_invalid_task_or_lifecycle_rejected_without_posting(self):
         from tierweave.core.graph import Lane
 

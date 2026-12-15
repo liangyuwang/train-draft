@@ -9,7 +9,8 @@ from __future__ import annotations
 from typing import Any
 
 from ...core import TaskContext
-from ...runtime.weights import HostPublication, PublicationStaging, Residency, _validate_source
+from ...runtime.weights import HostPublication, PublicationStaging, Residency, _PublicationTransfer, _validate_source
+from .layout import BucketLayout
 
 
 class _PublicationLifecycle:
@@ -27,6 +28,7 @@ class _PublicationLifecycle:
         if type(version) is not int or version < 1:
             raise ValueError("Publication must advance to a positive integer version")
         with self.lock:
+            self._validate_storage_bindings()
             bucket = self.buckets[bucket_id]
             entries = tuple(self.entries[key] for key in bucket.keys)
             if bucket_id in self._cpu_publication_mirrors or bucket_id in self._publication_buffers:
@@ -49,6 +51,7 @@ class _PublicationLifecycle:
     def prepare_device_bucket_publication(self, bucket_id: str, version: int, ctx: TaskContext) -> Any:
         """Prepare fixed resident storage directly from the local device master."""
         with self.lock:
+            self._validate_storage_bindings()
             bucket = self.buckets[bucket_id]
             if not bucket.device_publication:
                 raise ValueError("Bucket placement requires host publication")
@@ -77,7 +80,7 @@ class _PublicationLifecycle:
             bucket = self.buckets[bucket_id]
             if not bucket.device_publication or tensor is not self._bucket_residents[bucket_id]:
                 raise ValueError("Device publication must commit its fixed resident arena")
-            self._validate_bucket_commit(bucket_id, version)
+            self._validate_bucket_publication(bucket_id, version, path="device")
             for key in bucket.keys:
                 entry = self.entries[key]
                 if (entry.gpu_version != entry.version
@@ -95,18 +98,25 @@ class _PublicationLifecycle:
     def prepare_cpu_publication(self, bucket_id: str, version: int) -> None:
         """Owner-only callback after the hierarchy's local old-reader barrier."""
         with self.lock:
+            self._validate_storage_bindings()
             mirror = self._cpu_publication_mirrors.get(bucket_id)
             if mirror is not None and mirror[0] != version:
                 raise RuntimeError("CPU publication mirror has a stale version")
-            for key in self.buckets[bucket_id].keys:
+            keys = self.buckets[bucket_id].keys
+            for key in keys:
                 entry = self.entries[key]
                 self._require_owner(entry)
-                if entry.master_version != version or entry.active_leases:
-                    raise RuntimeError("CPU publication precedes master update or reader retirement")
+                if (entry.master_version != version or entry.active_leases
+                        or entry.weight._publication is not None):
+                    raise RuntimeError("CPU publication conflicts with master version, readers or an active transfer")
+            transfer = _PublicationTransfer("cpu")
+            for key in keys:
+                entry = self.entries[key]
                 if (entry.weight.backing_version == version
                         and entry.weight.pending_version == version):
                     # A no-update epoch certifies the unchanged CPU source
                     # directly, so even a device master needs no new D2H copy.
+                    entry.weight._publication = transfer
                     continue
                 if entry.spec.master_weight_residency == "device":
                     if mirror is None:
@@ -118,6 +128,7 @@ class _PublicationLifecycle:
                 # Consumers of raw compute storage must not lease these new
                 # bytes at the previous version during that interval.
                 entry.weight.pending_version = version
+                entry.weight._publication = transfer
                 entry.backing.copy_(source)
             if mirror is not None:
                 mirror[1].release()
@@ -125,29 +136,49 @@ class _PublicationLifecycle:
 
     def mark_cpu_publication(self, bucket_id: str, version: int) -> None:
         with self.lock:
-            for key in self.buckets[bucket_id].keys:
+            self._validate_storage_bindings()
+            keys = self.buckets[bucket_id].keys
+            for key in keys:
                 entry = self.entries[key]
                 if entry.active_leases or entry.version + 1 != version:
                     raise RuntimeError("CPU publication conflicts with readers/version")
+                if entry.weight._publication is not None:
+                    entry.weight._require_publication("cpu")
+            transfer = _PublicationTransfer("cpu")
+            for key in keys:
+                entry = self.entries[key]
                 entry.weight.pending_version = version
                 entry.weight.backing_version = version
+                entry.weight._publication = transfer
 
     def stage_cpu_publication(self, bucket_id: str, version: int) -> PublicationStaging:
         """Every resident replica stages its already-published shared backing."""
         self.mark_cpu_publication(bucket_id, version)
         host = self.pool.allocate({"payload": self._bucket_backings[bucket_id]}, copy=True,
                                   group="publication_in" if self.weights.slots_configured else None)
-        return PublicationStaging(bucket_id, version, host)
+        return PublicationStaging(bucket_id, version, host)._issued_by(self)
 
     def load_cpu_publication(self, staging: PublicationStaging, ctx: TaskContext) -> Any:
-        target = self._bucket_residents[staging.key]
-        target.copy_(staging.host.tensors["payload"], non_blocking=True)
+        staging._require_owner(self)
+        with self.lock:
+            if staging.host.released:
+                raise RuntimeError("Publication staging has already been released")
+            self._validate_bucket_publication(staging.key, staging.version, path="cpu")
+            target = self._bucket_residents[staging.key]
+            first = self.buckets[staging.key].keys[0]
+            self.entries[first].weight._require_publication("cpu").load(target, staging, "payload")
         ctx.retain(staging, target)
         return target
 
     def commit_cpu_publication(self, bucket_id: str, version: int) -> int:
         with self.lock:
-            self.mark_cpu_publication(bucket_id, version)
+            bucket = self.buckets[bucket_id]
+            if bucket.residency == Residency.RESIDENT.value:
+                self._validate_bucket_publication(bucket_id, version, path="cpu")
+                transfer = self.entries[bucket.keys[0]].weight._require_publication("cpu")
+                transfer.validate(self._bucket_residents[bucket_id])
+            else:
+                self.mark_cpu_publication(bucket_id, version)
             return self._finish_bucket_publication(bucket_id, version)
 
     def publication_stage(self, key: str, version: int) -> PublicationStaging:
@@ -164,6 +195,7 @@ class _PublicationLifecycle:
         return self.weights.copy_publication_to_cpu(key, version, tensor, ctx)
 
     def commit_publication(self, publication: HostPublication) -> int:
+        publication._require_owner(self.weights)
         with self.lock:
             entry = self.entries[publication.key]
             if self.rank == entry.spec.owner_rank and entry.master_version != publication.version:
@@ -181,11 +213,13 @@ class _PublicationLifecycle:
 
     def publication_stage_bucket(self, bucket_id: str, version: int) -> PublicationStaging:
         with self.lock:
+            self._validate_storage_bindings()
             bucket = self.buckets[bucket_id]
             for key in bucket.keys:
                 entry = self.entries[key]
                 if (entry.active_leases or version != entry.version + 1
-                        or entry.weight.pending_version not in (None, version)):
+                        or entry.weight.pending_version not in (None, version)
+                        or entry.weight._publication is not None):
                     raise RuntimeError("Bucket publication conflicts with readers or version ordering")
                 if bucket.owner_for(self.rank) == self.rank and (
                         entry.master_version != version or entry.weight.backing_version != version
@@ -194,35 +228,36 @@ class _PublicationLifecycle:
             templates = {"payload": self._bucket_backings[bucket_id]} if bucket.owner_for(self.rank) == self.rank else {}
             host = self.pool.allocate(templates, copy=True,
                                       group="publication_in" if self.weights.slots_configured and templates else None)
+            transfer = _PublicationTransfer("bucket")
             for key in bucket.keys:
                 self.entries[key].weight.pending_version = version
-            return PublicationStaging(bucket_id, version, host)
+                self.entries[key].weight._publication = transfer
+            return PublicationStaging(bucket_id, version, host)._issued_by(self)
 
     def load_publication_bucket(self, staging: PublicationStaging, ctx: TaskContext) -> Any:
         import torch
 
+        staging._require_owner(self)
         with self.lock:
             bucket = self.buckets[staging.key]
             if staging.host.released:
                 raise RuntimeError("Publication staging has already been released")
-            for key in bucket.keys:
-                entry = self.entries[key]
-                if entry.active_leases or entry.weight.pending_version != staging.version or entry.version + 1 != staging.version:
-                    raise RuntimeError("Publication staging has stale readers or versions")
-            if bucket.residency == Residency.RESIDENT.value:
-                # Persistent storage remains fixed; never adopt a recycled slot.
-                tensor = self._bucket_residents[bucket.id]
-            elif self.weights.device_pool is not None:
+            self._validate_bucket_publication(bucket.id, staging.version)
+            source_key = "payload" if bucket.owner_for(self.rank) == self.rank else None
+            if bucket.residency == Residency.STREAMED.value and self.weights.device_pool is not None:
                 if bucket.id in self._publication_buffers:
                     raise RuntimeError("A publication slot is already leased for this bucket")
                 buffers = self.weights.device_pool.allocate(
                     {"payload": self._bucket_backings[bucket.id]}, group="publication")
                 self._publication_buffers[bucket.id] = buffers
                 tensor = buffers.tensors["payload"]
+                if source_key is not None:
+                    tensor.copy_(staging.host.tensors[source_key], non_blocking=True)
             else:
-                tensor = torch.empty(bucket.numel, dtype=getattr(torch, bucket.dtype), device=self.device)
-            if bucket.owner_for(self.rank) == self.rank:
-                tensor.copy_(staging.host.tensors["payload"], non_blocking=True)
+                # Persistent storage remains fixed; never adopt a recycled slot.
+                tensor = (self._bucket_residents[bucket.id] if bucket.residency == Residency.RESIDENT.value
+                          else torch.empty(bucket.numel, dtype=getattr(torch, bucket.dtype), device=self.device))
+                self.entries[bucket.keys[0]].weight._require_publication("bucket").load(tensor, staging, source_key)
         ctx.retain(staging, tensor)
         return tensor
 
@@ -236,18 +271,28 @@ class _PublicationLifecycle:
             if (tuple(tensor.shape) != (bucket.numel,) or tensor.dtype != self._bucket_backings[bucket_id].dtype
                     or tensor.device != self.device):
                 raise ValueError("Bucket publication payload has the wrong shape, dtype or device")
-            if bucket.residency == Residency.RESIDENT.value and tensor is not self._bucket_residents[bucket_id]:
-                raise ValueError("Resident publication must use the fixed resident arena")
-            for key in bucket.keys:
-                entry = self.entries[key]
-                if entry.version + 1 != version or entry.weight.pending_version != version:
-                    raise RuntimeError("Bucket publication has a stale version")
+            self._validate_bucket_publication(bucket_id, version)
+            self._validate_publication_payload(bucket, tensor)
             host = self.pool.allocate({"payload": tensor},
                                       group="publication_out" if self.weights.slots_configured else None)
             host.tensors["payload"].copy_(tensor, non_blocking=True)
-            result = HostPublication(bucket_id, version, tensor, host)
+            result = HostPublication(bucket_id, version, tensor, host)._issued_by(self)
             ctx.retain(result)
             return result
+
+    def _validate_publication_payload(self, bucket: BucketLayout, tensor: Any) -> None:
+        if bucket.residency == Residency.RESIDENT.value:
+            if tensor is not self._bucket_residents[bucket.id]:
+                raise ValueError("Resident publication must use the fixed resident arena")
+        elif self.weights.device_pool is not None:
+            # Local streamed commits without a device trip have neither a
+            # payload nor a slot. A remote copy requires its own active slot.
+            buffers = self._publication_buffers.get(bucket.id)
+            if tensor is not (None if buffers is None else buffers.tensors["payload"]):
+                raise ValueError("Streamed publication must use its active slot payload")
+            return
+        if tensor is not None:
+            self.entries[bucket.keys[0]].weight._require_publication("bucket").validate(tensor)
 
     def _finish_bucket_publication(self, bucket_id: str, version: int) -> int:
         bucket = self.buckets[bucket_id]
@@ -256,6 +301,7 @@ class _PublicationLifecycle:
             entry.weight.version = version
             entry.weight.backing_version = version
             entry.weight.pending_version = None
+            entry.weight._publication = None
             if entry.spec.residency is Residency.RESIDENT:
                 entry.weight.gpu_version = version
         buffers = self._publication_buffers.pop(bucket_id, None)
@@ -263,21 +309,29 @@ class _PublicationLifecycle:
             buffers.release()
         return version
 
-    def _validate_bucket_commit(self, bucket_id: str, version: int) -> None:
+    def _validate_bucket_publication(self, bucket_id: str, version: int, *,
+                                     path: str = "bucket", without_payload: bool = False) -> None:
+        self._validate_storage_bindings()
         for key in self.buckets[bucket_id].keys:
             entry = self.entries[key]
             if (entry.active_leases or entry.version + 1 != version
                     or entry.weight.pending_version != version):
-                raise RuntimeError("Bucket commit conflicts with readers or version ordering")
+                raise RuntimeError("Bucket publication conflicts with readers or version ordering")
+            if without_payload and entry.weight._publication is None:
+                continue
+            entry.weight._require_publication(path)
+            if without_payload:
+                raise ValueError("Staged publication requires its loaded payload")
 
     def commit_bucket_publication(self, publication: HostPublication) -> int:
+        publication._require_owner(self)
         with self.lock:
             if publication.consumed or publication.host.released:
                 raise RuntimeError("Bucket publication has already been consumed")
             bucket = self.buckets[publication.key]
             if bucket.owner_for(self.rank) == self.rank:
                 raise RuntimeError("Use the owner publication commit without D2H")
-            self._validate_bucket_commit(bucket.id, publication.version)
+            self._validate_bucket_publication(bucket.id, publication.version)
             self._bucket_backings[bucket.id].copy_(publication.host.tensors["payload"])
             result = self._finish_bucket_publication(bucket.id, publication.version)
             publication.host.release()
@@ -291,16 +345,12 @@ class _PublicationLifecycle:
             bucket = self.buckets[bucket_id]
             if bucket.owner_for(self.rank) != self.rank:
                 raise RuntimeError("Only the owner can commit its authoritative backing")
-            self._validate_bucket_commit(bucket_id, version)
+            self._validate_bucket_publication(bucket_id, version, without_payload=tensor is None)
             for key in bucket.keys:
                 entry = self.entries[key]
                 if entry.master_version != version or entry.weight.backing_version != version:
                     raise RuntimeError("Owner master and publication versions disagree")
-            if bucket.residency == Residency.RESIDENT.value and tensor is not self._bucket_residents[bucket_id]:
-                raise ValueError("Resident publication must use the fixed resident arena")
-            buffers = self._publication_buffers.get(bucket_id)
-            if buffers is not None and tensor is not buffers.tensors["payload"]:
-                raise ValueError("Streamed publication must commit its active slot payload")
+            self._validate_publication_payload(bucket, tensor)
             return self._finish_bucket_publication(bucket_id, version)
 
     def commit_local_bucket_publication(self, bucket_id: str, version: int, tensor: Any = None) -> int:

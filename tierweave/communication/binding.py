@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from ..core.communication import GroupSpec, P2PTransfer, validate_splits
 from .backends.torch_distributed import describe_group_backend, distributed
@@ -149,7 +149,11 @@ class BoundCommunication:
         selected = self._require("reduce_scatter", output, input, reduction=op, async_op=async_op)
         return selected.execute(self, output, input, op=op, async_op=async_op)
 
-    def batch_p2p(self, transfers: Sequence[P2PTransfer]) -> tuple[Any, ...]:
+    def batch_p2p(
+        self, transfers: Sequence[P2PTransfer], *,
+        on_post_error: Callable[[BaseException], None] | None = None,
+    ) -> tuple[Any, ...]:
+        """Notify the owner of a possibly partial post only after validation."""
         transfers = tuple(transfers)
         if not transfers:
             return ()
@@ -161,7 +165,12 @@ class BoundCommunication:
                 raise ValueError("P2P peer must be another group member")
             self._require("p2p", transfer.tensor, async_op=True)
         selected = self._registration("p2p")
-        return tuple(selected.execute(self, transfers))
+        try:
+            return tuple(selected.execute(self, transfers))
+        except BaseException as error:
+            if on_post_error is not None:
+                on_post_error(error)
+            raise
 
     def barrier(self, *, async_op: bool = False) -> Any:
         if type(async_op) is not bool:
