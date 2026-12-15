@@ -285,9 +285,22 @@ def training_step_case(*, workload: str = "linear", option: str | None = None,
         else:
             close()
 
-    def compare_reference(expected, actual):
-        # The independent eager update checks the timed baseline itself.
-        return tuple(_checks("baseline", actual, sides["baseline"], microbatches))
+    def drift_checks(left, right, *, start_only=False):
+        for key, value in left.items():
+            exact = key.startswith("start.")
+            if start_only and not exact:
+                continue
+            other = right[key]
+            if key.endswith(".gradient"):
+                value, other = value.float(), other.float()
+            yield compare_tensors(f"drift.{key}", value, other,
+                                  rtol=0 if exact else rtol, atol=0 if exact else atol)
+
+    def compare_reference(baseline, actual):
+        checks = list(_checks("baseline", actual, sides["baseline"], microbatches))
+        # The eager AdamW tolerances cannot establish identical starting states.
+        checks.extend(drift_checks(baseline[0], actual[0], start_only=True))
+        return tuple(checks)
 
     def compare(baseline, actual):
         checks = list(_checks("baseline", baseline, sides["baseline"], microbatches))
@@ -300,13 +313,7 @@ def training_step_case(*, workload: str = "linear", option: str | None = None,
             checks.append(AccuracyCheck("window_effect", slots_changed or dependencies_changed,
                 "a window-only comparison must change nonempty slot capacity or graph dependencies",
                 {"staging_slots_changed": slots_changed, "dependencies_changed": dependencies_changed}))
-        for key, value in left.items():
-            exact = key.startswith("start.")
-            other = right[key]
-            if key.endswith(".gradient"):
-                value, other = value.float(), other.float()
-            checks.append(compare_tensors(f"drift.{key}", value, other,
-                                          rtol=0 if exact else rtol, atol=0 if exact else atol))
+        checks.extend(drift_checks(left, right))
         return tuple(checks)
 
     return BenchmarkCase(

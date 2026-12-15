@@ -118,6 +118,20 @@ to pass. Optional exclusions retain their reasons. The median speedup is the
 reference median divided by the candidate median. A passing result establishes
 only the declared checks. See the [coverage inventory](../../docs/benchmarking.md).
 
+Raise `BenchmarkUnavailable` or `BenchmarkNotApplicable` with a nonempty reason
+during preparation to record an exclusion. If the workload factory or its
+context manager signals one before providing a case, `run_manifest` marks the
+reference as excluded and all candidates as `not_run`. The suite fails and
+continues with later points and seeds. Named comparisons keep the declared
+names. Sweeps use `reference` and `candidate` until a case supplies names,
+with both settings in `conditions.comparison`. Errors during execution,
+comparison or cleanup still propagate.
+
+For a standalone factory, `BenchmarkReport.excluded` builds the same failure
+report from the preparation exception, declared case name, reference, variable,
+candidates, conditions, warmup and repeat counts. Set `verify_timed` to the
+requested mode (default `False`). This report has no samples or speedups.
+
 ## Measured costs and simulation
 
 Call `ProfileDatabase.record` with an operation signature, measurement source

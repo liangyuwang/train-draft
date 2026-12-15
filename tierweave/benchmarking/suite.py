@@ -1,14 +1,17 @@
 """Run caller-defined experiments without importing examples or a device backend."""
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Iterable
 
-from .registry import BenchmarkRegistry
+from .registry import BenchmarkPoint, BenchmarkRegistry
 from .report import format_report
-from .runner import BenchmarkCase, BenchmarkReport, run_benchmark
+from .runner import (
+    BenchmarkCase, BenchmarkNotApplicable, BenchmarkReport, BenchmarkUnavailable,
+    _validate_trials, run_benchmark,
+)
 
 
 @dataclass(frozen=True)
@@ -39,6 +42,52 @@ class BenchmarkSuiteReport:
         return "\n\n".join(blocks)
 
 
+def _run_point(point: BenchmarkPoint, registry: BenchmarkRegistry, *, seed: int, device: str,
+               warmup: int, repeats: int, verify_timed: bool) -> BenchmarkReport:
+    spec = point.definition
+    if spec.variable is None:
+        comparison = {"baseline": spec.baseline, "candidates": list(spec.candidates)}
+    else:
+        left, right = point.settings()
+        comparison = {"variable": spec.variable, "reference": left, "candidate": right}
+    declared = {"seed": seed, "experiment": spec.name, "label": point.label, "workload_id": spec.workload,
+                "parameters": dict(spec.parameters), "comparison": comparison}
+
+    report = None
+    with ExitStack() as stack:
+        try:
+            resource = registry._build(point, seed=seed, device=device)
+            case = resource if isinstance(resource, BenchmarkCase) else stack.enter_context(resource)
+        except (BenchmarkNotApplicable, BenchmarkUnavailable) as error:
+            # A sweep's implementation names belong to the case we could not open.
+            if spec.variable is None:
+                reference, candidates = spec.baseline, spec.candidates
+            else:
+                reference, candidates = "reference", ("candidate",)
+            return BenchmarkReport.excluded(
+                error, case=spec.workload, reference=reference, variable=spec.variable or "implementation",
+                candidates=candidates, conditions={"device": device, **declared},
+                warmup=warmup, repeats=repeats, verify_timed=verify_timed,
+            )
+
+        if not isinstance(case, BenchmarkCase):
+            raise TypeError(f"Factory for {spec.workload!r} must provide a BenchmarkCase")
+        if spec.variable is None:
+            if spec.baseline != case.reference:
+                raise ValueError(f"{spec.name} requires baseline {case.reference!r}")
+            candidates = spec.candidates
+        else:
+            if case.variable == case.reference:
+                raise ValueError("Sweep reference and candidate must have distinct names")
+            candidates = (case.variable,)
+        conditions = {"device": device, **case.conditions, **declared}
+        report = run_benchmark(replace(case, conditions=conditions), candidates,
+                               warmup=warmup, repeats=repeats, verify_timed=verify_timed)
+    if report is None:
+        raise RuntimeError(f"Workload {spec.workload!r} suppressed an execution error")
+    return report
+
+
 def run_manifest(path: str | Path, *, registry: BenchmarkRegistry, name: str | None = None,
                  overrides=None, seeds: Iterable[int] = (2026,), device: str = "cpu",
                  warmup: int = 2, repeats: int = 5, verify_timed: bool = False) -> BenchmarkSuiteReport:
@@ -47,38 +96,16 @@ def run_manifest(path: str | Path, *, registry: BenchmarkRegistry, name: str | N
     The registered factory may return a BenchmarkCase or a context manager yielding
     one. Named comparisons must match the declared reference. For a sweep the case
     uses its own reference name and its variable as the single candidate name.
+    Explicit preparation exclusions before the factory provides a case retain the
+    declared comparison and block its candidates. Other points still run.
     """
     seeds = tuple(seeds)
     if not seeds or any(type(seed) is not int or not 0 <= seed < 2**63 for seed in seeds):
         raise ValueError("Expected at least one integer seed in [0, 2**63)")
+    _validate_trials(warmup, repeats, verify_timed)
     points = registry.resolve(path, name=name, overrides=overrides)
-    reports = []
-    for seed in seeds:
-        for point in points:
-            spec = point.definition
-            resource = registry._build(point, seed=seed, device=device)
-            manager = nullcontext(resource) if isinstance(resource, BenchmarkCase) else resource
-            report = None
-            with manager as case:
-                if not isinstance(case, BenchmarkCase):
-                    raise TypeError(f"Factory for {spec.workload!r} must provide a BenchmarkCase")
-                if spec.variable is None:
-                    if spec.baseline != case.reference:
-                        raise ValueError(f"{spec.name} requires baseline {case.reference!r}")
-                    candidates = spec.candidates
-                    comparison = {"baseline": spec.baseline, "candidates": list(candidates)}
-                else:
-                    if case.variable == case.reference:
-                        raise ValueError("Sweep reference and candidate must have distinct names")
-                    candidates = (case.variable,)
-                    left, right = point.settings()
-                    comparison = {"variable": spec.variable, "reference": left, "candidate": right}
-                conditions = {"device": device, **case.conditions, "seed": seed, "experiment": spec.name,
-                              "label": point.label, "workload_id": spec.workload,
-                              "parameters": dict(spec.parameters), "comparison": comparison}
-                report = run_benchmark(replace(case, conditions=conditions), candidates,
-                                       warmup=warmup, repeats=repeats, verify_timed=verify_timed)
-            if report is None:
-                raise RuntimeError(f"Workload {spec.workload!r} suppressed an execution error")
-            reports.append(report)
-    return BenchmarkSuiteReport(tuple(reports))
+    return BenchmarkSuiteReport(tuple(
+        _run_point(point, registry, seed=seed, device=device, warmup=warmup, repeats=repeats,
+                   verify_timed=verify_timed)
+        for seed in seeds for point in points
+    ))

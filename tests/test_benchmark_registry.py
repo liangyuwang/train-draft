@@ -1,5 +1,5 @@
 """Exercise a caller-owned benchmark suite with only the public API and stdlib."""
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import replace
 import json
 from pathlib import Path
@@ -7,7 +7,8 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from tierweave.benchmarking import (
-    AccuracyCheck, BenchmarkCase, BenchmarkRegistry, PreparedBenchmark, run_manifest,
+    AccuracyCheck, BenchmarkCase, BenchmarkNotApplicable, BenchmarkRegistry, BenchmarkUnavailable,
+    PreparedBenchmark, run_manifest,
 )
 
 
@@ -97,6 +98,82 @@ class BenchmarkRegistryTests(unittest.TestCase):
         points = self.registry.resolve(self.path, name="blocks")
         self.assertEqual([p.value for p in points], [4, 2])
         self.assertEqual(points[0].definition.parameters, NAMED["parameters"])
+
+    def test_factory_exclusions_preserve_other_points_and_declared_comparisons(self):
+        def factory(point, *, seed, device):
+            if seed == 2 and point.value is None:
+                raise BenchmarkUnavailable("no backend")
+
+            @contextmanager
+            def open_case():
+                if seed == 7 and point.value == 4:
+                    raise BenchmarkNotApplicable("unsupported block size")
+                yield sum_case(point, seed=seed, device=device)
+
+            return open_case()
+
+        registry = BenchmarkRegistry()
+        registry.register("integer.sum", factory, candidates=["serial", "reverse"])
+        suite = run_manifest(self.path, registry=registry, seeds=[2, 7], device="host",
+                             warmup=0, repeats=1, verify_timed=True)
+        data = json.loads(json.dumps(suite.to_dict(), allow_nan=False))
+        self.assertFalse(data["passed"])
+        rows = data["reports"]
+        self.assertEqual([(r["conditions"]["seed"], r["label"]) for r in rows],
+                         [(seed, p.label) for seed in (2, 7) for p in registry.resolve(self.path)])
+        self.assertEqual([r["results"][0]["status"] for r in rows],
+                         ["unavailable", "reference", "reference", "reference", "not_applicable", "reference"])
+        for row, completed, reason in ((rows[0], rows[3], "no backend"),
+                                       (rows[4], rows[1], "unsupported block size")):
+            info = row["conditions"]
+            self.assertEqual((info["device"], info["parameters"]), ("host", NAMED["parameters"]))
+            self.assertTrue(info["verify_timed"])
+            self.assertEqual(info["comparison"], completed["conditions"]["comparison"])
+            self.assertEqual(completed["results"][1]["status"], "passed")
+            ref, candidate = row["results"]
+            self.assertEqual(ref["reason"], reason)
+            self.assertIn(reason, suite.format_text())
+            self.assertEqual(candidate["status"], "not_run")
+            for result in (ref, candidate):
+                self.assertEqual(result["seconds"], [])
+                self.assertIsNone(result["median_speedup"])
+
+    def test_factory_exclusions_require_valid_trials_and_a_reason(self):
+        def factory(point, *, seed, device):
+            raise BenchmarkUnavailable(" ")
+
+        registry = BenchmarkRegistry()
+        registry.register("integer.sum", factory, candidates=["reverse"])
+        for options, error, message in (({"warmup": -1}, ValueError, "warmup"),
+                                        ({"repeats": 0}, ValueError, "repeats"),
+                                        ({"verify_timed": 1}, TypeError, "verify_timed"),
+                                        ({}, ValueError, "exclusion reason")):
+            with self.subTest(options=options), self.assertRaisesRegex(error, message):
+                run_manifest(self.path, registry=registry, name="order", **options)
+
+    def test_workload_execution_and_cleanup_exclusions_propagate(self):
+        def compare(expected, actual):
+            raise BenchmarkUnavailable("comparison")
+
+        @contextmanager
+        def factory(point, *, seed, device):
+            case = sum_case(point, seed=seed, device=device)
+            if seed == 1:
+                yield replace(case, compare=compare)
+            elif seed == 2:
+                yield case
+                raise BenchmarkNotApplicable("cleanup")
+            else:
+                with suppress(BenchmarkUnavailable):
+                    yield replace(case, compare=compare)
+
+        registry = BenchmarkRegistry()
+        registry.register("integer.sum", factory, candidates=["reverse"])
+        for seed, error, message in ((1, BenchmarkUnavailable, "comparison"),
+                                     (2, BenchmarkNotApplicable, "cleanup"),
+                                     (3, RuntimeError, "suppressed an execution error")):
+            with self.subTest(message=message), self.assertRaisesRegex(error, message):
+                run_manifest(self.path, registry=registry, seeds=[seed], name="order")
 
     def test_override_rejects_ambiguous_or_unknown_fields(self):
         for patch in ({"name": "new"}, {"workload": "new"}, {"extra": 1},

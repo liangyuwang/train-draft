@@ -66,6 +66,28 @@ class BenchmarkSuiteCommandTests(unittest.TestCase):
                 self.invoke(*args)
             self.assertEqual(rejected.exception.code, 2)
 
+    def test_missing_runtime_preserves_the_prefix_report(self):
+        with patch.dict("sys.modules", {"torch": None}):
+            body = json.loads(self.invoke("run", "--name", "shared_prefix", expected=1))
+        self.assertFalse(body["passed"])
+        row, = body["reports"]
+        self.assertEqual(row["label"], "shared_prefix")
+        self.assertEqual([(r["candidate"], r["status"]) for r in row["results"]],
+                         [("independent", "unavailable"), ("fork", "not_run")])
+        self.assertIn("torch", row["results"][0]["reason"])
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "Requires existing PyTorch")
+    def test_unavailable_device_keeps_all_default_reports(self):
+        labels = [row["label"] for row in json.loads(self.invoke("list", "--format", "json"))]
+        with patch("torch.cuda.is_available", return_value=False):
+            body = json.loads(self.invoke("run", "--device", "cuda", expected=1))
+            text = self.invoke("run", "--name", "shared_prefix", "--device", "cuda", "--format", "text", expected=1)
+        self.assertFalse(body["passed"])
+        self.assertEqual([row["label"] for row in body["reports"]], labels)
+        self.assertIn("shared_prefix  seed 2026", text)
+        self.assertIn("Reason  CUDA device cuda is unavailable", text)
+        self.assertIn("not_run", text)
+
     @unittest.skipUnless(importlib.util.find_spec("torch"), "Requires existing PyTorch")
     def test_defaults_run_and_nano_gpt_training_can_be_overridden(self):
         before = (ROOT / DEFAULTS).read_bytes()

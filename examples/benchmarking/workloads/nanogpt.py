@@ -106,7 +106,11 @@ def nanogpt_training_case(*, batch_size: int, device: str = "cpu", seed: int = 2
 @contextmanager
 def prefix_model(*, branches, prompt_length, steps, page_size, device, seed, **tolerances):
     """Borrow the generation example's engine for a fixed, reproducible prefix trace."""
-    import torch
+    validate_device(device)
+    try:
+        import torch
+    except ImportError as error:
+        raise BenchmarkUnavailable(str(error)) from error
     from examples.inference.generate import make_engine
     from .inference import prefix_reuse_case
 

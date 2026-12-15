@@ -122,6 +122,28 @@ class PrefixReuseBenchmarkTests(unittest.TestCase):
                     self.assertTrue(torch.equal(torch.get_rng_state(), rng))
                     self.assert_drained(engine)
 
+    def test_verified_nanogpt_uses_the_engine_output_vocabulary(self):
+        from examples.inference.generate import make_engine
+        from examples.model.nanogpt import NanoGPTConfig, build_model
+
+        config = NanoGPTConfig(vocab_size=32, block_size=12, n_layer=1, n_head=2, n_embd=8)
+        with self.torch.random.fork_rng(devices=[]):
+            self.torch.default_generator.manual_seed(19)
+            model = build_model(config).eval()
+        prompt, continuation = self.inputs()
+        for size in (19, config.vocab_size):
+            with self.subTest(output_vocab_size=size), make_engine(
+                    model, output_vocab_size=size, page_size=2, num_pages=24) as engine:
+                case = prefix_reuse_case(engine, prompt, continuation)
+                report = run_benchmark(case, ["fork"], warmup=0, repeats=1, verify_timed=True)
+                self.assertEqual([r.status for r in report.results], ["reference", "passed"])
+                self.assertEqual(report.conditions["output_vocab_size"], size)
+                for result in report.results:
+                    checks = {check.name: check for check in result.checks}
+                    for name in ("eager.prefill.last", "eager.decode.step.0", "eager.decode.step.1"):
+                        self.assertEqual(checks[name].metrics["reference_shape"], [len(continuation), size])
+                self.assert_drained(engine)
+
     def test_independent_recomputation_instead_of_fork_cannot_pass_correct_logits(self):
         engine = self.engine()
         # After decode, all three partial tails are private even for a genuine

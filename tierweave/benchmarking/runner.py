@@ -162,6 +162,23 @@ class BenchmarkReport:
     repeats: int
     results: tuple[BenchmarkResult, ...]
 
+    @classmethod
+    def excluded(cls, error: BenchmarkNotApplicable | BenchmarkUnavailable, *, case: str, reference: str,
+                 variable: str, candidates: Iterable[str], conditions: Mapping[str, Any],
+                 warmup: int, repeats: int, verify_timed: bool = False) -> BenchmarkReport:
+        """Record an explicit preparation exclusion before a case is available."""
+        if not isinstance(error, (BenchmarkNotApplicable, BenchmarkUnavailable)):
+            raise TypeError("Expected a benchmark preparation exclusion")
+        _text(case, "name")
+        _text(reference, "reference")
+        _text(variable, "variable")
+        _validate_trials(warmup, repeats, verify_timed)
+        names = _candidate_names(reference, candidates)
+        baseline = _excluded_result(reference, error)
+        return cls(case, reference, variable, _report_conditions(conditions, verify_timed),
+                   "Excluded before timing", warmup, repeats,
+                   (baseline, *(_not_run(name, baseline) for name in names)))
+
     def to_dict(self) -> dict[str, Any]:
         results = [result.to_dict() for result in self.results]
         baseline = next((item["median_seconds"] for item in results
@@ -231,15 +248,25 @@ def _sample(
     return tuple(seconds), evidence, "\n".join(failures) or None
 
 
+def _excluded_result(name: str, error: BenchmarkNotApplicable | BenchmarkUnavailable) -> BenchmarkResult:
+    status = "not_applicable" if isinstance(error, BenchmarkNotApplicable) else "unavailable"
+    reason = str(error)
+    _text(reason, "preparation exclusion reason")
+    return BenchmarkResult(name, status, reason=reason)
+
+
+def _not_run(name: str, reference: BenchmarkResult) -> BenchmarkResult:
+    cause = "failed sample validation" if reference.status == "mismatch" else "did not run"
+    return BenchmarkResult(name, "not_run", reason=f"Reference {reference.candidate!r} {cause}")
+
+
 def _measure_candidate(case: BenchmarkCase, name: str, warmup: int, repeats: int,
                        reference: Any, *, verify_timed: bool) -> tuple[BenchmarkResult, Any]:
     try:
         resources = case.prepare(name)
         prepared = resources.__enter__()
     except (BenchmarkNotApplicable, BenchmarkUnavailable) as exc:
-        status = "not_applicable" if isinstance(exc, BenchmarkNotApplicable) else "unavailable"
-        _text(str(exc), "preparation exclusion reason")
-        return BenchmarkResult(name, status, reason=str(exc)), reference
+        return _excluded_result(name, exc), reference
 
     try:
         if verify_timed and not callable(prepared.validate_sample):
@@ -282,6 +309,31 @@ def _measure_candidate(case: BenchmarkCase, name: str, warmup: int, repeats: int
     return BenchmarkResult(name, status, seconds, checks, metadata, peak_bytes, reason), reference
 
 
+def _validate_trials(warmup: int, repeats: int, verify_timed: bool) -> None:
+    if type(warmup) is not int or warmup < 0 or type(repeats) is not int or repeats < 1:
+        raise ValueError("warmup must be a nonnegative integer and repeats must be a positive integer")
+    if type(verify_timed) is not bool:
+        raise TypeError("verify_timed must be a bool")
+
+
+def _report_conditions(values: Mapping[str, Any], verify_timed: bool) -> dict[str, Any]:
+    conditions = _record(values)
+    if verify_timed or "verify_timed" in conditions:
+        conditions["verify_timed"] = verify_timed
+    return conditions
+
+
+def _candidate_names(reference: str, candidates: Iterable[str]) -> tuple[str, ...]:
+    if isinstance(candidates, (str, bytes)):
+        raise TypeError("candidates must be an iterable of names")
+    names = tuple(candidates)
+    for name in names:
+        _text(name, "candidate")
+    if len(set(names)) != len(names):
+        raise ValueError("candidate names must be unique")
+    return tuple(name for name in names if name != reference)
+
+
 def run_benchmark(case: BenchmarkCase, candidates: Iterable[str], *, warmup: int = 2,
                   repeats: int = 5, verify_timed: bool = False) -> BenchmarkReport:
     """Measure reference and candidates independently and retain failed comparisons.
@@ -298,29 +350,16 @@ def run_benchmark(case: BenchmarkCase, candidates: Iterable[str], *, warmup: int
     """
     for label in ("name", "reference", "variable", "timing_scope"):
         _text(getattr(case, label), label)
-    if type(warmup) is not int or warmup < 0 or type(repeats) is not int or repeats < 1:
-        raise ValueError("warmup must be a nonnegative integer and repeats must be a positive integer")
-    if type(verify_timed) is not bool:
-        raise TypeError("verify_timed must be a bool")
+    _validate_trials(warmup, repeats, verify_timed)
     if verify_timed and (not callable(case.compare_reference) or not callable(case.compare)):
         raise ValueError("verify_timed requires both compare_reference and compare")
-    if isinstance(candidates, (str, bytes)):
-        raise TypeError("candidates must be an iterable of names")
-    names = tuple(candidates)
-    for name in names:
-        _text(name, "candidate")
-    if len(set(names)) != len(names):
-        raise ValueError("candidate names must be unique")
-    conditions = _record(case.conditions)
-    if verify_timed or "verify_timed" in conditions:
-        conditions["verify_timed"] = verify_timed
-    order = (case.reference, *(name for name in names if name != case.reference))
+    names = _candidate_names(case.reference, candidates)
+    conditions = _report_conditions(case.conditions, verify_timed)
     results = []
     reference = None
-    for name in order:
+    for name in (case.reference, *names):
         if results and results[0].status != "reference":
-            cause = "failed sample validation" if results[0].status == "mismatch" else "did not run"
-            results.append(BenchmarkResult(name, "not_run", reason=f"Reference {case.reference!r} {cause}"))
+            results.append(_not_run(name, results[0]))
             continue
         result, reference = _measure_candidate(case, name, warmup, repeats, reference, verify_timed=verify_timed)
         results.append(result)

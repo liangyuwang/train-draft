@@ -157,6 +157,34 @@ class TrainingStepBenchmarkTests(unittest.TestCase):
         self.assertEqual(candidate.status, "mismatch")
         self.assertIn("drift.start.weight.first_moment", {c.name for c in candidate.checks if not c.passed})
 
+    def test_each_timed_baseline_must_match_the_untimed_start_exactly(self):
+        import torch
+
+        original = TrainingEngine.train_step
+        starts = 0
+
+        def perturb_start(engine, *args, **kwargs):
+            nonlocal starts
+            result = original(engine, *args, **kwargs)
+            if result.version == 1:
+                starts += 1
+                if starts == 3:  # Untimed baseline, then two timed samples.
+                    entry = engine.store.entries["weight"]
+                    for state in (entry.master, *entry.optimizer_state.values()):
+                        state.copy_(torch.nextafter(state, torch.ones_like(state)))
+            return result
+
+        case = training_step_case(microbatches=2, batch_size=2, width=4, rtol=1, atol=1)
+        with patch.object(TrainingEngine, "train_step", perturb_start):
+            report = run_benchmark(case, [case.variable], warmup=0, repeats=2, verify_timed=True)
+        baseline, candidate = report.results
+        self.assertEqual((baseline.status, candidate.status), ("mismatch", "not_run"))
+        self.assertEqual(len(baseline.seconds), 2)
+        self.assertIn("Timed sample 2", baseline.reason)
+        failed = {check.name for check in baseline.checks if not check.passed}
+        self.assertEqual(failed, {"drift.start.weight.master", "drift.start.weight.first_moment",
+                                  "drift.start.weight.second_moment"})
+
     def test_matching_corruption_cannot_pass_with_a_loose_drift_budget(self):
         original = TrainingEngine.train_step
         for field in ("first_moment", "gpu_weight", "gradient"):

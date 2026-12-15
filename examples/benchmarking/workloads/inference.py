@@ -26,10 +26,13 @@ def _eager_logits(engine, contexts, start):
           torch.random.fork_rng(devices=[])):
         if isinstance(template.config, NanoGPTConfig):
             model = build_model(template.config, attention="eager")
+            # The engine can expose only the tokenizer's prefix of a padded vocabulary.
+            forward_kwargs = {"output_vocab_size": engine.limits.vocab_size}
         else:
             layers = tuple(replace(layer, attention="eager") for layer in template.layer_components)
             model = build_gpt(template.config, replace(template.components, attention="eager"),
                               layer_components=layers)
+            forward_kwargs = {}
         model.to(dtype=adapter.output_dtype).eval()
         # The model template may be on meta or have different weights. Copy
         # the actual version under a reader lease before the full forward.
@@ -43,7 +46,7 @@ def _eager_logits(engine, contexts, start):
                 parameters[name].copy_(lease.tensors[key])
         finally:
             engine.weights.release_weights(lease)
-        return model(contexts)[:, start:].contiguous().unbind(1)
+        return model(contexts, **forward_kwargs)[:, start:].contiguous().unbind(1)
 
 
 def prefix_reuse_case(engine: Any, prompt: Any, continuation: Any, *,
@@ -221,6 +224,7 @@ def prefix_reuse_case(engine: Any, prompt: Any, continuation: Any, *,
     return BenchmarkCase(
         name="inference.prefix_reuse", reference="independent", variable="prefix_strategy",
         conditions={"branches": branches, "prompt_length": length, "decode_steps": steps,
+                    "output_vocab_size": engine.limits.vocab_size,
                     "page_size": cache.page_size, "num_pages": cache.num_pages, "kv_pool_bytes": cache.nbytes,
                     "model_version": engine.model_version, "dtype": str(engine.adapter.output_dtype),
                     "device": str(engine.device), "torch_version": str(torch.__version__),

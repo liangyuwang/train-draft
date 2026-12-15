@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from tierweave.benchmarking import (
-    AccuracyCheck, BenchmarkCase, BenchmarkNotApplicable, BenchmarkUnavailable,
+    AccuracyCheck, BenchmarkCase, BenchmarkNotApplicable, BenchmarkReport, BenchmarkUnavailable,
     PreparedBenchmark, compare_tensors, run_benchmark,
 )
 
@@ -22,6 +22,15 @@ def workload(prepare, compare=exact):
 
 
 class BenchmarkRunnerTests(unittest.TestCase):
+    def test_excluded_report_requires_an_explicit_preparation_exclusion(self):
+        options = dict(case="sum", reference="loop", variable="implementation", candidates=["loop", "builtin"],
+                       conditions={"seed": 7}, warmup=0, repeats=1)
+        with self.assertRaises(TypeError):
+            BenchmarkReport.excluded(RuntimeError("execution failed"), **options)
+        report = BenchmarkReport.excluded(BenchmarkNotApplicable("requires integers"), **options)
+        self.assertEqual([(r.candidate, r.status) for r in report.results],
+                         [("loop", "not_applicable"), ("builtin", "not_run")])
+
     def test_completion_reset_setup_and_checks_are_outside_or_inside_the_declared_boundary(self):
         ticks = 0
         closed = []

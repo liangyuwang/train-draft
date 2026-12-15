@@ -74,6 +74,17 @@ class BenchmarkCommandTests(unittest.TestCase):
             self.assertEqual(status, 1)
             self.assertEqual(body, report.to_dict())
 
+    def test_prefix_preparation_failure_keeps_the_single_report_and_speedup_verdict(self):
+        with patch.dict("sys.modules", {"torch": None}):
+            status, body = self.invoke("prefix-reuse", "--branches", "3", "--steps", "0", "--min-speedup", "1.1")
+        self.assertEqual(status, 1)
+        self.assertFalse(body["performance_passed"])
+        self.assertEqual(body["conditions"]["branches"], 3)
+        self.assertEqual(body["conditions"]["decode_steps"], 0)
+        self.assertEqual([(r["candidate"], r["status"]) for r in body["results"]],
+                         [("independent", "unavailable"), ("fork", "not_run")])
+        self.assertTrue(all(r["median_speedup"] is None for r in body["results"]))
+
     def test_requested_speedup_requires_an_eligible_measured_candidate(self):
         reference = BenchmarkResult("rms_norm", "reference", (4, 5, 6))
         optional = BenchmarkResult("optional", "unavailable", reason="missing library")

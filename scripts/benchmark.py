@@ -13,7 +13,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager, redirect_stdout
+from contextlib import ExitStack, redirect_stdout
 from dataclasses import replace
 import json
 import math
@@ -129,9 +129,13 @@ def source_metadata(root: Path):
     return {"revision": revision, "dirty": dirty}
 
 
-@contextmanager
-def benchmark_case(args):
+def _interactive(args):
     from examples.benchmarking import catalog
+    from tierweave.benchmarking import BenchmarkNotApplicable, BenchmarkReport, BenchmarkUnavailable, run_benchmark
+
+    def measure(case, candidates):
+        case = replace(case, conditions={**case.conditions, **source_metadata(ROOT)})
+        return run_benchmark(case, candidates, warmup=args.warmup, repeats=args.repeats)
 
     options = {"device": args.device, "seed": args.seed}
     options.update({k: getattr(args, k) for k in ("rtol", "atol") if getattr(args, k) is not None})
@@ -139,20 +143,28 @@ def benchmark_case(args):
         case = catalog.training_step_case(workload=args.workload, option=args.option, reference=args.reference,
                                           candidate=args.candidate, microbatches=args.microbatches,
                                           batch_size=args.batch_size, width=args.width, **options)
-        yield case, (case.variable,)
-    elif args.case == "gradient-accumulation":
-        yield catalog.gradient_accumulation_case(elements=args.elements, contributions=args.contributions,
-                                                 **options), ("bfloat16",)
-    elif args.case == "prefix-reuse":
-        with catalog.prefix_model(branches=args.branches, prompt_length=args.prompt_length,
-                                  steps=args.steps, page_size=args.page_size, **options) as case:
-            yield case, ("fork",)
-    elif args.case == "rms-norm":
-        yield catalog.rms_norm_case(shape=tuple(args.shape), dtype=args.dtype, mode=args.mode,
-                                    **options), catalog.rms_norm_candidates()
-    else:
-        yield catalog.attention_training_case(shape=tuple(args.shape), dtype=args.dtype, num_heads=args.heads,
-                                              **options), catalog.attention_training_candidates()
+        return measure(case, (case.variable,))
+    if args.case == "gradient-accumulation":
+        case = catalog.gradient_accumulation_case(elements=args.elements, contributions=args.contributions, **options)
+        return measure(case, ("bfloat16",))
+    if args.case == "prefix-reuse":
+        options.update(branches=args.branches, prompt_length=args.prompt_length, page_size=args.page_size)
+        with ExitStack() as stack:
+            try:
+                case = stack.enter_context(catalog.prefix_model(steps=args.steps, **options))
+            except (BenchmarkNotApplicable, BenchmarkUnavailable) as error:
+                return BenchmarkReport.excluded(
+                    error, case="inference.prefix_reuse", reference="independent", variable="prefix_strategy",
+                    candidates=("fork",), conditions={**options, "decode_steps": args.steps, **source_metadata(ROOT)},
+                    warmup=args.warmup, repeats=args.repeats,
+                )
+            return measure(case, ("fork",))
+        raise RuntimeError("Prefix workload suppressed an execution error")
+    if args.case == "rms-norm":
+        case = catalog.rms_norm_case(shape=tuple(args.shape), dtype=args.dtype, mode=args.mode, **options)
+        return measure(case, catalog.rms_norm_candidates())
+    case = catalog.attention_training_case(shape=tuple(args.shape), dtype=args.dtype, num_heads=args.heads, **options)
+    return measure(case, catalog.attention_training_candidates())
 
 
 def _experiments(args):
@@ -186,7 +198,7 @@ def _experiments(args):
 def main(argv=None) -> int:
     args = arguments(argv)
     try:
-        from tierweave.benchmarking import format_report, run_benchmark
+        from tierweave.benchmarking import format_report
 
         if args.case in ("list", "run"):
             with redirect_stdout(sys.stderr):
@@ -207,9 +219,8 @@ def main(argv=None) -> int:
             return int(result["changes"] is None)
 
         # Optional native implementations may print diagnostics while preparing.
-        with redirect_stdout(sys.stderr), benchmark_case(args) as (case, candidates):
-            case = replace(case, conditions={**case.conditions, **source_metadata(ROOT)})
-            report = run_benchmark(case, candidates, warmup=args.warmup, repeats=args.repeats)
+        with redirect_stdout(sys.stderr):
+            report = _interactive(args)
         body = report.to_dict()
         if args.min_speedup is not None:
             ratios = [r["median_speedup"] for r in body["results"] if r["status"] in ("passed", "mismatch")]

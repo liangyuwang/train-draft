@@ -22,6 +22,11 @@ The [CLI](../scripts/benchmark.py) lists and runs the
 For a custom suite, supply your own registry to the
 [public framework](../tierweave/benchmarking/README.md).
 Unavailable references fail, optional exclusions retain reasons, and mismatches retain timings.
+The [suite tests](../tests/test_benchmark_registry.py) cover exclusions before a case
+opens and verify that later points and seeds still run.
+The [single-case CLI](../tests/test_benchmark_cli.py) and
+[manifest CLI](../tests/test_benchmark_suite_cli.py) retain the report and
+return a failing exit status when the requested device or runtime is unavailable.
 
 ## Computation and training
 
@@ -188,7 +193,9 @@ must match the per-addition recipe exactly. Each versioned export must match
 its new FP32 master exactly. Version and optimizer counters must reach two.
 Completed task records check that streaming and CPU accumulation ran when
 requested. Both paths must start the measured step with identical master weights
-and moments.
+and moments. With `verify_timed=True`, every timed baseline and candidate must
+match the untimed baseline's starting masters and both AdamW moments exactly.
+This check runs after timing and supplements the independent AdamW checks.
 Only the `drift.*` comparisons of final values across policies use the caller's
 tolerances. Defaults are relative 1e-5 and absolute 1e-7, or relative zero
 and absolute 0.001 when changing gradient dtype. The BF16 default is a
@@ -366,8 +373,13 @@ the engine and must keep it exclusively available throughout the comparison.
 
 After the timer stops, the workload checks each sample's CPU logits for
 shape, dtype and finite values, then checks committed lengths and page use.
-A separate observation checks the last prompt logits and every decode step
-within tolerance. The report also counts different argmax decisions.
+By default, a separate observation checks the last prompt logits and every
+decode step within tolerance. With `verify_timed=True`, both strategies also
+compare each timed result to a full-context eager forward using the engine's
+weights. For nanoGPT this forward uses the engine's output vocabulary, which
+can be smaller than the padded model vocabulary. The report records the
+expected width in `conditions.output_vocab_size` and counts different argmax
+decisions.
 An additional untimed prefix-only observation checks the committed prefill
 token count and physical pages before and after fork. This catches a fork
 that duplicates KV even when its logits match, including short prefixes whose

@@ -1,5 +1,24 @@
 # Validation boundaries
 
+## Benchmark preparation and timed checks (2026-12-15)
+
+On macOS 26.5.1 arm64 with Python 3.11.10 and PyTorch 2.5.1, all ten
+[default comparisons](../examples/benchmarking/defaults.json) passed on CPU
+with one warmup and two timed repeats. The [training test](../tests/test_training_step_benchmark.py)
+detected a one-ULP change to the starting master weight and both AdamW moments
+on the second timed baseline and blocked the candidate. The
+[prefix test](../tests/test_prefix_reuse_benchmark.py) checked prefill and
+decode with output vocabulary sizes of 19 and 32 on a 32-token model.
+
+Requesting unavailable CUDA or disabling site packages retained all ten
+reports with exit status 1 and no speedups. The [single-case command](../tests/test_benchmark_cli.py)
+also failed its requested speedup threshold when preparation was unavailable.
+Full CPU/Gloo discovery passed 2,725 of 2,776 tests with 51 skips. After aligning
+the single-case `decode_steps` field across successful and unavailable reports,
+all 169 focused tests passed. With site packages disabled, 52 runner, registry,
+manifest, report and CLI tests passed and 10 skipped. No GPU execution or
+throughput comparison was performed.
+
 ## Configuration, transfer ownership and checkpoint retries
 
 On 2026-12-15, full CPU/Gloo discovery passed 2,646 of 2,697 tests.
