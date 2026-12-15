@@ -37,6 +37,7 @@ class _Binding:
     validate: Callable[[BenchmarkPoint], None] | None
     candidates: tuple[str, ...] | None
     optional_parameters: Mapping[str, type]
+    distributed: bool
 
 
 class BenchmarkRegistry:
@@ -47,7 +48,7 @@ class BenchmarkRegistry:
 
     def register(self, workload: str, factory: Callable, *,
                  validate: Callable[[BenchmarkPoint], None] | None = None,
-                 candidates: Iterable[str] | None = None,
+                 candidates: Iterable[str] | None = None, distributed: bool = False,
                  optional_parameters: Mapping[str, type] | None = None) -> None:
         """Bind factory(point, *, seed, device). Only validate runs during discovery.
 
@@ -70,7 +71,13 @@ class BenchmarkRegistry:
             _identifier(key)
             if kind not in (str, int, bool):
                 raise ValueError(f"Expected str, int or bool for optional parameter {key!r}")
-        self._bindings[workload] = _Binding(factory, validate, names, optional)
+        if type(distributed) is not bool:
+            raise TypeError("distributed must be a bool")
+        self._bindings[workload] = _Binding(factory, validate, names, optional, distributed)
+
+    @property
+    def distributed_workloads(self) -> frozenset[str]:
+        return frozenset(name for name, binding in self._bindings.items() if binding.distributed)
 
     def _expand(self, spec: BenchmarkDefinition):
         binding = self._bindings.get(spec.workload)

@@ -27,6 +27,7 @@ Only constructing a selected implementation loads its dependencies.
 
 from ..config import ComponentFactory
 from .registry import (
+    ComponentComparison, ComponentTrial, BenchmarkExemption,
     COMPONENT_MODES, ComponentBenchmark, ComponentInfo, get_component_info, list_components,
     register_component, resolve_components, use_components, bind_component_contract, get_component_binding,
 )
@@ -55,7 +56,8 @@ from .ffn import (
 from .norm import liger_rms_norm, rms_norm, torch_rms_norm
 
 
-__all__ = ("ComponentFactory", "COMPONENT_MODES", "ComponentBenchmark", "ComponentInfo",
+__all__ = ("ComponentComparison", "ComponentTrial", "BenchmarkExemption",
+           "ComponentFactory", "COMPONENT_MODES", "ComponentBenchmark", "ComponentInfo",
            "register_component", "use_components",
            "ComponentContract", "ComponentCommunication", "BoundComponentContract",
            "bind_component_contract", "get_component_binding",

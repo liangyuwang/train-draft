@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from contextlib import contextmanager, ExitStack
+from contextlib import contextmanager, ExitStack, nullcontext
 from dataclasses import asdict, replace
 from hashlib import sha256
 import json
@@ -183,18 +183,35 @@ def logical_group_outputs(trial, precision):
         trial.close()
 
 
+class _Local:
+    """Use the same trial lifecycle without any distributed calls."""
+
+    rank, ranks, group = 0, (0,), None
+
+    @staticmethod
+    def local_step(stage, *, preparing=False):
+        return nullcontext()
+
+
 def group_case(*, operation, baseline, candidates, seed, device, reference_dtype, performance_baseline,
-               process_group, conditions, timing_scope, prepare, signatures=None, rtol=0., atol=0.):
+               process_group, conditions, timing_scope, prepare, signatures=None, rtol=0., atol=0.,
+               distributed=True, backends=(), devices=("cpu", "cuda")):
     """Build a comparison that borrows an initialized group only when measured."""
-    participants = _Participants(process_group, device, dict(signatures or {}))
+    participants = _Participants(process_group, device, dict(signatures or {})) if distributed else _Local()
     anchor = f"{baseline}.{reference_dtype}"
     if anchor in candidates:
         raise ValueError(f"Reference label {anchor!r} conflicts with an implementation")
 
     @contextmanager
     def open_case(name):
-        participants.connect()
-        import torch
+        if distributed:
+            participants.connect()
+            if backends and participants.backend not in backends:
+                raise BenchmarkNotApplicable(f"Supported process group backends: {backends}")
+        try:
+            import torch
+        except ImportError as error:
+            raise BenchmarkUnavailable(str(error)) from error
 
         high = name == anchor
         precision = reference_dtype if high else None
@@ -202,6 +219,8 @@ def group_case(*, operation, baseline, candidates, seed, device, reference_dtype
             with participants.local_step("Preparation", preparing=True):
                 if name not in (anchor, baseline, *candidates):
                     raise ValueError(f"Unknown implementation {name!r} for {operation}")
+                if not high and device.split(":")[0] not in devices:
+                    raise BenchmarkNotApplicable(f"Supported devices: {devices}")
                 target = target_device(torch, "cpu" if high else device)
                 cuda = target.type == "cuda"
                 if cuda:
@@ -209,8 +228,11 @@ def group_case(*, operation, baseline, candidates, seed, device, reference_dtype
                 stack.enter_context(torch.inference_mode(False))
                 stack.enter_context(torch.set_grad_enabled(not high))
                 stack.enter_context(torch.autocast(target.type, enabled=False))
-                trial = prepare("reference" if high else name, participants.group, target,
-                                participants.rank, len(participants.ranks), precision, seed)
+                try:
+                    trial = prepare("reference" if high else name, participants.group, target,
+                                    participants.rank, len(participants.ranks), precision, seed)
+                except ImportError as error:
+                    raise BenchmarkUnavailable(str(error)) from error
                 if isinstance(trial, str):
                     raise BenchmarkNotApplicable(trial)
                 stack.callback(trial.close)
@@ -268,5 +290,5 @@ def group_case(*, operation, baseline, candidates, seed, device, reference_dtype
         timing_scope=timing_scope, prepare=open_case, prepare_reference=lambda: open_case(anchor),
         compare=lambda reference, actual: _compare(reference[0], actual, rtol=rtol, atol=atol),
         compare_reference=lambda reference, actual: _compare(reference[1], actual[0]),
-        performance_baseline=performance_baseline, participants=participants,
+        performance_baseline=performance_baseline, participants=participants if distributed else None,
     )

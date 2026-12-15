@@ -24,6 +24,7 @@ from typing import Any, Callable, Mapping, TypeVar, cast
 
 from ..config import ComponentFactory, GPTComponents
 from .contracts import COMPONENT_MODES, BoundComponentContract, ComponentContract
+from ....core.comparison import Trial as ComponentTrial
 from ....core.communication import GroupSpec
 from ....core.precision import _PORT_DTYPES, _dtype_map
 
@@ -127,6 +128,58 @@ class ComponentBenchmark:
 
 
 @dataclass(frozen=True)
+class BenchmarkExemption:
+    """Document a selector or alias whose implementations are already measured."""
+
+    reason: str
+    covered_by: tuple[str, ...] = ()
+
+    def __post_init__(self):
+        _text(self.reason, "Exemption reason")
+        object.__setattr__(self, "covered_by", _strings(self.covered_by, "Covered by"))
+
+
+@dataclass(frozen=True)
+class ComponentComparison:
+    """Another execution boundary for an existing logical reference, shared by participating factories."""
+
+    name: str
+    workload: str
+    reference: str
+    logical: str
+    defaults: Mapping[str, str | int | bool]
+    inputs: Callable = field(repr=False)
+    backends: tuple[str, ...] = ()
+    devices: tuple[str, ...] = ("cpu", "cuda")
+    requires_buffer: bool = False
+
+    def __post_init__(self):
+        for key in ("name", "workload", "reference", "logical"):
+            _text(getattr(self, key), key)
+        if not callable(self.inputs) or not isinstance(self.defaults, Mapping):
+            raise TypeError("Expected a comparison input factory and defaults")
+        defaults = dict(self.defaults)
+        for key, value in defaults.items():
+            _text(key, "Comparison parameter")
+            if type(value) not in (str, int, bool):
+                raise TypeError("Comparison settings must be scalars")
+        object.__setattr__(self, "defaults", MappingProxyType(defaults))
+        for key in ("backends", "devices"):
+            object.__setattr__(self, key, _strings(getattr(self, key), key))
+        if not self.devices or type(self.requires_buffer) is not bool:
+            raise ValueError("Expected comparison devices and a boolean buffer requirement")
+
+    def __reduce__(self):
+        return type(self), (self.name, self.workload, self.reference, self.logical, dict(self.defaults),
+                            self.inputs, self.backends, self.devices, self.requires_buffer)
+
+    def to_dict(self):
+        return {"name": self.name, "workload": self.workload, "reference": self.reference,
+                "logical": self.logical, "defaults": dict(self.defaults), "backends": list(self.backends),
+                "devices": list(self.devices), "requires_buffer": self.requires_buffer}
+
+
+@dataclass(frozen=True)
 class ComponentInfo:
     """Declared capabilities, separately from local availability or validation.
 
@@ -161,6 +214,8 @@ class ComponentInfo:
     parameter_layout_kind: str = "unknown"
     operation: str | None = None
     benchmark: ComponentBenchmark | None = None
+    comparisons: tuple[ComponentComparison, ...] = ()
+    benchmark_exemption: BenchmarkExemption | None = None
 
     def __post_init__(self) -> None:
         _kind(self.kind)
@@ -182,6 +237,17 @@ class ComponentInfo:
                 raise TypeError("Expected a ComponentBenchmark declaration")
             if self.operation is None:
                 raise ValueError("A component benchmark requires a mathematical operation")
+        comparisons = tuple(self.comparisons)
+        if any(not isinstance(item, ComponentComparison) for item in comparisons):
+            raise TypeError("Expected ComponentComparison entries")
+        if len({item.workload for item in comparisons}) != len(comparisons):
+            raise ValueError("Duplicate component comparison")
+        object.__setattr__(self, "comparisons", comparisons)
+        if self.benchmark_exemption is not None:
+            if not isinstance(self.benchmark_exemption, BenchmarkExemption):
+                raise TypeError("Expected a BenchmarkExemption")
+            if self.benchmark or comparisons or self.operation or self.name in self.benchmark_exemption.covered_by:
+                raise ValueError("An exempt component cannot declare a comparison or cover itself")
         if self.parameter_layout_recipe is not None:
             _text(self.parameter_layout_recipe, "Parameter layout recipe")
         if self.parameter_layout_kind not in ("direct", "packed", "unknown"):
@@ -201,6 +267,14 @@ class ComponentInfo:
             if {mode for item in contracts for mode in item.modes} != set(self.modes):
                 raise ValueError("Component contracts must cover exactly its declared modes")
             object.__setattr__(self, "contracts", contracts)
+
+    @property
+    def benchmark_status(self) -> str:
+        if self.benchmark is not None or self.comparisons:
+            return "declared"
+        if self.benchmark_exemption:
+            return "covered" if self.benchmark_exemption.covered_by else "exempt"
+        return "missing"
 
     def supports(self, mode: str) -> bool:
         _mode(mode)
@@ -242,6 +316,10 @@ class ComponentInfo:
                 "dependencies": list(self.dependencies), "devices": list(self.devices),
                 "dtypes": list(self.dtypes), "constraints": list(self.constraints),
                 "parameter_schema": self.parameter_schema, "operation": self.operation,
+                "benchmark_status": self.benchmark_status,
+                "comparisons": [c.to_dict() for c in self.comparisons],
+                "benchmark_exemption": None if self.benchmark_exemption is None else {
+                    "reason": self.benchmark_exemption.reason, "covered_by": list(self.benchmark_exemption.covered_by)},
                 "benchmark": self.benchmark.to_dict() if self.benchmark is not None else None,
                 "parameter_layout_kind": self.parameter_layout_kind,
                 "parameter_layout_recipe": self.parameter_layout_recipe,
@@ -260,6 +338,8 @@ def register_component(
     parameter_layout_kind: str = "unknown",
     operation: str | None = None,
     benchmark: ComponentBenchmark | None = None,
+    comparisons: tuple[ComponentComparison, ...] = (),
+    benchmark_exemption: BenchmarkExemption | None = None,
 ) -> Callable[[ComponentFactory], ComponentFactory]:
     """Register a fresh-module factory and its explicit capabilities.
 
@@ -272,7 +352,7 @@ def register_component(
     """
     info = ComponentInfo(kind, name, modes, backend, dependencies, devices, dtypes, constraints,
                          parameter_schema, contracts, parameter_layout_recipe, parameter_layout_kind, operation,
-                         benchmark)
+                         benchmark, comparisons, benchmark_exemption)
 
     def register(factory: ComponentFactory) -> ComponentFactory:
         if not callable(factory):
@@ -453,6 +533,7 @@ def use_components(**overrides: str | ComponentFactory) -> Callable[[_Factory], 
     return decorate
 
 
-__all__ = ("COMPONENT_MODES", "ComponentInfo", "register_component", "get_component_info",
+__all__ = ("ComponentComparison", "ComponentTrial", "BenchmarkExemption", "ComponentBenchmark",
+           "COMPONENT_MODES", "ComponentInfo", "register_component", "get_component_info",
            "list_components", "resolve_components", "use_components", "bind_component_contract",
            "get_component_binding")

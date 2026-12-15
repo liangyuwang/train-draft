@@ -221,19 +221,23 @@ def _world(device):
 def _experiments(args):
     from tierweave import communication
     from tierweave.benchmarking import (
-        BenchmarkRegistry, GroupBenchmark, list_benchmarks, register_benchmarks, run_manifest,
+        BenchmarkRegistry, list_benchmarks, register_benchmarks, run_manifest,
     )
     from tierweave.benchmarking.schema import read_manifest
 
-    sources = [communication]
-    builtin = args.builtin or args.distributed
-    if args.builtin and not args.distributed:
-        # A standalone model checkout may omit the training layer altogether.
-        from importlib.util import find_spec
-        from tierweave.modeling import gpt
+    from importlib.util import find_spec
 
-        sources.insert(0, gpt)
-        if find_spec("tierweave.training") is not None:
+    sources = [communication]
+    builtin = args.builtin or (args.distributed and args.manifest is None)
+    if builtin:
+        # The default distributed sweep contains only primitives. Other
+        # group workloads may require specific group sizes or resources.
+        if (not args.distributed or args.case == "list" or args.name or args.manifest) and (
+                find_spec("tierweave.modeling") is not None):
+            from tierweave.modeling import gpt
+
+            sources.insert(0, gpt)
+        if not args.distributed and find_spec("tierweave.training") is not None:
             from tierweave.training import optimizers
 
             sources.append(optimizers)
@@ -250,7 +254,8 @@ def _experiments(args):
                 benchmarks = [item for item in benchmarks if backend in item.declaration.backends
                               and not item.declaration.requires_buffer]
             else:
-                benchmarks = [item for item in benchmarks if not isinstance(item, GroupBenchmark)]
+                benchmarks = [item for item in benchmarks if not item.distributed
+                              and args.device.split(":")[0] in getattr(item.declaration, "devices", ("cpu", "cuda"))]
         manifest = {"schema_version": 1, "benchmarks": [bench.default_experiment() for bench in benchmarks]}
         label = "builtin"
     else:
@@ -260,16 +265,23 @@ def _experiments(args):
         manifest = read_manifest(args.manifest or DEFAULTS)
         label = str(args.manifest) if args.manifest else DEFAULTS.relative_to(ROOT).as_posix()
         benchmarks = [item for source in sources for item in list_benchmarks(source)] if builtin else ()
-    workloads = {bench.workload: bench for bench in benchmarks} if builtin else None
+    if args.distributed and builtin:
+        benchmarks = [item for item in benchmarks if item.distributed]
+    entries = {bench.workload: bench for bench in benchmarks}
+    workloads = entries if builtin else registry.distributed_workloads if args.distributed else None
     if args.case == "list":
         items = []
         for point in registry.resolve(manifest, workloads=workloads):
             spec = point.definition
             row = {"manifest": label, "name": spec.name, "workload": spec.workload, "label": point.label}
-            if workloads is not None:
-                bench = workloads[spec.workload]
+            if spec.workload in registry.distributed_workloads:
+                row["distributed"] = True
+            if builtin:
+                bench = entries[spec.workload]
                 row.update(operation=bench.operation, reference=bench.reference, candidates=list(spec.candidates))
-                if isinstance(bench, GroupBenchmark):
+                if hasattr(bench.declaration, "devices"):
+                    row["devices"] = list(bench.declaration.devices)
+                if bench.distributed:
                     row.update(distributed=True, backends=list(bench.declaration.backends),
                                requires_buffer=bench.declaration.requires_buffer)
             items.append(row)
@@ -282,7 +294,7 @@ def _experiments(args):
 
     selected = registry.resolve(manifest, name=args.name, overrides=args.override, workloads=workloads)
     if not args.distributed:
-        groups = {item.workload for item in list_benchmarks(communication)}
+        groups = registry.distributed_workloads
         if any(point.definition.workload in groups for point in selected):
             raise ValueError("Group measurements require --distributed on all participating ranks")
     source = source_metadata(ROOT)

@@ -328,3 +328,20 @@ model. Runtime measurements of a real step can calibrate those estimates.
 Host spans and CUDA transfer-lane timings are collected by the execution
 backend. [Runtime profiling](../../docs/runtime_profiling.md) ·
 [Planning with measured costs](../../docs/planning.md#feeding-measured-costs-into-task-scheduling)
+
+### Prepared module comparisons
+
+`PreparedModuleBenchmark` connects one complete logical reference to a
+stateful or parallel execution. A declaration can select local devices or
+group backends. Use `case(resources=...)` or pass an explicit workload-to-resource
+mapping as `resources` to `register_benchmarks`. The owner supplies setup, reset,
+observation and cleanup. Python resources are never loaded from JSON.
+The default reference uses FP32, or FP64 for FP64 inputs. The optional Python
+`rtol` and `atol` are nonnegative finite values for timed comparisons.
+`reference_outputs` checks the logical CPU result without creating a group.
+
+Register composed experiments with `distributed=True` when every participant
+must execute the same schedule. Select them with `--distributed` and a manifest.
+Unqualified local runs omit distributed and device-incompatible defaults.
+Unqualified distributed runs preserve the communication sweep. Name a module
+explicitly to supply its required parallel layout.

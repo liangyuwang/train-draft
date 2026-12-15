@@ -1,11 +1,13 @@
 """Bind owner-declared comparisons to the runner without importing a model or backend."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+import math
 from typing import Any, Callable, Mapping, Protocol
 
 from .groups import group_case, logical_group_outputs
 from .modules import ModuleSource, activation_shape, local_module_case
+from .projection import project_parameters, project_reference
 from .registry import BenchmarkPoint, BenchmarkRegistry
 from .runner import BenchmarkCase
 from .schema import Scalar, _identifier
@@ -46,6 +48,7 @@ class _GroupSource(Protocol):
 
 class _Comparison:
     declaration: _Declaration
+    distributed = False
 
     @property
     def workload(self) -> str:
@@ -83,6 +86,9 @@ class _Comparison:
 @dataclass(frozen=True)
 class ModuleBenchmark(_Comparison):
     """One comparison and its local and registered modules, including any registered reference."""
+
+    project_parameters = staticmethod(project_parameters)
+    project_reference = staticmethod(project_reference)
 
     source: ModuleSource
     kind: str
@@ -233,6 +239,8 @@ class TensorBenchmark(_NamedComparison):
 class GroupBenchmark(_NamedComparison):
     """A comparison over an explicitly initialized, caller-owned group."""
 
+    distributed = True
+
     def _setup(self, seed, precision, options):
         if type(seed) is not int or not 0 <= seed < 2**63:
             raise ValueError("seed must be an integer in [0, 2**63)")
@@ -265,13 +273,89 @@ class GroupBenchmark(_NamedComparison):
             return logical_group_outputs(trial, reference_dtype)
 
 
+@dataclass(frozen=True)
+class PreparedModuleBenchmark(_Comparison):
+    """A stateful or distributed module with a separate, complete logical reference."""
+
+    declaration: _Declaration
+    logical: ModuleBenchmark
+    candidates: tuple[str, ...]
+    signatures: Mapping[str, Any]
+    resources: Any = None
+
+    @property
+    def operation(self):
+        return self.workload
+
+    @property
+    def distributed(self):
+        return bool(self.declaration.backends)
+
+    def _from_parameters(self, parameters, **settings):
+        return self.case(**parameters, **settings)
+
+    def _setup(self, options, resources, seed, precision):
+        if type(seed) is not int or not 0 <= seed < 2**63:
+            raise ValueError("seed must be an integer in [0, 2**63)")
+        settings = {**self.declaration.defaults, **options}
+        if settings.keys() != self.declaration.defaults.keys() or any(
+                type(v) is not type(self.declaration.defaults[k]) for k, v in settings.items()):
+            raise ValueError(f"Expected parameters matching {dict(self.declaration.defaults)}")
+        if precision is None:
+            precision = "float64" if settings.get("dtype") == "float64" else "float32"
+        if precision not in ("float32", "float64"):
+            raise ValueError("reference_dtype must be float32 or float64")
+        context = self.resources if resources is None else resources
+        setup = dict(self.declaration.inputs(logical=self.logical, resources=context, **settings))
+        setup["conditions"] = {**settings, **setup.get("conditions", {}), "logical_reference": self.logical.workload}
+        return precision, setup
+
+    def reference_outputs(self, *, rank=0, size=None, seed=2026, reference_dtype=None, **options):
+        """Check the local projection of the full reference without a process group or device runtime."""
+        if size is None:
+            size = 2 if self.distributed else 1
+        if (type(size) is not int or (size < 2 if self.distributed else size != 1)
+                or type(rank) is not int or not 0 <= rank < size):
+            raise ValueError("Invalid participant index or size for this comparison")
+        precision, setup = self._setup(options, None, seed, reference_dtype)
+        import torch
+
+        with torch.inference_mode(False), torch.no_grad(), torch.autocast("cpu", enabled=False):
+            trial = setup["prepare"]("reference", None, torch.device("cpu"), rank, size, precision, seed)
+            return logical_group_outputs(trial, precision)
+
+    def case(self, *, device="cpu", seed=2026, process_group=None, resources=None,
+             reference_dtype=None, performance_baseline=None, rtol=None, atol=None, **options):
+        validate_device(device)
+        if process_group is not None and not self.distributed:
+            raise ValueError("A local comparison cannot accept a process group")
+        if performance_baseline is not None and performance_baseline not in (self.reference, *self.candidates):
+            raise ValueError(f"Unknown performance baseline {performance_baseline!r}")
+        precision, setup = self._setup(options, resources, seed, reference_dtype)
+        for key, value in (("rtol", rtol), ("atol", atol)):
+            if value is not None:
+                if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+                    raise ValueError(f"{key} must be finite and nonnegative")
+                setup[key] = value
+        return group_case(operation=self.operation, baseline=self.reference, candidates=self.candidates,
+                          seed=seed, device=device, reference_dtype=precision, process_group=process_group,
+                          performance_baseline=performance_baseline, signatures=self.signatures,
+                          distributed=self.distributed, backends=self.declaration.backends,
+                          devices=self.declaration.devices, **setup)
+
+
 Source = ModuleSource | _TensorSource | _GroupSource
-Comparison = ModuleBenchmark | TensorBenchmark | GroupBenchmark
+Comparison = ModuleBenchmark | TensorBenchmark | GroupBenchmark | PreparedModuleBenchmark
 
 
 def _module_benchmarks(source: ModuleSource):
-    families = {}
+    families, comparisons, logical = {}, {}, {}
     for info in source.list_components():
+        for spec in getattr(info, "comparisons", ()):
+            declaration, members = comparisons.setdefault(spec.workload, (spec, {}))
+            if spec != declaration or info.name in members:
+                raise ValueError(f"Conflicting component comparison for {spec.workload}")
+            members[info.name] = info
         if info.benchmark is not None:
             families.setdefault((info.kind, info.operation), {})[info.name] = info
 
@@ -291,7 +375,17 @@ def _module_benchmarks(source: ModuleSource):
         workload = declaration.workload
         if not {"dtype", *declaration.shape_fields}.issubset(declaration.defaults):
             raise ValueError(f"{workload} requires shape and dtype defaults")
-        yield ModuleBenchmark(source, kind, operation, declaration, candidates)
+        entry = ModuleBenchmark(source, kind, operation, declaration, candidates)
+        logical[entry.workload] = entry
+        yield entry
+    for spec, members in comparisons.values():
+        base = logical.get(spec.logical)
+        if base is None or any(member.kind != base.kind for member in members.values()):
+            raise ValueError(f"Expected a matching logical reference for {spec.workload}")
+        names = tuple(_identifier(name) for name in members if name != spec.reference)
+        if not names or _identifier(spec.reference) == "reference" or "reference" in names:
+            raise ValueError(f"Invalid implementations for {spec.workload}")
+        yield PreparedModuleBenchmark(spec, base, names, {name: info.to_dict() for name, info in members.items()})
 
 
 def list_benchmarks(source: Source) -> tuple[Comparison, ...]:
@@ -318,7 +412,8 @@ def list_benchmarks(source: Source) -> tuple[Comparison, ...]:
             if len(labels) < 2 or len(set(labels)) != len(labels):
                 raise ValueError(f"Invalid implementations for {workload}")
         if {"shape", "device", "seed", "rtol", "atol", "reference", "reference_dtype",
-                "performance_baseline", "logical_operands"}.intersection(declaration.defaults):
+                "performance_baseline", "logical_operands", "process_group", "resources", "logical"
+                }.intersection(declaration.defaults):
             raise ValueError(f"{workload} declares a reserved comparison setting")
         benchmarks[workload] = item
     return tuple(benchmarks.values())
@@ -332,11 +427,18 @@ def get_benchmark(source: Source, workload: str) -> Comparison:
     raise ValueError(f"Unknown benchmark {workload!r}")
 
 
-def register_benchmarks(registry: BenchmarkRegistry, source: Source) -> tuple[Comparison, ...]:
+def register_benchmarks(registry: BenchmarkRegistry, source: Source, *,
+                        resources: Mapping[str, Any] | None = None) -> tuple[Comparison, ...]:
     """Bind the current comparisons to a caller-owned registry and return the same snapshot."""
     benchmarks = list_benchmarks(source)
+    if resources:
+        supported = {item.workload for item in benchmarks if isinstance(item, PreparedModuleBenchmark)}
+        if set(resources) - supported:
+            raise ValueError("Resources require a declared prepared module comparison")
+        benchmarks = tuple(replace(item, resources=resources[item.workload]) if item.workload in resources else item
+                           for item in benchmarks)
     for benchmark in benchmarks:
         registry.register(benchmark.workload, benchmark._build, validate=benchmark._validate,
-                          candidates=benchmark.candidates,
+                          candidates=benchmark.candidates, distributed=benchmark.distributed,
                           optional_parameters={"reference_dtype": str, "performance_baseline": str})
     return benchmarks

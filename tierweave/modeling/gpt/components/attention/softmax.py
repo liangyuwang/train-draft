@@ -81,7 +81,7 @@ from .....communication.binding import BoundCommunication, bind_communication
 from .....communication.backends.torch_distributed import group_device
 from ..contracts import ComponentCommunication
 from ..precision_recipes import _channel, _matching_contracts
-from ..registry import ComponentBenchmark, register_component
+from ..registry import BenchmarkExemption, ComponentBenchmark, register_component
 from ..utils import (
     _validate_process_group,
     _parameter_check_values, _prepared_linear, _quantized_contracts, _quantized_linear,
@@ -286,7 +286,8 @@ def _attention(config: GPTConfig, *, sdpa: bool, linear_factory: Callable[..., A
 
 
 @register_component(
-    "attention", "auto", modes=("training", "prefill", "decode"), backend="torch",
+    "attention", "auto", benchmark_exemption=BenchmarkExemption("dispatch_only", ("sdpa", "flashinfer")),
+    modes=("training", "prefill", "decode"), backend="torch",
     contracts=_matching_contracts(
         "tierweave.attention.auto", modes=("training", "prefill", "decode"),
         forward_guarantees={"attention_arithmetic": "backend_defined", "projection_arithmetic": "backend_defined"},

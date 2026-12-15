@@ -49,9 +49,11 @@ class BenchmarkSuiteCommandTests(unittest.TestCase):
             failed = json.loads(self.invoke("run", "--builtin", expected=1))
         builtins = {bench.workload: bench for source in (gpt, optimizers, communication)
                     for bench in list_benchmarks(source)}
-        self.assertEqual(groups, [r for r in rows if r.get("distributed")])
+        self.assertEqual(groups, [r for r in rows if r["workload"].startswith("communication.")])
+        self.assertEqual(json.loads(self.invoke("list", "--builtin", "--distributed", "--format", "json")),
+                         [r for r in rows if r.get("distributed")])
         self.assertEqual({r["workload"] for r in groups}, {b.workload for b in list_benchmarks(communication)})
-        self.assertEqual([r["label"] for r in rows if not r.get("distributed")],
+        self.assertEqual([r["label"] for r in rows if not r.get("distributed") and "cpu" in r.get("devices", ["cpu"])],
                          [r["label"] for r in failed["reports"]])
         self.assertTrue(all(r["results"][0]["status"] == "unavailable" for r in failed["reports"]))
         self.assertEqual({r["workload"] for r in rows}, set(builtins))
@@ -116,7 +118,8 @@ class BenchmarkSuiteCommandTests(unittest.TestCase):
         args = ("run", "--builtin", "--warmup", "0", "--repeats", "1")
         body = json.loads(self.invoke(*args))
         rows = json.loads(self.invoke("list", "--builtin", "--format", "json"))
-        self.assertEqual([r["label"] for r in body["reports"]], [r["label"] for r in rows if not r.get("distributed")])
+        expected = [r["label"] for r in rows if not r.get("distributed") and "cpu" in r.get("devices", ["cpu"])]
+        self.assertEqual([r["label"] for r in body["reports"]], expected)
         self.assertTrue(all(r["conditions"]["verify_timed"] for r in body["reports"]))
         overridden = json.loads(self.invoke(*args, "--name", "causal_attention_training",
                                             "--override", '{"parameters":{"num_heads":2,"hidden_size":16}}'))

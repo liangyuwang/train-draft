@@ -60,7 +60,12 @@ class LogicalReferenceTests(unittest.TestCase):
         import torch
 
         rng = torch.get_rng_state()
+        from tierweave.benchmarking import ModuleBenchmark
+
         for item in list_benchmarks(gpt):
+            if not isinstance(item, ModuleBenchmark):
+                self.assertIsInstance(item.logical, ModuleBenchmark)
+                continue
             with self.subTest(workload=item.workload):
                 options = dict(item.declaration.defaults)
                 shape = tuple(options.pop(key) for key in item.declaration.shape_fields)

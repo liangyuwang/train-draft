@@ -23,6 +23,7 @@ do not import one another.
 tierweave/
   __init__.py              Minimal graph API
   core/
+    comparison.py          Trial lifecycle shared by operation owners
     model_state.py         Tensor-free state geometry and model computation-view protocols
     cache.py               Observable metadata mappings and copy-on-write snapshots
     execution_bindings.py  Fresh execution bindings over shared task descriptors

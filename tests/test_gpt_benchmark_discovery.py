@@ -68,7 +68,12 @@ class GPTBenchmarkDiscoveryTests(unittest.TestCase):
                 spec = point.definition
                 item = benchmarks[spec.workload]
                 case = item.case()
-                assert case.name == item.operation and case.reference == spec.baseline
+                assert case.name == item.operation
+                if case.timed_reference is not None:
+                    assert case.timed_reference == spec.baseline
+                    assert case.reference == spec.baseline + "." + case.conditions["reference_dtype"]
+                else:
+                    assert case.reference == spec.baseline
                 assert spec.candidates == tuple(name for name in item.candidates if name != item.reference)
             norm, attention = registry.resolve("manifest.json")
             for point, candidate in ((norm, "torch_rms_norm"), (attention, "sdpa")):

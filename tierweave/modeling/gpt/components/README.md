@@ -270,3 +270,18 @@ catalogue, [precision contracts](../../../../docs/precision.md) for recipe bindi
 and [parameter layouts](../../../../docs/parameter_layouts.md) for logical versus
 physical storage. Keep the family index and registration current when adding
 an implementation.
+
+### Additional execution boundaries
+
+A factory may join one or more `ComponentComparison` declarations through
+`register_component(..., comparisons=(... ,))`. Each names a distinct workload
+and a local `logical` reference. Share a declaration across implementations
+with the same inputs, timing boundary and checks. An empty `backends` tuple
+selects local execution. Other comparisons borrow a process group. The
+trusted input factory receives the logical comparison and optional resources
+from the caller. Neither is a manifest setting.
+
+Use `benchmark_exemption=BenchmarkExemption(reason, covered_by)` for selectors
+such as `auto`. The named paths still need selection and correctness tests.
+`ComponentInfo.benchmark_status` distinguishes declared, covered, exempt and
+missing declarations. It describes registration, not measured coverage.
