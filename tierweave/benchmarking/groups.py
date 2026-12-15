@@ -102,6 +102,9 @@ class _Participants:
             failure = {1: BenchmarkNotApplicable, 2: BenchmarkUnavailable, 3: RuntimeError}[max(votes)]
             raise failure(f"{stage} failed on {details}") from error
 
+    def collect_resources(self, report):
+        return {"unit": "bytes", "by_rank": dict(zip(map(str, self.ranks), self._records(report), strict=True))}
+
     def maximum(self, seconds):
         import torch
         import torch.distributed as dist
@@ -302,9 +305,11 @@ def group_case(*, operation, baseline, candidates, seed, device, reference_dtype
                         validate(sample)
                 return checked[1]
 
+            count_bytes = getattr(trial, "resource_bytes", None)
             yield PreparedBenchmark(reference if high else trial.run, synchronize=sync, before_each=reset,
                                     validate_sample=validate, snapshot=snapshot, metadata=metadata,
-                                    metrics=getattr(trial, "metrics", ()))
+                                    metrics=getattr(trial, "metrics", ()),
+                                    resource_bytes=(lambda: count_bytes(checked[1])) if count_bytes and not high else None)
             # Vote only after a normal run. On a transport failure the stack
             # unwinds locally without scheduling another collective.
             with participants.local_step("Cleanup"):

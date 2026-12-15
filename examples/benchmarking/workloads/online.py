@@ -16,7 +16,7 @@ from tierweave.inference import (
 )
 from tierweave.modeling.gpt import GPTComponents, GPTConfig, build_gpt
 
-from .inference import _greedy_burst, compare_greedy_sequences
+from .inference import _greedy_burst, _inference_bytes, compare_greedy_sequences
 from .inference_stages import _positive
 
 
@@ -128,7 +128,8 @@ def scoring_case(*, batch_size, sequence_length, mode, top_k=None, device="cpu",
                 cloned = TokenScores(*(None if item is None else item.clone() for item in scores))
                 return cloned, expected
 
-            yield PreparedBenchmark(run=run, snapshot=snapshot, validate_sample=validate, metadata=metadata)
+            yield PreparedBenchmark(run=run, snapshot=snapshot, validate_sample=validate, metadata=metadata,
+                                    resource_bytes=lambda: _inference_bytes(engine))
 
     def check(left, right):
         yield compare_tensors(mode, left.values, right.values, rtol=1e-5, atol=1e-5)
@@ -211,7 +212,8 @@ def serving_case(*, batch_size, prompt_length, steps, page_size, chunk_size, dev
             def snapshot(sample):
                 return [result.token_ids for result in sample[1]], expected
 
-            yield PreparedBenchmark(run=run, snapshot=snapshot, validate_sample=validate, metadata=metadata)
+            yield PreparedBenchmark(run=run, snapshot=snapshot, validate_sample=validate, metadata=metadata,
+                                    resource_bytes=lambda: _inference_bytes(engine))
 
     metrics = (
         Metric("ttft", "s", "Burst submission to each request's first token publication",

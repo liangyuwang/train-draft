@@ -68,6 +68,29 @@ may fall outside that span. Completed wall time still determines ranking.
 Compare runs with identical settings. Python callers can pass
 `measurement=Measurement("stable", rounds=4, min_seconds=1)` to either runner.
 
+## Resource observations
+
+Use `--resources` or `Measurement(resources=True)` to open one fresh fixture
+per eligible timed implementation after all timing rounds. The extra call
+uses the same reset, work, completion and structural checks. It contributes
+no timing samples. Distributed reports keep each rank's observations.
+The existing owner-provided `peak_bytes` fields retain their original scopes.
+
+| Source | Examples |
+| --- | --- |
+| `observed` | Tensor payloads, allocated KV pool, native PyTorch allocator peak deltas and staging peaks |
+| `declared` | Planned engine capacity and workspace with a known bound |
+| `estimated` | Logical upper bounds on call payloads |
+
+Allocator observations include allocated and reserved bytes after setup,
+then peak increases through completion. They exclude numerical validation.
+**Use an isolated process and device.** This option resets the process-wide
+native PyTorch CUDA peak counters on that device. Other allocators report
+an unavailable scope. External allocations need their own owner evidence.
+A missing scope means unknown. Tensor extents, arena capacity and allocation
+peaks overlap. Keep them separate. Communication inputs and logical outputs
+describe local payloads and exclude wire protocol overhead.
+
 ## Numerical references and performance baselines
 
 **A reference defines the expected mathematical result. It has no speed

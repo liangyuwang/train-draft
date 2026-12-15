@@ -17,6 +17,7 @@ The runner imports no model or training code.
 | Select a module's local coordinates from complete logical tensors | `project_parameters`, `project_reference` | [projection.py](projection.py) |
 | Run a file or an in-memory manifest across seeds | `run_manifest`, `BenchmarkSuiteReport` | [suite.py](suite.py) |
 | Time an implementation and check its results | `BenchmarkCase`, `PreparedBenchmark`, `run_benchmark` | [runner.py](runner.py) |
+| Collect [resource observations](../../docs/benchmarking.md#resource-observations) | `Measurement(resources=True)`, `PreparedBenchmark.resource_bytes` | [resources.py](resources.py) |
 | Choose a [timing profile](../../docs/benchmarking.md#timing-profiles) | `Measurement` | [measurement.py](measurement.py) |
 | Declare and rank [comparable metrics](../../docs/benchmark_metrics.md) | `Metric`, `metric_values`, `rank_metrics` | [metrics.py](metrics.py) |
 | Format a single report | `format_report` | [report.py](report.py) |

@@ -24,6 +24,8 @@ from tierweave.benchmarking.groups import group_case
 from tierweave.benchmarking.torch_support import validate_device
 from tierweave.core.comparison import Trial
 
+from .training_step import _training_bytes
+
 
 _WORKLOAD = "training.nanogpt.parallel"
 _DEFAULTS = dict(global_batch_size=4, sequence_length=8, microbatches=1, vocab_size=17,
@@ -118,7 +120,12 @@ def _dense_trial(torch, target, model_config, config, steps, *, independent=Fals
                 "first_moment": _flat(torch, [pair[0] for pair in moments.values()], target),
                 "second_moment": _flat(torch, [pair[1] for pair in moments.values()], target)}
 
-    return Trial(lambda: advance(1), reset=reset, observe=observe)
+    def resource_bytes(results):
+        # A single set of parameters serves as compute and master weights.
+        return {"observed": {f"tensor.{key}": results[key].nbytes
+                             for key in ("master", "first_moment", "second_moment")}}
+
+    return Trial(lambda: advance(1), reset=reset, observe=observe, resource_bytes=resource_bytes)
 
 
 def _published(torch, session, offsets, target, rank, result):
@@ -223,7 +230,8 @@ def _parallel_trial(torch, target, model_config, config, steps, group, rank, siz
     def observe(result):
         return _published(torch, session, offsets, target, rank, result)
 
-    return Trial(run, start=open_groups, reset=reset, observe=observe, close=resources.close)
+    return Trial(run, start=open_groups, reset=reset, observe=observe, close=resources.close,
+                 resource_bytes=lambda _: _training_bytes(session.store))
 
 
 def parallel_training_case(*, device="cpu", seed=2026, process_group=None, **settings):

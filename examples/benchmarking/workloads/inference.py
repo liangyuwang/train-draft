@@ -15,6 +15,17 @@ from tierweave.benchmarking import AccuracyCheck, BenchmarkCase, PreparedBenchma
 from tierweave.inference import GenerationRows, InferenceServing, SamplingParams, TokenEvent
 
 
+def _inference_bytes(engine):
+    """Keep measured KV allocation separate from the engine's capacity plan."""
+    plan = engine.plan
+    persistent = (*plan.persistent_bytes, *plan.host_persistent_bytes)
+    declared = {f"persistent.{key}": value for key, value in persistent if value is not None}
+    declared["persistent.host_backing"] = plan.host_backing_bytes
+    return {"observed": {"persistent.kv_pool": engine.cache.nbytes if engine.cache is not None else 0},
+            "declared": declared,
+            "estimated": {f"max_call.{key}": value for key, value in plan.call_payload_bytes}}
+
+
 def _eager_logits(engine, contexts, start):
     """Score a dense GPT on CPU without cached attention, an adapter call or generation selection."""
     import torch
@@ -177,7 +188,8 @@ def prefix_reuse_case(engine: Any, prompt: Any, continuation: Any, *,
 
         try:
             yield PreparedBenchmark(run=run, before_each=release, validate_sample=validate_sample,
-                                    snapshot=snapshot, metadata=metadata)
+                                    snapshot=snapshot, metadata=metadata,
+                                    resource_bytes=lambda: _inference_bytes(engine))
         except BaseException as error:
             try:
                 release()

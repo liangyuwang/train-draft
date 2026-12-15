@@ -14,10 +14,13 @@ class Measurement:
     rounds: int | None = None
     min_seconds: float | None = None
     cuda_events: bool = False
+    resources: bool = False
 
     def __post_init__(self):
         if self.profile not in ("quick", "stable") or type(self.cuda_events) is not bool:
             raise ValueError("Expected quick or stable and a boolean cuda_events")
+        if type(self.resources) is not bool:
+            raise TypeError("resources must be a bool")
         stable = self.profile == "stable"
         if self.rounds is None:
             object.__setattr__(self, "rounds", 4 if stable else 1)
@@ -33,15 +36,16 @@ class Measurement:
             raise ValueError("Multiple rounds and minimum duration require the stable profile")
 
     def validate(self, mode, device):
-        if mode == "accuracy" and (self.profile != "quick" or self.cuda_events):
+        if mode == "accuracy" and (self.profile != "quick" or self.cuda_events or self.resources):
             raise ValueError("Timing options require a performance pass")
         if self.cuda_events and str(device).split(":")[0] != "cuda":
             raise ValueError("CUDA event timing requires a CUDA target")
 
     def settings(self):
-        if self.profile == "quick" and not self.cuda_events:
+        if self.profile == "quick" and not self.cuda_events and not self.resources:
             return {}
-        return {"rounds": self.rounds, "min_seconds": self.min_seconds, "cuda_events": self.cuda_events}
+        return {"rounds": self.rounds, "min_seconds": self.min_seconds, "cuda_events": self.cuda_events,
+                "resources": self.resources}
 
 
 def variability(samples):

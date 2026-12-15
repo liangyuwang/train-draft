@@ -93,8 +93,17 @@ def _inference_inputs(*, logical, resources, batch_size, sequence_length, hidden
                 result.update(key=key, value=value)
             return result
 
+        def resource_bytes(_):
+            sizes = {"tensor.parameters": sum(value.nbytes for value in module.parameters())}
+            if cache:
+                # Backend storage includes fixed workspace and planning metadata.
+                for key, scope in (("cache_bytes", "kv_pool"), ("cache_backend_bytes", "cache_backend")):
+                    if key in owner.metadata:
+                        sizes[f"persistent.{scope}"] = owner.metadata[key]
+            return {"observed": sizes}
+
         if not cache:
-            return ComponentTrial(run, observe=observe, metadata=metadata)
+            return ComponentTrial(run, observe=observe, metadata=metadata, resource_bytes=resource_bytes)
 
         prefix = inputs[:, :history_length].contiguous().to(target)
         owner = resources(module.cache_spec("attention"), backend=backend, batch_size=batch_size,
@@ -113,7 +122,7 @@ def _inference_inputs(*, logical, resources, batch_size, sequence_length, hidden
             view = owner.reset(sequence_length, mode)
 
         return ComponentTrial(run, start=start, reset=reset, observe=observe, close=owner.close,
-                              metadata={**metadata, **owner.metadata})
+                              metadata={**metadata, **owner.metadata}, resource_bytes=resource_bytes)
 
     low = dtype in ("float16", "bfloat16")
     return dict(conditions={"shape": [batch_size, sequence_length, hidden_size], "dropout": 0.0, "causal": True},

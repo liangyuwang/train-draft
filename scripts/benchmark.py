@@ -66,6 +66,8 @@ def arguments(argv=None):
         command.add_argument("--profile", choices=("quick", "stable"), default="quick")
         command.add_argument("--rounds", type=int, help="Alternating rounds for stable timing")
         command.add_argument("--min-seconds", type=float, help="Minimum total measured time per implementation")
+        command.add_argument("--resources", action="store_true",
+                             help="Extra resource pass. Resets native CUDA allocator peaks on this device")
         command.add_argument("--cuda-events", action="store_true", help="Also time the current CUDA stream")
         command.add_argument("--seed", type=int, default=2026, help="Seed for weights and inputs")
         command.add_argument("--format", choices=("text", "json"), default="json")
@@ -129,7 +131,7 @@ def arguments(argv=None):
         return args
     try:
         validate_device(args.device)
-        args.measurement = Measurement(args.profile, args.rounds, args.min_seconds, args.cuda_events)
+        args.measurement = Measurement(args.profile, args.rounds, args.min_seconds, args.cuda_events, args.resources)
         args.measurement.validate(args.bench_mode, args.device)
     except ValueError as exc:
         parser.error(str(exc))

@@ -105,7 +105,9 @@ def handoff_case(*, hidden_size, max_staging_bytes, seed=2026, device="cpu", pro
 
         return Trial(run, start=start, observe=observe, close=trainer.close if sending else lambda: None,
                      metrics=(logical_bandwidth(total, "One full FP32 model per inference receiver"),),
-                     metadata=metadata)
+                     metadata=metadata, resource_bytes=lambda _: {
+                         "observed": {"staging": link.staging_bytes},
+                         "declared": {"communication.logical_payload": total if sending else payload}})
 
     return group_case(operation="inference.weight_handoff", baseline="full", candidates=("bounded",),
                       seed=seed, device=device, reference_dtype="float32", performance_baseline="full",

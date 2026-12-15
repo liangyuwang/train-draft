@@ -104,7 +104,10 @@ def overlap_case(*, elements, rows, width, device="cpu", seed=2026, process_grou
             return executor.run(graph, outputs=(*_QUEUES, "projection")).outputs
 
         return Trial(run, reset=reset, start=start, close=resources.close,
-                     metadata={"concurrent_queues": concurrent, "independent_compute": name != "serial"})
+                     metadata={"concurrent_queues": concurrent, "independent_compute": name != "serial"},
+                     resource_bytes=lambda _: {"observed": {
+                         "communication.logical_payload": sum(buf.nbytes for buf in buffers.values()),
+                         "tensor.parameters": weight.nbytes}})
 
     return group_case(operation=_WORKLOAD, baseline="serial", candidates=_CANDIDATES,
                       seed=seed, device=device, reference_dtype="float64", performance_baseline="serial",

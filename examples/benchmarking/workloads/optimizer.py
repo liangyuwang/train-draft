@@ -186,8 +186,16 @@ def adamw_case(*, matrices: int = 4, rows: int = 32, columns: int = 64,
                     states = observe(2)
                     return {key: torch.stack([state[key] for state in states]) for key in start}, expected
 
+                def resource_bytes():
+                    sizes = {}
+                    for grad, state in read(2):
+                        for key, value in (("gradient", grad), *state.items()):
+                            field = f"tensor.{key}"
+                            sizes[field] = sizes.get(field, 0) + value.nbytes
+                    return {"observed": sizes}
+
                 yield PreparedBenchmark(before_each=before_each, run=run, validate_sample=validate_sample,
-                                        snapshot=snapshot, metadata=metadata)
+                                        snapshot=snapshot, metadata=metadata, resource_bytes=resource_bytes)
 
     def compare(reference, actual):
         baseline, expected = reference

@@ -119,7 +119,8 @@ def _prepare(operation, plan, settings, buffer, name, group, target, rank, size,
     if name != "functional":
         metadata.update(provider=info.provider, completion=info.completion, semantics=info.semantics)
     metrics = trial.metrics if plan.metrics is None else (*trial.metrics, *plan.metrics(ctx))
-    return replace(trial, reset=reset, observe=observe, metadata=metadata, metrics=metrics)
+    return replace(trial, reset=reset, observe=observe, metadata=metadata, metrics=metrics,
+                   resource_bytes=trial.resource_bytes or ctx.resource_bytes)
 
 
 class _Inputs:
@@ -135,6 +136,12 @@ class _Inputs:
         self.storage_dtype = getattr(torch, dtype)
         self.dtype = getattr(torch, precision) if self.high and dtype in FLOATS else self.storage_dtype
         self._inputs, self._outputs = [], []
+
+    def resource_bytes(self, results):
+        # Local fixture inputs include cotangents and routing controls. Named
+        # logical results exclude transport padding. Neither counts wire traffic.
+        return {"observed": {"communication.prepared_inputs": sum(value.nbytes for value, *_ in self._inputs),
+                             "communication.logical_results": sum(value.nbytes for value in results.values())}}
 
     def source_values(self, source, shape, stream=0):
         """Reconstruct logical data without retaining temporary operands for every rank."""

@@ -77,6 +77,16 @@ def format_report(report: BenchmarkReport) -> str:
         if result["peak_bytes"]:
             peaks = ", ".join(f"{scope}={size}" for scope, size in result["peak_bytes"].items())
             lines.append(f"  Peak bytes  {peaks}")
+        if result["resources"]:
+            resources = result["resources"]
+            for rank, record in resources.get("by_rank", {None: resources}).items():
+                prefix = "  " if rank is None else f"  Rank {rank}  "
+                for source in ("observed", "declared", "estimated"):
+                    sizes = ", ".join(f"{key}={value}" for key, value in record[source].items())
+                    if sizes:
+                        lines.append(f"{prefix}{source.title()} bytes  {sizes}")
+                if "cuda_peak_scope" in record:
+                    lines.append(f"{prefix}{record['cuda_peak_scope']}")
     return "\n".join(lines)
 
 

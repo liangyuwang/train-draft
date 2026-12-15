@@ -100,8 +100,10 @@ def gradient_accumulation_case(*, elements: int = 4096, contributions: int = 8,
                 if accuracy and not torch.equal(result.detach().cpu(), reference):
                     raise RuntimeError(f"Timed gradient differs from the {name} accumulation recipe")
 
-            yield PreparedBenchmark(run=run, before_each=reset, synchronize=synchronize, validate_sample=validate_sample,
-                                    snapshot=lambda result: result.detach().to("cpu", copy=True), metadata=metadata)
+            yield PreparedBenchmark(run=run, before_each=reset, synchronize=synchronize,
+                                    validate_sample=validate_sample,
+                                    snapshot=lambda result: result.detach().to("cpu", copy=True), metadata=metadata,
+                                    resource_bytes=lambda: {"observed": {"tensor.gradient": gradient.nbytes}})
         except BaseException as error:
             try:
                 retire()

@@ -117,6 +117,7 @@ class PreparedBenchmark:
     measure_peak_bytes: Callable[[], Mapping[str, int]] | None = None
     validate_sample: Callable[[Any], None] | None = None
     metrics: tuple[Metric, ...] = ()
+    resource_bytes: Callable[[], Mapping[str, Mapping[str, int]]] | None = None
 
 
 _Compare = Callable[[Any, Any], Sequence[AccuracyCheck]]
@@ -129,6 +130,8 @@ class _Participants(Protocol):
               repeats: int, verify_timed: bool) -> Mapping[str, Any]: ...
 
     def local_step(self, stage: str) -> ContextManager: ...
+
+    def collect_resources(self, report: dict) -> dict: ...
 
     def maximum(self, seconds: float) -> float: ...
 
@@ -177,12 +180,14 @@ class BenchmarkResult:
     metrics: tuple[Metric, ...] = ()
     cuda_seconds: tuple[float, ...] = ()
     rounds: tuple[dict, ...] = ()
+    resources: Mapping[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         samples = sorted(self.seconds)
         return {"candidate": self.candidate, "status": self.status, "seconds": list(self.seconds),
                 "cuda_seconds": list(self.cuda_seconds), "rounds": list(self.rounds),
                 "variability": variability(samples),
+                "resources": _record(self.resources) if self.resources is not None else None,
                 "reason": self.reason, "checks": [asdict(check) for check in self.checks],
                 "metadata": _record(self.metadata),
                 "metrics": metric_values(self.metrics, seconds=self.seconds, metadata=self.metadata),
@@ -610,6 +615,12 @@ def run_benchmark(case: BenchmarkCase, candidates: Iterable[str], *, warmup: int
                 measured[name] = result
         for name, result in measured.items():
             results[name] = _combine(results[name], result) if name in results else result
+    if measurement.resources:
+        from .resources import observe_resources
+
+        for name, result in results.items():
+            if result.seconds and result.status in ("reference", "measured", "passed"):
+                results[name] = replace(result, resources=observe_resources(case, result))
     return BenchmarkReport(case.name, case.reference, case.variable, conditions, case.timing_scope,
                            warmup, repeats, tuple(results.values()), baseline, mode, measurement)
 

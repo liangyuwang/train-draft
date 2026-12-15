@@ -79,7 +79,8 @@ def _worker(rank, rendezvous):
         times = iter(value for _ in range(20) for value in (0, rank + 1))
         with patch("tierweave.benchmarking.runner.perf_counter", side_effect=times):
             stable = run_benchmark(case, ["other"], mode="performance", repeats=1,
-                                   measurement=Measurement("stable", rounds=2, min_seconds=10))
+                                   measurement=Measurement("stable", rounds=2, min_seconds=10, resources=True))
+        test.assertEqual(set(stable.results[0].resources["by_rank"]), {"0", "1"})
         test.assertEqual(stable.results[0].seconds, (2,) * 6)
         test.assertEqual([r["samples"] for r in stable.results[0].rounds], [3, 3])
 

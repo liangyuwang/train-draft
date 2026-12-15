@@ -72,3 +72,5 @@ class Trial:
     metadata: Mapping[str, Any] = field(default_factory=dict)
     formula: Callable | None = None
     metrics: tuple[Metric, ...] = ()
+    # Invoked only after validation in a separate resource round, with named CPU observations.
+    resource_bytes: Callable[[Mapping[str, Any]], Mapping[str, Mapping[str, int]]] | None = None

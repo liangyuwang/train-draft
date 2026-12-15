@@ -54,7 +54,7 @@ def _expert_slots(torch, module, weights):
 
 
 def _bind(torch, module, weights, stack, dtype, target, quantized):
-    kernels = {}
+    backends = {}
     for path, part in module.named_modules():
         if hasattr(part, "moe_backend"):
             backend = FlashInferMoEBackend(part.moe_backend, part.hidden_size, part.intermediate_size,
@@ -72,10 +72,10 @@ def _bind(torch, module, weights, stack, dtype, target, quantized):
                 weights.update({prefix + key: value for key, value in slots.items()})
         else:
             continue
-        kernels[id(part)] = backend.run
-    if not kernels:
+        backends[id(part)] = backend
+    if not backends:
         raise ValueError("Expected a prepared projection or routed MoE backend")
-    return kernels, weights
+    return backends, weights
 
 
 def _inputs(*, logical, resources, batch_size, sequence_length, hidden_size, dtype, mode, **options):
@@ -130,14 +130,14 @@ def _inputs(*, logical, resources, batch_size, sequence_length, hidden_size, dty
         inputs = inputs.to(device=target, dtype=compute)
         weights = {key: value.to(device=target, dtype=compute) for key, value in weights.items()}
         with ExitStack() as stack, torch.no_grad():
-            kernels = {}
+            backends = {}
             if functional is None:
                 with torch.random.fork_rng(devices=[]), torch.device("cpu"):
                     module = _build(logical, setup, name, quantized, dtype).eval()
                 logical.source.bind_component_contract(module, contract.name, mode=mode)
                 module.to(device=target, dtype=None if quantized else compute)
                 if not reference:
-                    kernels, weights = _bind(torch, module, weights, stack, compute, target, quantized)
+                    backends, weights = _bind(torch, module, weights, stack, compute, target, quantized)
                     if target.type == "cuda":
                         stack.callback(torch.cuda.synchronize, target)
                 if any(param.dtype != weights[key].dtype for key, param in module.named_parameters()):
@@ -147,6 +147,12 @@ def _inputs(*, logical, resources, batch_size, sequence_length, hidden_size, dty
             else:
                 forward = partial(functional, torch, weights=weights)
             metadata["parameter_bytes"] = sum(value.nbytes for value in weights.values())
+
+            kernels = {key: backend.run for key, backend in backends.items()}
+
+            def resource_bytes(_):
+                return {"observed": {"tensor.parameters": metadata["parameter_bytes"],
+                                     "persistent.prepared_weights": sum(item.nbytes for item in backends.values())}}
 
             def run():
                 with torch.no_grad(), bind_component_kernels(kernels):
@@ -165,7 +171,7 @@ def _inputs(*, logical, resources, batch_size, sequence_length, hidden_size, dty
                     run()  # Prepare lazy weight caches and JIT even when warmup is zero.
 
             return ComponentTrial(run, start=start, observe=observe, metadata=metadata, close=stack.pop_all().close,
-                                  formula=formula if precision is not None else None)
+                                  formula=formula if precision is not None else None, resource_bytes=resource_bytes)
 
     conditions = dict(setup["conditions"])
     if logical.kind == "attention":

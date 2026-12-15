@@ -140,6 +140,12 @@ def _observe(torch, store, result, start, metadata):
     with store.weights.export_weights(store.entries, result.version) as published:
         for key, tensor in published.items():
             values[f"{key}.published"] = tensor.detach().to("cpu", copy=True)
+    sizes, devices, arenas = _storage(store, values)
+    metadata.update(tensor_bytes=sizes, tensor_devices=devices, arena_bytes=arenas)
+    return values
+
+
+def _storage(store, values=None):
     sizes = {"backing": 0, "resident": 0}
     devices = {}
     for key, entry in store.entries.items():
@@ -147,9 +153,12 @@ def _observe(torch, store, result, start, metadata):
                         "resident": str(entry.gpu_weight.device) if entry.gpu_weight is not None else None}
         for field, tensor in (("gradient", store.gradient(key)), ("master", entry.master),
                               *entry.optimizer_state.items()):
+            if tensor is None and field == "master":  # Non-owner.
+                continue
             sizes[field] = sizes.get(field, 0) + tensor.nbytes
             devices[key][field] = str(tensor.device)
-            values[f"{key}.{field}"] = tensor.detach().to("cpu", copy=True)
+            if values is not None:
+                values[f"{key}.{field}"] = tensor.detach().to("cpu", copy=True)
         sizes["backing"] += entry.backing.nbytes
         if entry.gpu_weight is not None:
             sizes["resident"] += entry.gpu_weight.nbytes
@@ -159,8 +168,13 @@ def _observe(torch, store, result, start, metadata):
     for tensor in store.arenas.values():
         device = str(tensor.device)
         arenas[device] = arenas.get(device, 0) + tensor.nbytes
-    metadata.update(tensor_bytes=sizes, tensor_devices=devices, arena_bytes=arenas)
-    return values
+    return sizes, devices, arenas
+
+
+def _training_bytes(store):
+    sizes, _, arenas = _storage(store)
+    return {"observed": {**{f"tensor.{name}": value for name, value in sizes.items()},
+                         **{f"arena.{device}": value for device, value in arenas.items()}}}
 
 
 def _checks(name, observation, settings, microbatches):
@@ -328,7 +342,8 @@ def training_step_case(*, workload: str = "linear", option: str | None = None,
                 _validate_storage(torch, store, settings, weight_dtype, grad_dtype)
 
             yield PreparedBenchmark(before_each=reset, run=run, snapshot=snapshot,
-                                    metadata=metadata, measure_peak_bytes=peaks, validate_sample=validate_sample)
+                                    metadata=metadata, measure_peak_bytes=peaks, validate_sample=validate_sample,
+                                    resource_bytes=lambda: _training_bytes(store))
         except BaseException as error:
             try:
                 close()

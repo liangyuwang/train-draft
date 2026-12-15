@@ -161,7 +161,13 @@ def _functional_trial(torch, forward, partition, hidden, weights, gradient, targ
         results = _evaluate(torch, forward, x, fields, None if dy is None else dy.reshape(hidden.shape))
         return partition.project(results)
 
-    return ComponentTrial(run, observe=observe)
+    def resource_bytes(_):
+        sizes = sum(value.nbytes for key, value in local.items() if key in partition.parameters)
+        sizes += sum(tile.nbytes for key, (_, _, tile) in distributed.items()
+                     if key in partition.parameters and tile is not None)
+        return {"observed": {"tensor.parameters": sizes}}
+
+    return ComponentTrial(run, observe=observe, resource_bytes=resource_bytes)
 
 
 def _native_trial(torch, logical, setup, name, mode, dtype, target, group, resources, partition,
@@ -270,7 +276,10 @@ def _native_trial(torch, logical, setup, name, mode, dtype, target, group, resou
                 communication.all_reduce(results["router.weight_gradient"])
         return results
 
-    return ComponentTrial(run, start=start, observe=validate, metadata=metadata)
+    def resource_bytes(_):
+        return {"observed": {"tensor.parameters": sum(value.nbytes for value in parameters.values())}}
+
+    return ComponentTrial(run, start=start, observe=validate, metadata=metadata, resource_bytes=resource_bytes)
 
 
 def parallel_inputs(*, logical, resources, batch_size, sequence_length, hidden_size, mode, dtype,

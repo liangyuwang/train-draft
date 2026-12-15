@@ -149,10 +149,15 @@ def tensor_case(*, operation, baseline, candidates, seed, device, reference_dtyp
                     validate(sample)
                 return {k: v.detach().to("cpu", copy=True) for k, v in checked[1].items()}
 
+            def resource_bytes():
+                return {"observed": {f"tensor.{role}.{key}": value.nbytes
+                                     for role, tensors in (("input", values), ("output", checked[1]))
+                                     for key, value in tensors.items()}}
+
             metadata = {**device_metadata(torch, target), "implementation": name, "output_dtype": precision}
             sync = (lambda: torch.cuda.synchronize(target)) if cuda else (lambda: None)
             yield PreparedBenchmark(run, before_each=before_each, snapshot=snapshot, validate_sample=validate,
-                                    synchronize=sync, metadata=metadata)
+                                    synchronize=sync, metadata=metadata, resource_bytes=resource_bytes)
 
     def compare(expected, actual):
         return tuple(compare_tensors(k, expected[k], actual[k], rtol=rtol[k], atol=atol[k],

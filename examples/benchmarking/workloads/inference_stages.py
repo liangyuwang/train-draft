@@ -16,7 +16,7 @@ from tierweave.modeling import gpt
 from tierweave.modeling.gpt import get_component_info
 from tierweave.modeling.gpt.components.attention.softmax import CAUSAL_SOFTMAX_OPERATION
 
-from .inference import _compare_logits, _eager_logits
+from .inference import _compare_logits, _eager_logits, _inference_bytes
 from .nanogpt import _SMOKE, _initialized_model
 
 
@@ -219,4 +219,4 @@ def _trace(torch, engine, tokens, sequences, metadata, eager, start, prompt_leng
         return torch.cat(outputs, dim=1), eager
 
     return PreparedBenchmark(run=run, before_each=before_each, validate_sample=validate_sample,
-                             snapshot=snapshot, metadata=metadata)
+                             snapshot=snapshot, metadata=metadata, resource_bytes=lambda: _inference_bytes(engine))

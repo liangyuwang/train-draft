@@ -90,7 +90,9 @@ def nanogpt_training_case(*, batch_size: int, device: str = "cpu", seed: int = 2
                     torch.cuda.synchronize(target)
 
             yield PreparedBenchmark(run=run, synchronize=synchronize, snapshot=snapshot,
-                                    validate_sample=validate, metadata=device_metadata(torch, target))
+                                    validate_sample=validate, metadata=device_metadata(torch, target),
+                                    resource_bytes=lambda: {"observed": {
+                                        "tensor.parameters": sum(p.nbytes for p in inputs)}})
 
     def compare(reference, actual):
         if reference.keys() != actual.keys():
