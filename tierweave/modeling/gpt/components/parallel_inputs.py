@@ -6,7 +6,8 @@ the complete operation. It never calls a candidate kernel or opens a group.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections import ChainMap
+from dataclasses import dataclass, replace
 from typing import Any, Mapping
 
 from ....communication.binding import bind_communication
@@ -335,14 +336,18 @@ def parallel_inputs(*, logical, resources, batch_size, sequence_length, hidden_s
                 raise ValueError(f"Expected component outputs and gradients in {dtype}")
             return results
 
+        details = setup["describe_operands"](hidden, weights) if "describe_operands" in setup else {}
         if name == "functional":
-            return _functional_trial(torch, forward, partition, hidden, weights, gradient, target, group, observe)
-        return _native_trial(torch, logical, setup, name, mode, dtype, target, group, resources or {}, partition,
-                             layout, sequence_parallel, cp_comm_type, replicated, routing, hidden, weights,
-                             gradient, observe)
+            trial = _functional_trial(torch, forward, partition, hidden, weights, gradient, target, group, observe)
+        else:
+            trial = _native_trial(torch, logical, setup, name, mode, dtype, target, group, resources or {}, partition,
+                                  layout, sequence_parallel, cp_comm_type, replicated, routing, hidden, weights,
+                                  gradient, observe)
+        return replace(trial, metadata=ChainMap(trial.metadata, details)) if details else trial
 
     loose = dtype in ("bfloat16", "float16")
     scope = "completed parallel component forward including communication"
     if training:
         scope += ", backward and required replica gradient sums"
-    return dict(prepare=prepare, timing_scope=scope, rtol=0.03 if loose else 3e-4, atol=0.03 if loose else 3e-5)
+    return dict(prepare=prepare, metrics=setup["metrics"](mode=mode, dtype=dtype),
+                timing_scope=scope, rtol=0.03 if loose else 3e-4, atol=0.03 if loose else 3e-5)

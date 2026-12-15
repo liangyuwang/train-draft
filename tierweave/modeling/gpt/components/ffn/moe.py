@@ -114,6 +114,8 @@ def build_local_moe(config: GPTConfig, *, num_experts: int, top_k: int,
 
 def _moe_inputs(shape, activation, intermediate_size, num_experts, top_k, bias):
     """Compare sparse dispatch with all-expert evaluation and an independent dense gate formula."""
+    from ..metrics import ffn_macs, matmul_metrics
+
     batch, length, width = shape
     _validate_local_routing(num_experts, top_k)
     config = GPTConfig(vocab_size=1, max_seq_len=length, num_layers=1, num_heads=1, hidden_size=width,
@@ -125,6 +127,18 @@ def _moe_inputs(shape, activation, intermediate_size, num_experts, top_k, bias):
         for i in range(num_experts):
             shapes.update({f"experts.{i}.{key}": size for key, size in expert.items()})
         return shapes
+
+    def describe_operands(hidden, weights):
+        import torch
+
+        with torch.no_grad(), torch.autocast("cpu", enabled=False):
+            logits = hidden.reshape(-1, width).float() @ weights["router.weight"].float().T
+            ids = logits.topk(top_k, dim=-1).indices
+            counts = ids.flatten().bincount(minlength=num_experts)
+            peak = int(counts.max())
+            return {"logical_expert_load": {"assignments": ids.numel(), "peak": peak,
+                                            "empty": int((counts == 0).sum()),
+                                            "peak_to_mean": peak * num_experts / ids.numel()}}
 
     def expert_weights(weights, i):
         return {key: weights[f"experts.{i}.{key}"] for key in expert}
@@ -172,7 +186,7 @@ def _moe_inputs(shape, activation, intermediate_size, num_experts, top_k, bias):
 
     return dict(
         config=config, functional=functional, formula=formula, local_modules={"routed": routed},
-        build_module=build_module, check_candidate=check_candidate,
+        describe_operands=describe_operands, build_module=build_module, check_candidate=check_candidate,
         parameter_schema=("moe.router_global_swiglu_experts.v1" if activation == "swiglu"
                           else "moe.router_global_experts.v1"),
         parameter_layout_kind="packed", parameter_layout_recipe=f"moe.{activation}_expert_major.v1",
@@ -181,6 +195,8 @@ def _moe_inputs(shape, activation, intermediate_size, num_experts, top_k, bias):
         conditions={"activation": activation, "num_experts": num_experts, "top_k": top_k,
                     "intermediate_size": config.intermediate_size, "bias": bias, "routing": "selected_softmax",
                     "expert_parallel": False, "token_dropping": False, "auxiliary_loss": False},
+        metrics=matmul_metrics(shape, ffn_macs(shape, config.intermediate_size, activation,
+                                               num_experts=num_experts, top_k=top_k), "router and selected experts"),
         timing_scope="completed local MoE",
         timing_suffix=" including routing, expert computation, combination and any standalone packing",
     )

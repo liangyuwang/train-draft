@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import asdict
 
+from tierweave.core.comparison import logical_bandwidth
 from tierweave.benchmarking.groups import group_case
 from tierweave.benchmarking.torch_support import validate_device
 from tierweave.core.comparison import Trial
@@ -103,6 +104,7 @@ def handoff_case(*, hidden_size, max_staging_bytes, seed=2026, device="cpu", pro
             return read(publication.store, 1)
 
         return Trial(run, start=start, observe=observe, close=trainer.close if sending else lambda: None,
+                     metrics=(logical_bandwidth(total, "One full FP32 model per inference receiver"),),
                      metadata=metadata)
 
     return group_case(operation="inference.weight_handoff", baseline="full", candidates=("bounded",),

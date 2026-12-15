@@ -5,6 +5,7 @@ from dataclasses import dataclass, replace
 from functools import partial
 import math
 
+from ...core.comparison import logical_bandwidth, parameter_rate
 from .base import Optimizer
 from .catalog import registered_algorithms
 from .contracts import OptimizerBenchmark
@@ -138,12 +139,17 @@ class _Execution:
             return {"direction": torch.stack([d for d, _ in result]),
                     **{k: torch.stack([state[k] for _, state in result]) for k in states}}
 
+        count = math.prod(shape)
+        gradient_size = 4 if dtype == "float32" else 2
+        nbytes = count * (gradient_size + 4) + 8 * sum(math.prod(size) for size in states.values())
         return dict(
             operands=operands, input_shapes={"gradient": (shape, dtype),
                                              **{k: (size, "float32") for k, size in states.items()}},
             outputs={"direction": shape, **states}, reference=partial(evaluate, calculate),
             formula=partial(evaluate, equation), prepare=prepare, observe=observe, rtol=rtol, atol=atol,
             reference_exclusion=reference_exclusion,
+            metrics=(parameter_rate(count), logical_bandwidth(
+                nbytes, "Input gradients and FP32 directions once, optimizer state read and written once")),
             conditions={"recipe": algorithm.recipe, "unit_shape": list(unit_shape), "coefficient": coefficient,
                         "gradient_dtype": dtype, "state_dtype": "float32", "step": step},
             timing_scope="local gradient scaling, update directions and candidate states for complete units, "

@@ -9,6 +9,7 @@ from pathlib import Path
 from examples.model.nanogpt import NanoGPTConfig, build_model
 from examples.training.data import SyntheticTokens
 from examples.training.session import causal_loss_sum
+from ._metrics import gpt_metrics
 from tierweave.benchmarking import BenchmarkCase, BenchmarkUnavailable, PreparedBenchmark, compare_tensors
 from tierweave.benchmarking.torch_support import device_metadata, target_device, validate_device
 
@@ -99,6 +100,7 @@ def nanogpt_training_case(*, batch_size: int, device: str = "cpu", seed: int = 2
 
     return BenchmarkCase(
         name="nanogpt.training", reference="eager", variable="attention",
+        metrics=gpt_metrics(config.to_gpt_config(), batch_size, mode="training"),
         timing_scope="one nanoGPT forward, mean next-token cross entropy and backward without optimizer update",
         conditions={"model": asdict(config), "dataset": "SyntheticTokens", "batch_size": batch_size,
                     "seed": seed, "device": device, "dtype": "float32", "rtol": rtol, "atol": atol},

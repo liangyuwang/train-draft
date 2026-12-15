@@ -49,13 +49,13 @@ reference's arithmetic and supported state.
 | Question | What to hold fixed | What to compare |
 | --- | --- | --- |
 | Is the result correct? | Logical inputs, parameters, token order, initial state, randomness and upstream gradients | Each implementation's outputs and named gradients against the same reference in logical coordinates |
-| Which implementation is faster? | Workload, precision, shape, device, parallel configuration, initial state and completion boundary | Completed timings of eligible implementations against a selected `performance_baseline` |
+| Which implementation is faster? | Workload, precision, shape, device, parallel configuration, initial state and completion boundary | Completed timings of eligible implementations and [like-for-like metrics](benchmark_metrics.md) |
 
 The reference implementation can enter the timing comparison under exactly
 the same conditions as the other implementations. It can also be the
 performance baseline. Any other eligible implementation can fill that role.
 One measured implementation still provides useful timing and accuracy evidence.
-A speedup requires two valid timings.
+A speedup requires two valid timings. Metric rankings require no baseline.
 
 For example, check BF16 eager attention, SDPA and applicable FlashAttention
 kernels against FP32 eager attention. Time the BF16 calls together and choose

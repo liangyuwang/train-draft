@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from functools import partial
 import math
 
+from tierweave.core.comparison import parameter_rate
 from tierweave.benchmarking import BenchmarkCase, BenchmarkUnavailable, PreparedBenchmark, compare_tensors
 from tierweave.benchmarking.torch_support import device_metadata, target_device, validate_device
 from tierweave.training import OptimizerConfig, ParameterSpec, ParameterStore, get_precision_registry
@@ -130,6 +131,7 @@ def gradient_accumulation_case(*, elements: int = 4096, contributions: int = 8,
         conditions={"configuration": configuration, "elements": elements, "contributions": contributions,
                     "inputs": "uniform FP32 in [-1/contributions, 1/contributions]", "seed": seed,
                     "device": device, "gradient_residency": "device", "rtol": rtol, "atol": atol},
+        metrics=(parameter_rate(elements * contributions, "Gradient elements across all accumulation inputs"),),
         timing_scope="one ordered sequence of ParameterStore.accumulate calls through device completion, "
                      "excluding allocation, input transfer, reset, reduction and optimizer update",
         prepare=prepare, prepare_timing=partial(prepare, accuracy=False),

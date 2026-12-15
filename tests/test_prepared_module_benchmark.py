@@ -48,7 +48,7 @@ from tierweave.modeling import gpt
 assert gpt.get_component_info('attention', 'eager').comparisons
 for name in (
     'benchmarking', 'communication.group_inputs', 'training.optimizers.comparisons',
-    'inference.state.attention', 'modeling.gpt.components.low_precision',
+    'inference.state.attention', 'modeling.gpt.components.low_precision', 'modeling.gpt.components.metrics',
     'modeling.gpt.components.parallel_inputs', 'modeling.gpt.components.attention.inference',
 ):
     assert 'tierweave.' + name not in sys.modules, name

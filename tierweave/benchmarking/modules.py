@@ -121,7 +121,7 @@ def local_module_case(
     local_modules: Mapping[str, Callable[[Any, Callable[[str, str], Any]], Any]] | None = None,
     check_candidate: Callable[[str, Any], tuple[str, str] | None] | None = None,
     build_module: Callable[[Any], tuple[Any, Any]] | None = None,
-    case_name: str | None = None, variable: str = "implementation",
+    case_name: str | None = None, variable: str = "implementation", metrics=(), describe_operands=None,
     reference_dtype: str | None = None, performance_baseline: str | None = None,
     logical_operands: tuple[Any, Mapping[str, Any], Any] | None = None,
 ) -> BenchmarkCase:
@@ -308,6 +308,8 @@ def local_module_case(
             metadata = (_metadata(*selected, torch, target) if selected is not None
                         else {**device_metadata(torch, target), "backend": "torch"})
             metadata["dtype"] = precision
+            if describe_operands is not None:
+                metadata.update(describe_operands(fixture, weights))
             kwargs = prepare_kwargs(torch, target) if prepare_kwargs is not None else None
             if functional is not None and name == reference:
                 parameters = {key: value.to(target, copy=True).requires_grad_(training)
@@ -394,4 +396,5 @@ def local_module_case(
                                      "reference_dtype": reference_dtype, "reference_implementation": reference,
                                      "mode": mode, "seed": seed, "rtol": rtol, "atol": atol},
                          timing_scope=timing_scope, prepare=prepare, compare=compare,
+                         metrics=metrics(mode=mode, dtype=dtype) if callable(metrics) else metrics,
                          compare_reference=compare_reference)

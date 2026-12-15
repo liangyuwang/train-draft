@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 from typing import Any, Iterable
 
+from ...core.comparison import logical_bandwidth, parameter_rate
 from .contracts import OptimizerBenchmark
 
 
@@ -101,10 +102,18 @@ def _statistics_inputs(*, matrices, rows, columns, dtype, mode, flags="auto"):
 
     # Relative error only applies to the magnitude. A flag or a count must match exactly.
     rtol = {"squared_norm": 1e-5, "nonfinite": 0.0} if clipping else {"nonfinite": 0.0}
+    summary_bytes = 4 * output_shape[0]
+    if merge:
+        metrics = (logical_bandwidth((matrices + 1) * summary_bytes, "FP32 input partials and merged summary"),)
+    else:
+        count = matrices * rows * columns
+        nbytes = count * (4 if dtype == "float32" else 2) + summary_bytes
+        metrics = (parameter_rate(count, "Gradient elements inspected per call"),
+                   logical_bandwidth(nbytes, "Input gradient bytes once and one FP32 summary"))
     return dict(
         operands=operands, input_shapes=input_shapes, allow_nonfinite_inputs=mode == "finite",
         reference=reference, formula=formula, prepare=prepare, observe=lambda sample, device: unpack(sample),
-        outputs=dict.fromkeys(rtol, (1,)), rtol=rtol, atol=0.0,
+        metrics=metrics, outputs=dict.fromkeys(rtol, (1,)), rtol=rtol, atol=0.0,
         timing_scope=f"local {mode} over {'FP32 partials' if merge else 'gradients'}, excluding communication",
         conditions={"mode": mode, "matrices": matrices, "rows": rows, "columns": columns,
                     "gradient_dtype": dtype, "input_dtype": "float32" if merge else dtype,

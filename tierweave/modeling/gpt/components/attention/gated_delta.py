@@ -37,6 +37,7 @@ from ...config import GPTConfig
 from .....core.parameter_layout import declare_parameter_layout
 from .....core.module_effects import declare_forward_rng
 from ..precision_recipes import _matching_contracts
+from .....core.comparison import token_rate
 from ..registry import ComponentBenchmark, register_component, resolve_components, use_components
 from ..utils import _parameter_check_values
 
@@ -168,6 +169,7 @@ def _gated_delta_inputs(shape, *, num_heads, bias, head_dim=None, value_head_dim
         conditions={"num_heads": num_heads, "head_dim": head_dim, "value_head_dim": value_head_dim,
                     "bias": bias, "qk_norm_eps": qk_norm_eps, "norm_eps": config.norm_eps,
                     "scale": scale, "initial_state": "zero", "dropout": config.dropout, "cache": False},
+        metrics=(token_rate(shape[0] * shape[1]),),
         timing_scope="completed local Gated DeltaNet",
     )
 

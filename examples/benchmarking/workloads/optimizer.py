@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from functools import partial
 
+from tierweave.core.comparison import parameter_rate
 from tierweave.benchmarking import (
     BenchmarkCase, BenchmarkNotApplicable, BenchmarkUnavailable, PreparedBenchmark, compare_tensors,
 )
@@ -203,6 +204,7 @@ def adamw_case(*, matrices: int = 4, rows: int = 32, columns: int = 64,
                     "optimizer": {"kind": config.kind, "lr": config.lr, "weight_decay": config.weight_decay,
                                   "beta1": config.beta1, "beta2": config.beta2, "eps": config.eps},
                     "rtol": _RTOL, "atol": dict(_ATOL)},
+        metrics=(parameter_rate(matrices * rows * columns),),
         timing_scope="second synchronous CPU AdamW group update through master, moment and step writes, "
                      "excluding allocation, restore, gradient generation, weight publication and validation",
         prepare=prepare, prepare_timing=partial(prepare, accuracy=False),

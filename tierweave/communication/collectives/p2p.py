@@ -7,7 +7,7 @@ Detailed conditions are registered below using the shared common.py defaults.
 """
 from ...core.communication import P2PTransfer
 from ...core.graph import wait_for_works
-from ..comparisons import Plan, Trial, comparison
+from ..comparisons import Plan, Trial, comparison, payload_metrics
 from .common import register
 
 
@@ -56,4 +56,6 @@ def _p2p_inputs(*, rows, columns, dtype):
 
         return Trial(run)
 
-    return Plan(reference, formula, prepare, functional, async_op=True)
+    metrics = payload_metrics(rows * columns, "Outgoing tensor")
+    return Plan(reference, formula, prepare, functional, async_op=True,
+                metrics=metrics)

@@ -40,7 +40,7 @@ def tensor_case(*, operation, baseline, candidates, seed, device, reference_dtyp
                 operands, input_shapes, outputs, reference, formula, prepare, conditions, timing_scope,
                 rtol, atol, devices=("cpu", "cuda"), output_dtype="float32", observe=None,
                 allow_nonfinite_inputs=False, reference_exclusion=None, logical_operands=None,
-                requires_bfloat16=False):
+                requires_bfloat16=False, metrics=()):
     """Run a pure tensor calculation or reset private output buffers before each sample.
 
     Input generation, device transfers, output materialization and validation
@@ -174,6 +174,6 @@ def tensor_case(*, operation, baseline, candidates, seed, device, reference_dtyp
         name=operation, variable="implementation", reference=anchor, timed_reference=baseline,
         conditions={**conditions, "device": device, "seed": seed, "reference_dtype": reference_dtype,
                     "reference_implementation": baseline, "output_dtype": output_dtype, "rtol": rtol, "atol": atol},
-        timing_scope=timing_scope, prepare=open_case, prepare_reference=lambda: open_case(anchor),
+        metrics=metrics, timing_scope=timing_scope, prepare=open_case, prepare_reference=lambda: open_case(anchor),
         compare=compare, compare_reference=compare_reference, performance_baseline=performance_baseline,
     )

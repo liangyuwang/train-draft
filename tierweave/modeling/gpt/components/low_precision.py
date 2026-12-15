@@ -125,6 +125,8 @@ def _inputs(*, logical, resources, batch_size, sequence_length, hidden_size, dty
 
         # Promote the exact rounded values used by the timed implementations.
         inputs, weights, _ = comparison_operands(torch, shape, setup, getattr(torch, dtype), seed)
+        if "describe_operands" in setup:
+            metadata.update(setup["describe_operands"](inputs, weights))
         inputs = inputs.to(device=target, dtype=compute)
         weights = {key: value.to(device=target, dtype=compute) for key, value in weights.items()}
         with ExitStack() as stack, torch.no_grad():
@@ -168,6 +170,7 @@ def _inputs(*, logical, resources, batch_size, sequence_length, hidden_size, dty
     conditions = dict(setup["conditions"])
     if logical.kind == "attention":
         conditions["attention_backend"] = "sdpa"
-    return dict(prepare=prepare, conditions=conditions, rtol=0.03, atol=0.03,
+    return dict(prepare=prepare, metrics=setup["metrics"](mode=mode, dtype=dtype),
+                conditions=conditions, rtol=0.03, atol=0.03,
                 timing_scope=setup["timing_scope"] + " forward including activation quantization"
                 " where applicable, excluding weight preparation")

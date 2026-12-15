@@ -8,7 +8,7 @@ Implementation index (backend/device):
 Both accept equal or variable splits. Detailed conditions are registered below
 using the shared common.py defaults.
 """
-from ..comparisons import Plan, Trial, comparison
+from ..comparisons import Plan, Trial, comparison, payload_metrics
 from .common import register
 
 
@@ -149,8 +149,11 @@ def _exchange_plan(rows, columns, split_mode, *, async_op=False, backward=False)
 
         return Trial(run)
 
+    metrics = payload_metrics(rows * columns * (2 if backward else 1),
+                              "Mean send and adjoint including self" if backward else "Mean send including self",
+                              per_peer=True, bus_steps=0 if variable else 1)
     return Plan(reference, formula, prepare, async_op=async_op, split_mode="variable" if variable else "equal",
-                functional=functional)
+                functional=functional, metrics=metrics)
 
 
 @comparison("all_to_all", rows=8, columns=16, dtype="float32", split_mode="equal", async_op=False)

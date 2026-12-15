@@ -203,7 +203,7 @@ class _Local:
 
 def group_case(*, operation, baseline, candidates, seed, device, reference_dtype, performance_baseline,
                process_group, conditions, timing_scope, prepare, signatures=None, rtol=0., atol=0.,
-               distributed=True, backends=(), devices=("cpu", "cuda")):
+               distributed=True, backends=(), devices=("cpu", "cuda"), metrics=()):
     """Build a comparison that borrows an initialized group only when measured."""
     participants = _Participants(process_group, device, dict(signatures or {})) if distributed else _Local()
     anchor = f"{baseline}.{reference_dtype}"
@@ -292,7 +292,8 @@ def group_case(*, operation, baseline, candidates, seed, device, reference_dtype
                 return checked[1]
 
             yield PreparedBenchmark(reference if high else trial.run, synchronize=sync, before_each=reset,
-                                    validate_sample=validate, snapshot=snapshot, metadata=metadata)
+                                    validate_sample=validate, snapshot=snapshot, metadata=metadata,
+                                    metrics=getattr(trial, "metrics", ()))
             # Vote only after a normal run. On a transport failure the stack
             # unwinds locally without scheduling another collective.
             with participants.local_step("Cleanup"):
@@ -302,7 +303,7 @@ def group_case(*, operation, baseline, candidates, seed, device, reference_dtype
         name=operation, variable="implementation", reference=anchor, timed_reference=baseline,
         conditions={**conditions, "device": device, "seed": seed, "reference_dtype": reference_dtype,
                     "reference_implementation": baseline, "rtol": rtol, "atol": atol},
-        timing_scope=timing_scope, prepare=open_case, prepare_reference=lambda: open_case(anchor),
+        metrics=metrics, timing_scope=timing_scope, prepare=open_case, prepare_reference=lambda: open_case(anchor),
         compare=lambda reference, actual: _compare(reference[0], actual, rtol=rtol, atol=atol),
         compare_reference=lambda reference, actual: _compare(reference[1], actual[0]),
         performance_baseline=performance_baseline, participants=participants if distributed else None,

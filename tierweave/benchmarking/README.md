@@ -17,6 +17,7 @@ The runner imports no model or training code.
 | Select a module's local coordinates from complete logical tensors | `project_parameters`, `project_reference` | [projection.py](projection.py) |
 | Run a file or an in-memory manifest across seeds | `run_manifest`, `BenchmarkSuiteReport` | [suite.py](suite.py) |
 | Time an implementation and check its results | `BenchmarkCase`, `PreparedBenchmark`, `run_benchmark` | [runner.py](runner.py) |
+| Declare and rank [comparable metrics](../../docs/benchmark_metrics.md) | `Metric`, `metric_values`, `rank_metrics` | [metrics.py](metrics.py) |
 | Format a single report | `format_report` | [report.py](report.py) |
 | Validate CPU/CUDA targets and record a supplied Torch environment | `target_device`, `device_metadata` | [torch_support.py](torch_support.py) |
 | Record measured costs and estimate graph execution | `ProfileDatabase`, `simulate` | [database.py](database.py), [simulation.py](simulation.py) |

@@ -9,6 +9,8 @@ from typing import Any
 
 from ..references.adamw import adamw_reference, gpt_workload, linear_workload
 from ._training_config import WINDOWS, compare_settings
+from tierweave.core.comparison import parameter_rate
+from ._metrics import gpt_metrics
 from tierweave.benchmarking import (
     AccuracyCheck, BenchmarkCase, BenchmarkUnavailable, PreparedBenchmark, compare_tensors,
 )
@@ -378,6 +380,8 @@ def training_step_case(*, workload: str = "linear", option: str | None = None,
                     "optimizer": {"kind": config.kind, "lr": config.lr, "weight_decay": config.weight_decay,
                                   "beta1": config.beta1, "beta2": config.beta2, "eps": config.eps},
                     "cpu_workers": 2, "trace": True},
+        metrics=(gpt_metrics(model_config, batch_size * microbatches, mode="training") if workload == "gpt"
+                 else (parameter_rate(width * (width + 1), "Linear weights and bias updated per training step"),)),
         timing_scope="second local TrainingEngine.train_step through completed AdamW update and weight publication, "
                      "including host tracing, excluding setup, reset, first step, export and reference checks",
         prepare=prepare, compare=compare, compare_reference=compare_reference,

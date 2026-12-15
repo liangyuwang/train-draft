@@ -5,6 +5,8 @@ from contextlib import contextmanager
 from functools import partial
 from dataclasses import asdict, replace
 
+from tierweave.core.comparison import Metric
+from ._metrics import gpt_metrics
 from tierweave.benchmarking import (
     AccuracyCheck, BenchmarkCase, BenchmarkUnavailable, PreparedBenchmark, compare_tensors,
 )
@@ -138,6 +140,7 @@ def scoring_case(*, batch_size, sequence_length, mode, top_k=None, device="cpu",
     return BenchmarkCase(name="inference.scoring", reference="full_logits", variable="selection_location",
                          conditions=dict(model=asdict(config), batch_size=batch_size, mode=mode, top_k=top_k,
                                          temperature=temperature, seed=seed, device=device, dtype="float32"),
+                         metrics=gpt_metrics(config, batch_size, mode="prefill"),
                          timing_scope="complete score_full including download and any host selection",
                          prepare=prepare, prepare_timing=partial(prepare, accuracy=False),
                          compare=compare, compare_reference=compare)
@@ -210,11 +213,20 @@ def serving_case(*, batch_size, prompt_length, steps, page_size, chunk_size, dev
 
             yield PreparedBenchmark(run=run, snapshot=snapshot, validate_sample=validate, metadata=metadata)
 
+    metrics = (
+        Metric("ttft", "s", "Burst submission to each request's first token publication",
+               direction="lower", kind="measured", source="ttft_seconds"),
+        Metric("itl", "s", "Interval between consecutive publications for the same request",
+               direction="lower", kind="measured", source="inter_token_seconds"),
+        Metric("tokens_per_second", "tokens/s", "Generated tokens from burst submission to last publication",
+               source="tokens_per_second"),
+    )
     compare = _compare(compare_greedy_sequences)
     return BenchmarkCase(name="inference.serving", reference="serial", variable="admission_limit",
                          conditions=dict(model=asdict(config), batch_size=batch_size, prompt_length=prompt_length,
                                          steps=steps, page_size=page_size, chunk_size=chunk_size,
                                          seed=seed, device=device, dtype="float32"),
+                         metrics=metrics,
                          timing_scope="one mixed greedy burst including scheduler startup, retirement and shutdown",
                          prepare=prepare, prepare_timing=partial(prepare, accuracy=False),
                          compare=compare, compare_reference=compare)

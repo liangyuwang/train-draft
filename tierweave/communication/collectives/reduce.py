@@ -5,7 +5,7 @@ Implementation index (backend/device):
 
 Detailed conditions are registered below using the shared common.py defaults.
 """
-from ..comparisons import Plan, Trial, comparison
+from ..comparisons import Plan, Trial, comparison, payload_metrics
 from .common import reduction, reduction_equations, register
 
 
@@ -31,4 +31,6 @@ def _reduce_inputs(*, rows, columns, dtype, root, reduction, async_op):
 
         return Trial(run)
 
-    return Plan(reference, formula, prepare, functional, reduction=reduction, async_op=async_op)
+    metrics = payload_metrics(rows * columns, "Reduction input tensor")
+    return Plan(reference, formula, prepare, functional, reduction=reduction, async_op=async_op,
+                metrics=metrics)

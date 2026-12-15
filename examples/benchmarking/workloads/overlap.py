@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import ExitStack
 
+from tierweave.core.comparison import Metric, logical_bandwidth
 from tierweave.benchmarking import BenchmarkNotApplicable
 from tierweave.benchmarking.groups import group_case
 from tierweave.benchmarking.torch_support import validate_device
@@ -109,6 +110,9 @@ def overlap_case(*, elements, rows, width, device="cpu", seed=2026, process_grou
                       seed=seed, device=device, reference_dtype="float64", performance_baseline="serial",
                       process_group=process_group, prepare=prepare,
                       conditions=dict(elements=elements, rows=rows, width=width, dtype="float32"),
+                      metrics=(logical_bandwidth(8 * elements, "Two FP32 all-reduce inputs per rank per graph"),
+                               Metric("effective_tflops", "TFLOP/s", "Projection per rank, two FLOPs per multiply-add",
+                                      amount=2 * rows * width * width / 1e12, kind="estimated")),
                       timing_scope="completed graph with two all-reduce sums and one independent projection")
 
 

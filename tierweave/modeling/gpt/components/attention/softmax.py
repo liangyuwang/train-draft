@@ -185,6 +185,8 @@ def attention_formula(hidden, weights, *, num_heads):
 
 
 def _causal_inputs(shape, *, num_heads=4, bias=True):
+    from ..metrics import attention_metrics
+
     _, length, width = shape
     config = GPTConfig(vocab_size=1, max_seq_len=length, num_layers=1, hidden_size=width,
                        num_heads=num_heads, bias=bias, dropout=0.0)
@@ -195,6 +197,7 @@ def _causal_inputs(shape, *, num_heads=4, bias=True):
                 parameter_layout_recipe="attention.qkv_projection.direct.v1",
                 conditions={"num_heads": num_heads, "bias": bias, "dropout": config.dropout,
                             "causal": True, "cache": False},
+                metrics=attention_metrics(shape),
                 timing_scope="completed local full-sequence causal attention")
 
 

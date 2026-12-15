@@ -16,7 +16,7 @@ from ...core.communication import CommunicationCall
 from ...core.graph import wait_for_works
 from ..backends.nccl import _nccl_version, coalescing_group_error, coalescing_library_error
 from ..catalog import register_communication_implementation
-from ..comparisons import Plan, Trial, comparison
+from ..comparisons import Plan, Trial, comparison, payload_metrics
 from ..contracts import CommunicationConditions, CommunicationImplementation
 from .common import DTYPES
 
@@ -194,7 +194,10 @@ def _batch_inputs(*, rows, columns, dtype, batch_size, kind, root):
 
         return Trial(run, observe=lambda values: observe(ctx, values))
 
-    return Plan(reference, formula, prepare, functional=prepare, reduction=reduction, async_op=True, bind_group=False)
+    metrics = payload_metrics(batch_size * rows * columns, "Sum of batch member tensors",
+                              bus_steps=0 if rooted else 2)
+    return Plan(reference, formula, prepare, functional=prepare, reduction=reduction, async_op=True, bind_group=False,
+                metrics=metrics)
 
 
 __all__ = ("CoalescedSubmission", "submit_coalesced_collectives")

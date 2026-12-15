@@ -21,7 +21,7 @@ from typing import Any, Mapping
 from ...core.communication import GroupSpec
 from ..contracts import CommunicationConditions, CommunicationImplementation
 from ..catalog import register_communication_implementation, resolve_registered_implementation
-from ..comparisons import Plan, Trial, comparison
+from ..comparisons import Plan, Trial, comparison, payload_metrics
 
 
 _SYNCHRONOUS = {"async_with_compute_stream": False, "allocate_on_comm_stream": False,
@@ -395,7 +395,10 @@ def _routing_inputs(operation, *, rows, columns, dtype, experts_per_rank, top_k,
         return Trial(run, start=start, observe=observe)
 
     extra = {"weights": "float32", "gate_gradient": "float32"} if dispatch else {}
-    return Plan(reference, formula, prepare, functional=functional, extra_dtypes=extra, bind_group=False)
+    metrics = payload_metrics(rows * columns * top_k * 2,
+                              "Mean routed activation and gradient bytes excluding gates, indices and padding")
+    return Plan(reference, formula, prepare, functional=functional, extra_dtypes=extra, bind_group=False,
+                metrics=metrics)
 
 
 __all__ = ("BoundDeepEPRouting", "bind_deep_ep")

@@ -10,6 +10,8 @@ from statistics import median
 from time import perf_counter
 from typing import Any, ContextManager, Protocol
 
+from .metrics import Metric, metric_values, rank_metrics
+
 
 class BenchmarkNotApplicable(Exception):
     """The owner determined during preparation that the case does not apply."""
@@ -112,6 +114,7 @@ class PreparedBenchmark:
     metadata: Mapping[str, Any] = field(default_factory=dict)
     measure_peak_bytes: Callable[[], Mapping[str, int]] | None = None
     validate_sample: Callable[[Any], None] | None = None
+    metrics: tuple[Metric, ...] = ()
 
 
 _Compare = Callable[[Any, Any], Sequence[AccuracyCheck]]
@@ -153,6 +156,7 @@ class BenchmarkCase:
     timed_reference: str | None = None
     participants: _Participants | None = None
     prepare_timing: Callable[[str], ContextManager[PreparedBenchmark]] | None = None
+    metrics: tuple[Metric, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -164,12 +168,14 @@ class BenchmarkResult:
     metadata: Mapping[str, Any] = field(default_factory=dict)
     peak_bytes: Mapping[str, int] | None = None
     reason: str | None = None
+    metrics: tuple[Metric, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         samples = sorted(self.seconds)
         return {"candidate": self.candidate, "status": self.status, "seconds": list(self.seconds),
                 "reason": self.reason, "checks": [asdict(check) for check in self.checks],
                 "metadata": _record(self.metadata),
+                "metrics": metric_values(self.metrics, seconds=self.seconds, metadata=self.metadata),
                 "peak_bytes": None if self.peak_bytes is None else dict(self.peak_bytes),
                 "median_seconds": median(samples) if samples else None,
                 "p95_seconds": samples[math.ceil(0.95 * len(samples)) - 1] if samples else None}
@@ -242,7 +248,7 @@ class BenchmarkReport:
                 "performance_baseline": name,
                 "variable": self.variable, "conditions": _record(self.conditions),
                 "timing_scope": self.timing_scope, "warmup": self.warmup, "repeats": self.repeats,
-                "results": results}
+                "results": results, "metric_rankings": rank_metrics(results)}
 
 
 def _untimed(prepared: PreparedBenchmark) -> Any:
@@ -396,7 +402,8 @@ def _measure_candidate(case: BenchmarkCase, name: str, warmup: int, repeats: int
         if not verify_timed:
             checks = _checks(case.compare, reference, observation)
         status = "passed" if reason is None and all(check.passed for check in checks) else "mismatch"
-    return BenchmarkResult(name, status, seconds, checks, metadata, peak_bytes, reason), reference
+    return BenchmarkResult(name, status, seconds, checks, metadata, peak_bytes, reason,
+                           (*case.metrics, *prepared.metrics)), reference
 
 
 def _validate_trials(warmup: int, repeats: int, verify_timed: bool) -> None:
@@ -430,7 +437,7 @@ def _combine(accuracy, measured):
         if accuracy.status == "mismatch":
             return replace(accuracy, seconds=measured.seconds, reason=accuracy.reason or measured.reason)
         return replace(measured, checks=measured.checks or accuracy.checks)
-    return replace(accuracy, seconds=measured.seconds, peak_bytes=measured.peak_bytes,
+    return replace(accuracy, seconds=measured.seconds, peak_bytes=measured.peak_bytes, metrics=measured.metrics,
                    metadata={**accuracy.metadata, **measured.metadata})
 
 

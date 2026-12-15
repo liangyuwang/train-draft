@@ -44,6 +44,15 @@ def format_report(report: BenchmarkReport) -> str:
         return "  ".join(value.ljust(width) if index < 2 else value.rjust(width)
                          for index, (value, width) in enumerate(zip(row, widths)))
 
+    for column in data["metric_rankings"]:
+        ranks = column["ranks"]
+        if column["name"] == "latency" and len(ranks) < 2:
+            continue
+        lines.append(f"  {column['name']} ({column['unit']}, {column['kind']}, {column['direction']} is better)"
+                     f"  {column['definition']}")
+        for name, value in column["values"].items():
+            rank = f"  #{ranks[name]}" if name in ranks and len(ranks) > 1 else ""
+            lines.append(f"    {name}  {value:.5g}{rank}")
     lines.append(aligned(header))
     for row, result in zip(rows, data["results"]):
         lines.append(aligned(row))

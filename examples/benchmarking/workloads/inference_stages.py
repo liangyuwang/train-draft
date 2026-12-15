@@ -7,6 +7,7 @@ from dataclasses import asdict
 
 from examples.inference.generate import make_engine
 from examples.model.nanogpt import NanoGPTConfig
+from ._metrics import gpt_metrics
 from tierweave.benchmarking import BenchmarkCase, BenchmarkNotApplicable, BenchmarkUnavailable, PreparedBenchmark
 from tierweave.benchmarking.modules import local_contract, operation_candidates
 from tierweave.benchmarking.torch_support import device_metadata, target_device, validate_device
@@ -168,6 +169,7 @@ def _case(stage, *, reference, variable, scope, batch_size, prompt_length, steps
                                                ("eager.anchor.logits", eager, expected)))
 
     return BenchmarkCase(name=f"inference.{stage}", reference=reference, variable=variable,
+                         metrics=gpt_metrics(config.to_gpt_config(), batch_size, mode=stage, history=start),
                          conditions=conditions, timing_scope=scope + ", excluding sequence creation and release",
                          prepare=prepare, prepare_timing=partial(prepare, accuracy=False),
                          compare=compare, compare_reference=compare)

@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 from typing import Any, Mapping
 
+from ...core.comparison import logical_bandwidth, parameter_rate
 from .contracts import OptimizerBenchmark, OptimizerPhaseSpec, OptimizerStateSpec
 from .base import Optimizer
 from .config import OptimizerConfig
@@ -233,10 +234,14 @@ def _apply_inputs(execution, *, matrices, rows, columns, dtype, step, unit_shape
 
         return run, reset
 
+    count = math.prod(shape)
+    nbytes = count * ((4 if dtype == "float32" else 2) + 8 * len(fields))
     return dict(
         operands=operands, reference=reference, formula=formula, prepare=prepare, devices=("cpu",),
         input_shapes={"gradient": (shape, dtype), **{key: (shape, "float32") for key in fields}},
         outputs={key: shape for key in fields},
+        metrics=(parameter_rate(count), logical_bandwidth(
+            nbytes, "Input gradient once, FP32 master and two moments read and written once")),
         conditions={"unit_shape": list(shape[1:]), "gradient_dtype": dtype, "recipe": execution.algorithm.recipe,
                     "step": step, "coefficient": coefficient, "lr": config.lr, "weight_decay": config.weight_decay,
                     "beta1": config.beta1, "beta2": config.beta2, "eps": config.eps},

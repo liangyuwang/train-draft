@@ -115,6 +115,8 @@ def dense_functional(torch, hidden, weights, activation: str):
 
 
 def _dense_inputs(shape, activation, intermediate_size, bias):
+    from ..metrics import ffn_macs, matmul_metrics
+
     _, length, width = shape
     config = GPTConfig(vocab_size=1, max_seq_len=length, num_layers=1, num_heads=1, hidden_size=width,
                        intermediate_size=intermediate_size, bias=bias)
@@ -131,6 +133,7 @@ def _dense_inputs(shape, activation, intermediate_size, bias):
         parameter_layout_recipe=f"ffn.{activation}.direct.v1",
         state_shapes=dense_state_shapes(config, activation), weight_scale=weight_scale,
         conditions={"activation": activation, "intermediate_size": config.intermediate_size, "bias": bias},
+        metrics=matmul_metrics(shape, ffn_macs(shape, config.intermediate_size, activation), "dense FFN"),
         timing_scope="completed local dense FFN",
     )
 

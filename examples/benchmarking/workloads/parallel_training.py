@@ -18,6 +18,7 @@ from examples.parallel import ParallelConfig
 from examples.training.config import TrainConfig
 from examples.training.distribution import sequence_partition, training_topology
 from examples.training.session import causal_loss_sum, make_session, optimizer_configs
+from ._metrics import gpt_metrics
 from tierweave.benchmarking import compare_tensors
 from tierweave.benchmarking.groups import group_case
 from tierweave.benchmarking.torch_support import validate_device
@@ -285,6 +286,8 @@ def parallel_training_case(*, device="cpu", seed=2026, process_group=None, **set
     case = group_case(operation=_WORKLOAD, baseline="torch_adamw", candidates=("tierweave",),
                       seed=seed, device=device, reference_dtype="float32", performance_baseline="torch_adamw",
                       process_group=process_group, conditions=conditions, prepare=prepare,
+                      metrics=gpt_metrics(model.to_gpt_config(), batch, mode="training",
+                                          num_experts=model.num_experts, top_k=model.top_k),
                       timing_scope="second nanoGPT forward, backward, clipping and AdamW step with global mean loss",
                       rtol=_RTOL, atol=_ATOL["weight"])
     return replace(case, compare_reference=lambda ref, obs: _compare(ref[1], obs[0]),

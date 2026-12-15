@@ -40,10 +40,13 @@ def rms_norm_formula(hidden, weight, eps):
 
 
 def _rms_inputs(shape, *, eps=1e-5):
+    from ..metrics import rms_metrics
+
     config = GPTConfig(vocab_size=1, hidden_size=shape[-1], num_heads=1, norm_eps=eps)
     return dict(config=config, state_shapes={"weight": (config.hidden_size,)},
                 formula=lambda hidden, weights: rms_norm_formula(hidden, weights["weight"], eps),
                 parameter_schema="rms_norm.weight.v1", conditions={"eps": eps},
+                metrics=rms_metrics(shape),
                 timing_scope="completed local RMSNorm")
 
 

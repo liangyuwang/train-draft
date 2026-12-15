@@ -10,6 +10,7 @@ from queue import Queue
 from time import perf_counter
 from typing import Any
 
+from tierweave.core.comparison import token_rate
 from tierweave.benchmarking import AccuracyCheck, BenchmarkCase, PreparedBenchmark, compare_tensors
 from tierweave.inference import GenerationRows, InferenceServing, SamplingParams, TokenEvent
 
@@ -229,6 +230,8 @@ def prefix_reuse_case(engine: Any, prompt: Any, continuation: Any, *,
                     "model_version": engine.model_version, "dtype": str(engine.adapter.output_dtype),
                     "device": str(engine.device), "torch_version": str(torch.__version__),
                     "torch_num_threads": torch.get_num_threads(), "rtol": rtol, "atol": atol},
+        metrics=(token_rate(branches * (length + steps),
+                            "Logical prompt and continuation tokens, counting the shared prefix per branch"),),
         timing_scope="sequence creation, batched prefill, optional fork and fixed decode through completed "
                      "last-position CPU logits, excluding engine setup and sequence release",
         prepare=prepare, compare=compare, compare_reference=compare_reference,

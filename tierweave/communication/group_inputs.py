@@ -118,7 +118,8 @@ def _prepare(operation, plan, settings, buffer, name, group, target, rank, size,
     metadata = dict(trial.metadata)
     if name != "functional":
         metadata.update(provider=info.provider, completion=info.completion, semantics=info.semantics)
-    return replace(trial, reset=reset, observe=observe, metadata=metadata)
+    metrics = trial.metrics if plan.metrics is None else (*trial.metrics, *plan.metrics(ctx))
+    return replace(trial, reset=reset, observe=observe, metadata=metadata, metrics=metrics)
 
 
 class _Inputs:

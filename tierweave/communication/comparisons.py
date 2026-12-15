@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Callable, Mapping
 
-from ..core.comparison import Trial
+from ..core.comparison import Metric, Trial, logical_bandwidth
 from .catalog import list_communication_implementations
 
 
@@ -22,6 +22,21 @@ class Plan:
     split_mode: str = "equal"
     extra_dtypes: Mapping[str, str] = field(default_factory=dict)
     bind_group: bool = True
+    metrics: Callable | None = None
+
+
+def payload_metrics(elements, scope, *, per_peer=False, bus_steps=0):
+    """Use the average logical payload per participant and the slowest completed group time."""
+    def metrics(ctx):
+        nbytes = elements * ctx.storage_dtype.itemsize * (ctx.size if per_peer else 1)
+        logical = logical_bandwidth(nbytes, scope + " per rank, divided by the slowest rank time")
+        if not bus_steps:
+            return (logical,)
+        definition = f"Logical GB/s times {bus_steps}*(P-1)/P for P ranks, excluding protocol overhead"
+        bus = nbytes * bus_steps * (ctx.size - 1) / ctx.size
+        return logical, Metric("bus_bandwidth", "GB/s", definition, amount=bus / 1e9, kind="estimated")
+
+    return metrics
 
 
 @dataclass(frozen=True)

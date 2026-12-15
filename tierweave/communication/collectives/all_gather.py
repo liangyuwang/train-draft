@@ -9,7 +9,7 @@ Implementation index (backend/device):
 
 Detailed conditions are registered below using the shared common.py defaults.
 """
-from ..comparisons import Plan, Trial, comparison
+from ..comparisons import Plan, Trial, comparison, payload_metrics
 from .common import register
 
 
@@ -133,7 +133,11 @@ def _gather_plan(rows, columns, *, async_op=False, joined=False, backward=False)
 
         return list_trial(ctx, run_list)
 
-    return Plan(reference, formula, prepare, async_op=async_op, functional=functional)
+    metrics = payload_metrics(rows * columns * (2 if backward else 1),
+                              "Gathered tensor and its adjoint" if backward else "Gathered tensor",
+                              per_peer=True, bus_steps=1)
+    return Plan(reference, formula, prepare, async_op=async_op, functional=functional,
+                metrics=metrics)
 
 
 @comparison("all_gather", rows=8, columns=16, dtype="float32", async_op=False)

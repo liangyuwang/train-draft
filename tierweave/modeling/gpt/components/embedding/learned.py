@@ -24,6 +24,7 @@ from ...config import GPTConfig
 from .....core.parameter_layout import declare_parameter_layout
 from .....core.module_effects import declare_forward_rng
 from ..precision_recipes import _embedding_contracts
+from .....core.comparison import token_rate
 from ..registry import ComponentBenchmark, register_component
 
 
@@ -85,6 +86,7 @@ def _embedding_inputs(shape, *, vocab_size, index_dtype, max_seq_len=None, posit
         conditions={"vocab_size": vocab_size, "index_dtype": index_dtype, "position_offset": position_offset,
                     "max_seq_len": capacity, "explicit_position_ids": position_ids is not None,
                     "dropout": config.dropout},
+        metrics=(token_rate(shape[0] * shape[1]),),
         timing_scope="completed local token and position embedding",
     )
 

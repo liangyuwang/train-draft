@@ -36,6 +36,8 @@ LINEAR_HEAD_OPERATION = "linear_head.v1"
 
 def _linear_head_inputs(shape, *, vocab_size):
     """Compare the full bias-free vocabulary projection with an independent weight."""
+    from ..metrics import matmul_metrics
+
     batch, length, width = shape
     config = GPTConfig(vocab_size=vocab_size, max_seq_len=length, hidden_size=width, num_heads=1, bias=False)
 
@@ -52,6 +54,7 @@ def _linear_head_inputs(shape, *, vocab_size):
         parameter_schema="head.linear_weight.v1", parameter_layout_recipe="head.linear.direct.v1",
         state_shapes={"weight": (vocab_size, width)}, weight_scale=width ** -0.5,
         conditions={"vocab_size": vocab_size, "bias": False},
+        metrics=matmul_metrics(shape, batch * length * width * vocab_size, "vocabulary projection"),
         timing_scope="completed local vocabulary projection",
     )
 

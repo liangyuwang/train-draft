@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from functools import partial
 
+from tierweave.modeling.gpt.components.metrics import attention_macs, ffn_macs, matmul_metrics
 from tierweave.benchmarking import BenchmarkCase
 from tierweave.benchmarking.modules import activation_shape, local_contract, local_module_case
 from tierweave.modeling import gpt
@@ -65,6 +66,8 @@ def transformer_block_case(*, shape: tuple[int, int, int] = (2, 8, 64), num_head
         conditions={"num_heads": num_heads, "bias": bias, "dropout": config.dropout, "causal": True,
                     "cache": False, "norm": "rms_norm", "norm_eps": config.norm_eps,
                     "activation": activation, "intermediate_size": config.intermediate_size},
+        metrics=matmul_metrics(shape, attention_macs(shape) + ffn_macs(shape, config.intermediate_size, activation),
+                               "causal attention and dense FFN"),
         timing_scope="completed local pre-norm transformer block forward and backward",
     )
 
