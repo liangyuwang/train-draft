@@ -49,8 +49,6 @@ def _inputs(operation, factory, members, requires_buffer, *, buffer=None, **sett
         raise ValueError("Invalid communication payload dtype")
     if type(settings.get("async_op", False)) is not bool:
         raise TypeError("async_op must be a bool")
-    if settings.get("split_mode", "equal") not in ("equal", "variable"):
-        raise ValueError("split_mode must be equal or variable")
     if buffer is not None and not requires_buffer:
         raise ValueError("This operation does not accept a caller-owned buffer")
     plan = factory(**settings)

@@ -208,6 +208,10 @@ require an equal number of whole experts per rank. Python workloads are
 * By default the global batch and sequence flatten into independent rows in
   rank order. Remainders go to the first ranks. For GELU prefill or one-token
   decode, `replicated=True` selects the replicated EP boundary instead.
+* `routing="spread"` assigns consecutive global tokens to successive ranks
+  in round-robin order through the real router. Only the first K local
+  experts are active on each destination. Use at least one token and hidden
+  channel per rank, with more than K experts per rank to leave some idle.
 * `routing="hot"` routes all tokens to the first K experts, exercising idle
   experts. Native EP supports empty ranks. FlashComm requires nonempty
   sources and destinations.

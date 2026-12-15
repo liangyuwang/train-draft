@@ -84,13 +84,22 @@ def _partition(config, shape, weights, rank, size, layout, sequence_parallel, tp
     return _Partition(tokens, indices, token_source=sequence_parallel or tp_rank == 0, weight_source=cp_rank == 0)
 
 
-def _operands(torch, shape, setup, dtype, seed, training, routing):
+def _operands(torch, shape, setup, dtype, seed, training, routing, size):
     hidden, weights, gradient = comparison_operands(torch, shape, setup, dtype, seed, training=training)
-    if routing == "hot":
-        # Force the same top-k set on every rank without changing the routing algorithm.
-        hidden[..., 0] = 1
+    if routing != "random":
+        # Route through the actual top-k operator. Spread keeps every destination
+        # busy while leaving unused experts on every rank.
         k = setup["conditions"]["top_k"]
-        weights["router.weight"].zero_()[:k, 0] = torch.linspace(1.5, 0.5, k, device="cpu", dtype=dtype)
+        router = weights["router.weight"].zero_()
+        groups = size if routing == "spread" else 1
+        per_group, remainder = divmod(router.shape[0], groups)
+        if remainder or k > per_group or groups > shape[-1]:
+            raise ValueError("Spread routing needs equal EP shards, top_k local experts and one feature per rank")
+        hidden[..., :groups].zero_()
+        for index in range(groups):
+            hidden.view(-1, shape[-1])[index::groups, index] = 1
+            start = index * per_group
+            router[start:start + k, index] = torch.linspace(1.5, 0.5, k, device="cpu", dtype=dtype)
     return hidden, weights, gradient
 
 
@@ -276,8 +285,8 @@ def parallel_inputs(*, logical, resources, batch_size, sequence_length, hidden_s
         layout = "ep" if "num_experts" in options else "tp"
     elif layout not in ("tp", "cp", "tp_cp", "dual_chunk_swap"):
         raise ValueError("Unknown attention layout")
-    if routing not in ("random", "hot"):
-        raise ValueError("Expected random or hot expert routing")
+    if routing not in ("random", "hot", "spread"):
+        raise ValueError("Expected random, hot or spread expert routing")
     if replicated and mode == "training":
         raise ValueError("Replicated EP requires prefill or decode")
     if sequence_parallel and layout not in ("tp", "tp_cp"):
@@ -296,7 +305,7 @@ def parallel_inputs(*, logical, resources, batch_size, sequence_length, hidden_s
         import torch
 
         storage = getattr(torch, dtype)
-        hidden, weights, gradient = _operands(torch, shape, setup, storage, seed, training, routing)
+        hidden, weights, gradient = _operands(torch, shape, setup, storage, seed, training, routing, size)
         partition = _partition(setup["config"], shape, weights, rank, size, layout, sequence_parallel,
                                tp_size, experts, replicated, attention_tokens)
 

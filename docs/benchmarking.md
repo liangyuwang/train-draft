@@ -73,6 +73,12 @@ runs communication primitives only. For example,
 torchrun --standalone --nproc-per-node=2 scripts/benchmark.py run --builtin --distributed --name parallel_attention --override '{"parameters":{"sequence_parallel":true}}' --format text
 ```
 
+To separate network skew from expert imbalance, choose `split_mode` on
+[All-to-All](../tierweave/communication/README.md#built-in-comparisons)
+(`skewed`, `empty_source` or `empty_destination`). For a full MoE call, use
+`--name parallel_moe_gelu --override '{"parameters":{"routing":"spread"}}'`
+for idle experts across active ranks or `routing="hot"` for a shared hot set.
+
 For a custom layout, use [`reference_outputs`](../tierweave/benchmarking/discovery.py) with the
 complete logical input and named weights. Pass the complete output gradient
 for training. The operation owner supplies the equation and parameter

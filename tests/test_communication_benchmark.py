@@ -129,8 +129,10 @@ def _worker(rank, rendezvous):
 
         with torch.inference_mode(), torch.autocast("cpu"):
             for name in ("all_to_all", "differentiable_all_to_all"):
-                report = compare(name, split_mode="variable", rows=1, columns=5, dtype="bfloat16")
-                test.assertEqual(report.results[-1].status, "passed")
+                for split in ("variable", "skewed", "empty_source", "empty_destination"):
+                    options = {"async_op": True} if name == "all_to_all" else {}
+                    report = compare(name, split_mode=split, rows=1, columns=5, dtype="bfloat16", **options)
+                    test.assertEqual(report.results[-1].status, "passed")
             for kind in ("reduce", "broadcast", "all_reduce_sum", "all_reduce_max"):
                 report = compare("collective_batch", kind=kind, root=1 if kind in ("reduce", "broadcast") else 0)
                 test.assertEqual(report.results[-1].status, "not_applicable")

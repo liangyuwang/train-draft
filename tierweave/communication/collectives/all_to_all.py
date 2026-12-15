@@ -36,20 +36,26 @@ def _split_matrix(size, rows, split_mode):
         for sender in range(size - 1):
             counts[sender][sender] -= 1
             counts[sender][sender + 1] += 1
-    elif split_mode != "equal":
-        raise ValueError("split_mode must be equal or variable")
+    elif split_mode == "skewed":
+        for counts_by_peer in counts:
+            for peer in range(1, size):
+                counts_by_peer[peer] = rows // 2
+                counts_by_peer[0] += rows - rows // 2
+    elif split_mode == "empty_source":
+        counts[0], counts[-1] = [2 * rows] * size, [0] * size
+    elif split_mode == "empty_destination":
+        for counts_by_peer in counts:
+            counts_by_peer[0], counts_by_peer[-1] = 2 * rows, 0
     return counts
 
 
 def _exchange_plan(rows, columns, split_mode, *, async_op=False, backward=False):
-    variable = split_mode == "variable"
+    if split_mode not in ("equal", "variable", "skewed", "empty_source", "empty_destination"):
+        raise ValueError("Unknown all-to-all split_mode")
+    variable = split_mode != "equal"
 
-    def source(ctx, rank):
-        return ctx.tensor(rank, (ctx.size * rows, columns))
-
-    def cotangent(ctx, rank):
-        # The gather-based transport requires one common capacity. Inverse routing ignores the padding.
-        return ctx.tensor(rank, (ctx.size * rows + int(variable), columns), stream=1)
+    def data(ctx, rank, splits, stream=0):
+        return ctx.tensor(rank, (sum(splits[rank]), columns), stream=stream)
 
     def route(rank, payloads, splits):
         import torch
@@ -59,29 +65,36 @@ def _exchange_plan(rows, columns, split_mode, *, async_op=False, backward=False)
 
     def reference(ctx):
         sends = _split_matrix(ctx.size, rows, split_mode)
-        result = {"output": route(ctx.rank, [source(ctx, i) for i in range(ctx.size)], sends)}
+        result = {"output": route(ctx.rank, [data(ctx, i, sends) for i in range(ctx.size)], sends)}
         if backward:
-            gradients = [cotangent(ctx, i) for i in range(ctx.size)]
-            result["input_gradient"] = route(ctx.rank, gradients, zip(*sends))
+            receives = tuple(zip(*sends))
+            gradients = [data(ctx, i, receives, 1) for i in range(ctx.size)]
+            result["input_gradient"] = route(ctx.rank, gradients, receives)
         return result
 
     def formula(ctx):
         import torch
 
-        # Rebuild receive intervals directly. Each receiver gets one extra row
-        # from its predecessor and passes on one of its own unless it is last.
+        # Derive each interval independently of the split vectors passed to the provider.
         def received(receiver, sender):
-            extra = sender + 1 == receiver
-            donated = sender == receiver and sender + 1 < ctx.size
-            return rows + (int(extra) - int(donated) if variable else 0)
+            if split_mode == "variable":
+                return rows + (sender + 1 == receiver) - (sender == receiver < ctx.size - 1)
+            if split_mode == "skewed":
+                return rows // 2 if receiver else ctx.size * rows - (ctx.size - 1) * (rows // 2)
+            if split_mode in ("empty_source", "empty_destination"):
+                index = sender if split_mode == "empty_source" else receiver
+                return rows * (1 + (index == 0) - (index == ctx.size - 1))
+            return rows
 
         outputs, gradients = [], []
         for peer in range(ctx.size):
-            offset = ctx.rank * rows - int(variable and peer + 1 == ctx.rank)
-            outputs.append(source(ctx, peer).narrow(0, offset, received(ctx.rank, peer)))
+            counts = [received(i, peer) for i in range(ctx.size)]
+            source = ctx.tensor(peer, (sum(counts), columns))
+            outputs.append(source.narrow(0, sum(counts[:ctx.rank]), counts[ctx.rank]))
             if backward:
-                start = sum(received(peer, i) for i in range(ctx.rank))
-                gradients.append(cotangent(ctx, peer).narrow(0, start, received(peer, ctx.rank)))
+                counts = [received(peer, i) for i in range(ctx.size)]
+                gradient = ctx.tensor(peer, (sum(counts), columns), stream=1)
+                gradients.append(gradient.narrow(0, sum(counts[:ctx.rank]), counts[ctx.rank]))
         result = {"output": torch.cat(outputs)}
         if backward:
             result["input_gradient"] = torch.cat(gradients)
@@ -90,9 +103,18 @@ def _exchange_plan(rows, columns, split_mode, *, async_op=False, backward=False)
     def functional(ctx):
         sends = _split_matrix(ctx.size, rows, split_mode)
         receives = tuple(zip(*sends))
-        payload = source(ctx, ctx.rank)
+
+        def padded(splits, stream):
+            # Only the all-gather baseline needs uniform transfer sizes.
+            import torch.nn.functional as F
+
+            tensor = data(ctx, ctx.rank, splits, stream)
+            extra = max(map(sum, splits)) - tensor.shape[0]
+            return F.pad(tensor, (0, 0, 0, extra)) if extra else tensor
+
+        payload = padded(sends, 0)
         if backward:
-            gradient = cotangent(ctx, ctx.rank)
+            gradient = padded(receives, 1)
 
         def run():
             result = {"output": route(ctx.rank, ctx.gather(payload), sends)}
@@ -106,13 +128,13 @@ def _exchange_plan(rows, columns, split_mode, *, async_op=False, backward=False)
         import torch
 
         sends = _split_matrix(ctx.size, rows, split_mode)
-        receives = [counts[ctx.rank] for counts in sends]
-        payload = source(ctx, ctx.rank)
-        output = ctx.output((sum(receives), columns))
-        options = dict(input_split_sizes=sends[ctx.rank], output_split_sizes=receives) if variable else {}
+        receives = tuple(zip(*sends))
+        payload = data(ctx, ctx.rank, sends)
+        output = ctx.output((sum(receives[ctx.rank]), columns))
+        options = dict(input_split_sizes=sends[ctx.rank], output_split_sizes=list(receives[ctx.rank])) if variable else {}
         if backward:
             payload.requires_grad_()
-            gradient = cotangent(ctx, ctx.rank)[:sum(receives)]
+            gradient = data(ctx, ctx.rank, receives, 1)
 
             def run_pair():
                 value = ctx.bound.differentiable_all_to_all_single(output.detach(), payload, **options)
@@ -127,7 +149,8 @@ def _exchange_plan(rows, columns, split_mode, *, async_op=False, backward=False)
 
         return Trial(run)
 
-    return Plan(reference, formula, prepare, async_op=async_op, split_mode=split_mode, functional=functional)
+    return Plan(reference, formula, prepare, async_op=async_op, split_mode="variable" if variable else "equal",
+                functional=functional)
 
 
 @comparison("all_to_all", rows=8, columns=16, dtype="float32", split_mode="equal", async_op=False)

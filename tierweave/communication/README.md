@@ -166,7 +166,11 @@ The workload ID is
 - `split_mode` defaults to `equal`, with `rows` per peer. In `variable`
   mode every sender except the last redirects one row of its own block to
   the next rank. This covers unequal receive totals and empty blocks at
-  `rows=1`. The backward comparison inverts these splits.
+  `rows=1`. In `skewed`, each sender directs half of each other
+  destination's rows (rounded up) to rank zero. In `empty_source` or
+  `empty_destination`, the last rank sends or receives nothing and rank zero
+  takes its share. All preserve the global row count. The backward comparison
+  inverts the splits. Only the all-gather baseline pads its transfers.
 - Where selectable, `async_op` defaults to `false`. Setting it to `true`
   measures submission through completion. P2P and batches always wait for
   Work. Autograd pairs use their joined protocol. Ineligible registered

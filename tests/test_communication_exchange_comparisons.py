@@ -40,6 +40,20 @@ class ExchangeComparisonTests(unittest.TestCase):
                     self.assertEqual(result["output"].flatten().tolist(), outputs[rank])
                     self.assertEqual(result["input_gradient"].flatten().tolist(), gradients[rank])
 
+    def test_skew_preserves_global_volume_and_inverts_empty_senders_and_receivers(self):
+        for mode, inputs, outputs in (("skewed", [9, 9, 9], [21, 3, 3]),
+                                      ("empty_source", [18, 9, 0], [9, 9, 9]),
+                                      ("empty_destination", [9, 9, 9], [18, 9, 0])):
+            plan = all_to_all._exchange_plan(3, 1, mode, backward=True)
+            for rank in range(3):
+                with self.subTest(rank=rank, mode=mode):
+                    result = plan.reference(_numbered_inputs(rank))
+                    expected = plan.formula(_numbered_inputs(rank))
+                    self.assertEqual(len(result["input_gradient"]), inputs[rank])
+                    self.assertEqual(len(result["output"]), outputs[rank])
+                    for key in result:
+                        self.assertEqual(result[key].tolist(), expected[key].tolist())
+
     def test_logical_outputs_are_independent_of_the_transport_and_need_no_group(self):
         import torch
 

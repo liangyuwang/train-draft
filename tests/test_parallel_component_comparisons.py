@@ -46,6 +46,7 @@ def _worker(rank, rendezvous):
         checks = compare("ffn.moe.parallel.gelu", "expert_parallel", batch_size=1, sequence_length=7)
         test.assertIn("router.weight_gradient", checks)
         compare("ffn.moe.parallel.gelu", "expert_parallel", routing="hot", batch_size=1, sequence_length=1)
+        compare("ffn.moe.parallel.gelu", "expert_parallel", routing="spread", batch_size=1, sequence_length=9)
         checks = compare("ffn.moe.parallel.gelu", "replicated_expert_parallel", replicated=True,
                          mode="decode", batch_size=1, sequence_length=1)
         test.assertEqual(checks, {"output"})
@@ -95,6 +96,11 @@ class ParallelComponentTests(unittest.TestCase):
         self.assertEqual(local["output"].dtype, torch.float32)
         self.assertNotIn("experts.0.up.weight_gradient", local)
         self.assertFalse(local["experts.4.up.weight_gradient"].count_nonzero())
+        spread = item.reference_outputs(size=3, rank=1, routing="spread")
+        self.assertTrue(spread["experts.4.up.weight_gradient"].count_nonzero())
+        self.assertFalse(spread["experts.7.up.weight_gradient"].count_nonzero())
+        with self.assertRaisesRegex(ValueError, "Spread"):
+            item.reference_outputs(size=3, num_experts=3, routing="spread")
         with self.assertRaisesRegex(ValueError, "num_experts"):
             item.reference_outputs(size=3, num_experts=4)
 
