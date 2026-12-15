@@ -4,8 +4,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable
 
-from ...modeling.gpt import GPTComponents, GPTConfig, build_gpt
-from ..compilation.contracts import Microbatch
+from tierweave.modeling.gpt import GPTComponents, GPTConfig, build_gpt
+from tierweave.training import Microbatch
 
 
 @dataclass(frozen=True)
@@ -56,9 +56,13 @@ def linear_workload(torch, width, microbatches, batch_size, seed):
 
 
 def gpt_workload(torch, config: GPTConfig, microbatches, batch_size, seed):
+    # GPT components initialize in the process default dtype. Casting after
+    # initialization cannot reproduce the seeded FP32 weights.
+    if torch.get_default_dtype() != torch.float32:
+        raise ValueError("The GPT benchmark requires torch.float32 as the default dtype for initialization")
     with torch.random.fork_rng(devices=[]), torch.device("cpu"):
         torch.default_generator.manual_seed(seed)
-        model = build_gpt(config, GPTComponents(attention="sdpa")).float().train()
+        model = build_gpt(config, GPTComponents(attention="sdpa")).train()
     generator = torch.Generator(device="cpu").manual_seed(seed + 1)
 
     def step():

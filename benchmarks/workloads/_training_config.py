@@ -1,9 +1,8 @@
 """Validate the supported subset of training controls before allocating a workload."""
 from __future__ import annotations
 
-from ...configuration import ConfigRegistry
-from ..policy.options import get_offload_registry, get_training_registry
-from ..policy.precision import get_precision_registry
+from tierweave.configuration import ConfigRegistry
+from tierweave.training import get_offload_registry, get_precision_registry, get_training_registry
 
 
 _SHORTCUTS = {

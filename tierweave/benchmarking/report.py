@@ -1,0 +1,59 @@
+"""Plain-text summaries of completed benchmark comparisons."""
+from __future__ import annotations
+
+from .runner import BenchmarkReport
+
+
+def _milliseconds(seconds: float | None) -> str:
+    return "-" if seconds is None else f"{seconds * 1000:.5g}"
+
+
+def _speedup(ratio: float | None) -> str:
+    if ratio is None:
+        return "-"
+    return f"{ratio:.3g}x" if ratio < 0.01 else f"{ratio:.2f}x"
+
+
+def format_report(report: BenchmarkReport) -> str:
+    """Present timings and diagnostics without changing the report's ranking rules."""
+    data = report.to_dict()
+    lines = [
+        f"Case  {data['case']}",
+        f"Reference  {data['reference']}    Variable  {data['variable']}"
+        f"    Warmup  {data['warmup']}    Repeats  {data['repeats']}",
+        f"Timing scope  {data['timing_scope']}",
+        "",
+    ]
+    header = ("Candidate", "Status", "Median (ms)", "p95 (ms)", "Speedup", "Failed/total")
+    rows = []
+    for result in data["results"]:
+        checks = result["checks"]
+        failed = sum(not check["passed"] for check in checks)
+        rows.append((
+            result["candidate"], result["status"],
+            _milliseconds(result["median_seconds"]), _milliseconds(result["p95_seconds"]),
+            _speedup(result["median_speedup"]),
+            f"{failed}/{len(checks)}" if checks else "-",
+        ))
+
+    widths = [max(map(len, column)) for column in zip(header, *rows)]
+
+    def aligned(row):
+        return "  ".join(value.ljust(width) if index < 2 else value.rjust(width)
+                         for index, (value, width) in enumerate(zip(row, widths)))
+
+    lines.append(aligned(header))
+    for row, result in zip(rows, data["results"]):
+        lines.append(aligned(row))
+        if result["reason"]:
+            lines.extend(f"  Reason  {reason}" for reason in result["reason"].splitlines())
+        for check in result["checks"]:
+            if not check["passed"]:
+                lines.append(f"  Failed check  {check['name']}  ({check['criterion']})")
+        if result["peak_bytes"]:
+            peaks = ", ".join(f"{scope}={size}" for scope, size in result["peak_bytes"].items())
+            lines.append(f"  Peak bytes  {peaks}")
+    return "\n".join(lines)
+
+
+__all__ = ["format_report"]

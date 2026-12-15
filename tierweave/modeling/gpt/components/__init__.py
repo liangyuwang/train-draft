@@ -8,7 +8,6 @@ Source map (functional package -> math family -> implementation):
     norm/         rms.py: reference, PyTorch and Liger RMSNorm; slot: norm.
     head/         linear.py: vocabulary projection; slot: head.
     registry.py   Capability records, registration, queries and use_components.
-    _benchmark.py  Shared local module preparation for the norm and attention cases.
     contracts.py  Valid mode/precision combinations and logical group requirements.
     precision_recipes.py  Shared declarations used explicitly by family factories.
     utils.py      Shared backend loading and input/group validation helpers.
@@ -20,8 +19,7 @@ with ``get_component_info`` or ``list_components``.
 Keep each package/family index in sync when adding or changing an implementation.
 Family files group a configurable mathematical definition, not a kernel provider.
 Equivalence requires matching configuration, parameters and logical input/output
-layouts. The norm and attention benchmark modules measure errors against their
-respective references.
+layouts.
 
 Leaf modules register factories without importing optional kernel libraries.
 Only constructing a selected implementation loads its dependencies.

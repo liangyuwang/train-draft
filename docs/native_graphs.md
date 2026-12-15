@@ -285,7 +285,7 @@ reported separately and excluded from steady-state decode. The untimed probe
 checks that the admitted path replays once from token inputs through vocabulary
 logits and that eager executes zero replays. The comparison checks the logits
 from each step and reports median and p95 latency, tokens/s and peak allocated
-device bytes. Python callers can reuse the [decode workloads and checks](../tierweave/inference/benchmark.py).
+device bytes. Python callers can reuse the [decode workloads and checks](../benchmarks/workloads/inference.py).
 The report retains timing samples and failed checks when logits exceed the
 configured tolerance. A separate greedy serving run submits the same prompts as one
 burst to the warmed engine. It measures time from burst submission to each

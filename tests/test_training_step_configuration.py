@@ -4,8 +4,8 @@ import json
 import unittest
 from unittest.mock import patch
 
+from benchmarks.workloads.training_step import training_step_case
 from tierweave.benchmarking import run_benchmark
-from tierweave.training.engine.benchmark import training_step_case
 from tierweave.training.engine.engine import TrainingEngine
 
 
@@ -42,6 +42,8 @@ class TrainingStepConfigurationTests(unittest.TestCase):
             dict(workload="gpt", option="precision.grad_storage_dtype"),
             dict(workload="gpt", candidate={"precision.grad_storage_dtype": "bfloat16"}),
             dict(workload="unknown", candidate={"offload.weight": True}),
+            dict(workload="gpt", num_layers=0), dict(workload="gpt", num_layers=True),
+            dict(workload="gpt", num_layers=1.5), dict(workload="linear", num_layers=3),
         )
         for options in invalid:
             with self.subTest(options=options), self.assertRaises(ValueError):
@@ -50,6 +52,27 @@ class TrainingStepConfigurationTests(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec("torch"), "Requires existing PyTorch")
 class GPTStepConfigurationTests(unittest.TestCase):
+    def test_layer_count_changes_the_model_and_real_workload(self):
+        case = training_step_case(workload="gpt", num_layers=3, width=8, batch_size=1, microbatches=1)
+        self.assertEqual(case.conditions["model"]["num_layers"], 3)
+        report = run_benchmark(case, [case.variable], warmup=0, repeats=1)
+        self.assertEqual(report.results[-1].status, "passed")
+        for result in report.results:
+            self.assertIn("blocks.2", result.metadata["blocks"])
+            self.assertTrue(any(name.startswith("blocks.2.") for name in result.metadata["update_counts"]))
+
+    def test_gpt_requires_fp32_initialization_without_changing_process_defaults(self):
+        import torch
+
+        previous = torch.get_default_dtype()
+        try:
+            torch.set_default_dtype(torch.float64)
+            with self.assertRaisesRegex(ValueError, "float32 as the default dtype"):
+                self.measure()
+            self.assertEqual(torch.get_default_dtype(), torch.float64)
+        finally:
+            torch.set_default_dtype(previous)
+
     def measure(self, **options):
         case = training_step_case(workload="gpt", width=16, batch_size=2, microbatches=2,
             reference={"offload.weight": True, "engine.prefetch_depth": 1},

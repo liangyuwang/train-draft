@@ -4,12 +4,13 @@ import importlib.util
 import unittest
 from unittest.mock import patch
 
-from tierweave.benchmarking import run_benchmark
-from tierweave.core.parameter_layout import declare_parameter_layout
-from tierweave.modeling.gpt.components import registry
-from tierweave.modeling.gpt.components.attention.benchmark import (
+from benchmarks.workloads.attention import (
     attention_training_candidates, attention_training_case,
 )
+from tierweave.benchmarking import run_benchmark
+from tierweave.core.parameter_layout import declare_parameter_layout
+from tierweave.modeling.gpt import GPTBuilder
+from tierweave.modeling.gpt.components import registry
 from tierweave.modeling.gpt.components.attention.softmax import eager_attention
 
 
@@ -52,6 +53,64 @@ class AttentionBenchmarkTests(unittest.TestCase):
                     self.assertEqual(checks[name].metrics["actual_shape"], shape)
                     self.assertEqual(checks[name].metrics["mismatched"], 0)
         torch.testing.assert_close(torch.get_rng_state(), rng)
+
+    def test_verified_baseline_rejects_shared_projection_gradient_fault(self):
+        component = GPTBuilder.component
+
+        def wrong_gradient(builder, kind):
+            module = component(builder, kind)
+            module.projection.weight.register_hook(lambda gradient: -gradient)
+            return module
+
+        case = attention_training_case(shape=(2, 4, 8), num_heads=2)
+        with patch.object(GPTBuilder, "component", wrong_gradient):
+            dev = run_benchmark(case, ["sdpa"], warmup=0, repeats=1)
+            self.assertEqual(dev.results[-1].status, "passed")
+            report = run_benchmark(case, ["sdpa"], warmup=0, repeats=2, verify_timed=True)
+        baseline, candidate = report.results
+        self.assertEqual((baseline.status, candidate.status), ("mismatch", "not_run"))
+        self.assertEqual({c.name for c in baseline.checks if not c.passed},
+                         {"anchor.projection.weight_gradient", "formula.projection.weight_gradient"})
+        self.assertEqual(len(baseline.seconds), 2)
+        self.assertIsNone(report.to_dict()["results"][-1]["median_speedup"])
+
+    def test_verified_formula_checks_input_and_every_parameter_with_and_without_bias(self):
+        for bias in (False, True):
+            with self.subTest(bias=bias):
+                case = attention_training_case(shape=(2, 4, 12), num_heads=3, bias=bias)
+                report = run_benchmark(case, ["sdpa"], warmup=0, repeats=1, verify_timed=True)
+                self.assertEqual([item.status for item in report.results], ["reference", "passed"])
+                expected = {"formula.output", "formula.input_gradient",
+                            "formula.qkv.weight_gradient", "formula.projection.weight_gradient"}
+                if bias:
+                    expected.update({"formula.qkv.bias_gradient", "formula.projection.bias_gradient"})
+                self.assertEqual({c.name for c in report.results[0].checks if c.name.startswith("formula.")},
+                                 expected)
+
+    def test_incomplete_timed_backward_disqualifies_an_otherwise_correct_reference(self):
+        import torch
+
+        case = attention_training_case(shape=(2, 4, 8), num_heads=2)
+        grad = torch.autograd.grad
+        calls = 0
+
+        def incomplete(*args, **kwargs):
+            nonlocal calls
+            values = grad(*args, **kwargs)
+            calls += 1
+            if calls == 1:
+                return values[:-1]
+            if calls == 2:
+                return (*values[:-1], values[-1] * float("nan"))
+            return values
+
+        with patch.object(torch.autograd, "grad", side_effect=incomplete):
+            reference, candidate = run_benchmark(case, ["sdpa"], warmup=0, repeats=2).results
+        self.assertEqual((reference.status, candidate.status), ("mismatch", "not_run"))
+        self.assertEqual(len(reference.seconds), 2)
+        self.assertIn("Expected 6 tensors", reference.reason)
+        self.assertIn("projection.bias_gradient contains nonfinite", reference.reason)
+        self.assertEqual(calls, 3)  # Two timed runs and the clean accuracy observation.
 
     def test_new_registration_is_discovered_and_a_wrong_projection_gradient_is_identified(self):
         info = registry.get_component_info("attention", "eager")

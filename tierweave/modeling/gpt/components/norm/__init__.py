@@ -2,7 +2,6 @@
 
 Family index:
     rms.py  RMSNorm: reference, native PyTorch and Liger implementations.
-    benchmark.py  Local RMSNorm comparisons for training, prefill and decode.
 
 The default is rms_norm. See rms.py for math, casting differences and limits.
 """

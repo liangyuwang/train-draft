@@ -1,12 +1,14 @@
 # Benchmarking
 
 Use `tierweave.benchmarking` to compare implementations on the same workload,
-store measured operation costs, or simulate a graph. Benchmark cases live with
-the code that owns the workload. Importing the shared package requires only the
+store measured operation costs, or simulate a graph. [Executable cases](../../benchmarks/README.md)
+read declarations kept alongside the features they measure. Importing the shared package requires only the
 Python standard library and TierWeave core.
 
 | Task | Entry point | Source |
 | --- | --- | --- |
+| Read versioned, data-only declarations | `parse_manifest`, `BenchmarkDefinition` | [schema.py](schema.py) |
+| Format timing and accuracy reports | `format_report` | [report.py](report.py) |
 | Check results against a reference and measure execution time | `BenchmarkCase`, `PreparedBenchmark`, `run_benchmark` | [runner.py](runner.py) |
 | Validate a requested CPU/CUDA target and record an already loaded Torch environment | `target_device`, `device_metadata` | [torch_support.py](torch_support.py) |
 | Store observations and attach estimates to tasks | `ProfileKey`, `TensorSignature`, `MeasurementSource`, `ProfileDatabase` | [database.py](database.py) |
@@ -14,7 +16,9 @@ Python standard library and TierWeave core.
 
 ## Run a comparison
 
-From the repository root with PyTorch available, choose one case in
+Start with `python scripts/benchmark.py list` to discover the declarations.
+See the [suite guide](../../benchmarks/README.md) for `run` and `official`.
+For an interactive comparison with PyTorch available, choose one case in
 [scripts/benchmark.py](../../scripts/benchmark.py). The defaults use CPU,
 two warmups and five timed samples per implementation.
 
@@ -98,7 +102,10 @@ No timing or numerical conclusion follows from the declarations.
 A case fixes the workload, reference, comparison variable and completion
 boundary. For each implementation the runner prepares resources, warms up,
 records repeated completed wall times and takes a separate observation for
-the case's accuracy checks. `report.to_dict()` includes the individual
+the case's accuracy checks. When provided, `validate_sample` runs on each timed
+result after synchronization and before reset. With `verify_timed=True`, the
+runner also requires `compare_reference` and checks each timed result against
+a separate baseline observation. Validation runs outside the measured interval. `report.to_dict()` includes the individual
 durations in seconds, median, p95, numerical checks and implementation status.
 An owner can provide a separate memory measurement with a named scope.
 The [development handbook](../../docs/development/optimization.md#benchmark-comparison-rules)
@@ -106,7 +113,7 @@ defines what each case owns and how to report alignment, applicability and perfo
 
 ```python
 from tierweave.benchmarking import run_benchmark
-from tierweave.modeling.gpt.components.norm.benchmark import rms_norm_case, rms_norm_candidates
+from benchmarks.workloads.rms_norm import rms_norm_case, rms_norm_candidates
 
 case = rms_norm_case(shape=(2, 8, 64), device="cpu", mode="training")
 report = run_benchmark(case, rms_norm_candidates(), warmup=2, repeats=5)
@@ -121,7 +128,7 @@ workload-specific probes for complete decode calls and for the time to the
 first and subsequent generated tokens.
 [RMSNorm](../modeling/gpt/components/norm/README.md#compare-rmsnorm-implementations) ·
 [Attention training](../modeling/gpt/components/attention/README.md#compare-attention-training-implementations) ·
-[Inference measurements](../inference/benchmark.py)
+[Inference measurements](../../benchmarks/workloads/inference.py)
 
 ## Measured costs and simulation
 

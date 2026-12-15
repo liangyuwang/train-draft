@@ -55,7 +55,9 @@ with implementations of the same mathematical family together; see the
 | Streams, completion, storage slots, allocation recipes, transfer mechanics | `runtime` |
 | Generic graph certification and inert execution descriptions | `compiler` |
 | Configuration schemas and declared capability metadata | `configuration` |
-| Reference comparisons, sampling and structured performance and accuracy reports | `benchmarking` |
+| Named comparison settings for an operation | `benchmark.json` in the owning production directory |
+| Workload factories, inputs, reference calculations and operation-specific checks | [`benchmarks/`](../../benchmarks/README.md) |
+| Benchmark schema, timing, generic scoring and structured reports | [`tierweave.benchmarking`](../../tierweave/benchmarking/README.md) |
 | Model computation and kernel input/layout requirements | `modeling` |
 | Reusable native computation, quantization and operand-layout implementations | `modeling/backends` |
 | Tensor-free model-state geometry and computation-view protocols | `core/model_state` |
@@ -538,6 +540,10 @@ registrations; READMEs should point to those declarations or query interfaces.
 Framework source and package READMEs must not link to or direct readers to
 `examples/`. Model examples and documentation should link to the framework APIs
 and source maps they explain.
+
+When a directory has a `benchmark.json`, link its declarations from the
+directory README. For executable comparisons and reference calculations,
+link to the relevant files under [`benchmarks/`](../../benchmarks/README.md).
 
 When adding, moving, renaming or removing source files or directories, update
 their READMEs, parent indexes and affected links in the same commit. Review

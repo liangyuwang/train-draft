@@ -9,7 +9,7 @@ matching configurations, weights and logical input layouts.
 | --- | --- |
 | [softmax.py](softmax.py) | `auto_attention`, `eager_attention`, `sdpa_attention`, adapted `flashinfer_attention`, `flashinfer_{fp8,nvfp4}_attention` and corresponding `_quantized_attention` factories, FlashAttention factories, native TP, CP and joint TP × CP, official PyTorch TP/SP and Transformer Engine CP |
 | [gated_delta.py](gated_delta.py) | `gated_delta_attention` reference recurrence and `fla_gated_delta_attention` chunk-kernel implementation |
-| [benchmark.py](benchmark.py) | Discover implementations and compare full-sequence causal attention training against eager |
+| [benchmark.json](benchmark.json) | Declare comparisons of full-sequence causal attention training against eager |
 | [__init__.py](__init__.py) | Public attention factories |
 
 Softmax attention projects Q/K/V, applies causal attention and projects the
@@ -20,12 +20,13 @@ registration for the selected mode, precision and group requirements.
 
 ## Compare attention training implementations
 
+The [attention workload](../../../../../benchmarks/workloads/attention.py)
+can also run directly from the repository root.
+
 ```python
 import torch
+from benchmarks.workloads.attention import attention_training_candidates, attention_training_case
 from tierweave.benchmarking import run_benchmark
-from tierweave.modeling.gpt.components.attention.benchmark import (
-    attention_training_candidates, attention_training_case,
-)
 
 torch.set_num_threads(1)
 case = attention_training_case(shape=(2, 64, 128), num_heads=4, bias=True,

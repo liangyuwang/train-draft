@@ -1,0 +1,90 @@
+"""Command-level checks for discovery and development benchmark sweeps."""
+from contextlib import redirect_stderr, redirect_stdout
+import importlib.util
+import io
+import json
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+from scripts.benchmark import main
+from tierweave.benchmarking import AccuracyCheck, BenchmarkReport, BenchmarkResult
+
+
+ROOT = Path(__file__).resolve().parents[1]
+TRAINING = "tierweave/training/engine/benchmark.json"
+NORM = "tierweave/modeling/gpt/components/norm/benchmark.json"
+
+
+class BenchmarkSuiteCommandTests(unittest.TestCase):
+    def invoke(self, *args, expected=0):
+        output, errors = io.StringIO(), io.StringIO()
+        with patch("benchmarks.suite.source_metadata", return_value={"revision": "test"}), \
+                redirect_stdout(output), redirect_stderr(errors):
+            status = main(list(args))
+        self.assertEqual(status, expected, errors.getvalue() or output.getvalue()[:500])
+        return output.getvalue()
+
+    def test_list_exposes_every_sweep_point_in_text_and_json(self):
+        rows = json.loads(self.invoke("list", "--format", "json"))
+        labels = [row["label"] for row in rows if row["manifest"] == TRAINING and row["name"] == "weight_prefetch"]
+        self.assertEqual(labels, [f"weight_prefetch  engine.prefetch_depth 1 -> {depth}" for depth in (2, 4)])
+        listing = self.invoke("list")
+        for label in labels:
+            self.assertIn(f"{TRAINING}  {label}", listing)
+
+    def test_run_rejects_tolerance_and_policy_overrides_before_evaluation(self):
+        with patch("benchmarks.suite.evaluate") as evaluate:
+            for key, value in (("--rtol", "1"), ("--atol", "1"), ("--policy", "unknown")):
+                with self.subTest(key=key), self.assertRaises(SystemExit) as rejected:
+                    self.invoke("run", str(ROOT / TRAINING), key, value)
+                self.assertEqual(rejected.exception.code, 2)
+            evaluate.assert_not_called()
+
+    @unittest.skipUnless(importlib.util.find_spec("torch"), "Requires existing PyTorch")
+    def test_real_cpu_sweep_runs_both_gpt_prefetch_depths_against_one(self):
+        body = json.loads(self.invoke("run", str(ROOT / TRAINING), "--name", "weight_prefetch",
+                                      "--device", "cpu", "--warmup", "0", "--repeats", "1"))
+        self.assertEqual(body["policy"], "development")
+        self.assertTrue(body["passed"])
+        for report, depth in zip(body["reports"], (2, 4), strict=True):
+            conditions = report["conditions"]
+            self.assertEqual(conditions["workload_id"], "training.gpt.adamw_step")
+            self.assertEqual(conditions["experiment"], "weight_prefetch")
+            self.assertEqual(conditions["revision"], "test")
+            change, = conditions["configuration"]["changes"]
+            self.assertEqual((change["name"], change["reference"], change["candidate"]),
+                             ("engine.prefetch_depth", 1, depth))
+            reference, candidate = report["results"]
+            self.assertEqual((reference["status"], candidate["status"]), ("reference", "passed"))
+            self.assertEqual([len(item["seconds"]) for item in report["results"]], [1, 1])
+            self.assertTrue({c["name"]: c["passed"] for c in candidate["checks"]}["window_effect"])
+
+    def test_single_case_text_keeps_the_requested_speedup_verdict(self):
+        report = BenchmarkReport("norm", "rms_norm", "implementation", {}, "forward", 0, 1, (
+            BenchmarkResult("rms_norm", "reference", (.004,)),
+            BenchmarkResult("other", "passed", (.002,), (AccuracyCheck("output", True, "exact", {}),)),
+        ))
+        with patch("tierweave.benchmarking.run_benchmark", return_value=report):
+            text = self.invoke("rms-norm", "--format", "text", "--min-speedup", "3", expected=1)
+        self.assertIn("Median (ms)", text)
+        self.assertIn("2.00x", text)
+        self.assertIn("Minimum speedup  3.0x   FAIL", text)
+
+    def test_unavailable_or_incorrect_candidate_cannot_win_in_either_format(self):
+        baseline = BenchmarkResult("rms_norm", "reference", (.004,))
+        mismatch = BenchmarkResult("fast", "mismatch", (.001,), (AccuracyCheck("output", False, "exact", {}),))
+        missing = BenchmarkResult("optional", "unavailable", reason="missing kernel")
+        for candidate, diagnostic in ((mismatch, "Failed check  output"), (missing, "Reason  missing kernel")):
+            report = BenchmarkReport("norm", "rms_norm", "implementation", {"seed": 5}, "forward", 0, 1,
+                                     (baseline, candidate))
+            with self.subTest(status=candidate.status), patch("benchmarks.suite.run_benchmark", return_value=report):
+                args = ("run", str(ROOT / NORM), "--seed", "5")
+                data = json.loads(self.invoke(*args, expected=1))
+                self.assertFalse(data["passed"])
+                self.assertIsNone(data["reports"][0]["results"][1]["median_speedup"])
+                text = self.invoke(*args, "--format", "text", expected=1)
+                self.assertIn("development  FAIL", text)
+                self.assertIn("rms_norm_training  seed 5", text)
+                self.assertIn(diagnostic, text)
+                self.assertNotIn("4.00x", text)

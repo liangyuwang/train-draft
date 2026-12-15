@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "benchmarks": [
+    {
+      "name": "shared_prefix",
+      "workload": "inference.prefix_reuse",
+      "parameters": {"branches": 8, "prompt_length": 32, "steps": 3, "page_size": 16},
+      "baseline": "independent",
+      "candidates": ["fork"]
+    }
+  ]
+}

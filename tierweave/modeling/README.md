@@ -22,18 +22,17 @@ The [GPT directory guide](gpt/README.md) covers model construction; the
 | [gpt/model.py](gpt/model.py) | Default residual blocks, full/stage-local GPT composition and explicit execution boundaries |
 | [components/__init__.py](gpt/components/__init__.py) | Component exports and functional package index |
 | [components/registry.py](gpt/components/registry.py) | Registration, selection, capability queries and explicit contract binding |
-| [components/_benchmark.py](gpt/components/_benchmark.py) | Local GPT benchmark inputs, module preparation and gradient observations |
 | [components/contracts.py](gpt/components/contracts.py) | Correlated mode, precision and communication requirements |
 | [components/precision_recipes.py](gpt/components/precision_recipes.py) | Shared declarations selected explicitly by factories |
 | [components/utils.py](gpt/components/utils.py) | Shared tensor/group guards, prepared projections and scoped kernel bindings |
 | [components/parallel_linear.py](gpt/components/parallel_linear.py) | Official PyTorch TP projection hooks and temporary DTensor views of local weights |
 | [attention/softmax.py](gpt/components/attention/softmax.py) | Causal softmax attention, including local, CP and native/PyTorch DTensor TP/SP implementations |
-| [attention/benchmark.py](gpt/components/attention/benchmark.py) | Eager and SDPA full-sequence training comparison |
+| [attention/benchmark.json](gpt/components/attention/benchmark.json) | Full-sequence attention training comparison settings |
 | [attention/gated_delta.py](gpt/components/attention/gated_delta.py) | Gated DeltaNet reference recurrence and optional FLA implementation |
 | [ffn/dense.py](gpt/components/ffn/dense.py) | Dense feed-forward computation with configurable activation/gating |
 | [ffn/moe.py](gpt/components/ffn/moe.py) | Routed expert computation and its local/distributed implementations |
 | [norm/rms.py](gpt/components/norm/rms.py) | RMS normalization implementations |
-| [norm/benchmark.py](gpt/components/norm/benchmark.py) | RMSNorm output and gradient comparison |
+| [norm/benchmark.json](gpt/components/norm/benchmark.json) | RMSNorm comparison settings |
 | [embedding/learned.py](gpt/components/embedding/learned.py) | Token and learned absolute-position embeddings |
 | [head/linear.py](gpt/components/head/linear.py) | Untied vocabulary projection |
 

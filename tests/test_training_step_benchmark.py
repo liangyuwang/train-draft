@@ -1,12 +1,13 @@
 """Complete steps start independently and expose faults beyond cross-policy drift."""
+from dataclasses import replace
 import importlib.util
 import json
 import unittest
 import warnings
 from unittest.mock import patch
 
+from benchmarks.workloads.training_step import training_step_case
 from tierweave.benchmarking import run_benchmark
-from tierweave.training.engine.benchmark import training_step_case
 from tierweave.training.engine.engine import TrainingEngine
 from tierweave.training.policy.offload import OffloadPolicy
 from tierweave.training.state.store import ParameterStore
@@ -87,13 +88,49 @@ class TrainingStepBenchmarkTests(unittest.TestCase):
 
     def test_equivalent_results_cannot_hide_skipped_offload(self):
         for option, missing in (("offload.weight", "weight_stages"), ("offload.grad", "cpu_gradient_batches")):
-            with self.subTest(option=option), patch("tierweave.training.engine.benchmark.OffloadPolicy",
+            with self.subTest(option=option), patch("benchmarks.workloads.training_step.OffloadPolicy",
                                                      return_value=OffloadPolicy()):
                 report = self.measure(option, warmup=0, repeats=1)
                 candidate = report.results[-1]
                 self.assertEqual(candidate.status, "mismatch")
+                self.assertIn(missing, candidate.reason)
                 self.assertEqual([check.name for check in candidate.checks if not check.passed],
                                  [f"{option}.{missing}"])
+
+    def test_only_the_timed_step_is_skipped_or_incomplete(self):
+        original = TrainingEngine.train_step
+        for fault, diagnostic in (("skip", "Missing training step result"),
+                                  ("stale", "version"), ("trace", "Incomplete training step trace"),
+                                  ("count", "update_counts")):
+            with self.subTest(fault=fault):
+                injected = False
+
+                def faulty_step(engine, *args, **kwargs):
+                    nonlocal injected
+                    entry = engine.store.entries["weight"]
+                    if injected or engine.version != 1 or entry.gpu_weight is not None:
+                        return original(engine, *args, **kwargs)
+                    # With no warmup this is the candidate's only timed update.
+                    injected = True
+                    if fault == "skip":
+                        return None
+                    result = original(engine, *args, **kwargs)
+                    if fault == "stale":
+                        return replace(result, version=1)
+                    if fault == "trace":
+                        return replace(result, execution=replace(result.execution, spans=result.execution.spans[:-1]))
+                    entry.optimizer_step -= 1
+                    return result
+
+                with patch.object(TrainingEngine, "train_step", faulty_step):
+                    report = self.measure(warmup=0, repeats=1)
+                candidate = report.results[-1]
+                self.assertTrue(injected)
+                self.assertEqual(candidate.status, "mismatch")
+                self.assertIn(diagnostic, candidate.reason)
+                self.assertEqual(len(candidate.seconds), 1)
+                self.assertTrue(all(check.passed for check in candidate.checks))
+                self.assertIsNone(report.to_dict()["results"][-1]["median_speedup"])
 
     def test_zero_drift_budget_does_not_invalidate_recipe_checks(self):
         report = self.measure("precision.grad_storage_dtype", warmup=0, repeats=1, atol=0, rtol=0)

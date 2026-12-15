@@ -71,33 +71,123 @@ class StructureCheckerTests(unittest.TestCase):
             ("tierweave/core/consumer.py", 1),
         })
 
-    def test_benchmark_cases_use_a_shared_runner_independent_of_case_owners(self):
-        files = {
+    def test_external_workloads_can_use_production_code_and_the_runner(self):
+        report = self.check({
+            "tierweave/core/types.py": "class Task: pass\n",
             "tierweave/benchmarking/__init__.py": "",
-            "tierweave/benchmarking/runner.py": "class Case: pass\n",
+            "tierweave/benchmarking/runner.py": "from ..core.types import Task\nclass Case: pass\n",
             "tierweave/modeling/__init__.py": "",
-            "tierweave/modeling/benchmark.py": "from ..benchmarking.runner import Case\n",
-            "tierweave/inference/__init__.py": "",
-            "tierweave/inference/benchmark.py": "from ..benchmarking.runner import Case\n",
-            "tierweave/training/__init__.py": "",
-            "tierweave/training/state/__init__.py": "",
-            "tierweave/training/state/benchmark.py": "from ...benchmarking.runner import Case\n",
+            "tierweave/modeling/benchmark.json": "{}\n",
+            "tierweave/modeling/kernel.py": (
+                "def configure():\n    import torch\n    torch.backends.cudnn.benchmark = False\n"
+            ),
+            "benchmarks/modeling/benchmark.py": (
+                "from tierweave.modeling.kernel import configure\n"
+                "from tierweave.benchmarking.runner import Case\n"
+            ),
+            "scripts/benchmark.py": "from benchmarks.modeling.benchmark import Case\n",
+        })
+        self.assertTrue(report.ok, report.diagnostics)
+
+    def test_production_packages_only_keep_benchmark_manifests(self):
+        paths = {
+            "tierweave/inference/benchmark.py",
+            "tierweave/modeling/gpt/_benchmark.py",
+            "tierweave/training/engine/_benchmark_workloads.py",
+            "tierweave/training/state/gradient_benchmark.py",
+            "tierweave/runtime/benchmarks/__init__.py",
+            "tierweave/runtime/benchmarks/driver.py",
+            "tierweave/core/benchmark.yaml",
+            "tierweave/core/benchmarks.json",
         }
-        self.assertTrue(self.check(files).ok)
-        files["tierweave/benchmarking/cases.py"] = (
-            "from ..modeling.benchmark import Case\n"
-            "from ..inference.benchmark import Case\n"
-            "from ..training.state.benchmark import Case\n"
-        )
-        files["tierweave/training/state/gradients.py"] = "from ...benchmarking.runner import Case\n"
-        files["tierweave/training/__init__.py"] = "from ..benchmarking.runner import Case\n"
-        report = self.check(files)
-        forbidden = {(item.path, item.line) for item in report.diagnostics if item.code == "layer"}
-        self.assertEqual(forbidden, {("tierweave/benchmarking/cases.py", 1),
-                                     ("tierweave/benchmarking/cases.py", 2),
-                                     ("tierweave/benchmarking/cases.py", 3)})
-        self.assertEqual({item.path for item in report.diagnostics if item.code == "training-layer"},
-                         {"tierweave/training/state/gradients.py", "tierweave/training/__init__.py"})
+        report = self.check({
+            **{f"tierweave/{layer}/__init__.py": "" for layer in ("inference", "modeling", "training", "runtime")},
+            **{path: "" for path in paths},
+            "tierweave/training/engine/benchmark.json": "{}\n",
+        })
+        self.assertEqual({item.path for item in report.diagnostics if item.code == "layout"}, paths)
+
+    def test_production_paths_cannot_read_manifests_or_select_benchmark_mode(self):
+        report = self.check({
+            "tierweave/core/execution.py": (
+                "def run(config, benchmark_mode=False):\n"
+                "    if config.benchmark_mode: return 1\n"
+                "    return config.get('benchmark_mode')\n"
+                "manifest = open('benchmark.json')\n"
+                "run(None, benchmark_mode=True)\n"
+                "backend = {'benchmark_fusion': False}\n"
+            ),
+            "benchmarks/catalog.py": "manifest = open('benchmark.json')\n",
+        })
+        self.assertEqual({(item.path, item.line) for item in report.diagnostics if item.code == "benchmark"},
+                         {("tierweave/core/execution.py", number) for number in range(1, 6)})
+
+    def test_production_and_benchmark_runner_cannot_import_each_other(self):
+        report = self.check({
+            "tierweave/__init__.py": "from . import benchmarking\n",
+            "tierweave/modeling/__init__.py": "from ..benchmarking.runner import Case\n",
+            "tierweave/inference/__init__.py": "from tierweave import benchmarking as runner\n",
+            "tierweave/training/__init__.py": "import tierweave.benchmarking\n",
+            "tierweave/training/state/__init__.py": "",
+            "tierweave/training/state/gradients.py": (
+                "from importlib import import_module as load\n"
+                "def deferred(): return load('...benchmarking', __package__)\n"
+                "runner = __import__('tierweave', fromlist=['benchmarking'])\n"
+            ),
+            "tierweave/benchmarking/__init__.py": "from .. import training\n",
+            "tierweave/benchmarking/runner.py": (
+                "import tierweave.modeling\n"
+                "engine = __import__('tierweave.inference')\n"
+                "class Case: pass\n"
+            ),
+        })
+        self.assertEqual({(item.path, item.line) for item in report.diagnostics if item.code == "layer"}, {
+            ("tierweave/__init__.py", 1),
+            ("tierweave/modeling/__init__.py", 1),
+            ("tierweave/inference/__init__.py", 1),
+            ("tierweave/training/__init__.py", 1),
+            ("tierweave/training/state/gradients.py", 2),
+            ("tierweave/training/state/gradients.py", 3),
+            ("tierweave/benchmarking/__init__.py", 1),
+            ("tierweave/benchmarking/runner.py", 1),
+            ("tierweave/benchmarking/runner.py", 2),
+        })
+
+    def test_package_imports_cannot_reach_external_workloads_or_scripts(self):
+        for path in ("tierweave/core/__init__.py", "tierweave/benchmarking/runner.py"):
+            with self.subTest(path=path):
+                report = self.check({
+                    "tierweave/benchmarking/__init__.py": "",
+                    path: (
+                        "import importlib as modules\n"
+                        "from builtins import __import__ as load\n"
+                        "import benchmarks.modeling as cases\n"
+                        "from benchmarks import training\n"
+                        "from scripts import benchmark\n"
+                        "def deferred(): return modules.import_module('scripts.benchmark_decode_graph')\n"
+                        "cases = load('benchmarks')\n"
+                        "import scripts.benchmark as cli\n"
+                        "from benchmarks.training import *\n"
+                    ),
+                })
+                self.assertEqual({(item.path, item.line) for item in report.diagnostics if item.code == "layer"},
+                                 {(path, line) for line in range(3, 10)})
+
+    def test_dynamic_package_children_follow_the_same_layer_rules_as_from_imports(self):
+        path = "tierweave/runtime/__init__.py"
+        report = self.check({
+            "tierweave/benchmarking/__init__.py": "",
+            path: (
+                "import builtins as bi\n"
+                "import importlib\n"
+                "bi.__import__('tierweave', fromlist=('core',))\n"
+                "bi.__import__('tierweave', globals(), locals(), ('benchmarking',))\n"
+                "importlib.__import__('tierweave', fromlist=['benchmarking'])\n"
+                "def load(names): return __import__('tierweave', fromlist=names)\n"
+            ),
+        })
+        self.assertEqual([(item.line, item.code) for item in report.diagnostics],
+                         [(4, "layer"), (5, "layer"), (6, "dynamic-import")])
 
     def test_implicit_package_initializers_participate_in_cycle_detection(self):
         report = self.check({
@@ -391,11 +481,13 @@ class StructureCheckerTests(unittest.TestCase):
                 self.assertIn(f"training.{source}", violations[0].message)
                 self.assertIn(f"training.{target}", violations[0].message)
 
-    def test_step_benchmark_can_plan_workloads_without_changing_engine_dependencies(self):
+    def test_engine_has_no_benchmark_exception_for_planning(self):
         files = self.training_packages()
-        files["tierweave/training/engine/benchmark.py"] = "from ..planning.api import Value\n"
+        path = "tierweave/training/engine/benchmark.py"
+        files[path] = "from ..planning.api import Value\n"
         report = self.check(files)
-        self.assertTrue(report.ok, report.diagnostics)
+        self.assertEqual({item.code for item in report.diagnostics if item.path == path},
+                         {"training-layer", "layout"})
 
     def test_training_rules_cover_named_module_star_and_dynamic_imports(self):
         forms = (

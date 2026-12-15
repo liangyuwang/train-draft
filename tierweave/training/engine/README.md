@@ -6,9 +6,7 @@ distributed selection protocol. Start at `train_step()` in [engine.py](engine.py
 | File | Responsibility |
 | --- | --- |
 | [engine.py](engine.py) | Construction, public properties and the step lifecycle |
-| [benchmark.py](benchmark.py) | Compare complete local updates, including bucket planning, reset, execution evidence and state checks |
-| [_benchmark_config.py](_benchmark_config.py) | Resolve both configurations from registered settings and check workload support |
-| [_benchmark_workloads.py](_benchmark_workloads.py) | Construct Linear and GPT inputs and compute whole-model PyTorch references |
+| [benchmark.json](benchmark.json) | Declare local training step comparisons for the benchmark suite |
 | [phases.py](phases.py) | Phase registration, setup/storage mutation guards and admission checks |
 | [admission.py](admission.py) | Metadata-only storage signatures and prepared layout guards |
 | [plans.py](plans.py) | Compile requests, unbound template cache and cache records |
@@ -50,11 +48,21 @@ configuration/step-record exports.
 
 ## Compare completed training steps
 
-Use [the CLI](../../benchmarking/README.md#run-a-comparison) or run the case directly.
+From the repository root, select a named comparison in [benchmark.json](benchmark.json)
+with [the CLI](../../benchmarking/README.md#run-a-comparison).
+
+```sh
+python scripts/benchmark.py run tierweave/training/engine/benchmark.json --name weight_prefetch
+```
+
+This compares prefetch depths 2 and 4 separately against depth 1, with
+weight offload enabled throughout. To compare just depths 1 and 2, call
+the [training step workload](../../../benchmarks/workloads/training_step.py)
+directly.
 
 ```python
+from benchmarks.workloads.training_step import training_step_case
 from tierweave.benchmarking import run_benchmark
-from tierweave.training.engine.benchmark import training_step_case
 
 case = training_step_case(
     workload="gpt", microbatches=4, batch_size=8, width=16,
@@ -64,8 +72,9 @@ case = training_step_case(
 report = run_benchmark(case, [case.variable], warmup=2, repeats=5)
 ```
 
-Both arguments accept mappings or JSON objects. Each side independently
-resolves omitted settings against the [registered defaults](../../../docs/public_interfaces.md).
+The [configuration helper](../../../benchmarks/workloads/_training_config.py)
+accepts mappings or JSON objects for `reference` and `candidate`. It resolves
+each side independently against the [registered defaults](../../../docs/public_interfaces.md).
 Repeat shared overrides on both sides. Omit `reference` for the defaults.
 Alternatively pass only `option` to enable one of the first three controls
 below against its baseline. With no configuration arguments the shortcut
@@ -87,9 +96,11 @@ before model allocation. A combined change measures its joint effect.
 The default `linear` workload uses a square FP32 layer with bias. Its first
 step produces gradients of 1/128 for the weights and 1/16 for the bias, exactly
 representable in both storage formats. The next step measures mean squared
-error on uniform inputs and targets in [-1, 1]. The `gpt` workload uses two
-Transformer blocks, four heads, SDPA, zero dropout and next-token cross entropy
-on two distinct seeded batches of length eight. Choose a width divisible by four.
+error on uniform inputs and targets in [-1, 1]. The `gpt` workload uses four
+heads, SDPA, zero dropout and next-token cross entropy on two distinct seeded
+batches of length eight. Choose a width divisible by four and a positive
+`num_layers` (default 2). GPT initialization requires the default PyTorch
+dtype to be `torch.float32`.
 
 Both use one rank, FP32 compute weights, CPU AdamW master weights and moments,
 and recomputation. The case builds invocation and layout declarations, applies
@@ -98,12 +109,15 @@ block policies, then uses [bucket planning](../planning/README.md) and
 fresh engine. The first update primes the plan. The measured second
 `train_step` includes trace collection, transfers, forward, backward, update
 and publication through completion. Each runner warmup repeats the same pair.
+After the timer stops, each sample must show a complete task trace, a finite
+loss, the expected storage and scheduling choices, plan reuse and version 2
+with all weight leases retired.
 
-The untimed observation compares each implementation separately to the
-unsplit model under PyTorch autograd and unfused CPU AdamW. This reference
-shares model kernels with training and checks the training integration.
-Checks cover starting master
-weights, loss, gradients, moments and updated master weights. BF16 gradients
+The untimed observation checks each implementation against an unsplit model
+using [PyTorch autograd and unfused CPU AdamW](../../../benchmarks/references/adamw.py).
+This reference shares model kernels with training and checks the training
+integration. Checks cover starting master weights, loss, gradients, moments
+and updated master weights. BF16 gradients
 must match the per-addition recipe exactly. Each versioned export must match
 its new FP32 master exactly. Version and optimizer counters must reach two.
 Completed task records check that streaming and CPU accumulation ran when

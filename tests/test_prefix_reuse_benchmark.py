@@ -5,8 +5,8 @@ import math
 import unittest
 from unittest.mock import patch
 
+from benchmarks.workloads.inference import prefix_reuse_case
 from tierweave.benchmarking import run_benchmark
-from tierweave.inference.benchmark import prefix_reuse_case
 
 
 @unittest.skipUnless(importlib.util.find_spec("torch"), "Requires existing PyTorch")
@@ -68,6 +68,60 @@ class PrefixReuseBenchmarkTests(unittest.TestCase):
                     self.torch.testing.assert_close(continuation, original[1], rtol=0, atol=0)
                     self.assert_drained(engine)
 
+    def test_verified_reference_rejects_shared_zero_logits_even_when_repeats_agree(self):
+        engine = self.engine()
+        case = prefix_reuse_case(engine, *self.inputs())
+        original = engine.generation_step
+
+        def zero_logits(*args, **kwargs):
+            greedy, logits = original(*args, **kwargs)
+            return greedy, self.torch.zeros_like(logits)
+
+        with patch.object(engine, "generation_step", side_effect=zero_logits):
+            report = run_benchmark(case, ["fork"], warmup=0, repeats=2, verify_timed=True)
+            reference, candidate = report.results
+            self.assertEqual((reference.status, candidate.status), ("mismatch", "not_run"))
+            self.assertEqual(len(reference.seconds), 2)
+            self.assertIn("eager.prefill.last", reference.reason)
+            checks = {check.name: check.passed for check in reference.checks}
+            for name in ("prefill.last", "decode.step.0", "decode.step.1"):
+                self.assertTrue(checks[name])
+                self.assertFalse(checks["eager." + name])
+            self.assert_drained(engine)
+
+            # Legacy comparisons still use only the pair of cached strategies.
+            with patch("benchmarks.workloads.inference._eager_logits", side_effect=AssertionError("eager probe")):
+                legacy = run_benchmark(case, ["fork"], warmup=0, repeats=1)
+            self.assertEqual([result.status for result in legacy.results], ["reference", "passed"])
+        self.assert_drained(engine)
+
+    def test_verified_prefill_and_decode_use_loaded_weights_and_fixed_inputs(self):
+        from tierweave.inference import InferenceEngine, gpt_adapter
+
+        torch = self.torch
+        weights = {name: value.detach().clone() for name, value in self.model.named_parameters()}
+        weights["head.projection.weight"].neg_()
+        bindings = {name: "runtime." + name for name in weights}
+        adapter = gpt_adapter(self.model, parameter_names=bindings)
+        with InferenceEngine(adapter, weight_values=weights, page_size=2, num_pages=24,
+                             max_batch_size=3, max_batch_tokens=15) as engine:
+            for steps in (0, 2):
+                with self.subTest(steps=steps):
+                    prompt, continuation = self.inputs(continuation_length=steps)
+                    case = prefix_reuse_case(engine, prompt, continuation)
+                    prompt.zero_()
+                    continuation.zero_()
+                    rng = torch.get_rng_state()
+                    report = run_benchmark(case, ["fork"], warmup=1, repeats=2, verify_timed=True)
+                    self.assertEqual([result.status for result in report.results], ["reference", "passed"])
+                    for result in report.results:
+                        names = {check.name for check in result.checks if check.passed}
+                        self.assertIn("eager.prefill.last", names)
+                        for index in range(steps):
+                            self.assertIn(f"eager.decode.step.{index}", names)
+                    self.assertTrue(torch.equal(torch.get_rng_state(), rng))
+                    self.assert_drained(engine)
+
     def test_independent_recomputation_instead_of_fork_cannot_pass_correct_logits(self):
         engine = self.engine()
         # After decode, all three partial tails are private even for a genuine
@@ -110,12 +164,57 @@ class PrefixReuseBenchmarkTests(unittest.TestCase):
 
         case = prefix_reuse_case(engine, prompt, continuation)
         with patch.object(engine, "generation_step", side_effect=shared_reference):
+            reference, candidate = run_benchmark(case, ["fork"], warmup=0, repeats=1).results
+        self.assertEqual((reference.status, candidate.status), ("mismatch", "not_run"))
+        self.assertIn("KV pages", reference.reason)
+        self.assert_drained(engine)
+
+        # An independent timing can also be followed by a faulty accuracy observation.
+        timed = True
+
+        def changed_snapshot(identifiers, tokens, *, phase, rows):
+            nonlocal timed
+            if timed and phase == "prefill":
+                timed = False
+                return original(identifiers, tokens, phase=phase, rows=rows)
+            return shared_reference(identifiers, tokens, phase=phase, rows=rows)
+
+        with patch.object(engine, "generation_step", side_effect=changed_snapshot):
             result = run_benchmark(case, ["fork"], warmup=0, repeats=1).results[-1]
         self.assertEqual(result.status, "mismatch")
         self.assertEqual(len(result.seconds), 1)
         checks = {check.name: check for check in result.checks}
         self.assertFalse(checks["independent.prefill_pages"].passed)
         self.assertTrue(checks["prefill.last"].passed)
+        self.assert_drained(engine)
+
+    def test_timed_fork_must_commit_every_decode_and_return_all_logits_before_reset(self):
+        engine = self.engine()
+        prompt, continuation = self.inputs()
+        original = engine.generation_step
+        case = prefix_reuse_case(engine, prompt, continuation)
+        fork_trials = 0
+
+        def incomplete(identifiers, tokens, *, phase, rows):
+            nonlocal fork_trials
+            if phase == "prefill" and len(identifiers) == 1:
+                fork_trials += 1
+            if phase == "decode" and fork_trials == 1:
+                return None, self.torch.zeros(len(identifiers), engine.limits.vocab_size)
+            greedy, scores = original(identifiers, tokens, phase=phase, rows=rows)
+            if phase == "decode" and fork_trials == 2:
+                return greedy, scores[:-1]
+            return greedy, scores
+
+        with patch.object(engine, "generation_step", side_effect=incomplete):
+            report = run_benchmark(case, ["fork"], warmup=0, repeats=2)
+        candidate = report.results[-1]
+        self.assertEqual(candidate.status, "mismatch")
+        self.assertEqual(len(candidate.seconds), 2)
+        self.assertIn("committed 5 tokens, expected 7", candidate.reason)
+        self.assertIn("finite CPU logits", candidate.reason)
+        self.assertTrue(all(check.passed for check in candidate.checks))
+        self.assertIsNone(report.to_dict()["results"][-1]["median_speedup"])
         self.assert_drained(engine)
 
     def test_prompt_and_each_continuation_logit_error_remains_a_measured_mismatch(self):

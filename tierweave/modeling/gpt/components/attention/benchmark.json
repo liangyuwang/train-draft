@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "benchmarks": [
+    {
+      "name": "causal_attention_training",
+      "workload": "attention.causal.training",
+      "parameters": {"batch_size": 2, "sequence_length": 8, "hidden_size": 64, "num_heads": 4, "dtype": "float32"},
+      "baseline": "eager",
+      "candidates": "registered"
+    }
+  ]
+}

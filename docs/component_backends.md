@@ -60,7 +60,7 @@ their configuration, parameters and input/output layout mappings agree. Differen
 floating-point arithmetic, reduction orders and casting recipes can still produce
 different results; mathematical equivalence does not promise bitwise equality.
 GELU and SwiGLU remain distinct configured operations within the dense FFN family.
-The local attention and RMSNorm benchmarks use the registered operation to
+The [benchmark suite](../benchmarks/README.md) uses the registered operation to
 discover candidates and measure their alignment for a selected workload.
 [Attention training](../tierweave/modeling/gpt/components/attention/README.md#compare-attention-training-implementations) ·
 [RMSNorm](../tierweave/modeling/gpt/components/norm/README.md#compare-rmsnorm-implementations)
@@ -79,7 +79,7 @@ below use existing community kernels.
 | --- | --- |
 | `kind` | `embedding`, `attention`, `mlp`, `norm` or `head`. MoE occupies the MLP slot. |
 | `name` | Registered implementation name, usable in `GPTComponents`. |
-| `operation` | Optional mathematical operation identifier used by owner-defined comparisons. The case fixes configuration, logical operands and acceptance criteria. |
+| `operation` | Optional mathematical operation identifier used to discover comparable implementations. The workload fixes configuration, logical operands and acceptance criteria. |
 | `modes` | One or more of `training`, `prefill`, `decode`. |
 | `backend` | Implementation provider, such as `torch`, `flash_attn`, `liger` or `scattermoe`. |
 | `dependencies` | Distribution requirements, such as `flash-attn>=2.5.5,<3`; these are not import-module names. |

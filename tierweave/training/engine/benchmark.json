@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "benchmarks": [
+    {
+      "name": "weight_prefetch",
+      "workload": "training.gpt.adamw_step",
+      "parameters": {"hidden_size": 16, "num_layers": 2, "batch_size": 8, "microbatches": 4},
+      "fixed": {"offload.weight": true},
+      "variable": {"engine.prefetch_depth": [1, 2, 4]},
+      "baseline": {"engine.prefetch_depth": 1}
+    },
+    {
+      "name": "gradient_transfer",
+      "workload": "training.gpt.adamw_step",
+      "parameters": {"hidden_size": 16, "num_layers": 2, "batch_size": 8, "microbatches": 4},
+      "fixed": {"offload.grad": true},
+      "variable": {"engine.grad_transfer_window": [1, 2]},
+      "baseline": {"engine.grad_transfer_window": 1}
+    },
+    {
+      "name": "optimizer_window",
+      "workload": "training.gpt.adamw_step",
+      "parameters": {"hidden_size": 16, "num_layers": 2, "batch_size": 8, "microbatches": 4},
+      "variable": {"engine.optimizer_window": [1, 2]},
+      "baseline": {"engine.optimizer_window": 1}
+    },
+    {
+      "name": "linear_weights",
+      "workload": "training.linear.adamw_step",
+      "parameters": {"width": 16, "batch_size": 8, "microbatches": 4},
+      "variable": {"offload.weight": [false, true]},
+      "baseline": {"offload.weight": false}
+    }
+  ]
+}

@@ -15,7 +15,7 @@ There is no dependency on training.
 | [engine](engine/README.md) | `InferenceEngine`: resource preparation, cached execution transactions and lifecycle; graph construction and communication certification |
 | [state](state/README.md) | `PagedKVCache`: bounded pages, sequence lengths and transactional append reservations |
 | [serving](serving/README.md) | Generation handles, leader-owned scheduling, retained sessions, distributed workers and DP replica routing |
-| [benchmark.py](benchmark.py) | Explicit prefix reuse, fixed-input decode and greedy serving workloads, logit and token checks |
+| [benchmark.json](benchmark.json) | Declare prefix reuse comparisons for the benchmark suite |
 | [__init__.py](__init__.py) | Public exports; importing them does not load Torch or kernels |
 
 Public entry points remain under `tierweave.inference`. Internal code imports
@@ -74,7 +74,8 @@ token. A fork inherits KV state only, within the same engine and weight version.
 
 ## Comparing inference implementations
 
-Import the workload helpers from `tierweave.inference.benchmark`. Prepare the
+From the repository root, import the [inference workload helpers](../../benchmarks/workloads/inference.py)
+from `benchmarks.workloads.inference`. Prepare the
 reference and candidate engines with the same weights, batch order and cache
 histories. On each engine, create one sequence per prompt and pass the same
 CPU int64 tensors to `run_decode_trace(engine, sequence_ids, prompts, continuation,
@@ -108,8 +109,8 @@ at least two branches. Allow one full `B * P` prefill and enough pages for
 `B` independent sequences of length `P + D`.
 
 ```python
+from benchmarks.workloads.inference import prefix_reuse_case
 from tierweave.benchmarking import run_benchmark
-from tierweave.inference.benchmark import prefix_reuse_case
 
 case = prefix_reuse_case(engine, prompt, continuation)
 report = run_benchmark(case, ["fork"], warmup=2, repeats=5)
@@ -123,6 +124,8 @@ return completed last-position logits on CPU. Set `D=0` to stop after branch
 creation. The case releases its sequences outside timing. The caller owns
 the engine and must keep it exclusively available throughout the comparison.
 
+After the timer stops, the workload checks each sample's CPU logits for
+shape, dtype and finite values, then checks committed lengths and page use.
 A separate observation checks the last prompt logits and every decode step
 within tolerance. The report also counts different argmax decisions.
 An additional untimed prefix-only observation checks the committed prefill

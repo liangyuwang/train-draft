@@ -4,8 +4,8 @@ import json
 import unittest
 from unittest.mock import patch
 
+from benchmarks.workloads.gradient_accumulation import gradient_accumulation_case
 from tierweave.benchmarking import run_benchmark
-from tierweave.training.state.benchmark import gradient_accumulation_case
 from tierweave.training.state.store import ParameterStore
 
 
@@ -55,6 +55,30 @@ class GradientAccumulationTests(unittest.TestCase):
         self.assertEqual(result.status, "mismatch")
         self.assertEqual([c.name for c in result.checks if not c.passed], ["drift_vs_float32"])
         self.assertEqual(len(result.seconds), 2)
+
+    def test_missing_timed_contribution_cannot_hide_behind_a_valid_snapshot(self):
+        import torch
+
+        case = gradient_accumulation_case(elements=128, contributions=8)
+        original = ParameterStore.accumulate
+        skipped = False
+
+        def skip_first_candidate_addition(store, key, value):
+            nonlocal skipped
+            if not skipped and store.gradient(key).dtype == torch.bfloat16:
+                skipped = True
+                return
+            return original(store, key, value)
+
+        with patch.object(ParameterStore, "accumulate", skip_first_candidate_addition), \
+                self.assertWarnsRegex(RuntimeWarning, "BF16 gradient storage"):
+            report = run_benchmark(case, ["bfloat16"], warmup=0, repeats=1)
+        result = report.results[-1]
+        self.assertEqual(result.status, "mismatch")
+        self.assertIn("Missing gradient contribution", result.reason)
+        self.assertTrue(all(check.passed for check in result.checks))
+        self.assertEqual(len(result.seconds), 1)
+        self.assertIsNone(report.to_dict()["results"][-1]["median_speedup"])
 
     def test_rounding_only_once_fails_even_with_a_loose_drift_budget(self):
         import torch

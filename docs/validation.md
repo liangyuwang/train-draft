@@ -25,10 +25,10 @@ measure GPU throughput or checkpoint I/O.
 | Decode one token | 0.686 (0.674–0.697) | 0.686 (0.678–0.704) |
 
 Each training block timed ten independent second steps of the
-[FP32 AdamW case](../tierweave/training/engine/benchmark.py) with width 32,
+[FP32 AdamW case](../benchmarks/workloads/training_step.py) with width 32,
 four microbatches of eight, seed 2026 and two CPU workers. Restore and priming
 were outside timing. Loss, gradients, moments, masters and published weights
-matched byte for byte in separate snapshots. Each [decode trace](../tierweave/inference/benchmark.py)
+matched byte for byte in separate snapshots. Each [decode trace](../benchmarks/workloads/inference.py)
 used one two-layer GPT (0.031456M parameters, width 32, four heads, seed 314)
 with a guarded tuple. Tokens 0–7 primed the cache, 8–11 warmed decode and
 12–27 timed completed calls including CPU logits. All 20 decode outputs
@@ -745,7 +745,7 @@ gradient, and exclusions for incompatible backward contracts or layouts.
 
 ## Framework benchmarking (2026-12-13)
 
-The [RMSNorm case](../tierweave/modeling/gpt/components/norm/benchmark.py)
+The [RMSNorm case](../benchmarks/workloads/rms_norm.py)
 ran in training mode on CPU with PyTorch 2.5.1, FP32, shape `(2, 16, 128)`,
 seed 2026, two warmup calls and five completed timing samples per implementation.
 For these operands, PyTorch RMSNorm matched the reference with zero maximum

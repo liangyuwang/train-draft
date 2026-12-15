@@ -4,9 +4,10 @@ import importlib.util
 import unittest
 from unittest.mock import patch
 
+from benchmarks.workloads.rms_norm import rms_norm_candidates, rms_norm_case
 from tierweave.benchmarking import run_benchmark
+from tierweave.modeling.gpt import GPTBuilder
 from tierweave.modeling.gpt.components import registry
-from tierweave.modeling.gpt.components.norm.benchmark import rms_norm_candidates, rms_norm_case
 from tierweave.modeling.gpt.components.norm.rms import rms_norm
 
 
@@ -28,6 +29,36 @@ class RMSNormBenchmarkTests(unittest.TestCase):
         self.assertEqual(results["liger_rms_norm"].status, "not_applicable")
         torch.testing.assert_close(torch.get_rng_state(), rng)
 
+    def test_verified_baseline_rejects_shared_missing_normalization(self):
+        component = GPTBuilder.component
+
+        def unnormalized(builder, kind):
+            module = component(builder, kind)
+            module.forward = lambda hidden: hidden * module.weight
+            return module
+
+        case = rms_norm_case(shape=(2, 3, 11), eps=0.01)
+        with patch.object(GPTBuilder, "component", unnormalized):
+            # Two identical faulty modules still agree with each other.
+            dev = run_benchmark(case, ["torch_rms_norm"], warmup=0, repeats=1)
+            self.assertEqual(dev.results[-1].status, "passed")
+            report = run_benchmark(case, ["torch_rms_norm"], warmup=0, repeats=2, verify_timed=True)
+        baseline, candidate = report.results
+        self.assertEqual((baseline.status, candidate.status), ("mismatch", "not_run"))
+        failed = {c.name for c in baseline.checks if not c.passed}
+        self.assertTrue({"anchor.output", "formula.output", "formula.input_gradient",
+                         "formula.weight_gradient"}.issubset(failed))
+        self.assertEqual(len(baseline.seconds), 2)
+        self.assertIsNone(report.to_dict()["results"][-1]["median_speedup"])
+
+    def test_verified_formula_covers_training_and_forward_only(self):
+        for mode, query in (("training", 3), ("prefill", 3), ("decode", 1)):
+            with self.subTest(mode=mode):
+                case = rms_norm_case(shape=(2, query, 7), mode=mode, eps=0.01)
+                report = run_benchmark(case, ["torch_rms_norm"], warmup=0, repeats=1, verify_timed=True)
+                self.assertEqual([item.status for item in report.results], ["reference", "passed"])
+                self.assertIn("formula.output", {check.name for check in report.results[0].checks})
+
     def test_inference_cases_measure_forward_and_validate_query_shape(self):
         for mode, query in (("prefill", 3), ("decode", 1)):
             with self.subTest(mode=mode):
@@ -37,6 +68,15 @@ class RMSNormBenchmarkTests(unittest.TestCase):
                 self.assertEqual([check.name for check in result.checks], ["output"])
         with self.assertRaisesRegex(ValueError, "query length one"):
             rms_norm_case(shape=(1, 3, 7), mode="decode")
+
+    def test_forward_sample_requires_finite_output_with_the_declared_shape_and_dtype(self):
+        case = rms_norm_case(shape=(1, 1, 8), mode="decode")
+        with case.prepare("rms_norm") as prepared:
+            output, = prepared.run()
+            prepared.validate_sample((output,))
+            for invalid in (output.flatten(), output.double(), output * float("nan")):
+                with self.subTest(shape=invalid.shape, dtype=invalid.dtype), self.assertRaisesRegex(ValueError, "output"):
+                    prepared.validate_sample((invalid,))
 
     def test_new_family_member_is_discovered_and_a_wrong_backward_is_detected(self):
         import torch

@@ -1,5 +1,8 @@
-"""Compare numerical accuracy and wall time. Write a single JSON report to stdout.
+"""Compare numerical accuracy and wall time. Select a declaration or an interactive case.
 
+    python scripts/benchmark.py list
+    python scripts/benchmark.py run tierweave/training/engine/benchmark.json --name weight_prefetch --format text
+    python scripts/benchmark.py official --target .
     python scripts/benchmark.py rms-norm --shape 2 8 64
     python scripts/benchmark.py attention-training --heads 4
     python scripts/benchmark.py prefix-reuse --branches 8
@@ -10,8 +13,8 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager, redirect_stdout
-from dataclasses import asdict, replace
+from contextlib import redirect_stdout
+from dataclasses import replace
 import json
 import math
 from pathlib import Path
@@ -27,11 +30,18 @@ def arguments(argv=None):
 
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="case", required=True)
+    listing = commands.add_parser("list", help="Validate and list the source tree's benchmark definitions")
+    listing.add_argument("--format", choices=("text", "json"), default="text")
+    official = commands.add_parser("official", help="Evaluate a checkout against this evaluator's fixed suite")
+    official.add_argument("--target", required=True, type=Path, help="Path to a trusted TierWeave source checkout")
+    official.add_argument("--device", default="cpu")
+    official.add_argument("--format", choices=("text", "json"), default="json")
     options = commands.add_parser("options", help="Inspect training options or compare two JSON configurations")
     options.add_argument("registry", choices=("training", "offload", "precision"))
     options.add_argument("--reference", help="Reference JSON object, defaults to registry defaults")
     options.add_argument("--candidate", help="Candidate JSON object, omit to print the registry schema")
     for name, description in (
+        ("run", "Execute a benchmark.json experiment or sweep"),
         ("rms-norm", "Compare registered RMSNorm implementations"),
         ("attention-training", "Compare causal attention forward and backward"),
         ("prefix-reuse", "Compare independent prefill and explicit KV fork on a small FP32 GPT"),
@@ -44,6 +54,11 @@ def arguments(argv=None):
         command.add_argument("--warmup", type=int, default=2, help="Untimed trials per implementation")
         command.add_argument("--repeats", type=int, default=5, help="Timed trials per implementation")
         command.add_argument("--seed", type=int, default=2026, help="Seed for weights and inputs")
+        command.add_argument("--format", choices=("text", "json"), default="json")
+        if name == "run":
+            command.add_argument("manifest", type=Path)
+            command.add_argument("--name", help="Run one named experiment, including every sweep value")
+            continue
         command.add_argument("--rtol", type=float)
         command.add_argument("--atol", type=float)
         command.add_argument("--min-speedup", type=float, help="Require a minimum median speedup for each measured candidate")
@@ -72,6 +87,8 @@ def arguments(argv=None):
             else:
                 command.add_argument("--heads", type=int, default=4)
     args = parser.parse_args(argv)
+    if args.case == "list":
+        return args
     if args.case == "options":
         if args.reference is not None and args.candidate is None:
             parser.error("--reference requires --candidate")
@@ -80,8 +97,12 @@ def arguments(argv=None):
         validate_device(args.device)
     except ValueError as exc:
         parser.error(str(exc))
+    if args.case == "official":
+        return args
     if args.warmup < 0 or args.repeats < 1 or not 0 <= args.seed < 2**63:
         parser.error("warmup must be nonnegative, repeats positive, and seed in [0, 2**63)")
+    if args.case == "run":
+        return args
     if any(value is not None and (not math.isfinite(value) or value < 0) for value in (args.rtol, args.atol)):
         parser.error("rtol and atol must be finite and nonnegative")
     if args.min_speedup is not None and (not math.isfinite(args.min_speedup) or args.min_speedup <= 0):
@@ -99,82 +120,61 @@ def arguments(argv=None):
     return args
 
 
-def source_metadata():
-    try:
-        revision = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"],
-                                           stderr=subprocess.DEVNULL, text=True).strip()
-        dirty = bool(subprocess.check_output(["git", "-C", str(ROOT), "status", "--porcelain"],
-                                            stderr=subprocess.DEVNULL, text=True).strip())
-    except (OSError, subprocess.CalledProcessError):
-        revision = dirty = None
-    return {"revision": revision, "dirty": dirty}
-
-
-@contextmanager
 def benchmark_case(args):
-    tolerances = {key: getattr(args, key) for key in ("rtol", "atol") if getattr(args, key) is not None}
+    from benchmarks.catalog import open_case
+
+    options = {"device": args.device, "seed": args.seed}
+    options.update({k: getattr(args, k) for k in ("rtol", "atol") if getattr(args, k) is not None})
     if args.case == "training-step":
-        from tierweave.training.engine.benchmark import training_step_case
-
-        case = training_step_case(workload=args.workload, option=args.option, reference=args.reference,
-                                  candidate=args.candidate, microbatches=args.microbatches, batch_size=args.batch_size,
-                                  width=args.width, device=args.device, seed=args.seed, **tolerances)
-        yield case, (case.variable,)
-        return
+        return open_case(f"training.{args.workload}.adamw_step", workload=args.workload, option=args.option,
+                         reference=args.reference, candidate=args.candidate, microbatches=args.microbatches,
+                         batch_size=args.batch_size, width=args.width, **options)
     if args.case == "gradient-accumulation":
-        from tierweave.training.state.benchmark import gradient_accumulation_case
+        return open_case("training.gradient_accumulation", elements=args.elements,
+                         contributions=args.contributions, **options)
+    if args.case == "prefix-reuse":
+        return open_case("inference.prefix_reuse", branches=args.branches, prompt_length=args.prompt_length,
+                         steps=args.steps, page_size=args.page_size, **options)
+    options.update(shape=tuple(args.shape), dtype=args.dtype)
+    if args.case == "rms-norm":
+        return open_case("norm.rms", mode=args.mode, **options)
+    return open_case("attention.causal.training", num_heads=args.heads, **options)
 
-        yield gradient_accumulation_case(elements=args.elements, contributions=args.contributions,
-                                         device=args.device, seed=args.seed, **tolerances), ("bfloat16",)
-        return
-    if args.case != "prefix-reuse":
-        options = dict(shape=tuple(args.shape), dtype=args.dtype, device=args.device, seed=args.seed, **tolerances)
-        if args.case == "rms-norm":
-            from tierweave.modeling.gpt.components.norm.benchmark import rms_norm_candidates, rms_norm_case
 
-            yield rms_norm_case(mode=args.mode, **options), rms_norm_candidates()
-        else:
-            from tierweave.modeling.gpt.components.attention.benchmark import (
-                attention_training_candidates, attention_training_case,
-            )
+def _experiments(args):
+    from benchmarks.catalog import load_comparisons
+    from benchmarks.suite import evaluate, source_metadata, suite_result
 
-            yield attention_training_case(num_heads=args.heads, **options), attention_training_candidates()
-        return
+    if args.case == "list":
+        items = [{"manifest": path.relative_to(ROOT).as_posix(), "name": point.name,
+                  "workload": point.workload, "label": point.label}
+                 for path in sorted((ROOT / "tierweave").rglob("benchmark.json"))
+                 for point in load_comparisons(path)]
+        if args.format == "json":
+            return True, items
+        return True, "\n".join(f"{row['manifest']}  {row['label']}" for row in items)
 
-    try:
-        import torch
-    except ImportError as error:
-        raise RuntimeError("prefix-reuse requires an environment with PyTorch") from error
-    from tierweave.benchmarking.torch_support import device_metadata, target_device
-    from tierweave.inference import InferenceEngine, gpt_adapter
-    from tierweave.inference.benchmark import prefix_reuse_case
-    from tierweave.modeling.gpt import GPTComponents, GPTConfig, build_gpt
-
-    device = target_device(torch, args.device)
-    config = GPTConfig(vocab_size=64, max_seq_len=args.prompt_length + args.steps, num_layers=1,
-                       hidden_size=32, num_heads=4, intermediate_size=64, dropout=0.0)
-    components = GPTComponents(attention="sdpa")
-    # Model initialization stays on CPU and restores the caller's RNG state.
-    with torch.random.fork_rng(devices=[]), torch.device("cpu"):
-        torch.default_generator.manual_seed(args.seed)
-        model = build_gpt(config, components).float().eval()
-    generator = torch.Generator(device="cpu").manual_seed(args.seed)
-    prompt = torch.randint(config.vocab_size, (1, args.prompt_length), generator=generator, device="cpu")
-    continuation = torch.randint(config.vocab_size, (args.branches, args.steps), generator=generator, device="cpu")
-    pages = args.branches * math.ceil(config.max_seq_len / args.page_size)
-    with InferenceEngine(gpt_adapter(model), device=device, max_batch_size=args.branches,
-                         max_batch_tokens=args.branches * args.prompt_length,
-                         page_size=args.page_size, num_pages=pages) as engine:
-        case = prefix_reuse_case(engine, prompt, continuation, **tolerances)
-        case = replace(case, conditions={**case.conditions, **device_metadata(torch, device),
-                                        "seed": args.seed, "model": asdict(config), "components": asdict(components)})
-        yield case, ("fork",)
+    points = load_comparisons(args.manifest, name=args.name)
+    rows = evaluate(points, seeds=(args.seed,), device=args.device, warmup=args.warmup,
+                    repeats=args.repeats, source=source_metadata(ROOT))
+    return suite_result(rows, policy="development", provenance={}, output_format=args.format)
 
 
 def main(argv=None) -> int:
     args = arguments(argv)
     try:
-        from tierweave.benchmarking import run_benchmark
+        if args.case == "official":
+            # Start from a clean interpreter so the target can never inherit local production imports.
+            return subprocess.run([sys.executable, "-I", "-B", str(ROOT / "benchmarks/official.py"),
+                                   str(args.target.resolve()), args.device, args.format]).returncode
+        from tierweave.benchmarking import format_report, run_benchmark
+        from benchmarks.suite import source_metadata
+
+        if args.case in ("list", "run"):
+            with redirect_stdout(sys.stderr):
+                passed, result = _experiments(args)
+            print(result if args.format == "text" else json.dumps(result, allow_nan=False))
+            return int(not passed)
 
         if args.case == "options":
             from tierweave.training import get_offload_registry, get_precision_registry, get_training_registry
@@ -190,7 +190,7 @@ def main(argv=None) -> int:
 
         # Optional native implementations may print diagnostics while preparing.
         with redirect_stdout(sys.stderr), benchmark_case(args) as (case, candidates):
-            case = replace(case, conditions={**case.conditions, **source_metadata()})
+            case = replace(case, conditions={**case.conditions, **source_metadata(ROOT)})
             report = run_benchmark(case, candidates, warmup=args.warmup, repeats=args.repeats)
         body = report.to_dict()
         if args.min_speedup is not None:
@@ -198,7 +198,12 @@ def main(argv=None) -> int:
             body["min_speedup"] = args.min_speedup
             body["performance_passed"] = bool(ratios) and all(
                 ratio is not None and ratio >= args.min_speedup for ratio in ratios)
-        print(json.dumps(body, allow_nan=False))
+        if args.format == "text":
+            print(format_report(report))
+            if "performance_passed" in body:
+                print(f"Minimum speedup  {args.min_speedup}x   {'PASS' if body['performance_passed'] else 'FAIL'}")
+        else:
+            print(json.dumps(body, allow_nan=False))
     except Exception as error:
         print(f"benchmark: {type(error).__name__}: {error}", file=sys.stderr)
         if error.__cause__ is not None:

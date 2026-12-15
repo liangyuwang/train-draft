@@ -19,6 +19,8 @@ from .runner import (
     compare_tensors,
     run_benchmark,
 )
+from .schema import BenchmarkDefinition, parse_manifest
+from .report import format_report
 from .simulation import (
     SimulatedSpan,
     Simulation,
@@ -28,6 +30,9 @@ from .simulation import (
 __all__ = [
     "AccuracyCheck",
     "BenchmarkCase",
+    "BenchmarkDefinition",
+    "parse_manifest",
+    "format_report",
     "BenchmarkNotApplicable",
     "BenchmarkReport",
     "BenchmarkResult",

@@ -90,7 +90,11 @@ class PreparedBenchmark:
 
     before_each restores equivalent input/state outside the sample. synchronize
     drains prior work before each start and waits for completion before its end.
-    snapshot must produce an independent observation after this context closes.
+    validate_sample receives each timed result after the timer stops and before
+    the next reset. Return None on success or raise ValueError or RuntimeError
+    to disqualify the measurement while keeping all timings and diagnostics.
+    snapshot must produce an independent observation that survives later resets
+    and remains valid after this context closes.
     The default copies ordinary Python values. Tensor owners can detach and
     copy only the logical observables to the host.
     An optional measure_peak_bytes performs an independent memory observation
@@ -103,17 +107,28 @@ class PreparedBenchmark:
     before_each: Callable[[], None] = _noop
     metadata: Mapping[str, Any] = field(default_factory=dict)
     measure_peak_bytes: Callable[[], Mapping[str, int]] | None = None
+    validate_sample: Callable[[Any], None] | None = None
+
+
+_Compare = Callable[[Any, Any], Sequence[AccuracyCheck]]
 
 
 @dataclass(frozen=True)
 class BenchmarkCase:
+    """The owner defines numerical checks for each side of a comparison.
+
+    compare_reference compares an independent reference observation to a
+    timed reference result. Symmetric workloads may supply compare for both.
+    """
+
     name: str
     reference: str
     variable: str
     conditions: Mapping[str, Any]
     timing_scope: str
     prepare: Callable[[str], ContextManager[PreparedBenchmark]]
-    compare: Callable[[Any, Any], Sequence[AccuracyCheck]]
+    compare: _Compare
+    compare_reference: _Compare | None = None
 
 
 @dataclass(frozen=True)
@@ -164,33 +179,60 @@ class BenchmarkReport:
                 "results": results}
 
 
-def _sample(prepared: PreparedBenchmark, warmup: int, repeats: int) -> tuple[tuple[float, ...], Any]:
-    for _ in range(warmup):
-        prepared.before_each()
-        prepared.synchronize()
-        value = prepared.run()
-        prepared.synchronize()
-        del value
+def _untimed(prepared: PreparedBenchmark) -> Any:
+    prepared.before_each()
+    prepared.synchronize()
+    value = prepared.run()
+    prepared.synchronize()
+    return value
 
+
+def _checks(compare: _Compare, reference: Any, observation: Any) -> tuple[AccuracyCheck, ...]:
+    checks = tuple(compare(reference, observation))
+    if not checks or any(not isinstance(check, AccuracyCheck) for check in checks):
+        raise ValueError("compare must return at least one AccuracyCheck")
+    if len({check.name for check in checks}) != len(checks):
+        raise ValueError("accuracy check names must be unique")
+    return checks
+
+
+def _sample(
+    prepared: PreparedBenchmark, repeats: int, reference: Any, compare: _Compare | None,
+) -> tuple[tuple[float, ...], tuple[AccuracyCheck, ...], str | None]:
     seconds = []
-    for _ in range(repeats):
+    failures = []
+    evidence = ()
+    mismatch = False
+    for index in range(1, repeats + 1):
         prepared.before_each()
         prepared.synchronize()
         start = perf_counter()
         value = prepared.run()
         prepared.synchronize()
         seconds.append(perf_counter() - start)
+        if prepared.validate_sample is not None:
+            try:
+                if prepared.validate_sample(value) is not None:
+                    raise TypeError("validate_sample must return None or raise a validation error")
+            except (ValueError, RuntimeError) as error:
+                failures.append(f"Timed sample {index} failed validation ({str(error) or type(error).__name__})")
+                del value
+                continue
+        if compare is not None:
+            # Keep one set of diagnostics and discard each snapshot before reset.
+            checks = _checks(compare, reference, prepared.snapshot(value))
+            failed = next((check for check in checks if not check.passed), None)
+            if not evidence or (failed is not None and not mismatch):
+                evidence = checks
+            if failed is not None:
+                mismatch = True
+                failures.append(f"Timed sample {index} failed numerical check {failed.name!r}")
         del value
-
-    prepared.before_each()
-    prepared.synchronize()
-    value = prepared.run()
-    prepared.synchronize()
-    return tuple(seconds), prepared.snapshot(value)
+    return tuple(seconds), evidence, "\n".join(failures) or None
 
 
 def _measure_candidate(case: BenchmarkCase, name: str, warmup: int, repeats: int,
-                       reference: Any) -> tuple[BenchmarkResult, Any]:
+                       reference: Any, *, verify_timed: bool) -> tuple[BenchmarkResult, Any]:
     try:
         resources = case.prepare(name)
         prepared = resources.__enter__()
@@ -200,7 +242,20 @@ def _measure_candidate(case: BenchmarkCase, name: str, warmup: int, repeats: int
         return BenchmarkResult(name, status, reason=str(exc)), reference
 
     try:
-        seconds, observation = _sample(prepared, warmup, repeats)
+        if verify_timed and not callable(prepared.validate_sample):
+            raise ValueError(f"verify_timed requires validate_sample for {name!r}")
+        for _ in range(warmup):
+            _untimed(prepared)
+        compare = None
+        if verify_timed:
+            compare = case.compare
+            if name == case.reference:
+                reference = prepared.snapshot(_untimed(prepared))
+                compare = case.compare_reference
+        seconds, checks, reason = _sample(prepared, repeats, reference, compare)
+        if not verify_timed:
+            # Preserve separate numerical observations in the default mode.
+            observation = prepared.snapshot(_untimed(prepared))
         peak_bytes = None
         if prepared.measure_peak_bytes is not None:
             peak_bytes = dict(prepared.measure_peak_bytes())
@@ -217,27 +272,38 @@ def _measure_candidate(case: BenchmarkCase, name: str, warmup: int, repeats: int
     resources.__exit__(None, None, None)
 
     if name == case.reference:
-        return BenchmarkResult(name, "reference", seconds, metadata=metadata, peak_bytes=peak_bytes), observation
-    checks = tuple(case.compare(reference, observation))
-    if not checks or any(not isinstance(check, AccuracyCheck) for check in checks):
-        raise ValueError("compare must return at least one AccuracyCheck")
-    if len({check.name for check in checks}) != len(checks):
-        raise ValueError("accuracy check names must be unique")
-    status = "passed" if all(check.passed for check in checks) else "mismatch"
-    return BenchmarkResult(name, status, seconds, checks, metadata, peak_bytes), reference
+        status = "reference" if reason is None else "mismatch"
+        if not verify_timed:
+            reference = observation
+    else:
+        if not verify_timed:
+            checks = _checks(case.compare, reference, observation)
+        status = "passed" if reason is None and all(check.passed for check in checks) else "mismatch"
+    return BenchmarkResult(name, status, seconds, checks, metadata, peak_bytes, reason), reference
 
 
 def run_benchmark(case: BenchmarkCase, candidates: Iterable[str], *, warmup: int = 2,
-                  repeats: int = 5) -> BenchmarkReport:
+                  repeats: int = 5, verify_timed: bool = False) -> BenchmarkReport:
     """Measure reference and candidates independently and retain failed comparisons.
 
     Only owner-declared exclusions during preparation become skip records.
+    Invalid timed samples disqualify that implementation, including a reference.
     Execution, comparison and cleanup exceptions propagate to the caller.
+
+    verify_timed requires validate_sample and compare_reference. An independent
+    reference run after warmup anchors all timed comparisons. Each structurally
+    valid result is checked outside timing before reset. The report keeps the
+    first numerical mismatch's checks or the first valid sample's checks, and
+    lists every failed sample in the reason.
     """
     for label in ("name", "reference", "variable", "timing_scope"):
         _text(getattr(case, label), label)
     if type(warmup) is not int or warmup < 0 or type(repeats) is not int or repeats < 1:
         raise ValueError("warmup must be a nonnegative integer and repeats must be a positive integer")
+    if type(verify_timed) is not bool:
+        raise TypeError("verify_timed must be a bool")
+    if verify_timed and (not callable(case.compare_reference) or not callable(case.compare)):
+        raise ValueError("verify_timed requires both compare_reference and compare")
     if isinstance(candidates, (str, bytes)):
         raise TypeError("candidates must be an iterable of names")
     names = tuple(candidates)
@@ -246,14 +312,17 @@ def run_benchmark(case: BenchmarkCase, candidates: Iterable[str], *, warmup: int
     if len(set(names)) != len(names):
         raise ValueError("candidate names must be unique")
     conditions = _record(case.conditions)
+    if verify_timed or "verify_timed" in conditions:
+        conditions["verify_timed"] = verify_timed
     order = (case.reference, *(name for name in names if name != case.reference))
     results = []
     reference = None
     for name in order:
         if results and results[0].status != "reference":
-            results.append(BenchmarkResult(name, "not_run", reason=f"Reference {case.reference!r} did not run"))
+            cause = "failed sample validation" if results[0].status == "mismatch" else "did not run"
+            results.append(BenchmarkResult(name, "not_run", reason=f"Reference {case.reference!r} {cause}"))
             continue
-        result, reference = _measure_candidate(case, name, warmup, repeats, reference)
+        result, reference = _measure_candidate(case, name, warmup, repeats, reference, verify_timed=verify_timed)
         results.append(result)
     return BenchmarkReport(case.name, case.reference, case.variable, conditions, case.timing_scope,
                            warmup, repeats, tuple(results))

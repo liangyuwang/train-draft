@@ -28,9 +28,9 @@ LAYERS = {
     "orchestration": frozenset({"core", "communication", "resharding", "runtime", "orchestration"}),
     "compiler": frozenset({"core", "compiler"}),
     "benchmarking": frozenset({"core", "benchmarking"}),
-    "modeling": frozenset({"core", "communication", "modeling", "benchmarking"}),
-    "inference": frozenset({"core", "resharding", "communication", "runtime", "orchestration", "compiler", "modeling", "inference", "configuration", "benchmarking"}),
-    "training": frozenset({"core", "resharding", "communication", "runtime", "orchestration", "compiler", "modeling", "training", "configuration", "benchmarking"}),
+    "modeling": frozenset({"core", "communication", "modeling"}),
+    "inference": frozenset({"core", "resharding", "communication", "runtime", "orchestration", "compiler", "modeling", "inference", "configuration"}),
+    "training": frozenset({"core", "resharding", "communication", "runtime", "orchestration", "compiler", "modeling", "training", "configuration"}),
     "configuration": frozenset({"core", "configuration"}),
 }
 # Cross-feature imports only; a declared feature may always import itself.
@@ -49,9 +49,6 @@ TRAINING_DEPENDENCIES = {
     "engine": frozenset({"adapters", "compilation", "optimizers", "pipeline", "policy", "state"}),
     "inspection": frozenset({"adapters", "compilation", "engine", "optimizers", "pipeline", "policy", "state"}),
 }
-# A workload may build the layout it will measure. The engine still consumes
-# a caller-supplied plan and cannot select its own placement.
-TRAINING_DEPENDENCIES["engine.benchmark"] = TRAINING_DEPENDENCIES["engine"] | {"planning"}
 TRAINING_FACADES = frozenset({"tierweave.training", "tierweave.training.contracts"})
 IGNORED_DIRECTORIES = frozenset({
     ".git", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache",
@@ -186,10 +183,6 @@ def _import_base(source: Source, node: ast.ImportFrom) -> str | None:
         raise ValueError("relative import escapes the project package")
     parent = ".".join(parts[:len(parts) - node.level + 1])
     return f"{parent}.{node.module}" if node.module else parent
-
-
-def _is_project(module: str | None) -> bool:
-    return module == PACKAGE or bool(module and module.startswith(PACKAGE + "."))
 
 
 def _layer(module: str) -> str:
@@ -336,6 +329,13 @@ def check_repository(root: Path) -> Report:
         relative = path.relative_to(root)
         if not path.is_file():
             continue
+        # Workload code belongs under the repository's benchmarks/ directory.
+        # A production package can declare cases in one data-only manifest.
+        if relative.parts[0] == PACKAGE and relative.parts[:2] != (PACKAGE, "benchmarking"):
+            parts = relative.parent.parts if path.name == "benchmark.json" else relative.parts
+            if any("benchmark" in part.lower() for part in parts):
+                error(relative.as_posix(), 1, "layout",
+                      "only benchmark.json may accompany production code; put workloads under benchmarks/")
         if path.suffix not in TEXT_SUFFIXES and path.name != ".gitignore":
             continue
         name = relative.as_posix()
@@ -382,13 +382,18 @@ def check_repository(root: Path) -> Report:
     checked_layers: set[tuple[str, str, int]] = set()
     pending_names: list[tuple[Source, ast.ImportFrom, str, str]] = []
 
+    def check_import_root(source: Source, target: str | None, line: int) -> bool:
+        # Repository tools are external callers. They have no nodes in the
+        # package dependency graph, so check this boundary before filtering.
+        root_name = target.partition(".")[0] if target else None
+        if source.module is not None and root_name in {"benchmarks", "scripts"}:
+            error(source.relative_path, line, "layer",
+                  f"{source.module} cannot depend on repository tools: {target}")
+        return root_name == PACKAGE
+
     def dependency(source: Source, target: str, line: int) -> None:
         if source.module is None or target not in modules:
             return
-        if (_layer(source.module) == "training" and not source.module.endswith(".benchmark")
-                and _layer(target) == "benchmarking"):
-            error(source.relative_path, line, "training-layer",
-                  "only training benchmark case modules may import benchmarking")
         if (source.module.startswith("tierweave.inference.")
                 and not source.module.startswith("tierweave.inference.adapters.")
                 and source.module != "tierweave.inference.adapters"
@@ -411,8 +416,7 @@ def check_repository(root: Path) -> Report:
                       f"training.{owner} cannot depend on aggregate facade {target}; import the owning module")
             else:
                 destination_owner = target.split(".")[2]
-                module = source.module.removeprefix("tierweave.training.")
-                allowed = TRAINING_DEPENDENCIES.get(module, TRAINING_DEPENDENCIES.get(owner))
+                allowed = TRAINING_DEPENDENCIES.get(owner)
                 if allowed is None or (destination_owner != owner and destination_owner not in allowed):
                     error(source.relative_path, line, "training-layer",
                           f"training.{owner} cannot depend on training.{destination_owner}: {target}; "
@@ -437,28 +441,42 @@ def check_repository(root: Path) -> Report:
                 error(source.relative_path, line, "layer", f"{source_layer} cannot depend on {target_layer}: {destination}")
 
     for source in sources:
-        loader_names = {"__import__"}
+        loader_names = {"__import__": "__import__"}
         importlib_names = {"importlib"}
+        builtin_names = {"builtins"}
+        production = source.module is not None and _layer(source.module) != "benchmarking"
         for node in ast.walk(source.tree):
+            if production:
+                # Leave backend settings such as torch.backends.cudnn.benchmark alone.
+                if ((isinstance(node, ast.Name) and node.id == "benchmark_mode")
+                        or (isinstance(node, ast.Attribute) and node.attr == "benchmark_mode")
+                        or (isinstance(node, (ast.arg, ast.keyword)) and node.arg == "benchmark_mode")
+                        or (isinstance(node, ast.Constant) and node.value in ("benchmark_mode", "benchmark.json"))):
+                    error(source.relative_path, node.lineno, "benchmark",
+                          "Production code cannot select a benchmark mode or consume the suite manifest")
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     if alias.name == "importlib":
                         importlib_names.add(alias.asname or alias.name)
-                    if _is_project(alias.name):
+                    elif alias.name == "builtins":
+                        builtin_names.add(alias.asname or alias.name)
+                    if check_import_root(source, alias.name, node.lineno):
                         report.project_imports += 1
                         if alias.name not in modules:
                             error(source.relative_path, node.lineno, "import", f"module {alias.name!r} does not exist")
                         else:
                             dependency(source, alias.name, node.lineno)
             elif isinstance(node, ast.ImportFrom):
-                if node.module == "importlib" and not node.level:
-                    loader_names.update(alias.asname or alias.name for alias in node.names if alias.name == "import_module")
+                if node.module in {"importlib", "builtins"} and not node.level:
+                    for alias in node.names:
+                        if alias.name == "__import__" or (node.module == "importlib" and alias.name == "import_module"):
+                            loader_names[alias.asname or alias.name] = alias.name
                 try:
                     base = _import_base(source, node)
                 except ValueError as exc:
                     error(source.relative_path, node.lineno, "import", str(exc))
                     continue
-                if not _is_project(base):
+                if not check_import_root(source, base, node.lineno):
                     continue
                 report.project_imports += 1
                 if base not in modules:
@@ -475,27 +493,28 @@ def check_repository(root: Path) -> Report:
                         else:
                             pending_names.append((source, node, base, alias.name))
 
-        def is_loader_call(node: ast.AST) -> bool:
-            if not isinstance(node, ast.Call):
-                return False
-            function = node.func
-            return (isinstance(function, ast.Name) and function.id in loader_names) or (
-                isinstance(function, ast.Attribute) and function.attr == "import_module"
-                and isinstance(function.value, ast.Name) and function.value.id in importlib_names)
+        def loader_kind(function: ast.AST) -> str | None:
+            if isinstance(function, ast.Name):
+                return loader_names.get(function.id)
+            if isinstance(function, ast.Attribute) and isinstance(function.value, ast.Name):
+                owner = function.value.id
+                if owner in importlib_names and function.attr in {"__import__", "import_module"}:
+                    return function.attr
+                if owner in builtin_names and function.attr == "__import__":
+                    return function.attr
+            return None
 
         def call_argument(node: ast.Call, position: int, name: str) -> ast.AST | None:
             if len(node.args) > position:
                 return node.args[position]
             return next((keyword.value for keyword in node.keywords if keyword.arg == name), None)
 
-        def resolved_import(node: ast.AST) -> tuple[str | None, str | None]:
-            if not is_loader_call(node):
-                return None, None
+        def resolved_import(node: ast.Call, loader: str) -> tuple[str | None, str | None]:
             argument = call_argument(node, 0, "name")
             if not isinstance(argument, ast.Constant) or not isinstance(argument.value, str):
                 return None, "dynamic module targets must be literal"
             value = argument.value
-            if isinstance(node.func, ast.Name) and node.func.id == "__import__":
+            if loader == "__import__":
                 level = call_argument(node, 4, "level")
                 if level is not None and (not isinstance(level, ast.Constant) or level.value != 0):
                     return None, "relative __import__ targets require a statically resolved import_module declaration"
@@ -517,14 +536,31 @@ def check_repository(root: Path) -> Report:
 
         # Dynamic imports obey the same layer rules as ordinary imports.
         for node in ast.walk(source.tree):
-            target, resolution_error = resolved_import(node)
+            if not isinstance(node, ast.Call) or not (loader := loader_kind(node.func)):
+                continue
+            target, resolution_error = resolved_import(node, loader)
             if source.module is not None and resolution_error is not None:
                 error(source.relative_path, node.lineno, "dynamic-import", resolution_error)
-            if _is_project(target):
-                if target not in modules:
-                    error(source.relative_path, node.lineno, "import", f"module {target!r} does not exist")
-                else:
-                    dependency(source, target, node.lineno)
+            if not check_import_root(source, target, node.lineno):
+                continue
+            if target not in modules:
+                error(source.relative_path, node.lineno, "import", f"module {target!r} does not exist")
+                continue
+            dependency(source, target, node.lineno)
+            # __import__("tierweave", fromlist=["benchmarking"]) can load
+            # a child without naming it in the first argument.
+            if loader != "__import__" or source.module is None or not modules[target].is_package:
+                continue
+            names = call_argument(node, 3, "fromlist")
+            if names is None or (isinstance(names, ast.Constant) and names.value is None):
+                continue
+            if not isinstance(names, (ast.List, ast.Tuple)) or not all(
+                    isinstance(item, ast.Constant) and isinstance(item.value, str) for item in names.elts):
+                error(source.relative_path, node.lineno, "dynamic-import",
+                      "project __import__ fromlist must be a literal list or tuple of names")
+                continue
+            for item in names.elts:
+                dependency(source, f"{target}.{item.value}", node.lineno)
 
     # Resolve star-import bindings to a fixed point. Ordinary explicit reexports
     # are already bindings, and their own import statements are checked above.

@@ -108,20 +108,29 @@ the original failure and report unconfirmed cleanup.
 
 ## Benchmark comparison rules
 
-Expose reusable benchmarks through Python APIs. A script can select a workload,
-run it and present its report. Keep the rules for collecting comparable timing
-and accuracy evidence in [benchmarking](../../tierweave/benchmarking/README.md).
-Runtime profiling supplies optional diagnostic measurements.
+Keep the comparison settings beside the operation and the executable workload
+in the [benchmark suite](../../benchmarks/README.md). Run
+`python scripts/benchmark.py list` from the repository root to find existing
+comparisons. Runtime profiling supplies optional diagnostic measurements.
 
-- **Ownership.** Put the benchmark case with the module that owns the operation.
-  Discover candidates through the owner's existing registry where available.
-  For GPT, declare the mathematical `operation` on the existing
-  `register_component` record. A family discovers candidates through
-  `list_components` and checks each against the same workload and reference.
-  The family owns admission by mode, parameter layout, device, precision and
-  any operation-specific conditions. It prepares the real call and gives a
-  reason when an implementation cannot run. The shared runner collects timing
-  samples, invokes the case's numerical checks and reports the results.
+- **Declaration.** Use only `benchmark.json` for benchmark definitions in a
+  production directory. Give each comparison a name and select a known
+  workload. For implementation comparisons, declare the baseline and
+  candidates. For a configuration sweep, vary one setting, include the
+  baseline in its values and keep the other settings fixed. Keep Python
+  imports and callables out of JSON. Production code must import neither
+  the suite nor `tierweave.benchmarking`.
+- **Execution.** Bind each workload identifier to an explicit Python factory
+  in the [suite catalog](../../benchmarks/catalog.py). Keep input construction, reference calculations, reset and
+  operation-specific checks there. The [shared package](../../tierweave/benchmarking/README.md)
+  handles schema validation, timing, generic scoring and reporting. Scripts
+  select cases and present reports.
+- **Admission.** Discover candidates through the operation's existing registry
+  where available. For GPT, declare the mathematical `operation` on the
+  existing `register_component` record. Use `list_components` in the workload
+  and check mode, parameter layout, device, precision and any special
+  conditions against the same inputs and reference. Prepare the real call
+  and give a reason when an implementation cannot run.
 - **Reuse.** A new backend for an existing operation joins its case through
   its registration when it meets the case's conditions. Keep one case per
   distinct comparison. For example, eager and SDPA share a full-sequence
@@ -153,10 +162,12 @@ Runtime profiling supplies optional diagnostic measurements.
   effect of the precision recipe. Label both questions when reporting both.
 - **Performance evidence.** Declare the timed region and the event that makes
   its results usable. Measure completed work on equivalent inputs, after
-  setup and warmup. Run numerical diagnostics separately. Keep individual
+  setup and warmup. Use `PreparedBenchmark.validate_sample` after the timer
+  stops to check that the expected work ran before reset discards its
+  result. Take a separate observation for numerical comparisons. Keep individual
   timing samples and label each memory peak by resource and scope. Unmeasured
-  memory stays unknown. Owner code handles streams, distributed completion,
-  state restoration and cleanup.
+  memory stays unknown. Use the production APIs for stream and distributed
+  completion. The workload restores state and releases resources between trials.
 - **Interpretation.** Keep reference identity, conditions, measured errors,
   criteria and timings together. Keep measurements from candidates that exceed
   tolerance and mark the mismatch. Record preparation exclusions with their
@@ -167,8 +178,8 @@ Maintain the [feature coverage inventory](../benchmarking.md) with the
 implementation. For each applicable workload distinguish tests of semantics
 and execution paths, completed timings, and resource measurements. Record a
 gap when only a bound, estimate or test double is available. For examples,
-see [the gradient storage case](../../tierweave/training/state/benchmark.py)
-and [the explicit KV sharing case](../../tierweave/inference/benchmark.py).
+see [the gradient storage case](../../benchmarks/workloads/gradient_accumulation.py)
+and [the explicit KV sharing case](../../benchmarks/workloads/inference.py).
 
 ## Performance evidence
 

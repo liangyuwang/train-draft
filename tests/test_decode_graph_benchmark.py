@@ -9,10 +9,10 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from scripts.benchmark_decode_graph import arguments, summarize, verify_replay
-from tierweave.inference.benchmark import (
+from benchmarks.workloads.inference import (
     compare_decode_logits, compare_greedy_sequences, run_decode_trace, run_greedy_serving,
 )
+from scripts.benchmark_decode_graph import arguments, summarize, verify_replay
 
 
 class DecodeBenchmarkConfigTests(unittest.TestCase):

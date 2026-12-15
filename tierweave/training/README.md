@@ -15,11 +15,11 @@ parallelism and other feature contracts.
 | Work | Read first | Main entry |
 | --- | --- | --- |
 | Run steps, register phases, reuse or certify plans | [engine](engine/README.md) | `TrainingEngine` |
-| Compare placement, scheduling windows and gradient storage on complete Linear or GPT updates | [engine benchmark](engine/README.md#compare-completed-training-steps) | `training_step_case` |
+| Compare placement, scheduling windows and gradient storage on complete Linear or GPT updates | [training step comparison](engine/README.md#compare-completed-training-steps) | [`training_step_case`](../../benchmarks/workloads/training_step.py) |
 | Expose a completed step's compute weights for online handoff | [weight source](engine/weight_source.py) | `weight_source(engine, parameter_shards=...)` |
 | Save and restore complete named training states | [checkpointing](checkpointing/README.md) | `CheckpointManager`, `ParameterStoreState`, `RNGState` |
 | Allocate or mutate parameters, gradients and optimizer state | [state](state/README.md) | `ParameterStore`, `BucketLayoutPlan` |
-| Compare FP32 and BF16 persistent gradient accumulation | [state benchmark](state/README.md#compare-gradient-storage) | `gradient_accumulation_case` |
+| Compare FP32 and BF16 persistent gradient accumulation | [gradient storage comparison](state/README.md#compare-gradient-storage) | [`gradient_accumulation_case`](../../benchmarks/workloads/gradient_accumulation.py) |
 | Choose placement, optimizer owners or buckets | [planning](planning/README.md) | `partition_pipeline`, `plan_bucket_layout` |
 | Turn a selected training plan into one task graph | [compilation](compilation/README.md) | `compile_training_step` |
 | Change ordinary/VPP scheduling or boundary transfers | [pipeline](pipeline/README.md) | `PipelineGraphBuilder` |

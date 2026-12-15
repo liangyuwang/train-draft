@@ -25,7 +25,8 @@ class LayerBoundaryTests(unittest.TestCase):
 
             class ForbiddenImports:
                 def find_spec(self, fullname, path=None, target=None):
-                    if (fullname == 'tierweave.training' or fullname.startswith('tierweave.training.')
+                    if (fullname == 'benchmarks' or fullname.startswith('benchmarks.')
+                            or fullname == 'tierweave.training' or fullname.startswith('tierweave.training.')
                             or fullname == 'tierweave.inference' or fullname.startswith('tierweave.inference.')
                             or fullname == 'torch' or fullname.startswith('torch.')):
                         raise AssertionError('Shared import attempted: ' + fullname)
@@ -74,8 +75,9 @@ class LayerBoundaryTests(unittest.TestCase):
             from tierweave.training.adapters import FunctionalBlock, gpt_invocations
             from tierweave.training.adapters.contracts import Invocation
             from tierweave.training.planning import plan_bucket_layout, partition_pipeline
-            from tierweave.training.engine.benchmark import training_step_case
-            from tierweave.training.state.benchmark import gradient_accumulation_case
+            assert 'benchmarks' not in sys.modules and 'tierweave.benchmarking' not in sys.modules
+            from benchmarks.workloads.training_step import training_step_case
+            from benchmarks.workloads.gradient_accumulation import gradient_accumulation_case
 
             assert gradient_accumulation_case().variable == 'precision.grad_storage_dtype'
             assert training_step_case().variable == 'offload.weight'

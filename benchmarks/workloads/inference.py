@@ -10,10 +10,30 @@ from queue import Queue
 from time import perf_counter
 from typing import Any
 
-from ..benchmarking.runner import AccuracyCheck, BenchmarkCase, PreparedBenchmark, compare_tensors
-from .contracts import GenerationRows
-from .serving.generation import SamplingParams, TokenEvent
-from .serving.scheduler import InferenceServing
+from tierweave.benchmarking import AccuracyCheck, BenchmarkCase, PreparedBenchmark, compare_tensors
+from tierweave.inference import GenerationRows, InferenceServing, SamplingParams, TokenEvent
+
+
+def _eager_logits(engine, contexts, start):
+    """Score a dense GPT on CPU without cached attention, an adapter call or generation selection."""
+    import torch
+    from tierweave.modeling.gpt import build_gpt
+
+    adapter = engine.adapter
+    template = adapter.module
+    with (torch.no_grad(), torch.autocast("cpu", enabled=False), torch.device("cpu"),
+          torch.random.fork_rng(devices=[])):
+        layers = tuple(replace(layer, attention="eager") for layer in template.layer_components)
+        model = build_gpt(template.config, replace(template.components, attention="eager"),
+                          layer_components=layers).to(dtype=adapter.output_dtype).eval()
+        # The model template may be on meta or have different weights. Copy
+        # the actual version under a reader lease before the full forward.
+        lease = engine.weights.acquire_weights(adapter.parameter_keys, engine.model_version)
+        try:
+            model.load_state_dict({name: lease.tensors[key] for name, key in adapter.parameter_names.items()})
+        finally:
+            engine.weights.release_weights(lease)
+        return model(contexts)[:, start:].contiguous().unbind(1)
 
 
 def prefix_reuse_case(engine: Any, prompt: Any, continuation: Any, *,
@@ -24,6 +44,8 @@ def prefix_reuse_case(engine: Any, prompt: Any, continuation: Any, *,
     The CPU int64 prompt [1, P] is common to all B branches. Continuation
     [B, D] supplies fixed decode inputs, so a logit discrepancy never changes
     subsequent inputs. D=0 isolates prefill and branch creation.
+    With verify_timed, the engine must use a dense GPT compatible with
+    eager attention. A separate full-context forward checks both strategies.
     """
     import torch
 
@@ -45,6 +67,8 @@ def prefix_reuse_case(engine: Any, prompt: Any, continuation: Any, *,
         raise ValueError("Prompt and continuation exceed max_seq_len")
     page_size = cache.page_size
     independent_pages = branches * math.ceil((length + steps) / page_size)
+    shared_pages = (math.ceil(length / page_size) if steps == 0 else
+                    length // page_size + branches * math.ceil((length % page_size + steps) / page_size))
     if independent_pages > cache.num_pages:
         raise ValueError("The KV pool must fit the complete independent workload")
 
@@ -102,6 +126,23 @@ def prefix_reuse_case(engine: Any, prompt: Any, continuation: Any, *,
                 scores.append(output)
             return scores
 
+        def validate_sample(scores):
+            if not isinstance(scores, list) or len(scores) != steps + 1:
+                raise ValueError(f"Expected prefill logits and {steps} decode results")
+            for index, logits in enumerate(scores):
+                shape = (len(initial) if index == 0 else branches, engine.limits.vocab_size)
+                if (not isinstance(logits, torch.Tensor) or logits.device.type != "cpu"
+                        or logits.shape != shape or logits.dtype != engine.adapter.output_dtype
+                        or not logits.isfinite().all().item()):
+                    raise ValueError(f"Expected finite CPU logits of shape {shape} at step {index}")
+            for key in ids:
+                committed = engine.cached_length(key)
+                if committed != length + steps:
+                    raise ValueError(f"{key} committed {committed} tokens, expected {length + steps}")
+            expected_pages = shared_pages if shared else independent_pages
+            if cache.used_pages != expected_pages:
+                raise ValueError(f"{name} used {cache.used_pages} KV pages, expected {expected_pages}")
+
         def snapshot(scores):
             lengths = [engine.cached_length(key) for key in ids]
             metadata["kv_pages"] = cache.used_pages
@@ -121,7 +162,8 @@ def prefix_reuse_case(engine: Any, prompt: Any, continuation: Any, *,
                     "metadata": dict(metadata), "strategy": name}
 
         try:
-            yield PreparedBenchmark(run=run, before_each=release, snapshot=snapshot, metadata=metadata)
+            yield PreparedBenchmark(run=run, before_each=release, validate_sample=validate_sample,
+                                    snapshot=snapshot, metadata=metadata)
         except BaseException as error:
             try:
                 release()
@@ -131,18 +173,32 @@ def prefix_reuse_case(engine: Any, prompt: Any, continuation: Any, *,
         else:
             release()
 
-    def compare(reference, actual):
+    def compare_logits(expected, observed, prefix=""):
         names = ("prefill.last", *(f"decode.step.{i}" for i in range(steps)))
-        checks = [_compare_logits(name, expected, observed, rtol=rtol, atol=atol)
-                  for name, expected, observed in zip(names, reference["scores"], actual["scores"], strict=True)]
+        return [_compare_logits(prefix + name, left, right, rtol=rtol, atol=atol)
+                for name, left, right in zip(names, expected, observed, strict=True)]
+
+    def compare_reference(reference, actual):
+        # Only verify_timed calls this hook. Keep the eager scores on the
+        # run's own reference snapshot so later runs of this case start fresh.
+        if "eager" not in reference:
+            contexts = torch.cat((prompt.expand(branches, -1), *tokens), dim=1)
+            reference["eager"] = _eager_logits(engine, contexts, length - 1)
+        checks = compare_logits(reference["scores"], actual["scores"])
+        checks.extend(compare_logits(reference["eager"], actual["scores"], "eager."))
+        checks.extend(compare_logits(reference["eager"], reference["scores"], "eager.anchor."))
+        return tuple(checks)
+
+    def compare(reference, actual):
+        checks = compare_logits(reference["scores"], actual["scores"])
+        if "eager" in reference:
+            checks.extend(compare_logits(reference["eager"], actual["scores"], "eager."))
         for observation in (reference, actual):
             shared = observation["strategy"] == "fork"
             prefix_pages = math.ceil(length / page_size) * (1 if shared else branches)
-            final_pages = (math.ceil(length / page_size) if steps == 0 else
-                           length // page_size + branches * math.ceil((length % page_size + steps) / page_size))
             expected = {"prefill_tokens": length * (1 if shared else branches),
                         "prefill_pages": prefix_pages, "fork_pages": prefix_pages,
-                        "kv_pages": final_pages if shared else independent_pages,
+                        "kv_pages": shared_pages if shared else independent_pages,
                         "lengths": [length + steps] * branches, "prefix_lengths": [length] * branches}
             measured = {**observation["metadata"], "lengths": observation["lengths"],
                         "prefix_lengths": observation["prefix_lengths"]}
@@ -161,7 +217,7 @@ def prefix_reuse_case(engine: Any, prompt: Any, continuation: Any, *,
                     "torch_num_threads": torch.get_num_threads(), "rtol": rtol, "atol": atol},
         timing_scope="sequence creation, batched prefill, optional fork and fixed decode through completed "
                      "last-position CPU logits, excluding engine setup and sequence release",
-        prepare=prepare, compare=compare,
+        prepare=prepare, compare=compare, compare_reference=compare_reference,
     )
 
 

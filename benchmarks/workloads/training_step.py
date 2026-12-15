@@ -7,28 +7,22 @@ from dataclasses import asdict
 import math
 from typing import Any
 
-from ...benchmarking.runner import AccuracyCheck, BenchmarkCase, BenchmarkUnavailable, PreparedBenchmark, compare_tensors
-from ...benchmarking.torch_support import device_metadata, target_device, validate_device
-from ...core.communication import GroupSpec
-from ...modeling.gpt import GPTConfig
-from ...runtime.backends.torch import TorchBackend
-from ...runtime.executor import Executor
-from ..adapters.gpt import gpt_invocations
-from ..adapters.layouts import collect_parameter_layouts
-from ..optimizers.config import OptimizerConfig
-from ..optimizers.registry import get_optimizer
-from ..planning.buckets import plan_bucket_layout
-from ..policy.config import EngineConfig
-from ..policy.contracts import PrecisionPolicy
-from ..policy.offload import OffloadPolicy
-from ..policy.precision import BlockConfig, apply_block_config
-from ..state.buffers import buffer_slot_bytes
-from ..state.layout import ParameterLayoutSpec
-from ..state.records import ParameterSpec
-from ..state.store import ParameterStore
-from ._benchmark_config import WINDOWS, compare_settings
-from ._benchmark_workloads import adamw_reference, gpt_workload, linear_workload
-from .engine import TrainingEngine
+from benchmarks.references.adamw import adamw_reference, gpt_workload, linear_workload
+from benchmarks.workloads._training_config import WINDOWS, compare_settings
+from tierweave.benchmarking import (
+    AccuracyCheck, BenchmarkCase, BenchmarkUnavailable, PreparedBenchmark, compare_tensors,
+)
+from tierweave.benchmarking.torch_support import device_metadata, target_device, validate_device
+from tierweave.core import GroupSpec
+from tierweave.modeling.gpt import GPTConfig
+from tierweave.runtime import ExecutionResult, Executor, TorchBackend
+from tierweave.training import (
+    BlockConfig, EngineConfig, OffloadPolicy, OptimizerConfig, ParameterLayoutSpec, ParameterSpec,
+    ParameterStore, PrecisionPolicy, StepResult, TrainingEngine, apply_block_config, get_optimizer,
+)
+from tierweave.training.adapters import collect_parameter_layouts, gpt_invocations
+from tierweave.training.planning import plan_bucket_layout
+from tierweave.training.state.buffers import buffer_slot_bytes
 
 
 class _StepExecutor(Executor):
@@ -73,12 +67,32 @@ def _plan_evidence(engine, metadata):
             if size:
                 slots[f"{location}.{name}"] = {"bytes_per_slot": size, "count": count}
     plan = engine.executor.plan
-    metadata.update(staging_slots=slots, tasks=len(plan.order), plan_reused=engine.executor.reused,
+    metadata.update(staging_slots=slots, tasks=len(plan.order),
                     completion_edges=sum(map(len, plan.dependencies.values())),
                     launch_edges=sum(map(len, plan.launch_dependencies.values())))
     # Keep dependency identities for the comparison, without serializing the
     # bound graph or relying on a difference in the total edge count.
     return plan.dependencies, plan.launch_dependencies
+
+
+def _required(settings, keys, calls):
+    counts = {key: {"version": 2, "master_version": 2, "optimizer_step": 2} for key in keys}
+    return {"version": 2, "update_counts": counts, "plan_reused": True,
+            "weight_stages": 2 * calls if settings["offload.weight"] else 0,
+            "cpu_gradient_batches": calls if settings["offload.grad"] else 0,
+            "windows": {key: settings[key] for key in WINDOWS}}
+
+
+def _execution_evidence(engine, result, block_count):
+    stages = tuple(f"/{phase}{i}/stage" for i in range(block_count) for phase in ("f", "b"))
+    tasks = [span.task_id for span in result.execution.spans]
+    counts = {key: {"version": entry.version, "master_version": entry.master_version,
+                    "optimizer_step": entry.optimizer_step}
+              for key, entry in engine.store.entries.items()}
+    return {"version": result.version, "update_counts": counts, "plan_reused": engine.executor.reused,
+            "weight_stages": sum(task.endswith(stages) for task in tasks),
+            "cpu_gradient_batches": sum(task.endswith("/gradient_accumulate") for task in tasks),
+            "windows": {k: getattr(engine.config, k.removeprefix("engine.")) for k in WINDOWS}}
 
 
 def _observe(torch, store, result, start, metadata):
@@ -89,7 +103,7 @@ def _observe(torch, store, result, start, metadata):
         for key, tensor in published.items():
             values[f"{key}.published"] = tensor.detach().to("cpu", copy=True)
     sizes = {"backing": 0, "resident": 0}
-    counts, devices = {}, {}
+    devices = {}
     for key, entry in store.entries.items():
         devices[key] = {"backing": str(entry.backing.device),
                         "resident": str(entry.gpu_weight.device) if entry.gpu_weight is not None else None}
@@ -101,20 +115,13 @@ def _observe(torch, store, result, start, metadata):
         sizes["backing"] += entry.backing.nbytes
         if entry.gpu_weight is not None:
             sizes["resident"] += entry.gpu_weight.nbytes
-        counts[key] = {"version": entry.version, "master_version": entry.master_version,
-                       "optimizer_step": entry.optimizer_step}
     # Arena tensors include padding. Their logical parameter views above
     # describe the same storage and must never be added to this total.
     arenas = {}
     for tensor in store.arenas.values():
         device = str(tensor.device)
         arenas[device] = arenas.get(device, 0) + tensor.nbytes
-    stages = tuple(f"/{phase}{i}/stage" for i in range(len(metadata["blocks"])) for phase in ("f", "b"))
-    tasks = [span.task_id for span in result.execution.spans]
-    metadata.update(tensor_bytes=sizes, tensor_devices=devices, arena_bytes=arenas,
-                    version=result.version, update_counts=counts,
-                    weight_stages=sum(task.endswith(stages) for task in tasks),
-                    cpu_gradient_batches=sum(task.endswith("/gradient_accumulate") for task in tasks))
+    metadata.update(tensor_bytes=sizes, tensor_devices=devices, arena_bytes=arenas)
     return values
 
 
@@ -126,19 +133,15 @@ def _checks(name, observation, settings, microbatches):
         tolerance = 1e-12 if key.endswith(".second_moment") else 1e-7
         yield compare_tensors(f"{name}.{key}", value, values[key],
                               rtol=0 if exact else 1e-5, atol=0 if exact else tolerance)
-    counts = {}
+    keys = []
     for field in expected:
         if field.startswith("start.") or not field.endswith(".master"):
             continue
         key = field.removesuffix(".master")
-        counts[key] = {"version": 2, "master_version": 2, "optimizer_step": 2}
+        keys.append(key)
         yield compare_tensors(f"{name}.{key}.published", values[field], values[f"{key}.published"], rtol=0, atol=0)
     calls = microbatches * len(metadata["blocks"])
-    required = {"version": 2, "update_counts": counts, "plan_reused": True,
-                "weight_stages": 2 * calls if settings["offload.weight"] else 0,
-                "cpu_gradient_batches": calls if settings["offload.grad"] else 0,
-                "windows": {key: settings[key] for key in WINDOWS}}
-    for key, value in required.items():
+    for key, value in _required(settings, keys, calls).items():
         yield AccuracyCheck(f"{name}.{key}", metadata[key] == value,
                             "two completed updates using the selected storage path and scheduling settings",
                             {"expected": value, "observed": metadata[key]})
@@ -147,17 +150,23 @@ def _checks(name, observation, settings, microbatches):
 def training_step_case(*, workload: str = "linear", option: str | None = None,
                        reference: Mapping[str, Any] | str | None = None,
                        candidate: Mapping[str, Any] | str | None = None, microbatches: int = 4,
-                       batch_size: int = 8, width: int = 16, device: str = "cpu", seed: int = 2026,
+                       batch_size: int = 8, width: int = 16, num_layers: int = 2,
+                       device: str = "cpu", seed: int = 2026,
                        rtol: float | None = None, atol: float | None = None) -> BenchmarkCase:
     """Compare the second AdamW update on Linear or GPT using [case.variable].
 
     Use one storage shortcut or pass two mappings/JSON objects. An omitted
     reference uses fixture defaults. The candidate inherits no reference overrides.
+    The GPT workload has num_layers transformer layers and requires FP32 initialization.
     """
     if workload not in ("linear", "gpt"):
         raise ValueError("workload must be linear or gpt")
     if any(type(n) is not int or n < 1 for n in (microbatches, batch_size, width)):
         raise ValueError("microbatches, batch_size and width must be positive integers")
+    if type(num_layers) is not int or num_layers < 1:
+        raise ValueError("num_layers must be a positive integer")
+    if workload != "gpt" and num_layers != 2:
+        raise ValueError("Changing num_layers requires the GPT workload")
     if type(seed) is not int or not 0 <= seed < 2**63:
         raise ValueError("seed must be an integer in [0, 2**63)")
     validate_device(device)
@@ -170,7 +179,7 @@ def training_step_case(*, workload: str = "linear", option: str | None = None,
         raise ValueError("rtol and atol must be finite and nonnegative")
     config = OptimizerConfig(kind="adamw", lr=0.001, weight_decay=0.02)
     if workload == "gpt":
-        model_config = GPTConfig(vocab_size=32, num_layers=2, num_heads=4, max_seq_len=8, hidden_size=width,
+        model_config = GPTConfig(vocab_size=32, num_layers=num_layers, num_heads=4, max_seq_len=8, hidden_size=width,
                                  intermediate_size=2 * width, dropout=0.0)
         model_description = {**asdict(model_config), "attention": "sdpa"}
         build, loss_name = gpt_workload, "token cross entropy"
@@ -197,6 +206,8 @@ def training_step_case(*, workload: str = "linear", option: str | None = None,
         initial = {key: tensor.detach().clone() for key, tensor in model.named_parameters()}
         calls = gpt_invocations(model, activation_policy="recompute")
         applied, plan = _layout(initial, calls, config, settings)
+        required = _required(settings, initial, microbatches * len(calls))
+        dtype = getattr(torch, settings["precision.grad_storage_dtype"])
         engine_config = EngineConfig(**{key.removeprefix("engine."): settings[key] for key in WINDOWS})
         metadata = {**device_metadata(torch, target), "blocks": [call.id for call in calls],
                     "buckets": len(plan.buckets), "settings": dict(settings),
@@ -230,12 +241,11 @@ def training_step_case(*, workload: str = "linear", option: str | None = None,
 
             def snapshot(result):
                 values = _observe(torch, store, result, start, metadata)
-                metadata["windows"] = {k: getattr(engine.config, k.removeprefix("engine.")) for k in WINDOWS}
+                metadata.update(_execution_evidence(engine, result, len(calls)))
                 dependencies = _plan_evidence(engine, metadata)
-                dtype = getattr(torch, settings["precision.grad_storage_dtype"])
                 with torch.enable_grad():
                     expected = adamw_reference(torch, model, initial, prime, measured, target, config, dtype)
-                return values, expected, metadata, dependencies
+                return values, expected, dict(metadata), dependencies
 
             def peaks():
                 return {"host_staging": store.pool.peak_bytes, "device_staging": store.weights.device_pool.peak_bytes}
@@ -243,8 +253,29 @@ def training_step_case(*, workload: str = "linear", option: str | None = None,
             def run():
                 return engine.train_step(measured.batches, measured.loss, loss_scale=measured.scale)
 
+            def validate_sample(result):
+                # Check this execution before reset can erase an incomplete update.
+                if not isinstance(result, StepResult) or not isinstance(result.execution, ExecutionResult):
+                    raise RuntimeError("Missing training step result")
+                if (engine.version != 2 or result.version != engine.version
+                        or type(result.local_loss) is not float or not math.isfinite(result.local_loss)
+                        or tuple(result.execution.outputs.values()) != (result.local_loss,)):
+                    raise RuntimeError("Invalid training step version or loss")
+                store.weights.require_drained()
+                store.weights.require_version(2)
+                tasks = [span.task_id for span in result.execution.spans]
+                ordered = engine.executor.plan.order
+                if len(tasks) != len(ordered) or set(tasks) != set(ordered):
+                    raise RuntimeError("Incomplete training step trace")
+                observed = _execution_evidence(engine, result, len(calls))
+                for field, value in required.items():
+                    if observed[field] != value:
+                        raise RuntimeError(f"Training step failed {field} validation")
+                if any(entry.gradient.dtype != dtype for entry in store.entries.values()):
+                    raise RuntimeError("Incorrect gradient storage dtype")
+
             yield PreparedBenchmark(before_each=reset, run=run, snapshot=snapshot,
-                                    metadata=metadata, measure_peak_bytes=peaks)
+                                    metadata=metadata, measure_peak_bytes=peaks, validate_sample=validate_sample)
         except BaseException as error:
             try:
                 close()
@@ -253,6 +284,10 @@ def training_step_case(*, workload: str = "linear", option: str | None = None,
             raise
         else:
             close()
+
+    def compare_reference(expected, actual):
+        # The independent eager update checks the timed baseline itself.
+        return tuple(_checks("baseline", actual, sides["baseline"], microbatches))
 
     def compare(baseline, actual):
         checks = list(_checks("baseline", baseline, sides["baseline"], microbatches))
@@ -284,7 +319,7 @@ def training_step_case(*, workload: str = "linear", option: str | None = None,
                     "cpu_workers": 2, "trace": True},
         timing_scope="second local TrainingEngine.train_step through completed AdamW update and weight publication, "
                      "including host tracing, excluding setup, reset, first step, export and reference checks",
-        prepare=prepare, compare=compare,
+        prepare=prepare, compare=compare, compare_reference=compare_reference,
     )
 
 

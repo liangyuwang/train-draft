@@ -120,7 +120,7 @@ def verify_replay(engine: Any, prompts: Any, token: Any, *, prefill_chunk_size: 
 
 
 def summarize_case(trials, accuracy_repeats, *, batch: int, history: int, warmup: int, min_speedup: float):
-    from tierweave.inference.benchmark import summarize_decode_accuracy
+    from benchmarks.workloads.inference import summarize_decode_accuracy
 
     summary, serving_latency = {}, {}
     for mode, records in trials.items():
@@ -142,7 +142,7 @@ def summarize_case(trials, accuracy_repeats, *, batch: int, history: int, warmup
 def benchmark(args: argparse.Namespace) -> dict[str, Any]:
     import torch
     from tierweave.inference.adapters.gpt import gpt_adapter
-    from tierweave.inference.benchmark import (
+    from benchmarks.workloads.inference import (
         compare_decode_logits, compare_greedy_sequences, run_decode_trace, run_greedy_serving,
     )
     from tierweave.inference.engine.execution import InferenceEngine

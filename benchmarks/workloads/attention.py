@@ -1,10 +1,10 @@
 """Compare complete local causal attention training with canonical QKV and output projections."""
 from __future__ import annotations
 
-from .....benchmarking.runner import BenchmarkCase
-from ...config import GPTConfig
-from .._benchmark import activation_shape, local_module_case, operation_candidates
-from .softmax import CAUSAL_SOFTMAX_OPERATION
+from benchmarks.workloads._component import activation_shape, local_module_case, operation_candidates
+from tierweave.benchmarking import BenchmarkCase
+from tierweave.modeling.gpt import GPTConfig
+from tierweave.modeling.gpt.components.attention.softmax import CAUSAL_SOFTMAX_OPERATION
 
 
 def attention_training_candidates() -> tuple[str, ...]:
@@ -30,7 +30,22 @@ def attention_training_case(*, shape: tuple[int, int, int] = (2, 8, 64), num_hea
         state_shapes[f"{projection}.weight"] = (outputs, width)
         if bias:
             state_shapes[f"{projection}.bias"] = (outputs,)
+
+    def formula(hidden, weights):
+        import torch
+        from torch.nn.functional import linear
+
+        projected = linear(hidden, weights["qkv.weight"], weights.get("qkv.bias"))
+        q, k, v = (part.unflatten(-1, (num_heads, -1)).transpose(1, 2)
+                   for part in projected.chunk(3, dim=-1))
+        scores = (q.float() @ k.float().transpose(-1, -2)) * (q.shape[-1] ** -0.5)
+        future = torch.ones((length, length), device=scores.device, dtype=torch.bool).triu(1)
+        probabilities = scores.masked_fill(future, -float("inf")).softmax(-1)
+        attended = (probabilities.to(v.dtype) @ v).transpose(1, 2).flatten(2)
+        return linear(attended, weights["projection.weight"], weights.get("projection.bias"))
+
     return local_module_case(
+        formula=formula,
         kind="attention", operation=CAUSAL_SOFTMAX_OPERATION, reference="eager",
         config=config, shape=shape, dtype=dtype, device=device, mode="training",
         seed=seed, rtol=rtol, atol=atol, parameter_schema="attention.qkv_projection.v1",

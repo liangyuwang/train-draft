@@ -22,16 +22,15 @@ CPU-only checkpointing remains supported; see the
 
 ## Runtime execution and memory
 
-The local attention and RMSNorm benchmarks share target availability checks
-and synchronize the selected CUDA device around each sample. The shared
-benchmark runner delegates completion to the prepared case.
-[Local GPT benchmark preparation](../tierweave/modeling/gpt/components/_benchmark.py)
+The [local attention and RMSNorm workloads](../benchmarks/workloads/_component.py)
+share target availability checks and synchronize the selected CUDA device
+around each sample. The shared runner delegates completion to the prepared case.
 
 The [benchmark device helpers](../tierweave/benchmarking/torch_support.py)
 check CUDA availability, validate device indices before narrowing and
 record environment metadata during case setup. The
-[prefix case](../tierweave/inference/benchmark.py) uses the engine's completed
-CPU outputs as its timing boundary. The [gradient storage case](../tierweave/training/state/benchmark.py)
+[prefix case](../benchmarks/workloads/inference.py) uses the engine's completed
+CPU outputs as its timing boundary. The [gradient storage case](../benchmarks/workloads/gradient_accumulation.py)
 uses the store's prepared external completion operation on the current stream.
 
 | Source / entry | CUDA dependency or migration obligation |

@@ -21,7 +21,6 @@ whole-model capture. See [native computation graphs](../../../../docs/native_gra
 | Shared file | Responsibility |
 | --- | --- |
 | [registry.py](registry.py) | `register_component`, `get_component_info`, `list_components`, selection and explicit contract binding |
-| [_benchmark.py](_benchmark.py) | Prepare seeded local module comparisons, bind registered contracts and observe outputs and gradients |
 | [contracts.py](contracts.py) | Valid mode/input/compute/output precision combinations and logical communication-group requirements |
 | [precision_recipes.py](precision_recipes.py) | Shared precision declarations explicitly selected by factory registrations |
 | [parallel_linear.py](parallel_linear.py) | Native replicated-token TP reduction adjoints and official PyTorch TP projection hooks over local parameter storage |
@@ -31,9 +30,13 @@ whole-model capture. See [native computation graphs](../../../../docs/native_gra
 Each family file groups one configurable mathematical definition. Compare
 implementations with matching configuration, parameters and logical input/output
 layouts. Activation, head arrangement and parallel layout can be options within
-a family. The RMSNorm and local attention training cases discover candidates
-through their registered operation and report numerical alignment and elapsed
-time for a specified workload. [RMSNorm](norm/README.md#compare-rmsnorm-implementations) ·
+a family. The [benchmark suite](../../../../benchmarks/README.md) reads the
+family's `benchmark.json` and discovers candidates by registered operation.
+Its [shared component helper](../../../../benchmarks/workloads/_component.py)
+prepares seeded inputs and binds contracts. After each timed sample, it
+checks the returned tensors for expected shape, dtype, device and finite
+values. A separate observation compares outputs and gradients.
+[RMSNorm](norm/README.md#compare-rmsnorm-implementations) ·
 [Attention training](attention/README.md#compare-attention-training-implementations)
 
 A factory's `register_component` record is the capability source. Query

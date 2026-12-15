@@ -1,7 +1,7 @@
 """Comparison fixtures for local GPT modules with floating activations and weights."""
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import contextmanager, nullcontext
 from functools import cache
 from importlib.metadata import PackageNotFoundError, version
@@ -9,16 +9,15 @@ import math
 import re
 from typing import Any
 
-from ....benchmarking.runner import (
+from tierweave.benchmarking import (
     BenchmarkCase, BenchmarkNotApplicable, BenchmarkUnavailable, PreparedBenchmark, compare_tensors,
 )
-from ....benchmarking.torch_support import device_metadata, target_device, validate_device
-from ....core.parameter_layout import get_parameter_layout_contract
-from ..composition import GPTBuilder
-from ..config import GPTComponents, GPTConfig
-from ..model import build_transformer_block
-from .contracts import ComponentContract
-from .registry import ComponentInfo, bind_component_contract, get_component_info, list_components
+from tierweave.benchmarking.torch_support import device_metadata, target_device, validate_device
+from tierweave.core.parameter_layout import get_parameter_layout_contract
+from tierweave.modeling.gpt import (
+    ComponentContract, ComponentInfo, GPTBuilder, GPTComponents, GPTConfig, bind_component_contract,
+    build_transformer_block, get_component_info, list_components,
+)
 
 
 def operation_candidates(kind: str, operation: str) -> tuple[str, ...]:
@@ -63,6 +62,7 @@ def local_module_case(
     *, kind: str, operation: str, reference: str, config: GPTConfig, shape: tuple[int, int, int],
     dtype: str, device: str, mode: str, seed: int, rtol: float | None, atol: float | None,
     parameter_schema: str, state_shapes: Mapping[str, tuple[int, ...]], timing_scope: str,
+    formula: Callable[[Any, Mapping[str, Any]], Any],
     conditions: Mapping[str, Any], parameter_layout_recipe: str | None = None, weight_scale: float = 1.0,
 ) -> BenchmarkCase:
     """Use canonical state_dict keys for identical operands and named parameter gradients."""
@@ -77,7 +77,10 @@ def local_module_case(
     if any(type(value) not in (int, float) or not math.isfinite(value) or value < 0 for value in (rtol, atol)):
         raise ValueError("rtol and atol must be finite and nonnegative")
     training = mode == "training"
-    fields = ("output", "input_gradient", *(f"{key}_gradient" for key in state_shapes)) if training else ("output",)
+    expected_shapes = {"output": shape}
+    if training:
+        expected_shapes["input_gradient"] = shape
+        expected_shapes.update((f"{key}_gradient", size) for key, size in state_shapes.items())
 
     @cache
     def operands():
@@ -92,6 +95,19 @@ def local_module_case(
         hidden = draw(shape)
         weights = {key: draw(size, weight_scale) for key, size in state_shapes.items()}
         return hidden, weights, draw(shape) if training else None
+
+    @cache
+    def formula_outputs():
+        """Differentiate the evaluator's CPU formula on the canonical, unmodified inputs."""
+        import torch
+
+        fixture, weights, cotangent = operands()
+        with torch.set_grad_enabled(training), torch.autocast("cpu", enabled=False):
+            hidden = fixture.clone().requires_grad_(training)
+            parameters = {key: value.clone().requires_grad_(training) for key, value in weights.items()}
+            output = formula(hidden, parameters)
+            gradients = torch.autograd.grad(output, (hidden, *parameters.values()), cotangent) if training else ()
+            return (output.detach(), *gradients)
 
     @contextmanager
     def prepare(name):
@@ -131,7 +147,7 @@ def local_module_case(
             module.to(device=target, dtype=getattr(torch, dtype)).train(training)
             fixture, weights, gradient = operands()
             with torch.no_grad():
-                module.load_state_dict(weights)
+                module.load_state_dict({key: value.clone() for key, value in weights.items()})
                 hidden = fixture.to(target, copy=True).requires_grad_(training)
                 cotangent = gradient.to(target, copy=True) if training else None
             parameters = tuple(module.get_parameter(key) for key in weights) if training else ()
@@ -146,19 +162,43 @@ def local_module_case(
                     return (output, *gradients)
                 return (output,)
 
+            def validate_sample(values):
+                if not isinstance(values, tuple) or len(values) != len(expected_shapes):
+                    raise ValueError(f"Expected {len(expected_shapes)} tensors for {mode}")
+                for (field, size), value in zip(expected_shapes.items(), values):
+                    if (not isinstance(value, torch.Tensor) or value.shape != size
+                            or value.device != target or value.dtype != hidden.dtype):
+                        raise ValueError(f"{field} must be a {dtype} tensor of shape {size} on {target}")
+                # Transfer one flag per result in a single device-to-host synchronization.
+                finite = torch.stack([value.detach().isfinite().all() for value in values]).tolist()
+                for field, valid in zip(expected_shapes, finite):
+                    if not valid:
+                        raise ValueError(f"{field} contains nonfinite values")
+
             def snapshot(values):
-                metadata["tensor_bytes"].update({key: value.nbytes for key, value in zip(fields, values, strict=True)})
+                metadata["tensor_bytes"].update({key: value.nbytes
+                                                 for key, value in zip(expected_shapes, values, strict=True)})
                 return tuple(value.detach().to("cpu", copy=True) for value in values)
 
             sync = (lambda: torch.cuda.synchronize(target)) if device_type == "cuda" else (lambda: None)
             with torch.set_grad_enabled(training), torch.autocast(device_type, enabled=False):
-                yield PreparedBenchmark(run=run, synchronize=sync, snapshot=snapshot, metadata=metadata)
+                yield PreparedBenchmark(run=run, synchronize=sync, validate_sample=validate_sample,
+                                        snapshot=snapshot, metadata=metadata)
 
-    def compare(reference_output, actual):
-        return tuple(compare_tensors(field, left, right, rtol=rtol, atol=atol)
-                     for field, left, right in zip(fields, reference_output, actual, strict=True))
+    def compare(reference_output, actual, *, prefix=""):
+        return tuple(compare_tensors(prefix + field, left, right, rtol=rtol, atol=atol)
+                     for field, left, right in zip(expected_shapes, reference_output, actual, strict=True))
+
+    def compare_reference(anchor, actual):
+        # The runner uses the untimed anchor for all subsequent candidates.
+        # Verify it and every timed baseline independently of the target registry.
+        expected = formula_outputs()
+        return (*compare(expected, anchor, prefix="anchor."),
+                *compare(expected, actual, prefix="formula."),
+                *compare(anchor, actual))
 
     return BenchmarkCase(name=operation, reference=reference, variable="implementation",
                          conditions={**conditions, "shape": list(shape), "dtype": dtype, "device": device,
                                      "mode": mode, "seed": seed, "rtol": rtol, "atol": atol},
-                         timing_scope=timing_scope, prepare=prepare, compare=compare)
+                         timing_scope=timing_scope, prepare=prepare, compare=compare,
+                         compare_reference=compare_reference)

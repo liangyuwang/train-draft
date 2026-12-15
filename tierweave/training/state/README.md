@@ -11,7 +11,7 @@ This package owns training state over the runtime weight store. Start with
 | [records.py](records.py) | Parameter specifications/entries and transfer/update records |
 | [store.py](store.py) | `ParameterStore` construction, allocation, registration and weight leases |
 | [gradients.py](gradients.py) | Accumulation epochs and device/CPU gradient transfers |
-| [benchmark.py](benchmark.py) | `gradient_accumulation_case` compares FP32 and BF16 gradient storage with identical inputs |
+| [benchmark.json](benchmark.json) | Declare comparisons of FP32 and BF16 gradient storage on identical inputs |
 | [optimizer_updates.py](optimizer_updates.py) | Optimizer staging, candidate computation and accepted commits |
 | [optimizer_buckets.py](optimizer_buckets.py) | Owner-local eager CPU optimizer work buckets and device-gradient AdamW views |
 | [optimizer_compilation.py](optimizer_compilation.py) | Replica source selection and the coordinated `prepare_optimizer_artifacts()` state operation |
@@ -31,9 +31,12 @@ optimizer branches share a bucket ID. Copies cannot commit or retire it.
 
 ## Compare gradient storage
 
+Run the [gradient accumulation workload](../../../benchmarks/workloads/gradient_accumulation.py)
+directly from the repository root.
+
 ```python
+from benchmarks.workloads.gradient_accumulation import gradient_accumulation_case
 from tierweave.benchmarking import run_benchmark
-from tierweave.training.state.benchmark import gradient_accumulation_case
 
 case = gradient_accumulation_case(elements=4096, contributions=8, seed=2026)
 report = run_benchmark(case, ["bfloat16"], warmup=2, repeats=5)
@@ -48,9 +51,11 @@ unknown. The [precision registry](../policy/precision.py) supplies
 `conditions.configuration` with the changed option, effects and warnings.
 
 For N contributions the fixture draws independent FP32 values uniformly
-between -1/N and 1/N. Each final gradient must match an independent CPU
-calculation exactly in its storage dtype, including rounding after every
-addition. A separate `drift_vs_float32` check compares the results in FP32.
+between -1/N and 1/N. After each timed sample the workload checks the
+accumulator's identity, dtype, device and mutation count. Each final
+gradient must match an independent CPU calculation exactly in its storage
+dtype, including rounding after every addition. A separate
+`drift_vs_float32` check compares the results in FP32.
 The default absolute tolerance of 0.01 is 1% of the fixture's unit bound
 on the exact sum, with zero relative tolerance. Adjust these limits to
 the desired drift budget. They never relax the storage checks or establish

@@ -7,7 +7,7 @@ This directory implements the `norm` slot in the
 | File | Entries and responsibility |
 | --- | --- |
 | [rms.py](rms.py) | `rms_norm` reference, `torch_rms_norm` native PyTorch implementation and `liger_rms_norm` external kernel adapter |
-| [benchmark.py](benchmark.py) | Registry-based discovery, shared RMSNorm inputs and weights, gradient and output comparisons |
+| [benchmark.json](benchmark.json) | Declare RMSNorm comparisons for the benchmark suite |
 | [__init__.py](__init__.py) | RMSNorm factory exports |
 
 Compare implementations with the same inputs, epsilon and scale parameters.
@@ -23,9 +23,12 @@ through [shared helpers](../utils.py). See
 
 ## Compare RMSNorm implementations
 
+Run the [RMSNorm workload](../../../../../benchmarks/workloads/rms_norm.py)
+directly from the repository root.
+
 ```python
+from benchmarks.workloads.rms_norm import rms_norm_candidates, rms_norm_case
 from tierweave.benchmarking import run_benchmark
-from tierweave.modeling.gpt.components.norm.benchmark import rms_norm_candidates, rms_norm_case
 
 case = rms_norm_case(shape=(2, 16, 128), eps=1e-5, dtype="float32", device="cpu", mode="training")
 report = run_benchmark(case, rms_norm_candidates(), warmup=2, repeats=5)

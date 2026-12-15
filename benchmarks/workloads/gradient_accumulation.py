@@ -4,12 +4,9 @@ from __future__ import annotations
 from contextlib import contextmanager
 import math
 
-from ...benchmarking.runner import BenchmarkCase, BenchmarkUnavailable, PreparedBenchmark, compare_tensors
-from ...benchmarking.torch_support import device_metadata, target_device, validate_device
-from ..optimizers.config import OptimizerConfig
-from ..policy.precision import get_precision_registry
-from .records import ParameterSpec
-from .store import ParameterStore
+from tierweave.benchmarking import BenchmarkCase, BenchmarkUnavailable, PreparedBenchmark, compare_tensors
+from tierweave.benchmarking.torch_support import device_metadata, target_device, validate_device
+from tierweave.training import OptimizerConfig, ParameterSpec, ParameterStore, get_precision_registry
 
 
 def gradient_accumulation_case(*, elements: int = 4096, contributions: int = 8,
@@ -38,6 +35,13 @@ def gradient_accumulation_case(*, elements: int = 4096, contributions: int = 8,
         values = torch.empty((contributions, elements), dtype=torch.float32, device="cpu")
         return values.uniform_(-1 / contributions, 1 / contributions, generator=generator)
 
+    def expected(torch, dtype, values):
+        # Round after each addition, independently of the device accumulator.
+        total = torch.zeros(elements, dtype=dtype, device="cpu")
+        for value in values:
+            total = (total.float() + value).to(dtype)
+        return total
+
     @contextmanager
     def prepare(name):
         if name not in ("float32", "bfloat16"):
@@ -48,7 +52,10 @@ def gradient_accumulation_case(*, elements: int = 4096, contributions: int = 8,
             raise BenchmarkUnavailable(str(exc)) from exc
 
         target = target_device(torch, device)
-        values = inputs(torch).to(target).unbind()
+        host_values = inputs(torch)
+        dtype = getattr(torch, name)
+        reference = expected(torch, dtype, host_values)
+        values = host_values.to(target).unbind()
         store = ParameterStore(device=target)
         complete = store.device_operations.complete_external_event
 
@@ -64,17 +71,34 @@ def gradient_accumulation_case(*, elements: int = 4096, contributions: int = 8,
         try:
             spec = ParameterSpec("weight", optimizer=OptimizerConfig(kind="adamw"), dtype="float32",
                                  gradient_residency="device", grad_storage_dtype=name)
-            store.register(spec, torch.zeros(elements, dtype=torch.float32, device="cpu"))
+            with torch.inference_mode(False):
+                store.register(spec, torch.zeros(elements, dtype=torch.float32, device="cpu"))
             gradient = store.gradient("weight")
             metadata = {**device_metadata(torch, target), "gradient_dtype": str(gradient.dtype),
                         "gradient_bytes": gradient.numel() * gradient.element_size()}
+            reset_version = None
+
+            def reset():
+                nonlocal reset_version
+                store.begin_step(0)
+                reset_version = gradient._version
 
             def run():
                 for value in values:
                     store.accumulate("weight", value)
                 return gradient
 
-            yield PreparedBenchmark(run=run, before_each=lambda: store.begin_step(0), synchronize=synchronize,
+            def validate_sample(result):
+                if (result is not gradient or result is not store.gradient("weight")
+                        or result.dtype != dtype or result.device != target):
+                    raise RuntimeError("Incorrect gradient storage or result")
+                # A skipped addition can round to the same value in BF16.
+                if result._version - reset_version < contributions:
+                    raise RuntimeError("Missing gradient contribution")
+                if not torch.equal(result.detach().cpu(), reference):
+                    raise RuntimeError(f"Timed gradient differs from the {name} accumulation recipe")
+
+            yield PreparedBenchmark(run=run, before_each=reset, synchronize=synchronize, validate_sample=validate_sample,
                                     snapshot=lambda result: result.detach().to("cpu", copy=True), metadata=metadata)
         except BaseException as error:
             try:
@@ -85,16 +109,15 @@ def gradient_accumulation_case(*, elements: int = 4096, contributions: int = 8,
         else:
             retire()
 
+    def compare_reference(reference, actual):
+        return (compare_tensors("float32_repeat", reference, actual, rtol=0, atol=0),)
+
     def compare(reference, actual):
         import torch
 
-        # Independent out-of-place CPU arithmetic makes rounding once at the
-        # end distinguishable from rounding after every contribution.
-        fp32 = torch.zeros(elements, dtype=torch.float32, device="cpu")
-        bf16 = fp32.bfloat16()
-        for value in inputs(torch):
-            fp32 = fp32 + value
-            bf16 = (bf16.float() + value).bfloat16()
+        values = inputs(torch)
+        fp32 = expected(torch, torch.float32, values)
+        bf16 = expected(torch, torch.bfloat16, values)
         return (
             compare_tensors("float32_recipe", fp32, reference, rtol=0, atol=0),
             compare_tensors("bfloat16_recipe", bf16, actual, rtol=0, atol=0),
@@ -108,7 +131,7 @@ def gradient_accumulation_case(*, elements: int = 4096, contributions: int = 8,
                     "device": device, "gradient_residency": "device", "rtol": rtol, "atol": atol},
         timing_scope="one ordered sequence of ParameterStore.accumulate calls through device completion, "
                      "excluding allocation, input transfer, reset, reduction and optimizer update",
-        prepare=prepare, compare=compare,
+        prepare=prepare, compare=compare, compare_reference=compare_reference,
     )
 
 
